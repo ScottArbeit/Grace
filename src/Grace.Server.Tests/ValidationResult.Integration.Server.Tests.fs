@@ -156,4 +156,12 @@ type ValidationResultRouteIntegrationTests() =
             Assert.That(parsedReplay.PropertiesRaw, Does.Contain(validationResultId))
             Assert.That(parsedReplay.PropertiesRaw, Does.Contain(firstArtifactId.ToString()))
             Assert.That(parsedReplay.PropertiesRaw, Does.Contain(secondArtifactId.ToString()))
+
+            parameters.ValidationVersion <- "conflicting-version"
+
+            do!
+                ValidationResultIntegrationHelpers.recordBadRequestContainsAsync
+                    (generateCorrelationId ())
+                    parameters
+                    "ValidationResult identity already stores different data."
         }

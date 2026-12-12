@@ -538,6 +538,86 @@ paths:
           $ref: '#/components/responses/400'
         '500':
           $ref: '#/components/responses/500'
+  /work/attachments/delete:
+    post:
+      tags:
+        - Work items
+      summary: Logically delete one owned work-item attachment.
+      description: Retains the blob, artifact state, and owning link until the stored repository-retention deadline.
+      operationId: DeleteWorkItemAttachment
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeleteWorkItemAttachmentParameters'
+      responses:
+        '200':
+          $ref: '#/components/responses/ArtifactDeletionResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '500':
+          $ref: '#/components/responses/500'
+  /work/attachments/undelete:
+    post:
+      tags:
+        - Work items
+      summary: Recover one logically deleted work-item attachment.
+      description: Restores the attachment before its immutable physical-cleanup deadline.
+      operationId: UndeleteWorkItemAttachment
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UndeleteWorkItemAttachmentParameters'
+      responses:
+        '200':
+          $ref: '#/components/responses/StringResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '500':
+          $ref: '#/components/responses/500'
+  /work/description/set:
+    post:
+      tags:
+        - Work items
+      summary: Replace a work-item description.
+      description: Stores a new immutable UTF-8 description and makes it the current description in append order.
+      operationId: SetWorkItemDescription
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetWorkItemDescriptionParameters'
+      responses:
+        '200':
+          $ref: '#/components/responses/StringResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '500':
+          $ref: '#/components/responses/500'
+  /work/description/clear:
+    post:
+      tags:
+        - Work items
+      summary: Clear a work-item description.
+      description: Appends a new immutable empty description without deleting or exposing prior description history.
+      operationId: ClearWorkItemDescription
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClearWorkItemDescriptionParameters'
+      responses:
+        '200':
+          $ref: '#/components/responses/StringResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '500':
+          $ref: '#/components/responses/500'
   /branch/create:
     post:
       tags:
@@ -562,11 +642,47 @@ paths:
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   BranchName: release-2026-06
                   ParentBranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                  ReferenceId: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
                   InitialPermissions:
                     - Commit
                     - Checkpoint
                     - Save
                     - Tag
+      responses:
+        '200':
+          $ref: '#/components/responses/BranchCommandResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '500':
+          $ref: '#/components/responses/500'
+  /branch/assign:
+    post:
+      tags:
+        - Branches
+      summary: Assign a promotion to a branch.
+      description: Creates a promotion reference with caller-owned retry identity and assigns it to the specified branch.
+      operationId: AssignBranch
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AssignParameters'
+            examples:
+              assignBranch:
+                summary: Assign a promotion reference
+                value:
+                  CorrelationId: cli-20260604T181500Z-0001
+                  Principal: user:alice
+                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
+                  OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
+                  RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+                  BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                  ReferenceId: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
+                  DirectoryVersionId: 33a4e36b-828f-4fae-9343-50b6560dc842
+                  Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
+                  Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
+                  Message: Assign release candidate.
       responses:
         '200':
           $ref: '#/components/responses/BranchCommandResponse'
@@ -598,6 +714,7 @@ paths:
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   BranchName: release-2026-06
                   ParentBranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                  ReferenceId: d94dd932-16b8-4f0b-8c2f-7e7f4fe23370
                   InitialPermissions:
                     - Commit
                     - Checkpoint
@@ -634,6 +751,7 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                  ReferenceId: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
                   DirectoryVersionId: 33a4e36b-828f-4fae-9343-50b6560dc842
                   Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
                   Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
@@ -668,6 +786,7 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                  ReferenceId: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
                   DirectoryVersionId: 33a4e36b-828f-4fae-9343-50b6560dc842
                   Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
                   Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
@@ -676,7 +795,7 @@ paths:
         '200':
           $ref: '#/components/responses/BranchCommandResponse'
         '400':
-          $ref: '#/components/responses/400'
+          $ref: '#/components/responses/MissingDirectoryVersions400'
         '500':
           $ref: '#/components/responses/500'
   /branch/checkpoint:
@@ -702,6 +821,7 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                  ReferenceId: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
                   DirectoryVersionId: 33a4e36b-828f-4fae-9343-50b6560dc842
                   Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
                   Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
@@ -710,7 +830,7 @@ paths:
         '200':
           $ref: '#/components/responses/BranchCommandResponse'
         '400':
-          $ref: '#/components/responses/400'
+          $ref: '#/components/responses/MissingDirectoryVersions400'
         '500':
           $ref: '#/components/responses/500'
   /branch/save:
@@ -736,6 +856,7 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                  ReferenceId: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
                   DirectoryVersionId: 33a4e36b-828f-4fae-9343-50b6560dc842
                   Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
                   Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
@@ -744,7 +865,7 @@ paths:
         '200':
           $ref: '#/components/responses/BranchCommandResponse'
         '400':
-          $ref: '#/components/responses/400'
+          $ref: '#/components/responses/MissingDirectoryVersions400'
         '500':
           $ref: '#/components/responses/500'
   /branch/tag:
@@ -770,6 +891,7 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                  ReferenceId: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
                   DirectoryVersionId: 33a4e36b-828f-4fae-9343-50b6560dc842
                   Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
                   Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
@@ -778,7 +900,42 @@ paths:
         '200':
           $ref: '#/components/responses/BranchCommandResponse'
         '400':
-          $ref: '#/components/responses/400'
+          $ref: '#/components/responses/MissingDirectoryVersions400'
+        '500':
+          $ref: '#/components/responses/500'
+  /branch/createExternal:
+    post:
+      tags:
+        - Branches
+      summary: Create an external Reference.
+      description: Creates an external Reference pointing to the supplied root directory version.
+      operationId: CreateExternalBranchReference
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateReferenceParameters'
+            examples:
+              createExternalBranchReference:
+                summary: Create an external Reference
+                value:
+                  CorrelationId: cli-20260604T181500Z-0001
+                  Principal: user:alice
+                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
+                  OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
+                  RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+                  BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                  ReferenceId: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
+                  DirectoryVersionId: 33a4e36b-828f-4fae-9343-50b6560dc842
+                  Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
+                  Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
+                  Message: Capture external system state.
+      responses:
+        '200':
+          $ref: '#/components/responses/BranchCommandResponse'
+        '400':
+          $ref: '#/components/responses/MissingDirectoryVersions400'
         '500':
           $ref: '#/components/responses/500'
   /branch/enablePromotion:
@@ -1016,7 +1173,7 @@ paths:
       tags:
         - Branches
       summary: Get a branch.
-      description: Gets the specified branch.
+      description: Gets the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read; use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
       operationId: GetBranch
       requestBody:
         required: true
@@ -1047,7 +1204,7 @@ paths:
       tags:
         - Branches
       summary: Get the parent branch.
-      description: Gets the parent branch of the specified branch.
+      description: Gets the parent branch of the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read.
       operationId: GetParentBranch
       requestBody:
         required: true
@@ -1078,7 +1235,7 @@ paths:
       tags:
         - Branches
       summary: Get a branch reference.
-      description: Gets the specified reference from the branch.
+      description: Gets the Reference selected by ReferenceId. Sha256Hash is accepted but not read; use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
       operationId: GetBranchReference
       requestBody:
         required: true
@@ -1101,6 +1258,105 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/ReferenceResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '500':
+          $ref: '#/components/responses/500'
+  /branch/getReferenceMaterializationBoundary:
+    post:
+      tags:
+        - Branches
+      summary: Resolve a Connect materialization boundary.
+      description: Resolves one branch root and the opaque server-ordered Reference event cursor represented by that root. The root is selected by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, Grace selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time. Sha256Hash is accepted but not read.
+      operationId: GetReferenceMaterializationBoundary
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GetReferenceMaterializationBoundaryParameters'
+            examples:
+              defaultBoundary:
+                summary: Resolve the branch default materialization root
+                value:
+                  CorrelationId: cli-20260604T181500Z-0001
+                  Principal: user:alice
+                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
+                  OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
+                  RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+                  BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                  IncludeDeleted: false
+      responses:
+        '200':
+          $ref: '#/components/responses/ReferenceMaterializationBoundaryResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '500':
+          $ref: '#/components/responses/500'
+  /branch/resolveReferenceEventBoundary:
+    post:
+      tags:
+        - Branches
+      summary: Resolve a Save, Commit, or Checkpoint Watch boundary or establish a baseline.
+      description: Returns an exact cursor only when the full local root tuple matches a Save, Commit, or Checkpoint for the same repository and branch. Branch bases, every other Reference kind, and unmatched roots return the cursor of the branch's newest Reference as their baseline without materializing history, even when the tuple matches.
+      operationId: ResolveReferenceEventBoundary
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResolveReferenceEventBoundaryParameters'
+            examples:
+              localRoot:
+                summary: Resolve one eligible materialized root or establish its baseline
+                value:
+                  CorrelationId: cli-20260604T181500Z-0001
+                  Principal: user:alice
+                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
+                  OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
+                  RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+                  BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                  IncludeDeleted: false
+                  DirectoryVersionId: 1686fe2c-954c-4f7d-b630-8db88ffc5982
+                  Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
+                  Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
+      responses:
+        '200':
+          $ref: '#/components/responses/ReferenceMaterializationBoundaryResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '500':
+          $ref: '#/components/responses/500'
+  /branch/replayReferenceEvents:
+    post:
+      tags:
+        - Branches
+      summary: Replay cursor-new Reference events.
+      description: Returns eligible Reference events after an opaque branch-scoped cursor and the exact scanned interval closure.
+      operationId: ReplayReferenceEvents
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReplayReferenceEventsParameters'
+            examples:
+              replay:
+                summary: Replay newer eligible Reference events
+                value:
+                  CorrelationId: cli-20260604T181500Z-0001
+                  Principal: user:alice
+                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
+                  OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
+                  RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+                  BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                  IncludeDeleted: false
+                  CursorRepositoryId: 46a7e2f4-58ad-43e8-883e-33c564b4a98b
+                  CursorBranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                  EventCursor: reference-v1:2026-12-07T12:00:00.123Z
+      responses:
+        '200':
+          $ref: '#/components/responses/ReferenceReplayResponse'
         '400':
           $ref: '#/components/responses/400'
         '500':
@@ -1297,6 +1553,151 @@ paths:
           $ref: '#/components/responses/400'
         '500':
           $ref: '#/components/responses/500'
+  /branch/getVersion:
+    post:
+      tags:
+        - Branches
+      summary: Get the directory version ids of a branch version.
+      description: Requires BranchId or BranchName. Selects a root directory version by SHA-256 and/or BLAKE3 hash prefix, then by ReferenceId, and otherwise uses the branch's latest Reference. Hash prefixes are matched against root directory versions in the selected branch's repository, not only the References on that branch. Returns the DirectoryVersionId of the root and every descendant directory version, or an empty list when nothing matches. A prefix that matches more than one root returns 400.
+      operationId: GetBranchVersion
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GetBranchVersionParameters'
+            examples:
+              latest:
+                summary: Use the branch's latest Reference
+                value:
+                  CorrelationId: cli-20260604T181500Z-0001
+                  Principal: user:alice
+                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
+                  OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
+                  RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+                  BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+              pairedHashPrefixes:
+                summary: Select a version by SHA-256 and BLAKE3 prefixes together
+                value:
+                  CorrelationId: cli-20260604T181500Z-0001
+                  Principal: user:alice
+                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
+                  OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
+                  RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+                  BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                  Sha256Hash: 805331a98813
+                  Blake3Hash: 9a35d91b2f63
+              blake3Hash:
+                summary: Select a version by BLAKE3 hash
+                value:
+                  CorrelationId: cli-20260604T181500Z-0001
+                  Principal: user:alice
+                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
+                  OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
+                  RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+                  BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                  Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
+              sha256Hash:
+                summary: Select a version by SHA-256 hash
+                value:
+                  CorrelationId: cli-20260604T181500Z-0001
+                  Principal: user:alice
+                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
+                  OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
+                  RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+                  BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                  Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
+      responses:
+        '200':
+          $ref: '#/components/responses/BranchVersionResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '500':
+          $ref: '#/components/responses/500'
+  /branch/listContents:
+    post:
+      tags:
+        - Branches
+      summary: List the directory versions of a branch version.
+      description: Requires BranchId or BranchName. Selects a root directory version by ReferenceId, then by SHA-256 and/or BLAKE3 hash prefix, and otherwise uses the branch's latest Reference. Hash prefixes are matched against root directory versions in the selected branch's repository, not only the References on that branch. Returns that root and every descendant directory version, or an empty list when nothing matches. A prefix that matches more than one root returns 400.
+      operationId: ListBranchContents
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ListContentsParameters'
+            examples:
+              pairedHashes:
+                summary: List a version selected by SHA-256 and BLAKE3 hashes
+                value:
+                  CorrelationId: cli-20260604T181500Z-0001
+                  Principal: user:alice
+                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
+                  OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
+                  RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+                  BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                  Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
+                  Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
+                  ForceRecompute: false
+              reference:
+                summary: List the version recorded by a Reference
+                value:
+                  CorrelationId: cli-20260604T181500Z-0001
+                  Principal: user:alice
+                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
+                  OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
+                  RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+                  BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                  ReferenceId: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
+      responses:
+        '200':
+          $ref: '#/components/responses/BranchContentsResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '500':
+          $ref: '#/components/responses/500'
+  /branch/getRecursiveSize:
+    post:
+      tags:
+        - Branches
+      summary: Get the recursive size of a branch version.
+      description: Requires BranchId or BranchName. Selects a directory version by ReferenceId, then by SHA-256 and/or BLAKE3 hash prefix, and otherwise uses the branch's latest Reference. Hash prefixes are matched against every directory version in the selected branch's repository, including non-root directory versions, not only the References on that branch. Returns the recursive size in bytes, or -1 when nothing matches. A prefix that matches more than one directory version returns 400.
+      operationId: GetBranchRecursiveSize
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GetBranchRecursiveSizeParameters'
+            examples:
+              blake3Hash:
+                summary: Size a version selected by BLAKE3 hash
+                value:
+                  CorrelationId: cli-20260604T181500Z-0001
+                  Principal: user:alice
+                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
+                  OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
+                  RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+                  BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                  Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
+              sha256Hash:
+                summary: Size a version selected by SHA-256 hash
+                value:
+                  CorrelationId: cli-20260604T181500Z-0001
+                  Principal: user:alice
+                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
+                  OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
+                  RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+                  BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                  Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
+      responses:
+        '200':
+          $ref: '#/components/responses/BranchRecursiveSizeResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '500':
+          $ref: '#/components/responses/500'
   /diff/populate:
     post:
       tags:
@@ -1427,6 +1828,63 @@ paths:
           $ref: '#/components/responses/400'
         '500':
           $ref: '#/components/responses/500'
+  /cache/artifact-grant-validation-key:
+    get:
+      tags:
+        - Cache
+      summary: Get the current Server process public key for local Cache grant validation.
+      operationId: GetCacheArtifactGrantValidationKey
+      security: []
+      responses:
+        '200':
+          $ref: '#/components/responses/CacheArtifactGrantValidationKeyResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '500':
+          $ref: '#/components/responses/500'
+  /cache/prepareDirectoryVersionZip:
+    post:
+      tags:
+        - Cache
+      summary: Prepare one Server-approved DirectoryVersion ZIP read and fill.
+      operationId: PrepareDirectoryVersionZip
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PrepareDirectoryVersionZipParameters'
+      responses:
+        '200':
+          $ref: '#/components/responses/DirectoryVersionZipPreparationResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '500':
+          $ref: '#/components/responses/500'
+  /cache/redeemDirectoryVersionZipFill:
+    post:
+      tags:
+        - Cache
+      summary: Redeem one permit and Cache process signature for a read-only ZIP source.
+      operationId: RedeemDirectoryVersionZipFill
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RedeemDirectoryVersionZipFillParameters'
+      responses:
+        '200':
+          $ref: '#/components/responses/DirectoryVersionZipFillSourceResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '500':
+          $ref: '#/components/responses/500'
   /directory/create:
     post:
       tags:
@@ -1498,7 +1956,7 @@ paths:
         '200':
           $ref: '#/components/responses/DirectoryVersionResponse'
         '400':
-          $ref: '#/components/responses/400'
+          $ref: '#/components/responses/MissingDirectoryVersions400'
         '500':
           $ref: '#/components/responses/500'
   /directory/getDirectoryVersionsRecursive:
@@ -1528,7 +1986,7 @@ paths:
         '200':
           $ref: '#/components/responses/DirectoryVersionListResponse'
         '400':
-          $ref: '#/components/responses/400'
+          $ref: '#/components/responses/MissingDirectoryVersions400'
         '500':
           $ref: '#/components/responses/500'
   /directory/getByDirectoryIds:
@@ -1568,7 +2026,7 @@ paths:
       tags:
         - Directories
       summary: Get a directory version by SHA-256 hash.
-      description: Gets a directory version DTO by SHA-256 hash.
+      description: Gets a complete current directory version DTO by SHA-256 hash; no match returns Grace's normal not-found error.
       operationId: GetDirectoryVersionBySha256Hash
       requestBody:
         required: true
@@ -1666,7 +2124,7 @@ paths:
         '200':
           $ref: '#/components/responses/DirectoryCommandResponse'
         '400':
-          $ref: '#/components/responses/400'
+          $ref: '#/components/responses/MissingDirectoryVersions400'
         '500':
           $ref: '#/components/responses/500'
   /organization/create:
@@ -3021,6 +3479,344 @@ paths:
           $ref: '#/components/responses/400'
         '500':
           $ref: '#/components/responses/500'
+  /libraries/catalog/get:
+    post:
+      tags:
+        - Libraries
+      summary: Get the persisted Library configuration.
+      operationId: GetLibraryCatalog
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GetLibraryCatalogParameters'
+      responses:
+        '200':
+          $ref: '#/components/responses/LibraryCatalogResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '500':
+          $ref: '#/components/responses/500'
+  /libraries/list:
+    post:
+      tags:
+        - Libraries
+      summary: List the sorted Libraries and their exact configuration version.
+      operationId: ListLibraries
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ListLibrariesParameters'
+      responses:
+        '200':
+          $ref: '#/components/responses/LibraryCatalogResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '500':
+          $ref: '#/components/responses/500'
+  /libraries/add:
+    post:
+      tags:
+        - Libraries
+      summary: Add one empty normalized Library under an exact configuration version.
+      operationId: AddLibrary
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddLibraryParameters'
+      responses:
+        '200':
+          $ref: '#/components/responses/LibraryCatalogChangeResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '409':
+          $ref: '#/components/responses/409'
+        '500':
+          $ref: '#/components/responses/500'
+  /libraries/remove:
+    post:
+      tags:
+        - Libraries
+      summary: Remove one empty normalized Library under an exact configuration version.
+      operationId: RemoveLibrary
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RemoveLibraryParameters'
+      responses:
+        '200':
+          $ref: '#/components/responses/LibraryCatalogChangeResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '409':
+          $ref: '#/components/responses/409'
+        '500':
+          $ref: '#/components/responses/500'
+  /libraries/bootstrap/start:
+    post:
+      tags:
+        - Libraries
+      summary: Start a bounded bootstrap from the current immutable baseline.
+      operationId: StartLibraryBootstrap
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StartLibraryBootstrapParameters'
+      responses:
+        '200':
+          $ref: '#/components/responses/LibraryBootstrapPageResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '500':
+          $ref: '#/components/responses/500'
+  /libraries/bootstrap/continue:
+    post:
+      tags:
+        - Libraries
+      summary: Continue one immutable bootstrap baseline page sequence.
+      operationId: ContinueLibraryBootstrap
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ContinueLibraryBootstrapParameters'
+      responses:
+        '200':
+          $ref: '#/components/responses/LibraryBootstrapPageResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+        '410':
+          $ref: '#/components/responses/410'
+        '500':
+          $ref: '#/components/responses/500'
+  /libraries/changes/get:
+    post:
+      tags:
+        - Libraries
+      summary: Read repository-ordered accepted Library changes after an opaque cursor.
+      operationId: GetLibraryChanges
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GetLibraryChangesParameters'
+      responses:
+        '200':
+          $ref: '#/components/responses/LibraryChangePageResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '500':
+          $ref: '#/components/responses/500'
+  /libraries/changes/submit:
+    post:
+      tags:
+        - Libraries
+      summary: Submit one exact idempotent Library namespace or content change.
+      operationId: SubmitLibraryChange
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubmitLibraryChangeParameters'
+      responses:
+        '200':
+          $ref: '#/components/responses/LibraryOperationReceiptResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '409':
+          $ref: '#/components/responses/409'
+        '410':
+          $ref: '#/components/responses/410'
+        '500':
+          $ref: '#/components/responses/500'
+  /libraries/content/prepare:
+    post:
+      tags:
+        - Libraries
+      summary: Prepare exact immutable bytes for a later Library change.
+      operationId: PrepareLibraryContent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PrepareLibraryContentParameters'
+      responses:
+        '200':
+          $ref: '#/components/responses/LibraryContentPreparationResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '409':
+          $ref: '#/components/responses/409'
+        '410':
+          $ref: '#/components/responses/PreparedContentExpired410'
+        '500':
+          $ref: '#/components/responses/500'
+  /libraries/content/read:
+    post:
+      tags:
+        - Libraries
+      summary: Prepare a signed read URL for an authorized retained content version until expiry.
+      operationId: PrepareLibraryContentRead
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PrepareLibraryContentReadParameters'
+      responses:
+        '200':
+          $ref: '#/components/responses/LibraryContentReadResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+        '500':
+          $ref: '#/components/responses/500'
+  /libraries/content/{readToken}:
+    get:
+      tags:
+        - Libraries
+      summary: Download authorized immutable content through a signed token until expiry.
+      operationId: DownloadLibraryContent
+      security: []
+      parameters:
+        - name: readToken
+          in: path
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 2048
+      responses:
+        '200':
+          description: Exact immutable bytes authorized by the signed token.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+        '410':
+          $ref: '#/components/responses/410'
+        '500':
+          $ref: '#/components/responses/500'
+  /libraries/status/get:
+    post:
+      tags:
+        - Libraries
+      summary: Get content-free Library repository status.
+      operationId: GetLibraryStatus
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GetLibraryStatusParameters'
+      responses:
+        '200':
+          $ref: '#/components/responses/LibraryStatusResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '500':
+          $ref: '#/components/responses/500'
+  /usage/storage:
+    get:
+      tags:
+        - Usage
+      operationId: GetStorageUsage
+      summary: Read the logical bytes Grace keeps for one repository, by content class.
+      description: Requires OwnerAdmin on the given owner, including system-role inheritance. Supply all three IDs; names are not accepted. Permission is checked on the OwnerId before anything is read, so a caller without it gets the same 403 for a repository that exists and one that does not. The answer states its coverage; while it is partial, classes Grace does not count yet have no number and there is no total. Readings are eventually consistent, not read-your-writes. A save returns before Grace counts its content. The content's retention is recorded in the background after the save's reference event is processed, so a read made right after a save can miss that save's bytes. A reading includes the changes the meter has been told about or finds in its partition query when the read starts. A change committed while the read is running can appear only on a later read. A recorded change can also be missing when its hint has not reached the meter yet or was lost, and Cosmos has not yet returned its counter to the query. Such a change appears on a later read, normally within seconds.
+      parameters:
+        - name: OwnerId
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: Non-empty owner GUID.
+        - name: OrganizationId
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: Non-empty organization GUID.
+        - name: RepositoryId
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: Non-empty repository GUID. A deleted repository still answers until Grace reclaims its content.
+      responses:
+        '200':
+          description: Retained logical bytes by content class, with coverage stated. Zero is a reading, not missing data.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RepositoryStorageUsageReturnValue'
+        '400':
+          $ref: '#/components/responses/400'
+        '401':
+          description: Authentication required before any input is read.
+        '403':
+          description: The caller lacks OwnerAdmin on the owner. Says nothing about whether the repository exists.
+        '404':
+          description: The repository does not exist, or it belongs to a different owner or organization.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraceError'
+        '500':
+          $ref: '#/components/responses/500'
+        '503':
+          description: The permission check or the storage read did not finish within the route's 30-second budget, or the storage meter could not be read. Retry the read.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraceError'
 components:
   schemas:
     ApprovalPolicyParameters:
@@ -3444,6 +4240,68 @@ components:
           nullable: true
         CreatedAt:
           $ref: '#/components/schemas/Instant'
+    DeleteWorkItemAttachmentParameters:
+      allOf:
+        - $ref: '#/components/schemas/WorkItemParameters'
+        - type: object
+          properties:
+            ArtifactId:
+              type: string
+              format: uuid
+            DeleteReason:
+              type: string
+              minLength: 1
+          required:
+            - ArtifactId
+            - DeleteReason
+    UndeleteWorkItemAttachmentParameters:
+      allOf:
+        - $ref: '#/components/schemas/WorkItemParameters'
+        - type: object
+          properties:
+            ArtifactId:
+              type: string
+              format: uuid
+          required:
+            - ArtifactId
+    SetWorkItemDescriptionParameters:
+      allOf:
+        - $ref: '#/components/schemas/WorkItemParameters'
+        - type: object
+          properties:
+            Text:
+              type: string
+              minLength: 1
+              description: The complete replacement description as UTF-8 text.
+          required:
+            - Text
+    ArtifactDeletionResult:
+      type: object
+      properties:
+        ArtifactId:
+          type: string
+          format: uuid
+        WorkItemId:
+          type: string
+          format: uuid
+        DeletionGeneration:
+          type: string
+          format: uuid
+        DeletedAt:
+          type: string
+          format: date-time
+        PhysicalDeletionAt:
+          type: string
+          format: date-time
+        DeleteReason:
+          type: string
+      required:
+        - ArtifactId
+        - WorkItemId
+        - DeletionGeneration
+        - DeletedAt
+        - PhysicalDeletionAt
+        - DeleteReason
     BranchParameters:
       description: Parameters shared by public endpoints in the /branch route family.
       type: object
@@ -3474,7 +4332,7 @@ components:
         RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
         BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
     BranchQueryParameters:
-      description: Parameters for branch query endpoints that can resolve a branch or reference by SHA-256 hash or reference id.
+      description: 'Branch selection plus the shared Sha256Hash and ReferenceId fields. Whether a route reads these fields depends on the route: ID-only routes such as /branch/get and /branch/getReference accept Sha256Hash but never use it to select anything. Version lookup by hash uses BranchHashQueryParameters.'
       allOf:
         - $ref: '#/components/schemas/BranchParameters'
         - type: object
@@ -3484,7 +4342,7 @@ components:
             ReferenceId:
               $ref: '#/components/schemas/ReferenceId'
     BranchHashQueryParameters:
-      description: Parameters for branch query endpoints that support SHA-256, BLAKE3, or reference id locators.
+      description: Version locators for the branch version lookup routes /branch/getVersion, /branch/listContents, and /branch/getRecursiveSize. The request must still select a branch with BranchId or BranchName. Sha256Hash and Blake3Hash are 2- to 64-character prefixes; send one or both. When both are sent, a version must match both prefixes, which disambiguates a short prefix. Hash prefixes are matched against the directory versions of the selected branch's whole repository, not only the References on that branch. ReferenceId selects one Reference by id. A prefix that matches more than one directory version returns 400.
       allOf:
         - $ref: '#/components/schemas/BranchQueryParameters'
         - type: object
@@ -3496,11 +4354,15 @@ components:
       allOf:
         - $ref: '#/components/schemas/BranchParameters'
         - type: object
+          required:
+            - ReferenceId
           properties:
             ParentBranchId:
               $ref: '#/components/schemas/BranchId'
             ParentBranchName:
               $ref: '#/components/schemas/BranchName'
+            ReferenceId:
+              $ref: '#/components/schemas/ReferenceId'
             InitialPermissions:
               type: array
               items:
@@ -3509,20 +4371,49 @@ components:
               $ref: '#/components/schemas/ResourceVisibility'
             Ownership:
               $ref: '#/components/schemas/ResourceOwnership'
+    AssignParameters:
+      description: Parameters for the /branch/assign endpoint.
+      allOf:
+        - $ref: '#/components/schemas/BranchParameters'
+        - type: object
+          required:
+            - ReferenceId
+          properties:
+            ReferenceId:
+              $ref: '#/components/schemas/ReferenceId'
+            DirectoryVersionId:
+              type: string
+              format: uuid
+              example: 33a4e36b-828f-4fae-9343-50b6560dc842
+            Sha256Hash:
+              $ref: '#/components/schemas/Sha256HashOptionalPrefix'
+            Blake3Hash:
+              $ref: '#/components/schemas/Blake3HashOptionalPrefix'
+            Message:
+              type: string
+              example: Assign release candidate.
     RebaseParameters:
       description: Parameters for the /branch/rebase endpoint.
       allOf:
         - $ref: '#/components/schemas/BranchParameters'
         - type: object
+          required:
+            - ReferenceId
           properties:
+            ReferenceId:
+              $ref: '#/components/schemas/ReferenceId'
             BasedOn:
               $ref: '#/components/schemas/ReferenceId'
     CreateReferenceParameters:
-      description: Parameters for /branch/promote, /branch/commit, /branch/checkpoint, /branch/save, and /branch/tag.
+      description: Parameters for /branch/promote, /branch/commit, /branch/checkpoint, /branch/save, /branch/tag, and /branch/createExternal.
       allOf:
         - $ref: '#/components/schemas/BranchParameters'
         - type: object
+          required:
+            - ReferenceId
           properties:
+            ReferenceId:
+              $ref: '#/components/schemas/ReferenceId'
             DirectoryVersionId:
               type: string
               format: uuid
@@ -3572,7 +4463,7 @@ components:
             NewParentBranchName:
               $ref: '#/components/schemas/BranchName'
     GetReferenceParameters:
-      description: Parameters for the /branch/getReference endpoint.
+      description: Parameters for the /branch/getReference endpoint, which selects one Reference by ReferenceId only. The inherited Sha256Hash field is accepted for client compatibility but is not read. To look up a version by SHA-256 or BLAKE3 hash, use /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize.
       allOf:
         - $ref: '#/components/schemas/BranchQueryParameters'
     GetDiffsForReferenceTypeParameters:
@@ -3603,27 +4494,43 @@ components:
               minimum: 1
               example: 50
     GetBranchParameters:
-      description: Parameters for the /branch/get endpoint.
+      description: Parameters for the /branch/get and /branch/getParentBranch endpoints, which select the branch by BranchId or BranchName only. The inherited Sha256Hash and ReferenceId fields and IncludeDeleted are accepted for client compatibility but are not read. To look up a version by SHA-256 or BLAKE3 hash, use /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize.
       allOf:
         - $ref: '#/components/schemas/BranchQueryParameters'
         - type: object
           properties:
             IncludeDeleted:
               type: boolean
+              description: Accepted for client compatibility; /branch/get and /branch/getParentBranch do not read it.
               example: false
     SwitchParameters:
-      description: Parameters for the /branch/switch endpoint.
+      description: Branch hash locator shape kept for client compatibility. Grace Server has no /branch/switch route, and no server route reads this schema.
       allOf:
         - $ref: '#/components/schemas/BranchHashQueryParameters'
     GetBranchVersionParameters:
-      description: Parameters for the /branch/getVersion endpoint.
+      description: Parameters for the /branch/getVersion endpoint. Uses the BranchHashQueryParameters locators to select a root directory version.
       allOf:
         - $ref: '#/components/schemas/BranchHashQueryParameters'
         - type: object
           properties:
             IncludeDeleted:
               type: boolean
+              description: Accepted for client compatibility; /branch/getVersion does not read it.
               example: false
+    ListContentsParameters:
+      description: Parameters for the /branch/listContents endpoint. Uses the BranchHashQueryParameters locators to select a root directory version and returns that directory version and all of its descendants.
+      allOf:
+        - $ref: '#/components/schemas/BranchHashQueryParameters'
+        - type: object
+          properties:
+            ForceRecompute:
+              type: boolean
+              description: When true, recomputes the recursive directory listing instead of using the cached listing.
+              example: false
+    GetBranchRecursiveSizeParameters:
+      description: Parameters for the /branch/getRecursiveSize endpoint. Uses the BranchHashQueryParameters locators; unlike the other lookup routes, a hash prefix here may match any directory version in the repository, not only a root directory version.
+      allOf:
+        - $ref: '#/components/schemas/BranchHashQueryParameters'
     DiffParameters:
       description: Parameters shared by public endpoints in the /diff route family.
       type: object
@@ -3688,6 +4595,140 @@ components:
               $ref: '#/components/schemas/Blake3HashPrefix'
             Blake3Hash2:
               $ref: '#/components/schemas/Blake3HashPrefix'
+    P256PublicJwk:
+      type: object
+      required:
+        - Kty
+        - Crv
+        - X
+        - 'Y'
+      properties:
+        Kty:
+          type: string
+          const: EC
+        Crv:
+          type: string
+          const: P-256
+        X:
+          type: string
+        'Y':
+          type: string
+    DirectoryVersionZipCacheArtifact:
+      type: object
+      required:
+        - RepositoryId
+        - DirectoryVersionId
+        - Blake3Hash
+      properties:
+        RepositoryId:
+          type: string
+          format: uuid
+        DirectoryVersionId:
+          type: string
+          format: uuid
+        Blake3Hash:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+    CacheArtifactGrantValidationKey:
+      type: object
+      required:
+        - Issuer
+        - Audience
+        - Algorithm
+        - KeyId
+        - PublicJwk
+      properties:
+        Issuer:
+          type: string
+          const: Grace.Server.CacheArtifactGrant.v1
+        Audience:
+          type: string
+          const: Grace.Cache.Artifact.v1
+        Algorithm:
+          type: string
+          const: ES256
+        KeyId:
+          type: string
+        PublicJwk:
+          $ref: '#/components/schemas/P256PublicJwk'
+    CacheArtifactGrantValidationKeyReturnValue:
+      description: Grace response envelope containing the current Server process validation key.
+      allOf:
+        - $ref: '#/components/schemas/GraceReturnValue'
+        - type: object
+          required:
+            - ReturnValue
+          properties:
+            ReturnValue:
+              $ref: '#/components/schemas/CacheArtifactGrantValidationKey'
+    PrepareDirectoryVersionZipParameters:
+      allOf:
+        - $ref: '#/components/schemas/CommonParameters'
+        - type: object
+          required:
+            - RepositoryId
+            - DirectoryVersionId
+            - CachePublicKey
+          properties:
+            RepositoryId:
+              type: string
+              format: uuid
+            DirectoryVersionId:
+              type: string
+              format: uuid
+            CachePublicKey:
+              $ref: '#/components/schemas/P256PublicJwk'
+    RedeemDirectoryVersionZipFillParameters:
+      allOf:
+        - $ref: '#/components/schemas/CommonParameters'
+        - type: object
+          required:
+            - Permit
+            - Signature
+          properties:
+            Permit:
+              type: string
+            Signature:
+              type: string
+    DirectoryVersionZipPreparation:
+      type: object
+      required:
+        - Artifact
+        - ArtifactGrant
+        - ArtifactGrantExpiresAt
+        - Permit
+        - PermitExpiresAt
+        - RedemptionBytes
+      properties:
+        Artifact:
+          $ref: '#/components/schemas/DirectoryVersionZipCacheArtifact'
+        ArtifactGrant:
+          type: string
+        ArtifactGrantExpiresAt:
+          type: string
+          format: date-time
+        Permit:
+          type: string
+        PermitExpiresAt:
+          type: string
+          format: date-time
+        RedemptionBytes:
+          type: string
+    DirectoryVersionZipFillSource:
+      type: object
+      required:
+        - Artifact
+        - SourceUri
+        - SourceExpiresAt
+      properties:
+        Artifact:
+          $ref: '#/components/schemas/DirectoryVersionZipCacheArtifact'
+        SourceUri:
+          type: string
+          format: uri
+        SourceExpiresAt:
+          type: string
+          format: date-time
     DirectoryParameters:
       description: Parameters shared by public endpoints in the /directory route family.
       type: object
@@ -3910,9 +4951,9 @@ components:
         DirectoryId:
           $ref: '#/components/schemas/DirectoryId'
         Sha256Hash:
-          $ref: '#/components/schemas/Sha256HashReferenceCompatibility'
+          $ref: '#/components/schemas/Sha256Hash'
         Blake3Hash:
-          $ref: '#/components/schemas/Blake3HashReferenceCompatibility'
+          $ref: '#/components/schemas/Blake3Hash'
         ReferenceType:
           $ref: '#/components/schemas/ReferenceType'
         ReferenceText:
@@ -3922,6 +4963,16 @@ components:
           nullable: true
         CreatedAt:
           $ref: '#/components/schemas/Instant'
+      required:
+        - Class
+        - ReferenceId
+        - BranchId
+        - DirectoryId
+        - Sha256Hash
+        - Blake3Hash
+        - ReferenceType
+        - ReferenceText
+        - CreatedAt
     RepositoryDto:
       description: (automatically generated)
       type: object
@@ -4692,6 +5743,682 @@ components:
     UploadSessionOperationId:
       description: Caller-supplied idempotency key for one upload-session operation.
       type: string
+    LibraryItemId:
+      type: string
+      format: uuid
+    LibraryOperationId:
+      type: string
+      format: uuid
+    LibraryCatalogVersion:
+      type: string
+      format: uuid
+    LibraryNamespaceVersion:
+      type: string
+      format: uuid
+    LibraryContentVersionId:
+      type: string
+      format: uuid
+    LibraryBootstrapId:
+      type: string
+      format: uuid
+    LibraryCursor:
+      type: string
+      minLength: 1
+      maxLength: 2048
+      description: Opaque repository cursor. Clients must not parse or compare its contents.
+    LibraryPageToken:
+      type: string
+      minLength: 1
+      maxLength: 2048
+      description: Opaque token for continuing one immutable bootstrap page sequence.
+    LibraryItemKind:
+      type: string
+      enum:
+        - file
+        - directory
+    LibraryChangeKind:
+      type: string
+      enum:
+        - createFile
+        - createDirectory
+        - updateContent
+        - rename
+        - move
+        - delete
+    LibraryOutcomeKind:
+      type: string
+      enum:
+        - accepted
+        - rejected
+        - conflictCopy
+        - stalePolicy
+    LibraryRejectionReason:
+      type: string
+      enum:
+        - namespaceChanged
+        - contentChanged
+        - slotOccupied
+        - itemMissing
+        - itemTombstoned
+        - directoryNotEmpty
+        - kindMismatch
+        - preparedContentExpired
+        - operationIdentityMismatch
+        - pathTooLong
+    LibraryCatalogRejectionReason:
+      type: string
+      enum:
+        - slotOccupied
+        - outgoingSystemNotEmpty
+        - libraryOverlap
+        - libraryLimitExceeded
+        - unsupportedPath
+    LibraryParentDto:
+      description: Repository-owned root or directory parent identity.
+      type: object
+      properties:
+        Kind:
+          type: string
+          enum:
+            - root
+            - item
+        LibraryPath:
+          type: string
+          nullable: true
+        ItemId:
+          allOf:
+            - $ref: '#/components/schemas/LibraryItemId'
+          nullable: true
+      required:
+        - Kind
+        - LibraryPath
+        - ItemId
+    LibraryNamespaceDto:
+      type: object
+      properties:
+        Parent:
+          $ref: '#/components/schemas/LibraryParentDto'
+        Name:
+          type: string
+        NamespaceVersion:
+          $ref: '#/components/schemas/LibraryNamespaceVersion'
+      required:
+        - Parent
+        - Name
+        - NamespaceVersion
+    LibraryContentVersionDto:
+      type: object
+      properties:
+        ContentVersionId:
+          $ref: '#/components/schemas/LibraryContentVersionId'
+        Blake3Hash:
+          $ref: '#/components/schemas/Blake3Hash'
+        Sha256Hash:
+          $ref: '#/components/schemas/Sha256Hash'
+        Size:
+          type: integer
+          format: int64
+          minimum: 0
+        CreatedAt:
+          $ref: '#/components/schemas/Instant'
+      required:
+        - ContentVersionId
+        - Blake3Hash
+        - Sha256Hash
+        - Size
+        - CreatedAt
+    LibraryTombstoneDto:
+      type: object
+      properties:
+        DeletedAt:
+          $ref: '#/components/schemas/Instant'
+        DeletedBy:
+          type: string
+        DeleteCursor:
+          $ref: '#/components/schemas/LibraryCursor'
+        LastNamespace:
+          $ref: '#/components/schemas/LibraryNamespaceDto'
+        LastContentVersionId:
+          allOf:
+            - $ref: '#/components/schemas/LibraryContentVersionId'
+          nullable: true
+      required:
+        - DeletedAt
+        - DeletedBy
+        - DeleteCursor
+        - LastNamespace
+        - LastContentVersionId
+    LibraryConflictProvenanceDto:
+      type: object
+      properties:
+        OriginalItemId:
+          $ref: '#/components/schemas/LibraryItemId'
+        BaseContentVersionId:
+          allOf:
+            - $ref: '#/components/schemas/LibraryContentVersionId'
+          nullable: true
+        BaseContentRevision:
+          allOf:
+            - $ref: '#/components/schemas/LibraryCursor'
+          nullable: true
+      required:
+        - OriginalItemId
+        - BaseContentVersionId
+        - BaseContentRevision
+    LibraryItemDto:
+      type: object
+      properties:
+        ItemId:
+          $ref: '#/components/schemas/LibraryItemId'
+        ItemKind:
+          $ref: '#/components/schemas/LibraryItemKind'
+        LastChangeCursor:
+          $ref: '#/components/schemas/LibraryCursor'
+        Namespace:
+          allOf:
+            - $ref: '#/components/schemas/LibraryNamespaceDto'
+          nullable: true
+        Content:
+          allOf:
+            - $ref: '#/components/schemas/LibraryContentVersionDto'
+          nullable: true
+        ContentRevision:
+          allOf:
+            - $ref: '#/components/schemas/LibraryCursor'
+          nullable: true
+        Tombstone:
+          allOf:
+            - $ref: '#/components/schemas/LibraryTombstoneDto'
+          nullable: true
+      required:
+        - ItemId
+        - ItemKind
+        - LastChangeCursor
+        - Namespace
+        - Content
+        - ContentRevision
+        - Tombstone
+    LibraryCatalogDto:
+      type: object
+      properties:
+        RepositoryId:
+          $ref: '#/components/schemas/RepositoryId'
+        Version:
+          $ref: '#/components/schemas/LibraryCatalogVersion'
+        Libraries:
+          type: array
+          maxItems: 128
+          items:
+            type: string
+        CreatedAt:
+          $ref: '#/components/schemas/Instant'
+        CreatedBy:
+          type: string
+        PreviousVersion:
+          allOf:
+            - $ref: '#/components/schemas/LibraryCatalogVersion'
+          nullable: true
+      required:
+        - RepositoryId
+        - Version
+        - Libraries
+        - CreatedAt
+        - CreatedBy
+        - PreviousVersion
+    LibraryNamespacePreconditionDto:
+      type: object
+      properties:
+        ItemId:
+          $ref: '#/components/schemas/LibraryItemId'
+        ExpectedNamespaceVersion:
+          $ref: '#/components/schemas/LibraryNamespaceVersion'
+      required:
+        - ItemId
+        - ExpectedNamespaceVersion
+    LibraryContentPreconditionDto:
+      type: object
+      properties:
+        ItemId:
+          $ref: '#/components/schemas/LibraryItemId'
+        ExpectedContentVersionId:
+          $ref: '#/components/schemas/LibraryContentVersionId'
+        ExpectedContentRevision:
+          $ref: '#/components/schemas/LibraryCursor'
+      required:
+        - ItemId
+        - ExpectedContentVersionId
+        - ExpectedContentRevision
+    LibraryChangeDto:
+      type: object
+      properties:
+        OperationId:
+          $ref: '#/components/schemas/LibraryOperationId'
+        ChangeKind:
+          $ref: '#/components/schemas/LibraryChangeKind'
+        AcceptedAt:
+          $ref: '#/components/schemas/Instant'
+        AcceptedBy:
+          type: string
+        LibraryCatalogVersion:
+          $ref: '#/components/schemas/LibraryCatalogVersion'
+        Item:
+          $ref: '#/components/schemas/LibraryItemDto'
+        Conflict:
+          allOf:
+            - $ref: '#/components/schemas/LibraryConflictProvenanceDto'
+          nullable: true
+      required:
+        - OperationId
+        - ChangeKind
+        - AcceptedAt
+        - AcceptedBy
+        - LibraryCatalogVersion
+        - Item
+        - Conflict
+    LibraryOperationReceiptDto:
+      type: object
+      properties:
+        OperationId:
+          $ref: '#/components/schemas/LibraryOperationId'
+        RequestHash:
+          type: string
+        Outcome:
+          $ref: '#/components/schemas/LibraryOutcomeKind'
+        Change:
+          allOf:
+            - $ref: '#/components/schemas/LibraryChangeDto'
+          nullable: true
+        ReasonCode:
+          type: string
+          nullable: true
+        CurrentLibraryCatalog:
+          allOf:
+            - $ref: '#/components/schemas/LibraryCatalogDto'
+          nullable: true
+      required:
+        - OperationId
+        - RequestHash
+        - Outcome
+        - Change
+        - ReasonCode
+        - CurrentLibraryCatalog
+    LibraryCatalogChangeResultDto:
+      type: object
+      properties:
+        OperationId:
+          $ref: '#/components/schemas/LibraryOperationId'
+        Outcome:
+          $ref: '#/components/schemas/LibraryOutcomeKind'
+        LibraryCatalog:
+          $ref: '#/components/schemas/LibraryCatalogDto'
+        ReasonCode:
+          type: string
+          nullable: true
+        RecordedAt:
+          $ref: '#/components/schemas/Instant'
+      required:
+        - OperationId
+        - Outcome
+        - LibraryCatalog
+        - ReasonCode
+        - RecordedAt
+    LibraryBootstrapPageDto:
+      type: object
+      properties:
+        BootstrapId:
+          $ref: '#/components/schemas/LibraryBootstrapId'
+        BoundaryCursor:
+          $ref: '#/components/schemas/LibraryCursor'
+        LibraryCatalog:
+          $ref: '#/components/schemas/LibraryCatalogDto'
+        Items:
+          type: array
+          items:
+            $ref: '#/components/schemas/LibraryItemDto'
+        NextPageToken:
+          allOf:
+            - $ref: '#/components/schemas/LibraryPageToken'
+          nullable: true
+      required:
+        - BootstrapId
+        - BoundaryCursor
+        - LibraryCatalog
+        - Items
+        - NextPageToken
+    LibraryChangePageDto:
+      type: object
+      description: Accepted changes after the request's cursor, in journal order. Request the next page with LastCursor.
+      properties:
+        Changes:
+          type: array
+          items:
+            $ref: '#/components/schemas/LibraryChangeDto'
+        LastCursor:
+          $ref: '#/components/schemas/LibraryCursor'
+        HasMore:
+          type: boolean
+      required:
+        - Changes
+        - LastCursor
+        - HasMore
+    LibraryContentPreparationDto:
+      type: object
+      properties:
+        UploadSessionId:
+          type: string
+          format: uuid
+        Blake3Hash:
+          $ref: '#/components/schemas/Blake3Hash'
+        Sha256Hash:
+          $ref: '#/components/schemas/Sha256Hash'
+        Size:
+          type: integer
+          format: int64
+          minimum: 1
+        AuthorizedScope:
+          type: string
+        StoragePoolId:
+          type: string
+      required:
+        - UploadSessionId
+        - Blake3Hash
+        - Sha256Hash
+        - Size
+        - AuthorizedScope
+        - StoragePoolId
+    LibraryContentReadDto:
+      type: object
+      properties:
+        DownloadPath:
+          type: string
+        Content:
+          $ref: '#/components/schemas/LibraryContentVersionDto'
+        ExpiresAt:
+          $ref: '#/components/schemas/Instant'
+      required:
+        - DownloadPath
+        - Content
+        - ExpiresAt
+    LibraryRepositoryStatusDto:
+      type: object
+      properties:
+        State:
+          type: string
+        RepositoryId:
+          $ref: '#/components/schemas/RepositoryId'
+        LibraryCatalogVersion:
+          $ref: '#/components/schemas/LibraryCatalogVersion'
+        PendingOperationCount:
+          type: integer
+          format: int32
+          minimum: 0
+        LastCompletedAt:
+          allOf:
+            - $ref: '#/components/schemas/Instant'
+          nullable: true
+      required:
+        - State
+        - RepositoryId
+        - LibraryCatalogVersion
+        - PendingOperationCount
+        - LastCompletedAt
+    LibraryContentAvailable:
+      type: object
+      description: Content-free best-effort wake. Authorized clients pull durable changes after receipt.
+      properties:
+        EventName:
+          type: string
+          const: LibraryContentAvailable.v1
+        RepositoryId:
+          $ref: '#/components/schemas/RepositoryId'
+        AvailableAfterCursor:
+          $ref: '#/components/schemas/LibraryCursor'
+        LibraryCatalogVersion:
+          $ref: '#/components/schemas/LibraryCatalogVersion'
+        OccurredAt:
+          $ref: '#/components/schemas/Instant'
+        CorrelationId:
+          $ref: '#/components/schemas/CorrelationId'
+      required:
+        - EventName
+        - RepositoryId
+        - AvailableAfterCursor
+        - LibraryCatalogVersion
+        - OccurredAt
+        - CorrelationId
+    LibraryParameters:
+      description: Repository locator shared by every remote library request.
+      allOf:
+        - $ref: '#/components/schemas/RepositoryParameters'
+    GetLibraryCatalogParameters:
+      allOf:
+        - $ref: '#/components/schemas/LibraryParameters'
+    ListLibrariesParameters:
+      allOf:
+        - $ref: '#/components/schemas/LibraryParameters'
+    AddLibraryParameters:
+      allOf:
+        - $ref: '#/components/schemas/LibraryParameters'
+        - type: object
+          properties:
+            ExpectedVersion:
+              $ref: '#/components/schemas/LibraryCatalogVersion'
+            LibraryPath:
+              type: string
+            OperationId:
+              $ref: '#/components/schemas/LibraryOperationId'
+          required:
+            - ExpectedVersion
+            - LibraryPath
+            - OperationId
+    RemoveLibraryParameters:
+      allOf:
+        - $ref: '#/components/schemas/LibraryParameters'
+        - type: object
+          properties:
+            ExpectedVersion:
+              $ref: '#/components/schemas/LibraryCatalogVersion'
+            LibraryPath:
+              type: string
+            OperationId:
+              $ref: '#/components/schemas/LibraryOperationId'
+          required:
+            - ExpectedVersion
+            - LibraryPath
+            - OperationId
+    StartLibraryBootstrapParameters:
+      allOf:
+        - $ref: '#/components/schemas/LibraryParameters'
+        - type: object
+          properties:
+            PageSize:
+              type: integer
+              format: int32
+              minimum: 1
+              maximum: 2000
+          required:
+            - PageSize
+    ContinueLibraryBootstrapParameters:
+      allOf:
+        - $ref: '#/components/schemas/LibraryParameters'
+        - type: object
+          properties:
+            BootstrapId:
+              $ref: '#/components/schemas/LibraryBootstrapId'
+            PageToken:
+              $ref: '#/components/schemas/LibraryPageToken'
+            PageSize:
+              type: integer
+              format: int32
+              minimum: 1
+              maximum: 2000
+          required:
+            - BootstrapId
+            - PageToken
+            - PageSize
+    GetLibraryChangesParameters:
+      allOf:
+        - $ref: '#/components/schemas/LibraryParameters'
+        - type: object
+          properties:
+            AfterCursor:
+              $ref: '#/components/schemas/LibraryCursor'
+            PageSize:
+              type: integer
+              format: int32
+              minimum: 1
+              maximum: 2000
+          required:
+            - AfterCursor
+            - PageSize
+    SubmitLibraryChangeParameters:
+      allOf:
+        - $ref: '#/components/schemas/LibraryParameters'
+        - type: object
+          properties:
+            OperationId:
+              $ref: '#/components/schemas/LibraryOperationId'
+            ChangeKind:
+              $ref: '#/components/schemas/LibraryChangeKind'
+            ItemKind:
+              $ref: '#/components/schemas/LibraryItemKind'
+            ItemId:
+              allOf:
+                - $ref: '#/components/schemas/LibraryItemId'
+              nullable: true
+            NamespacePrecondition:
+              allOf:
+                - $ref: '#/components/schemas/LibraryNamespacePreconditionDto'
+              nullable: true
+            ContentPrecondition:
+              allOf:
+                - $ref: '#/components/schemas/LibraryContentPreconditionDto'
+              nullable: true
+            DestinationParent:
+              allOf:
+                - $ref: '#/components/schemas/LibraryParentDto'
+              nullable: true
+            DestinationName:
+              type: string
+              nullable: true
+            UploadSessionId:
+              type: string
+              format: uuid
+              nullable: true
+          required:
+            - OperationId
+            - ChangeKind
+            - ItemKind
+    PrepareLibraryContentParameters:
+      allOf:
+        - $ref: '#/components/schemas/LibraryParameters'
+        - type: object
+          properties:
+            OperationId:
+              $ref: '#/components/schemas/LibraryOperationId'
+            Blake3Hash:
+              $ref: '#/components/schemas/Blake3Hash'
+            Sha256Hash:
+              $ref: '#/components/schemas/Sha256Hash'
+            Size:
+              type: integer
+              format: int64
+              minimum: 1
+          required:
+            - OperationId
+            - Blake3Hash
+            - Sha256Hash
+            - Size
+    PrepareLibraryContentReadParameters:
+      allOf:
+        - $ref: '#/components/schemas/LibraryParameters'
+        - type: object
+          properties:
+            ItemId:
+              $ref: '#/components/schemas/LibraryItemId'
+            ContentVersionId:
+              $ref: '#/components/schemas/LibraryContentVersionId'
+            ContentRevision:
+              $ref: '#/components/schemas/LibraryCursor'
+          required:
+            - ItemId
+            - ContentVersionId
+            - ContentRevision
+    GetLibraryStatusParameters:
+      allOf:
+        - $ref: '#/components/schemas/LibraryParameters'
+    LibraryReturnValueBase:
+      type: object
+      properties:
+        EventTime:
+          $ref: '#/components/schemas/Instant'
+        CorrelationId:
+          $ref: '#/components/schemas/CorrelationId'
+        Properties:
+          type: object
+          additionalProperties:
+            type: string
+      required:
+        - ReturnValue
+        - EventTime
+        - CorrelationId
+        - Properties
+    LibraryCatalogReturnValue:
+      allOf:
+        - $ref: '#/components/schemas/LibraryReturnValueBase'
+        - type: object
+          properties:
+            ReturnValue:
+              $ref: '#/components/schemas/LibraryCatalogDto'
+    LibraryCatalogChangeReturnValue:
+      allOf:
+        - $ref: '#/components/schemas/LibraryReturnValueBase'
+        - type: object
+          properties:
+            ReturnValue:
+              $ref: '#/components/schemas/LibraryCatalogChangeResultDto'
+    LibraryBootstrapPageReturnValue:
+      allOf:
+        - $ref: '#/components/schemas/LibraryReturnValueBase'
+        - type: object
+          properties:
+            ReturnValue:
+              $ref: '#/components/schemas/LibraryBootstrapPageDto'
+    LibraryChangePageReturnValue:
+      allOf:
+        - $ref: '#/components/schemas/LibraryReturnValueBase'
+        - type: object
+          properties:
+            ReturnValue:
+              $ref: '#/components/schemas/LibraryChangePageDto'
+    LibraryOperationReceiptReturnValue:
+      allOf:
+        - $ref: '#/components/schemas/LibraryReturnValueBase'
+        - type: object
+          properties:
+            ReturnValue:
+              $ref: '#/components/schemas/LibraryOperationReceiptDto'
+    LibraryContentPreparationReturnValue:
+      allOf:
+        - $ref: '#/components/schemas/LibraryReturnValueBase'
+        - type: object
+          properties:
+            ReturnValue:
+              $ref: '#/components/schemas/LibraryContentPreparationDto'
+    LibraryContentReadReturnValue:
+      allOf:
+        - $ref: '#/components/schemas/LibraryReturnValueBase'
+        - type: object
+          properties:
+            ReturnValue:
+              $ref: '#/components/schemas/LibraryContentReadDto'
+    LibraryStatusReturnValue:
+      allOf:
+        - $ref: '#/components/schemas/LibraryReturnValueBase'
+        - type: object
+          properties:
+            ReturnValue:
+              $ref: '#/components/schemas/LibraryRepositoryStatusDto'
     Instant:
       type: string
       format: date-time
@@ -4838,7 +6565,7 @@ components:
         Sha256Hash:
           $ref: '#/components/schemas/Sha256Hash'
         Blake3Hash:
-          $ref: '#/components/schemas/Blake3HashCompatibility'
+          $ref: '#/components/schemas/Blake3Hash'
         IsBinary:
           type: boolean
         Size:
@@ -4851,6 +6578,16 @@ components:
           type: string
         ContentReference:
           $ref: '#/components/schemas/FileContentReference'
+      required:
+        - Class
+        - RelativePath
+        - Sha256Hash
+        - Blake3Hash
+        - IsBinary
+        - Size
+        - CreatedAt
+        - BlobUri
+        - ContentReference
       example:
         Class: FileVersion
         RelativePath: src/App.fs
@@ -4882,7 +6619,7 @@ components:
         Sha256Hash:
           $ref: '#/components/schemas/Sha256Hash'
         Blake3Hash:
-          $ref: '#/components/schemas/Blake3HashCompatibility'
+          $ref: '#/components/schemas/Blake3Hash'
         Directories:
           type: array
           items:
@@ -4902,6 +6639,20 @@ components:
           format: date-time
         HashesValidated:
           type: boolean
+      required:
+        - Class
+        - DirectoryVersionId
+        - OwnerId
+        - OrganizationId
+        - RepositoryId
+        - RelativePath
+        - Sha256Hash
+        - Blake3Hash
+        - Directories
+        - Files
+        - Size
+        - CreatedAt
+        - HashesValidated
       example:
         Class: DirectoryVersion
         DirectoryVersionId: 33a4e36b-828f-4fae-9343-50b6560dc842
@@ -4976,10 +6727,60 @@ components:
         CorrelationId: cli-20260604T181500Z-0001
         Properties:
           Path: /owner/get
+    MissingDirectoryVersionsError:
+      description: Grace domain error envelope for an operation that found DirectoryVersions the server does not have, or has condemned. Properties.MissingDirectoryVersionIds lists them, so a client can rebuild them from its working copy with fresh ids and retry once. Other failures of these operations use the same envelope without that property.
+      type: object
+      properties:
+        Exception:
+          type: object
+          description: Exception details the server caught, with an empty Message and StackTrace when it caught none.
+          properties:
+            Message:
+              type: string
+            StackTrace:
+              type: string
+            InnerException:
+              type:
+                - object
+                - 'null'
+              description: The inner exception, in this same shape, or null.
+        Error:
+          type: string
+          example: DirectoryVersion 'src' references missing child DirectoryVersionIds '7d1c2f4e-3b8a-4c5d-9e6f-0a1b2c3d4e5f'.
+        EventTime:
+          type: string
+          format: date-time
+          example: '2026-06-04T18:15:00Z'
+        CorrelationId:
+          type: string
+          example: cli-20260604T181500Z-0001
+        Properties:
+          type: object
+          properties:
+            MissingDirectoryVersionIds:
+              type: array
+              description: DirectoryVersions the server does not have or has condemned. Present only on that failure.
+              items:
+                type: string
+                format: uuid
+          additionalProperties:
+            type: string
+      required:
+        - Error
+        - EventTime
+        - CorrelationId
+        - Properties
+      example:
+        Error: DirectoryVersion 'src' references missing child DirectoryVersionIds '7d1c2f4e-3b8a-4c5d-9e6f-0a1b2c3d4e5f'.
+        EventTime: '2026-06-04T18:15:00Z'
+        CorrelationId: cli-20260604T181500Z-0001
+        Properties:
+          MissingDirectoryVersionIds:
+            - 7d1c2f4e-3b8a-4c5d-9e6f-0a1b2c3d4e5f
     GraceResult:
       oneOf:
-        - - $ref: '#/components/schemas/GraceReturnValue'
-        - - $ref: '#/components/schemas/GraceError'
+        - $ref: '#/components/schemas/GraceReturnValue'
+        - $ref: '#/components/schemas/GraceError'
     FileSystemEntryType:
       type: string
       enum:
@@ -4995,11 +6796,11 @@ components:
       type: object
       properties:
         DifferenceType:
-          $ref: null
+          $ref: '#/components/schemas/DifferenceType'
         FileSystemEntryType:
-          $ref: null
+          $ref: '#/components/schemas/FileSystemEntryType'
         RelativePath:
-          $ref: null
+          $ref: '#/components/schemas/RelativePath'
       required:
         - DifferenceType
         - FileSystemEntryType
@@ -5008,15 +6809,15 @@ components:
       type: object
       properties:
         RelativePath:
-          $ref: null
+          $ref: '#/components/schemas/RelativePath'
         FileSha1:
-          $ref: null
+          $ref: '#/components/schemas/Sha256Hash'
         CreatedAt1:
-          $ref: null
+          $ref: '#/components/schemas/Instant'
         FileSha2:
-          $ref: null
+          $ref: '#/components/schemas/Sha256Hash'
         CreatedAt2:
-          $ref: null
+          $ref: '#/components/schemas/Instant'
         IsBinary:
           type: boolean
         InlineDiff:
@@ -5024,19 +6825,19 @@ components:
           items:
             type: array
             items:
-              $ref: null
+              $ref: '#/components/schemas/DiffPiece'
         SideBySideOld:
           type: array
           items:
             type: array
             items:
-              $ref: null
+              $ref: '#/components/schemas/DiffPiece'
         SideBySideNew:
           type: array
           items:
             type: array
             items:
-              $ref: null
+              $ref: '#/components/schemas/DiffPiece'
       required:
         - RelativePath
         - FileSha1
@@ -5056,11 +6857,11 @@ components:
         SubPieces:
           type: array
           items:
-            $ref: null
+            $ref: '#/components/schemas/DiffPiece'
         Text:
           type: string
         Type:
-          $ref: null
+          $ref: '#/components/schemas/ChangeType'
       required:
         - Text
         - Type
@@ -5217,6 +7018,34 @@ components:
         - RetryScheduled
         - Failed
         - DeadLettered
+    WorkItemParameters:
+      allOf:
+        - $ref: '#/components/schemas/CommonParameters'
+        - type: object
+          properties:
+            OwnerId:
+              type: string
+              format: uuid
+            OwnerName:
+              type: string
+            OrganizationId:
+              type: string
+              format: uuid
+            OrganizationName:
+              type: string
+            RepositoryId:
+              type: string
+              format: uuid
+            RepositoryName:
+              type: string
+            WorkItemId:
+              type: string
+              description: Work-item GUID or positive repository-scoped number.
+          required:
+            - WorkItemId
+    ClearWorkItemDescriptionParameters:
+      allOf:
+        - $ref: '#/components/schemas/WorkItemParameters'
     ResourceVisibility:
       type: string
       description: Branch, reference, and promotion-set audience values implemented by Grace.
@@ -5506,16 +7335,6 @@ components:
         CorrelationId: cli-20260604T181500Z-0001
         Properties:
           Path: /branch/annotate
-    Sha256HashReferenceCompatibility:
-      type: string
-      description: Empty value or lowercase 64-character SHA-256 hash for legacy or default reference DTOs.
-      pattern: ^$|^[a-f0-9]{64}$
-      example: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
-    Blake3HashReferenceCompatibility:
-      type: string
-      description: Empty value or lowercase 64-character BLAKE3 hash for legacy reference DTOs.
-      pattern: ^$|^[a-f0-9]{64}$
-      example: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
     ReferenceApiDto:
       description: Public reference DTO returned through branch reference endpoints.
       type: object
@@ -5539,9 +7358,9 @@ components:
           description: DirectoryVersionId represented by the current server DTO field name.
           example: 33a4e36b-828f-4fae-9343-50b6560dc842
         Sha256Hash:
-          $ref: '#/components/schemas/Sha256HashReferenceCompatibility'
+          $ref: '#/components/schemas/Sha256Hash'
         Blake3Hash:
-          $ref: '#/components/schemas/Blake3HashReferenceCompatibility'
+          $ref: '#/components/schemas/Blake3Hash'
         ReferenceType:
           $ref: '#/components/schemas/ReferenceType'
         ReferenceText:
@@ -5560,6 +7379,157 @@ components:
           nullable: true
         DeleteReason:
           type: string
+      required:
+        - Class
+        - ReferenceId
+        - OwnerId
+        - OrganizationId
+        - RepositoryId
+        - BranchId
+        - DirectoryId
+        - Sha256Hash
+        - Blake3Hash
+        - ReferenceType
+        - ReferenceText
+        - Links
+        - CreatedAt
+        - DeleteReason
+      example:
+        Class: ReferenceDto
+        ReferenceId: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
+        OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
+        OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
+        RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+        BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+        DirectoryId: 33a4e36b-828f-4fae-9343-50b6560dc842
+        Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
+        Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
+        ReferenceType: Save
+        ReferenceText: Current branch reference
+        Links: []
+        CreatedAt: '2026-06-04T18:15:00Z'
+        DeleteReason: ''
+    ReferenceDefaultSentinel:
+      description: Canonical ReferenceDto.Default value used only when a type-specific latest Reference does not yet exist.
+      type: object
+      additionalProperties: false
+      properties:
+        Class:
+          type: string
+          enum:
+            - ReferenceDto
+        ReferenceId:
+          type: string
+          format: uuid
+          enum:
+            - 00000000-0000-0000-0000-000000000000
+        OwnerId:
+          type: string
+          format: uuid
+          enum:
+            - 00000000-0000-0000-0000-000000000000
+        OrganizationId:
+          type: string
+          format: uuid
+          enum:
+            - 00000000-0000-0000-0000-000000000000
+        RepositoryId:
+          type: string
+          format: uuid
+          enum:
+            - 00000000-0000-0000-0000-000000000000
+        BranchId:
+          type: string
+          format: uuid
+          enum:
+            - 00000000-0000-0000-0000-000000000000
+        DirectoryId:
+          type: string
+          format: uuid
+          enum:
+            - 00000000-0000-0000-0000-000000000000
+        Sha256Hash:
+          type: string
+          enum:
+            - ''
+        Blake3Hash:
+          type: string
+          enum:
+            - ''
+        ReferenceType:
+          type: string
+          enum:
+            - Save
+        ReferenceText:
+          type: string
+          enum:
+            - ''
+        Links:
+          type: array
+          maxItems: 0
+          items:
+            type: string
+        CreatedBy:
+          description: Null-only audit value from ReferenceDto.Default; non-null strings cannot match the empty-string pattern and minimum length together.
+          type: string
+          nullable: true
+          minLength: 1
+          pattern: ^$
+        CreatedAt:
+          type: string
+          enum:
+            - '2000-01-01T00:00:00Z'
+        UpdatedAt:
+          description: Null-only audit value from ReferenceDto.Default; non-null strings cannot match the empty-string pattern and minimum length together.
+          type: string
+          nullable: true
+          minLength: 1
+          pattern: ^$
+        DeletedAt:
+          description: Null-only audit value from ReferenceDto.Default; non-null strings cannot match the empty-string pattern and minimum length together.
+          type: string
+          nullable: true
+          minLength: 1
+          pattern: ^$
+        DeleteReason:
+          type: string
+          enum:
+            - ''
+      required:
+        - Class
+        - ReferenceId
+        - OwnerId
+        - OrganizationId
+        - RepositoryId
+        - BranchId
+        - DirectoryId
+        - Sha256Hash
+        - Blake3Hash
+        - ReferenceType
+        - ReferenceText
+        - Links
+        - CreatedAt
+        - DeleteReason
+      example:
+        Class: ReferenceDto
+        ReferenceId: 00000000-0000-0000-0000-000000000000
+        OwnerId: 00000000-0000-0000-0000-000000000000
+        OrganizationId: 00000000-0000-0000-0000-000000000000
+        RepositoryId: 00000000-0000-0000-0000-000000000000
+        BranchId: 00000000-0000-0000-0000-000000000000
+        DirectoryId: 00000000-0000-0000-0000-000000000000
+        Sha256Hash: ''
+        Blake3Hash: ''
+        ReferenceType: Save
+        ReferenceText: ''
+        Links: []
+        CreatedAt: '2000-01-01T00:00:00Z'
+        DeleteReason: ''
+    TypedReferenceApiDto:
+      description: A complete real Reference or the canonical absence sentinel for one type-specific latest slot.
+      oneOf:
+        - $ref: '#/components/schemas/ReferenceApiDto'
+        - $ref: '#/components/schemas/ReferenceDefaultSentinel'
     BranchApiDto:
       description: Public branch DTO returned through branch endpoints.
       type: object
@@ -5605,13 +7575,13 @@ components:
         LatestReference:
           $ref: '#/components/schemas/ReferenceApiDto'
         LatestPromotion:
-          $ref: '#/components/schemas/ReferenceApiDto'
+          $ref: '#/components/schemas/TypedReferenceApiDto'
         LatestCommit:
-          $ref: '#/components/schemas/ReferenceApiDto'
+          $ref: '#/components/schemas/TypedReferenceApiDto'
         LatestCheckpoint:
-          $ref: '#/components/schemas/ReferenceApiDto'
+          $ref: '#/components/schemas/TypedReferenceApiDto'
         LatestSave:
-          $ref: '#/components/schemas/ReferenceApiDto'
+          $ref: '#/components/schemas/TypedReferenceApiDto'
         ShouldRecomputeLatestReferences:
           type: boolean
         CreatedAt:
@@ -5624,6 +7594,33 @@ components:
           nullable: true
         DeleteReason:
           type: string
+      required:
+        - Class
+        - BranchId
+        - BranchName
+        - ParentBranchId
+        - OwnerId
+        - OrganizationId
+        - RepositoryId
+        - BasedOn
+        - UserId
+        - AssignEnabled
+        - PromotionEnabled
+        - CommitEnabled
+        - CheckpointEnabled
+        - SaveEnabled
+        - TagEnabled
+        - ExternalEnabled
+        - AutoRebaseEnabled
+        - PromotionMode
+        - LatestReference
+        - LatestPromotion
+        - LatestCommit
+        - LatestCheckpoint
+        - LatestSave
+        - ShouldRecomputeLatestReferences
+        - CreatedAt
+        - DeleteReason
     BranchReturnValue:
       description: Grace response envelope whose ReturnValue contains a branch.
       type: object
@@ -5653,7 +7650,20 @@ components:
           OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
           RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
           BasedOn:
+            Class: ReferenceDto
             ReferenceId: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
+            OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
+            OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
+            RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+            BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+            DirectoryId: 33a4e36b-828f-4fae-9343-50b6560dc842
+            Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
+            Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
+            ReferenceType: Save
+            ReferenceText: Current branch reference
+            Links: []
+            CreatedAt: '2026-06-04T18:15:00Z'
+            DeleteReason: ''
           UserId: user:alice
           AssignEnabled: false
           PromotionEnabled: true
@@ -5665,15 +7675,80 @@ components:
           AutoRebaseEnabled: true
           PromotionMode: IndividualOnly
           LatestReference:
+            Class: ReferenceDto
             ReferenceId: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
+            OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
+            OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
+            RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+            BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+            DirectoryId: 33a4e36b-828f-4fae-9343-50b6560dc842
+            Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
+            Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
+            ReferenceType: Save
+            ReferenceText: Current branch reference
+            Links: []
+            CreatedAt: '2026-06-04T18:15:00Z'
+            DeleteReason: ''
           LatestPromotion:
-            ReferenceId: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
+            Class: ReferenceDto
+            ReferenceId: 00000000-0000-0000-0000-000000000000
+            OwnerId: 00000000-0000-0000-0000-000000000000
+            OrganizationId: 00000000-0000-0000-0000-000000000000
+            RepositoryId: 00000000-0000-0000-0000-000000000000
+            BranchId: 00000000-0000-0000-0000-000000000000
+            DirectoryId: 00000000-0000-0000-0000-000000000000
+            Sha256Hash: ''
+            Blake3Hash: ''
+            ReferenceType: Save
+            ReferenceText: ''
+            Links: []
+            CreatedAt: '2000-01-01T00:00:00Z'
+            DeleteReason: ''
           LatestCommit:
-            ReferenceId: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
+            Class: ReferenceDto
+            ReferenceId: 00000000-0000-0000-0000-000000000000
+            OwnerId: 00000000-0000-0000-0000-000000000000
+            OrganizationId: 00000000-0000-0000-0000-000000000000
+            RepositoryId: 00000000-0000-0000-0000-000000000000
+            BranchId: 00000000-0000-0000-0000-000000000000
+            DirectoryId: 00000000-0000-0000-0000-000000000000
+            Sha256Hash: ''
+            Blake3Hash: ''
+            ReferenceType: Save
+            ReferenceText: ''
+            Links: []
+            CreatedAt: '2000-01-01T00:00:00Z'
+            DeleteReason: ''
           LatestCheckpoint:
-            ReferenceId: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
+            Class: ReferenceDto
+            ReferenceId: 00000000-0000-0000-0000-000000000000
+            OwnerId: 00000000-0000-0000-0000-000000000000
+            OrganizationId: 00000000-0000-0000-0000-000000000000
+            RepositoryId: 00000000-0000-0000-0000-000000000000
+            BranchId: 00000000-0000-0000-0000-000000000000
+            DirectoryId: 00000000-0000-0000-0000-000000000000
+            Sha256Hash: ''
+            Blake3Hash: ''
+            ReferenceType: Save
+            ReferenceText: ''
+            Links: []
+            CreatedAt: '2000-01-01T00:00:00Z'
+            DeleteReason: ''
           LatestSave:
-            ReferenceId: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
+            Class: ReferenceDto
+            ReferenceId: 00000000-0000-0000-0000-000000000000
+            OwnerId: 00000000-0000-0000-0000-000000000000
+            OrganizationId: 00000000-0000-0000-0000-000000000000
+            RepositoryId: 00000000-0000-0000-0000-000000000000
+            BranchId: 00000000-0000-0000-0000-000000000000
+            DirectoryId: 00000000-0000-0000-0000-000000000000
+            Sha256Hash: ''
+            Blake3Hash: ''
+            ReferenceType: Save
+            ReferenceText: ''
+            Links: []
+            CreatedAt: '2000-01-01T00:00:00Z'
+            DeleteReason: ''
           ShouldRecomputeLatestReferences: false
           CreatedAt: '2026-06-04T18:15:00Z'
           DeleteReason: ''
@@ -5715,6 +7790,196 @@ components:
         CorrelationId: cli-20260604T181500Z-0001
         Properties:
           Path: /branch/getReference
+    DirectoryVersionId:
+      type: string
+      format: uuid
+      example: 33a4e36b-828f-4fae-9343-50b6560dc842
+    GetReferenceMaterializationBoundaryParameters:
+      description: Selects a branch root whose ordered Reference boundary accompanies Connect materialization. The route selects by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, it selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time. The inherited Sha256Hash field is accepted for client compatibility but is not read.
+      allOf:
+        - $ref: '#/components/schemas/BranchQueryParameters'
+        - type: object
+          properties:
+            DirectoryVersionId:
+              $ref: '#/components/schemas/DirectoryVersionId'
+            ReferenceType:
+              $ref: '#/components/schemas/ReferenceType'
+    ReferenceMaterializationBoundaryApiDto:
+      description: Exact materialized root identity coupled to an opaque server-ordered branch event cursor.
+      type: object
+      additionalProperties: false
+      properties:
+        RepositoryId:
+          $ref: '#/components/schemas/RepositoryId'
+        BranchId:
+          $ref: '#/components/schemas/BranchId'
+        DirectoryId:
+          $ref: '#/components/schemas/DirectoryVersionId'
+        Sha256Hash:
+          $ref: '#/components/schemas/Sha256Hash'
+        Blake3Hash:
+          $ref: '#/components/schemas/Blake3Hash'
+        EventCursor:
+          type: string
+          minLength: 1
+          description: Opaque cursor interpreted only by Grace Server.
+      required:
+        - RepositoryId
+        - BranchId
+        - DirectoryId
+        - Sha256Hash
+        - Blake3Hash
+        - EventCursor
+    ReferenceMaterializationBoundaryReturnValue:
+      description: Grace response envelope containing the root selected for materialization and its ordered event boundary.
+      type: object
+      properties:
+        ReturnValue:
+          $ref: '#/components/schemas/ReferenceMaterializationBoundaryApiDto'
+        EventTime:
+          $ref: '#/components/schemas/Instant'
+        CorrelationId:
+          $ref: '#/components/schemas/CorrelationId'
+        Properties:
+          type: object
+          additionalProperties:
+            type: string
+      required:
+        - ReturnValue
+        - EventTime
+        - CorrelationId
+        - Properties
+    ResolveReferenceEventBoundaryParameters:
+      description: Supplies the full local root tuple for missing-cursor recovery. Only a matching Save, Commit, or Checkpoint for the same repository and branch returns its exact cursor; Created and Rebased branch bases, every other Reference kind, and unmatched roots use the same immutable-snapshot tail baseline, even when the tuple matches.
+      allOf:
+        - $ref: '#/components/schemas/BranchParameters'
+        - type: object
+          properties:
+            DirectoryVersionId:
+              $ref: '#/components/schemas/DirectoryVersionId'
+            Sha256Hash:
+              $ref: '#/components/schemas/Sha256Hash'
+            Blake3Hash:
+              $ref: '#/components/schemas/Blake3Hash'
+          required:
+            - DirectoryVersionId
+            - Sha256Hash
+            - Blake3Hash
+    ReplayReferenceEventsParameters:
+      description: Replays eligible Reference events after one opaque cursor for the exact branch scope that produced it.
+      allOf:
+        - $ref: '#/components/schemas/BranchQueryParameters'
+        - type: object
+          properties:
+            CursorRepositoryId:
+              $ref: '#/components/schemas/RepositoryId'
+            CursorBranchId:
+              $ref: '#/components/schemas/BranchId'
+            EventCursor:
+              type: string
+              minLength: 1
+              description: Opaque cursor returned by Grace Server; clients must not interpret or modify it.
+          required:
+            - CursorRepositoryId
+            - CursorBranchId
+            - EventCursor
+    CurrentBranchReferenceNotification:
+      description: Root identity for one eligible current-branch Reference event.
+      type: object
+      additionalProperties: false
+      properties:
+        ReferenceId:
+          $ref: '#/components/schemas/ReferenceId'
+        OwnerId:
+          $ref: '#/components/schemas/OwnerId'
+        OrganizationId:
+          $ref: '#/components/schemas/OrganizationId'
+        RepositoryId:
+          $ref: '#/components/schemas/RepositoryId'
+        BranchId:
+          $ref: '#/components/schemas/BranchId'
+        BranchName:
+          $ref: '#/components/schemas/BranchName'
+        DirectoryId:
+          $ref: '#/components/schemas/DirectoryVersionId'
+        Sha256Hash:
+          $ref: '#/components/schemas/Sha256Hash'
+        Blake3Hash:
+          $ref: '#/components/schemas/Blake3Hash'
+        ReferenceType:
+          $ref: '#/components/schemas/ReferenceType'
+        ReferenceText:
+          $ref: '#/components/schemas/ReferenceText'
+        CorrelationId:
+          $ref: '#/components/schemas/CorrelationId'
+      required:
+        - ReferenceId
+        - OwnerId
+        - OrganizationId
+        - RepositoryId
+        - BranchId
+        - BranchName
+        - DirectoryId
+        - Sha256Hash
+        - Blake3Hash
+        - ReferenceType
+        - ReferenceText
+        - CorrelationId
+    ReferenceReplayEventApiDto:
+      description: One eligible Reference paired with the opaque cursor of its creation.
+      type: object
+      additionalProperties: false
+      properties:
+        EventCursor:
+          type: string
+          minLength: 1
+          description: Opaque cursor interpreted only by Grace Server.
+        Reference:
+          $ref: '#/components/schemas/CurrentBranchReferenceNotification'
+      required:
+        - EventCursor
+        - Reference
+    ReferenceReplayApiDto:
+      description: Eligible References created after the cursor, oldest first, and the cursor that closes the response.
+      type: object
+      additionalProperties: false
+      properties:
+        RepositoryId:
+          $ref: '#/components/schemas/RepositoryId'
+        BranchId:
+          $ref: '#/components/schemas/BranchId'
+        Events:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReferenceReplayEventApiDto'
+        ScannedThroughCursor:
+          type: string
+          minLength: 1
+          description: Opaque cursor closing the complete response interval; clients must not interpret or modify it.
+      required:
+        - RepositoryId
+        - BranchId
+        - Events
+        - ScannedThroughCursor
+    ReferenceReplayReturnValue:
+      description: Grace response envelope containing one closed branch Reference replay interval.
+      type: object
+      properties:
+        ReturnValue:
+          $ref: '#/components/schemas/ReferenceReplayApiDto'
+        EventTime:
+          $ref: '#/components/schemas/Instant'
+        CorrelationId:
+          $ref: '#/components/schemas/CorrelationId'
+        Properties:
+          type: object
+          additionalProperties:
+            type: string
+      required:
+        - ReturnValue
+        - EventTime
+        - CorrelationId
+        - Properties
     GetReferencesParameters:
       description: Parameters for /branch/getReferences and reference-type list endpoints.
       allOf:
@@ -5765,6 +8030,313 @@ components:
         CorrelationId: cli-20260604T181500Z-0001
         Properties:
           Path: /branch/getReferences
+    BranchLookupResponseProperties:
+      description: 'Properties of a /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize response. Grace echoes every field of the route''s bound parameter type, including fields its request schema does not list, under a "parameter:<Name>" key with its JSON value: a string, a boolean such as parameter:IncludeDeleted or parameter:ForceRecompute, or null when the request sent null. It also adds the resolved OwnerId, OrganizationId, RepositoryId, BranchId, and the request Path as strings.'
+      type: object
+      additionalProperties:
+        type:
+          - string
+          - boolean
+          - 'null'
+    BranchVersionReturnValue:
+      description: Grace response envelope whose ReturnValue lists the DirectoryVersionId of the selected root directory version and every descendant directory version. The list is empty when no version matches.
+      type: object
+      properties:
+        ReturnValue:
+          type: array
+          items:
+            $ref: '#/components/schemas/DirectoryVersionId'
+        EventTime:
+          $ref: '#/components/schemas/Instant'
+        CorrelationId:
+          $ref: '#/components/schemas/CorrelationId'
+        Properties:
+          $ref: '#/components/schemas/BranchLookupResponseProperties'
+      required:
+        - ReturnValue
+        - EventTime
+        - CorrelationId
+        - Properties
+      example:
+        ReturnValue:
+          - 1686fe2c-954c-4f7d-b630-8db88ffc5982
+          - 33a4e36b-828f-4fae-9343-50b6560dc842
+        EventTime: '2026-06-04T18:15:00Z'
+        CorrelationId: cli-20260604T181500Z-0001
+        Properties:
+          parameter:Blake3Hash: 9a35d91b2f63
+          parameter:IncludeDeleted: false
+          BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+          Path: /branch/getVersion
+    BranchContentsFileContentReference:
+      description: 'How a /branch/listContents file refers to its bytes, as Grace serializes it. ReferenceType is the camelCase name of Grace''s FileContentReferenceType: wholeFileContent with a null Manifest, or fileManifest with its FileManifest.'
+      type: object
+      properties:
+        Class:
+          type: string
+          enum:
+            - FileContentReference
+        ReferenceType:
+          type: string
+          enum:
+            - wholeFileContent
+            - fileManifest
+        Manifest:
+          anyOf:
+            - $ref: '#/components/schemas/FileManifest'
+            - type: 'null'
+      required:
+        - Class
+        - ReferenceType
+        - Manifest
+    BranchContentsFileVersion:
+      description: A file inside a /branch/listContents DirectoryVersion, as Grace serializes it. Grace omits a field that holds its default value, so IsBinary is absent for a text file and Size is absent for an empty file. GetObjectFileName and RelativeDirectory are derived from RelativePath and Sha256Hash.
+      type: object
+      properties:
+        Class:
+          type: string
+          enum:
+            - FileVersion
+        RelativePath:
+          $ref: '#/components/schemas/RelativePath'
+        Sha256Hash:
+          $ref: '#/components/schemas/Sha256Hash'
+        Blake3Hash:
+          $ref: '#/components/schemas/Blake3Hash'
+        IsBinary:
+          type: boolean
+          default: false
+          description: True for a binary file. Absent for a text file.
+        Size:
+          type: integer
+          format: int64
+          default: 0
+          description: File size in bytes. Absent when it is 0.
+        CreatedAt:
+          type: string
+          format: date-time
+        BlobUri:
+          type: string
+        ContentReference:
+          $ref: '#/components/schemas/BranchContentsFileContentReference'
+        GetObjectFileName:
+          type: string
+          description: Object-cache file name derived from RelativePath and Sha256Hash.
+          example: App_805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243.fs
+        RelativeDirectory:
+          type: string
+          description: Directory part of RelativePath; "." for a file at the repository root.
+          example: src
+      required:
+        - Class
+        - RelativePath
+        - Sha256Hash
+        - Blake3Hash
+        - CreatedAt
+        - ContentReference
+        - GetObjectFileName
+        - RelativeDirectory
+    BranchContentsDirectoryVersionDetail:
+      description: The DirectoryVersion inside a /branch/listContents item, as Grace serializes it. Grace omits a field that holds its default value, so HashesValidated is absent when it is false. Size is always written, including 0.
+      type: object
+      properties:
+        Class:
+          type: string
+          enum:
+            - DirectoryVersion
+        DirectoryVersionId:
+          $ref: '#/components/schemas/DirectoryVersionId'
+        OwnerId:
+          $ref: '#/components/schemas/OwnerId'
+        OrganizationId:
+          $ref: '#/components/schemas/OrganizationId'
+        RepositoryId:
+          $ref: '#/components/schemas/RepositoryId'
+        RelativePath:
+          $ref: '#/components/schemas/RelativePath'
+        Sha256Hash:
+          $ref: '#/components/schemas/Sha256Hash'
+        Blake3Hash:
+          $ref: '#/components/schemas/Blake3Hash'
+        Directories:
+          type: array
+          items:
+            $ref: '#/components/schemas/DirectoryVersionId'
+        Files:
+          type: array
+          items:
+            $ref: '#/components/schemas/BranchContentsFileVersion'
+        Size:
+          type: integer
+          format: int64
+          minimum: -1
+          description: Total size in bytes of this directory version's own files. Always written, including 0. -1 means the size was not computed.
+        CreatedAt:
+          type: string
+          format: date-time
+        HashesValidated:
+          type: boolean
+          default: false
+          description: Whether Grace Server validated this directory version's hashes. Absent when it is false.
+      required:
+        - Class
+        - DirectoryVersionId
+        - OwnerId
+        - OrganizationId
+        - RepositoryId
+        - RelativePath
+        - Sha256Hash
+        - Blake3Hash
+        - Directories
+        - Files
+        - Size
+        - CreatedAt
+    BranchContentsDirectoryVersion:
+      description: One directory version returned by /branch/listContents, with the same five fields as DirectoryVersionApiDto. Grace writes all five fields on every item. DeletedAt is null while the directory version is active and an Instant string once it is logically deleted.
+      type: object
+      properties:
+        DirectoryVersion:
+          $ref: '#/components/schemas/BranchContentsDirectoryVersionDetail'
+        RecursiveSize:
+          type: integer
+          format: int64
+          example: 4096
+        DeletedAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          example: null
+        DeleteReason:
+          type: string
+          example: ''
+        HashesValidated:
+          type: boolean
+          example: true
+      required:
+        - DirectoryVersion
+        - RecursiveSize
+        - DeletedAt
+        - DeleteReason
+        - HashesValidated
+    BranchContentsMissingDirectoryVersion:
+      description: The placeholder item /branch/listContents can return when ReferenceId names no Reference. The missing Reference has an empty DirectoryId, and when Grace's lookup of that empty DirectoryVersion completes without a storage error it returns the never-created default DirectoryVersionDto. Its ids are absent (Grace omits empty GUIDs), RelativePath and both hashes are empty, both sizes are -1, and CreatedAt is Grace's default timestamp. The same request can instead return an empty list when that lookup fails. No real directory version matches this shape.
+      type: object
+      properties:
+        DirectoryVersion:
+          type: object
+          properties:
+            Class:
+              type: string
+              enum:
+                - DirectoryVersion
+            RelativePath:
+              type: string
+              enum:
+                - ''
+            Sha256Hash:
+              type: string
+              enum:
+                - ''
+            Blake3Hash:
+              type: string
+              enum:
+                - ''
+            Directories:
+              type: array
+              maxItems: 0
+            Files:
+              type: array
+              maxItems: 0
+            Size:
+              type: integer
+              format: int64
+              enum:
+                - -1
+            CreatedAt:
+              type: string
+              enum:
+                - '2000-01-01T00:00:00Z'
+          required:
+            - Class
+            - RelativePath
+            - Sha256Hash
+            - Blake3Hash
+            - Directories
+            - Files
+            - Size
+            - CreatedAt
+          additionalProperties: false
+        RecursiveSize:
+          type: integer
+          format: int64
+          enum:
+            - -1
+        DeletedAt:
+          type: 'null'
+        DeleteReason:
+          type: string
+          enum:
+            - ''
+        HashesValidated:
+          type: boolean
+          enum:
+            - false
+      required:
+        - DirectoryVersion
+        - RecursiveSize
+        - DeletedAt
+        - DeleteReason
+        - HashesValidated
+      additionalProperties: false
+    BranchContentsReturnValue:
+      description: Grace response envelope whose ReturnValue lists the selected root directory version and every descendant directory version. The list is empty when no version matches. A ReferenceId that names no Reference can yield the BranchContentsMissingDirectoryVersion placeholder instead.
+      type: object
+      properties:
+        ReturnValue:
+          type: array
+          items:
+            oneOf:
+              - $ref: '#/components/schemas/BranchContentsDirectoryVersion'
+              - $ref: '#/components/schemas/BranchContentsMissingDirectoryVersion'
+        EventTime:
+          $ref: '#/components/schemas/Instant'
+        CorrelationId:
+          $ref: '#/components/schemas/CorrelationId'
+        Properties:
+          $ref: '#/components/schemas/BranchLookupResponseProperties'
+      required:
+        - ReturnValue
+        - EventTime
+        - CorrelationId
+        - Properties
+    BranchRecursiveSizeReturnValue:
+      description: Grace response envelope whose ReturnValue is the recursive size in bytes of the selected directory version. ReturnValue is -1 when no directory version matches or the branch has no Reference yet.
+      type: object
+      properties:
+        ReturnValue:
+          type: integer
+          format: int64
+          example: 4096
+        EventTime:
+          $ref: '#/components/schemas/Instant'
+        CorrelationId:
+          $ref: '#/components/schemas/CorrelationId'
+        Properties:
+          $ref: '#/components/schemas/BranchLookupResponseProperties'
+      required:
+        - ReturnValue
+        - EventTime
+        - CorrelationId
+        - Properties
+      example:
+        ReturnValue: 4096
+        EventTime: '2026-06-04T18:15:00Z'
+        CorrelationId: cli-20260604T181500Z-0001
+        Properties:
+          parameter:ForceRecompute: false
+          BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+          Path: /branch/getRecursiveSize
     DiffPopulateReturnValue:
       description: Grace response envelope returned when the diff actor is populated.
       type: object
@@ -5874,16 +8446,6 @@ components:
       description: Lowercase or uppercase 2- to 64-character BLAKE3 version hash prefix used for version graph lookups.
       pattern: ^[A-Fa-f0-9]{2,64}$
       example: 9a35d91b2f63
-    DirectoryVersionId:
-      type: string
-      format: uuid
-      example: 33a4e36b-828f-4fae-9343-50b6560dc842
-    Blake3HashCompatibility:
-      type: string
-      nullable: true
-      description: Empty value, null, or lowercase 64-character BLAKE3 version hash for legacy version DTOs.
-      pattern: ^$|^[a-f0-9]{64}$
-      example: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
     FileContentReference:
       description: Identifies whether a FileVersion refers to whole-file bytes or a FileManifest.
       type: object
@@ -5991,13 +8553,8 @@ components:
         - EventTime
         - CorrelationId
         - Properties
-    Sha256HashLookupSentinelCompatibility:
-      type: string
-      description: Empty value only for the DirectoryVersion.Default no-match sentinel, or lowercase 64-character SHA-256 hash.
-      pattern: ^$|^[a-f0-9]{64}$
-      example: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
     DirectoryVersionHashLookupResult:
-      description: Raw directory version returned by hash lookup endpoints. Sha256Hash may be empty only when /directory/getBySha256Hash deliberately returns DirectoryVersion.Default as its no-match sentinel.
+      description: Complete current directory version returned by hash lookup endpoints.
       type: object
       properties:
         Class:
@@ -6013,9 +8570,9 @@ components:
         RelativePath:
           $ref: '#/components/schemas/RelativePath'
         Sha256Hash:
-          $ref: '#/components/schemas/Sha256HashLookupSentinelCompatibility'
+          $ref: '#/components/schemas/Sha256Hash'
         Blake3Hash:
-          $ref: '#/components/schemas/Blake3HashCompatibility'
+          $ref: '#/components/schemas/Blake3Hash'
         Directories:
           type: array
           items:
@@ -6035,6 +8592,20 @@ components:
           format: date-time
         HashesValidated:
           type: boolean
+      required:
+        - Class
+        - DirectoryVersionId
+        - OwnerId
+        - OrganizationId
+        - RepositoryId
+        - RelativePath
+        - Sha256Hash
+        - Blake3Hash
+        - Directories
+        - Files
+        - Size
+        - CreatedAt
+        - HashesValidated
     DirectoryVersionSha256HashLookupReturnValue:
       description: Grace response envelope whose ReturnValue contains a SHA-256 lookup result or no-match sentinel.
       type: object
@@ -6897,6 +9468,89 @@ components:
         Payload:
           type: string
           format: byte
+    StorageContentClassUsage:
+      type: object
+      required:
+        - ContentClass
+        - Counted
+        - RetainedLogicalBytes
+      properties:
+        ContentClass:
+          type: string
+          enum:
+            - manifestBackedFiles
+            - wholeFiles
+            - workItemText
+            - artifactPayloads
+          description: manifestBackedFiles includes Library content.
+        Counted:
+          type: boolean
+          description: Whether Grace counts this class yet.
+        RetainedLogicalBytes:
+          type:
+            - integer
+            - 'null'
+          format: int64
+          minimum: 0
+          description: Logical bytes Grace keeps for this class. Null when the class is not counted yet; zero is a reading.
+          example: 2765
+    RepositoryStorageUsage:
+      type: object
+      description: The logical bytes Grace keeps for one repository, by content class. There is no total while coverage is partial.
+      required:
+        - Scope
+        - MeasuredAt
+        - Coverage
+        - ContentClasses
+      properties:
+        Scope:
+          type: object
+          required:
+            - OwnerId
+            - OrganizationId
+            - RepositoryId
+          properties:
+            OwnerId:
+              type: string
+              format: uuid
+            OrganizationId:
+              type: string
+              format: uuid
+            RepositoryId:
+              type: string
+              format: uuid
+        MeasuredAt:
+          type: string
+          description: When the storage meter answered, in UTC, using NodaTime Instant ISO serialization.
+          example: '2026-11-28T18:04:11.123Z'
+        Coverage:
+          type: string
+          enum:
+            - partial
+            - complete
+          description: complete only when every content class is counted.
+        ContentClasses:
+          type: array
+          description: Every content class Grace keeps, in a fixed order, whether it is counted yet or not.
+          items:
+            $ref: '#/components/schemas/StorageContentClassUsage'
+    RepositoryStorageUsageReturnValue:
+      type: object
+      required:
+        - ReturnValue
+        - EventTime
+        - CorrelationId
+        - Properties
+      properties:
+        ReturnValue:
+          $ref: '#/components/schemas/RepositoryStorageUsage'
+        EventTime:
+          $ref: '#/components/schemas/Instant'
+        CorrelationId:
+          $ref: '#/components/schemas/CorrelationId'
+        Properties:
+          type: object
+          additionalProperties: {}
     PromotionSetApprovalState:
       type: string
       enum:
@@ -7041,8 +9695,34 @@ components:
                 CorrelationId: cli-20260604T181500Z-0001
                 Properties:
                   Path: /owner/get
+    '403':
+      description: Forbidden
+      content:
+        text/plain:
+          schema:
+            type: string
+          examples:
+            forbidden:
+              summary: Framework authorization failure
+              value: Forbidden.
     '404':
       description: Not Found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GraceError'
+    '409':
+      description: Conflict
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GraceError'
+    '410':
+      description: Gone
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GraceError'
     '500':
       description: Internal Server Error
       content:
@@ -7153,6 +9833,28 @@ components:
                     type: array
                     items:
                       $ref: '#/components/schemas/WebhookDelivery'
+    ArtifactDeletionResponse:
+      description: Attachment deletion accepted with a recoverable cleanup deadline.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/GraceReturnValue'
+              - type: object
+                properties:
+                  ReturnValue:
+                    $ref: '#/components/schemas/ArtifactDeletionResult'
+    StringResponse:
+      description: OK
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/GraceReturnValue'
+              - type: object
+                properties:
+                  ReturnValue:
+                    type: string
     BranchCommandResponse:
       description: OK
       content:
@@ -7168,6 +9870,22 @@ components:
                 CorrelationId: cli-20260604T181500Z-0001
                 Properties:
                   Path: /branch/create
+    MissingDirectoryVersions400:
+      description: Bad Request. When the operation found DirectoryVersions the server does not have, or has condemned, Properties.MissingDirectoryVersionIds lists them.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/MissingDirectoryVersionsError'
+          examples:
+            missingDirectoryVersions:
+              summary: DirectoryVersions the server does not have
+              value:
+                Error: DirectoryVersion 'src' references missing child DirectoryVersionIds '7d1c2f4e-3b8a-4c5d-9e6f-0a1b2c3d4e5f'.
+                EventTime: '2026-06-04T18:15:00Z'
+                CorrelationId: cli-20260604T181500Z-0001
+                Properties:
+                  MissingDirectoryVersionIds:
+                    - 7d1c2f4e-3b8a-4c5d-9e6f-0a1b2c3d4e5f
     BranchAnnotationResponse:
       description: OK
       content:
@@ -7193,7 +9911,20 @@ components:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   BasedOn:
+                    Class: ReferenceDto
                     ReferenceId: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
+                    OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
+                    OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
+                    RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+                    BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                    DirectoryId: 33a4e36b-828f-4fae-9343-50b6560dc842
+                    Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
+                    Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
+                    ReferenceType: Save
+                    ReferenceText: Current branch reference
+                    Links: []
+                    CreatedAt: '2026-06-04T18:15:00Z'
+                    DeleteReason: ''
                   UserId: user:alice
                   AssignEnabled: false
                   PromotionEnabled: true
@@ -7205,15 +9936,80 @@ components:
                   AutoRebaseEnabled: true
                   PromotionMode: IndividualOnly
                   LatestReference:
+                    Class: ReferenceDto
                     ReferenceId: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
+                    OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
+                    OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
+                    RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+                    BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                    DirectoryId: 33a4e36b-828f-4fae-9343-50b6560dc842
+                    Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
+                    Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
+                    ReferenceType: Save
+                    ReferenceText: Current branch reference
+                    Links: []
+                    CreatedAt: '2026-06-04T18:15:00Z'
+                    DeleteReason: ''
                   LatestPromotion:
-                    ReferenceId: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
+                    Class: ReferenceDto
+                    ReferenceId: 00000000-0000-0000-0000-000000000000
+                    OwnerId: 00000000-0000-0000-0000-000000000000
+                    OrganizationId: 00000000-0000-0000-0000-000000000000
+                    RepositoryId: 00000000-0000-0000-0000-000000000000
+                    BranchId: 00000000-0000-0000-0000-000000000000
+                    DirectoryId: 00000000-0000-0000-0000-000000000000
+                    Sha256Hash: ''
+                    Blake3Hash: ''
+                    ReferenceType: Save
+                    ReferenceText: ''
+                    Links: []
+                    CreatedAt: '2000-01-01T00:00:00Z'
+                    DeleteReason: ''
                   LatestCommit:
-                    ReferenceId: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
+                    Class: ReferenceDto
+                    ReferenceId: 00000000-0000-0000-0000-000000000000
+                    OwnerId: 00000000-0000-0000-0000-000000000000
+                    OrganizationId: 00000000-0000-0000-0000-000000000000
+                    RepositoryId: 00000000-0000-0000-0000-000000000000
+                    BranchId: 00000000-0000-0000-0000-000000000000
+                    DirectoryId: 00000000-0000-0000-0000-000000000000
+                    Sha256Hash: ''
+                    Blake3Hash: ''
+                    ReferenceType: Save
+                    ReferenceText: ''
+                    Links: []
+                    CreatedAt: '2000-01-01T00:00:00Z'
+                    DeleteReason: ''
                   LatestCheckpoint:
-                    ReferenceId: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
+                    Class: ReferenceDto
+                    ReferenceId: 00000000-0000-0000-0000-000000000000
+                    OwnerId: 00000000-0000-0000-0000-000000000000
+                    OrganizationId: 00000000-0000-0000-0000-000000000000
+                    RepositoryId: 00000000-0000-0000-0000-000000000000
+                    BranchId: 00000000-0000-0000-0000-000000000000
+                    DirectoryId: 00000000-0000-0000-0000-000000000000
+                    Sha256Hash: ''
+                    Blake3Hash: ''
+                    ReferenceType: Save
+                    ReferenceText: ''
+                    Links: []
+                    CreatedAt: '2000-01-01T00:00:00Z'
+                    DeleteReason: ''
                   LatestSave:
-                    ReferenceId: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
+                    Class: ReferenceDto
+                    ReferenceId: 00000000-0000-0000-0000-000000000000
+                    OwnerId: 00000000-0000-0000-0000-000000000000
+                    OrganizationId: 00000000-0000-0000-0000-000000000000
+                    RepositoryId: 00000000-0000-0000-0000-000000000000
+                    BranchId: 00000000-0000-0000-0000-000000000000
+                    DirectoryId: 00000000-0000-0000-0000-000000000000
+                    Sha256Hash: ''
+                    Blake3Hash: ''
+                    ReferenceType: Save
+                    ReferenceText: ''
+                    Links: []
+                    CreatedAt: '2000-01-01T00:00:00Z'
+                    DeleteReason: ''
                   ShouldRecomputeLatestReferences: false
                   CreatedAt: '2026-06-04T18:15:00Z'
                   DeleteReason: ''
@@ -7245,12 +10041,42 @@ components:
                 CorrelationId: cli-20260604T181500Z-0001
                 Properties:
                   Path: /branch/getReference
+    ReferenceMaterializationBoundaryResponse:
+      description: OK
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ReferenceMaterializationBoundaryReturnValue'
+    ReferenceReplayResponse:
+      description: OK
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ReferenceReplayReturnValue'
     ReferenceListResponse:
       description: OK
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/ReferenceListReturnValue'
+    BranchVersionResponse:
+      description: OK
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/BranchVersionReturnValue'
+    BranchContentsResponse:
+      description: OK
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/BranchContentsReturnValue'
+    BranchRecursiveSizeResponse:
+      description: OK
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/BranchRecursiveSizeReturnValue'
     DiffPopulateResponse:
       description: OK
       content:
@@ -7284,6 +10110,24 @@ components:
                 Properties:
                   DirectoryVersionId1: 33a4e36b-828f-4fae-9343-50b6560dc842
                   DirectoryVersionId2: 66b7b8c2-8d2f-4f04-951c-6b3486c4e5d1
+    CacheArtifactGrantValidationKeyResponse:
+      description: Current Server process public key and fixed Cache grant validation contract.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/CacheArtifactGrantValidationKeyReturnValue'
+    DirectoryVersionZipPreparationResponse:
+      description: Exact immutable artifact with a five-minute read grant and separate fill permit.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/DirectoryVersionZipPreparation'
+    DirectoryVersionZipFillSourceResponse:
+      description: Exact artifact and fresh read-only Blob source.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/DirectoryVersionZipFillSource'
     DirectoryCommandResponse:
       description: OK
       content:
@@ -7475,3 +10319,66 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/RepositoryReferencesReturnValue'
+    LibraryCatalogResponse:
+      description: Current persisted Library configuration.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/LibraryCatalogReturnValue'
+    LibraryCatalogChangeResponse:
+      description: Exact-version Library change result.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/LibraryCatalogChangeReturnValue'
+    LibraryBootstrapPageResponse:
+      description: One immutable bootstrap baseline page.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/LibraryBootstrapPageReturnValue'
+    LibraryChangePageResponse:
+      description: Accepted changes after the request's cursor, in journal order.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/LibraryChangePageReturnValue'
+    LibraryOperationReceiptResponse:
+      description: Stable Library operation receipt.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/LibraryOperationReceiptReturnValue'
+    LibraryContentPreparationResponse:
+      description: Authorized immutable-content preparation.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/LibraryContentPreparationReturnValue'
+    PreparedContentExpired410:
+      description: 'Gone. The operation''s prepared content can''t be used any more: its upload finished at least 15 minutes ago, or cleanup deleted it. Properties.ReasonCode is preparedContentExpired, the reason code a submit''s receipt carries for the same expiry. Prepare the content again under a new OperationId.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GraceError'
+          examples:
+            preparedContentExpired:
+              summary: The operation's prepared content expired
+              value:
+                Error: The prepared Library content expired. Prepare it again under a new operation.
+                EventTime: '2026-06-04T18:15:00Z'
+                CorrelationId: cli-20260604T181500Z-0001
+                Properties:
+                  ReasonCode: preparedContentExpired
+    LibraryContentReadResponse:
+      description: Signed immutable-content read URL that remains valid until its fixed expiry.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/LibraryContentReadReturnValue'
+    LibraryStatusResponse:
+      description: Content-free Library repository status.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/LibraryStatusReturnValue'

@@ -6,8 +6,161 @@ open NodaTime
 open NUnit.Framework
 open System
 open System.Collections.Generic
+open System.Text.Json
 
 module ManifestContributionWorkflowActor = Grace.Actors.ManifestContributionWorkflow
+
+/// Handle requests an older build wrote, read the way a silo reads a request body, and delivered to the real grain.
+module ManifestContributionWorkflowLegacyRequest =
+
+    open Grace.Actors.Interfaces
+    open Microsoft.Extensions.DependencyInjection
+    open Microsoft.Extensions.Logging
+    open Orleans
+    open Orleans.Runtime
+    open Orleans.Serialization
+    open Orleans.Serialization.Invocation
+    open Orleans.Serialization.NodaTime
+    open System.Threading
+    open System.Threading.Tasks
+
+    /// IManifestContributionWorkflowActor.Handle requests written by 58b5811a, which serialized the command with a
+    /// generated codec that wrote none of its case fields. Each carries EventMetadata with correlation id
+    /// `corr-legacy-<case>`.
+    let requests =
+        dict [ "Start",
+               "MAF2uhnIzygiaW52IixbR3JhaW5SZWZdLFtHcmFjZS5BY3RvcnMuSW50ZXJmYWNlcytJTWFuaWZlc3RDb250cmlidXRpb25Xb3JrZmxvd0FjdG9yLEdyYWNlLkFjdG9yc10sIjg0MDdGMTEwIikwAYxSUNW9R3JhY2UuVHlwZXMuTWFuaWZlc3RDb250cmlidXRpb25Xb3JrZmxvdytNYW5pZmVzdENvbnRyaWJ1dGlvbldvcmtmbG93Q29tbWFuZCtTdGFydCxHcmFjZS5UeXBlc+jgMQHBrzyECWpzb25AWUdyYWNlLlR5cGVzLkNvbW1vbitFdmVudE1ldGFkYXRhLEdyYWNlLlR5cGVzQRoCeyJUaW1lc3RhbXAiOiIyMDI2LTEyLTA1VDAwOjAwOjAwWiIsIkNvcnJlbGF0aW9uSWQiOiJjb3JyLWxlZ2FjeS1TdGFydCIsIlByaW5jaXBhbCI6ImxlZ2FjeS1jYWxsZXIiLCJDbGllbnRUeXBlIjpudWxsLCJQcm9wZXJ0aWVzIjp7fX3g4A=="
+               "RecordRangeSucceeded",
+               "MAF2uhnIzygiaW52IixbR3JhaW5SZWZdLFtHcmFjZS5BY3RvcnMuSW50ZXJmYWNlcytJTWFuaWZlc3RDb250cmlidXRpb25Xb3JrZmxvd0FjdG9yLEdyYWNlLkFjdG9yc10sIjg0MDdGMTEwIikwAUC37jfbR3JhY2UuVHlwZXMuTWFuaWZlc3RDb250cmlidXRpb25Xb3JrZmxvdytNYW5pZmVzdENvbnRyaWJ1dGlvbldvcmtmbG93Q29tbWFuZCtSZWNvcmRSYW5nZVN1Y2NlZWRlZCxHcmFjZS5UeXBlc+jgMQHBrzyECWpzb25AWUdyYWNlLlR5cGVzLkNvbW1vbitFdmVudE1ldGFkYXRhLEdyYWNlLlR5cGVzQVYCeyJUaW1lc3RhbXAiOiIyMDI2LTEyLTA1VDAwOjAwOjAwWiIsIkNvcnJlbGF0aW9uSWQiOiJjb3JyLWxlZ2FjeS1SZWNvcmRSYW5nZVN1Y2NlZWRlZCIsIlByaW5jaXBhbCI6ImxlZ2FjeS1jYWxsZXIiLCJDbGllbnRUeXBlIjpudWxsLCJQcm9wZXJ0aWVzIjp7fX3g4A=="
+               "RecordRangeFailed",
+               "MAF2uhnIzygiaW52IixbR3JhaW5SZWZdLFtHcmFjZS5BY3RvcnMuSW50ZXJmYWNlcytJTWFuaWZlc3RDb250cmlidXRpb25Xb3JrZmxvd0FjdG9yLEdyYWNlLkFjdG9yc10sIjg0MDdGMTEwIikwAWxttaXVR3JhY2UuVHlwZXMuTWFuaWZlc3RDb250cmlidXRpb25Xb3JrZmxvdytNYW5pZmVzdENvbnRyaWJ1dGlvbldvcmtmbG93Q29tbWFuZCtSZWNvcmRSYW5nZUZhaWxlZCxHcmFjZS5UeXBlc+jgMQHBrzyECWpzb25AWUdyYWNlLlR5cGVzLkNvbW1vbitFdmVudE1ldGFkYXRhLEdyYWNlLlR5cGVzQUoCeyJUaW1lc3RhbXAiOiIyMDI2LTEyLTA1VDAwOjAwOjAwWiIsIkNvcnJlbGF0aW9uSWQiOiJjb3JyLWxlZ2FjeS1SZWNvcmRSYW5nZUZhaWxlZCIsIlByaW5jaXBhbCI6ImxlZ2FjeS1jYWxsZXIiLCJDbGllbnRUeXBlIjpudWxsLCJQcm9wZXJ0aWVzIjp7fX3g4A==" ]
+
+    /// The serializer registration Grace.Server uses: generated codecs, NodaTime codecs and the Grace JSON fallback.
+    let private serializer =
+        lazy
+            (let services = ServiceCollection()
+
+             services.AddSerializer (fun builder ->
+                 builder.AddAssembly(typeof<ManifestContributionWorkflowDto>.Assembly)
+                 |> ignore
+
+                 builder.AddAssembly(Reflection.Assembly.Load("Grace.Orleans.CodeGen"))
+                 |> ignore
+
+                 builder.AddNodaTimeSerializers() |> ignore
+
+                 builder.AddJsonSerializer(
+                     isSupported =
+                         (fun candidateType ->
+                             not (String.IsNullOrEmpty(candidateType.Namespace))
+                             && candidateType.Namespace.StartsWith("Grace", StringComparison.InvariantCulture)),
+                     jsonSerializerOptions = Grace.Shared.Constants.JsonSerializerOptions
+                 )
+                 |> ignore)
+             |> ignore
+
+             services
+                 .BuildServiceProvider()
+                 .GetRequiredService<Serializer>())
+
+    /// Reads one retained request as a silo reads a request body, and returns the two arguments Handle receives.
+    let decode case =
+        let request = serializer.Value.Deserialize<obj>(Convert.FromBase64String requests[case]) :?> IInvokable
+
+        Assert.That(request.GetInterfaceType(), Is.EqualTo(typeof<IManifestContributionWorkflowActor>))
+        Assert.That(request.GetMethodName(), Is.EqualTo("Handle"))
+
+        // F# refuses to cast null to these types, but null is what this build reads.
+        let argument index : 'T =
+            match request.GetArgument index with
+            | null -> Unchecked.defaultof<'T>
+            | value -> value :?> 'T
+
+        let command: ManifestContributionWorkflowCommand = argument 0
+        let metadata: EventMetadata = argument 1
+        command, metadata
+
+    /// One log entry the grain wrote, with the structured values its rejection warning carries.
+    type LogRecord = { Level: LogLevel; Command: string; Error: string; CorrelationId: string }
+
+    /// What one Handle call did: its reply or the exception it threw, its log entries, and the stored document.
+    type Delivery =
+        {
+            Outcome: Choice<GraceResult<ManifestContributionWorkflowDecision>, exn>
+            Logs: LogRecord list
+            Document: StoredGrainDocument<ManifestContributionWorkflowDto>
+        }
+
+    /// Activates the real grain over an empty stored document and calls Handle with the given arguments. A non-empty
+    /// `callerCorrelationId` is set in the request context first, as `CreateActorProxyWithCorrelationId` does for a caller.
+    let deliver (primaryKey: string) (callerCorrelationId: string) (command: ManifestContributionWorkflowCommand) (metadata: EventMetadata) =
+        task {
+            let document =
+                StoredGrainDocument<ManifestContributionWorkflowDto>(
+                    (fun state -> box (ActorTestHarness.toCosmosGrainDocument state)),
+                    (fun stored -> ActorTestHarness.fromCosmosGrainDocument<ManifestContributionWorkflowDto> (unbox<string> stored)),
+                    (fun () -> ManifestContributionWorkflowDto.Default)
+                )
+
+            let logs = ResizeArray<LogRecord>()
+
+            let logger =
+                { new ILogger with
+                    member _.BeginScope<'TState>(_: 'TState) = null
+                    member _.IsEnabled _ = true
+
+                    member _.Log<'TState>(level, _, state: 'TState, _: exn, _: Func<'TState, exn, string>) =
+                        let value name =
+                            match box state with
+                            | :? IReadOnlyList<KeyValuePair<string, obj>> as pairs ->
+                                pairs
+                                |> Seq.tryFind (fun pair -> pair.Key = name)
+                                |> Option.map (fun pair -> string pair.Value)
+                                |> Option.defaultValue "<absent>"
+                            | _ -> "<absent>"
+
+                        lock logs (fun () -> logs.Add { Level = level; Command = value "Command"; Error = value "Error"; CorrelationId = value "CorrelationId" })
+                }
+
+            let loggerFactory =
+                { new ILoggerFactory with
+                    member _.CreateLogger _ = logger
+                    member _.AddProvider _ = ()
+                    member _.Dispose() = ()
+                }
+
+            let factory = ActorTestHarness.grainFactory (fun grainInterface _ -> failwith $"Handle made an unexpected grain call to {grainInterface.Name}.")
+            let mutable outcome = Choice2Of2(InvalidOperationException "Handle never ran.": exn)
+
+            do!
+                ActorTestHarness.withActorContextLogging factory loggerFactory (fun () ->
+                    task {
+                        RequestContext.Clear()
+
+                        if not (String.IsNullOrEmpty callerCorrelationId) then
+                            RequestContext.Set(Grace.Shared.Constants.CorrelationId, callerCorrelationId)
+
+                        let grain = Grace.Actors.ManifestContributionWorkflow.ManifestContributionWorkflowActor(document.Activate())
+                        ActorTestHarness.attachGrain grain (GrainId.Create(GrainType.Create("manifestcontributionworkflow"), primaryKey)) factory ignore
+                        do! grain.OnActivateAsync(CancellationToken.None)
+
+                        try
+                            let! result =
+                                (grain :> IManifestContributionWorkflowActor)
+                                    .Handle
+                                    command
+                                    metadata
+
+                            outcome <- Choice1Of2 result
+                        with
+                        | ex -> outcome <- Choice2Of2 ex
+
+                        RequestContext.Clear()
+                    }
+                    :> Task)
+
+            return { Outcome = outcome; Logs = List.ofSeq logs; Document = document }
+        }
 
 /// Covers manifest Contribution Workflow Actor behavior in no-Aspire server unit tests.
 [<Parallelizable(ParallelScope.All)>]
@@ -19,9 +172,9 @@ type ManifestContributionWorkflowActorTests() =
     let otherStoragePoolId = StoragePoolId "pool-archive"
     let manifestAddress = "manifest:blake3:alpha"
 
-    let range0 = { StoragePoolId = storagePoolId; ContentBlockAddress = ContentBlockAddress "block-a"; OrdinalStart = 0; OrdinalCount = 8 }
+    let range0 = { StoragePoolId = storagePoolId; ContentBlockAddress = ContentBlockAddress "block-a" }
 
-    let range1 = { StoragePoolId = storagePoolId; ContentBlockAddress = ContentBlockAddress "block-b"; OrdinalStart = 8; OrdinalCount = 4 }
+    let range1 = { StoragePoolId = storagePoolId; ContentBlockAddress = ContentBlockAddress "block-b" }
 
     /// Constructs metadata fixtures used by the server unit manifest Contribution Workflow Actor assertions.
     let metadata correlationId =
@@ -35,11 +188,15 @@ type ManifestContributionWorkflowActorTests() =
 
     /// Builds start With Ranges test data for the server unit manifest Contribution Workflow Actor scenarios in this file.
     let startWithRanges direction ranges =
-        ManifestContributionWorkflowCommand.Start("workflow-start", repositoryId, storagePoolId, manifestAddress, direction, ranges)
+        ManifestContributionWorkflowCommand.Start("workflow-start", repositoryId, storagePoolId, manifestAddress, direction, ranges, 1L)
 
     /// Builds start With Operation test data for the server unit manifest Contribution Workflow Actor scenarios in this file.
     let startWithOperation operationId direction ranges =
-        ManifestContributionWorkflowCommand.Start(operationId, repositoryId, storagePoolId, manifestAddress, direction, ranges)
+        ManifestContributionWorkflowCommand.Start(operationId, repositoryId, storagePoolId, manifestAddress, direction, ranges, 1L)
+
+    /// Builds a start command carrying the counter revision that orders contribution cycles.
+    let startWithOperationAtRevision operationId direction ranges counterRevision =
+        ManifestContributionWorkflowCommand.Start(operationId, repositoryId, storagePoolId, manifestAddress, direction, ranges, counterRevision)
 
     let start direction = startWithRanges direction [| range0; range1 |]
 
@@ -65,6 +222,157 @@ type ManifestContributionWorkflowActorTests() =
         | Error error ->
             Assert.Fail($"Expected command to succeed, got {error.Error}.")
             Unchecked.defaultof<ManifestContributionWorkflowDecision>
+
+    /// Verifies add/remove/add cycles cannot reuse the original downstream ContentBlock operation identity.
+    [<Test>]
+    member _.CounterRevisionDistinguishesDownstreamContentBlockOperationIdentity() =
+        let originalAdd = ManifestContributionWorkflowActor.contentBlockOperationId "workflow-cycle" 1L 0
+        let removal = ManifestContributionWorkflowActor.contentBlockOperationId "workflow-cycle" 2L 0
+        let laterAddAfterRedisLoss = ManifestContributionWorkflowActor.contentBlockOperationId "workflow-cycle" 3L 0
+
+        Assert.That(removal, Is.Not.EqualTo(originalAdd))
+        Assert.That(laterAddAfterRedisLoss, Is.Not.EqualTo(originalAdd))
+        Assert.That(laterAddAfterRedisLoss, Is.Not.EqualTo(removal))
+
+    /// Verifies a completed cycle is overwritten by the next bounded workflow snapshot.
+    [<Test>]
+    member _.NextCycleOverwritesPriorRangeProgress() =
+        let started =
+            ManifestContributionWorkflowActor.decideCommand
+                []
+                ManifestContributionWorkflowDto.Default
+                (start ManifestContributionDirection.Increment)
+                (metadata "corr-bounded-start")
+            |> expectOk
+
+        let afterStart = applyAll started.Events ManifestContributionWorkflowDto.Default
+
+        let firstRange =
+            ManifestContributionWorkflowActor.decideCommand started.Events afterStart (succeeded "bounded-range-0" range0) (metadata "corr-bounded-range-0")
+            |> expectOk
+
+        let afterFirst = applyAll firstRange.Events afterStart
+
+        let secondRange =
+            ManifestContributionWorkflowActor.decideCommand
+                (started.Events @ firstRange.Events)
+                afterFirst
+                (succeeded "bounded-range-1" range1)
+                (metadata "corr-bounded-range-1")
+            |> expectOk
+
+        let restarted =
+            ManifestContributionWorkflowActor.decideCommand
+                (started.Events
+                 @ firstRange.Events @ secondRange.Events)
+                secondRange.Workflow
+                (startWithOperationAtRevision "bounded-next-cycle" ManifestContributionDirection.Decrement [| range0 |] 2L)
+                (metadata "corr-bounded-next-cycle")
+            |> expectOk
+
+        Assert.That(restarted.Workflow.Revision, Is.EqualTo(4L))
+        Assert.That(restarted.Workflow.Ranges, Is.EquivalentTo([| range0 |]))
+        Assert.That(restarted.Workflow.CompletedRanges, Is.Empty)
+        Assert.That(restarted.Workflow.FailedRanges, Is.Empty)
+
+    /// Verifies snapshot-only restart recovery replays start and range completion without persisted lifetime events.
+    [<Test>]
+    member _.SnapshotOnlyRecoveryReplaysCurrentProgress() =
+        let startCommand = start ManifestContributionDirection.Increment
+
+        let started =
+            ManifestContributionWorkflowActor.decideCommand [] ManifestContributionWorkflowDto.Default startCommand (metadata "corr-snapshot-start")
+            |> expectOk
+
+        let replayedStart =
+            ManifestContributionWorkflowActor.decideCommand [] started.Workflow startCommand (metadata "corr-snapshot-start-replay")
+            |> expectOk
+
+        Assert.That(replayedStart.WasIdempotentReplay, Is.True)
+        Assert.That(replayedStart.Events, Is.Empty)
+
+        let rangeCommand = succeeded "snapshot-range" range0
+
+        let completed =
+            ManifestContributionWorkflowActor.decideCommand [] started.Workflow rangeCommand (metadata "corr-snapshot-range")
+            |> expectOk
+
+        let replayedRange =
+            ManifestContributionWorkflowActor.decideCommand [] completed.Workflow rangeCommand (metadata "corr-snapshot-range-replay")
+            |> expectOk
+
+        Assert.That(replayedRange.WasIdempotentReplay, Is.True)
+        Assert.That(replayedRange.Events, Is.Empty)
+        Assert.That(replayedRange.Intents, Is.Empty)
+
+    /// Verifies bounded workflow progress uses a Cosmos-compatible JSON array shape.
+    [<Test>]
+    member _.BoundedProgressSerializesWithoutDictionaryKeys() =
+        let started =
+            ManifestContributionWorkflowActor.decideCommand
+                []
+                ManifestContributionWorkflowDto.Default
+                (start ManifestContributionDirection.Increment)
+                (metadata "corr-json-start")
+            |> expectOk
+
+        let progressed =
+            ManifestContributionWorkflowActor.decideCommand [] started.Workflow (succeeded "json-range" range0) (metadata "corr-json-range")
+            |> expectOk
+
+        let json = JsonSerializer.Serialize(progressed.Workflow, Grace.Shared.Constants.JsonSerializerOptions)
+        use document = JsonDocument.Parse json
+        let completedRanges = document.RootElement.GetProperty("CompletedRanges")
+        let failedRanges = document.RootElement.GetProperty("FailedRanges")
+
+        Assert.That(completedRanges.ValueKind, Is.EqualTo(JsonValueKind.Array))
+        Assert.That(completedRanges.GetArrayLength(), Is.EqualTo(1))
+        let completedRange = completedRanges[ 0 ].GetProperty("Range")
+        Assert.That(completedRange.ValueKind, Is.EqualTo(JsonValueKind.Object))
+
+        Assert.That(
+            completedRange
+                .GetProperty("StoragePoolId")
+                .GetString(),
+            Is.EqualTo(storagePoolId)
+        )
+
+        Assert.That(
+            completedRange
+                .GetProperty("ContentBlockAddress")
+                .GetString(),
+            Is.EqualTo(string range0.ContentBlockAddress)
+        )
+
+        let mutable ignoredProperty = Unchecked.defaultof<JsonElement>
+        Assert.That(completedRange.TryGetProperty("OrdinalStart", &ignoredProperty), Is.False)
+        Assert.That(completedRange.TryGetProperty("OrdinalCount", &ignoredProperty), Is.False)
+        Assert.That(failedRanges.ValueKind, Is.EqualTo(JsonValueKind.Array))
+
+    /// Verifies bounded failed-range progress retains enough identity for snapshot-only retries.
+    [<Test>]
+    member _.SnapshotOnlyRecoveryReplaysFailedRange() =
+        let started =
+            ManifestContributionWorkflowActor.decideCommand
+                []
+                ManifestContributionWorkflowDto.Default
+                (start ManifestContributionDirection.Increment)
+                (metadata "corr-failure-start")
+            |> expectOk
+
+        let failureCommand = failed "snapshot-failure" range0 "transient"
+
+        let failedRange =
+            ManifestContributionWorkflowActor.decideCommand [] started.Workflow failureCommand (metadata "corr-failure")
+            |> expectOk
+
+        let replay =
+            ManifestContributionWorkflowActor.decideCommand [] failedRange.Workflow failureCommand (metadata "corr-failure-replay")
+            |> expectOk
+
+        Assert.That(replay.WasIdempotentReplay, Is.True)
+        Assert.That(replay.Events, Is.Empty)
+        Assert.That(replay.Workflow.Revision, Is.EqualTo(failedRange.Workflow.Revision))
 
     /// Verifies that workflow Primary Key Combines Repository Id Storage Pool Id And Manifest Address.
     [<Test>]
@@ -120,6 +428,38 @@ type ManifestContributionWorkflowActorTests() =
         match replay with
         | Ok _ -> Assert.Fail("Expected reused start operation id with different payload to reject.")
         | Error error -> Assert.That(error.Error, Is.EqualTo("ManifestContributionWorkflow operation id was already used with a different payload."))
+
+    /// Verifies a workflow start can resume after bounded range progress replaced LastOperationId.
+    [<Test>]
+    member _.StartReplayAfterRangeProgressResumesCurrentWorkflow() =
+        let started =
+            ManifestContributionWorkflowActor.decideCommand
+                []
+                ManifestContributionWorkflowDto.Default
+                (start ManifestContributionDirection.Increment)
+                (metadata "corr-start-resume")
+            |> expectOk
+
+        let progressed =
+            ManifestContributionWorkflowActor.decideCommand [] started.Workflow (succeeded "range-resume" range0) (metadata "corr-range-resume")
+            |> expectOk
+
+        let replay =
+            ManifestContributionWorkflowActor.decideCommand [] progressed.Workflow (start ManifestContributionDirection.Increment) (metadata "corr-start-retry")
+            |> expectOk
+
+        Assert.That(replay.WasIdempotentReplay, Is.True)
+        Assert.That(replay.Events, Is.Empty)
+
+        Assert.That(
+            replay.Workflow.CompletedRanges
+            |> Array.exists (fun completed -> completed.Range = range0),
+            Is.True
+        )
+
+        let pending = ManifestContributionWorkflowActor.pendingRanges replay.Workflow
+        Assert.That(pending, Has.Length.EqualTo(1))
+        Assert.That(pending[0], Is.EqualTo(range1))
 
     /// Verifies that reused Range Success Operation Id With Different Range Rejects Instead Of Replaying.
     [<Test>]
@@ -182,7 +522,7 @@ type ManifestContributionWorkflowActorTests() =
             ManifestContributionWorkflowActor.decideCommand
                 completedEvents
                 range1Done.Workflow
-                (startWithOperation "workflow-restart" ManifestContributionDirection.Decrement [| range0 |])
+                (startWithOperationAtRevision "workflow-restart" ManifestContributionDirection.Decrement [| range0 |] 2L)
                 (metadata "corr-restart")
             |> expectOk
 
@@ -191,6 +531,73 @@ type ManifestContributionWorkflowActorTests() =
         let restartedPending = ManifestContributionWorkflowActor.pendingRanges restarted.Workflow
         Assert.That(restartedPending.Length, Is.EqualTo(1))
         Assert.That(restartedPending[0], Is.EqualTo(range0))
+
+    /// Verifies that a superseded completed start cannot reopen an older contribution cycle.
+    [<Test>]
+    member _.SupersededCompletedStartDoesNotReapplyContentBlockDelta() =
+        let olderStart = startWithOperationAtRevision "workflow-older" ManifestContributionDirection.Increment [| range0 |] 1L
+
+        let olderStarted =
+            ManifestContributionWorkflowActor.decideCommand [] ManifestContributionWorkflowDto.Default olderStart (metadata "corr-older-start")
+            |> expectOk
+
+        let olderCompleted =
+            ManifestContributionWorkflowActor.decideCommand [] olderStarted.Workflow (succeeded "workflow-older-range" range0) (metadata "corr-older-range")
+            |> expectOk
+
+        Assert.That(olderCompleted.Intents.Length, Is.EqualTo(1))
+
+        let newerStart = startWithOperationAtRevision "workflow-newer" ManifestContributionDirection.Decrement [| range0 |] 2L
+
+        let newerStarted =
+            ManifestContributionWorkflowActor.decideCommand [] olderCompleted.Workflow newerStart (metadata "corr-newer-start")
+            |> expectOk
+
+        let newerCompleted =
+            ManifestContributionWorkflowActor.decideCommand [] newerStarted.Workflow (succeeded "workflow-newer-range" range0) (metadata "corr-newer-range")
+            |> expectOk
+
+        Assert.That(newerCompleted.Intents.Length, Is.EqualTo(1))
+
+        let supersededReplay =
+            ManifestContributionWorkflowActor.decideCommand [] newerCompleted.Workflow olderStart (metadata "corr-older-replay")
+            |> expectOk
+
+        Assert.That(supersededReplay.WasIdempotentReplay, Is.True)
+        Assert.That(supersededReplay.Events, Is.Empty)
+        Assert.That(supersededReplay.Intents, Is.Empty)
+        Assert.That(supersededReplay.Workflow.StartOperationId, Is.EqualTo(newerCompleted.Workflow.StartOperationId))
+        Assert.That(supersededReplay.Workflow.Direction, Is.EqualTo(ManifestContributionDirection.Decrement))
+
+    /// Verifies that one counter revision cannot identify two different contribution operations.
+    [<Test>]
+    member _.SameCounterRevisionWithDifferentOperationRejects() =
+        let started =
+            ManifestContributionWorkflowActor.decideCommand
+                []
+                ManifestContributionWorkflowDto.Default
+                (startWithOperationAtRevision "workflow-revision-owner" ManifestContributionDirection.Increment [| range0 |] 7L)
+                (metadata "corr-revision-owner")
+            |> expectOk
+
+        let completed =
+            ManifestContributionWorkflowActor.decideCommand
+                []
+                started.Workflow
+                (succeeded "workflow-revision-owner-range" range0)
+                (metadata "corr-revision-owner-range")
+            |> expectOk
+
+        let conflicting =
+            ManifestContributionWorkflowActor.decideCommand
+                []
+                completed.Workflow
+                (startWithOperationAtRevision "workflow-revision-conflict" ManifestContributionDirection.Decrement [| range0 |] 7L)
+                (metadata "corr-revision-conflict")
+
+        match conflicting with
+        | Ok _ -> Assert.Fail("Expected a different operation at the current counter revision to reject.")
+        | Error error -> Assert.That(error.Error, Is.EqualTo("ManifestContributionWorkflow counter revision was already used by a different operation."))
 
     /// Verifies that range Progress Rejects When Actor Key Does Not Match Workflow Target.
     [<Test>]
@@ -261,7 +668,8 @@ type ManifestContributionWorkflowActorTests() =
                 otherStoragePoolId,
                 manifestAddress,
                 ManifestContributionDirection.Increment,
-                [| archiveRange |]
+                [| archiveRange |],
+                1L
             )
 
         let result =
@@ -334,7 +742,12 @@ type ManifestContributionWorkflowActorTests() =
         let pendingAfterFailure = ManifestContributionWorkflowActor.pendingRanges afterFailure
         Assert.That(pendingAfterFailure.Length, Is.EqualTo(1))
         Assert.That(pendingAfterFailure[0], Is.EqualTo(range1))
-        Assert.That(afterFailure.FailedRanges.ContainsKey(range1), Is.True)
+
+        Assert.That(
+            afterFailure.FailedRanges
+            |> Array.exists (fun failure -> failure.Range = range1),
+            Is.True
+        )
 
         let retrySucceeded =
             ManifestContributionWorkflowActor.decideCommand
@@ -440,3 +853,84 @@ type ManifestContributionWorkflowActorTests() =
 
         Assert.That(ManifestContributionWorkflowActor.blocksUnsafeDeletion range1Done.Workflow range0, Is.False)
         Assert.That(ManifestContributionWorkflowActor.blocksUnsafeDeletion range1Done.Workflow range1, Is.False)
+
+    /// A Handle request from a build that still wrote commands with the generated codec arrives here with its command
+    /// unreadable. The grain gives the typed refusal that build gave the same request, and writes nothing.
+    [<TestCase("request", "Start")>]
+    [<TestCase("request", "RecordRangeSucceeded")>]
+    [<TestCase("request", "RecordRangeFailed")>]
+    [<TestCase("request-without-caller-correlation", "Start")>]
+    [<TestCase("request-without-caller-correlation", "RecordRangeSucceeded")>]
+    [<TestCase("request-without-caller-correlation", "RecordRangeFailed")>]
+    [<TestCase("command-with-metadata", "Start")>]
+    [<TestCase("command-with-metadata", "RecordRangeSucceeded")>]
+    [<TestCase("command-with-metadata", "RecordRangeFailed")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.LegacyHandleRequestGetsThePriorTypedRefusalAndWritesNothing(shape: string, case: string) =
+        task {
+            let primaryKey = ManifestContributionWorkflowActor.primaryKey repositoryId storagePoolId manifestAddress
+            let decodedCommand, decodedMetadata = ManifestContributionWorkflowLegacyRequest.decode case
+
+            // This build reads the older build's command as null, and the request's EventMetadata after it as null too.
+            Assert.That(isNull (box decodedCommand), Is.True, "The older build's command reads as null.")
+            Assert.That(isNull (box decodedMetadata), Is.True, "The EventMetadata after that command reads as null.")
+
+            // "request" is the request as it arrives over RPC, from a caller that set its correlation id in the request
+            // context; "command-with-metadata" is the same unreadable command with the metadata intact.
+            let callerCorrelationId, metadataArgument, expectedCorrelationId =
+                match shape with
+                | "request" -> $"corr-caller-{case}", decodedMetadata, $"corr-caller-{case}"
+                | "request-without-caller-correlation" -> String.Empty, decodedMetadata, String.Empty
+                | "command-with-metadata" -> String.Empty, metadata $"corr-metadata-{case}", $"corr-metadata-{case}"
+                | other -> failwith $"Unknown shape {other}."
+
+            // The older build read the same request as this case with every field empty, and its decider refused that.
+            let emptyCase =
+                match case with
+                | "Start" -> ManifestContributionWorkflowCommand.Start(null, Guid.Empty, null, null, Unchecked.defaultof<_>, null, 0L)
+                | "RecordRangeSucceeded" -> ManifestContributionWorkflowCommand.RecordRangeSucceeded(null, Guid.Empty, null, null, Unchecked.defaultof<_>)
+                | "RecordRangeFailed" -> ManifestContributionWorkflowCommand.RecordRangeFailed(null, Guid.Empty, null, null, Unchecked.defaultof<_>, null)
+                | other -> failwith $"Unknown case {other}."
+
+            let priorRefusal =
+                match
+                    ManifestContributionWorkflowActor.decideCommandForKey
+                        (Some primaryKey)
+                        Seq.empty
+                        ManifestContributionWorkflowDto.Default
+                        emptyCase
+                        (metadata expectedCorrelationId)
+                    with
+                | Error error -> error
+                | Ok _ -> failwith "The decider accepted a command with every field empty."
+
+            let! delivery = ManifestContributionWorkflowLegacyRequest.deliver primaryKey callerCorrelationId decodedCommand metadataArgument
+
+            let thrown =
+                match delivery.Outcome with
+                | Choice2Of2 ex -> ex.GetType().FullName
+                | Choice1Of2 _ -> "nothing"
+
+            Assert.That(thrown, Is.EqualTo("nothing"), "Handle refuses a command it cannot read instead of throwing.")
+
+            match delivery.Outcome with
+            | Choice1Of2 (Error error) ->
+                Assert.That(error.Error, Is.EqualTo("ManifestContributionWorkflow command requires a non-empty operation id."))
+                Assert.That(error.Error, Is.EqualTo(priorRefusal.Error))
+                Assert.That(error.Exception, Is.EqualTo(priorRefusal.Exception))
+                Assert.That(error.Properties, Is.Empty)
+                Assert.That(error.CorrelationId, Is.EqualTo(expectedCorrelationId))
+            | other -> Assert.Fail($"Expected the typed refusal, got {other}.")
+
+            Assert.That(delivery.Document.Writes, Is.Zero, "Nothing is written.")
+            Assert.That(delivery.Document.Document.IsNone, Is.True, "The stored document is unchanged.")
+
+            let warnings =
+                delivery.Logs
+                |> List.filter (fun record -> record.Level = Microsoft.Extensions.Logging.LogLevel.Warning)
+
+            Assert.That(warnings, Has.Length.EqualTo(1), "The refusal logs one warning, as before.")
+            Assert.That(warnings.Head.Error, Is.EqualTo(priorRefusal.Error))
+            Assert.That(warnings.Head.CorrelationId, Is.EqualTo(expectedCorrelationId))
+            Assert.That(warnings.Head.Command, Is.EqualTo(nameof ManifestContributionWorkflowCommand))
+        }

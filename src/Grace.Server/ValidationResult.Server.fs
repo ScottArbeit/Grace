@@ -92,22 +92,19 @@ module ValidationResult =
     /// Records a validation result.
     let Record: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
-            async {
+            task {
                 use activity = activitySource.StartActivity("Record", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
 
-                let! parameters =
-                    context
-                    |> parse<RecordValidationResultParameters>
-                    |> Async.AwaitTask
+                let! parameters = context |> parse<RecordValidationResultParameters>
 
                 parameters.OwnerId <- graceIds.OwnerIdString
                 parameters.OrganizationId <- graceIds.OrganizationIdString
                 parameters.RepositoryId <- graceIds.RepositoryIdString
 
                 let validationResults = validationsForRecord parameters
-                let! validationsPassed = validationResults |> allPass |> Async.AwaitTask
+                let! validationsPassed = validationResults |> allPass
 
                 if validationsPassed then
                     let validationStatus =
@@ -157,27 +154,18 @@ module ValidationResult =
                     let actorProxy = ValidationResult.CreateActorProxy validationResultId graceIds.RepositoryId correlationId
                     let metadata = createMetadata context
 
-                    let! handleResult =
-                        actorProxy.Handle (ValidationResultCommand.Record validationResultDto) metadata
-                        |> Async.AwaitTask
+                    let! handleResult = actorProxy.Handle (ValidationResultCommand.Record validationResultDto) metadata
 
                     match handleResult with
-                    | Error graceError ->
-                        return!
-                            context
-                            |> result400BadRequest graceError
-                            |> Async.AwaitTask
+                    | Error graceError -> return! context |> result400BadRequest graceError
                     | Ok _ ->
-                        let! savedResult = actorProxy.Get correlationId |> Async.AwaitTask
+                        let! savedResult = actorProxy.Get correlationId
 
                         if savedResult.IsNone then
                             let graceError =
                                 GraceError.Create (ValidationResultError.getErrorMessage ValidationResultError.FailedWhileApplyingEvent) correlationId
 
-                            return!
-                                context
-                                |> result500ServerError graceError
-                                |> Async.AwaitTask
+                            return! context |> result500ServerError graceError
                         else
                             let graceReturnValue =
                                 (GraceReturnValue.Create savedResult.Value correlationId)
@@ -188,21 +176,13 @@ module ValidationResult =
                                     .enhance(nameof ValidationResultId, validationResultId)
                                     .enhance ("Path", context.Request.Path.Value)
 
-                            return!
-                                context
-                                |> result200Ok graceReturnValue
-                                |> Async.AwaitTask
+                            return! context |> result200Ok graceReturnValue
                 else
-                    let! validationError =
-                        validationResults
-                        |> getFirstError
-                        |> Async.AwaitTask
+                    let! validationError = validationResults |> getFirstError
 
                     let errorMessage = ValidationResultError.getErrorMessage (validationError: ValidationResultError option)
 
                     return!
                         context
                         |> result400BadRequest (GraceError.Create errorMessage correlationId)
-                        |> Async.AwaitTask
             }
-            |> Async.StartAsTask

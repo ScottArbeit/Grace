@@ -1,7 +1,7 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <PublishReadyToRun>false</PublishReadyToRun>
     <LangVersion>preview</LangVersion>
     <IsPackable>false</IsPackable>
@@ -14,11 +14,21 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="..\Grace.Server.Unit.Tests\ServiceBusReceiveBudget.fs" Link="ServiceBusReceiveBudget.fs" />
     <Compile Include="AspireTestHost.fs" />
+    <Compile Include="..\Grace.Server.Unit.Tests\ManifestContributionMeasurement.fs" Link="ManifestContributionMeasurement.fs" />
+    <Compile Include="..\Grace.Server.Unit.Tests\ManifestContributionDeadLetterMeasurement.fs" Link="ManifestContributionDeadLetterMeasurement.fs" />
+    <Compile Include="..\Grace.Server.Unit.Tests\ManifestContributionGroupedMeasurement.fs" Link="ManifestContributionGroupedMeasurement.fs" />
     <Compile Include="AspireTestHost.Diagnostics.Tests.fs" />
-    <Compile Include="OperationalFactsPublisher.AppHost.Tests.fs" />
+    <Compile Include="StartupSummary.Diagnostics.Tests.fs" />
+    <Compile Include="AppHostImages.Diagnostics.Tests.fs" />
+    <Compile Include="AppHost.Wiring.Tests.fs" />
     <Compile Include="General.Server.Tests.fs" />
-    <Compile Include="OperationsTracerBullet.Server.Tests.fs" />
+    <Compile Include="DirectoryVersionSizeDiagnosis.Server.Tests.fs" />
+    <Compile Include="TextContentSizeDiagnosis.Server.Tests.fs" />
+    <Compile Include="ArtifactSizeDiagnosis.Server.Tests.fs" />
+    <Compile Include="LibraryHttp.Server.Tests.fs" />
+    <Compile Include="LibrarySizeDiagnosis.Server.Tests.fs" />
     <Compile Include="Smoke.Server.Tests.fs" />
     <Compile Include="Slop.Server.Tests.fs" />
     <Compile Include="Owner.Server.Tests.fs" />
@@ -29,13 +39,34 @@
     <Compile Include="Eventing.Integration.Server.Tests.fs" />
     <Compile Include="Access.Server.Tests.fs" />
     <Compile Include="Storage.Server.Tests.fs" />
+    <Compile Include="LibraryAdmission.Server.Tests.fs" />
+    <Compile Include="LibrarySynchronization.Windows.Server.Tests.fs" />
     <Compile Include="DirectoryVersion.Server.Tests.fs" />
+    <Compile Include="MissingDirectoryVersionRecovery.Server.Tests.fs" />
+    <Compile Include="Cache.Server.Tests.fs" />
+    <Compile Include="CacheConnect.Diagnostics.Tests.fs" />
     <Compile Include="Diff.Server.Tests.fs" />
     <Compile Include="Reminder.Server.Tests.fs" />
+    <Compile Include="Reference.Server.Tests.fs" />
     <Compile Include="NotificationHub.Tests.fs" />
     <Compile Include="AgentSession.Server.Tests.fs" />
     <Compile Include="WorkItem.Integration.Server.Tests.fs" />
     <Compile Include="RestartDurability.Server.Tests.fs" />
+    <Compile Include="ManifestContributionAccounting.Server.Tests.fs" />
+    <Compile Include="StorageUsage.Server.Tests.fs" />
+    <Compile Include="RepositoryScope.Server.Tests.fs" />
+    <Compile Include="NameResolution.Server.Tests.fs" />
+    <Compile Include="PhysicalDeletion.Server.Tests.fs" />
+    <Compile Include="ManifestContributionGroupedRuntime.fs" />
+    <Compile Include="ManifestContributionBaseline.Measurement.Tests.fs" />
+    <Compile Include="ManifestContributionDeadLetter.Measurement.Tests.fs" />
+    <Compile Include="ManifestContributionTopologyCardinality.Measurement.Tests.fs" />
+    <Compile Include="ManifestContributionDuplicateBacklog.Measurement.Tests.fs" />
+    <Compile Include="ManifestContributionRedisRestart.Measurement.Tests.fs" />
+    <Compile Include="ManifestContributionServerRestart.Measurement.Tests.fs" />
+    <Compile Include="ManifestContributionRepair.Measurement.Tests.fs" />
+    <Compile Include="ManifestContributionGrouped.Measurement.Tests.fs" />
+    <Compile Include="RepositoryCounterRecentResult.Integration.Server.Tests.fs" />
     <Compile Include="Policy.Server.Tests.fs" />
     <Compile Include="Queue.Integration.Server.Tests.fs" />
     <Compile Include="PromotionSet.Integration.Server.Tests.fs" />
@@ -48,36 +79,37 @@
 
   <ItemGroup>
     <PackageReference Include="Ben.Demystifier" Version="0.4.1" />
-    <PackageReference Include="Aspire.Hosting.Testing" Version="13.4.3" />
+    <PackageReference Include="Aspire.Hosting.Testing" Version="17.0.1" />
     <PackageReference Include="FSharp.Control.TaskSeq" Version="1.1.1" />
-    <PackageReference Include="FsCheck" Version="3.3.3" />
-    <PackageReference Include="FsCheck.NUnit" Version="3.3.3" />
-    <PackageReference Include="FsUnit" Version="7.1.1" />
-    <PackageReference Include="Microsoft.Data.SqlClient" Version="6.1.3" />
-    <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="10.0.9" />
-    <PackageReference Include="Microsoft.AspNetCore.SignalR.Protocols.Json" Version="10.0.9" />
-    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.6.0" />
-    <PackageReference Include="NUnit" Version="4.6.1" />
-    <PackageReference Include="NUnit3TestAdapter" Version="6.2.0" />
-    <PackageReference Include="NUnit.Analyzers" Version="4.14.0">
+    <PackageReference Include="FsCheck" Version="3.6.0" />
+    <PackageReference Include="FsCheck.NUnit" Version="3.6.0" />
+    <PackageReference Include="FsUnit" Version="8.0.0" />
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="11.0.0" />
+    <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="11.0.1" />
+    <PackageReference Include="Microsoft.AspNetCore.SignalR.Protocols.Json" Version="11.0.1" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+    <PackageReference Include="NUnit" Version="5.0.0" />
+    <PackageReference Include="NUnit3TestAdapter" Version="6.4.0" />
+    <PackageReference Include="NUnit.Analyzers" Version="4.15.0">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
-    <PackageReference Include="coverlet.collector" Version="10.0.1">
+    <PackageReference Include="coverlet.collector" Version="10.1.1">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\Grace.Operations.Data\Grace.Operations.Data.fsproj" />
+    <ProjectReference Include="..\Grace.CLI\Grace.CLI.fsproj" />
     <ProjectReference Include="..\Grace.Aspire.AppHost\Grace.Aspire.AppHost.csproj" />
+    <ProjectReference Include="..\Grace.Cache\Grace.Cache.fsproj" />
     <ProjectReference Include="..\Grace.SDK\Grace.SDK.fsproj" />
     <ProjectReference Include="..\Grace.Server\Grace.Server.fsproj" />
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Update="FSharp.Core" Version="10.1.301" />
+    <PackageReference Update="FSharp.Core" Version="11.0.102" />
   </ItemGroup>
 
 </Project>

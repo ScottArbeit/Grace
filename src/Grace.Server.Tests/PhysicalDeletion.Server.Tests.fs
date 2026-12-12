@@ -1,0 +1,1100 @@
+namespace Grace.Server.Tests
+
+open Grace.Actors.Constants
+open Grace.Actors.Interfaces
+open Grace.Server.Tests.Services
+open Grace.Shared
+open Grace.Shared.Utilities
+open Microsoft.Azure.Cosmos
+open NUnit.Framework
+open Orleans
+open Orleans.Core.Internal
+open System
+open System.Net
+open System.Net.Http
+open System.Text.Json
+open System.Threading.Tasks
+
+/// One kind of resource that has public delete and undelete routes, with what a test needs to drive and inspect it.
+type internal DeletableResource =
+    {
+        /// The route prefix, such as "owner".
+        Kind: string
+        /// The Orleans storage state name of its event record.
+        StateName: string
+        /// The field of its Created event that holds its ID.
+        CreatedIdField: string
+        /// The property of its DTO that holds its ID.
+        DtoIdField: string
+        /// The actor name its physical-deletion reminder carries.
+        ActorName: string
+        /// Creates a new resource and returns its ID.
+        Create: unit -> Task<string>
+        /// Builds the delete parameters for the resource.
+        DeleteParameters: string -> obj
+        /// Builds the undelete parameters for the resource.
+        UndeleteParameters: string -> obj
+        /// Builds the get parameters for the resource.
+        GetParameters: string -> obj
+        /// Asks the resource's grain to deactivate, so the next request loads it from storage.
+        Deactivate: IClusterClient -> string -> Task
+    }
+
+/// Proves #1162: a physical-deletion reminder erases an owner, organization, or repository only while the deletion
+/// that scheduled it is still the current one. Each test delivers the reminder the delete really scheduled, through a
+/// real Orleans client and the Reminder actor's own entry point, instead of waiting out the retention period. Also proves
+/// #1155: once a repository is erased, a server whose cache still lists it answers like a missing repository.
+[<NonParallelizable>]
+type PhysicalDeletionAspireTests() =
+
+    /// Sends a JSON POST with an explicit correlation ID, so the test knows the ID the delete's events and reminder carry.
+    let postAsync (path: string) (parameters: obj) (correlationId: string) =
+        task {
+            use request = new HttpRequestMessage(HttpMethod.Post, path)
+            request.Content <- createJsonContent parameters
+            request.Headers.Add(Constants.CorrelationIdHeaderKey, correlationId)
+            use! response = Client.SendAsync request
+            let! body = response.Content.ReadAsStringAsync()
+            return response.StatusCode, body
+        }
+
+    /// Posts and requires 200, and returns the correlation ID the request used.
+    let postOkAsync (path: string) (setCorrelationId: string -> obj) =
+        task {
+            let correlationId = generateCorrelationId ()
+            let! status, body = postAsync path (setCorrelationId correlationId) correlationId
+            Assert.That(status, Is.EqualTo HttpStatusCode.OK, $"{path}: {body}")
+            return correlationId
+        }
+
+    /// Marks a grain's activation for deactivation; Orleans delivers the next call to a new activation.
+    let deactivate (grain: Runtime.IAddressable) =
+        grain
+            .AsReference<IGrainManagementExtension>()
+            .DeactivateOnIdle()
+            .AsTask()
+
+    /// Sets the repository's logical-delete days to 0: a committed deletion's reminder erases only after the deletion's
+    /// recorded recovery deadline, and these tests deliver that reminder right away (#1220).
+    let setNoRecoveryPeriodAsync (repositoryId: string) =
+        task {
+            let parameters =
+                dict [ "OwnerId", box ownerId
+                       "OrganizationId", box organizationId
+                       "RepositoryId", box repositoryId
+                       "LogicalDeleteDays", box 0.0f
+                       "CorrelationId", box (generateCorrelationId ()) ]
+
+            use! response = Client.PostAsync("/repository/setLogicalDeleteDays", createJsonContent parameters)
+            Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, "Setting the repository's logical-delete days to 0 failed.")
+        }
+
+    let owner =
+        {
+            Kind = "owner"
+            StateName = StateName.Owner
+            CreatedIdField = "ownerId"
+            DtoIdField = "OwnerId"
+            ActorName = ActorName.Owner
+            Create =
+                fun () ->
+                    task {
+                        let id = $"{Guid.NewGuid()}"
+
+                        let! _ =
+                            postOkAsync "/owner/create" (fun correlationId ->
+                                let parameters = Parameters.Owner.CreateOwnerParameters()
+                                parameters.OwnerId <- id
+                                parameters.OwnerName <- $"DeletionOwner{Guid.NewGuid():N}"
+                                parameters.CorrelationId <- correlationId
+                                parameters)
+
+                        return id
+                    }
+            DeleteParameters =
+                fun id ->
+                    let parameters = Parameters.Owner.DeleteOwnerParameters()
+                    parameters.OwnerId <- id
+                    parameters.Force <- true
+                    parameters.DeleteReason <- "#1162 physical-deletion test"
+                    parameters
+            UndeleteParameters =
+                fun id ->
+                    let parameters = Parameters.Owner.UndeleteOwnerParameters()
+                    parameters.OwnerId <- id
+                    parameters
+            GetParameters =
+                fun id ->
+                    let parameters = Parameters.Owner.GetOwnerParameters()
+                    parameters.OwnerId <- id
+                    parameters
+            Deactivate = fun client id -> deactivate (client.GetGrain<IOwnerActor>(Guid.Parse id))
+        }
+
+    let organization =
+        {
+            Kind = "organization"
+            StateName = StateName.Organization
+            CreatedIdField = "organizationId"
+            DtoIdField = "OrganizationId"
+            ActorName = ActorName.Organization
+            Create =
+                fun () ->
+                    task {
+                        let id = $"{Guid.NewGuid()}"
+
+                        let! _ =
+                            postOkAsync "/organization/create" (fun correlationId ->
+                                let parameters = Parameters.Organization.CreateOrganizationParameters()
+                                parameters.OwnerId <- ownerId
+                                parameters.OrganizationId <- id
+                                parameters.OrganizationName <- $"DeletionOrganization{Guid.NewGuid():N}"
+                                parameters.CorrelationId <- correlationId
+                                parameters)
+
+                        return id
+                    }
+            DeleteParameters =
+                fun id ->
+                    let parameters = Parameters.Organization.DeleteOrganizationParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- id
+                    parameters.Force <- true
+                    parameters.DeleteReason <- "#1162 physical-deletion test"
+                    parameters
+            UndeleteParameters =
+                fun id ->
+                    let parameters = Parameters.Organization.UndeleteOrganizationParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- id
+                    parameters
+            GetParameters =
+                fun id ->
+                    let parameters = Parameters.Organization.GetOrganizationParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- id
+                    parameters
+            Deactivate = fun client id -> deactivate (client.GetGrain<IOrganizationActor>(Guid.Parse id))
+        }
+
+    let repository =
+        {
+            Kind = "repository"
+            StateName = StateName.Repository
+            CreatedIdField = "repositoryId"
+            DtoIdField = "RepositoryId"
+            ActorName = ActorName.Repository
+            Create =
+                fun () ->
+                    task {
+                        let id = $"{Guid.NewGuid()}"
+
+                        let! _ =
+                            postOkAsync "/repository/create" (fun correlationId ->
+                                let parameters = Parameters.Repository.CreateRepositoryParameters()
+                                parameters.OwnerId <- ownerId
+                                parameters.OrganizationId <- organizationId
+                                parameters.RepositoryId <- id
+                                parameters.RepositoryName <- $"deletion-{Guid.NewGuid():N}"
+                                parameters.CorrelationId <- correlationId
+                                parameters)
+
+                        return id
+                    }
+            DeleteParameters =
+                fun id ->
+                    let parameters = Parameters.Repository.DeleteRepositoryParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- organizationId
+                    parameters.RepositoryId <- id
+                    parameters.Force <- true
+                    parameters.DeleteReason <- "#1162 physical-deletion test"
+                    parameters
+            UndeleteParameters =
+                fun id ->
+                    let parameters = Parameters.Repository.UndeleteRepositoryParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- organizationId
+                    parameters.RepositoryId <- id
+                    parameters
+            GetParameters =
+                fun id ->
+                    let parameters = Parameters.Repository.GetRepositoryParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- organizationId
+                    parameters.RepositoryId <- id
+                    parameters
+            Deactivate = fun client id -> deactivate (client.GetGrain<IRepositoryActor>(Guid.Parse id))
+        }
+
+    let resourceOf kind =
+        match kind with
+        | "owner" -> owner
+        | "organization" -> organization
+        | "repository" -> repository
+        | other -> failwith $"Unknown resource kind {other}."
+
+    /// Holds the host's reminder-service lock while `work` runs, so its ReminderService delivers no Reminder until the
+    /// test has delivered its own (#1220). The service runs only while it holds this lock, and retries each second.
+    /// One client acquires, runs `work` and releases; once an acquire has been sent, release runs whatever happens, and
+    /// a failure of `work` wins over a failed release. Release is holder-checked, so it changes nothing unless this
+    /// holder holds the lock.
+    let withReminderServicePausedAsync (state: TestHostState) (work: unit -> Task) =
+        AspireTestHost.OrleansClient.withClientAsync state (fun client ->
+            task {
+                let reminderLock = client.GetGrain<IGlobalLockActor>(LockName.ReminderLock)
+                let holder = $"physical-deletion-test-{Guid.NewGuid():N}"
+                let acquireSent = ref false
+                let acquired = ref false
+                let failure = ref None
+
+                try
+                    let giveUpAt = DateTime.UtcNow.AddMinutes(2.0)
+
+                    while not acquired.Value && DateTime.UtcNow < giveUpAt do
+                        acquireSent.Value <- true
+                        let! locked = reminderLock.AcquireLock(holder)
+                        acquired.Value <- locked
+
+                        if not locked then do! Task.Delay(TimeSpan.FromSeconds(1.0))
+
+                    Assert.That(acquired.Value, Is.True, "The reminder service's lock was not acquired.")
+                    do! work ()
+                with
+                | ex -> failure.Value <- Some ex
+
+                // The finally: release on the same client, before withClientAsync stops and disposes it. The lock has no
+                // expiry, so release tries up to 3 times, 1 s apart, within 30 s in all. `releaseFailure` holds a fixed
+                // name for the last failure: an exception's type name, or "Error" for a confirmed holder's Error answer.
+                let releaseFailure = ref None
+
+                if acquireSent.Value then
+                    let releaseDeadline = DateTime.UtcNow.AddSeconds(30.0)
+                    let timeLeft () = max TimeSpan.Zero (releaseDeadline - DateTime.UtcNow)
+                    let attempts = ref 0
+                    let finished = ref false
+                    let faulted = ref false
+
+                    while not finished.Value
+                          && attempts.Value < 3
+                          && timeLeft () > TimeSpan.Zero do
+                        attempts.Value <- attempts.Value + 1
+
+                        try
+                            let! released =
+                                reminderLock
+                                    .ReleaseLock(holder)
+                                    .WaitAsync(timeLeft ())
+
+                            finished.Value <- true
+
+                            match released with
+                            | Ok () -> releaseFailure.Value <- None
+                            // An Error means this holder doesn't hold the lock (GlobalLock.Actor.fs:57-69). That's harmless
+                            // unless this holder's acquire confirmed and no earlier attempt may have released it.
+                            | Error _ when acquired.Value && not faulted.Value -> releaseFailure.Value <- Some "Error"
+                            | Error _ -> releaseFailure.Value <- None
+                        with
+                        | ex ->
+                            faulted.Value <- true
+                            releaseFailure.Value <- Some(ex.GetType().Name)
+
+                        if not finished.Value && attempts.Value < 3 then
+                            do! Task.Delay(min (TimeSpan.FromSeconds(1.0)) (timeLeft ()))
+
+                let releaseMessage = "The reminder service's lock was not released; later tests may see delayed Reminder processing."
+
+                match failure.Value, releaseFailure.Value with
+                | Some ex, releaseError ->
+                    if releaseError.IsSome then
+                        TestContext.Progress.WriteLine(releaseMessage)
+                        TestContext.Progress.Flush()
+
+                    System
+                        .Runtime
+                        .ExceptionServices
+                        .ExceptionDispatchInfo
+                        .Capture(ex)
+                        .Throw()
+                | None, Some failureName -> Assert.Fail($"{releaseMessage} ({failureName})")
+                | None, None -> ()
+            })
+
+    /// Runs `work`, which deletes a resource and delivers that delete's Reminder itself. For a repository, it first sets
+    /// no recovery period, and holds the reminder service's lock throughout, so the delivered Reminder is past its
+    /// recorded deadline and the host's ReminderService can't deliver it first (#1220). Other resources run `work` as is.
+    let deliverOwnReminderAsync (state: TestHostState) (resource: DeletableResource) (id: string) (work: unit -> Task) =
+        if resource.Kind = repository.Kind then
+            withReminderServicePausedAsync state (fun () ->
+                task {
+                    do! setNoRecoveryPeriodAsync id
+                    do! work ()
+                })
+            :> Task
+        else
+            work ()
+
+    /// Sets the correlation ID on a parameters object built by the resource.
+    let withCorrelationId (parameters: obj) (correlationId: string) =
+        (parameters :?> Parameters.Common.CommonParameters).CorrelationId <- correlationId
+        parameters
+
+    /// Logically deletes the resource with force, and returns the delete's correlation ID.
+    let deleteAsync (resource: DeletableResource) id = postOkAsync $"/{resource.Kind}/delete" (withCorrelationId (resource.DeleteParameters id))
+
+    /// Undeletes the resource.
+    let undeleteAsync (resource: DeletableResource) id =
+        task {
+            let! _ = postOkAsync $"/{resource.Kind}/undelete" (withCorrelationId (resource.UndeleteParameters id))
+            return ()
+        }
+
+    /// Runs a Cosmos query that returns one value per matching document.
+    let queryAsync (state: TestHostState) (query: QueryDefinition) : Task<'T list> =
+        task {
+            use client = AspireTestHost.createCosmosClient state
+            let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
+            use iterator = container.GetItemQueryIterator<'T>(query)
+            let values = ResizeArray<'T>()
+
+            while iterator.HasMoreResults do
+                let! page = iterator.ReadNextAsync()
+                values.AddRange page
+
+            return List.ofSeq values
+        }
+
+    /// Counts the events in each stored record of the resource. A cleared record has no events, so it isn't listed.
+    let eventCountsAsync (state: TestHostState) (resource: DeletableResource) (id: string) =
+        QueryDefinition(
+            $"SELECT VALUE ARRAY_LENGTH(c.State) FROM c WHERE c.GrainType = @grainType AND c.State[0].Event.created.{resource.CreatedIdField} = @id"
+        )
+            .WithParameter("@grainType", resource.StateName)
+            .WithParameter("@id", id)
+        |> fun query -> (queryAsync state query: Task<int list>)
+
+    /// Finds the physical-deletion reminder the delete with `deleteCorrelationId` scheduled.
+    let findReminderAsync (state: TestHostState) (resource: DeletableResource) (deleteCorrelationId: string) =
+        task {
+            let! reminderIds =
+                QueryDefinition(
+                    "SELECT VALUE c.State.Reminder.ReminderId FROM c WHERE c.GrainType = @grainType AND c.State.Reminder.ActorName = @actorName AND c.State.Reminder.CorrelationId = @correlationId"
+                )
+                    .WithParameter("@grainType", StateName.Reminder)
+                    .WithParameter("@actorName", resource.ActorName)
+                    .WithParameter("@correlationId", deleteCorrelationId)
+                |> fun query -> (queryAsync state query: Task<string list>)
+
+            Assert.That(reminderIds, Has.Length.EqualTo 1, $"The {resource.Kind} delete schedules exactly one physical-deletion reminder.")
+            return Guid.Parse reminderIds.Head
+        }
+
+    /// Delivers a reminder through the Reminder actor's entry point, the way the reminder service does when it's due.
+    let deliverReminderAsync (state: TestHostState) (reminderId: Guid) =
+        AspireTestHost.OrleansClient.withClientAsync state (fun client ->
+            task {
+                let! result =
+                    client
+                        .GetGrain<IReminderActor>(reminderId)
+                        .Remind(generateCorrelationId ())
+
+                match result with
+                | Ok () -> ()
+                | Error error -> Assert.Fail($"Delivering reminder {reminderId} failed: {error}")
+            })
+
+    /// Deactivates the resource's grain, so what the test reads next is what storage holds.
+    let reloadAsync (state: TestHostState) (resource: DeletableResource) (id: string) =
+        AspireTestHost.OrleansClient.withClientAsync state (fun client -> resource.Deactivate client id)
+
+    /// Requires the resource's stored record to still hold exactly `expected` events.
+    let assertKeptAsync state resource id (expected: int list) situation =
+        task {
+            do! reloadAsync state resource id
+            let! after = eventCountsAsync state resource id
+            Assert.That(after, Is.EqualTo expected, $"{resource.Kind}: {situation}")
+        }
+
+    /// Requires the resource's stored record to be gone.
+    let assertErasedAsync state resource id situation =
+        task {
+            do! reloadAsync state resource id
+            let! after = eventCountsAsync state resource id
+            Assert.That(after, Is.Empty, $"{resource.Kind}: {situation}")
+        }
+
+    /// Reads the resource through its `/get` route and requires the same resource, not deleted.
+    let assertReadsUndeletedAsync (resource: DeletableResource) (id: string) =
+        task {
+            let correlationId = generateCorrelationId ()
+            let! status, body = postAsync $"/{resource.Kind}/get" (withCorrelationId (resource.GetParameters id) correlationId) correlationId
+            Assert.That(status, Is.EqualTo HttpStatusCode.OK, $"{resource.Kind}: get after the reminder. Body: {body}")
+            use document = JsonDocument.Parse body
+            let dto = document.RootElement.GetProperty("ReturnValue")
+
+            Assert.That(dto.GetProperty(resource.DtoIdField).GetString(), Is.EqualTo(id).IgnoreCase, $"{resource.Kind}: the same resource. Body: {body}")
+
+            match dto.TryGetProperty("DeletedAt") with
+            | true, deletedAt -> Assert.That(deletedAt.ValueKind, Is.EqualTo JsonValueKind.Null, $"{resource.Kind}: still undeleted. Body: {body}")
+            | _ -> ()
+        }
+
+    /// Writes one line naming the checks a case passed. Each test calls it as its last statement, so it is written
+    /// only when every assertion before it held; Validate's console otherwise lists only failed and skipped tests. Like
+    /// AspireTestHost's logProgress, it also writes to standard error, which the default console logger shows for a
+    /// passing test.
+    let writeReceipt (scenario: string) (kind: string) (checks: string) =
+        let receipt = $"Grace.Server.Tests progress: #1162 receipt {scenario} {kind}: {checks}"
+        TestContext.Progress.WriteLine(receipt)
+        TestContext.Progress.Flush()
+        Console.Error.WriteLine(receipt)
+        Console.Error.Flush()
+
+    /// Creates a repository with the given ID and name in the given organization, and requires 200.
+    let createRepositoryAsync (organization: string) (repositoryId: string) (repositoryName: string) =
+        task {
+            let! _ =
+                postOkAsync "/repository/create" (fun correlationId ->
+                    let parameters = Parameters.Repository.CreateRepositoryParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- organization
+                    parameters.RepositoryId <- repositoryId
+                    parameters.RepositoryName <- repositoryName
+                    parameters.CorrelationId <- correlationId
+                    parameters)
+
+            return ()
+        }
+
+    /// Calls `POST /repository/get` naming the organization and either the repository's ID or, when `repositoryId` is
+    /// empty, its name.
+    let getRepositoryAsync (organization: string) (repositoryId: string) (repositoryName: string) (correlationId: string) =
+        let parameters = Parameters.Repository.GetRepositoryParameters()
+        parameters.OwnerId <- ownerId
+        parameters.OrganizationId <- organization
+        parameters.RepositoryId <- repositoryId
+        parameters.RepositoryName <- repositoryName
+        parameters.CorrelationId <- correlationId
+        postAsync "/repository/get" parameters correlationId
+
+    /// Requires a `POST /repository/get` answer of 200 with the repository `repositoryId` recorded under the test owner
+    /// and `organization`, the scope the same caller asked for.
+    let assertRepositoryAnswer (organization: string) (repositoryId: string) (status: HttpStatusCode, body: string) (situation: string) =
+        Assert.That(status, Is.EqualTo HttpStatusCode.OK, $"{situation}. Body: {body}")
+        use document = JsonDocument.Parse body
+        let repository = document.RootElement.GetProperty("ReturnValue")
+        Assert.That(repository.GetProperty("RepositoryId").GetString(), Is.EqualTo(repositoryId).IgnoreCase, $"{situation}. Body: {body}")
+        Assert.That(repository.GetProperty("OwnerId").GetString(), Is.EqualTo(ownerId).IgnoreCase, $"{situation}. Body: {body}")
+
+        Assert.That(
+            repository
+                .GetProperty("OrganizationId")
+                .GetString(),
+            Is.EqualTo(organization).IgnoreCase,
+            $"{situation}. Body: {body}"
+        )
+
+    /// Removes the time an answer was written and replaces `named` (an ID or name the request sent) with a
+    /// placeholder, so two answers to requests that differ only in that value can be compared.
+    let normalize (named: string) (body: string) =
+        let node = Nodes.JsonNode.Parse body
+
+        match node with
+        | :? Nodes.JsonObject as answer ->
+            [ "EventTime"; "eventTime" ]
+            |> List.iter (fun name -> answer.Remove name |> ignore)
+        | _ -> ()
+
+        node
+            .ToJsonString()
+            .Replace(named, "<named>", StringComparison.OrdinalIgnoreCase)
+
+    /// Sends `get` for `gone` and then for `missing` (an ID or name no repository has) with the same correlation ID,
+    /// and requires the same status and body for both: the missing-repository answer, which ValidateIds gives as 400.
+    let assertAnswersLikeMissingAsync (get: string -> string -> Task<HttpStatusCode * string>) (gone: string) (missing: string) (situation: string) =
+        task {
+            let correlationId = generateCorrelationId ()
+            let! goneStatus, goneBody = get gone correlationId
+            let! missingStatus, missingBody = get missing correlationId
+
+            TestContext.Progress.WriteLine($"#1155 {situation}: erased repository -> {int goneStatus} {goneBody}")
+            TestContext.Progress.WriteLine($"#1155 {situation}: missing repository -> {int missingStatus} {missingBody}")
+
+            Assert.That(missingStatus, Is.EqualTo HttpStatusCode.BadRequest, $"{situation}: a missing repository's answer. Body: {missingBody}")
+            Assert.That(goneStatus, Is.EqualTo missingStatus, $"{situation}: status. Erased-repository body: {goneBody}")
+            Assert.That(normalize gone goneBody, Is.EqualTo(normalize missing missingBody), $"{situation}: body.")
+        }
+
+    /// Logically deletes the repository with force, then delivers the physical-deletion reminder that delete scheduled,
+    /// and requires its stored record to be gone. Requests in between pass ValidateIds on the server's cache.
+    let eraseRepositoryAsync (state: TestHostState) (repositoryId: string) =
+        deliverOwnReminderAsync state repository repositoryId (fun () ->
+            task {
+                let! deleteCorrelationId = deleteAsync repository repositoryId
+                let! reminderId = findReminderAsync state repository deleteCorrelationId
+                do! deliverReminderAsync state reminderId
+                let! after = eventCountsAsync state repository repositoryId
+                Assert.That(after, Is.Empty, "The reminder erased the repository's record.")
+            })
+
+    /// Requires a by-name `POST /repository/get` answer of 200 with `repositoryId` and the current name `currentName`.
+    let assertRepositoryNamed (organization: string) (repositoryId: string) (currentName: string) (answer: HttpStatusCode * string) (situation: string) =
+        assertRepositoryAnswer organization repositoryId answer situation
+        use document = JsonDocument.Parse(snd answer)
+
+        Assert.That(
+            document
+                .RootElement
+                .GetProperty("ReturnValue")
+                .GetProperty("RepositoryName")
+                .GetString(),
+            Is.EqualTo currentName,
+            $"{situation}. Body: {snd answer}"
+        )
+
+    /// A failed initial branch step: the repository ID's initial branch survives physical deletion, recorded under the
+    /// erased repository's organization.
+    let initialBranchExists =
+        [
+            Validation.Errors.RepositoryError.getErrorMessage Validation.Errors.RepositoryError.FailedCreatingInitialBranch
+            Validation.Errors.BranchError.getErrorMessage Validation.Errors.BranchError.BranchAlreadyExists
+        ]
+
+    /// Counts the events in each stored Repository record whose Created event has this ID, owner, organization, and
+    /// name. Reads storage directly, so it doesn't depend on what `POST /repository/get` answers.
+    let createdRecordEventCountsAsync (state: TestHostState) (organization: string) (repositoryId: string) (repositoryName: string) =
+        QueryDefinition(
+            "SELECT VALUE ARRAY_LENGTH(c.State) FROM c WHERE c.GrainType = @grainType AND c.State[0].Event.created.repositoryId = @repositoryId AND LOWER(c.State[0].Event.created.ownerId) = @ownerId AND LOWER(c.State[0].Event.created.organizationId) = @organizationId AND c.State[0].Event.created.repositoryName = @repositoryName"
+        )
+            .WithParameter("@grainType", repository.StateName)
+            .WithParameter("@repositoryId", repositoryId)
+            .WithParameter("@ownerId", ownerId.ToLowerInvariant())
+            .WithParameter("@organizationId", organization.ToLowerInvariant())
+            .WithParameter("@repositoryName", repositoryName)
+        |> fun query -> (queryAsync state query: Task<int list>)
+
+    /// Calls `POST /repository/create` with the given ID and name in the given organization, and returns its answer.
+    let tryCreateRepositoryAsync (organization: string) (repositoryId: string) (repositoryName: string) =
+        let correlationId = generateCorrelationId ()
+        let parameters = Parameters.Repository.CreateRepositoryParameters()
+        parameters.OwnerId <- ownerId
+        parameters.OrganizationId <- organization
+        parameters.RepositoryId <- repositoryId
+        parameters.RepositoryName <- repositoryName
+        parameters.CorrelationId <- correlationId
+        postAsync "/repository/create" parameters correlationId
+
+    /// Partial initialization: reusing an erased repository's ID through `POST /repository/create` answers 400 at an
+    /// initialization step after the Repository grain has already persisted its Created event, which nothing rolls
+    /// back. Requires that failure, naming the failed step, and requires storage to hold exactly one record for the new
+    /// repository whose only event is that Created event, so later reads exercise the record it left.
+    let createRepositoryPartiallyAsync (state: TestHostState) (organization: string) (repositoryId: string) (repositoryName: string) (failedStep: string list) =
+        task {
+            let! status, body = tryCreateRepositoryAsync organization repositoryId repositoryName
+
+            Assert.That(status, Is.EqualTo HttpStatusCode.BadRequest, $"Partial initialization: the reusing create fails. Body: {body}")
+
+            failedStep
+            |> List.iter (fun message -> Assert.That(body, Does.Contain message, $"Partial initialization: the failed step. Body: {body}"))
+
+            let! created = createdRecordEventCountsAsync state organization repositoryId repositoryName
+
+            Assert.That(
+                created,
+                Is.EqualTo [ 1 ],
+                "Partial initialization: storage holds the new repository's Created event, and nothing else, despite the 400."
+            )
+        }
+
+    /// Reuses an erased repository's ID through `POST /repository/create` and requires neither answer. #1219 decides
+    /// that Grace refuses this create until permanent deletion has removed everything the erased repository left; until
+    /// then the answer depends on what was left. Requires only that storage holds exactly one record whose Created event
+    /// names the new repository, so later reads exercise the record the create left.
+    let reuseRepositoryIdAsync (state: TestHostState) (organization: string) (repositoryId: string) (repositoryName: string) =
+        task {
+            let! status, body = tryCreateRepositoryAsync organization repositoryId repositoryName
+            TestContext.Progress.WriteLine($"#1155 create reusing an erased repository's ID -> {int status} {body}")
+
+            let! created = createdRecordEventCountsAsync state organization repositoryId repositoryName
+
+            Assert.That(
+                List.length created,
+                Is.EqualTo 1,
+                $"Reused ID: storage holds one record created under the new name. The create answered {int status}: {body}"
+            )
+        }
+
+    /// Creates a repository named `name`, warms the server's name cache with a by-name read, and erases it. Returns its
+    /// ID.
+    let createWarmByNameAndEraseAsync (state: TestHostState) (name: string) =
+        task {
+            let repositoryId = $"{Guid.NewGuid()}"
+            do! createRepositoryAsync organizationId repositoryId name
+
+            let! warm = getRepositoryAsync organizationId String.Empty name (generateCorrelationId ())
+            assertRepositoryNamed organizationId repositoryId name warm "A by-name read before the deletion"
+
+            do! eraseRepositoryAsync state repositoryId
+            return repositoryId
+        }
+
+    /// Creates a repository named `oldName`, warms the server's name cache with a by-name read, erases it, and reuses
+    /// its ID for `newName` in `newOrganization`, which leaves a partially initialized record (see
+    /// createRepositoryPartiallyAsync).
+    let eraseAndPartiallyReuseIdAsync (state: TestHostState) (oldName: string) (newOrganization: string) (newName: string) (failedStep: string list) =
+        task {
+            let! repositoryId = createWarmByNameAndEraseAsync state oldName
+            do! createRepositoryPartiallyAsync state newOrganization repositoryId newName failedStep
+        }
+
+    /// Done when (#1155): after a right-organization `POST /repository/get` warms the server's cache and the
+    /// repository is physically deleted, the same request gets the same status and body as a repository ID that
+    /// doesn't exist, not 200 with an empty repository.
+    [<Test>]
+    member _.``a physically deleted repository named by ID answers like a missing repository on a warm cache``() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let repositoryId = $"{Guid.NewGuid()}"
+            do! createRepositoryAsync organizationId repositoryId $"erased-{Guid.NewGuid():N}"
+
+            let! warm = getRepositoryAsync organizationId repositoryId String.Empty (generateCorrelationId ())
+            assertRepositoryAnswer organizationId repositoryId warm "A right-organization read before the deletion"
+
+            do! eraseRepositoryAsync state repositoryId
+
+            do!
+                assertAnswersLikeMissingAsync
+                    (fun id correlationId -> getRepositoryAsync organizationId id String.Empty correlationId)
+                    repositoryId
+                    $"{Guid.NewGuid()}"
+                    "by ID, cache warm"
+
+            writeReceipt
+                "erased-repository-by-id"
+                "repository"
+                "created 200; get 200; deleted 200; reminder erased the record; get answers 400 like a missing ID"
+        }
+
+    /// Done when (#1155): the same holds for a request that names the repository by name after a by-name lookup has
+    /// cached the name.
+    [<Test>]
+    member _.``a physically deleted repository named by name answers like a missing repository on a warm cache``() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let repositoryId = $"{Guid.NewGuid()}"
+            let repositoryName = $"erased-{Guid.NewGuid():N}"
+            do! createRepositoryAsync organizationId repositoryId repositoryName
+
+            let! warm = getRepositoryAsync organizationId String.Empty repositoryName (generateCorrelationId ())
+            assertRepositoryAnswer organizationId repositoryId warm "A right-organization read by name before the deletion"
+
+            do! eraseRepositoryAsync state repositoryId
+
+            do!
+                assertAnswersLikeMissingAsync
+                    (fun name correlationId -> getRepositoryAsync organizationId String.Empty name correlationId)
+                    repositoryName
+                    $"erased-{Guid.NewGuid():N}"
+                    "by name, cache warm"
+
+            writeReceipt
+                "erased-repository-by-name"
+                "repository"
+                "created 200; get by name 200; deleted 200; reminder erased the record; get by name answers 400 like a missing name"
+        }
+
+    /// Done when (#1155), partial initialization: reusing an erased repository's ID in another organization fails at the
+    /// initial branch step but leaves a Created record under that organization. A request for the old organization
+    /// can't reach that record through the old repository's cache entry. Whether the left record should answer for its
+    /// own organization is a separate question, so this test doesn't require either answer there.
+    [<Test>]
+    member _.``partial initialization: a record left by reusing an erased repository's ID elsewhere can't answer for the old organization``() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let repositoryId = $"{Guid.NewGuid()}"
+            do! createRepositoryAsync organizationId repositoryId $"erased-{Guid.NewGuid():N}"
+
+            let! warm = getRepositoryAsync organizationId repositoryId String.Empty (generateCorrelationId ())
+            assertRepositoryAnswer organizationId repositoryId warm "A right-organization read before the deletion"
+
+            do! eraseRepositoryAsync state repositoryId
+
+            let! otherOrganizationId = organization.Create()
+            do! createRepositoryPartiallyAsync state otherOrganizationId repositoryId $"reused-{Guid.NewGuid():N}" initialBranchExists
+
+            do!
+                assertAnswersLikeMissingAsync
+                    (fun id correlationId -> getRepositoryAsync organizationId id String.Empty correlationId)
+                    repositoryId
+                    $"{Guid.NewGuid()}"
+                    "partial initialization: old organization, ID reused elsewhere, cache warm"
+
+            writeReceipt
+                "partial-initialization-reused-repository-id"
+                "repository"
+                "created 200; get 200; deleted 200; reminder erased the record; created again in another organization 400 at the initial branch step with its Created event stored; old organization get answers 400 like a missing ID"
+        }
+
+    /// Done when (#1155, review): reusing an erased repository's ID under another name in the same organization leaves
+    /// a Created record with the new name. The old name answers like a missing name, as a cold lookup would. Whether
+    /// that create should succeed is #1219's question, so this test doesn't require either answer from it.
+    [<Test>]
+    member _.``an erased repository's cached name can't answer for a record left by reusing its ID under another name``() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let oldName = $"erased-{Guid.NewGuid():N}"
+            let newName = $"reused-{Guid.NewGuid():N}"
+            let! repositoryId = createWarmByNameAndEraseAsync state oldName
+            do! reuseRepositoryIdAsync state organizationId repositoryId newName
+
+            do!
+                assertAnswersLikeMissingAsync
+                    (fun name correlationId -> getRepositoryAsync organizationId String.Empty name correlationId)
+                    oldName
+                    $"erased-{Guid.NewGuid():N}"
+                    "old name, ID reused under another name, cache warm"
+
+            writeReceipt
+                "reused-id-other-name"
+                "repository"
+                "created 200; get by name 200; deleted 200; reminder erased the record; created again with the ID under another name, its Created event stored; old name answers 400 like a missing name"
+        }
+
+    /// Done when (#1155, review), partial initialization: a by-name answer stays inside the organization the caller
+    /// named. Reusing an erased repository's ID and name in another organization fails at the initial branch step but
+    /// leaves a Created record there; it doesn't answer for the old organization.
+    [<Test>]
+    member _.``partial initialization: a record left by reusing a name and ID in another organization can't answer for the old organization``() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let name = $"reused-{Guid.NewGuid():N}"
+            let! otherOrganizationId = organization.Create()
+            do! eraseAndPartiallyReuseIdAsync state name otherOrganizationId name initialBranchExists
+
+            do!
+                assertAnswersLikeMissingAsync
+                    (fun repositoryName correlationId -> getRepositoryAsync organizationId String.Empty repositoryName correlationId)
+                    name
+                    $"reused-{Guid.NewGuid():N}"
+                    "partial initialization: old organization, name and ID reused elsewhere, cache warm"
+
+            writeReceipt
+                "partial-initialization-reused-id-name-other-organization"
+                "repository"
+                "created 200; get by name 200; deleted 200; reminder erased the record; created again in another organization with the same ID and name 400 at the initial branch step with its Created event stored; old organization get by name answers 400 like a missing name"
+        }
+
+    /// Done when (#1155, review): a renamed repository keeps today's by-name access. Its created name still answers,
+    /// with its current name in the answer, on a warm cache and after the cache's entry is bypassed by a new casing.
+    [<Test>]
+    member _.``a renamed repository still answers by its created name``() =
+        task {
+            let! _ = AspireTestHost.startAsync testUserId
+            let repositoryId = $"{Guid.NewGuid()}"
+            let createdName = $"created-{Guid.NewGuid():N}"
+            let currentName = $"renamed-{Guid.NewGuid():N}"
+            do! createRepositoryAsync organizationId repositoryId createdName
+
+            let! warm = getRepositoryAsync organizationId String.Empty createdName (generateCorrelationId ())
+            assertRepositoryNamed organizationId repositoryId createdName warm "A by-name read before the rename"
+
+            let! _ =
+                postOkAsync "/repository/setName" (fun correlationId ->
+                    let parameters = Parameters.Repository.SetRepositoryNameParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- organizationId
+                    parameters.RepositoryId <- repositoryId
+                    parameters.NewName <- currentName
+                    parameters.CorrelationId <- correlationId
+                    parameters)
+
+            let! warmAfterRename = getRepositoryAsync organizationId String.Empty createdName (generateCorrelationId ())
+            assertRepositoryNamed organizationId repositoryId currentName warmAfterRename "The created name answers after the rename"
+
+            // The name caches are keyed by the name as sent, so an upper-case variant takes the cold lookup.
+            let! coldAfterRename = getRepositoryAsync organizationId String.Empty (createdName.ToUpperInvariant()) (generateCorrelationId ())
+            assertRepositoryNamed organizationId repositoryId currentName coldAfterRename "A case variant of the created name answers after the rename"
+
+            writeReceipt
+                "renamed-created-name"
+                "repository"
+                "created 200; get by name 200; renamed 200; get by created name 200 with current name; get by upper-case created name 200"
+        }
+
+    /// Done when: delete with force, undelete, then deliver the reminder the delete scheduled. The resource keeps all
+    /// its events and still reads.
+    [<TestCase("repository")>]
+    [<TestCase("owner")>]
+    [<TestCase("organization")>]
+    member _.``an undeleted resource survives the reminder its earlier delete scheduled``(kind: string) =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let resource = resourceOf kind
+            let! id = resource.Create()
+            let! deleteCorrelationId = deleteAsync resource id
+            do! undeleteAsync resource id
+            let! reminderId = findReminderAsync state resource deleteCorrelationId
+            let! before = eventCountsAsync state resource id
+            Assert.That(before, Has.Length.EqualTo 1, $"{kind}: one stored record before the reminder.")
+
+            do! deliverReminderAsync state reminderId
+
+            do! assertKeptAsync state resource id before "an undeleted resource keeps its events after its old reminder."
+            do! assertReadsUndeletedAsync resource id
+
+            writeReceipt
+                "undeleted-survives"
+                kind
+                "created 200; deleted 200; undeleted 200; one scheduled reminder found; one stored Created-event document before; reminder delivered Ok; stored event count unchanged after deactivation request; get 200 same id DeletedAt null or absent"
+        }
+
+    /// Done when: delete, undelete, delete again, then deliver the first deletion's reminder. Nothing is erased; the
+    /// second deletion's own reminder still erases it.
+    [<TestCase("repository")>]
+    [<TestCase("owner")>]
+    [<TestCase("organization")>]
+    member _.``a deletion's reminder erases nothing once a later deletion replaces it``(kind: string) =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let resource = resourceOf kind
+            let! id = resource.Create()
+            let! firstDelete = deleteAsync resource id
+            do! undeleteAsync resource id
+
+            do!
+                deliverOwnReminderAsync state resource id (fun () ->
+                    task {
+                        let! secondDelete = deleteAsync resource id
+                        let! firstReminder = findReminderAsync state resource firstDelete
+                        let! secondReminder = findReminderAsync state resource secondDelete
+                        let! before = eventCountsAsync state resource id
+                        Assert.That(before, Has.Length.EqualTo 1, $"{kind}: one stored record before the reminders.")
+
+                        do! deliverReminderAsync state firstReminder
+                        do! assertKeptAsync state resource id before "the first deletion's reminder erases nothing after a second deletion."
+
+                        do! deliverReminderAsync state secondReminder
+                        do! assertErasedAsync state resource id "the second deletion's own reminder erases the resource."
+                    })
+
+            writeReceipt
+                "replaced-deletion"
+                kind
+                "created 200; deleted 200; undeleted 200; deleted again 200; one scheduled reminder per deletion found; one stored Created-event document before; first reminder delivered Ok; stored event count unchanged after deactivation request; second reminder delivered Ok; no stored Created-event document after deactivation request"
+        }
+
+    /// Done when: a reminder for a deletion that is still current still erases the state, as today.
+    [<TestCase("repository")>]
+    [<TestCase("owner")>]
+    [<TestCase("organization")>]
+    member _.``a current deletion's reminder erases the resource``(kind: string) =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let resource = resourceOf kind
+            let! id = resource.Create()
+
+            do!
+                deliverOwnReminderAsync state resource id (fun () ->
+                    task {
+                        let! deleteCorrelationId = deleteAsync resource id
+                        let! reminderId = findReminderAsync state resource deleteCorrelationId
+                        let! before = eventCountsAsync state resource id
+                        Assert.That(before, Has.Length.EqualTo 1, $"{kind}: one stored record before the reminder, so an erase is visible.")
+                        Assert.That(before.Head, Is.GreaterThan 0, $"{kind}: the stored record holds events before the reminder.")
+
+                        do! deliverReminderAsync state reminderId
+
+                        do! assertErasedAsync state resource id "a current deletion's reminder erases the resource."
+                    })
+
+            writeReceipt
+                "current-deletion"
+                kind
+                "created 200; deleted 200; one scheduled reminder found; one stored Created-event document with events before; reminder delivered Ok; no stored Created-event document after deactivation request"
+        }
+
+    /// Counts the events in each stored record of a branch or Reference, found by the ID its Created event holds.
+    member private _.StoredEventCountsAsync (state: TestHostState) (stateName: string) (createdIdField: string) (id: Guid) =
+        QueryDefinition($"SELECT VALUE ARRAY_LENGTH(c.State) FROM c WHERE c.GrainType = @grainType AND c.State[0].Event.created.{createdIdField} = @id")
+            .WithParameter("@grainType", stateName)
+            .WithParameter("@id", $"{id}")
+        |> fun query -> (queryAsync state query: Task<int list>)
+
+    /// Posts to a route naming the deleted repository and requires 400 with RepositoryIsDeleted.
+    member private _.AssertRepositoryIsDeletedAsync (path: string) (parameters: Parameters.Common.CommonParameters) =
+        task {
+            let correlationId = generateCorrelationId ()
+            parameters.CorrelationId <- correlationId
+            let! status, body = postAsync path parameters correlationId
+            Assert.That(status, Is.EqualTo HttpStatusCode.BadRequest, $"{path} while the repository is deleted. Body: {body}")
+
+            Assert.That(
+                (deserialize<Grace.Types.Common.GraceError> body)
+                    .Error,
+                Is.EqualTo(Validation.Errors.RepositoryError.getErrorMessage Validation.Errors.RepositoryError.RepositoryIsDeleted),
+                $"{path} while the repository is deleted. Body: {body}"
+            )
+        }
+
+    /// Builds the parameters of `/branch/getReference` for one Reference on a branch.
+    member private _.GetReferenceParameters (repositoryId: string) (branchId: Guid) (referenceId: Guid) =
+        let parameters = Parameters.Branch.GetReferenceParameters()
+        parameters.OwnerId <- ownerId
+        parameters.OrganizationId <- organizationId
+        parameters.RepositoryId <- repositoryId
+        parameters.BranchId <- $"{branchId}"
+        parameters.ReferenceId <- $"{referenceId}"
+        parameters
+
+    /// Builds the parameters of `/branch/delete` for a branch, with Force.
+    member private _.DeleteBranchParameters (repositoryId: string) (branchId: Guid) =
+        let parameters = Parameters.Branch.DeleteBranchParameters()
+        parameters.OwnerId <- ownerId
+        parameters.OrganizationId <- organizationId
+        parameters.RepositoryId <- repositoryId
+        parameters.BranchId <- $"{branchId}"
+        parameters.Force <- true
+        parameters.DeleteReason <- "#1220 repository recovery test"
+        parameters
+
+    /// Reads the repository through `/repository/get` and returns its DeletedAt property.
+    member private _.RepositoryDeletedAtAsync(repositoryId: string) =
+        task {
+            let correlationId = generateCorrelationId ()
+            let! status, body = postAsync "/repository/get" (withCorrelationId (repository.GetParameters repositoryId) correlationId) correlationId
+            Assert.That(status, Is.EqualTo HttpStatusCode.OK, $"/repository/get. Body: {body}")
+            use document = JsonDocument.Parse body
+
+            return
+                match document
+                          .RootElement
+                          .GetProperty("ReturnValue")
+                          .TryGetProperty("DeletedAt")
+                    with
+                | true, deletedAt when deletedAt.ValueKind <> JsonValueKind.Null -> Some(deletedAt.GetRawText())
+                | _ -> None
+        }
+
+    /// #1220: deleting a repository hides its branches and References and writes nothing to them; undeleting it brings
+    /// back what was live, and a branch deleted before the repository stays deleted.
+    [<Test; Explicit("Hosted regression for Issue #1220")>]
+    member this.``undeleting a repository restores its live branch and save and leaves a deleted branch deleted``() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let! repositoryId = repository.Create()
+            let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
+
+            let main =
+                branches
+                |> Array.find (fun branch -> branch.BranchName = Grace.Shared.Constants.InitialBranchName)
+
+            let! live = BranchServerTestHelpers.createBranchAsync repositoryId main $"live-{Guid.NewGuid():N}"
+            let! gone = BranchServerTestHelpers.createBranchAsync repositoryId main $"gone-{Guid.NewGuid():N}"
+            let! _ = BranchServerTestHelpers.saveBranchAsync repositoryId live
+            let! saved = BranchServerTestHelpers.getBranchAsync repositoryId $"{live.BranchId}"
+            let saveId = saved.LatestSave.ReferenceId
+            Assert.That(saveId, Is.Not.EqualTo Guid.Empty, "The live branch holds a Save.")
+
+            let! _ = postOkAsync "/branch/delete" (withCorrelationId (this.DeleteBranchParameters repositoryId gone.BranchId))
+            let! goneEvents = this.StoredEventCountsAsync state StateName.Branch "branchId" gone.BranchId
+            let! liveEvents = this.StoredEventCountsAsync state StateName.Branch "branchId" live.BranchId
+            let! saveEvents = this.StoredEventCountsAsync state StateName.Reference "ReferenceId" saveId
+            Assert.That(liveEvents, Has.Length.EqualTo 1, "One stored record for the live branch.")
+            Assert.That(saveEvents, Has.Length.EqualTo 1, "One stored record for the Save.")
+            // A non-empty baseline for the deleted branch, so its later comparison can't pass on two empty reads.
+            Assert.That(goneEvents, Has.Length.EqualTo 1, "One stored record for the deleted branch.")
+            Assert.That(goneEvents.Head, Is.GreaterThan 0, "The deleted branch's record holds its events.")
+
+            let! deleteCorrelationId = deleteAsync repository repositoryId
+            let! _ = findReminderAsync state repository deleteCorrelationId
+
+            // Hidden and frozen while the repository is deleted.
+            do! this.AssertRepositoryIsDeletedAsync "/branch/get" (BranchServerTestHelpers.getBranchParameters repositoryId $"{live.BranchId}")
+            do! this.AssertRepositoryIsDeletedAsync "/branch/getReference" (this.GetReferenceParameters repositoryId live.BranchId saveId)
+
+            let saveParameters = Parameters.Branch.CreateReferenceParameters()
+            saveParameters.OwnerId <- ownerId
+            saveParameters.OrganizationId <- organizationId
+            saveParameters.RepositoryId <- repositoryId
+            saveParameters.BranchId <- $"{live.BranchId}"
+            saveParameters.ReferenceId <- Guid.NewGuid()
+            saveParameters.DirectoryVersionId <- saved.LatestSave.DirectoryId
+            saveParameters.Sha256Hash <- saved.LatestSave.Sha256Hash
+            saveParameters.Message <- "#1220 save while the repository is deleted"
+            do! this.AssertRepositoryIsDeletedAsync "/branch/save" saveParameters
+            do! this.AssertRepositoryIsDeletedAsync "/branch/delete" (this.DeleteBranchParameters repositoryId live.BranchId)
+
+            // get stays open on the deleted repository itself.
+            let! deletedAt = this.RepositoryDeletedAtAsync repositoryId
+            Assert.That(deletedAt.IsSome, Is.True, "/repository/get answers for the deleted repository and shows it deleted.")
+
+            // The delete wrote nothing to the live branch or its Save.
+            let! liveAfterDelete = this.StoredEventCountsAsync state StateName.Branch "branchId" live.BranchId
+            let! saveAfterDelete = this.StoredEventCountsAsync state StateName.Reference "ReferenceId" saveId
+            Assert.That(liveAfterDelete, Is.EqualTo liveEvents, "The repository's delete wrote no event to the live branch.")
+            Assert.That(saveAfterDelete, Is.EqualTo saveEvents, "The repository's delete wrote no event to the Save.")
+
+            do! undeleteAsync repository repositoryId
+
+            let! restored = BranchServerTestHelpers.getBranchAsync repositoryId $"{live.BranchId}"
+            Assert.That(restored.DeletedAt.IsNone, Is.True, "The live branch reads as live after undelete.")
+            Assert.That(restored.LatestSave.ReferenceId, Is.EqualTo saveId, "The live branch keeps its latest Save.")
+
+            let referenceCorrelationId = generateCorrelationId ()
+            let referenceParameters = this.GetReferenceParameters repositoryId live.BranchId saveId
+            referenceParameters.CorrelationId <- referenceCorrelationId
+            let! referenceStatus, referenceBody = postAsync "/branch/getReference" referenceParameters referenceCorrelationId
+            Assert.That(referenceStatus, Is.EqualTo HttpStatusCode.OK, $"/branch/getReference after undelete. Body: {referenceBody}")
+            // Reads the answer as the ReferenceDto the route declares, so a missing property can't pass silently.
+            let reference =
+                (deserialize<Grace.Types.Common.GraceReturnValue<Grace.Types.Reference.ReferenceDto>> referenceBody)
+                    .ReturnValue
+
+            Assert.That(reference.ReferenceId, Is.EqualTo saveId, $"/branch/getReference answers with the Save. Body: {referenceBody}")
+            Assert.That(reference.DeletedAt.IsNone, Is.True, $"The Save reads as live. Body: {referenceBody}")
+            Assert.That(reference.DirectoryId, Is.EqualTo saved.LatestSave.DirectoryId, $"The Save keeps its DirectoryId. Body: {referenceBody}")
+
+            // The branch deleted earlier got no new event and isn't listed.
+            let! goneAfter = this.StoredEventCountsAsync state StateName.Branch "branchId" gone.BranchId
+            Assert.That(goneAfter, Is.EqualTo goneEvents, "The branch deleted before the repository got no new event.")
+            let! listed = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
+
+            Assert.That(
+                listed
+                |> Array.exists (fun branch -> branch.BranchId = live.BranchId),
+                Is.True,
+                "getBranches lists the live branch."
+            )
+
+            Assert.That(
+                listed
+                |> Array.exists (fun branch -> branch.BranchId = gone.BranchId),
+                Is.False,
+                "getBranches doesn't list the branch deleted before the repository."
+            )
+        }
+
+    /// #1220: without Force, a repository with a live branch isn't deleted.
+    [<Test; Explicit("Hosted regression for Issue #1220")>]
+    member this.``deleting a repository with a live branch without force is refused``() =
+        task {
+            let! _ = AspireTestHost.startAsync testUserId
+            let! repositoryId = repository.Create()
+            let parameters = repository.DeleteParameters repositoryId :?> Parameters.Repository.DeleteRepositoryParameters
+            parameters.Force <- false
+            let correlationId = generateCorrelationId ()
+            parameters.CorrelationId <- correlationId
+            let! status, body = postAsync "/repository/delete" parameters correlationId
+
+            Assert.That(status, Is.EqualTo HttpStatusCode.BadRequest, $"/repository/delete without Force. Body: {body}")
+
+            Assert.That(
+                (deserialize<Grace.Types.Common.GraceError> body)
+                    .Error,
+                Is.EqualTo(Validation.Errors.RepositoryError.getErrorMessage Validation.Errors.RepositoryError.RepositoryContainsBranches),
+                $"/repository/delete without Force. Body: {body}"
+            )
+
+            let! deletedAt = this.RepositoryDeletedAtAsync repositoryId
+            Assert.That(deletedAt.IsNone, Is.True, "The refused delete leaves the repository live.")
+        }

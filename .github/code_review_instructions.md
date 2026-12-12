@@ -1,103 +1,72 @@
-
 # Grace Code Review Instructions
 
-This file guides automated and human code review for Grace pull requests. Repository-local `AGENTS.md`, nested guidance,
-issue text, and PR body evidence remain authoritative for the specific change.
+Pin the base and head SHAs. Read the issue, agreed PR scope, and three-dot diff. Include affected callers,
+consumers, tests, and generated files. Review the whole change once in the order below.
 
-## Review priority
+## 1. Evidence
 
-Review should favor correctness, contract alignment, and proof quality over style nits. Do not comment on formatting that
-Fantomas, MarkdownLint, compiler warnings, or existing validation tooling will catch unless the relevant tool is not part
-of the PR validation path.
+Use the [verification table](../CONTRIBUTING.md#verification) for what this PR promises. Check each result
+against the reviewed revision, including test sensitivity, demos, and applicable lint and CI results.
 
-## F# standards
+- Report missing, stale, or inconclusive evidence for this PR first. Spot-check doubtful results.
+- List running checks separately. Continue review, then verify their results before merge. A skipped test or
+  failed setup leaves the behavior unverified.
+- Keep agreed later work on the linked issue. Flag an omission if the PR cannot deliver its own promised behavior
+  safely without it.
 
-### Use `task { }`; do not introduce `async { }`
+For logic, contract types, or durable state, choose up to five plausible mistakes in changed conditions or values.
+In a scratch checkout at the reviewed SHA, introduce one mistake at a time, run the relevant tests, and restore
+the checkout between cases. Report which mistakes the tests caught and which they missed. For each survivor,
+describe the wrong behavior the tests accepted. Report any required check you couldn't run.
 
-Grace code should use the F# `task { }` computation expression for asynchronous code. New `async { }` code should be
-considered an error unless a local file-level instruction explicitly requires it.
+## 2. What can go
 
-### Preserve correlation IDs for actor calls
+Identify what can be removed while preserving the agreed behavior and handling credible failures. Check abstractions,
+options, fallbacks, retries, and defensive branches. Flag partially wired flags, fields, routes, or timers. Each
+accepted input must be implemented, rejected, or documented as informational.
 
-Actor calls should preserve `CorrelationId` through `RequestContext.Set`. Prefer the ActorProxy extension helpers such as
-`Branch.CreateActorProxy` and `Repository.CreateActorProxy`; inspect direct `IGrainFactory.GetGrain<'T>` usage carefully.
+## 3. Defects
 
-## Spec and issue alignment
+Describe a realistic trigger, the steps to failure, and the impact. Support each defect with a failing test, a
+reproduction, or direct evidence in the code. Consider ordinary mistakes, dependencies, retries, cancellation,
+redelivery, and restarts. Exclude speculative chains of failures, unsupported callers, deliberate misuse, and
+manually corrupted state. Include uncommon but credible cases of unauthorized access, broken isolation, permanent
+data loss, or irreversible external effects. Explain why the case matters.
 
-For every PR, compare the diff with the linked issue or spec:
+Check these Grace-specific risks.
 
-- required behavior implemented
-- non-goals and forbidden implementation shapes respected
-- owned paths respected or path expansion recorded
-- public behavior under test actually proven
-- residual risk stated honestly
+- **Types and data.** Look for invalid states, duplicate stored facts, positional coupling, ambiguous booleans or
+  nulls, and wire or persisted shapes that disagree with in-memory types.
+- **Permissions and ordering.** Check for stale state after waits before writes, materialization, SAS issuance, or
+  publication. Check permissions before revealing resources. Verify retries, replays, and partial failures.
+- **Contracts.** Trace changes through types, parameters, routes, permissions, manifests, actors, CLI options,
+  help, JSON, SDKs, OpenAPI, generated metadata, and tests where applicable.
+- **Tests.** Look for checks of intermediate state, sleeps, setups no caller can produce, and substitutes that
+  hide the failure under test.
+- **Free ports.** Avoid releasing a selected port before binding it. Bind port 0 and read it back.
+- **F#.** Look for new `async { }` where `task { }` belongs and actor calls that drop `CorrelationId`.
+  Use `RequestContext.Set` and `CreateActorProxy` helpers in place of raw `IGrainFactory.GetGrain`.
 
-Flag accepted inputs, flags, DTO fields, events, or parameters that are accepted but not implemented, not rejected, and
-not explicitly classified as informational.
+Grace is pre-production. Skip migration or compatibility for data that doesn't exist. Refer new product decisions
+to Scott. Suggest separate issues for unrelated work.
 
-## Contract propagation
+## Review passes
 
-When any public or durable contract changes, verify all applicable surfaces are updated or waived:
+- **First review.** Give a verdict on the reviewed scope (pass, pass with accepted risk, needs repair, needs
+  Scott's decision, or split). Name the reviewed SHA and list outstanding merge requirements separately.
+- **Fix check.** Verify accepted findings, the repair diff, directly affected behavior, and current CI. Confirm the
+  PR names each broken rule and that the other callers relying on it now satisfy it. Report new blockers separately
+  and finish independent checks. A new head alone doesn't reopen unchanged code.
 
-- `Grace.Types` DTOs, commands, events, discriminated unions, serializers, and defaults
-- `Grace.Shared` parameters and helpers
-- server route parsing, validation, authorization, error shape, and route metadata
-- CLI parser, JSON output, stdout/stderr, help, schema, and examples
-- SDK or facade client
-- static OpenAPI and generated clients
-- events, webhooks, SignalR, watch, search, and projections
-- tests, docs, ADRs, and agent guidance
+## Finding format
 
-Stale generated artifacts or stale client contracts are review findings even when runtime tests pass.
+```md
+### [P1|P2|P3] [evidence|remove|defect] Short imperative title
 
-## Authority, lifecycle, and ordering
+**Location:** `path:line`
+**Trigger and sequence:** ... (defects only)
+**Impact:** ...
+**Proof or fix:** ...
+```
 
-Give extra attention to Grace's repeated high-risk surfaces:
-
-- current request body versus durable stored authority
-- current configuration versus recorded placement/route evidence
-- stale status/cache snapshots versus re-read state at mutation time
-- terminal lifecycle states versus retained retry evidence
-- idempotent replay after cleanup, partial success, or process restart
-- authorization before materialization, SAS issuance, publication, search projection, or webhook delivery
-- cleanup/rollback safety when a side effect succeeds but an actor or durable write rejects
-- hidden or unauthorized resources as no-oracle behavior
-
-If a PR makes a decision before a mutation/materialization/publication window, look for a revalidation point immediately
-before the side effect.
-
-## Testing and proof
-
-Prefer findings that identify missing false-positive-resistant proof:
-
-- positive, negative, regression, boundary, replay/retry, and stale-authority coverage
-- tests that would fail if the old unsafe behavior returned
-- authorization and non-observability tests for hidden, missing, or cross-scope resources
-- deterministic runtime tests instead of arbitrary sleeps
-- generated-contract and docs freshness checks when public surfaces change
-- final validation evidence on the current head
-
-## Repeated review cycles
-
-If a PR reaches three substantive review cycles, or two cycles in the same invariant family, recommend stabilization
-rather than another one-off patch. Ask for a review timeline, invariant family, stabilization ledger, focused proof, and
-updates to the linked issue or future sibling issues.
-
-Use these root-cause lanes in review comments or PR evidence:
-
-- product-decision gap
-- contract-propagation gap
-- authority-source gap
-- stale-snapshot / interleaving gap
-- lifecycle / retry gap
-- authorization / materialization ordering gap
-- negative-proof gap
-- validation freshness gap
-- slice-boundary gap
-- ordinary implementation mistake
-
-## Tone
-
-Be specific and actionable. Name the path, the invariant, why it matters, and the smallest proof or code change that
-would close the finding. Avoid speculative rewrites when the issue can be fixed by clarifying the invariant or adding a
-focused guard.
+If there are no blocking findings, say so.

@@ -5,10 +5,10 @@
   "generatorPinned": true,
   "generatedClientBoundary": "internal-behind-facades",
   "sourceProjection": "src/OpenAPI/Grace.OpenAPI.3.1.2.yaml",
-  "sourceProjectionSha256": "6354f374abb0e8db6d873733499ff3a119e18e6bc9707bf0ff7bd7004305ec95",
+  "sourceProjectionSha256": "aa636d556e001f284e569fabce47e01414e29da8d93bb2e618ea611da5789e91",
   "openApiVersion": "3.1.2",
   "apiContractVersion": "2023-10-01",
-  "pathCount": 105,
+  "pathCount": 133,
   "toolVersionDiagnostics": "console-only",
   "toolVersionCommands": [
     "pwsh",
@@ -39,6 +39,89 @@
     {
       "path": "sdk/dotnet/Grace.Sdk.Harness/Internal/Generated/GraceRawClientMetadata.cs",
       "kind": "dotnet-generated-metadata"
+    }
+  ],
+  "generatedClients": [
+    {
+      "path": "sdk/typescript/grace/src/internal/generated/openapi",
+      "kind": "typescript-generated-client",
+      "generator": "openapi-generator-cli",
+      "generatorVersion": "7.22.0",
+      "generatorJarSha256": "3f1e6ce5c6ad4f15242c6170ab43aad4bad771622617eeece4a7d4f72ffaf329",
+      "generatorOptions": [
+        "-g",
+        "typescript-fetch",
+        "--global-property",
+        "apiDocs=false,modelDocs=false,apiTests=false,modelTests=false",
+        "--additional-properties",
+        "supportsES6=true,importFileExtension=.js,modelPropertyNaming=original",
+        "--type-mappings",
+        "null=null",
+        "--language-specific-primitives",
+        "null"
+      ],
+      "sourceEntries": [
+        "apis",
+        "models",
+        "runtime.ts",
+        "index.ts"
+      ]
+    },
+    {
+      "path": "sdk/python/grace-sdk/src/grace_sdk/_generated/openapi",
+      "kind": "python-generated-client",
+      "generator": "openapi-generator-cli",
+      "generatorVersion": "7.22.0",
+      "generatorJarSha256": "3f1e6ce5c6ad4f15242c6170ab43aad4bad771622617eeece4a7d4f72ffaf329",
+      "generatorOptions": [
+        "-g",
+        "python",
+        "--global-property",
+        "apiDocs=false,modelDocs=false,apiTests=false,modelTests=false",
+        "--additional-properties",
+        "packageName=grace_sdk._generated.openapi"
+      ],
+      "projectionTransforms": [
+        "null-only-property-to-empty-schema",
+        "drop-uuid-format-from-enums"
+      ],
+      "sourceEntries": [
+        "api",
+        "models",
+        "__init__.py",
+        "api_client.py",
+        "api_response.py",
+        "configuration.py",
+        "exceptions.py",
+        "rest.py"
+      ]
+    },
+    {
+      "path": "sdk/rust/grace-sdk/src/openapi",
+      "kind": "rust-generated-client",
+      "generator": "openapi-generator-cli",
+      "generatorVersion": "7.22.0",
+      "generatorJarSha256": "3f1e6ce5c6ad4f15242c6170ab43aad4bad771622617eeece4a7d4f72ffaf329",
+      "generatorOptions": [
+        "-g",
+        "rust",
+        "--global-property",
+        "apiDocs=false,modelDocs=false,apiTests=false,modelTests=false",
+        "--additional-properties",
+        "packageName=grace_sdk_openapi,library=reqwest,supportAsync=true",
+        "--type-mappings",
+        "null=()",
+        "--language-specific-primitives",
+        "()"
+      ],
+      "sourceEntries": [
+        "src/apis",
+        "src/models",
+        "src/lib.rs"
+      ],
+      "projectionTransforms": [
+        "TypedReferenceApiDto.oneOf: ReferenceDefaultSentinel before ReferenceApiDto"
+      ]
     }
   ]
 }

@@ -29,6 +29,7 @@ module WebhookStore =
 
     let private rules = ConcurrentDictionary<WebhookRuleId, WebhookRuleDto>()
     let private deliveries = ConcurrentDictionary<WebhookDeliveryId, WebhookDeliveryDto>()
+    let private claimedScheduledRetries = ConcurrentDictionary<WebhookDeliveryId, byte>()
     let private deliveryDedupeIndex = ConcurrentDictionary<string, WebhookDeliveryId>()
     let private deliveryPayloads = ConcurrentDictionary<WebhookDeliveryId, string>()
     let private deliveryRuleSnapshots = ConcurrentDictionary<WebhookDeliveryId, WebhookRuleDto>()
@@ -47,6 +48,7 @@ module WebhookStore =
     let clearForTests () =
         rules.Clear()
         deliveries.Clear()
+        claimedScheduledRetries.Clear()
         deliveryDedupeIndex.Clear()
         deliveryPayloads.Clear()
         deliveryRuleSnapshots.Clear()
@@ -172,6 +174,30 @@ module WebhookStore =
         |> Seq.truncate maxCount
         |> Seq.toArray
         :> IReadOnlyList<WebhookDeliveryDto>
+
+    /// Releases an in-flight scheduled-retry claim so a later drain can process the delivery if needed.
+    let releaseScheduledRetryClaim (webhookDeliveryId: WebhookDeliveryId) =
+        claimedScheduledRetries.TryRemove(webhookDeliveryId)
+        |> ignore
+
+    /// Atomically claims an in-flight lease for a due scheduled retry without mutating stored delivery state,
+    /// re-reading authoritative store state after acquiring the lease so concurrent drains cannot dispatch twice
+    /// and cancellation leaves the stored delivery untouched.
+    let tryClaimScheduledRetry (webhookDeliveryId: WebhookDeliveryId) (dueAt: Instant) =
+        if not (claimedScheduledRetries.TryAdd(webhookDeliveryId, 0uy)) then
+            None
+        else
+            match deliveries.TryGetValue webhookDeliveryId with
+            | true, current when
+                current.Status = WebhookDeliveryStatus.RetryScheduled
+                && match current.NextAttemptAt with
+                   | Some nextAttemptAt -> nextAttemptAt <= dueAt
+                   | None -> false
+                ->
+                Some current
+            | _ ->
+                releaseScheduledRetryClaim webhookDeliveryId
+                None
 
 /// Contains Grace Server webhook common behavior and supporting helpers.
 module WebhookCommon =
@@ -348,7 +374,7 @@ module WebhookRule =
                 | Ok rule ->
                     return!
                         context
-                        |> Services.result200Ok (WebhookStore.upsertRule rule)
+                        |> Services.result200Ok (GraceReturnValue.Create (WebhookStore.upsertRule rule) (Services.getCorrelationId context))
             }
 
     /// Handles the Grace Server list request.
@@ -360,7 +386,9 @@ module WebhookRule =
 
                 return!
                     context
-                    |> Services.result200Ok (WebhookStore.listRules scope parameters.IncludeDeleted)
+                    |> Services.result200Ok (
+                        GraceReturnValue.Create (WebhookStore.listRules scope parameters.IncludeDeleted) (Services.getCorrelationId context)
+                    )
             }
 
     /// Handles the Grace Server show request.
@@ -372,7 +400,10 @@ module WebhookRule =
                 match tryParseGuid parameters.WebhookRuleId
                       |> Option.bind WebhookStore.tryGetRule
                     with
-                | Some rule -> return! context |> Services.result200Ok rule
+                | Some rule ->
+                    return!
+                        context
+                        |> Services.result200Ok (GraceReturnValue.Create rule (Services.getCorrelationId context))
                 | None -> return! Services.result404NotFound context
             }
 
@@ -402,7 +433,11 @@ module WebhookRule =
                         | Ok rule ->
                             return!
                                 context
-                                |> Services.result200Ok (WebhookStore.upsertRule { rule with UpdatedAt = Some(getCurrentInstant ()) })
+                                |> Services.result200Ok (
+                                    GraceReturnValue.Create
+                                        (WebhookStore.upsertRule { rule with UpdatedAt = Some(getCurrentInstant ()) })
+                                        (Services.getCorrelationId context)
+                                )
             }
 
     /// Handles the Grace Server set status request.
@@ -418,7 +453,11 @@ module WebhookRule =
                 | Some rule ->
                     return!
                         context
-                        |> Services.result200Ok (WebhookStore.upsertRule { rule with Status = status; UpdatedAt = Some(getCurrentInstant ()) })
+                        |> Services.result200Ok (
+                            GraceReturnValue.Create
+                                (WebhookStore.upsertRule { rule with Status = status; UpdatedAt = Some(getCurrentInstant ()) })
+                                (Services.getCorrelationId context)
+                        )
             }
 
     /// Handles the Grace Server enable request.
@@ -458,7 +497,7 @@ module WebhookRule =
 
                     return!
                         context
-                        |> Services.result200Ok (WebhookStore.addDelivery delivery)
+                        |> Services.result200Ok (GraceReturnValue.Create (WebhookStore.addDelivery delivery) (Services.getCorrelationId context))
             }
 
 /// Contains Grace Server webhook delivery behavior and supporting helpers.
@@ -507,7 +546,9 @@ module WebhookDelivery =
 
                 return!
                     context
-                    |> Services.result200Ok (WebhookStore.listDeliveries scope webhookRuleId parameters.IncludeTerminal)
+                    |> Services.result200Ok (
+                        GraceReturnValue.Create (WebhookStore.listDeliveries scope webhookRuleId parameters.IncludeTerminal) (Services.getCorrelationId context)
+                    )
             }
 
     /// Handles the Grace Server show request.
@@ -519,6 +560,9 @@ module WebhookDelivery =
                 match tryParseGuid parameters.WebhookDeliveryId
                       |> Option.bind WebhookStore.tryGetDelivery
                     with
-                | Some delivery -> return! context |> Services.result200Ok delivery
+                | Some delivery ->
+                    return!
+                        context
+                        |> Services.result200Ok (GraceReturnValue.Create delivery (Services.getCorrelationId context))
                 | None -> return! Services.result404NotFound context
             }

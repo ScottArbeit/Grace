@@ -95,6 +95,7 @@ module Load =
                         OwnerId = $"{ownerId}",
                         OrganizationId = $"{organizationId}",
                         RepositoryId = warmupId,
+                        Force = true,
                         CorrelationId = generateCorrelationId ()
                     )
                 )
@@ -211,6 +212,7 @@ module Load =
                                                 BranchId = $"{branchId}",
                                                 BranchName = branchName,
                                                 ParentBranchId = $"{parentBranchId}",
+                                                ReferenceId = Guid.NewGuid(),
                                                 CorrelationId = generateCorrelationId ()
                                             )
                                         )
@@ -284,6 +286,7 @@ module Load =
                                                 OrganizationId = $"{organizationId}",
                                                 RepositoryId = $"{repositoryId}",
                                                 BranchId = $"{branchId}",
+                                                ReferenceId = Guid.NewGuid(),
                                                 Message = $"Save - {DateTime.UtcNow}",
                                                 DirectoryVersionId = Guid.NewGuid(),
                                                 Sha256Hash = sha256Hash,
@@ -300,6 +303,7 @@ module Load =
                                                 OrganizationId = $"{organizationId}",
                                                 RepositoryId = $"{repositoryId}",
                                                 BranchId = $"{branchId}",
+                                                ReferenceId = Guid.NewGuid(),
                                                 Message = $"Checkpoint - {DateTime.UtcNow}",
                                                 DirectoryVersionId = Guid.NewGuid(),
                                                 Sha256Hash = sha256Hash,
@@ -316,6 +320,7 @@ module Load =
                                                 OrganizationId = $"{organizationId}",
                                                 RepositoryId = $"{repositoryId}",
                                                 BranchId = $"{branchId}",
+                                                ReferenceId = Guid.NewGuid(),
                                                 Message = $"Commit - {DateTime.UtcNow}",
                                                 DirectoryVersionId = Guid.NewGuid(),
                                                 Sha256Hash = sha256Hash,
@@ -332,6 +337,7 @@ module Load =
                                                 OrganizationId = $"{organizationId}",
                                                 RepositoryId = $"{repositoryId}",
                                                 BranchId = $"{branchId}",
+                                                ReferenceId = Guid.NewGuid(),
                                                 Message = $"Tag - {DateTime.UtcNow}",
                                                 DirectoryVersionId = Guid.NewGuid(),
                                                 Sha256Hash = sha256Hash,
@@ -534,6 +540,7 @@ module Load =
                                             OrganizationId = $"{organizationId}",
                                             RepositoryId = $"{repositoryId}",
                                             DeleteReason = "performance test",
+                                            Force = true,
                                             CorrelationId = generateCorrelationId ()
                                         )
                                     )

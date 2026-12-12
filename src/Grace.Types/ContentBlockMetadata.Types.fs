@@ -242,6 +242,22 @@ module ContentBlockMetadata =
             ChurnState: ContentBlockCompactionChurnState
         }
 
+    /// Applies one deterministic manifest contribution delta to every authoritative physical range in a ContentBlock.
+    [<GenerateSerializer>]
+    type AdjustContentBlockActiveManifestCount =
+        {
+            [<Id(0u)>]
+            OperationId: string
+            [<Id(1u)>]
+            ExpectedMetadataVersion: MetadataVersion
+            [<Id(2u)>]
+            StoragePoolId: StoragePoolId
+            [<Id(3u)>]
+            ContentBlockAddress: ContentBlockAddress
+            [<Id(4u)>]
+            Delta: int
+        }
+
     /// Represents content block metadata command.
     [<KnownType("GetKnownTypes"); GenerateSerializer>]
     type ContentBlockMetadataCommand =
@@ -249,6 +265,7 @@ module ContentBlockMetadata =
         | [<Id(1u)>] MergePhysicalRanges of merge: MergeContentBlockPhysicalRanges
         | [<Id(2u)>] CompactPhysicalRanges of compact: CompactContentBlockPhysicalRanges
         | [<Id(3u)>] SetCompactionChurnState of setChurnState: SetContentBlockCompactionChurnState
+        | [<Id(4u)>] AdjustActiveManifestCount of adjust: AdjustContentBlockActiveManifestCount
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<ContentBlockMetadataCommand>()
@@ -260,6 +277,12 @@ module ContentBlockMetadata =
         | PhysicalRangesMerged of operationId: string * metadata: ContentBlockMetadata
         | PhysicalRangesCompacted of operationId: string * metadata: ContentBlockMetadata
         | CompactionChurnStateSet of operationId: string * churnState: ContentBlockCompactionChurnState
+        | ActiveManifestCountAdjusted of adjust: AdjustContentBlockActiveManifestCount * metadata: ContentBlockMetadata
+        /// An upload session, identified by its repository and session ID, holds this block's bytes for its unfinished
+        /// upload (#1276).
+        | UploadHoldAcquired of repositoryId: RepositoryId * uploadSessionId: UploadSessionId
+        /// An upload session released its hold, or recorded its release before any hold arrived; it cannot hold again.
+        | UploadHoldReleased of repositoryId: RepositoryId * uploadSessionId: UploadSessionId
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<ContentBlockMetadataEventType>()
@@ -275,10 +298,22 @@ module ContentBlockMetadata =
             Metadata: ContentBlockMetadata option
             CompactionChurnState: ContentBlockCompactionChurnState
             LastOperationId: string option
+            /// Upload sessions, by repository and session ID, that hold this block's bytes for an unfinished upload. Holds
+            /// never create, change or hide Metadata.
+            UploadHolds: Set<RepositoryId * UploadSessionId>
+            /// Upload sessions that released their hold, including a release recorded before any hold arrived.
+            RetiredUploadHolds: Set<RepositoryId * UploadSessionId>
         }
 
         /// Represents the normalized empty instance used before persisted state or caller input contributes values.
-        static member Empty = { Metadata = None; CompactionChurnState = ContentBlockCompactionChurnState.NoChurn; LastOperationId = None }
+        static member Empty =
+            {
+                Metadata = None
+                CompactionChurnState = ContentBlockCompactionChurnState.NoChurn
+                LastOperationId = None
+                UploadHolds = Set.empty
+                RetiredUploadHolds = Set.empty
+            }
 
         /// Creates the DTO shape used to carry partial updates without mutating the persisted aggregate directly.
         static member UpdateDto event _current =
@@ -291,6 +326,15 @@ module ContentBlockMetadata =
                 { _current with Metadata = Some metadata; LastOperationId = Some operationId }
             | ContentBlockMetadataEventType.CompactionChurnStateSet (operationId, churnState) ->
                 { _current with CompactionChurnState = churnState; LastOperationId = Some operationId }
+            | ContentBlockMetadataEventType.ActiveManifestCountAdjusted (adjust, metadata) ->
+                { _current with Metadata = Some metadata; LastOperationId = Some adjust.OperationId }
+            | ContentBlockMetadataEventType.UploadHoldAcquired (repositoryId, uploadSessionId) ->
+                { _current with UploadHolds = _current.UploadHolds.Add((repositoryId, uploadSessionId)) }
+            | ContentBlockMetadataEventType.UploadHoldReleased (repositoryId, uploadSessionId) ->
+                { _current with
+                    UploadHolds = _current.UploadHolds.Remove((repositoryId, uploadSessionId))
+                    RetiredUploadHolds = _current.RetiredUploadHolds.Add((repositoryId, uploadSessionId))
+                }
 
     /// Represents content block metadata decision.
     [<GenerateSerializer>]

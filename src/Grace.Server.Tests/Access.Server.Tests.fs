@@ -1361,12 +1361,13 @@ type EndpointAuthorizationTests() =
 
     /// Builds create branch commit parameters for route calls.
     let createBranchCommitParameters (branch: BranchDto) =
-        let parameters = Parameters.Branch.CreateReferenceParameters()
+        let parameters = Parameters.Branch.CommitReferenceParameters()
         parameters.OwnerId <- ownerId
         parameters.OrganizationId <- organizationId
         parameters.RepositoryId <- $"{branch.RepositoryId}"
         parameters.BranchId <- $"{branch.BranchId}"
         parameters.BranchName <- $"{branch.BranchName}"
+        parameters.ReferenceId <- Guid.NewGuid()
         parameters.DirectoryVersionId <- branch.LatestPromotion.DirectoryId
         parameters.Sha256Hash <- $"{branch.LatestPromotion.Sha256Hash}"
         parameters.Message <- "Commit from test"
@@ -1698,9 +1699,44 @@ type EndpointAuthorizationTests() =
 
             Assert.That(deniedDownload.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
-            let! allowedDownload = readerClient.PostAsync("/storage/getDownloadUri", createJsonContent (createDownloadParameters repositoryId))
+            let! unknownReferenceDownload = readerClient.PostAsync("/storage/getDownloadUri", createJsonContent (createDownloadParameters repositoryId))
 
-            Assert.That(allowedDownload.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+            Assert.That(unknownReferenceDownload.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+
+            // A repository reader still gets a download URI when the request proves a visible Reference reaches the file.
+            let payload = Text.Encoding.UTF8.GetBytes($"access-storage-download-{Guid.NewGuid():N}")
+
+            let fileVersion =
+                FileVersion.CreateWithHashes
+                    (RelativePath $"images/access-download-{Guid.NewGuid():N}.txt")
+                    (BranchServerTestHelpers.sha256Hex payload)
+                    (BranchServerTestHelpers.blake3Hex payload)
+                    String.Empty
+                    false
+                    (int64 payload.Length)
+
+            let root = BranchServerTestHelpers.createRootDirectoryVersion repositoryId fileVersion
+            do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId payload fileVersion
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ root ]
+            let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"AccessStorageDownload{Guid.NewGuid():N}"
+
+            let! saveResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch root.DirectoryVersionId root.Sha256Hash
+
+            let! saveBody = saveResponse.Content.ReadAsStringAsync()
+            Assert.That(saveResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), saveBody)
+            let! savedBranch = BranchServerTestHelpers.getBranchAsync repositoryId $"{branch.BranchId}"
+
+            let reachableDownloadParameters = createDownloadParameters repositoryId
+            reachableDownloadParameters.ReferenceId <- savedBranch.LatestSave.ReferenceId
+            reachableDownloadParameters.RelativePath <- fileVersion.RelativePath
+            reachableDownloadParameters.Sha256Hash <- fileVersion.Sha256Hash
+            reachableDownloadParameters.Blake3Hash <- fileVersion.Blake3Hash
+
+            let! allowedDownload = readerClient.PostAsync("/storage/getDownloadUri", createJsonContent reachableDownloadParameters)
+
+            let! allowedDownloadBody = allowedDownload.Content.ReadAsStringAsync()
+            Assert.That(allowedDownload.StatusCode, Is.EqualTo(HttpStatusCode.OK), allowedDownloadBody)
 
             let! unauthUpload = unauthClient.PostAsync("/storage/getUploadUri", createJsonContent (createUploadParameters repositoryId))
 

@@ -21,6 +21,7 @@ open Grace.Types.Repository
 open Grace.Types.Visibility
 open Grace.Types.Events
 open Grace.Types.Common
+open Grace.Types.Library
 open Grace.Shared.Utilities
 open Grace.Shared.Validation.Errors
 open Microsoft.Extensions.Logging
@@ -32,6 +33,7 @@ open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Globalization
 open System.Linq
+open System.Security.Cryptography
 open System.Text
 open System.Text.Json
 open System.Threading.Tasks
@@ -41,8 +43,141 @@ open Grace.Shared.Services
 /// Groups Orleans actor helpers for repository keys, proxies, state, or workflow transitions.
 module Repository =
 
+    /// Derives a versioned deterministic actor identity from existing durable Repository workflow identity.
+    let internal buildInitialWorkflowId role (repositoryId: RepositoryId) =
+        let seed = $"grace.repository.initial-{role}.v1|{repositoryId:N}"
+        let hash = SHA256.HashData(Encoding.UTF8.GetBytes(seed))
+        let guidBytes = hash[0..15]
+        guidBytes[6] <- (guidBytes[6] &&& 0x0Fuy) ||| 0x50uy
+        guidBytes[8] <- (guidBytes[8] &&& 0x3Fuy) ||| 0x80uy
+        Guid(guidBytes)
+
+    /// The ReferenceId of the Promotion that Repository creation records on the new repository's first branch.
+    let initialPromotionReferenceId (repositoryId: RepositoryId) : ReferenceId = buildInitialWorkflowId "promotion-reference" repositoryId
+
+    /// Compares a Repository Create command with the immutable facts in its durable Created event.
+    let internal createCommandMatchesCreationEvent repositoryEventType command =
+        match repositoryEventType, command with
+        | Created (createdRepositoryName, createdRepositoryId, createdOwnerId, createdOrganizationId, createdObjectStorageProvider),
+          RepositoryCommand.Create (repositoryName, repositoryId, ownerId, organizationId, objectStorageProvider) ->
+            createdRepositoryName = repositoryName
+            && createdRepositoryId = repositoryId
+            && createdOwnerId = ownerId
+            && createdOrganizationId = organizationId
+            && createdObjectStorageProvider = objectStorageProvider
+        | _ -> false
+
+    /// Classifies Repository Create replay from the first immutable Created event despite later mutable events.
+    let internal createCommandMatchesCreationHistory repositoryEventTypes command =
+        repositoryEventTypes
+        |> Seq.tryPick (fun repositoryEventType ->
+            match repositoryEventType with
+            | Created _ -> Some repositoryEventType
+            | _ -> None)
+        |> Option.exists (fun createdEvent -> createCommandMatchesCreationEvent createdEvent command)
+
+    /// Reports whether a repository's first event created it with `repositoryName`, ignoring case. This is the test the
+    /// cold by-name lookup applies to `c.State[0].Event.created.repositoryName` in Services.resolveRepositoryId, so a
+    /// renamed repository still matches its created name and not its current one, as it does today (#1155).
+    let internal createdWithName (repositoryEventTypes: RepositoryEventType seq) (repositoryName: string) =
+        match Seq.tryHead repositoryEventTypes with
+        | Some (Created (createdRepositoryName, _, _, _, _)) -> String.Equals(createdRepositoryName, repositoryName, StringComparison.OrdinalIgnoreCase)
+        | _ -> false
+
+    /// Reports whether a persisted deterministic bootstrap directory matches the Repository workflow's immutable empty-root contract.
+    let internal initialDirectoryMatches (expected: DirectoryVersion) (persisted: DirectoryVersion) =
+        persisted.DirectoryVersionId = expected.DirectoryVersionId
+        && persisted.OwnerId = expected.OwnerId
+        && persisted.OrganizationId = expected.OrganizationId
+        && persisted.RepositoryId = expected.RepositoryId
+        && persisted.RelativePath = expected.RelativePath
+        && persisted.Sha256Hash = expected.Sha256Hash
+        && persisted.Blake3Hash = expected.Blake3Hash
+        && persisted.Directories.SequenceEqual(expected.Directories)
+        && persisted.Files.SequenceEqual(expected.Files)
+        && persisted.Size = expected.Size
+
+    /// The LogicalDeleted metadata property that names the one physical-deletion reminder that may erase the repository.
+    [<Literal>]
+    let PhysicalDeletionReminderIdProperty = "PhysicalDeletionReminderId"
+
+    /// The LogicalDeleted metadata property that holds the deletion's recovery deadline, before which nothing erases it.
+    [<Literal>]
+    let PhysicalDeletionDeadlineProperty = "PhysicalDeletionDeadline"
+
+    /// What a committed LogicalDeleted recorded about its physical deletion (#1220).
+    type internal RecordedPhysicalDeletion =
+        /// The reminder that may erase the repository, and the deadline before which it may not.
+        | Recorded of reminderId: ReminderId * deadline: Instant
+        /// A deletion written before reminders were recorded: the #1162 correlation check alone decides, as it did then.
+        | NotRecorded
+        /// A record that names a reminder or deadline it can't be read back from. Nothing erases on it.
+        | Unreadable
+
+    /// Records the physical-deletion reminder and deadline on the LogicalDeleted event's metadata.
+    let internal recordPhysicalDeletion (metadata: EventMetadata) (reminderId: ReminderId) (deadline: Instant) =
+        metadata.Properties[ PhysicalDeletionReminderIdProperty ] <- $"{reminderId}"
+        metadata.Properties[ PhysicalDeletionDeadlineProperty ] <- NodaTime.Text.InstantPattern.ExtendedIso.Format(deadline)
+
+    /// Reads back what a committed LogicalDeleted's metadata recorded about its physical deletion.
+    let internal recordedPhysicalDeletion (metadata: EventMetadata) =
+        let reminderId =
+            match metadata.Properties.TryGetValue PhysicalDeletionReminderIdProperty with
+            | true, value -> Some value
+            | false, _ -> None
+
+        let deadline =
+            match metadata.Properties.TryGetValue PhysicalDeletionDeadlineProperty with
+            | true, value -> Some value
+            | false, _ -> None
+
+        match reminderId, deadline with
+        | None, None -> NotRecorded
+        | Some reminderId, Some deadline ->
+            let parsedDeadline = NodaTime.Text.InstantPattern.ExtendedIso.Parse(deadline)
+
+            match Guid.TryParse reminderId with
+            | true, reminderId when parsedDeadline.Success -> Recorded(reminderId, parsedDeadline.Value)
+            | _ -> Unreadable
+        | _ -> Unreadable
+
+    /// Reads what the last committed LogicalDeleted recorded about its physical deletion. The #1162 check has already
+    /// found that deletion current, so the last LogicalDeleted is the one the delivered reminder must answer to.
+    let internal committedPhysicalDeletion (events: RepositoryEvent seq) =
+        events
+        |> Seq.tryFindBack (fun repositoryEvent ->
+            match repositoryEvent.Event with
+            | LogicalDeleted _ -> true
+            | _ -> false)
+        |> Option.map (fun repositoryEvent -> recordedPhysicalDeletion repositoryEvent.Metadata)
+        |> Option.defaultValue NotRecorded
+
+    /// Decides a delete without Force from the live-Branch query (#1220). It proceeds only when the query completes and
+    /// finds no live Branch. A live Branch refuses with RepositoryContainsBranches. A query that fails, times out or is
+    /// cancelled refuses with its error, so it never counts as an empty result.
+    let internal decideDeleteWithoutForce (hasLiveBranch: unit -> Task<bool>) (command: RepositoryCommand) (correlationId: CorrelationId) =
+        task {
+            let! hasLiveBranch =
+                task {
+                    try
+                        let! hasLiveBranch = hasLiveBranch ()
+                        return Ok hasLiveBranch
+                    with
+                    | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" correlationId)
+                }
+
+            match hasLiveBranch with
+            | Ok true -> return Error(GraceError.Create (getErrorMessage RepositoryError.RepositoryContainsBranches) correlationId)
+            | Ok false -> return Ok command
+            | Error error -> return Error error
+        }
+
     /// Implements the Orleans grain for repository actor.
-    type RepositoryActor([<PersistentState(StateName.Repository, Constants.GraceActorStorage)>] state: IPersistentState<List<RepositoryEvent>>) =
+    type RepositoryActor
+        (
+            [<PersistentState(StateName.Repository, Constants.GraceActorStorage)>] state: IPersistentState<List<RepositoryEvent>>,
+            grainFactory: IGrainFactory
+        ) =
         inherit Grain()
 
         static let actorName = ActorName.Repository
@@ -50,8 +185,43 @@ module Repository =
         let log = loggerFactory.CreateLogger("Repository.Actor")
 
         let mutable repositoryDto = RepositoryDto.Default
+
+        /// Reports whether a command exactly replays the immutable persisted Repository creation facts.
+        let createCommandMatchesPersistedCreation command =
+            state.State
+            |> Seq.map (fun repositoryEvent -> repositoryEvent.Event)
+            |> fun repositoryEventTypes -> createCommandMatchesCreationHistory repositoryEventTypes command
+
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
+
+        /// Requests deactivation without exposing the inherited protected call to a task state machine.
+        member private this.DeactivateActorOnIdle() = this.DeactivateOnIdle()
+
+        /// Drops this process's cached deleted state for this repository, so the next delete or undelete check asks the actor
+        /// instead of a cached answer from before this repository was deleted, undeleted or erased (#1162).
+        member private this.ForgetCachedDeletedState() = deletedRepositoryGeneration.Forget(memoryCache, this.GetPrimaryKey())
+
+        /// Erases this repository's stored record, after dropping this process's cached names for it and clearing the
+        /// RepositoryName actors that hold its ID, so neither can hand the erased ID back. Its created name (which the
+        /// storage lookup matches) and its current name are both released, under their name gates, so no by-name lookup
+        /// can publish the ID between the clears and the erase. If a clear fails, the record stays for a retry.
+        member private this.ReleaseNamesThenErase correlationId =
+            let ownerId = repositoryDto.OwnerId
+            let organizationId = repositoryDto.OrganizationId
+            let names = namesReleasedByPhysicalDeletion (createdRepositoryName state.State) repositoryDto.RepositoryName
+
+            releaseNamesThenErase
+                nameLookupGate
+                names
+                (repositoryNameKey ownerId organizationId)
+                (fun repositoryName ->
+                    task {
+                        memoryCache.RemoveRepositoryNameEntry ownerId organizationId repositoryName
+                        let repositoryNameActor = RepositoryName.CreateActorProxy ownerId organizationId repositoryName correlationId
+                        do! repositoryNameActor.ClearRepositoryId correlationId
+                    })
+                (fun () -> state.ClearStateAsync())
 
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
@@ -72,14 +242,34 @@ module Repository =
         member private this.ApplyEvent repositoryEvent =
             task {
                 try
-                    // Add the new event to the list of events, and write the state to storage.
-                    state.State.Add repositoryEvent
-                    do! state.WriteStateAsync()
+                    let matchingCreatedRetry =
+                        match repositoryEvent.Event with
+                        | Created (repositoryName, repositoryId, ownerId, organizationId, objectStorageProvider) ->
+                            createCommandMatchesPersistedCreation (
+                                RepositoryCommand.Create(repositoryName, repositoryId, ownerId, organizationId, objectStorageProvider)
+                            )
+                        | _ -> false
 
-                    // Update the repositoryDto with the new event.
-                    repositoryDto <-
-                        repositoryDto
-                        |> RepositoryDto.UpdateDto repositoryEvent
+                    if not matchingCreatedRetry then
+                        // Add the new event to the list of events, and write the state to storage.
+                        state.State.Add repositoryEvent
+                        do! writeStateOrRetireActivation state (fun () -> this.DeactivateActorOnIdle())
+
+                        if Option.isSome (PhysicalDeletionGuard.repositoryDeletionEvent repositoryEvent) then
+                            this.ForgetCachedDeletedState()
+
+                        // Drop this process's cached name entries the event makes stale, while the Dto still holds the current name.
+                        forgetStaleRepositoryNames
+                            memoryCache
+                            repositoryDto.OwnerId
+                            repositoryDto.OrganizationId
+                            repositoryDto.RepositoryName
+                            repositoryEvent.Event
+
+                        // Update the repositoryDto with the new event.
+                        repositoryDto <-
+                            repositoryDto
+                            |> RepositoryDto.UpdateDto repositoryEvent
 
                     /// Concatenates repository errors into a single GraceError instance.
                     let processGraceError (repositoryError: RepositoryError) repositoryEvent previousGraceError =
@@ -95,8 +285,21 @@ module Repository =
                         task {
                             match repositoryEvent.Event with
                             | Created (name, repositoryId, ownerId, organizationId, objectStorageProvider) ->
+                                let actorRepositoryId = this.GetPrimaryKey()
+                                let libraryActor = grainFactory.GetGrain<IRepositoryLibraryActor>(actorRepositoryId)
+
+                                do!
+                                    libraryActor.InitializeCatalog
+                                        (LibraryCatalogDto.CreateInitial(
+                                            actorRepositoryId,
+                                            repositoryEvent.Metadata.Timestamp,
+                                            repositoryEvent.Metadata.Principal
+                                        ))
+                                        repositoryEvent.Metadata.CorrelationId
+
                                 // Create the default branch.
-                                let branchId = (Guid.NewGuid())
+                                let branchId = buildInitialWorkflowId "branch" repositoryId
+                                let initialPromotionReferenceId = initialPromotionReferenceId repositoryId
                                 let branchActor = Branch.CreateActorProxy branchId repositoryDto.RepositoryId this.correlationId
 
                                 // Only allow promotions and tags on the initial branch.
@@ -113,6 +316,7 @@ module Repository =
                                         InitialBranchName,
                                         DefaultParentBranchId,
                                         ReferenceId.Empty,
+                                        buildInitialWorkflowId "rebase-reference" repositoryId,
                                         ownerId,
                                         organizationId,
                                         repositoryId,
@@ -126,7 +330,7 @@ module Repository =
                                 | Ok branchGraceReturn ->
                                     logToConsole $"In Repository.Actor.handleEvent: Successfully created the new branch."
                                     // Create an empty directory version, and use that for the initial promotion
-                                    let emptyDirectoryId = DirectoryVersionId.NewGuid()
+                                    let emptyDirectoryId = buildInitialWorkflowId "directory-version" repositoryId
 
                                     let emptyDirectoryEntries = Array.Empty<DirectoryVersionPreimageEntry>()
                                     let emptySha256Hash = computeSha256ForDirectoryEntries RootDirectoryPath emptyDirectoryEntries
@@ -149,26 +353,49 @@ module Repository =
                                             0L
 
                                     let! directoryResult =
-                                        directoryVersionActorProxy.Handle
-                                            (DirectoryVersionCommand.Create(emptyDirectoryVersion, repositoryDto))
-                                            repositoryEvent.Metadata
+                                        task {
+                                            let! directoryExists = directoryVersionActorProxy.Exists repositoryEvent.Metadata.CorrelationId
+
+                                            if directoryExists then
+                                                let! persistedDirectory = directoryVersionActorProxy.Get repositoryEvent.Metadata.CorrelationId
+
+                                                if initialDirectoryMatches emptyDirectoryVersion persistedDirectory.DirectoryVersion then
+                                                    return Ok()
+                                                else
+                                                    return
+                                                        Error(
+                                                            GraceError.Create
+                                                                "The deterministic initial DirectoryVersion identity already contains conflicting data."
+                                                                repositoryEvent.Metadata.CorrelationId
+                                                        )
+                                            else
+                                                match!
+                                                    directoryVersionActorProxy.Handle
+                                                        (DirectoryVersionCommand.Create(emptyDirectoryVersion, repositoryDto))
+                                                        repositoryEvent.Metadata
+                                                    with
+                                                | Ok _ -> return Ok()
+                                                | Error graceError -> return Error graceError
+                                        }
 
                                     logToConsole $"In Repository.Actor.handleEvent: Successfully created the empty directory version."
 
                                     let! promotionResult =
                                         branchActor.Handle
                                             (BranchCommand.Promote(
+                                                initialPromotionReferenceId,
                                                 emptyDirectoryId,
                                                 emptySha256Hash,
                                                 emptyBlake3Hash,
-                                                (getLocalizedString StringResourceName.InitialPromotionMessage)
+                                                (getLocalizedString StringResourceName.InitialPromotionMessage),
+                                                None
                                             ))
                                             repositoryEvent.Metadata
 
                                     logToConsole $"In Repository.Actor.handleEvent: After trying to create the first promotion."
 
                                     match directoryResult, promotionResult with
-                                    | (Ok directoryVersionGraceReturnValue, Ok promotionGraceReturnValue) ->
+                                    | (Ok (), Ok promotionGraceReturnValue) ->
                                         logToConsole $"In Repository.Actor.handleEvent: Successfully created the initial promotion."
 
                                         //logToConsole $"promotionGraceReturnValue.Properties:"
@@ -244,55 +471,10 @@ module Repository =
                     return Error graceError
             }
 
-        /// Deletes all of the branches provided, by sending a DeleteLogical command to each branch.
-        member private this.LogicalDeleteBranches(branches: BranchDto array, metadata: EventMetadata, deleteReason: DeleteReason) =
-            task {
-                let results = ConcurrentQueue<GraceResult<string>>()
-
-                // Loop through each branch and send a DeleteLogical command to it.
-                do!
-                    Parallel.ForEachAsync(
-                        branches,
-                        Constants.ParallelOptions,
-                        (fun branch ct ->
-                            ValueTask(
-                                task {
-                                    if branch.DeletedAt |> Option.isNone then
-                                        let branchActor = Branch.CreateActorProxy branch.BranchId branch.RepositoryId this.correlationId
-
-                                        let childMetadata = EventMetadata.New metadata.CorrelationId GraceSystemUser
-                                        childMetadata.Properties[ nameof RepositoryId ] <- $"{repositoryDto.RepositoryId}"
-
-                                        childMetadata.Properties[ "RepositoryLogicalDeleteDays" ] <-
-                                            repositoryDto.LogicalDeleteDays.ToString("F", CultureInfo.InvariantCulture)
-
-                                        let! result =
-                                            branchActor.Handle
-                                                (BranchCommand.DeleteLogical(
-                                                    true,
-                                                    $"Cascaded from deleting repository. ownerId: {repositoryDto.OwnerId}; organizationId: {repositoryDto.OrganizationId}; repositoryId: {repositoryDto.RepositoryId}; repositoryName: {repositoryDto.RepositoryName}; deleteReason: {deleteReason}",
-                                                    false,
-                                                    None
-                                                ))
-                                                childMetadata
-
-                                        results.Enqueue(result)
-                                }
-                            ))
-                    )
-
-                // Check if any of the results were errors, and take the first one if so.
-                let overallResult =
-                    results
-                    |> Seq.tryPick (fun result ->
-                        match result with
-                        | Ok _ -> None
-                        | Error error -> Some(error))
-
-                match overallResult with
-                | None -> return Ok()
-                | Some error -> return Error error
-            }
+        /// Reports whether the repository has a branch that isn't deleted. Deleting a repository with one needs Force
+        /// (#1219 decision 5). Reads at most one document from the repository's partition, and raises when the read fails.
+        member private this.HasLiveBranch(correlationId: CorrelationId) =
+            repositoryHasLiveBranch repositoryDto.OwnerId repositoryDto.OrganizationId repositoryDto.RepositoryId correlationId
 
         interface IHasRepositoryId with
             /// Returns the repository id recorded in this Repository actor state.
@@ -325,22 +507,75 @@ module Repository =
                     | ReminderTypes.PhysicalDeletion, ReminderState.RepositoryPhysicalDeletion physicalDeletionReminderState ->
                         this.correlationId <- physicalDeletionReminderState.CorrelationId
 
-                        do! state.ClearStateAsync()
+                        let deletionIsCurrent =
+                            PhysicalDeletionGuard.isCurrentDeletion
+                                PhysicalDeletionGuard.repositoryDeletionEvent
+                                state.State
+                                physicalDeletionReminderState.CorrelationId
 
-                        log.LogInformation(
-                            "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for repository; RepositoryId: {}; RepositoryName: {}; OrganizationId: {organizationId}; OwnerId: {ownerId}; deleteReason: {deleteReason}.",
-                            getCurrentInstantExtended (),
-                            getMachineName,
-                            physicalDeletionReminderState.CorrelationId,
-                            repositoryDto.RepositoryId,
-                            repositoryDto.RepositoryName,
-                            repositoryDto.OrganizationId,
-                            repositoryDto.OwnerId,
-                            physicalDeletionReminderState.DeleteReason
-                        )
+                        if not deletionIsCurrent then
+                            // The deletion that scheduled this reminder is no longer current: the repository was undeleted, or deleted again
+                            // with its own reminder. Answer Ok so the reminder is not retried, and keep the state.
+                            log.LogInformation(
+                                "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Ignored physical-deletion reminder for repository; its deletion is no longer current; RepositoryId: {repositoryId}; DeletedAt: {deletedAt}.",
+                                getCurrentInstantExtended (),
+                                getMachineName,
+                                physicalDeletionReminderState.CorrelationId,
+                                repositoryDto.RepositoryId,
+                                repositoryDto.DeletedAt
+                            )
 
-                        this.DeactivateOnIdle()
-                        return Ok()
+                            return Ok()
+                        else
+                            match committedPhysicalDeletion state.State with
+                            | Recorded (recordedReminderId, _) when recordedReminderId <> reminder.ReminderId ->
+                                // A failed delete attempt's reminder: the committed deletion recorded another one. Answer
+                                // Ok so the reminder is cleared, and write nothing (#1220).
+                                log.LogInformation(
+                                    "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Ignored physical-deletion reminder for repository; the deletion recorded another reminder; RepositoryId: {repositoryId}; ReminderId: {reminderId}.",
+                                    getCurrentInstantExtended (),
+                                    getMachineName,
+                                    physicalDeletionReminderState.CorrelationId,
+                                    repositoryDto.RepositoryId,
+                                    reminder.ReminderId
+                                )
+
+                                return Ok()
+                            | Recorded (_, deadline) when getCurrentInstant () < deadline ->
+                                // The recorded reminder, delivered before the deadline its deletion recorded. Answer an
+                                // error so the reminder is kept and delivered again, and write nothing (#1220).
+                                return
+                                    Error(
+                                        GraceError.Create
+                                            $"Repository {repositoryDto.RepositoryId} can't be erased before its deletion's recorded deadline {deadline}."
+                                            physicalDeletionReminderState.CorrelationId
+                                    )
+                            | Unreadable ->
+                                return
+                                    Error(
+                                        GraceError.Create
+                                            $"Repository {repositoryDto.RepositoryId}'s deletion records a reminder or deadline that can't be read; nothing is erased."
+                                            physicalDeletionReminderState.CorrelationId
+                                    )
+                            | Recorded _
+                            | NotRecorded ->
+                                do! this.ReleaseNamesThenErase physicalDeletionReminderState.CorrelationId
+                                this.ForgetCachedDeletedState()
+
+                                log.LogInformation(
+                                    "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for repository; RepositoryId: {}; RepositoryName: {}; OrganizationId: {organizationId}; OwnerId: {ownerId}; deleteReason: {deleteReason}.",
+                                    getCurrentInstantExtended (),
+                                    getMachineName,
+                                    physicalDeletionReminderState.CorrelationId,
+                                    repositoryDto.RepositoryId,
+                                    repositoryDto.RepositoryName,
+                                    repositoryDto.OrganizationId,
+                                    repositoryDto.OwnerId,
+                                    physicalDeletionReminderState.DeleteReason
+                                )
+
+                                this.DeactivateActorOnIdle()
+                                return Ok()
                     | reminderType, state ->
                         return
                             Error(
@@ -370,6 +605,7 @@ module Repository =
                         state.State.Clear()
                         state.State.AddRange(events)
                         do! state.WriteStateAsync()
+                        this.ForgetCachedDeletedState()
                         return Ok events.Count
                     with
                     | ex -> return Error(ImportError.Exception(ExceptionResponse.Create ex))
@@ -397,6 +633,7 @@ module Repository =
                                     state.State.Clear()
                                     state.State.AddRange revertedEvents
                                     do! state.WriteStateAsync()
+                                    this.ForgetCachedDeletedState()
                                 | DoNotSave -> ()
 
                                 return Ok newRepositoryDto
@@ -428,6 +665,7 @@ module Repository =
                                         state.State.Clear()
                                         state.State.AddRange revertedEvents
                                         do! state.WriteStateAsync()
+                                        this.ForgetCachedDeletedState()
                                     }
                                     |> ignore
                                 | DoNotSave -> ()
@@ -447,6 +685,19 @@ module Repository =
             member this.Get correlationId =
                 this.correlationId <- correlationId
                 repositoryDto |> returnTask
+
+            /// Returns the current state when the repository was created with this name; reads only loaded events.
+            member this.GetIfCreatedAs repositoryName correlationId =
+                this.correlationId <- correlationId
+
+                let repositoryEventTypes =
+                    state.State
+                    |> Seq.map (fun repositoryEvent -> repositoryEvent.Event)
+
+                if createdWithName repositoryEventTypes repositoryName then
+                    repositoryDto |> returnTask
+                else
+                    RepositoryDto.Default |> returnTask
 
             /// Returns object storage provider data from the Repository actor state or related storage.
             member this.GetObjectStorageProvider correlationId =
@@ -473,14 +724,22 @@ module Repository =
                 /// Checks whether command validation succeeded before emitting the domain event.
                 let isValid command (metadata: EventMetadata) =
                     task {
-                        if state.State.Exists(fun ev -> ev.Metadata.CorrelationId = metadata.CorrelationId) then
+                        let matchingCreateRetry = createCommandMatchesPersistedCreation command
+
+                        if state.State.Exists(fun ev -> ev.Metadata.CorrelationId = metadata.CorrelationId)
+                           && not matchingCreateRetry then
                             return Error(GraceError.Create (getErrorMessage RepositoryError.DuplicateCorrelationId) metadata.CorrelationId)
                         else
                             match command with
                             | RepositoryCommand.Create (_, _, _, _, _) ->
                                 match repositoryDto.UpdatedAt with
+                                | Some _ when matchingCreateRetry -> return Ok command
                                 | Some _ -> return Error(GraceError.Create (getErrorMessage RepositoryError.RepositoryIdAlreadyExists) metadata.CorrelationId)
                                 | None -> return Ok command
+                            | RepositoryCommand.DeleteLogical (false, _) when repositoryDto.UpdatedAt.IsSome ->
+                                // Without Force, only a repository the read shows has no live branch can be deleted. A failed
+                                // read refuses the delete.
+                                return! decideDeleteWithoutForce (fun () -> this.HasLiveBranch metadata.CorrelationId) command metadata.CorrelationId
                             | _ ->
                                 match repositoryDto.UpdatedAt with
                                 | Some _ -> return Ok command
@@ -529,43 +788,40 @@ module Repository =
                                     | SetDescription description -> return DescriptionSet description
                                     | SetConflictResolutionPolicy policy -> return ConflictResolutionPolicySet policy
                                     | DeleteLogical (force, deleteReason) ->
-                                        // Get the list of branches that aren't already deleted.
-                                        let! branches =
-                                            getBranches
+                                        // isValid refused a delete without Force while a branch is live. The repository's
+                                        // branches and References get no event: the request gate hides them while the
+                                        // repository is deleted, and undelete brings them back as they were (#1220).
+                                        // Each attempt stores its own reminder, with a fresh ID, before the event, due at
+                                        // this attempt's event time plus the retention. The event records that reminder's ID
+                                        // and deadline, so only the reminder of the deletion that commits may erase, and only
+                                        // after its deadline. A failed attempt's reminder stays inert until it's cleared.
+                                        let physicalDeletionReminderState = { DeleteReason = deleteReason; CorrelationId = metadata.CorrelationId }
+                                        let reminderId = ReminderId.NewGuid()
+                                        let deadline = metadata.Timestamp.Plus(Duration.FromDays(float repositoryDto.LogicalDeleteDays))
+                                        recordPhysicalDeletion metadata reminderId deadline
+
+                                        let reminder =
+                                            ReminderDto.CreateWithId
+                                                reminderId
+                                                actorName
+                                                $"{this.IdentityString}"
                                                 repositoryDto.OwnerId
                                                 repositoryDto.OrganizationId
                                                 repositoryDto.RepositoryId
-                                                Int32.MaxValue
-                                                false
+                                                ReminderTypes.PhysicalDeletion
+                                                deadline
+                                                (ReminderState.RepositoryPhysicalDeletion physicalDeletionReminderState)
                                                 metadata.CorrelationId
 
-                                        // If any branches are not already deleted, and we're not forcing the deletion, then throw an exception.
-                                        if not <| force
-                                           && branches.Length > 0
-                                           && branches.Any(fun branch -> branch.DeletedAt |> Option.isNone) then
-                                            return LogicalDeleted(force, deleteReason)
-                                        else
-                                            // We have --force specified, so delete the branches that aren't already deleted.
-                                            match! this.LogicalDeleteBranches(branches, metadata, deleteReason) with
-                                            | Ok _ ->
-                                                let physicalDeletionReminderState = { DeleteReason = deleteReason; CorrelationId = metadata.CorrelationId }
+                                        let reminderActor = Reminder.CreateActorProxy reminderId metadata.CorrelationId
+                                        do! reminderActor.Create reminder metadata.CorrelationId
 
-                                                do!
-                                                    (this :> IGraceReminderWithGuidKey)
-                                                        .ScheduleReminderAsync
-                                                        ReminderTypes.PhysicalDeletion
-                                                        (Duration.FromDays(float repositoryDto.LogicalDeleteDays))
-                                                        (ReminderState.RepositoryPhysicalDeletion physicalDeletionReminderState)
-                                                        metadata.CorrelationId
-
-                                                ()
-                                            | Error error -> raise (ApplicationException($"{error}"))
-
-                                            return LogicalDeleted(force, deleteReason)
+                                        return LogicalDeleted(force, deleteReason)
                                     | DeletePhysical ->
                                         // Delete the state from storage, and deactivate the actor.
-                                        do! state.ClearStateAsync()
-                                        this.DeactivateOnIdle()
+                                        do! this.ReleaseNamesThenErase metadata.CorrelationId
+                                        this.ForgetCachedDeletedState()
+                                        this.DeactivateActorOnIdle()
                                         return PhysicalDeleted
                                     | RepositoryCommand.Undelete -> return Undeleted
                                 }

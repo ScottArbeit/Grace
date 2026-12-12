@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
 	<PropertyGroup>
-		<TargetFramework>net10.0</TargetFramework>
+		<TargetFramework>net11.0</TargetFramework>
 		<LangVersion>preview</LangVersion>
 		<PublishReadyToRun>true</PublishReadyToRun>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
@@ -16,7 +16,6 @@
 		<OtherFlags>--test:ParallelIlxGen</OtherFlags>
 	</PropertyGroup>
 	<ItemGroup>
-        <None Include="instructions.md" />
         <Compile Include="ClientIdentity.SDK.fs" />
         <Compile Include="Auth.SDK.fs" />
         <Compile Include="Common.SDK.fs" />
@@ -25,11 +24,14 @@
         <Compile Include="Storage.SDK.fs" />
         <Compile Include="ManifestDownload.SDK.fs" />
         <Compile Include="ManifestUpload.SDK.fs" />
+		<Compile Include="Libraries.SDK.fs" />
 		<Compile Include="Branch.SDK.fs" />
 		<Compile Include="Owner.SDK.fs" />
 		<Compile Include="Organization.SDK.fs" />
 		<Compile Include="Repository.SDK.fs" />
+    <Compile Include="Usage.SDK.fs" />
 		<Compile Include="DirectoryVersion.SDK.fs" />
+		<Compile Include="Cache.SDK.fs" />
 		<Compile Include="Diff.SDK.fs" />
                 
                 <Compile Include="WorkItem.SDK.fs" />
@@ -47,9 +49,9 @@
         </ItemGroup>
 
 	<ItemGroup>
-		<PackageReference Include="Azure.Storage.Blobs" Version="12.29.0" />
+		<PackageReference Include="Azure.Storage.Blobs" Version="12.30.2" />
 		<PackageReference Include="Ben.Demystifier" Version="0.4.1" />
-		<PackageReference Include="Polly" Version="8.7.0" />
+		<PackageReference Include="Polly" Version="8.9.1" />
 	</ItemGroup>
 
 	<ItemGroup>
@@ -62,7 +64,7 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<PackageReference Update="FSharp.Core" Version="10.1.301" />
+		<PackageReference Update="FSharp.Core" Version="11.0.102" />
 	</ItemGroup>
 
 </Project>

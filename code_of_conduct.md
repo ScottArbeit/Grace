@@ -1,6 +1,6 @@
 # Grace - Code of Conduct
 
-![](./Assets/Orange3.svg)
+![Grace orange mark](./Assets/Orange3.svg)
 
 ## Culture
 
@@ -10,9 +10,9 @@ Culture is _interior_; it lives _inside_ each member of a group. It's what it me
 
 I want to create a culture at Grace that lives up to its name. We all deserve it.
 
-![](./Assets/Orange3.svg)
+![Grace orange mark](./Assets/Orange3.svg)
 
-## The name of this project is _Grace_.
+## The name of this project is _Grace_
 
 Be **graceful** in your interactions here.
 
@@ -22,7 +22,6 @@ Create something together that embodies **grace** in its design and form.
 
 When in doubt, **_remember the name of the project._**
 
-![](./Assets/Orange3.svg)
-
+![Grace orange mark](./Assets/Orange3.svg)
 
 To be clear: if your behavior is more disruptive than constructive, you will be asked to leave.

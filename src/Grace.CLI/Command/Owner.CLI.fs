@@ -29,6 +29,16 @@ open Grace.CLI.Services
 /// Groups the owner command parser, handlers, and output helpers.
 module Owner =
 
+    /// Marks a configuration write failure so owner commands can preserve their existing error result shape without stack output.
+    exception private ConfigurationWriteFailure of exn
+
+    /// Updates configuration data while retaining the original exception for command-level projection.
+    let private updateConfigurationForCommand configuration =
+        try
+            updateConfiguration configuration
+        with
+        | ex -> raise (ConfigurationWriteFailure ex)
+
     /// Defines the options parsed by the owner command handlers.
     module private Options =
         let ownerId =
@@ -54,7 +64,7 @@ module Owner =
 
         let ownerTypeRequired =
             (new Option<String>(OptionName.OwnerType, Required = true, Description = "The type of owner. [default: Public]", Arity = ArgumentArity.ExactlyOne))
-                .AcceptOnlyFromAmong(Utilities.listCases<OwnerType> ())
+                .AcceptOnlyFromAmong(OwnerType.Names)
 
         let searchVisibilityRequired =
             (new Option<String>(
@@ -63,7 +73,7 @@ module Owner =
                 Description = "Enables or disables the owner appearing in searches. [default: true]",
                 Arity = ArgumentArity.ExactlyOne
             ))
-                .AcceptOnlyFromAmong(Utilities.listCases<SearchVisibility> ())
+                .AcceptOnlyFromAmong(SearchVisibility.Names)
 
         let descriptionRequired =
             new Option<String>(OptionName.Description, Required = true, Description = "Description of the owner.", Arity = ArgumentArity.ExactlyOne)
@@ -91,6 +101,10 @@ module Owner =
         CommonValidations
         >=> ``Either OwnerId or OwnerName must be provided``
 
+    /// Builds the owner create request from the single identity resolved for verbose output and server submission.
+    let internal buildCreateParameters (graceIds: GraceIds) =
+        Parameters.Owner.CreateOwnerParameters(OwnerId = graceIds.OwnerIdString, OwnerName = graceIds.OwnerName, CorrelationId = graceIds.CorrelationId)
+
     // Create subcommand.
     /// Executes the create command by binding ParseResult values to the SDK request and CLI output contract.
     type Create() =
@@ -100,15 +114,10 @@ module Owner =
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    let graceIds = resolveCreateGraceIds OptionName.OwnerId parseResult
 
-                    // In a Create() command, if --owner-id is implicit, that's actually the old OwnerId taken from graceconfig.json,
-                    //   and we need to set OwnerId to a new Guid.
-                    let mutable graceIds = parseResult |> getNormalizedIdsAndNames
-
-                    if parseResult.GetResult(Options.ownerId).Implicit then
-                        let ownerId = Guid.NewGuid()
-                        graceIds <- { graceIds with OwnerId = ownerId; OwnerIdString = $"{ownerId}" }
+                    if parseResult |> verbose then
+                        printParseResultWithResolvedValues parseResult (Some graceIds)
 
                     let validateIncomingParameters =
                         parseResult
@@ -117,14 +126,7 @@ module Owner =
 
                     match validateIncomingParameters with
                     | Ok _ ->
-                        let ownerId =
-                            if parseResult.GetResult(Options.ownerId).Implicit then
-                                Guid.NewGuid().ToString()
-                            else
-                                graceIds.OwnerIdString
-
-                        let parameters =
-                            Parameters.Owner.CreateOwnerParameters(OwnerId = ownerId, OwnerName = graceIds.OwnerName, CorrelationId = graceIds.CorrelationId)
+                        let parameters = buildCreateParameters graceIds
 
                         if parseResult |> hasOutput then
                             let! result =
@@ -147,7 +149,7 @@ module Owner =
                                     newConfig.OwnerId <- Guid.Parse($"{returnValue.Properties[nameof OwnerId]}")
                                     newConfig.OwnerName <- $"{returnValue.Properties[nameof OwnerName]}"
                                     logToAnsiConsole Colors.Verbose $"newConfig: {serialize newConfig}."
-                                    updateConfiguration newConfig
+                                    updateConfigurationForCommand newConfig
 
                                 return result |> renderOutput parseResult
                             | Error _ -> return result |> renderOutput parseResult
@@ -162,13 +164,15 @@ module Owner =
                                     newConfig.OwnerId <- Guid.Parse($"{returnValue.Properties[nameof OwnerId]}")
                                     newConfig.OwnerName <- $"{returnValue.Properties[nameof OwnerName]}"
                                     logToAnsiConsole Colors.Verbose $"newConfig: {serialize newConfig}."
-                                    updateConfiguration newConfig
+                                    updateConfigurationForCommand newConfig
 
                                 return result |> renderOutput parseResult
                             | Error _ -> return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
                 with
+                | ConfigurationWriteFailure ex ->
+                    return renderOutput parseResult (GraceResult.Error(GraceError.Create ex.Message (parseResult |> getCorrelationId)))
                 | ex ->
                     return
                         renderOutput
@@ -277,7 +281,7 @@ module Owner =
                                                 // Update the Grace configuration file with the new Owner name.
                                                 let newConfig = Current()
                                                 newConfig.OwnerName <- parseResult.GetValue(Options.newName)
-                                                updateConfiguration newConfig
+                                                updateConfigurationForCommand newConfig
                                             | Error _ -> ()
 
                                             t0.Increment(100.0)
@@ -293,13 +297,15 @@ module Owner =
                                 // Update the Grace configuration file with the new Owner name.
                                 let newConfig = Current()
                                 newConfig.OwnerName <- parseResult.GetValue(Options.newName)
-                                updateConfiguration newConfig
+                                updateConfigurationForCommand newConfig
                             | Error _ -> ()
 
                             return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
                 with
+                | ConfigurationWriteFailure ex ->
+                    return renderOutput parseResult (GraceResult.Error(GraceError.Create ex.Message (parseResult |> getCorrelationId)))
                 | ex ->
                     return
                         renderOutput

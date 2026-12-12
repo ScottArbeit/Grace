@@ -30,12 +30,13 @@ module private EventingIntegrationHelpers =
                 App = app
                 Client = Client
                 GraceServerBaseAddress = graceServerBaseAddress
+                CosmosConnectionString = String.Empty
+                CosmosDatabaseName = String.Empty
+                CosmosContainerName = String.Empty
                 ServiceBusConnectionString = serviceBusConnectionString
                 ServiceBusTopic = serviceBusTopic
                 ServiceBusServerSubscription = serviceBusServerSubscription
                 ServiceBusTestSubscription = serviceBusTestSubscription
-                OperationalFactsTopic = operationalFactsTopic
-                OperationsSqlConnectionString = operationsSqlConnectionString
             }
         | Microsoft.FSharp.Core.Option.None -> failwith "Aspire test host has not started."
 
@@ -112,7 +113,8 @@ module private EventingIntegrationHelpers =
             let! response = Client.PostAsync(route, createJsonContent parameters)
             let! (body: string) = response.Content.ReadAsStringAsync()
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
-            return deserialize<'T> body
+            let envelope = deserialize<GraceReturnValue<'T>> body
+            return envelope.ReturnValue
         }
 
     /// Builds a deterministic enabled rule for integration setup fixture for the server integration eventing Integration assertions.
@@ -153,7 +155,8 @@ module private EventingIntegrationHelpers =
                         Blake3Hash String.Empty,
                         referenceType,
                         $"{referenceType}-reference",
-                        Seq.empty
+                        Seq.empty,
+                        System.Text.Json.Serialization.Skippable.Skip
                     )
                 Metadata = eventMetadata
             }

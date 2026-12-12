@@ -279,7 +279,9 @@ module Queue =
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> result500ServerError graceError
+                return!
+                    context
+                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
         }
 
     /// Coordinates process command with parameters processing for Grace Server.
@@ -374,7 +376,9 @@ module Queue =
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> result500ServerError graceError
+                return!
+                    context
+                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
         }
 
     /// Coordinates process query processing for Grace Server.
@@ -432,7 +436,9 @@ module Queue =
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> result500ServerError graceError
+                return!
+                    context
+                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
         }
 
     /// Returns queue status for a target branch.

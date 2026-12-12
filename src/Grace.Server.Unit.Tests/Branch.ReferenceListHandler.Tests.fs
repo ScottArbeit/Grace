@@ -1,0 +1,948 @@
+namespace Grace.Server.Unit.Tests
+
+open Giraffe
+open Grace.Actors.Interfaces
+open Grace.Actors.Services
+open Grace.Server
+open Grace.Server.Security
+open Grace.Shared
+open Grace.Types
+open Grace.Types.Common
+open Microsoft.AspNetCore.Builder
+open Microsoft.AspNetCore.Http
+open Microsoft.Azure.Cosmos
+open Microsoft.Extensions.DependencyInjection
+open Microsoft.Extensions.Logging.Abstractions
+open NodaTime
+open NUnit.Framework
+open Orleans
+open Orleans.Runtime
+open System
+open System.Collections.Generic
+open System.IO
+open System.Net
+open System.Reflection
+open System.Security.Claims
+open System.Text
+open System.Text.Json
+open System.Threading
+open System.Threading.Tasks
+
+/// One fixed page of query results, as the Cosmos SDK hands it to a reader.
+type FixedFeedResponse<'T>(rows: 'T array) =
+    inherit FeedResponse<'T>()
+    override _.ContinuationToken = null
+    override _.Count = rows.Length
+    override _.IndexMetrics = String.Empty
+    override _.GetEnumerator() = (rows :> seq<'T>).GetEnumerator()
+    override _.Headers = Headers()
+    override _.Resource = rows :> seq<'T>
+    override _.StatusCode = HttpStatusCode.OK
+    override _.Diagnostics = null
+
+/// Serves predetermined pages in order and reports each page it serves; it evaluates no query.
+type FixedFeedIterator<'T>(pages: 'T array list, onRead: unit -> unit) =
+    inherit FeedIterator<'T>()
+    let remaining = Queue<'T array>(pages)
+    override _.HasMoreResults = remaining.Count > 0
+
+    override _.ReadNextAsync(_cancellationToken: CancellationToken) =
+        onRead ()
+        Task.FromResult(new FixedFeedResponse<'T>(remaining.Dequeue()) :> FeedResponse<'T>)
+
+/// A Cosmos container stand-in that records every QueryDefinition it receives, with its request options and how many
+/// pages were read from it, and answers with predetermined pages. Every member the Reference paths don't use throws.
+type RecordingReferenceContainer(answer: QueryDefinition -> QueryRequestOptions -> obj array list) =
+    inherit Container()
+    let gate = obj ()
+    let received = List<QueryDefinition>()
+    let receivedOptions = List<QueryRequestOptions>()
+    let pagesRead = List<int>()
+    let notUsed () : 'a = raise (NotSupportedException("Not used by the reference-list witness."))
+
+    /// The query definitions received, in order.
+    member _.Received = lock gate (fun () -> received.ToArray())
+
+    /// The request options each query was opened with, in the order the queries were received.
+    member _.ReceivedOptions = lock gate (fun () -> receivedOptions.ToArray())
+
+    /// How many pages were read from each query, in the order the queries were received.
+    member _.PagesRead = lock gate (fun () -> pagesRead.ToArray())
+
+    override _.GetItemQueryIterator<'T>(queryDefinition: QueryDefinition, _continuationToken: string, requestOptions: QueryRequestOptions) : FeedIterator<'T> =
+        let index =
+            lock gate (fun () ->
+                received.Add(queryDefinition)
+                receivedOptions.Add(requestOptions)
+                pagesRead.Add(0)
+                received.Count - 1)
+
+        let pages =
+            answer queryDefinition requestOptions
+            |> List.map (Array.map (fun row -> row :?> 'T))
+
+        new FixedFeedIterator<'T>(pages, (fun () -> lock gate (fun () -> pagesRead[index] <- pagesRead[index] + 1))) :> FeedIterator<'T>
+
+    override _.GetItemQueryIterator<'T>(_queryText: string, _continuationToken: string, _requestOptions: QueryRequestOptions) : FeedIterator<'T> = notUsed ()
+
+    override _.GetItemQueryIterator<'T>
+        (
+            _feedRange: FeedRange,
+            _queryDefinition: QueryDefinition,
+            _continuationToken: string,
+            _requestOptions: QueryRequestOptions
+        ) : FeedIterator<'T> =
+        notUsed ()
+
+    override _.Id = notUsed ()
+    override _.Database = notUsed ()
+    override _.Conflicts = notUsed ()
+    override _.Scripts = notUsed ()
+    override _.ReadContainerAsync(_requestOptions: ContainerRequestOptions, _cancellationToken: CancellationToken) = notUsed ()
+    override _.ReadContainerStreamAsync(_requestOptions: ContainerRequestOptions, _cancellationToken: CancellationToken) = notUsed ()
+
+    override _.ReplaceContainerAsync(_properties: ContainerProperties, _requestOptions: ContainerRequestOptions, _cancellationToken: CancellationToken) =
+        notUsed ()
+
+    override _.ReplaceContainerStreamAsync(_properties: ContainerProperties, _requestOptions: ContainerRequestOptions, _cancellationToken: CancellationToken) =
+        notUsed ()
+
+    override _.DeleteContainerAsync(_requestOptions: ContainerRequestOptions, _cancellationToken: CancellationToken) = notUsed ()
+    override _.DeleteContainerStreamAsync(_requestOptions: ContainerRequestOptions, _cancellationToken: CancellationToken) = notUsed ()
+    override _.ReadThroughputAsync(_cancellationToken: CancellationToken) : Task<Nullable<int>> = notUsed ()
+    override _.ReadThroughputAsync(_requestOptions: RequestOptions, _cancellationToken: CancellationToken) : Task<ThroughputResponse> = notUsed ()
+
+    override _.ReplaceThroughputAsync(_throughput: int, _requestOptions: RequestOptions, _cancellationToken: CancellationToken) : Task<ThroughputResponse> =
+        notUsed ()
+
+    override _.ReplaceThroughputAsync
+        (
+            _throughput: ThroughputProperties,
+            _requestOptions: RequestOptions,
+            _cancellationToken: CancellationToken
+        ) : Task<ThroughputResponse> =
+        notUsed ()
+
+    override _.CreateItemStreamAsync(_stream: Stream, _partitionKey: PartitionKey, _requestOptions: ItemRequestOptions, _cancellationToken: CancellationToken) =
+        notUsed ()
+
+    override _.CreateItemAsync<'T>
+        (
+            _item: 'T,
+            _partitionKey: Nullable<PartitionKey>,
+            _requestOptions: ItemRequestOptions,
+            _cancellationToken: CancellationToken
+        ) : Task<ItemResponse<'T>> =
+        notUsed ()
+
+    override _.ReadItemStreamAsync(_id: string, _partitionKey: PartitionKey, _requestOptions: ItemRequestOptions, _cancellationToken: CancellationToken) =
+        notUsed ()
+
+    override _.ReadItemAsync<'T>
+        (
+            _id: string,
+            _partitionKey: PartitionKey,
+            _requestOptions: ItemRequestOptions,
+            _cancellationToken: CancellationToken
+        ) : Task<ItemResponse<'T>> =
+        notUsed ()
+
+    override _.UpsertItemStreamAsync(_stream: Stream, _partitionKey: PartitionKey, _requestOptions: ItemRequestOptions, _cancellationToken: CancellationToken) =
+        notUsed ()
+
+    override _.UpsertItemAsync<'T>
+        (
+            _item: 'T,
+            _partitionKey: Nullable<PartitionKey>,
+            _requestOptions: ItemRequestOptions,
+            _cancellationToken: CancellationToken
+        ) : Task<ItemResponse<'T>> =
+        notUsed ()
+
+    override _.ReplaceItemStreamAsync
+        (
+            _stream: Stream,
+            _id: string,
+            _partitionKey: PartitionKey,
+            _requestOptions: ItemRequestOptions,
+            _cancellationToken: CancellationToken
+        ) =
+        notUsed ()
+
+    override _.ReplaceItemAsync<'T>
+        (
+            _item: 'T,
+            _id: string,
+            _partitionKey: Nullable<PartitionKey>,
+            _requestOptions: ItemRequestOptions,
+            _cancellationToken: CancellationToken
+        ) : Task<ItemResponse<'T>> =
+        notUsed ()
+
+    override _.ReadManyItemsStreamAsync
+        (
+            _items: IReadOnlyList<struct (string * PartitionKey)>,
+            _requestOptions: ReadManyRequestOptions,
+            _cancellationToken: CancellationToken
+        ) =
+        notUsed ()
+
+    override _.ReadManyItemsAsync<'T>
+        (
+            _items: IReadOnlyList<struct (string * PartitionKey)>,
+            _requestOptions: ReadManyRequestOptions,
+            _cancellationToken: CancellationToken
+        ) : Task<FeedResponse<'T>> =
+        notUsed ()
+
+    override _.PatchItemAsync<'T>
+        (
+            _id: string,
+            _partitionKey: PartitionKey,
+            _patchOperations: IReadOnlyList<PatchOperation>,
+            _requestOptions: PatchItemRequestOptions,
+            _cancellationToken: CancellationToken
+        ) : Task<ItemResponse<'T>> =
+        notUsed ()
+
+    override _.PatchItemStreamAsync
+        (
+            _id: string,
+            _partitionKey: PartitionKey,
+            _patchOperations: IReadOnlyList<PatchOperation>,
+            _requestOptions: PatchItemRequestOptions,
+            _cancellationToken: CancellationToken
+        ) =
+        notUsed ()
+
+    override _.DeleteItemStreamAsync(_id: string, _partitionKey: PartitionKey, _requestOptions: ItemRequestOptions, _cancellationToken: CancellationToken) =
+        notUsed ()
+
+    override _.DeleteItemAsync<'T>
+        (
+            _id: string,
+            _partitionKey: PartitionKey,
+            _requestOptions: ItemRequestOptions,
+            _cancellationToken: CancellationToken
+        ) : Task<ItemResponse<'T>> =
+        notUsed ()
+
+    override _.GetItemQueryStreamIterator(_queryDefinition: QueryDefinition, _continuationToken: string, _requestOptions: QueryRequestOptions) : FeedIterator =
+        notUsed ()
+
+    override _.GetItemQueryStreamIterator(_queryText: string, _continuationToken: string, _requestOptions: QueryRequestOptions) : FeedIterator = notUsed ()
+
+    override _.GetItemQueryStreamIterator
+        (
+            _feedRange: FeedRange,
+            _queryDefinition: QueryDefinition,
+            _continuationToken: string,
+            _requestOptions: QueryRequestOptions
+        ) : FeedIterator =
+        notUsed ()
+
+    override _.GetItemLinqQueryable<'T>
+        (
+            _allowSynchronousQueryExecution: bool,
+            _continuationToken: string,
+            _requestOptions: QueryRequestOptions,
+            _linqSerializerOptions: CosmosLinqSerializerOptions
+        ) : Linq.IOrderedQueryable<'T> =
+        notUsed ()
+
+    override _.GetChangeFeedProcessorBuilder<'T>(_processorName: string, _onChanges: Container.ChangesHandler<'T>) : ChangeFeedProcessorBuilder = notUsed ()
+
+    override _.GetChangeFeedEstimatorBuilder
+        (
+            _processorName: string,
+            _estimationDelegate: Container.ChangesEstimationHandler,
+            _estimationPeriod: Nullable<TimeSpan>
+        ) : ChangeFeedProcessorBuilder =
+        notUsed ()
+
+    override _.GetChangeFeedEstimator(_processorName: string, _leaseContainer: Container) : ChangeFeedEstimator = notUsed ()
+    override _.CreateTransactionalBatch(_partitionKey: PartitionKey) : TransactionalBatch = notUsed ()
+    override _.GetFeedRangesAsync(_cancellationToken: CancellationToken) : Task<IReadOnlyList<FeedRange>> = notUsed ()
+
+    override _.GetChangeFeedStreamIterator(_startFrom: ChangeFeedStartFrom, _mode: ChangeFeedMode, _requestOptions: ChangeFeedRequestOptions) : FeedIterator =
+        notUsed ()
+
+    override _.GetChangeFeedIterator<'T>(_startFrom: ChangeFeedStartFrom, _mode: ChangeFeedMode, _requestOptions: ChangeFeedRequestOptions) : FeedIterator<'T> =
+        notUsed ()
+
+    override _.GetChangeFeedProcessorBuilder<'T>(_processorName: string, _onChanges: Container.ChangeFeedHandler<'T>) : ChangeFeedProcessorBuilder = notUsed ()
+
+    override _.GetChangeFeedProcessorBuilderWithManualCheckpoint<'T>
+        (
+            _processorName: string,
+            _onChanges: Container.ChangeFeedHandlerWithManualCheckpoint<'T>
+        ) : ChangeFeedProcessorBuilder =
+        notUsed ()
+
+    override _.GetChangeFeedProcessorBuilder(_processorName: string, _onChanges: Container.ChangeFeedStreamHandler) : ChangeFeedProcessorBuilder = notUsed ()
+
+    override _.GetChangeFeedProcessorBuilderWithManualCheckpoint
+        (
+            _processorName: string,
+            _onChanges: Container.ChangeFeedStreamHandlerWithManualCheckpoint
+        ) : ChangeFeedProcessorBuilder =
+        notUsed ()
+
+/// A Branch grain stand-in: only Get, which the reference-list handlers call, returns a value; every other member throws.
+type FixedBranchActor(branchDto: Branch.BranchDto, grainContext: IGrainContext) =
+    let notUsed () : 'a = raise (NotSupportedException("Not used by the reference-list witness."))
+
+    interface IGrainBase with
+        member _.GrainContext = grainContext
+
+    interface IBranchActor with
+        member _.Get _ = Task.FromResult branchDto
+        member _.Exists _ = notUsed ()
+        member _.GetEvents _ = notUsed ()
+        member _.GetLatestCommit _ = notUsed ()
+        member _.GetLatestPromotion _ = notUsed ()
+        member _.GetParentBranch _ = notUsed ()
+        member _.Handle _ _ = notUsed ()
+        member _.IsDeleted _ = notUsed ()
+        member _.MarkForRecompute _ = notUsed ()
+        member _.ReceiveReminderAsync _ = notUsed ()
+        member _.ScheduleReminderAsync _ _ _ _ = notUsed ()
+
+/// An Orleans grain factory stand-in that answers GetGrain<IBranchActor> with one fixed Branch actor and records the key.
+type FixedBranchGrainFactory() =
+    inherit DispatchProxy()
+
+    member val Actor: obj = null with get, set
+    member val RequestedKeys = List<Guid>() with get, set
+
+    override this.Invoke(methodInfo, arguments) =
+        if methodInfo.Name = "GetGrain"
+           && methodInfo.IsGenericMethod
+           && methodInfo.GetGenericArguments()[0] = typeof<IBranchActor>
+           && arguments.Length > 0
+           && (arguments[0] :? Guid) then
+            this.RequestedKeys.Add(arguments[0] :?> Guid)
+            this.Actor
+        else
+            raise (NotSupportedException($"IGrainFactory.{methodInfo.Name} is not used by the reference-list witness."))
+
+/// Runs the real Branch reference-list handlers over fixed Cosmos pages, inside a child process of this test assembly
+/// (see Program.fs). Pointing Grace.Actors' process-wide context at stand-ins loads Grace.Shared's Azure settings once per
+/// process, so it must not happen in the process that runs the other tests.
+module BranchReferenceListHandlerChild =
+
+    /// The first argument that sends Program.main here.
+    [<Literal>]
+    let Command = "branch-reference-list-handler"
+
+    let ownerId = Guid.Parse("6a0b1c2d-0000-4000-8000-000000001237")
+    let organizationId = Guid.Parse("6a0b1c2d-0000-4000-8000-000000002237")
+    let repositoryId = Guid.Parse("6a0b1c2d-0000-4000-8000-000000003237")
+    let branchId = Guid.Parse("6a0b1c2d-0000-4000-8000-000000004237")
+
+    /// The boundary second, and the stored-text prefix the bounded reader must send for it.
+    let boundarySecond = Instant.FromUtc(2026, 12, 4, 10, 15, 5)
+    let boundaryPrefix = "2026-12-04T10:15:05"
+
+    // N is in a newer second. W, F, and G share the boundary second; W is on the whole second, so its stored text
+    // ("…05Z") sorts above F ("…05.1Z") and G ("…05.5Z") even though it is older than both.
+    let newer = Guid.Parse("00000000-0000-4000-8000-00000000000a")
+    let whole = Guid.Parse("00000000-0000-4000-8000-00000000000b")
+    let tenth = Guid.Parse("00000000-0000-4000-8000-00000000000c")
+    let half = Guid.Parse("00000000-0000-4000-8000-00000000000d")
+
+    /// The caller the handler runs as.
+    let callerUserId = "branch-reference-list-caller"
+
+    /// #638's visible Reference window reads TOP max(32, MaxCount) newest References and filters them, rather than TOP
+    /// MaxCount. The literal is the window's first read, stated here rather than read from Branch.Server.
+    let visibleWindowScanLimit (maxCount: int) = max 32 maxCount
+
+    /// References in the boundary second that the caller can't see: contributor-owned and private to another user. Their
+    /// times are .61s to .91s, so their stored text ("…05.61Z" and so on) sorts above W's fractional neighbours but below
+    /// W ("…05Z"). With them, the TOP read is full at the visible window's limit, and still stops before G (…05.5Z).
+    let hiddenRows (count: int) =
+        [|
+            for index in 0 .. count - 1 ->
+                Guid.Parse($"00000000-0000-4000-8000-0000000001{index:x2}"), boundarySecond.PlusNanoseconds((610L + int64 index * 10L) * 1_000_000L)
+        |]
+
+    /// One Reference document's c.State projection, serialized and read back with Grace's JsonSerializerOptions, the
+    /// options the Cosmos client uses.
+    let storedRowWith (properties: Dictionary<string, string>) (referenceId: Guid) (timestamp: Instant) =
+        let created: Reference.ReferenceEvent =
+            {
+                Event =
+                    Reference.ReferenceEventType.Created(
+                        referenceId,
+                        ownerId,
+                        organizationId,
+                        repositoryId,
+                        branchId,
+                        Guid.Parse("00000000-0000-4000-8000-0000000000ff"),
+                        "0000000000000000000000000000000000000000000000000000000000001237",
+                        "0000000000000000000000000000000000000000000000000000000000001237",
+                        ReferenceType.Save,
+                        "Issue 1237 handler witness",
+                        Seq.empty,
+                        System.Text.Json.Serialization.Skippable.Skip
+                    )
+                Metadata =
+                    {
+                        Timestamp = timestamp
+                        CorrelationId = "branch-reference-list-handler"
+                        Principal = "branch-reference-list-handler"
+                        ClientType = None
+                        Properties = properties
+                    }
+            }
+
+        let json = JsonSerializer.Serialize({| State = [| created |] |}, Constants.JsonSerializerOptions)
+        JsonSerializer.Deserialize<ReferenceEventValue>(json, Constants.JsonSerializerOptions)
+
+    /// A Reference every caller can see: no inherited visibility, so it is public.
+    let storedRow referenceId timestamp = storedRowWith (Dictionary<string, string>()) referenceId timestamp
+
+    /// A Reference the caller can't see: private and contributor-owned, created by another user.
+    let hiddenStoredRow referenceId timestamp =
+        let properties = Dictionary<string, string>()
+        properties["InheritedVisibility"] <- "Private"
+        properties["InheritedOwnership"] <- "ContributorOwned"
+        properties["InheritedCreatorUserId"] <- "another-contributor"
+        storedRowWith properties referenceId timestamp
+
+    /// The visible References the TOP page holds at one MaxCount: N, then W at MaxCount 2; W alone at MaxCount 1.
+    let visibleTopRows (maxCount: int) = if maxCount = 1 then 1 else 2
+
+    /// Fixed pages: the TOP page holds what an ordinal ORDER BY on the stored text would return for TOP max(32, MaxCount),
+    /// and the boundary page holds every row in W's second. At MaxCount 2 the TOP page is N, then W, then hidden rows; at
+    /// MaxCount 1 there is no N, so the newest second is the boundary second itself and the TOP page is W, then hidden
+    /// rows. The hidden rows fill the TOP page to the visible window's limit, so it is full and G is still beyond it.
+    /// Nothing here evaluates TOP, ORDER BY, or STARTSWITH.
+    let answer (maxCount: int) (queryDefinition: QueryDefinition) : obj array list =
+        let row referenceId (timestamp: Instant) = box (storedRow referenceId timestamp)
+
+        let hidden =
+            hiddenRows (
+                visibleWindowScanLimit maxCount
+                - visibleTopRows maxCount
+            )
+            |> Array.map (fun (referenceId, timestamp) -> box (hiddenStoredRow referenceId timestamp))
+
+        // Stored text sorts the hidden rows newest first, as their times are.
+        let hiddenByStoredTextDescending = Array.rev hidden
+
+        if queryDefinition.QueryText.Contains("STARTSWITH", StringComparison.Ordinal) then
+            [
+                Array.append
+                    hiddenByStoredTextDescending
+                    [|
+                        row half (boundarySecond.PlusNanoseconds(500_000_000L))
+                        row tenth (boundarySecond.PlusNanoseconds(100_000_000L))
+                        row whole boundarySecond
+                    |]
+            ]
+        elif maxCount = 1 then
+            [
+                Array.append [| row whole boundarySecond |] hiddenByStoredTextDescending
+            ]
+        else
+            [
+                Array.append
+                    [|
+                        row newer (boundarySecond.Plus(Duration.FromMilliseconds(1300L)))
+                        row whole boundarySecond
+                    |]
+                    hiddenByStoredTextDescending
+            ]
+
+    /// Every permission check is decided: the caller is denied administration.
+    [<Literal>]
+    let DecidedChecks = "decided"
+
+    /// Every permission check fails to run, starting with the two that decide whether the branch is observable.
+    [<Literal>]
+    let UnavailableBranchChecks = "unavailable-branch"
+
+    /// The two branch checks are decided; every check after them, for the Reference window, fails to run.
+    [<Literal>]
+    let UnavailableReferenceChecks = "unavailable-references"
+
+    /// The failure a permission check that could not run reports.
+    let unavailableCheck = TimeoutException("branch-reference-list permission store detail")
+
+    /// Calls one real handler with a synthetic, ordinary caller through a request pipeline that runs the step Startup
+    /// registers ahead of the endpoints, and returns what it wrote.
+    let invokeAsync (route: string) (maxCount: int) (evaluation: string) =
+        task {
+            use activity = new Diagnostics.Activity("branch-reference-list-handler")
+            activity.Start() |> ignore
+            let correlationId = "branch-reference-list-handler"
+            let checks = ref 0
+
+            // #638's visible-Reference filter asks whether the caller administers the branch; this caller does not. The
+            // References here carry no inherited visibility, so they stay public and the filter keeps every one.
+            let denied = Decided(Authorization.Denied "The test caller has no branch administration.")
+
+            let evaluator =
+                { new IGracePermissionEvaluator with
+                    member _.CheckAsync(_, _, _, _) =
+                        let check = Interlocked.Increment(&checks.contents)
+
+                        match evaluation with
+                        | DecidedChecks -> Task.FromResult denied
+                        | UnavailableBranchChecks -> Task.FromResult(CouldNotEvaluate unavailableCheck)
+                        | UnavailableReferenceChecks when check <= 2 -> Task.FromResult denied
+                        | UnavailableReferenceChecks -> Task.FromResult(CouldNotEvaluate unavailableCheck)
+                        | other -> failwith $"Unknown evaluation {other}."
+                }
+
+            use services =
+                ServiceCollection()
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                    .AddSingleton<IGracePermissionEvaluator>(evaluator)
+                    .BuildServiceProvider()
+
+            let parameters = Parameters.Branch.GetReferencesParameters()
+            parameters.OwnerId <- $"{ownerId}"
+            parameters.OrganizationId <- $"{organizationId}"
+            parameters.RepositoryId <- $"{repositoryId}"
+            parameters.BranchId <- $"{branchId}"
+            parameters.MaxCount <- maxCount
+            parameters.CorrelationId <- correlationId
+
+            let context = DefaultHttpContext()
+            context.RequestServices <- services
+            context.Request.Method <- "POST"
+            context.Request.Path <- PathString route
+            context.Request.ContentType <- "application/json"
+            context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(parameters, Constants.JsonSerializerOptions)))
+            context.Response.Body <- new MemoryStream()
+            context.Items[ Constants.CorrelationId ] <- correlationId
+
+            context.Items[ nameof GraceIds ] <-
+                { GraceIds.Default with
+                    OwnerId = ownerId
+                    OwnerIdString = $"{ownerId}"
+                    OrganizationId = organizationId
+                    OrganizationIdString = $"{organizationId}"
+                    RepositoryId = repositoryId
+                    RepositoryIdString = $"{repositoryId}"
+                    BranchId = branchId
+                    BranchIdString = $"{branchId}"
+                    CorrelationId = correlationId
+                    HasOwner = true
+                    HasOrganization = true
+                    HasRepository = true
+                    HasBranch = true
+                }
+
+            context.User <-
+                ClaimsPrincipal(
+                    ClaimsIdentity(
+                        [
+                            Claim(PrincipalMapper.GraceUserIdClaim, callerUserId)
+                        ],
+                        "test"
+                    )
+                )
+
+            let handler =
+                match route with
+                | "/branch/getReferences" -> Grace.Server.Branch.GetReferences
+                | "/branch/getSaves" -> Grace.Server.Branch.GetSaves
+                | other -> failwith $"Unknown route {other}."
+
+            let pipeline = ApplicationBuilder(services)
+
+            pipeline.Use(Grace.Server.Security.AuthorizationMiddleware.answerUnavailableVisibilityChecks)
+            |> ignore
+
+            pipeline.Run(RequestDelegate(fun context -> handler (fun ctx -> Task.FromResult(Some ctx)) context :> Task))
+            do! pipeline.Build().Invoke(context)
+            let body = Encoding.UTF8.GetString((context.Response.Body :?> MemoryStream).ToArray())
+            return context.Response.StatusCode, body
+        }
+
+    /// Runs one route at one MaxCount with one evaluation mode and prints its outcome as one base64 JSON line. Returns
+    /// the process exit code.
+    let run (route: string) (maxCount: int) (evaluation: string) =
+        try
+            // Services reads the logger factory when it first loads, so this comes before anything touches it.
+            Grace.Actors.Context.setLoggerFactory NullLoggerFactory.Instance
+            ApplicationContext.loggerFactory <- NullLoggerFactory.Instance
+
+            let container = RecordingReferenceContainer(fun queryDefinition _ -> answer maxCount queryDefinition)
+
+            let branchDto =
+                { Branch.BranchDto.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId; BranchId = branchId }
+
+            let grainContext = DispatchProxy.Create<IGrainContext, PhysicalDeletionTestGrainProxy>()
+            let factory = DispatchProxy.Create<IGrainFactory, FixedBranchGrainFactory>()
+            (factory :?> FixedBranchGrainFactory).Actor <- box (FixedBranchActor(branchDto, grainContext))
+
+            Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
+            Grace.Actors.Context.setCosmosContainer container
+            Grace.Actors.Context.setOrleansClient factory
+
+            let status, body =
+                (invokeAsync route maxCount evaluation)
+                    .GetAwaiter()
+                    .GetResult()
+
+            let queries =
+                container.Received
+                |> Seq.map (fun queryDefinition ->
+                    {|
+                        Text = queryDefinition.QueryText
+                        Parameters =
+                            queryDefinition.GetQueryParameters()
+                            |> Seq.map (fun struct (name, value) -> {| Name = name; Value = $"{value}" |})
+                            |> Seq.toArray
+                    |})
+                |> Seq.toArray
+
+            let outcome =
+                {|
+                    Status = status
+                    Body = body
+                    Queries = queries
+                    GrainKeys =
+                        (factory :?> FixedBranchGrainFactory)
+                            .RequestedKeys
+                        |> Seq.map string
+                        |> Seq.toArray
+                |}
+
+            Console.WriteLine(
+                "OUTCOME "
+                + Convert.ToBase64String(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(outcome)))
+            )
+
+            0
+        with
+        | ex ->
+            Console.WriteLine($"ERROR {ex}")
+            2
+
+/// Runs the real, unchanged Branch reference-list handlers over fixed Cosmos pages, in a child process of this test
+/// assembly. The pages are predetermined, so this checks the queries the handler sends and what it does with the rows
+/// that come back; it does not check how Cosmos evaluates TOP, ORDER BY, or STARTSWITH, or its string ordering.
+[<NonParallelizable>]
+type BranchReferenceListHandlerTests() =
+
+    /// Runs one route at one MaxCount with one evaluation mode in a child process and returns the parsed outcome.
+    let runChild (route: string) (maxCount: int) (evaluation: string) =
+        let startInfo = Diagnostics.ProcessStartInfo("dotnet")
+        startInfo.UseShellExecute <- false
+        startInfo.CreateNoWindow <- true
+        startInfo.RedirectStandardOutput <- true
+        startInfo.RedirectStandardError <- true
+
+        startInfo.ArgumentList.Add(
+            typeof<BranchReferenceListHandlerTests>
+                .Assembly
+                .Location
+        )
+
+        startInfo.ArgumentList.Add(BranchReferenceListHandlerChild.Command)
+        startInfo.ArgumentList.Add(route)
+        startInfo.ArgumentList.Add($"{maxCount}")
+        startInfo.ArgumentList.Add(evaluation)
+
+        // Explicit local settings, as in PhysicalDeletionFailedWriteTests: Grace.Actors' context builds a Blob client from
+        // them and never connects. UseDevelopmentStorage=true is Azurite's public value. Inherited credential settings are
+        // removed, so the child can't pick any up.
+        for name in
+            [
+                Constants.EnvironmentVariables.AzureStorageKey
+                Constants.EnvironmentVariables.AzureCosmosDBConnectionString
+                Constants.EnvironmentVariables.AzureServiceBusConnectionString
+                "GRACE_TEST_SERVICEBUS_CONNECTION_STRING"
+            ] do
+            startInfo.Environment.Remove(name) |> ignore
+
+        startInfo.Environment[
+            Constants.EnvironmentVariables.DebugEnvironment
+        ] <- "Local"
+
+        startInfo.Environment[
+            Constants.EnvironmentVariables.AzureStorageConnectionString
+        ] <- "UseDevelopmentStorage=true"
+
+        use child = Diagnostics.Process.Start(startInfo)
+        let standardOutput = child.StandardOutput.ReadToEndAsync()
+        let standardError = child.StandardError.ReadToEndAsync()
+
+        if not (child.WaitForExit(TimeSpan.FromMinutes(2.0))) then
+            child.Kill(true)
+            Assert.Fail($"{route}: the child process did not finish.")
+
+        let output = standardOutput.Result
+        let errors = standardError.Result
+        Assert.That(child.ExitCode, Is.EqualTo 0, $"{route}: child exit code. Output: {output} Errors: {errors}")
+
+        let line =
+            output.Split('\n')
+            |> Array.map (fun line -> line.Trim())
+            |> Array.find (fun line -> line.StartsWith("OUTCOME ", StringComparison.Ordinal))
+
+        let json = Encoding.UTF8.GetString(Convert.FromBase64String(line.Substring("OUTCOME ".Length)))
+        JsonDocument.Parse(json)
+
+    /// Reads one recorded query's parameters by name.
+    let parametersOf (query: JsonElement) =
+        query.GetProperty("Parameters").EnumerateArray()
+        |> Seq.map (fun parameter -> parameter.GetProperty("Name").GetString(), parameter.GetProperty("Value").GetString())
+        |> dict
+
+    /// Asserts the retryable 503 from a check that could not run, with no Reference and no exception text, and returns the
+    /// recorded queries and Branch grain keys.
+    let assertUnavailable (outcome: JsonDocument) =
+        let root = outcome.RootElement
+        let status = root.GetProperty("Status").GetInt32()
+        let body = root.GetProperty("Body").GetString()
+        Assert.That(status, Is.EqualTo 503, body)
+
+        use error = JsonDocument.Parse body
+        Assert.That(error.RootElement.GetProperty("Error").GetString(), Is.EqualTo PermissionEvaluation.UnavailableMessage, body)
+        Assert.That(body, Does.Not.Contain BranchReferenceListHandlerChild.unavailableCheck.Message)
+
+        for referenceId in
+            [
+                BranchReferenceListHandlerChild.newer
+                BranchReferenceListHandlerChild.whole
+                BranchReferenceListHandlerChild.tenth
+                BranchReferenceListHandlerChild.half
+            ] do
+            Assert.That(body, Does.Not.Contain $"{referenceId}", "No Reference reaches the body.")
+
+        let queries =
+            root.GetProperty("Queries").EnumerateArray()
+            |> Seq.toArray
+
+        let grainKeys =
+            root.GetProperty("GrainKeys").EnumerateArray()
+            |> Seq.map (fun key -> key.GetString())
+            |> Seq.toArray
+
+        queries, grainKeys
+
+    /// Checks the forwarded queries and the response for one route at one MaxCount; typeFilter is the reader's ReferenceType
+    /// filter, if any, and expectedIds are the References the route must return, oldest first.
+    let assertRoute (route: string) (typeFilter: string option) (maxCount: int) (expectedIds: Guid array) =
+        use outcome = runChild route maxCount BranchReferenceListHandlerChild.DecidedChecks
+        let root = outcome.RootElement
+
+        let queries =
+            root.GetProperty("Queries").EnumerateArray()
+            |> Seq.toArray
+
+        let normalize (text: string) =
+            RegularExpressions
+                .Regex
+                .Replace(text, @"\s+", " ")
+                .Trim()
+
+        let boundaryClause = "STARTSWITH(c.State[0].Metadata.Timestamp, @boundarySecond, false)"
+
+        // Each reader's full WHERE clause, normalized for whitespace.
+        let expectedWhere =
+            match typeFilter with
+            | None -> "WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true) AND c.GrainType = @grainType AND c.PartitionKey = @partitionKey"
+            | Some _ ->
+                "WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true) AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true) AND c.GrainType = @grainType AND c.PartitionKey = @partitionKey"
+
+        // The exact parameter sets, by name and value.
+        let scopeParameters =
+            [
+                "@branchId", string BranchReferenceListHandlerChild.branchId
+                "@grainType", Grace.Actors.Constants.StateName.Reference
+                "@partitionKey", string BranchReferenceListHandlerChild.repositoryId
+            ]
+            @ (typeFilter
+               |> Option.map (fun referenceType -> [ "@referenceType", referenceType ])
+               |> Option.defaultValue [])
+
+        let sortedPairs (pairs: (string * string) seq) = pairs |> Seq.sortBy fst |> Seq.toArray
+
+        // #638: the visible window's first read asks for max(32, MaxCount) References, then filters them to MaxCount.
+        let expectedTopParameters =
+            sortedPairs (
+                ("@maxCount", $"{BranchReferenceListHandlerChild.visibleWindowScanLimit maxCount}")
+                :: scopeParameters
+            )
+
+        let expectedBoundaryParameters =
+            sortedPairs (
+                ("@boundarySecond", BranchReferenceListHandlerChild.boundaryPrefix)
+                :: scopeParameters
+            )
+
+        let expectedIds = expectedIds |> Array.map string
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(root.GetProperty("Status").GetInt32(), Is.EqualTo 200, root.GetProperty("Body").GetString())
+
+                Assert.That(
+                    root.GetProperty("GrainKeys").EnumerateArray()
+                    |> Seq.map (fun key -> key.GetString())
+                    |> Seq.toArray,
+                    Is.EqualTo(
+                        [|
+                            string BranchReferenceListHandlerChild.branchId
+                            string BranchReferenceListHandlerChild.branchId
+                        |]
+                    ),
+                    "The handler asks for the requested branch's grain twice: #638's observable-branch check, then the query."
+                )
+
+                Assert.That(queries.Length, Is.EqualTo 2, "A full TOP read is followed by exactly one boundary-second read.")
+
+                if queries.Length = 2 then
+                    let top = normalize (queries[ 0 ].GetProperty("Text").GetString())
+                    let boundary = normalize (queries[ 1 ].GetProperty("Text").GetString())
+
+                    let topParameters =
+                        parametersOf queries[0]
+                        |> Seq.map (fun pair -> pair.Key, pair.Value)
+                        |> sortedPairs
+
+                    let boundaryParameters =
+                        parametersOf queries[1]
+                        |> Seq.map (fun pair -> pair.Key, pair.Value)
+                        |> sortedPairs
+
+                    // Full query text: the TOP query is exactly the reader's WHERE clause with TOP and ORDER BY, and the
+                    // boundary query is exactly the same WHERE clause plus the STARTSWITH condition, with neither.
+                    Assert.That(
+                        top,
+                        Is.EqualTo($"SELECT TOP @maxCount c.State FROM c {expectedWhere} ORDER BY c.State[0].Metadata.Timestamp DESC"),
+                        "TOP query"
+                    )
+
+                    Assert.That(boundary, Is.EqualTo($"SELECT c.State FROM c {expectedWhere} AND {boundaryClause}"), "boundary query")
+
+                    let whereOf (text: string) (endMarker: string) =
+                        let start = text.IndexOf("WHERE ", StringComparison.Ordinal)
+
+                        let finish =
+                            if endMarker = "" then
+                                text.Length
+                            else
+                                text.IndexOf(endMarker, StringComparison.Ordinal)
+
+                        if start < 0 || finish < start then
+                            text
+                        else
+                            text.Substring(start, finish - start).Trim()
+
+                    let topWhere = whereOf top " ORDER BY "
+
+                    Assert.That(
+                        whereOf boundary "",
+                        Is.EqualTo($"{topWhere} AND {boundaryClause}"),
+                        "The boundary WHERE clause is the TOP WHERE clause plus only the STARTSWITH condition."
+                    )
+
+                    Assert.That(topParameters, Is.EqualTo(expectedTopParameters), "TOP query parameters")
+                    Assert.That(boundaryParameters, Is.EqualTo(expectedBoundaryParameters), "boundary query parameters")
+
+                use body = JsonDocument.Parse(root.GetProperty("Body").GetString())
+
+                let returnedIds =
+                    body
+                        .RootElement
+                        .GetProperty("ReturnValue")
+                        .EnumerateArray()
+                    |> Seq.map (fun reference -> reference.GetProperty("ReferenceId").GetString())
+                    |> Seq.toArray
+
+                // G (…05.5) is only in the boundary page; the TOP page alone would give W instead of G.
+                Assert.That(returnedIds, Is.EqualTo(expectedIds), $"{route} MaxCount {maxCount}"))
+        )
+
+    /// The real getReferences handler sends a TOP query and a boundary-second query for the branch, and returns the newest
+    /// two References by recorded time from the rows both reads return.
+    [<Test>]
+    member _.GetReferencesHandlerSelectsTheNewestReferencesFromTheTopAndBoundaryReads() =
+        assertRoute
+            "/branch/getReferences"
+            None
+            2
+            [|
+                BranchReferenceListHandlerChild.half
+                BranchReferenceListHandlerChild.newer
+            |]
+
+    /// The real getSaves handler does the same with its Save filter on both queries.
+    [<Test>]
+    member _.GetSavesHandlerSelectsTheNewestSavesFromTheTopAndBoundaryReads() =
+        assertRoute
+            "/branch/getSaves"
+            (Some "Save")
+            2
+            [|
+                BranchReferenceListHandlerChild.half
+                BranchReferenceListHandlerChild.newer
+            |]
+
+    /// At MaxCount 1 with the cutoff inside the newest second, the real getReferences handler still reads that whole second
+    /// and returns its newest Reference, not the one whose stored text sorts first.
+    [<Test>]
+    member _.GetReferencesHandlerSelectsTheNewestReferenceWhenMaxCountOneCutsInsideOneSecond() =
+        assertRoute
+            "/branch/getReferences"
+            None
+            1
+            [|
+                BranchReferenceListHandlerChild.half
+            |]
+
+    /// The real getSaves handler does the same at MaxCount 1 with its Save filter on both queries.
+    [<Test>]
+    member _.GetSavesHandlerSelectsTheNewestSaveWhenMaxCountOneCutsInsideOneSecond() =
+        assertRoute
+            "/branch/getSaves"
+            (Some "Save")
+            1
+            [|
+                BranchReferenceListHandlerChild.half
+            |]
+
+    /// When the checks that decide whether the branch is observable can't run, the real getReferences handler answers the
+    /// retryable 503 before reading any Reference, never a hidden-branch 400.
+    [<Test>]
+    member _.GetReferencesHandlerAnswers503WhenTheBranchVisibilityCheckCannotRun() =
+        use outcome = runChild "/branch/getReferences" 2 BranchReferenceListHandlerChild.UnavailableBranchChecks
+        let queries, grainKeys = assertUnavailable outcome
+        Assert.That(queries, Is.Empty, "No Reference is read when the branch check can't run.")
+
+        Assert.That(
+            grainKeys,
+            Is.EqualTo(
+                [|
+                    string BranchReferenceListHandlerChild.branchId
+                |]
+            )
+        )
+
+    /// When the branch is observable but a Reference window check can't run, the real getReferences handler answers the
+    /// retryable 503 from its query's error path, never a shortened list.
+    [<Test>]
+    member _.GetReferencesHandlerAnswers503WhenAReferenceVisibilityCheckCannotRun() =
+        use outcome = runChild "/branch/getReferences" 2 BranchReferenceListHandlerChild.UnavailableReferenceChecks
+        let queries, grainKeys = assertUnavailable outcome
+        Assert.That(queries, Is.Not.Empty, "The Reference window is read before its checks run.")
+
+        Assert.That(
+            grainKeys,
+            Is.EqualTo(
+                [|
+                    string BranchReferenceListHandlerChild.branchId
+                    string BranchReferenceListHandlerChild.branchId
+                |]
+            )
+        )

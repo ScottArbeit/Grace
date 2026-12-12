@@ -166,12 +166,13 @@ type ManifestUploadSdkTests() =
         Assert.That(fileVersion.GetObjectFileName, Is.EqualTo("Dockerfile_sha256-value"))
         Assert.That(Storage.getLocalObjectCacheFileName fileVersion, Is.EqualTo("Dockerfile_sha256-value_blake3-value"))
 
-    /// Verifies that whole file local object cache name keeps legacy sha only name without blake3.
+    /// Verifies that whole file local object cache names include the required BLAKE3 hash.
     [<Test>]
-    member _.WholeFileLocalObjectCacheNameKeepsLegacyShaOnlyNameWithoutBlake3() =
-        let fileVersion = FileVersion.Create (RelativePath "src/cache/legacy-file.txt") (Sha256Hash "sha256-value") String.Empty false 10L
+    member _.WholeFileLocalObjectCacheNameIncludesRequiredBlake3() =
+        let fileVersion =
+            FileVersion.CreateWithHashes (RelativePath "src/cache/file.txt") (Sha256Hash "sha256-value") (Blake3Hash "blake3-value") String.Empty false 10L
 
-        Assert.That(Storage.getLocalObjectCacheFileName fileVersion, Is.EqualTo(fileVersion.GetObjectFileName))
+        Assert.That(Storage.getLocalObjectCacheFileName fileVersion, Is.EqualTo("file_sha256-value_blake3-value.txt"))
 
     /// Verifies that upload metadata matching includes blake3 when path and sha collide.
     [<Test>]
@@ -246,7 +247,14 @@ type ManifestUploadSdkTests() =
             try
                 File.WriteAllBytes(tempPath, payload)
 
-                let fileVersion = FileVersion.Create "large.bin" (ManifestUploadSdkTests.ComputeSha256Hash payload) String.Empty true (int64 payload.Length)
+                let fileVersion =
+                    FileVersion.CreateWithHashes
+                        "large.bin"
+                        (ManifestUploadSdkTests.ComputeSha256Hash payload)
+                        (Blake3Hash(ContentAddress.computeBlake3Hex payload))
+                        String.Empty
+                        true
+                        (int64 payload.Length)
 
                 let client: ManifestUpload.ManifestUploadClient =
                     {
@@ -351,7 +359,14 @@ type ManifestUploadSdkTests() =
             try
                 File.WriteAllBytes(tempPath, payload)
 
-                let fileVersion = FileVersion.Create "Tiny.fs" (ManifestUploadSdkTests.ComputeSha256Hash payload) String.Empty false (int64 payload.Length)
+                let fileVersion =
+                    FileVersion.CreateWithHashes
+                        "Tiny.fs"
+                        (ManifestUploadSdkTests.ComputeSha256Hash payload)
+                        (Blake3Hash(ContentAddress.computeBlake3Hex payload))
+                        String.Empty
+                        false
+                        (int64 payload.Length)
 
                 let client: ManifestUpload.ManifestUploadClient =
                     {
@@ -398,7 +413,14 @@ type ManifestUploadSdkTests() =
             try
                 File.WriteAllBytes(tempPath, payload)
 
-                let fileVersion = FileVersion.Create "large.txt" (ManifestUploadSdkTests.ComputeSha256Hash payload) String.Empty false (int64 payload.Length)
+                let fileVersion =
+                    FileVersion.CreateWithHashes
+                        "large.txt"
+                        (ManifestUploadSdkTests.ComputeSha256Hash payload)
+                        (Blake3Hash(ContentAddress.computeBlake3Hex payload))
+                        String.Empty
+                        false
+                        (int64 payload.Length)
 
                 let client: ManifestUpload.ManifestUploadClient =
                     {
@@ -438,8 +460,8 @@ type ManifestUploadSdkTests() =
     member _.UploadFilesToObjectStorageFallsBackOnlyForNonManifestResults() =
         task {
             let correlationId = "corr-cli-manifest-fallback-routing"
-            let manifestFile = FileVersion.Create "large.bin" (Sha256Hash "manifest-sha") String.Empty true 2048L
-            let ineligibleFile = FileVersion.Create "small.fs" (Sha256Hash "ineligible-sha") String.Empty false 128L
+            let manifestFile = FileVersion.CreateWithHashes "large.bin" (Sha256Hash "manifest-sha") (Blake3Hash "manifest-blake3") String.Empty true 2048L
+            let ineligibleFile = FileVersion.CreateWithHashes "small.fs" (Sha256Hash "ineligible-sha") (Blake3Hash "ineligible-blake3") String.Empty false 128L
             let manifestAttempts = ResizeArray<string>()
             let wholeFileFallbacks = ResizeArray<FileVersion array>()
 
@@ -508,7 +530,13 @@ type ManifestUploadSdkTests() =
                 File.WriteAllBytes(tempPath, payload)
 
                 let fileVersion =
-                    FileVersion.Create "reuse-large.bin" (ManifestUploadSdkTests.ComputeSha256Hash payload) String.Empty true (int64 payload.Length)
+                    FileVersion.CreateWithHashes
+                        "reuse-large.bin"
+                        (ManifestUploadSdkTests.ComputeSha256Hash payload)
+                        (Blake3Hash(ContentAddress.computeBlake3Hex payload))
+                        String.Empty
+                        true
+                        (int64 payload.Length)
 
                 let request = ManifestUploadSdkTests.CreateRequest tempPath fileVersion correlationId
                 let plan = LocalPlanner.analyzeFile request.PlannerOptions tempPath
@@ -627,7 +655,13 @@ type ManifestUploadSdkTests() =
                 File.WriteAllBytes(tempPath, payload)
 
                 let fileVersion =
-                    FileVersion.Create "one-chunk-reuse-large.bin" (ManifestUploadSdkTests.ComputeSha256Hash payload) String.Empty true (int64 payload.Length)
+                    FileVersion.CreateWithHashes
+                        "one-chunk-reuse-large.bin"
+                        (ManifestUploadSdkTests.ComputeSha256Hash payload)
+                        (Blake3Hash(ContentAddress.computeBlake3Hex payload))
+                        String.Empty
+                        true
+                        (int64 payload.Length)
 
                 let request = ManifestUploadSdkTests.CreateRequest tempPath fileVersion correlationId
                 let plan = LocalPlanner.analyzeFile request.PlannerOptions tempPath
@@ -744,7 +778,13 @@ type ManifestUploadSdkTests() =
                 File.WriteAllBytes(tempPath, payload)
 
                 let fileVersion =
-                    FileVersion.Create "partial-reuse-large.bin" (ManifestUploadSdkTests.ComputeSha256Hash payload) String.Empty true (int64 payload.Length)
+                    FileVersion.CreateWithHashes
+                        "partial-reuse-large.bin"
+                        (ManifestUploadSdkTests.ComputeSha256Hash payload)
+                        (Blake3Hash(ContentAddress.computeBlake3Hex payload))
+                        String.Empty
+                        true
+                        (int64 payload.Length)
 
                 let request = ManifestUploadSdkTests.CreateRequest tempPath fileVersion correlationId
                 let plan = LocalPlanner.analyzeFile request.PlannerOptions tempPath
@@ -852,7 +892,13 @@ type ManifestUploadSdkTests() =
                 File.WriteAllBytes(tempPath, payload)
 
                 let fileVersion =
-                    FileVersion.Create "discovery-failure-large.bin" (ManifestUploadSdkTests.ComputeSha256Hash payload) String.Empty true (int64 payload.Length)
+                    FileVersion.CreateWithHashes
+                        "discovery-failure-large.bin"
+                        (ManifestUploadSdkTests.ComputeSha256Hash payload)
+                        (Blake3Hash(ContentAddress.computeBlake3Hex payload))
+                        String.Empty
+                        true
+                        (int64 payload.Length)
 
                 let request = ManifestUploadSdkTests.CreateRequest tempPath fileVersion correlationId
                 let plan = LocalPlanner.analyzeFile request.PlannerOptions tempPath
@@ -913,7 +959,13 @@ type ManifestUploadSdkTests() =
                 File.WriteAllBytes(tempPath, payload)
 
                 let fileVersion =
-                    FileVersion.Create "short-reuse-large.bin" (ManifestUploadSdkTests.ComputeSha256Hash payload) String.Empty true (int64 payload.Length)
+                    FileVersion.CreateWithHashes
+                        "short-reuse-large.bin"
+                        (ManifestUploadSdkTests.ComputeSha256Hash payload)
+                        (Blake3Hash(ContentAddress.computeBlake3Hex payload))
+                        String.Empty
+                        true
+                        (int64 payload.Length)
 
                 let request = ManifestUploadSdkTests.CreateRequest tempPath fileVersion correlationId
                 let plan = LocalPlanner.analyzeFile request.PlannerOptions tempPath
@@ -1011,7 +1063,13 @@ type ManifestUploadSdkTests() =
                 File.WriteAllBytes(tempPath, payload)
 
                 let fileVersion =
-                    FileVersion.Create "bounded-proof-large.bin" (ManifestUploadSdkTests.ComputeSha256Hash payload) String.Empty true (int64 payload.Length)
+                    FileVersion.CreateWithHashes
+                        "bounded-proof-large.bin"
+                        (ManifestUploadSdkTests.ComputeSha256Hash payload)
+                        (Blake3Hash(ContentAddress.computeBlake3Hex payload))
+                        String.Empty
+                        true
+                        (int64 payload.Length)
 
                 let request = ManifestUploadSdkTests.CreateRequest tempPath fileVersion correlationId
                 let plan = LocalPlanner.analyzeFile request.PlannerOptions tempPath
@@ -1103,7 +1161,13 @@ type ManifestUploadSdkTests() =
                 File.WriteAllBytes(tempPath, payload)
 
                 let fileVersion =
-                    FileVersion.Create "stale-reuse-large.bin" (ManifestUploadSdkTests.ComputeSha256Hash payload) String.Empty true (int64 payload.Length)
+                    FileVersion.CreateWithHashes
+                        "stale-reuse-large.bin"
+                        (ManifestUploadSdkTests.ComputeSha256Hash payload)
+                        (Blake3Hash(ContentAddress.computeBlake3Hex payload))
+                        String.Empty
+                        true
+                        (int64 payload.Length)
 
                 let request = ManifestUploadSdkTests.CreateRequest tempPath fileVersion correlationId
                 let plan = LocalPlanner.analyzeFile request.PlannerOptions tempPath
@@ -1193,7 +1257,13 @@ type ManifestUploadSdkTests() =
                 File.WriteAllBytes(tempPath, payload)
 
                 let fileVersion =
-                    FileVersion.Create "existing-block-large.bin" (ManifestUploadSdkTests.ComputeSha256Hash payload) String.Empty true (int64 payload.Length)
+                    FileVersion.CreateWithHashes
+                        "existing-block-large.bin"
+                        (ManifestUploadSdkTests.ComputeSha256Hash payload)
+                        (Blake3Hash(ContentAddress.computeBlake3Hex payload))
+                        String.Empty
+                        true
+                        (int64 payload.Length)
 
                 let client: ManifestUpload.ManifestUploadClient =
                     {
@@ -1259,7 +1329,13 @@ type ManifestUploadSdkTests() =
                 File.WriteAllBytes(tempPath, payload)
 
                 let fileVersion =
-                    FileVersion.Create "duplicate-large.bin" (ManifestUploadSdkTests.ComputeSha256Hash payload) String.Empty true (int64 payload.Length)
+                    FileVersion.CreateWithHashes
+                        "duplicate-large.bin"
+                        (ManifestUploadSdkTests.ComputeSha256Hash payload)
+                        (Blake3Hash(ContentAddress.computeBlake3Hex payload))
+                        String.Empty
+                        true
+                        (int64 payload.Length)
 
                 let client: ManifestUpload.ManifestUploadClient =
                     {
@@ -1337,3 +1413,168 @@ type ManifestUploadSdkTests() =
             Assert.That(ManifestUpload.isOptedIn (), Is.True)
         finally
             Environment.SetEnvironmentVariable(ManifestUpload.OptInEnvironmentVariable, previous)
+
+    /// Verifies that a whole-file upload whose caller loses confidence while the upload metadata is requested starts no blob write.
+    [<Test>]
+    member _.WholeFileUploadStartsNoBlobWriteWhenConfidenceIsLostDuringTheMetadataRequest() =
+        task {
+            let correlationId = "corr-cli-whole-file-confidence-lost"
+            let first = FileVersion.CreateWithHashes "first.fs" (Sha256Hash "first-sha") (Blake3Hash "first-blake3") String.Empty false 64L
+            let second = FileVersion.CreateWithHashes "second.fs" (Sha256Hash "second-sha") (Blake3Hash "second-blake3") String.Empty false 64L
+            /// Watch's confidence in the save, dropped while the upload metadata request is in flight.
+            let mutable trusted = true
+            let mutable metadataRequests = 0
+            let mutable blobWrites = 0
+
+            let uploadMetadata (fileVersion: FileVersion) : Parameters.Storage.UploadMetadata =
+                {
+                    RelativePath = fileVersion.RelativePath
+                    BlobUriWithSasToken = Uri($"https://example.test/upload/{fileVersion.RelativePath}")
+                    Sha256Hash = fileVersion.Sha256Hash
+                    Blake3Hash = fileVersion.Blake3Hash
+                    ContentReference = FileContentReference.WholeFileContent
+                }
+
+            let getUploadMetadata (parameters: GetUploadMetadataForFilesParameters) =
+                task {
+                    metadataRequests <- metadataRequests + 1
+                    trusted <- false
+                    let metadata = List<Parameters.Storage.UploadMetadata>(parameters.FileVersions |> Seq.map uploadMetadata)
+                    return Ok(GraceReturnValue.Create metadata correlationId)
+                }
+
+            let saveFile (_: RepositoryId) (_: FileVersion) (_: Uri) (_: CorrelationId) =
+                Threading.Interlocked.Increment(&blobWrites)
+                |> ignore
+
+                Task.FromResult(Ok(GraceReturnValue.Create "saved" correlationId))
+
+            let parameters = ManifestUploadSdkTests.UploadParameters correlationId [| first; second |]
+
+            let! result = Services.uploadWholeFilesToAzureBlobStorageWithClients (fun () -> trusted) getUploadMetadata saveFile parameters
+
+            Assert.That(metadataRequests, Is.EqualTo(1))
+            Assert.That(blobWrites, Is.EqualTo(0))
+
+            match result with
+            | Ok _ -> Assert.Fail("A whole-file upload without confidence must fail.")
+            | Error error -> Assert.That(serialize error.Properties, Does.Contain("Watch confidence lost before file-content upload."))
+        }
+
+    /// Verifies that an upload whose caller loses confidence during one file's upload starts no later file upload.
+    [<Test>]
+    member _.UploadStartsNoLaterFileWhenConfidenceIsLostDuringAnEarlierFile() =
+        task {
+            let correlationId = "corr-cli-upload-loop-confidence-lost"
+            let first = FileVersion.CreateWithHashes "first.bin" (Sha256Hash "first-sha") (Blake3Hash "first-blake3") String.Empty true 2048L
+            let second = FileVersion.CreateWithHashes "second.bin" (Sha256Hash "second-sha") (Blake3Hash "second-blake3") String.Empty true 2048L
+            let third = FileVersion.CreateWithHashes "third.fs" (Sha256Hash "third-sha") (Blake3Hash "third-blake3") String.Empty false 64L
+            /// Watch's confidence in the save, dropped while the first file uploads.
+            let mutable trusted = true
+            let manifestAttempts = ResizeArray<string>()
+            let mutable wholeFileUploads = 0
+
+            let manifestUpload (fileVersion: FileVersion) : Task<GraceResult<ManifestUpload.ManifestUploadResult>> =
+                task {
+                    manifestAttempts.Add(fileVersion.RelativePath)
+                    trusted <- false
+
+                    let result: ManifestUpload.ManifestUploadResult =
+                        { FileVersion = fileVersion; Manifest = None; UploadSessionId = None; UploadedBlockCount = 0; UsedManifestUpload = false }
+
+                    return Ok(GraceReturnValue.Create result correlationId)
+                }
+
+            let wholeFileUpload (parameters: GetUploadMetadataForFilesParameters) =
+                wholeFileUploads <- wholeFileUploads + 1
+                Task.FromResult(Ok(GraceReturnValue.Create parameters.FileVersions correlationId))
+
+            let parameters = ManifestUploadSdkTests.UploadParameters correlationId [| first; second; third |]
+
+            let! result = Services.uploadFilesToObjectStorageWithClientsWhile (fun () -> trusted) manifestUpload wholeFileUpload parameters
+
+            Assert.That(manifestAttempts, Is.EqualTo([| first.RelativePath |]))
+            Assert.That(wholeFileUploads, Is.EqualTo(0))
+
+            match result with
+            | Ok _ -> Assert.Fail("An upload without confidence must fail.")
+            | Error error -> Assert.That(serialize error.Properties, Does.Contain("Watch confidence lost before file-content upload."))
+        }
+
+    /// Verifies that a guarded manifest upload whose caller loses confidence after its session starts writes no ContentBlock.
+    [<Test>]
+    member _.GuardedManifestUploadWritesNoContentBlockAfterConfidenceIsLost() =
+        task {
+            let payload = ManifestUploadSdkTests.PseudoRandomBytes 220000
+            payload[0] <- 11uy
+
+            let tempPath = Path.Combine(Path.GetTempPath(), $"grace-manifest-upload-confidence-{Guid.NewGuid():N}.bin")
+            let correlationId = "corr-cli-manifest-confidence-lost"
+            let calls = ResizeArray<string>()
+            /// Watch's confidence in the save, dropped while the upload session starts.
+            let mutable trusted = true
+
+            try
+                File.WriteAllBytes(tempPath, payload)
+
+                let fileVersion =
+                    FileVersion.CreateWithHashes
+                        "confidence-large.bin"
+                        (ManifestUploadSdkTests.ComputeSha256Hash payload)
+                        (Blake3Hash(ContentAddress.computeBlake3Hex payload))
+                        String.Empty
+                        true
+                        (int64 payload.Length)
+
+                let client: ManifestUpload.ManifestUploadClient =
+                    {
+                        StartSession =
+                            fun parameters ->
+                                calls.Add("start")
+                                trusted <- false
+                                ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
+                        DiscoverContentBlocks =
+                            fun parameters ->
+                                calls.Add("discover")
+                                ManifestUploadSdkTests.EmptyDiscovery correlationId parameters.KeyChunkAddresses.Length
+                        IssueDedupeDiscovery =
+                            fun parameters ->
+                                calls.Add("issue-discovery")
+                                ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
+                        ClaimReuseRanges =
+                            fun parameters ->
+                                calls.Add("claim")
+                                ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
+                        RegisterBlockUpload =
+                            fun parameters ->
+                                calls.Add("register")
+                                ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
+                        UploadContentBlock =
+                            fun parameters _ ->
+                                calls.Add("upload")
+
+                                Task.FromResult(
+                                    Ok(GraceReturnValue.Create (ManifestUploadSdkTests.Placement parameters.ContentBlockAddress None) correlationId)
+                                )
+                        ConfirmBlockUploaded =
+                            fun parameters ->
+                                calls.Add("confirm")
+                                ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
+                        FinalizeManifest =
+                            fun parameters ->
+                                calls.Add("finalize")
+                                ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
+                    }
+
+                let guardedClient = Services.guardManifestUploadClient (fun () -> trusted) client
+
+                let! result = ManifestUpload.uploadFileWithClient guardedClient (ManifestUploadSdkTests.CreateRequest tempPath fileVersion correlationId)
+
+                Assert.That(calls, Is.EqualTo([| "start"; "discover" |]))
+
+                match result with
+                | Ok _ -> Assert.Fail("A manifest upload without confidence must fail.")
+                | Error error -> Assert.That(error.Error, Does.Contain("Watch confidence lost before file-content upload."))
+            finally
+                if File.Exists(tempPath) then File.Delete(tempPath)
+        }

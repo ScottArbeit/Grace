@@ -9,6 +9,7 @@ open Grace.SDK
 open Grace.Shared
 open Grace.Shared.Parameters
 open Grace.Types.Common
+open Grace.Types.Reference
 open Grace.Shared.Utilities
 open Grace.Shared.Client.Configuration
 open Grace.Shared.Parameters.DirectoryVersion
@@ -31,6 +32,16 @@ open Spectre.Console.Json
 
 /// Groups the repository command parser, handlers, and output helpers.
 module Repository =
+
+    /// Marks a configuration write failure so repository commands can preserve their existing error result shape without stack output.
+    exception private ConfigurationWriteFailure of exn
+
+    /// Updates configuration data while retaining the original exception for command-level projection.
+    let private updateConfigurationForCommand configuration =
+        try
+            updateConfiguration configuration
+        with
+        | ex -> raise (ConfigurationWriteFailure ex)
 
     /// Defines the options parsed by the repository command handlers.
     module private Options =
@@ -106,11 +117,11 @@ module Repository =
                 Description = "The visibility of the repository.",
                 Arity = ArgumentArity.ExactlyOne
             ))
-                .AcceptOnlyFromAmong(listCases<RepositoryType> ())
+                .AcceptOnlyFromAmong(RepositoryType.Names)
 
         let status =
             (new Option<String>(OptionName.Status, Required = true, Description = "The status of the repository.", Arity = ArgumentArity.ExactlyOne))
-                .AcceptOnlyFromAmong(listCases<RepositoryStatus> ())
+                .AcceptOnlyFromAmong(RepositoryStatus.Names)
 
         let recordSaves =
             new Option<bool>(
@@ -127,7 +138,7 @@ module Repository =
                 Description = "The default version of the server API that clients should use when accessing this repository.",
                 Arity = ArgumentArity.ExactlyOne
             ))
-                .AcceptOnlyFromAmong(listCases<ServerApiVersions> ())
+                .AcceptOnlyFromAmong(ServerApiVersions.Names)
 
         let saveDays =
             new Option<single>(
@@ -192,7 +203,7 @@ module Repository =
             new Option<bool>(
                 OptionName.Force,
                 Required = false,
-                Description = "Deletes repository even if there are links to other repositories.",
+                Description = "Confirms deleting a repository that still has branches. Its branches are hidden while it's deleted, and undelete restores them.",
                 Arity = ArgumentArity.ExactlyOne
             )
 
@@ -245,7 +256,7 @@ module Repository =
                 Description = "The repository's resolution conflict policy when conflicts are detected in a PromotionSet.",
                 Arity = ArgumentArity.ExactlyOne
             ))
-                .AcceptOnlyFromAmong(listCases<ConflictResolutionPolicy> ())
+                .AcceptOnlyFromAmong(ConflictResolutionPolicy.Names)
 
         let confidenceThreshold =
             new Option<float32>(
@@ -263,6 +274,26 @@ module Repository =
             if parseResult < 0.0f || parseResult > 1.0f then
                 optionResult.AddError("The confidence threshold must be between 0.0 and 1.0."))
 
+    /// Builds the repository create request from the single identity resolved for verbose output and server submission.
+    let internal buildCreateParameters (graceIds: GraceIds) =
+        let ownerId = if graceIds.HasOwner then graceIds.OwnerIdString else $"{Current().OwnerId}"
+
+        let organizationId =
+            if graceIds.HasOrganization then
+                graceIds.OrganizationIdString
+            else
+                $"{Current().OrganizationId}"
+
+        Repository.CreateRepositoryParameters(
+            RepositoryId = graceIds.RepositoryIdString,
+            RepositoryName = graceIds.RepositoryName,
+            OwnerId = ownerId,
+            OwnerName = graceIds.OwnerName,
+            OrganizationId = organizationId,
+            OrganizationName = graceIds.OrganizationName,
+            CorrelationId = graceIds.CorrelationId
+        )
+
     // Create subcommand.
     /// Executes the create command by binding ParseResult values to the SDK request and CLI output contract.
     type Create() =
@@ -272,15 +303,10 @@ module Repository =
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    let graceIds = resolveCreateGraceIds OptionName.RepositoryId parseResult
 
-                    // In a Create() command, if --repository-id is implicit, that's actually the old RepositoryId taken from graceconfig.json,
-                    //   and we need to set RepositoryId to a new Guid.
-                    let mutable graceIds = parseResult |> getNormalizedIdsAndNames
-
-                    if parseResult.GetResult(Options.ownerId).Implicit then
-                        let repositoryId = Guid.NewGuid()
-                        graceIds <- { graceIds with RepositoryId = repositoryId; RepositoryIdString = $"{repositoryId}" }
+                    if parseResult |> verbose then
+                        printParseResultWithResolvedValues parseResult (Some graceIds)
 
                     let validateIncomingParameters =
                         parseResult
@@ -288,33 +314,7 @@ module Repository =
 
                     match validateIncomingParameters with
                     | Ok _ ->
-                        let repositoryIdOption = parseResult.GetResult(Options.repositoryId)
-
-                        let repositoryId =
-                            if isNull repositoryIdOption
-                               || repositoryIdOption.Implicit then
-                                Guid.NewGuid().ToString()
-                            else
-                                graceIds.RepositoryIdString
-
-                        let ownerId = if graceIds.HasOwner then graceIds.OwnerIdString else $"{Current().OwnerId}"
-
-                        let organizationId =
-                            if graceIds.HasOrganization then
-                                graceIds.OrganizationIdString
-                            else
-                                $"{Current().OrganizationId}"
-
-                        let parameters =
-                            Repository.CreateRepositoryParameters(
-                                RepositoryId = repositoryId,
-                                RepositoryName = graceIds.RepositoryName,
-                                OwnerId = ownerId,
-                                OwnerName = graceIds.OwnerName,
-                                OrganizationId = organizationId,
-                                OrganizationName = graceIds.OrganizationName,
-                                CorrelationId = getCorrelationId parseResult
-                            )
+                        let parameters = buildCreateParameters graceIds
 
                         if parseResult |> hasOutput then
                             let! result =
@@ -339,7 +339,7 @@ module Repository =
                                     newConfig.BranchName <- $"{returnValue.Properties[nameof BranchName]}"
                                     newConfig.DefaultBranchName <- "main"
                                     newConfig.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
-                                    updateConfiguration newConfig
+                                    updateConfigurationForCommand newConfig
 
                                 return result |> renderOutput parseResult
                             | Error error ->
@@ -358,7 +358,7 @@ module Repository =
                                     newConfig.BranchName <- $"{returnValue.Properties[nameof BranchName]}"
                                     newConfig.DefaultBranchName <- "main"
                                     newConfig.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
-                                    updateConfiguration newConfig
+                                    updateConfigurationForCommand newConfig
 
                                 return result |> renderOutput parseResult
                             | Error error ->
@@ -367,6 +367,8 @@ module Repository =
                     | Error error -> return Error error |> renderOutput parseResult
 
                 with
+                | ConfigurationWriteFailure ex ->
+                    return renderOutput parseResult (GraceResult.Error(GraceError.Create ex.Message (parseResult |> getCorrelationId)))
                 | ex ->
                     return
                         renderOutput
@@ -385,6 +387,49 @@ module Repository =
             Error(GraceError.Create (RepositoryError.getErrorMessage InvalidDirectory) (getCorrelationId parseResult))
         else
             Ok parseResult
+
+    /// Builds the repository init output from the local status written by initialization, carrying both full root hashes.
+    let internal toInitOutput (graceStatus: GraceStatus) : LocalOutputDto.RepositoryInitDto =
+        let fileCount =
+            graceStatus
+                .Index
+                .Values
+                .Select(fun directoryVersion -> directoryVersion.Files.Count)
+                .Sum()
+
+        let totalFileSize = graceStatus.Index.Values.Sum(fun directoryVersion -> directoryVersion.Files.Sum(fun f -> int64 f.Size))
+
+        let rootDirectoryVersion = graceStatus.Index.Values.First(fun d -> d.RelativePath = Constants.RootDirectoryPath)
+
+        {
+            Message = "Initialized repository."
+            DirectoryCount = Some graceStatus.Index.Count
+            FileCount = Some fileCount
+            TotalFileSize = Some totalFileSize
+            RootSha256Hash = Some rootDirectoryVersion.Sha256Hash
+            RootBlake3Hash = Some rootDirectoryVersion.Blake3Hash
+        }
+
+    /// Writes the repository init summary; the root hash shows BLAKE3 by default and SHA-256 only with --show-sha256.
+    let internal writeInitSummary (hashDisplayMode: HashOptions.VersionHashDisplayMode) (output: LocalOutputDto.RepositoryInitDto) =
+        let directoryCount = output.DirectoryCount |> Option.defaultValue 0
+        let fileCount = output.FileCount |> Option.defaultValue 0
+        let totalFileSize = output.TotalFileSize |> Option.defaultValue 0L
+
+        AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Number of directories scanned: {directoryCount}.[/]")
+
+        AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Number of files scanned: {fileCount}; total file size: {totalFileSize:N0}.[/]")
+
+        AnsiConsole.MarkupLine
+            $"[{Colors.Highlighted}]{HashOptions.formatRootVersionHashSummary hashDisplayMode output.RootBlake3Hash output.RootSha256Hash}[/]"
+
+    let mutable private beforeRepositoryInitializationSave = fun () -> ()
+
+    /// Installs the deterministic seam used to prove initialization publication failures cannot create trusted local state.
+    let internal setBeforeRepositoryInitializationSaveForTests probe = beforeRepositoryInitializationSave <- probe
+
+    /// Restores the production repository-initialization publication path after deterministic failure tests.
+    let internal resetBeforeRepositoryInitializationSaveForTests () = beforeRepositoryInitializationSave <- fun () -> ()
 
     /// Routes the init command from parsed options through validation, the SDK call, and result rendering.
     let private initHandler (parseResult: ParseResult) (parameters: InitParameters) =
@@ -420,9 +465,21 @@ module Repository =
                             if isEmpty.ReturnValue = true then
                                 let repositoryId = RepositoryId.Parse(parameters.RepositoryId)
 
-                                if parseResult |> hasOutput then
+                                match parseResult |> hasOutput with
+                                | showProgress ->
+                                    let initializationProgress =
+                                        if showProgress then
+                                            progress
+                                        else
+                                            let settings = AnsiConsoleSettings()
+                                            settings.Out <- AnsiConsoleOutput(TextWriter.Null)
+
+                                            AnsiConsole
+                                                .Create(settings)
+                                                .Progress(AutoRefresh = false, AutoClear = true, HideCompleted = true)
+
                                     let! graceStatus =
-                                        progress
+                                        initializationProgress
                                             .Columns(progressColumns)
                                             .StartAsync(fun progressContext ->
                                                 task {
@@ -470,10 +527,7 @@ module Repository =
 
                                                     t1.Value <- 100.0
 
-                                                    // Write the new Grace status file to disk.
-                                                    t2.StartTask()
-                                                    do! writeGraceStatusFile graceStatus
-                                                    t2.Value <- 100.0
+                                                    // Local status is committed only after the complete tree and matching Reference succeed.
 
                                                     // Ensure all files are in the object cache.
                                                     t3.StartTask()
@@ -521,6 +575,7 @@ module Repository =
                                                     // Ensure all files are uploaded to object storage.
                                                     t5.StartTask()
                                                     let incrementAmount = 100.0 / double fileVersions.Count
+                                                    let mutable fileUploadFailed = false
 
                                                     match Current().ObjectStorageProvider with
                                                     | ObjectStorageProvider.Unknown -> ()
@@ -601,7 +656,11 @@ module Repository =
                                                                                             ))
                                                                                     )
 
-                                                                            | Error error -> AnsiConsole.Write((new Panel($"{error}")).BorderColor(Color.Red3))
+                                                                            | Error error ->
+                                                                                fileUploadFailed <- true
+
+                                                                                if showProgress then
+                                                                                    AnsiConsole.Write((new Panel($"{error}")).BorderColor(Color.Red3))
                                                                         }
                                                                     ))
                                                             )
@@ -610,19 +669,24 @@ module Repository =
                                                         if errors |> Seq.isEmpty then
                                                             ()
                                                         else
-                                                            AnsiConsole.MarkupLine($"{errors.Count} errors occurred.")
+                                                            fileUploadFailed <- true
+                                                            if showProgress then AnsiConsole.MarkupLine($"{errors.Count} errors occurred.")
 
                                                             let mutable error = GraceError.Create String.Empty String.Empty
 
                                                             while not <| errors.IsEmpty do
                                                                 if errors.TryDequeue(&error) then
-                                                                    AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
+                                                                    if showProgress then
+                                                                        AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
 
                                                             ()
                                                     | AWSS3 -> ()
                                                     | GoogleCloudStorage -> ()
 
                                                     t5.Value <- 100.0
+
+                                                    if fileUploadFailed then
+                                                        invalidOp "Repository initialization could not upload every file."
 
                                                     // Ensure all directory versions are uploaded to Grace Server.
                                                     t6.StartTask()
@@ -681,8 +745,10 @@ module Repository =
 
                                                     t6.Value <- 100.0
 
-                                                    AnsiConsole.MarkupLine($"[{Colors.Important}]succeeded: {succeeded.Count}; errors: {errors.Count}.[/]")
+                                                    if showProgress then
+                                                        AnsiConsole.MarkupLine($"[{Colors.Important}]succeeded: {succeeded.Count}; errors: {errors.Count}.[/]")
 
+                                                    let directoryUploadFailed = not errors.IsEmpty
                                                     let mutable error = GraceError.Create String.Empty String.Empty
 
                                                     while not <| errors.IsEmpty do
@@ -690,51 +756,91 @@ module Repository =
 
                                                         if error.Error.Contains("TRetval") then logToConsole $"********* {error.Error}"
 
-                                                        AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
+                                                        if showProgress then
+                                                            AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
 
-                                                    return graceStatus
+                                                    if directoryUploadFailed then
+                                                        invalidOp "Repository initialization could not publish every directory version."
+
+                                                    let rootDirectoryVersion =
+                                                        graceStatus.Index.Values.First (fun directoryVersion ->
+                                                            directoryVersion.RelativePath = Constants.RootDirectoryPath)
+
+                                                    let enableSaveParameters =
+                                                        Parameters.Branch.EnableFeatureParameters(
+                                                            OwnerId = parameters.OwnerId,
+                                                            OwnerName = parameters.OwnerName,
+                                                            OrganizationId = parameters.OrganizationId,
+                                                            OrganizationName = parameters.OrganizationName,
+                                                            RepositoryId = parameters.RepositoryId,
+                                                            RepositoryName = parameters.RepositoryName,
+                                                            BranchId = $"{Current().BranchId}",
+                                                            BranchName = Current().BranchName,
+                                                            Enabled = true,
+                                                            CorrelationId = getCorrelationId parseResult
+                                                        )
+
+                                                    match! Grace.SDK.Branch.EnableSave enableSaveParameters with
+                                                    | Error error -> invalidOp $"Repository initialization could not enable its first Save: {error.Error}"
+                                                    | Ok _ -> ()
+
+                                                    beforeRepositoryInitializationSave ()
+
+                                                    match!
+                                                        createSaveReference
+                                                            rootDirectoryVersion
+                                                            "Initialized repository from the existing working tree."
+                                                            (getCorrelationId parseResult)
+                                                        with
+                                                    | Error error -> return invalidOp $"Repository initialization could not publish its Save: {error.Error}"
+                                                    | Ok save ->
+                                                        let referenceId =
+                                                            match parseCreatedReferenceId (getCorrelationId parseResult) save with
+                                                            | Ok value -> value
+                                                            | Error error -> invalidOp error.Error
+
+                                                        let boundaryParameters =
+                                                            Parameters.Branch.GetReferenceMaterializationBoundaryParameters(
+                                                                OwnerId = parameters.OwnerId,
+                                                                OwnerName = parameters.OwnerName,
+                                                                OrganizationId = parameters.OrganizationId,
+                                                                OrganizationName = parameters.OrganizationName,
+                                                                RepositoryId = parameters.RepositoryId,
+                                                                RepositoryName = parameters.RepositoryName,
+                                                                BranchId = $"{Current().BranchId}",
+                                                                BranchName = Current().BranchName,
+                                                                ReferenceId = $"{referenceId}",
+                                                                CorrelationId = getCorrelationId parseResult
+                                                            )
+
+                                                        match! Grace.SDK.Branch.GetReferenceMaterializationBoundary boundaryParameters with
+                                                        | Error error ->
+                                                            return
+                                                                invalidOp
+                                                                    $"Repository initialization could not resolve its published event boundary: {error.Error}"
+                                                        | Ok boundaryResult ->
+                                                            let boundary = boundaryResult.ReturnValue
+
+                                                            if boundary.DirectoryId
+                                                               <> rootDirectoryVersion.DirectoryVersionId
+                                                               || boundary.Sha256Hash
+                                                                  <> rootDirectoryVersion.Sha256Hash
+                                                               || boundary.Blake3Hash
+                                                                  <> rootDirectoryVersion.Blake3Hash
+                                                               || String.IsNullOrWhiteSpace boundary.EventCursor then
+                                                                invalidOp "Repository initialization received a mismatched event boundary."
+
+                                                            t2.StartTask()
+                                                            do! writeGraceStatusFileWithRemoteReferenceBoundary graceStatus boundary CancellationToken.None
+                                                            t2.Value <- 100.0
+                                                            return graceStatus
 
                                                 })
 
-                                    let fileCount =
-                                        graceStatus
-                                            .Index
-                                            .Values
-                                            .Select(fun directoryVersion -> directoryVersion.Files.Count)
-                                            .Sum()
+                                    let output = toInitOutput graceStatus
 
-                                    let totalFileSize = graceStatus.Index.Values.Sum(fun directoryVersion -> directoryVersion.Files.Sum(fun f -> int64 f.Size))
-
-                                    let rootDirectoryVersion = graceStatus.Index.Values.First(fun d -> d.RelativePath = Constants.RootDirectoryPath)
-
-                                    AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Number of directories scanned: {graceStatus.Index.Count}.[/]")
-
-                                    AnsiConsole.MarkupLine(
-                                        $"[{Colors.Highlighted}]Number of files scanned: {fileCount}; total file size: {totalFileSize:N0}.[/]"
-                                    )
-
-                                    AnsiConsole.MarkupLine $"[{Colors.Highlighted}]Root SHA-256 hash: {rootDirectoryVersion.Sha256Hash.Substring(0, 8)}[/]"
-
-                                    let output: LocalOutputDto.RepositoryInitDto =
-                                        {
-                                            Message = "Initialized repository."
-                                            DirectoryCount = Some graceStatus.Index.Count
-                                            FileCount = Some fileCount
-                                            TotalFileSize = Some totalFileSize
-                                            RootSha256Hash = Some rootDirectoryVersion.Sha256Hash
-                                        }
-
-                                    return Ok(GraceReturnValue.Create output (parseResult |> getCorrelationId))
-                                else
-                                    // Do the whole thing with no output
-                                    let output: LocalOutputDto.RepositoryInitDto =
-                                        {
-                                            Message = "Initialized repository."
-                                            DirectoryCount = None
-                                            FileCount = None
-                                            TotalFileSize = None
-                                            RootSha256Hash = None
-                                        }
+                                    if showProgress then
+                                        writeInitSummary (HashOptions.bindVersionHashDisplayMode parseResult) output
 
                                     return Ok(GraceReturnValue.Create output (parseResult |> getCorrelationId))
                             else
@@ -798,6 +904,89 @@ module Repository =
                             (GraceResult.Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)))
             }
 
+
+    /// Names a content class the way people read it, for the usage table.
+    let internal contentClassLabel contentClass =
+        match contentClass with
+        | Grace.Types.Usage.StorageContentClass.ManifestBackedFiles -> "Manifest-backed files"
+        | Grace.Types.Usage.StorageContentClass.WholeFiles -> "Whole files"
+        | Grace.Types.Usage.StorageContentClass.WorkItemText -> "Work item text"
+        | Grace.Types.Usage.StorageContentClass.ArtifactPayloads -> "Artifacts"
+
+    /// Builds the usage table rows and the coverage line, so a partial answer never reads as a total.
+    let internal storageUsageLines (usage: Grace.Types.Usage.RepositoryStorageUsage) =
+        let counted =
+            usage.ContentClasses
+            |> List.filter (fun item -> item.Counted)
+            |> List.length
+
+        let coverage =
+            match usage.Coverage with
+            | Grace.Types.Usage.StorageUsageCoverage.Partial ->
+                $"Coverage: partial ({counted} of {usage.ContentClasses.Length} content classes counted). This is not a total."
+            | Grace.Types.Usage.StorageUsageCoverage.Complete -> "Coverage: complete (every content class counted)."
+
+        let rows =
+            usage.ContentClasses
+            |> List.map (fun item ->
+                contentClassLabel item.ContentClass,
+                match item.RetainedLogicalBytes with
+                | Some bytes -> bytes.ToString("N0", Globalization.CultureInfo.InvariantCulture)
+                | None -> "not counted yet")
+
+        rows, coverage
+
+    /// Repository.Usage subcommand: the retained logical bytes Grace keeps for the repository, by content class.
+    type StorageUsage() =
+        inherit AsynchronousCommandLineAction()
+
+        /// Runs the usage read when System.CommandLine dispatches the parsed command.
+        override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
+            task {
+                try
+                    if parseResult |> verbose then printParseResult parseResult
+                    let graceIds = parseResult |> getNormalizedIdsAndNames
+
+                    let parameters =
+                        Parameters.Repository.GetRepositoryParameters(
+                            OwnerId = graceIds.OwnerIdString,
+                            OrganizationId = graceIds.OrganizationIdString,
+                            RepositoryId = graceIds.RepositoryIdString,
+                            CorrelationId = getCorrelationId parseResult
+                        )
+
+                    match! Usage.GetStorage(parameters) with
+                    | Ok graceReturnValue ->
+                        if parseResult |> hasOutput then
+                            let rows, coverage = storageUsageLines graceReturnValue.ReturnValue
+                            let table = Table(Border = TableBorder.DoubleEdge)
+
+                            table.AddColumns(
+                                [|
+                                    TableColumn($"[{Colors.Important}]Content class[/]")
+                                    TableColumn($"[{Colors.Important}]Retained logical bytes[/]")
+                                        .RightAligned()
+                                |]
+                            )
+                            |> ignore
+
+                            rows
+                            |> List.iter (fun (label, bytes) ->
+                                table.AddRow(Markup.Escape label, Markup.Escape bytes)
+                                |> ignore)
+
+                            AnsiConsole.Write(table)
+                            AnsiConsole.MarkupLine($"[{Colors.Highlighted}]{Markup.Escape coverage}[/]")
+
+                        return Ok graceReturnValue |> renderOutput parseResult
+                    | Error graceError -> return Error graceError |> renderOutput parseResult
+                with
+                | ex ->
+                    return
+                        renderOutput
+                            parseResult
+                            (GraceResult.Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)))
+            }
 
     /// Repository.Get subcommand definition
     type Get() =
@@ -1978,10 +2167,25 @@ module Repository =
         repositoryGetCommand.Action <- new Get()
         repositoryCommand.Subcommands.Add(repositoryGetCommand)
 
+        let repositoryUsageCommand =
+            new Command(
+                "usage",
+                Description =
+                    "Shows the logical bytes Grace keeps for a repository, by content class, and which classes are counted yet. Needs OwnerAdmin on the owner. Takes IDs, not names; IDs you leave out come from graceconfig.json."
+            )
+            |> addOption Options.ownerId
+            |> addOption Options.organizationId
+            |> addOption Options.repositoryId
+
+        repositoryUsageCommand.Action <- new StorageUsage()
+        repositoryCommand.Subcommands.Add(repositoryUsageCommand)
+
         let repositoryInitCommand =
             new Command("init", Description = "Initializes a new repository with the contents of a directory.")
             |> addOption Options.directory
             |> addOption Options.graceConfig
+            |> addOption HashOptions.fullHashes
+            |> addOption HashOptions.showSha256
             |> addCommonOptions
 
         repositoryInitCommand.Action <- new Init()

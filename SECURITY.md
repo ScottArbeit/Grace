@@ -36,4 +36,3 @@ If the issue includes sensitive information (tokens, credentials, private URLs, 
 ## Disclosure
 
 Please avoid public disclosure details (including exploit steps) until a fix is available.
-

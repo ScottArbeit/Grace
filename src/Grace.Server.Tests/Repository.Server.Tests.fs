@@ -17,6 +17,7 @@ open System.Text
 open System.Diagnostics
 open Grace.Types.Common
 open Grace.Types
+open Grace.Types.Library
 open System.Net.Http
 open Grace.Shared.Validation
 
@@ -82,8 +83,323 @@ type Repository() =
             return returnValue.ReturnValue
         }
 
+    /// Creates an organization under the shared test owner, so a name test sees only its own repositories.
+    let createOrganizationAsync () =
+        task {
+            let parameters = Parameters.Organization.CreateOrganizationParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- $"{Guid.NewGuid()}"
+            parameters.OrganizationName <- $"NameOrganization{Guid.NewGuid():N}"
+            parameters.CorrelationId <- generateCorrelationId ()
+
+            let! response = Client.PostAsync("/organization/create", createJsonContent parameters)
+            let! responseText = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), responseText)
+            return parameters.OrganizationId
+        }
+
+    /// Asks Grace to create a repository with the given name in the given organization; returns its ID and the response.
+    let postCreateRepositoryAsync (organization: string) (repositoryName: string) =
+        task {
+            let parameters = Parameters.Repository.CreateRepositoryParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organization
+            parameters.RepositoryId <- $"{Guid.NewGuid()}"
+            parameters.RepositoryName <- repositoryName
+            parameters.CorrelationId <- generateCorrelationId ()
+
+            let! response = Client.PostAsync("/repository/create", createJsonContent parameters)
+            let! responseText = response.Content.ReadAsStringAsync()
+            return parameters.RepositoryId, response.StatusCode, responseText
+        }
+
+    /// Creates a repository with the given name in the given organization and returns its ID.
+    let createNamedRepositoryAsync (organization: string) (repositoryName: string) =
+        task {
+            let! repositoryId, status, responseText = postCreateRepositoryAsync organization repositoryName
+            Assert.That(status, Is.EqualTo(HttpStatusCode.OK), responseText)
+            return repositoryId
+        }
+
+    /// Grants repository admin on a repository in the given organization.
+    let grantRepositoryAdminInAsync (organization: string) (repositoryId: string) =
+        task {
+            let parameters = Parameters.Access.GrantRoleParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organization
+            parameters.RepositoryId <- repositoryId
+            parameters.PrincipalType <- "User"
+            parameters.PrincipalId <- testUserId
+            parameters.ScopeKind <- "repo"
+            parameters.RoleId <- "RepositoryAdmin"
+            parameters.Source <- "test"
+            parameters.CorrelationId <- generateCorrelationId ()
+
+            let! response = Client.PostAsync("/authorize/grant-role", createJsonContent parameters)
+            let! responseText = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), responseText)
+        }
+
+    /// Asks Grace to rename a repository in the given organization; returns the response.
+    let postSetRepositoryNameAsync (organization: string) (repositoryId: string) (newName: string) =
+        task {
+            let parameters = Parameters.Repository.SetRepositoryNameParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organization
+            parameters.RepositoryId <- repositoryId
+            parameters.NewName <- newName
+            parameters.CorrelationId <- generateCorrelationId ()
+
+            let! response = Client.PostAsync("/repository/setName", createJsonContent parameters)
+            let! responseText = response.Content.ReadAsStringAsync()
+            return response.StatusCode, responseText
+        }
+
+    /// Logically deletes a repository in the given organization.
+    let deleteRepositoryAsync (organization: string) (repositoryId: string) =
+        task {
+            let parameters = Parameters.Repository.DeleteRepositoryParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organization
+            parameters.RepositoryId <- repositoryId
+            parameters.DeleteReason <- "Proving a deleted repository keeps its name"
+            parameters.Force <- true
+            parameters.CorrelationId <- generateCorrelationId ()
+
+            let! response = Client.PostAsync("/repository/delete", createJsonContent parameters)
+            let! responseText = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), responseText)
+        }
+
+    /// Lists the IDs of the live repositories in the given organization.
+    let listRepositoryIdsAsync (organization: string) =
+        task {
+            let parameters = Parameters.Organization.ListRepositoriesParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organization
+            parameters.CorrelationId <- generateCorrelationId ()
+
+            // This route closes its connection after answering, so it gets a client of its own.
+            use listingClient = new HttpClient(BaseAddress = Client.BaseAddress)
+            listingClient.DefaultRequestHeaders.Add("x-grace-user-id", testUserId)
+            let! response = listingClient.PostAsync("/organization/listRepositories", createJsonContent parameters)
+            let! responseText = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), responseText)
+
+            use document = System.Text.Json.JsonDocument.Parse responseText
+
+            // This route answers with the RepositoryId -> RepositoryName map itself, not a GraceReturnValue.
+            return
+                document.RootElement.EnumerateObject()
+                |> Seq.map (fun repository -> repository.Name)
+                |> Set.ofSeq
+        }
+
+    /// Asserts that a response is the 400 Grace gives for a repository name its organization already uses.
+    let assertNameAlreadyExists (status: HttpStatusCode) (responseText: string) =
+        Assert.That(status, Is.EqualTo(HttpStatusCode.BadRequest), responseText)
+        let error = deserialize<GraceError> responseText
+        Assert.That(error.Error, Is.EqualTo(getErrorMessage RepositoryError.RepositoryNameAlreadyExists), responseText)
+
     /// Exposes test context for test diagnostics.
     member val public TestContext = TestContext.CurrentContext with get, set
+
+    /// Verifies a second repository can't take a name its organization already uses, so a name means one repository.
+    [<Test>]
+    member _.CreateRejectsANameTheOrganizationAlreadyUses() =
+        task {
+            let! organization = createOrganizationAsync ()
+            let! first = createNamedRepositoryAsync organization "nn"
+
+            let! second, status, responseText = postCreateRepositoryAsync organization "nn"
+            assertNameAlreadyExists status responseText
+
+            let! listed = listRepositoryIdsAsync organization
+            Assert.That(listed, Is.EquivalentTo [ first ], $"The rejected repository was {second}.")
+        }
+
+    /// Verifies repository names collide regardless of case.
+    [<Test>]
+    member _.CreateRejectsANameThatDiffersOnlyInCase() =
+        task {
+            let! organization = createOrganizationAsync ()
+            let! _ = createNamedRepositoryAsync organization "nn"
+
+            let! _, status, responseText = postCreateRepositoryAsync organization "NN"
+            assertNameAlreadyExists status responseText
+        }
+
+    /// Verifies a repository name is unique only within its organization.
+    [<Test>]
+    member _.CreateAcceptsANameAnotherOrganizationUses() =
+        task {
+            let! organization = createOrganizationAsync ()
+            let! otherOrganization = createOrganizationAsync ()
+            let! _ = createNamedRepositoryAsync organization "nn"
+
+            let! _ = createNamedRepositoryAsync otherOrganization "nn"
+            ()
+        }
+
+    /// Verifies a repository can't be renamed to a name another repository in its organization holds.
+    [<Test>]
+    member _.SetNameRejectsANameTheOrganizationAlreadyUses() =
+        task {
+            let! organization = createOrganizationAsync ()
+            let! _ = createNamedRepositoryAsync organization "nn"
+            let! renamed = createNamedRepositoryAsync organization "mm"
+            do! grantRepositoryAdminInAsync organization renamed
+
+            let! status, responseText = postSetRepositoryNameAsync organization renamed "NN"
+            assertNameAlreadyExists status responseText
+        }
+
+    /// Verifies a repository can be renamed to its own name or a case-only variant, and still not to another's name.
+    [<Test>]
+    member _.SetNameAcceptsTheRepositorysOwnNameInAnyCase() =
+        task {
+            let! organization = createOrganizationAsync ()
+            let! _ = createNamedRepositoryAsync organization "other"
+            let! renamed = createNamedRepositoryAsync organization "myrepo"
+            do! grantRepositoryAdminInAsync organization renamed
+
+            let! status, responseText = postSetRepositoryNameAsync organization renamed "myrepo"
+            Assert.That(status, Is.EqualTo(HttpStatusCode.OK), responseText)
+
+            let! status, responseText = postSetRepositoryNameAsync organization renamed "MyRepo"
+            Assert.That(status, Is.EqualTo(HttpStatusCode.OK), responseText)
+
+            let! status, responseText = postSetRepositoryNameAsync organization renamed "OTHER"
+            assertNameAlreadyExists status responseText
+        }
+
+    /// Verifies a name taken by a rename, not at creation, is held too.
+    [<Test>]
+    member _.CreateRejectsANameTakenByARename() =
+        task {
+            let! organization = createOrganizationAsync ()
+            let! renamed = createNamedRepositoryAsync organization "before"
+            do! grantRepositoryAdminInAsync organization renamed
+
+            let! status, responseText = postSetRepositoryNameAsync organization renamed "after"
+            Assert.That(status, Is.EqualTo(HttpStatusCode.OK), responseText)
+
+            let! _, status, responseText = postCreateRepositoryAsync organization "after"
+            assertNameAlreadyExists status responseText
+
+            let! _ = createNamedRepositoryAsync organization "before"
+            ()
+        }
+
+    /// Verifies a logically deleted repository keeps its name until permanent deletion, so undeleting it can't collide.
+    [<Test>]
+    member _.ALogicallyDeletedRepositoryKeepsItsName() =
+        task {
+            let! organization = createOrganizationAsync ()
+            let! deleted = createNamedRepositoryAsync organization "nn"
+            let! renamed = createNamedRepositoryAsync organization "mm"
+            do! grantRepositoryAdminInAsync organization deleted
+            do! grantRepositoryAdminInAsync organization renamed
+            do! deleteRepositoryAsync organization deleted
+
+            let! _, status, responseText = postCreateRepositoryAsync organization "nn"
+            assertNameAlreadyExists status responseText
+
+            let! status, responseText = postSetRepositoryNameAsync organization renamed "nn"
+            assertNameAlreadyExists status responseText
+        }
+
+    /// Verifies hosted repository creation initializes the actor-keyed empty Library catalog exposed by the remote contract.
+    [<Test>]
+    member _.CreateInitializesMatchingEmptyLibraryCatalog() =
+        task {
+            let! repositoryId = createRepositoryAsync ()
+            do! grantRepositoryAdminAsync repositoryId
+
+            let parameters = Parameters.Library.GetLibraryCatalogParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organizationId
+            parameters.RepositoryId <- repositoryId
+            parameters.CorrelationId <- generateCorrelationId ()
+
+            let! response = Client.PostAsync("/libraries/catalog/get", createJsonContent parameters)
+            let! body = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+
+            let result = deserialize<GraceReturnValue<LibraryCatalogDto>> body
+            Assert.That(result.ReturnValue.RepositoryId, Is.EqualTo(Guid.Parse repositoryId))
+            Assert.That(result.ReturnValue.Libraries, Is.Empty)
+        }
+
+    /// Verifies repository Reference lookup rejects any default ReferenceId before the repository query pipeline.
+    [<Test>]
+    member _.GetReferencesByReferenceIdRejectsEmptyReferenceId() =
+        task {
+            let! repositoryId = createRepositoryAsync ()
+            let parameters = Parameters.Repository.GetReferencesByReferenceIdParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organizationId
+            parameters.RepositoryId <- repositoryId
+            parameters.ReferenceIds <- [| ReferenceId.Empty |]
+            parameters.MaxCount <- 1
+            let correlationId = generateCorrelationId ()
+            parameters.CorrelationId <- correlationId
+
+            use request = new HttpRequestMessage(HttpMethod.Post, "/repository/getReferencesByReferenceId")
+            request.Headers.Add(Constants.CorrelationIdHeaderKey, correlationId)
+            request.Content <- createJsonContent parameters
+
+            let! response = Client.SendAsync(request)
+            let! body = response.Content.ReadAsStringAsync()
+
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), body)
+
+            let error = deserialize<GraceError> body
+            let expected = ReferenceError.getErrorMessage ReferenceError.InvalidReferenceId
+            Assert.That(error.Error, Is.EqualTo(expected))
+            Assert.That(error.CorrelationId, Is.EqualTo(correlationId))
+
+            Assert.That(
+                response.Headers.GetValues(Constants.CorrelationIdHeaderKey)
+                |> Seq.head,
+                Is.EqualTo(correlationId)
+            )
+        }
+
+    /// Verifies repository Reference lookup rejects a mixed list before a real Reference can reach Services.
+    [<Test>]
+    member _.GetReferencesByReferenceIdRejectsMixedEmptyReferenceId() =
+        task {
+            let! repositoryId = createRepositoryAsync ()
+            let parameters = Parameters.Repository.GetReferencesByReferenceIdParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organizationId
+            parameters.RepositoryId <- repositoryId
+            parameters.ReferenceIds <- [| Guid.NewGuid(); ReferenceId.Empty |]
+            parameters.MaxCount <- 2
+            let correlationId = generateCorrelationId ()
+            parameters.CorrelationId <- correlationId
+
+            use request = new HttpRequestMessage(HttpMethod.Post, "/repository/getReferencesByReferenceId")
+            request.Headers.Add(Constants.CorrelationIdHeaderKey, correlationId)
+            request.Content <- createJsonContent parameters
+
+            let! response = Client.SendAsync(request)
+            let! body = response.Content.ReadAsStringAsync()
+
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), body)
+
+            let error = deserialize<GraceError> body
+            let expected = ReferenceError.getErrorMessage ReferenceError.InvalidReferenceId
+            Assert.That(error.Error, Is.EqualTo(expected))
+            Assert.That(error.CorrelationId, Is.EqualTo(correlationId))
+
+            Assert.That(
+                response.Headers.GetValues(Constants.CorrelationIdHeaderKey)
+                |> Seq.head,
+                Is.EqualTo(correlationId)
+            )
+        }
 
     /// Verifies the set description with valid values scenario.
     [<Test>]
@@ -368,4 +684,172 @@ type Repository() =
             let! content = response.Content.ReadAsStringAsync()
             //Console.WriteLine($"{content}");
             Assert.That(content, Does.Contain("visibility"))
+        }
+
+    // #1191: fresh-repository `grace connect` through its real default path.
+
+    /// Creates a real PAT for one fresh-connect assertion.
+    member private _.CreateConnectTokenAsync() =
+        task {
+            let parameters = Parameters.Auth.CreatePersonalAccessTokenParameters()
+            parameters.TokenName <- $"fresh-connect-{Guid.NewGuid():N}"
+            parameters.CorrelationId <- generateCorrelationId ()
+            let! response = Client.PostAsync("/authenticate/token/create", createJsonContent parameters)
+            let! body = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+
+            return
+                (deserialize<GraceReturnValue<PersonalAccessToken.PersonalAccessTokenCreated>> body)
+                    .ReturnValue
+                    .Token
+        }
+
+    /// Creates one repository through the public route and returns it with its default branch.
+    member private _.CreateFreshRepositoryForConnectAsync() =
+        task {
+            let! repositoryId = createRepositoryAsync ()
+            do! grantRepositoryAdminAsync repositoryId
+            let branchParameters = Parameters.Branch.GetBranchParameters()
+            branchParameters.OwnerId <- ownerId
+            branchParameters.OrganizationId <- organizationId
+            branchParameters.RepositoryId <- repositoryId
+            branchParameters.BranchName <- Constants.InitialBranchName
+            branchParameters.CorrelationId <- generateCorrelationId ()
+            let! branchResponse = Client.PostAsync("/branch/get", createJsonContent branchParameters)
+            let! branchBody = branchResponse.Content.ReadAsStringAsync()
+            Assert.That(branchResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), branchBody)
+
+            let branch =
+                (deserialize<GraceReturnValue<Branch.BranchDto>> branchBody)
+                    .ReturnValue
+
+            return repositoryId, branch
+        }
+
+    /// #1191: the exact boundary request `grace connect` sends with no selector (Connect.CLI.fs:467-486, UseDefault).
+    [<Test; NonParallelizable>]
+    member this.FreshRepositoryDefaultConnectBoundaryResolves() =
+        task {
+            let! repositoryId, branch = this.CreateFreshRepositoryForConnectAsync()
+            let! token = this.CreateConnectTokenAsync()
+            let root = Path.Combine(Path.GetTempPath(), $"grace-1191-sdk-{Guid.NewGuid():N}")
+            let previousDirectory = Environment.CurrentDirectory
+
+            try
+                let configurationDirectory = Directory.CreateDirectory(Path.Combine(root, Constants.GraceConfigDirectory))
+                let configuration = Grace.Shared.Client.Configuration.GraceConfiguration()
+                configuration.ServerUri <- graceServerBaseAddress
+                Grace.Shared.Client.Configuration.saveConfigFile (Path.Combine(configurationDirectory.FullName, Constants.GraceConfigFileName)) configuration
+                Environment.CurrentDirectory <- root
+                Grace.Shared.Client.Configuration.resetConfiguration ()
+                Grace.SDK.Auth.setTokenProvider (fun () -> task { return Some token })
+
+                let parameters =
+                    Parameters.Branch.GetReferenceMaterializationBoundaryParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        BranchId = $"{branch.BranchId}",
+                        BranchName = branch.BranchName,
+                        CorrelationId = generateCorrelationId ()
+                    )
+
+                match! Grace.SDK.Branch.GetReferenceMaterializationBoundary parameters with
+                | Error error -> Assert.Fail($"Fresh default connect boundary failed: {error.Error}")
+                | Ok returnValue ->
+                    let boundary = returnValue.ReturnValue
+                    Assert.That(boundary.RepositoryId, Is.EqualTo(Guid.Parse repositoryId))
+                    Assert.That(boundary.BranchId, Is.EqualTo(branch.BranchId))
+                    Assert.That(boundary.DirectoryId, Is.EqualTo(branch.LatestPromotion.DirectoryId))
+                    Assert.That(String.IsNullOrWhiteSpace boundary.EventCursor, Is.False)
+            finally
+                Grace.SDK.Auth.clearTokenProvider ()
+                Environment.CurrentDirectory <- previousDirectory
+                Grace.Shared.Client.Configuration.resetConfiguration ()
+
+                try
+                    Directory.Delete(root, true)
+                with
+                | _ -> ()
+        }
+
+    /// #1191: real `grace connect` with no selector on a new repository succeeds and leaves only `.grace` in the working copy.
+    [<Test; NonParallelizable>]
+    member this.FreshRepositoryGraceConnectLeavesEmptyWorkingCopy() =
+        task {
+            let! repositoryId, _ = this.CreateFreshRepositoryForConnectAsync()
+            let! token = this.CreateConnectTokenAsync()
+            let workingCopy = Path.Combine(Path.GetTempPath(), $"grace-1191-connect-{Guid.NewGuid():N}")
+            Directory.CreateDirectory(workingCopy) |> ignore
+
+            try
+                let cliAssembly =
+                    Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "Grace.CLI", "bin", "Release", "net11.0", "grace.dll"))
+
+                let startInfo = ProcessStartInfo("dotnet")
+                startInfo.WorkingDirectory <- workingCopy
+                startInfo.RedirectStandardOutput <- true
+                startInfo.RedirectStandardError <- true
+                startInfo.UseShellExecute <- false
+
+                startInfo.Environment[
+                    Constants.EnvironmentVariables.GraceToken
+                ] <- token
+
+                startInfo.Environment[
+                    Constants.EnvironmentVariables.GraceServerUri
+                ] <- graceServerBaseAddress
+
+                for argument in
+                    [
+                        cliAssembly
+                        "connect"
+                        "--owner-id"
+                        ownerId
+                        "--organization-id"
+                        organizationId
+                        "--repository-id"
+                        repositoryId
+                        "--server-address"
+                        graceServerBaseAddress
+                    ] do
+                    startInfo.ArgumentList.Add(argument)
+
+                use cliProcess = new Process(StartInfo = startInfo)
+                Assert.That(cliProcess.Start(), Is.True)
+                let standardOutput = cliProcess.StandardOutput.ReadToEndAsync()
+                let standardError = cliProcess.StandardError.ReadToEndAsync()
+                use timeout = new System.Threading.CancellationTokenSource(TimeSpan.FromMinutes(2.0))
+                do! cliProcess.WaitForExitAsync(timeout.Token)
+                let! output = standardOutput
+                let! _ = standardError
+
+                Assert.That(cliProcess.ExitCode, Is.Zero, "grace connect exited unsuccessfully.")
+
+                let entries =
+                    Directory.EnumerateFileSystemEntries(workingCopy)
+                    |> Seq.map Path.GetFileName
+                    |> Seq.toArray
+
+                Assert.That((entries = [| Constants.GraceConfigDirectory |]), Is.True, "Expected the working copy to contain only .grace.")
+
+                // #1197 receipt: fixed text only. Neither output stream, the paths, the IDs, nor the server address is
+                // printed; stdout is only checked for the CLI's known success line.
+                let wroteConfiguration = "Wrote new Grace configuration file."
+
+                Common.writeProgressReceipt
+                    "real CLI connect: dotnet <grace.dll> connect --owner-id <owner-id> --organization-id <organization-id> --repository-id <repository-id> --server-address <server-address>"
+
+                if
+                    output.Split([| '\r'; '\n' |])
+                    |> Array.exists (fun line -> String.Equals(line, wroteConfiguration, StringComparison.Ordinal))
+                then
+                    Common.writeProgressReceipt "real CLI connect stdout: Wrote new Grace configuration file."
+
+                Common.writeProgressReceipt $"real CLI connect: exit code {cliProcess.ExitCode}; working copy holds [.grace]"
+            finally
+                try
+                    Directory.Delete(workingCopy, true)
+                with
+                | _ -> ()
         }
