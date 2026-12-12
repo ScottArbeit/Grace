@@ -1,6 +1,7 @@
 namespace Grace.Server.Tests
 
 open System
+open System.Collections.Concurrent
 open System.Diagnostics
 open System.IO
 open System.Net
@@ -10,14 +11,230 @@ open System.Net.Sockets
 open System.Security.Cryptography
 open System.Text
 open System.Text.Json
+open System.Threading
 open System.Threading.Tasks
 open Grace.Server.Tests.Services
 open Grace.Shared
+open Grace.Shared.Client.Configuration
 open Grace.Shared.Parameters.Cache
 open Grace.Shared.Utilities
 open Grace.Types.ArtifactGrant
 open Grace.Types.Common
+open Microsoft.AspNetCore.Builder
+open Microsoft.AspNetCore.Hosting
+open Microsoft.Extensions.DependencyInjection
+open Microsoft.Extensions.Logging
 open NUnit.Framework
+
+/// One request a counting proxy forwarded, with the response body bytes it carried back and the first byte it asked
+/// for, so a ranged object-storage read can be told apart from the start of a download.
+type ForwardedRequest = { Method: string; Path: string; Status: int; ResponseBytes: int64; RangeStart: int64 option }
+
+/// Forwards loopback HTTP to one upstream and records every request, so the Connect tracer can count what each hop
+/// sent. `rewrite` changes JSON response bodies; the tracer uses it to send object-storage URIs through another
+/// counting proxy, so every ZIP byte read from object storage is counted against the process that read it.
+type CountingProxy(upstream: Uri, rewrite: string -> string) =
+    let client = new HttpClient(new SocketsHttpHandler(AllowAutoRedirect = false, AutomaticDecompression = DecompressionMethods.None), true)
+    let requests = ConcurrentQueue<ForwardedRequest>()
+    let builder = WebApplication.CreateBuilder()
+
+    do
+        builder.WebHost.UseUrls("http://127.0.0.1:0")
+        |> ignore
+
+    do builder.Logging.ClearProviders() |> ignore
+    let app = builder.Build()
+    let mutable baseAddress: Uri = null
+
+    /// Request headers that belong to one hop, plus Accept-Encoding so JSON bodies arrive uncompressed for `rewrite`.
+    static let hopHeaders =
+        set [ "host"
+              "content-length"
+              "transfer-encoding"
+              "connection"
+              "accept-encoding" ]
+
+    /// Reads the first byte a ranged GET asks for, from Range or the Azure Blob x-ms-range header.
+    static let rangeStart (context: Microsoft.AspNetCore.Http.HttpContext) =
+        [ "x-ms-range"; "Range" ]
+        |> List.tryPick (fun name ->
+            let value = string context.Request.Headers[name]
+
+            if value.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase) then
+                match Int64.TryParse(value.Substring(6).Split('-')[0]) with
+                | true, start -> Some start
+                | _ -> None
+            else
+                None)
+
+    /// Copies the caller's request headers onto the forwarded request, leaving out hop headers.
+    static let copyRequestHeaders (context: Microsoft.AspNetCore.Http.HttpContext) (forward: HttpRequestMessage) =
+        for header in context.Request.Headers do
+            if not (hopHeaders.Contains(header.Key.ToLowerInvariant())) then
+                let values = header.Value.ToArray()
+
+                if
+                    not (forward.Headers.TryAddWithoutValidation(header.Key, values))
+                    && not (isNull forward.Content)
+                then
+                    forward.Content.Headers.TryAddWithoutValidation(header.Key, values)
+                    |> ignore
+
+    /// Copies the upstream response headers onto the caller's response, leaving out Content-Length when the body changes.
+    static let copyResponseHeaders (response: HttpResponseMessage) (context: Microsoft.AspNetCore.Http.HttpContext) bodyChanges =
+        let headers = Seq.append response.Headers (if isNull response.Content then Seq.empty else response.Content.Headers)
+
+        for header in headers do
+            let name = header.Key.ToLowerInvariant()
+
+            if
+                name <> "transfer-encoding"
+                && name <> "connection"
+                && not (bodyChanges && name = "content-length")
+            then
+                context.Response.Headers[ header.Key ] <- Microsoft.Extensions.Primitives.StringValues(Seq.toArray header.Value)
+
+    /// Forwards one request to the upstream and records what it carried back.
+    let forward (context: Microsoft.AspNetCore.Http.HttpContext) : Task =
+        task {
+            let relative =
+                context.Request.Path.ToUriComponent()
+                + context.Request.QueryString.ToUriComponent()
+
+            // The path goes upstream exactly as it arrived. Resolving it against the upstream instead would read a path
+            // like `//owner/Get` as a host name.
+            use request =
+                new HttpRequestMessage(
+                    HttpMethod(context.Request.Method),
+                    Uri(
+                        upstream.GetLeftPart(UriPartial.Authority)
+                        + relative
+                    )
+                )
+
+            if context.Request.Method <> "GET"
+               && context.Request.Method <> "HEAD" then
+                use buffer = new MemoryStream()
+                do! context.Request.Body.CopyToAsync(buffer)
+                request.Content <- new ByteArrayContent(buffer.ToArray())
+
+            copyRequestHeaders context request
+            use! response = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead)
+            context.Response.StatusCode <- int response.StatusCode
+
+            let isJson =
+                not (isNull response.Content)
+                && not (isNull response.Content.Headers.ContentType)
+                && response.Content.Headers.ContentType.MediaType.Contains("json", StringComparison.OrdinalIgnoreCase)
+
+            copyResponseHeaders response context isJson
+            let mutable total = 0L
+
+            if isJson then
+                let! body = response.Content.ReadAsStringAsync()
+                let bytes = Encoding.UTF8.GetBytes(rewrite body)
+                do! context.Response.Body.WriteAsync(bytes, 0, bytes.Length)
+                total <- int64 bytes.Length
+            elif
+                context.Request.Method <> "HEAD"
+                && not (isNull response.Content)
+            then
+                use! body = response.Content.ReadAsStreamAsync()
+                let buffer = Array.zeroCreate<byte> 81920
+                let mutable read = 1
+
+                while read > 0 do
+                    let! count = body.ReadAsync(buffer, 0, buffer.Length)
+                    read <- count
+
+                    if count > 0 then
+                        do! context.Response.Body.WriteAsync(buffer, 0, count)
+                        total <- total + int64 count
+
+            requests.Enqueue
+                {
+                    Method = context.Request.Method
+                    Path = string context.Request.Path
+                    Status = int response.StatusCode
+                    ResponseBytes = total
+                    RangeStart = rangeStart context
+                }
+        }
+
+    do app.Run(Microsoft.AspNetCore.Http.RequestDelegate(forward))
+
+    /// Starts listening on a port the OS picks and records the bound address.
+    member _.StartAsync() =
+        task {
+            do! app.StartAsync()
+
+            let address =
+                app
+                    .Services
+                    .GetRequiredService<Microsoft.AspNetCore.Hosting.Server.IServer>()
+                    .Features
+                    .Get<Microsoft.AspNetCore.Hosting.Server.Features.IServerAddressesFeature>()
+                    .Addresses
+                |> Seq.head
+
+            baseAddress <- Uri(address.TrimEnd('/') + "/")
+        }
+
+    /// The proxy's own address, with a trailing slash.
+    member _.BaseAddress = baseAddress
+
+    /// The proxy's own address as scheme and authority, with no trailing slash.
+    member _.Authority = baseAddress.GetLeftPart(UriPartial.Authority)
+
+    /// Every request forwarded since the last Clear, in arrival order.
+    member _.Requests = requests.ToArray()
+
+    /// Forgets the recorded requests, so the next measurement starts from zero.
+    member _.Clear() = requests.Clear()
+
+    interface IDisposable with
+        member _.Dispose() =
+            app.StopAsync().GetAwaiter().GetResult()
+
+            (app :> IAsyncDisposable)
+                .DisposeAsync()
+                .AsTask()
+                .GetAwaiter()
+                .GetResult()
+
+            client.Dispose()
+
+/// What one `grace connect` cost: elapsed time, requests to each service, and ZIP reads from object storage.
+type ConnectMeasurement =
+    {
+        Mode: string
+        ElapsedMilliseconds: int64
+        CliServerRequests: int
+        CliCacheRequests: int
+        CacheServerRequests: int
+        CliZipDownloads: int
+        CliZipBytes: int64
+        CacheZipDownloads: int
+        CacheZipBytes: int64
+        ObjectStorageRequests: int
+    }
+
+/// Keeps the Cache connect tracer's baseline table where CI shows it: the GitHub job summary, when the run names one.
+module CacheConnectTracerSummary =
+
+    /// The variable GitHub Actions sets to the file behind a job's summary page.
+    [<Literal>]
+    let StepSummaryVariable = "GITHUB_STEP_SUMMARY"
+
+    /// Appends the table to the file `getVariable StepSummaryVariable` names, and does nothing when it names none. It
+    /// never throws: a summary that can't be written mustn't fail or skip the tracer.
+    let appendToStepSummary (getVariable: string -> string) (table: string) =
+        try
+            match getVariable StepSummaryVariable with
+            | path when not (String.IsNullOrWhiteSpace path) -> File.AppendAllText(path, table + Environment.NewLine + Environment.NewLine)
+            | _ -> ()
+        with
+        | _ -> ()
 
 /// Exercises the supported development topology through real Cache, Server, Actor, and Blob boundaries.
 [<NonParallelizable>]
@@ -82,18 +299,19 @@ type CacheServerIntegrationTests() =
     /// Names the file where a disposable Cache process records the address it bound.
     let cacheAddressFile root = Path.Combine(root, "cache.address")
 
-    /// Starts one disposable Cache process on port 0, so the OS picks its port at bind time, pointed at the
-    /// Aspire-hosted Grace Server.
-    let startCache root =
+    /// Starts one disposable Cache process on port 0, so the OS picks its port at bind time, pointed at the given
+    /// Grace Server address.
+    let startCacheFor (serverUri: string) root =
         let assembly = typeof<Grace.Cache.Program>.Assembly.Location
         let info = ProcessStartInfo("dotnet", $"\"{assembly}\"")
         info.UseShellExecute <- false
         info.CreateNoWindow <- true
-        info.RedirectStandardOutput <- true
-        info.RedirectStandardError <- true
+        // Nothing reads the Cache's console, so it isn't redirected: a full pipe would stall the process.
+        info.RedirectStandardOutput <- false
+        info.RedirectStandardError <- false
         info.Environment[ "Cache__DatabasePath" ] <- Path.Combine(root, "cache.db")
         info.Environment[ "Cache__ManagedRoot" ] <- Path.Combine(root, "managed")
-        info.Environment[ "GRACE_SERVER_URI" ] <- graceServerBaseAddress
+        info.Environment[ "GRACE_SERVER_URI" ] <- serverUri
         info.Environment[ "ASPNETCORE_URLS" ] <- "http://127.0.0.1:0"
 
         info.Environment[
@@ -101,6 +319,9 @@ type CacheServerIntegrationTests() =
         ] <- cacheAddressFile root
 
         Process.Start(info)
+
+    /// Starts one disposable Cache process pointed at the Aspire-hosted Grace Server.
+    let startCache root = startCacheFor graceServerBaseAddress root
 
     /// Points the client at the address the Cache process recorded once it bound, and fails if the process exits first.
     let useRecordedCacheAddress root (cache: Process) (client: HttpClient) =
@@ -139,6 +360,461 @@ type CacheServerIntegrationTests() =
 
             if not ready then
                 failwith "Grace Cache did not become ready for the cross-service tracer."
+        }
+
+    /// Finds the CLI that the test project's build placed beside its own output, for the same configuration and target.
+    let graceCliAssembly () =
+        let testOutput = DirectoryInfo(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+        let targetFramework = testOutput.Name
+        let configuration = testOutput.Parent.Name
+
+        let path = Path.GetFullPath(Path.Combine(testOutput.FullName, "..", "..", "..", "..", "Grace.CLI", "bin", configuration, targetFramework, "grace.dll"))
+
+        if not (File.Exists path) then
+            failwith $"The Grace CLI build output was not found at {path}."
+
+        path
+
+    /// Stops a process the test started, if it's still running, and waits until it has exited.
+    let stopProcess (started: Process) =
+        if not (isNull started) then
+            if not started.HasExited then started.Kill(entireProcessTree = true)
+
+            if not (started.WaitForExit(TimeSpan.FromSeconds(30.0))) then
+                failwith $"Process {started.Id} did not exit within 30 seconds after it was stopped."
+
+    /// Deletes a temporary folder the test created, leaving it only if something still holds a file in it.
+    let deleteTree (path: string) =
+        try
+            if Directory.Exists path then Directory.Delete(path, true)
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException -> ()
+
+    /// Runs one real `grace` CLI process in a working directory with a PAT and Server address, and returns its exit
+    /// code, output, and wall-clock time.
+    let runGrace (token: string) (serverUri: string) workingDirectory (arguments: string array) =
+        task {
+            let info = ProcessStartInfo("dotnet")
+            info.WorkingDirectory <- workingDirectory
+            info.UseShellExecute <- false
+            info.CreateNoWindow <- true
+            info.RedirectStandardOutput <- true
+            info.RedirectStandardError <- true
+
+            info.Environment[
+                Constants.EnvironmentVariables.GraceToken
+            ] <- token
+
+            info.Environment[
+                Constants.EnvironmentVariables.GraceServerUri
+            ] <- serverUri
+
+            info.Environment.Remove("GRACE_CACHE_URI")
+            |> ignore
+
+            info.ArgumentList.Add(graceCliAssembly ())
+            arguments |> Array.iter info.ArgumentList.Add
+            use cli = new Process(StartInfo = info)
+            let stopwatch = Stopwatch.StartNew()
+
+            if not (cli.Start()) then invalidOp "The Grace CLI process did not start."
+
+            let standardOutput = cli.StandardOutput.ReadToEndAsync()
+            let standardError = cli.StandardError.ReadToEndAsync()
+            use timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3.0))
+
+            try
+                do! cli.WaitForExitAsync(timeout.Token)
+            with
+            | :? OperationCanceledException ->
+                stopProcess cli
+                failwith $"""grace {String.Join(' ', arguments)} did not finish within three minutes."""
+
+            stopwatch.Stop()
+            let! output = standardOutput
+            let! error = standardError
+            return cli.ExitCode, output + error, stopwatch.ElapsedMilliseconds
+        }
+
+    /// Runs one `grace` command and fails the test with its output unless it succeeds.
+    let requireGrace token serverUri workingDirectory arguments =
+        task {
+            let! exitCode, output, elapsed = runGrace token serverUri workingDirectory arguments
+            Assert.That(exitCode, Is.EqualTo(0), $"""grace {String.Join(' ', (arguments: string array))}{Environment.NewLine}{output}""")
+            return elapsed
+        }
+
+    /// Creates a personal access token for the fixture user, so CLI processes act as the user who owns the test data.
+    let createTokenAsync () =
+        task {
+            let parameters = Parameters.Auth.CreatePersonalAccessTokenParameters()
+            parameters.TokenName <- $"cache-connect-tracer-{Guid.NewGuid():N}"
+            parameters.CorrelationId <- generateCorrelationId ()
+            use! response = Client.PostAsync("/authenticate/token/create", createJsonContent parameters)
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), response.Content.ReadAsStringAsync().Result)
+            let! created = deserializeContent<GraceReturnValue<Grace.Types.PersonalAccessToken.PersonalAccessTokenCreated>> response
+            return created.ReturnValue.Token
+        }
+
+    /// Writes the tracer's repository content: text and binary files in nested directories, the same bytes on every
+    /// run, and returns their total size.
+    let writeTracerFiles source =
+        let directories =
+            [|
+                ""
+                "src"
+                "src/App"
+                "src/App/Core"
+                "src/App/Core/Deep"
+                "src/Lib"
+                "docs"
+                "docs/images"
+                "assets/data"
+            |]
+
+        let random = Random(1203)
+        let mutable total = 0L
+
+        for index in 0..23 do
+            let directory = directories[index % directories.Length]
+            let size = 16 * 1024 * (1 + index % 8)
+
+            let bytes, extension =
+                if index % 2 = 0 then
+                    let line = $"Line of tracer text for file {index}, kept compressible like source code.\n"
+
+                    Encoding.UTF8.GetBytes(String.replicate (size / line.Length + 1) line)
+                    |> Array.take size,
+                    "txt"
+                else
+                    let bytes = Array.zeroCreate<byte> size
+                    random.NextBytes(bytes)
+                    bytes, "dat"
+
+            let path = Path.Combine(source, directory, $"file{index:D2}.{extension}")
+
+            Directory.CreateDirectory(Path.GetDirectoryName(path))
+            |> ignore
+
+            File.WriteAllBytes(path, bytes)
+            total <- total + int64 bytes.Length
+
+        total
+
+    /// Maps each file's relative path in a working directory to its SHA-256, leaving out Grace's own .grace folder.
+    let workingDirectoryHashes root =
+        Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
+        |> Seq.map (fun path ->
+            Path
+                .GetRelativePath(root, path)
+                .Replace('\\', '/'),
+            path)
+        |> Seq.filter (fun (relative, _) -> not (relative.StartsWith(Constants.GraceConfigDirectory + "/", StringComparison.Ordinal)))
+        |> Seq.map (fun (relative, path) -> relative, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))))
+        |> Map.ofSeq
+
+    /// Counts the ZIP downloads a process started through an object-storage proxy, and the ZIP bytes it read. Only a
+    /// successful GET (200 or 206) reads ZIP bytes; a failed GET's body is an error, not part of the ZIP. A download is
+    /// a successful GET that starts at byte 0; later ranged GETs continue the same download.
+    let zipReads (proxy: CountingProxy) =
+        let zipGets =
+            proxy.Requests
+            |> Array.filter (fun request ->
+                request.Method = "GET"
+                && (request.Status = 200 || request.Status = 206)
+                && request.Path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+
+        let downloads =
+            zipGets
+            |> Array.filter (fun request ->
+                request.RangeStart
+                |> Option.forall (fun start -> start = 0L))
+            |> Array.length
+
+        downloads,
+        zipGets
+        |> Array.sumBy (fun request -> request.ResponseBytes)
+
+    /// Proves the real `grace connect` gets a repository's files through a real Grace Cache process and Server: a cold
+    /// connect fills the Cache with one ZIP download from object storage, a warm one reads none, and both write the
+    /// same files as a Direct connect. It also records what each mode costs, as the baseline for #1200.
+    [<Test>]
+    member _.``grace connect through a real Cache matches Direct, downloads the ZIP once cold and never warm``() =
+        task {
+            let root = Path.Combine(Path.GetTempPath(), "grace-cache-connect-tracer", Guid.NewGuid().ToString("N"))
+            let source = Path.Combine(root, "source")
+            let cacheRoot = Path.Combine(root, "cache")
+            let cacheProcess: Process ref = ref null
+
+            try
+                Directory.CreateDirectory(source) |> ignore
+                Directory.CreateDirectory(cacheRoot) |> ignore
+
+                let state =
+                    HostState
+                    |> Option.defaultWith (fun () -> failwith "Aspire host state is unavailable.")
+
+                let! token = createTokenAsync ()
+
+                // The repository is created, initialized and saved by the CLI itself, then promoted, as a user would.
+                let configuration = GraceConfiguration()
+                configuration.OwnerId <- Guid.Parse ownerId
+                configuration.OrganizationId <- Guid.Parse organizationId
+                configuration.ServerUri <- graceServerBaseAddress
+                configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+
+                let configurationDirectory = Directory.CreateDirectory(Path.Combine(source, Constants.GraceConfigDirectory))
+
+                saveConfigFile (Path.Combine(configurationDirectory.FullName, Constants.GraceConfigFileName)) configuration
+                let repositorySize = writeTracerFiles source
+                let sourceHashes = workingDirectoryHashes source
+                let repositoryId = Guid.NewGuid()
+
+                let! _ =
+                    requireGrace
+                        token
+                        graceServerBaseAddress
+                        source
+                        [|
+                            "repository"
+                            "create"
+                            "--repository-name"
+                            $"CacheConnectTracer{repositoryId:N}"
+                            "--repository-id"
+                            string repositoryId
+                            "--owner-id"
+                            ownerId
+                            "--organization-id"
+                            organizationId
+                        |]
+
+                let! _ =
+                    requireGrace
+                        token
+                        graceServerBaseAddress
+                        source
+                        [|
+                            "repository"
+                            "init"
+                            "--directory"
+                            source
+                        |]
+
+                let branchParameters = BranchServerTestHelpers.getBranchParameters (string repositoryId) ""
+                branchParameters.BranchName <- "main"
+                use! branchResponse = Client.PostAsync("/branch/get", createJsonContent branchParameters)
+                Assert.That(branchResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), branchResponse.Content.ReadAsStringAsync().Result)
+                let! branchEnvelope = deserializeContent<GraceReturnValue<Grace.Types.Branch.BranchDto>> branchResponse
+                Assert.That(branchEnvelope.ReturnValue.LatestSave.DirectoryId, Is.Not.EqualTo(DirectoryVersionId.Empty))
+                let! promoted = BranchServerTestHelpers.promoteLatestSaveAsync (string repositoryId) branchEnvelope.ReturnValue
+                let rootDirectoryId = promoted.LatestPromotion.DirectoryId
+                Assert.That(rootDirectoryId, Is.EqualTo(branchEnvelope.ReturnValue.LatestSave.DirectoryId))
+
+                // Every connect selects this Save, whose root is the promoted root. A default connect on `main` has no
+                // ordered boundary until #1191 is fixed; this test doesn't fix or claim to fix default connect.
+                let savedReferenceId = string branchEnvelope.ReturnValue.LatestSave.ReferenceId
+
+                // Server builds the root ZIP before anything is measured, so no mode's numbers include building it.
+                let zipParameters = Parameters.DirectoryVersion.GetZipFileParameters()
+                zipParameters.OwnerId <- ownerId
+                zipParameters.OrganizationId <- organizationId
+                zipParameters.RepositoryId <- string repositoryId
+                zipParameters.DirectoryVersionId <- string rootDirectoryId
+                zipParameters.CorrelationId <- generateCorrelationId ()
+                use! zipResponse = Client.PostAsync("/directory/getZipFile", createJsonContent zipParameters)
+                Assert.That(zipResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), zipResponse.Content.ReadAsStringAsync().Result)
+
+                // Object-storage URIs that Server hands out are rewritten to two counting proxies, one for the URIs the CLI
+                // gets and one for those the Cache gets, so each ZIP read is counted against the process that made it.
+                let! container = AspireTestHost.getAzureStorageContainerClientAsync state (string repositoryId)
+                let objectStorage = Uri(container.Uri.GetLeftPart(UriPartial.Authority))
+                let objectStoragePort = objectStorage.Port
+
+                let throughProxy (proxy: CountingProxy) (body: string) =
+                    body
+                        .Replace($"http://127.0.0.1:{objectStoragePort}", proxy.Authority)
+                        .Replace($"http://localhost:{objectStoragePort}", proxy.Authority)
+
+                use cliObjectStorage = new CountingProxy(objectStorage, id)
+                use cacheObjectStorage = new CountingProxy(objectStorage, id)
+                do! cliObjectStorage.StartAsync()
+                do! cacheObjectStorage.StartAsync()
+                use cliServer = new CountingProxy(Uri(graceServerBaseAddress), throughProxy cliObjectStorage)
+                use cacheServer = new CountingProxy(Uri(graceServerBaseAddress), throughProxy cacheObjectStorage)
+                do! cliServer.StartAsync()
+                do! cacheServer.StartAsync()
+
+                cacheProcess.Value <- startCacheFor (string cacheServer.BaseAddress) cacheRoot
+                use cacheClient = new HttpClient()
+                do! useRecordedCacheAddress cacheRoot cacheProcess.Value cacheClient
+                do! waitForCache cacheClient
+                use cliCache = new CountingProxy(cacheClient.BaseAddress, id)
+                do! cliCache.StartAsync()
+
+                let proxies =
+                    [
+                        cliServer
+                        cacheServer
+                        cliCache
+                        cliObjectStorage
+                        cacheObjectStorage
+                    ]
+
+                /// Runs one connect into a fresh directory and returns its measurement and the files it wrote.
+                let connect mode (cacheArguments: string array) =
+                    task {
+                        proxies |> List.iter (fun proxy -> proxy.Clear())
+                        let workingDirectory = Path.Combine(root, mode)
+
+                        Directory.CreateDirectory(workingDirectory)
+                        |> ignore
+
+                        let arguments =
+                            Array.append
+                                [|
+                                    "connect"
+                                    "--owner-id"
+                                    ownerId
+                                    "--organization-id"
+                                    organizationId
+                                    "--repository-id"
+                                    string repositoryId
+                                    "--server-address"
+                                    cliServer.Authority
+                                    "--reference-id"
+                                    savedReferenceId
+                                |]
+                                cacheArguments
+
+                        let! elapsed = requireGrace token cliServer.Authority workingDirectory arguments
+                        let cliZipDownloads, cliZipBytes = zipReads cliObjectStorage
+                        let cacheZipDownloads, cacheZipBytes = zipReads cacheObjectStorage
+
+                        let measurement =
+                            {
+                                Mode = mode
+                                ElapsedMilliseconds = elapsed
+                                CliServerRequests = cliServer.Requests.Length
+                                CliCacheRequests = cliCache.Requests.Length
+                                CacheServerRequests = cacheServer.Requests.Length
+                                CliZipDownloads = cliZipDownloads
+                                CliZipBytes = cliZipBytes
+                                CacheZipDownloads = cacheZipDownloads
+                                CacheZipBytes = cacheZipBytes
+                                ObjectStorageRequests =
+                                    cliObjectStorage.Requests.Length
+                                    + cacheObjectStorage.Requests.Length
+                            }
+
+                        return measurement, workingDirectoryHashes workingDirectory
+                    }
+
+                let cacheArguments =
+                    [|
+                        "--cache-required"
+                        "--cache-uri"
+                        string cliCache.BaseAddress
+                    |]
+
+                let! direct, directFiles = connect "direct" [||]
+                let! cold, coldFiles = connect "cold" cacheArguments
+                let! warm, warmFiles = connect "warm" cacheArguments
+
+                let row (measurement: ConnectMeasurement) =
+                    let downloads =
+                        measurement.CliZipDownloads
+                        + measurement.CacheZipDownloads
+
+                    let zipBytes =
+                        measurement.CliZipBytes
+                        + measurement.CacheZipBytes
+
+                    String.Join(
+                        " | ",
+                        [
+                            measurement.Mode
+                            string measurement.ElapsedMilliseconds
+                            string measurement.CliServerRequests
+                            string measurement.CliCacheRequests
+                            string measurement.CacheServerRequests
+                            string downloads
+                            string zipBytes
+                            string measurement.ObjectStorageRequests
+                        ]
+                    )
+                    |> sprintf "| %s |"
+
+                let baseline =
+                    String.Join(
+                        Environment.NewLine,
+                        [
+                            $"Cache connect tracer baseline: {sourceHashes.Count} files, {repositorySize} bytes, root ZIP {direct.CliZipBytes} bytes."
+                            ""
+                            "| Mode | Elapsed ms | CLI to Server | CLI to Cache | Cache to Server | ZIP downloads | ZIP bytes from object storage | Object storage requests |"
+                            "| --- | --- | --- | --- | --- | --- | --- | --- |"
+                            row direct
+                            row cold
+                            row warm
+                        ]
+                    )
+
+                // Progress shows the table live, Out keeps it in the test output (and in a TRX file when a run enables TRX logging),
+                // and the job summary keeps it on the CI run. Like the #395 and #1162 receipts, standard error puts it in the CI job
+                // log too, which default dotnet test console output shows for a passing test and the API can read. A standard error
+                // write that fails is noted in Out and otherwise ignored, so the job summary and the assertions still run.
+                TestContext.Progress.WriteLine(baseline)
+                TestContext.Out.WriteLine(baseline)
+
+                try
+                    Console.Error.WriteLine(baseline)
+                    Console.Error.Flush()
+                with
+                | ex ->
+                    try
+                        TestContext.Out.WriteLine($"Cache connect tracer baseline wasn't written to standard error: {ex.Message}")
+                    with
+                    | _ -> ()
+
+                CacheConnectTracerSummary.appendToStepSummary Environment.GetEnvironmentVariable baseline
+
+                Assert.Multiple(
+                    Action (fun () ->
+                        Assert.That(directFiles, Is.EqualTo(sourceHashes), "A Direct connect writes the repository's files.")
+                        Assert.That(coldFiles, Is.EqualTo(directFiles), "A cold Cache connect writes the same files as Direct.")
+                        Assert.That(warmFiles, Is.EqualTo(directFiles), "A warm Cache connect writes the same files as Direct.")
+
+                        Assert.That(
+                            directFiles.Keys
+                            |> Seq.exists (fun path -> path.Split('/').Length >= 4),
+                            Is.True,
+                            "The repository has files in nested directories."
+                        )
+
+                        Assert.That((direct.CliZipDownloads, direct.CacheZipDownloads), Is.EqualTo((1, 0)), "Direct: the CLI downloads the ZIP once.")
+                        Assert.That(direct.CliCacheRequests, Is.EqualTo(0), "Direct: the CLI doesn't call the Cache.")
+
+                        Assert.That(
+                            (cold.CliZipDownloads, cold.CacheZipDownloads),
+                            Is.EqualTo((0, 1)),
+                            "Cold: the Cache downloads the ZIP once, and the CLI downloads nothing from object storage."
+                        )
+
+                        Assert.That(cold.CliCacheRequests, Is.GreaterThan(0), "Cold: the CLI gets the ZIP from the Cache.")
+                        Assert.That(cold.CacheZipBytes, Is.EqualTo(direct.CliZipBytes), "Cold: the Cache reads the whole ZIP once.")
+                        Assert.That(cold.CliZipBytes, Is.EqualTo(0L), "Cold: the CLI reads no ZIP bytes from object storage.")
+
+                        Assert.That(
+                            (warm.CliZipDownloads, warm.CacheZipDownloads, warm.ObjectStorageRequests),
+                            Is.EqualTo((0, 0, 0)),
+                            "Warm: nothing is read from object storage."
+                        )
+
+                        Assert.That(warm.CliCacheRequests, Is.GreaterThan(0), "Warm: the CLI gets the ZIP from the Cache."))
+                )
+            finally
+                stopProcess cacheProcess.Value
+                deleteTree root
         }
 
     /// Confirms the live validation-key route returns the response envelope modeled for generated clients.
@@ -420,3 +1096,67 @@ type CacheServerIntegrationTests() =
                 cache.WaitForExit()
                 Directory.Delete(cacheRoot, true)
         }
+
+
+namespace Grace.Server.TestDiagnostics
+
+open System
+open System.IO
+open Grace.Server.Tests
+open NUnit.Framework
+
+/// Checks, offline, how the Cache connect tracer writes its baseline table to a GitHub job summary.
+[<TestFixture>]
+type CacheConnectTracerSummaryTests() =
+
+    let table = "| Mode | Elapsed ms |\n| --- | --- |\n| direct | 1 |"
+
+    /// Runs `test` with a fresh temp folder it owns, then deletes the folder.
+    let withTempFolder (test: string -> unit) =
+        let folder = Path.Combine(Path.GetTempPath(), $"grace-step-summary-{Guid.NewGuid():N}")
+        Directory.CreateDirectory(folder) |> ignore
+
+        try
+            test folder
+        finally
+            Directory.Delete(folder, true)
+
+    /// With the variable set, the table is appended after what the summary file already holds.
+    [<Test>]
+    member _.AppendsTheTableToTheNamedSummaryFile() =
+        withTempFolder (fun folder ->
+            let summary = Path.Combine(folder, "summary.md")
+            File.WriteAllText(summary, "earlier step\n")
+
+            let variables = Map.ofList [ CacheConnectTracerSummary.StepSummaryVariable, summary ]
+
+            CacheConnectTracerSummary.appendToStepSummary (fun name -> variables |> Map.tryFind name |> Option.toObj) table
+
+            Assert.That(
+                File.ReadAllText(summary),
+                Is.EqualTo(
+                    "earlier step\n"
+                    + table
+                    + Environment.NewLine
+                    + Environment.NewLine
+                )
+            ))
+
+    /// With the variable unset, as it is locally, nothing is written anywhere.
+    [<Test>]
+    member _.DoesNothingWhenTheVariableIsUnset() =
+        withTempFolder (fun folder ->
+            let summary = Path.Combine(folder, "summary.md")
+            File.WriteAllText(summary, "earlier step\n")
+
+            CacheConnectTracerSummary.appendToStepSummary (fun _ -> null) table
+
+            Assert.That(File.ReadAllText(summary), Is.EqualTo("earlier step\n"))
+            Assert.That(Directory.GetFileSystemEntries(folder), Has.Length.EqualTo(1)))
+
+    /// A summary that can't be written, here because the variable names a folder, doesn't throw.
+    [<Test>]
+    member _.AnUnwritableSummaryDoesNotThrow() =
+        withTempFolder (fun folder ->
+            Assert.DoesNotThrow(fun () -> CacheConnectTracerSummary.appendToStepSummary (fun _ -> folder) table)
+            Assert.That(Directory.GetFileSystemEntries(folder), Is.Empty))
