@@ -1101,7 +1101,11 @@ module BranchServerTestHelpers =
             (excludedRootHashes |> Seq.map string)
 
     /// Builds a deterministic same BLAKE3 prefix root pair for integration setup fixture for the server integration branch assertions.
+    /// Every new repository already stores the empty root its initial Promotion names, so a prefix that empty root also
+    /// matches would make the lookup ambiguous by chance; such prefixes are skipped.
     let createSameBlake3PrefixRootPair repositoryId pathPrefix =
+        let emptyRootBlake3Hash = string (computeBlake3ForDirectory (RelativePath Constants.RootDirectoryPath) Array.empty<DirectoryVersionPreimageEntry>)
+
         let candidates =
             [|
                 for index in 0..512 ->
@@ -1113,7 +1117,10 @@ module BranchServerTestHelpers =
         candidates
         |> Array.groupBy (fun (_, root) -> (string root.Blake3Hash).Substring(0, 2))
         |> Array.tryPick (fun (sharedPrefix, matches) ->
-            if matches.Length >= 2 then
+            if
+                matches.Length >= 2
+                && not (emptyRootBlake3Hash.StartsWith(sharedPrefix, StringComparison.OrdinalIgnoreCase))
+            then
                 /// Defines first child behavior for the surrounding tests used by the server integration branch scenario.
                 let firstChild, firstRoot = matches[0]
                 /// Defines second child behavior for the surrounding tests used by the server integration branch scenario.
@@ -1928,6 +1935,34 @@ type BranchServer() =
             Assert.That(observerVersionBody, Does.Not.Contain(privateBranchId))
             Assert.That(observerVersionBody, Does.Contain($"{parentBranch.BranchId}"))
         }
+
+    /// Verifies the same-prefix root pair never shares a prefix with the empty root every new repository stores. The fixed
+    /// path prefix is one whose first same-prefix group is the empty root's, so the helper must skip it.
+    [<Test>]
+    member _.SameBlake3PrefixRootPairSkipsTheEmptyRootPrefix() =
+        let repositoryId = $"{Guid.NewGuid()}"
+        let pathPrefix = "empty-root-prefix/644"
+
+        let emptyRootBlake3Hash = string (computeBlake3ForDirectory (RelativePath Constants.RootDirectoryPath) Array.empty<DirectoryVersionPreimageEntry>)
+
+        let firstSharedPrefix =
+            [|
+                for index in 0..512 ->
+                    let _, root = BranchServerTestHelpers.createDotRootWithChildDirectoryVersions repositoryId $"{pathPrefix}/{index}"
+                    (string root.Blake3Hash).Substring(0, 2)
+            |]
+            |> Array.countBy id
+            |> Array.find (fun (_, count) -> count >= 2)
+            |> fst
+
+        Assert.That(emptyRootBlake3Hash, Does.StartWith(firstSharedPrefix), "The fixed path prefix still reaches the empty root's prefix first.")
+
+        let _, firstRoot, _, secondRoot, sharedPrefix = BranchServerTestHelpers.createSameBlake3PrefixRootPair repositoryId pathPrefix
+
+        Assert.That(sharedPrefix.Length, Is.EqualTo(2))
+        Assert.That(string firstRoot.Blake3Hash, Does.StartWith(sharedPrefix))
+        Assert.That(string secondRoot.Blake3Hash, Does.StartWith(sharedPrefix))
+        Assert.That(emptyRootBlake3Hash, Does.Not.StartWith(sharedPrefix))
 
     /// Verifies public hash reads resolve after visibility filtering when a hidden root shares the requested prefix.
     [<Test>]
