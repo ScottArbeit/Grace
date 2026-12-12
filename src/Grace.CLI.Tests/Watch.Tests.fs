@@ -4919,6 +4919,101 @@ module WatchTests =
             finally
                 Watch.resetSignalRSubscriptionRefreshForWatchTests ())
 
+    /// Verifies that resync recovery registers the branch Watch is now on when the branch identity changed without
+    /// transition completion, as when Watch's own replay reads the configuration that `grace branch switch` wrote.
+    [<Test>]
+    let ``resync recovery refreshes signalr parent after unflagged branch identity change`` () =
+        withTempRepo (fun root ->
+            let repositoryId = Guid.NewGuid()
+            let branchAId = Guid.NewGuid()
+            let branchBId = Guid.NewGuid()
+            let parentAId = Guid.NewGuid()
+            let parentBId = Guid.NewGuid()
+            let repositoryName = "unflagged-switch-resync-signalr-repo"
+
+            try
+                writeRepositoryConfiguration root repositoryId repositoryName branchAId "branch-a"
+                resetConfiguration ()
+                Current() |> ignore
+
+                Watch.setSignalRBranchSubscriptionForWatchTests branchAId parentAId
+
+                // The switch rewrites the configuration and Watch rereads it without a marker-deletion transition.
+                writeRepositoryConfiguration root repositoryId repositoryName branchBId "branch-b"
+                resetConfiguration ()
+                Current().BranchId |> should equal branchBId
+
+                Watch.signalRBranchSubscriptionRefreshNeededForTransitionForWatchTests ()
+                |> should equal false
+
+                Watch.requestGraceWatchExplicitResyncForWatchTests "test-controlled branch identity change"
+
+                let status = graceStatusTracking Array.empty<string> Array.empty<string>
+                let refreshedSubscriptions = ResizeArray<BranchId * BranchId>()
+                let rebasedStatuses = ResizeArray<DirectoryVersionId>()
+                let mutable replayRequests = 0
+
+                Watch.setCurrentBranchReferenceReplayRequestForWatchTests (fun () -> replayRequests <- replayRequests + 1)
+
+                Watch.setSignalRSubscriptionRefreshForWatchTests (fun () ->
+                    Watch.setSignalRBranchSubscriptionForWatchTests (Current().BranchId) parentBId
+                    let subscription = Watch.signalRBranchSubscriptionForWatchTests ()
+                    refreshedSubscriptions.Add(subscription.BranchId, subscription.ParentBranchId)
+                    true)
+
+                /// Reads the durable status snapshot used by scan-derived recovery.
+                let readStatus () = Task.FromResult(status)
+                /// Keeps file upload retry available without queuing new content.
+                let upload _ _ = Task.FromResult(())
+                /// Keeps the incremental status helper available without changing status.
+                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
+                /// Produces a clean scan for the switched-to branch.
+                let scanForDifferences _ = Task.FromResult(List<FileSystemDifference>())
+                /// Applies the scan-derived status boundary when differences exist.
+                let updateGraceStatusFromDifferences currentStatus _ _ = Task.FromResult(Some currentStatus)
+                /// Keeps incremental application available without changing status.
+                let applyIncremental _ _ _ = Task.FromResult(())
+                /// Writes Watch IPC after local coherence is proven.
+                let updateIpc currentStatus directoryIds = Services.updateGraceWatchInterprocessFile currentStatus directoryIds
+                /// Records the auto-rebase a trusted parent promotion starts.
+                let rebaseCurrentBranch (status: GraceStatus) = task { rebasedStatuses.Add(status.RootDirectoryId) }
+
+                (Watch.processChangedFilesWithClients
+                    readStatus
+                    readStatus
+                    upload
+                    updateGraceStatus
+                    scanForDifferences
+                    updateGraceStatusFromDifferences
+                    applyIncremental
+                    updateIpc)
+                    .GetAwaiter()
+                    .GetResult()
+
+                Watch.isGraceWatchResyncPendingForWatchTests ()
+                |> should equal false
+
+                refreshedSubscriptions.ToArray()
+                |> should equal [| branchBId, parentBId |]
+
+                replayRequests |> should equal 1
+
+                (Watch.handleSignalRAutomationEventForWatchTests readStatus rebaseCurrentBranch (promotionAppliedEnvelope parentAId (Guid.NewGuid())))
+                    .GetAwaiter()
+                    .GetResult()
+
+                rebasedStatuses.Count |> should equal 0
+
+                (Watch.handleSignalRAutomationEventForWatchTests readStatus rebaseCurrentBranch (promotionAppliedEnvelope parentBId (Guid.NewGuid())))
+                    .GetAwaiter()
+                    .GetResult()
+
+                rebasedStatuses.ToArray()
+                |> should equal [| status.RootDirectoryId |]
+            finally
+                Watch.resetCurrentBranchReferenceReplayRequestForWatchTests ()
+                Watch.resetSignalRSubscriptionRefreshForWatchTests ())
+
     /// Verifies that a missed marker-created callback cannot leave Watch serving the previous branch indefinitely.
     [<Test>]
     let ``unobserved current marker completed sidecar reloads target branch resync ipc`` () =

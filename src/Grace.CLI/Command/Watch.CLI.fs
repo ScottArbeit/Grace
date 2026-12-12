@@ -1645,6 +1645,16 @@ module Watch =
     let private signalRBranchSubscriptionRefreshNeededForTransition () =
         lock signalRRegistrationLock (fun () -> signalRRegistration.RefreshNeededAfterTransition)
 
+    /// Reports whether resync recovery owes a SignalR registration attempt: transition recovery still owes one, or the
+    /// registration belongs to a branch Watch is no longer on. Watch can reload the branch identity without transition
+    /// completion, as when its own replay reads the configuration that `grace branch switch` wrote, and that leaves the
+    /// old branch's registration and parent trust in place.
+    let private signalRRegistrationOwedAfterResync () =
+        lock signalRRegistrationLock (fun () ->
+            signalRRegistration.RefreshNeededAfterTransition
+            || (signalRRegistration.BranchId <> BranchId.Empty
+                && signalRRegistration.BranchId <> Current().BranchId))
+
     /// Reads the watched SignalR branch identity without exposing the mutable cell.
     let internal signalRBranchSubscriptionForWatchTests () = lock signalRRegistrationLock (fun () -> trustedSubscriptionOf signalRRegistration)
 
@@ -9277,7 +9287,7 @@ module Watch =
                                             if tryClearGraceWatchResyncAttemptAndMarkerCompletionConfidenceLoss resyncAttempt then
                                                 setGraceWatchPendingWorkStatusFlag false
 
-                                                if signalRBranchSubscriptionRefreshNeededForTransition () then
+                                                if signalRRegistrationOwedAfterResync () then
                                                     try
                                                         refreshSignalRSubscriptionsAndReplayAfterTransitionCompletion ()
                                                     with
@@ -9343,7 +9353,7 @@ module Watch =
                                             publishWatchIpcWithFreshPendingWorkProbe graceStatus graceStatusDirectoryIds (fun () ->
                                                 updateGraceWatchInterprocessFileClient graceStatus (Some graceStatusDirectoryIds))
 
-                                            if signalRBranchSubscriptionRefreshNeededForTransition () then
+                                            if signalRRegistrationOwedAfterResync () then
                                                 try
                                                     refreshSignalRSubscriptionsAndReplayAfterTransitionCompletion ()
                                                 with
