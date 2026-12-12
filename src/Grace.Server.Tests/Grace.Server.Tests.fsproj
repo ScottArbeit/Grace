@@ -44,6 +44,7 @@
     <Compile Include="DirectoryVersion.Server.Tests.fs" />
     <Compile Include="MissingDirectoryVersionRecovery.Server.Tests.fs" />
     <Compile Include="Cache.Server.Tests.fs" />
+    <Compile Include="CacheConnect.Diagnostics.Tests.fs" />
     <Compile Include="Diff.Server.Tests.fs" />
     <Compile Include="Reminder.Server.Tests.fs" />
     <Compile Include="Reference.Server.Tests.fs" />
@@ -83,6 +84,7 @@
     <PackageReference Include="FsCheck" Version="3.6.0" />
     <PackageReference Include="FsCheck.NUnit" Version="3.6.0" />
     <PackageReference Include="FsUnit" Version="8.0.0" />
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="11.0.0" />
     <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="11.0.1" />
     <PackageReference Include="Microsoft.AspNetCore.SignalR.Protocols.Json" Version="11.0.1" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
