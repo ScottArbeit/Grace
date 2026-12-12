@@ -247,6 +247,9 @@ module Constants =
 
     let DefaultObjectStorageContainerName = "grace-objects"
 
+    /// Start and each genuine upload progress event, including first finalization, open the same one-hour window.
+    let internal UploadSessionInactivityWindow = Duration.FromHours 1.0
+
     /// The time to wait between logical and physical deletion of an actor's state.
     ///
     /// In Release builds, this is TimeSpan.FromDays(7.0). In Debug builds, it's TimeSpan.FromSeconds(300.0).

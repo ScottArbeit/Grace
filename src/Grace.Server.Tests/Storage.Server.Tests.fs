@@ -4003,32 +4003,35 @@ module LibraryRestartScenarios =
 
             match scenario with
             | Expiry ->
-                let expiredOperationId = Guid.NewGuid()
-                let! expiredPreparation, _ = prepareUploadedContent expiredOperationId (pseudoRandomBytes 220000)
+                /// Finish an upload but defer its first submit until after restart.
+                let prepareCreate name =
+                    task {
+                        let operation = Guid.NewGuid()
+                        let! preparation, _ = prepareUploadedContent operation (pseudoRandomBytes 220000)
+                        let request = Parameters.Library.SubmitLibraryChangeParameters()
+                        request.OwnerId <- ownerId
+                        request.OrganizationId <- organizationId
+                        request.RepositoryId <- repositoryId
+                        request.OperationId <- operation
+                        request.ChangeKind <- ChangeKind.CreateFile
+                        request.ItemKind <- ItemKind.File
+                        request.UploadSessionId <- Nullable preparation.UploadSessionId
+                        request.DestinationParent <- Some parent
+                        request.DestinationName <- name
+                        request.CorrelationId <- correlationId
+                        return request
+                    }
 
-                let expiredSubmit = Parameters.Library.SubmitLibraryChangeParameters()
-                expiredSubmit.OwnerId <- ownerId
-                expiredSubmit.OrganizationId <- organizationId
-                expiredSubmit.RepositoryId <- repositoryId
-                expiredSubmit.OperationId <- expiredOperationId
-                expiredSubmit.ChangeKind <- ChangeKind.CreateFile
-                expiredSubmit.ItemKind <- ItemKind.File
-                expiredSubmit.UploadSessionId <- Nullable expiredPreparation.UploadSessionId
+                let! liveSubmit = prepareCreate "live.bin"
+                let! expiredSubmit = prepareCreate "expired.bin"
 
-                expiredSubmit.DestinationParent <- Some parent
-                expiredSubmit.DestinationName <- "expired.bin"
-                expiredSubmit.CorrelationId <- correlationId
-                let state = HostState.Value
-
-                /// Expires only persisted upload events while the server is stopped.
+                /// Age only persisted upload events while the server is stopped.
                 let offline () =
                     task {
-                        // The window is 15 minutes from when the upload finished (#1145), so moving every recorded
-                        // instant back 16 minutes puts the finish more than a window ago and keeps the events in order.
-                        let shift = NodaTime.Duration.FromMinutes(16L)
-
                         /// Rewrites the recorded upload instants without inventing an upload session.
-                        let expireUpload uploadSessionId =
+                        let ageUpload (minutes: int64) uploadSessionId =
+                            let shift = NodaTime.Duration.FromMinutes(minutes)
+
                             LibraryActorSnapshots.rewriteFrom<List<UploadSessionEvent>>
                                 state
                                 state.CosmosContainerName
@@ -4043,20 +4046,23 @@ module LibraryRestartScenarios =
                                     |> List<UploadSessionEvent>)
                                 $"UploadSession {uploadSessionId:D} preparation expiry"
 
-                        let! _ = expireUpload prepared.UploadSessionId
-                        let! _ = expireUpload expiredPreparation.UploadSessionId
+                        let! _ = ageUpload 16L liveSubmit.UploadSessionId.Value
+                        let! _ = ageUpload 61L prepared.UploadSessionId
+                        let! _ = ageUpload 61L expiredSubmit.UploadSessionId.Value
                         return ()
                     }
 
-                /// Requires stable rejection replay and the previously accepted receipt after expiry.
+                /// Submit beyond the old cutoff and replay both outcomes after expiry.
                 let verify () =
                     task {
+                        let! liveReceipt = submitAsync liveSubmit
                         let! expiredReceipt = submitAsync expiredSubmit
                         let! expiredReplay = submitAsync expiredSubmit
                         let! acceptedAfterExpiry = submitAsync submit
 
                         Assert.Multiple(
                             Action (fun () ->
+                                Assert.That(liveReceipt.Outcome, Is.EqualTo(OutcomeKind.Accepted), $"At 16 minutes got {liveReceipt.ReasonCode}.")
                                 Assert.That(expiredReceipt.Outcome, Is.EqualTo(OutcomeKind.Rejected))
                                 Assert.That(expiredReceipt.ReasonCode, Is.EqualTo(Some RejectionReason.PreparedContentExpired))
                                 Assert.That(expiredReplay, Is.EqualTo(expiredReceipt))

@@ -1525,7 +1525,7 @@ module UploadSession =
         { decision with Events = events; Session = applyEvents events session }
 
     /// How long an open upload session may go without genuine progress before it may expire (#1276).
-    let internal inactivityWindow = Duration.FromHours 1.0
+    let internal inactivityWindow = UploadSessionInactivityWindow
 
     /// When an upload session's inactivity window closes: one hour after the latest genuine progress its recorded
     /// events show. Genuine progress is the Start, the first confirmation of each ContentBlock address, a claim that
