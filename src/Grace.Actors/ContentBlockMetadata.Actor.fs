@@ -57,7 +57,7 @@ module ContentBlockMetadata =
         events
         |> Seq.exists (fun metadataEvent -> eventOperationId metadataEvent = operationId)
 
-    /// Finds the persisted event for an operation so delta retries can verify their exact payload.
+    /// Finds the persisted event so delta retries and completion releases can check what actually committed.
     let private tryFindAppliedOperation (events: seq<ContentBlockMetadataEvent>) operationId =
         events
         |> Seq.tryFind (fun metadataEvent -> eventOperationId metadataEvent = operationId)
@@ -788,6 +788,31 @@ module ContentBlockMetadata =
         else
             Ok [ { Event = ContentBlockMetadataEventType.UploadHoldReleased(repositoryId, uploadSessionId); Metadata = eventMetadata } ]
 
+    /// Match the UploadSession finalize operation on this grain, even if later merges have changed the metadata.
+    /// A replayed operation ID alone does not prove that a physical range merge committed.
+    let private hasCompletionMerge
+        actorKey
+        events
+        (current: ContentBlockMetadataDto)
+        (repositoryId: RepositoryId)
+        (uploadSessionId: UploadSessionId)
+        finalizeOperationId
+        =
+        match current.Metadata with
+        | Some block when
+            not (String.IsNullOrWhiteSpace finalizeOperationId)
+            && ContentBlockMetadataActorKey.Create block.StoragePoolId block.ContentBlockAddress = actorKey
+            ->
+            let operationId =
+                $"{finalizeOperationId}:repository:{repositoryId:N}:upload-session:{uploadSessionId:N}:content-block-metadata:{block.ContentBlockAddress}"
+
+            match tryFindAppliedOperation events operationId with
+            | Some { Event = ContentBlockMetadataEventType.PhysicalRangesMerged (_, merged) } ->
+                merged.StoragePoolId = block.StoragePoolId
+                && merged.ContentBlockAddress = block.ContentBlockAddress
+            | _ -> false
+        | _ -> false
+
     /// Implements the Orleans grain for content block metadata actor.
     /// Keyed by the StoragePoolId and ContentBlockAddress composite key. Preserve whole-record MetadataVersion concurrency
     /// and exact range presence semantics; do not introduce per-chunk actor or grain state.
@@ -1008,4 +1033,15 @@ module ContentBlockMetadata =
                 this.RecordUploadHold
                     "ReleaseUploadHold"
                     (fun current -> decideReleaseUploadHold current repositoryId uploadSessionId eventMetadata)
+                    eventMetadata
+
+            member this.ReleaseCompletedUploadHold repositoryId uploadSessionId finalizeOperationId eventMetadata =
+                // Read the event list inside the decision, after any reload required by an uncertain write.
+                this.RecordUploadHold
+                    "ReleaseCompletedUploadHold"
+                    (fun current ->
+                        if hasCompletionMerge (this.GetPrimaryKeyString()) state.State current repositoryId uploadSessionId finalizeOperationId then
+                            decideReleaseUploadHold current repositoryId uploadSessionId eventMetadata
+                        else
+                            Error(graceError eventMetadata.CorrelationId "The finalized upload's metadata merge has not been recorded for this block."))
                     eventMetadata

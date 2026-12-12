@@ -1850,6 +1850,79 @@ module UploadSession =
                 | None -> return Ok(mergedMetadata.ToArray())
             }
 
+        /// Recover upload holds from a reactivated session before its intents and confirmations are compacted.
+        /// Kept off the grain interface and cleanup paths until confirmation acquires holds in the session turn.
+        member internal this.RecoverFinalizedUploadHolds(metadata: EventMetadata) =
+            task {
+                let session = uploadSessionDto
+                // LastOperationId can already name the cleanup reminder. Only Finalized identifies the original merge.
+                let completion =
+                    state.State
+                    |> Seq.tryPick (fun recorded ->
+                        match recorded.Event with
+                        | UploadSessionEventType.Finalized (operationId, manifest) -> Some(operationId, manifest)
+                        | _ -> None)
+
+                match completion, session.FinalizedManifest with
+                | Some (operationId, manifest), Some retained when retained.ManifestAddress = manifest.ManifestAddress ->
+                    let addresses = manifestBlockAddresses manifest
+
+                    let included, excluded =
+                        session.BlockUploadIntents
+                        |> Array.map (fun intent -> intent.ContentBlockAddress)
+                        |> Array.distinct
+                        |> Array.partition addresses.Contains
+
+                    /// Route each release back to the block in the session's recorded storage pool.
+                    let block address =
+                        let key = ContentBlockMetadataActorKey.Create session.StoragePoolId address
+                        orleansClient.CreateActorProxyWithCorrelationId<IContentBlockMetadataActor>(key, metadata.CorrelationId)
+
+                    // A failed manifest merge must not strand an unrelated upload.
+                    let mutable result = Ok()
+
+                    for address in excluded do
+                        if Result.isOk result then
+                            let! released = (block address).ReleaseUploadHold session.RepositoryId session.UploadSessionId metadata
+                            result <- released
+
+                    let uploads =
+                        createContentBlockMetadataMergeCommandsForFinalizedUploads session.StoragePoolId operationId session manifest
+                        |> Array.choose (function
+                            | ContentBlockMetadataCommand.MergePhysicalRanges merge -> Some(merge.ContentBlockAddress, merge)
+                            | _ -> None)
+                        |> dict
+
+                    for address in included do
+                        if Result.isOk result then
+                            let actor = block address
+                            /// A committed merge with a lost reply needs only the guarded release, even on replay.
+                            let release () = actor.ReleaseCompletedUploadHold session.RepositoryId session.UploadSessionId operationId metadata
+                            let! released = release ()
+
+                            match released, uploads.TryGetValue address with
+                            | Error _, (true, merge) ->
+                                let! current = actor.Get metadata.CorrelationId
+
+                                let repair =
+                                    merge
+                                    |> rebaseUploadedMergeOnCurrentMetadata current
+                                    |> withFinalizeMergePrecondition
+
+                                let! merged = this.MergePrevalidatedContentBlockMetadata [| actor, repair |] metadata
+
+                                match merged with
+                                | Error error -> result <- Error error
+                                | Ok _ ->
+                                    // An idempotent answer alone does not prove the exact merge was persisted.
+                                    let! verified = release ()
+                                    result <- verified
+                            | _ -> result <- released
+
+                    return result
+                | _ -> return Error(graceError metadata.CorrelationId "Upload hold recovery requires the retained finalized manifest.")
+            }
+
         /// Coordinates merge finalized content block metadata logic for the UploadSession actor.
         member private this.MergeFinalizedContentBlockMetadata decision (finalize: FinalizeManifest) (metadata: EventMetadata) =
             task {
