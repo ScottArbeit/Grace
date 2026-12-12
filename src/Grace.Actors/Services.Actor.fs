@@ -1433,8 +1433,9 @@ module Services =
                 // We don't have a BranchId or BranchName, so we can't resolve the BranchId.
                 return None
             else
-                // We have no BranchId, but we do have a BranchName.
-                // Check if we have an active BranchName actor with a cached result.
+                // Hold the same gate as physical deletion through the storage read and both cache writes.
+                use! held = nameLookupGate.AcquireAsync [ branchNameKey (string repositoryId) branchName ]
+
                 match memoryCache.GetBranchNameEntry(repositoryId, branchName) with
                 | Some branchGuid ->
                     // We have a cached result.

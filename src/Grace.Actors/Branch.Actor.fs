@@ -667,6 +667,38 @@ module Branch =
         /// Requests deactivation without exposing the inherited protected call to a task state machine.
         member private this.DeactivateActorOnIdle() = this.DeactivateOnIdle()
 
+        /// Release the stored and current names before erasing the history needed to retry a failed clear.
+        member private this.EraseBranch correlationId =
+            let repositoryId, branchId = branchDto.RepositoryId, branchDto.BranchId
+
+            let createdName =
+                state.State
+                |> Seq.tryPick (fun e ->
+                    match e.Event with
+                    | Created (_, name, _, _, _, _, _, _) -> Some name
+                    | _ -> None)
+
+            releaseNamesThenErase
+                nameLookupGate
+                (namesReleasedByPhysicalDeletion createdName branchDto.BranchName)
+                (branchNameKey (string repositoryId))
+                (fun name ->
+                    task {
+                        if memoryCache.GetBranchNameEntry(repositoryId, name) = Some branchId then
+                            memoryCache.RemoveBranchNameEntry(repositoryId, name)
+
+                        let actor = BranchName.CreateActorProxy repositoryId name correlationId
+                        do! actor.ClearBranchId branchId correlationId
+                    })
+                (fun () ->
+                    task {
+                        // A lost clear reply must not leave a cached ID after storage is gone.
+                        memoryCache.RemoveBranchIdEntry branchId
+                        memoryCache.RemoveDeletedBranchIdEntry branchId
+                        do! state.ClearStateAsync()
+                        this.DeactivateActorOnIdle()
+                    })
+
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
 
@@ -717,7 +749,9 @@ module Branch =
                     | Rebased referenceId -> applyReferenceIdMetadata branchEvent.Metadata.Properties referenceId
                     | _ -> ()
 
-                    if shouldPersistAndPublishBranchEvent branchEvent.Event then
+                    // Physical deletion already cleared storage. Publish the event without recreating the record.
+                    if branchEvent.Event <> PhysicalDeleted
+                       && shouldPersistAndPublishBranchEvent branchEvent.Event then
                         match! persistBranchEventWithDurableRecovery state branchEvent with
                         | Persisted -> ()
                         | FailedRecovered writeError ->
@@ -786,8 +820,7 @@ module Branch =
                     | ReminderTypes.PhysicalDeletion, ReminderState.BranchPhysicalDeletion physicalDeletionReminderState ->
                         this.correlationId <- physicalDeletionReminderState.CorrelationId
 
-                        // Delete saved state for this actor.
-                        do! state.ClearStateAsync()
+                        do! this.EraseBranch this.correlationId
 
                         log.LogInformation(
                             "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for branch; RepositoryId: {repositoryId}; BranchId: {branchId}; BranchName: {branchName}; ParentBranchId: {parentBranchId}; deleteReason: {deleteReason}.",
@@ -801,7 +834,6 @@ module Branch =
                             physicalDeletionReminderState.DeleteReason
                         )
 
-                        this.DeactivateActorOnIdle()
                         return Ok()
                     | reminderType, state ->
                         return
@@ -1518,9 +1550,7 @@ module Branch =
 
                                             return Ok(LogicalDeleted(force, deleteReason, reassignChildBranches, newParentBranchId))
                                     | DeletePhysical ->
-                                        // Delete the state from storage, and deactivate the actor.
-                                        do! state.ClearStateAsync()
-                                        this.DeactivateActorOnIdle()
+                                        do! this.EraseBranch metadata.CorrelationId
                                         return Ok PhysicalDeleted
                                     | Undelete -> return Ok Undeleted
                                 }

@@ -154,6 +154,9 @@ module Interfaces =
         /// Sets the BranchId that matches the BranchName.
         abstract member SetBranchId: branchId: BranchId -> correlationId: CorrelationId -> Task
 
+        /// Drops only the mapping owned by the Branch being physically erased.
+        abstract member ClearBranchId: branchId: BranchId -> correlationId: CorrelationId -> Task
+
     /// Defines the operations for the Diff actor.
     [<Interface>]
     type IDiffActor =
