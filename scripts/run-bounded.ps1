@@ -11,6 +11,8 @@ environment variable's value.
 
 - What it started: the program (dotnet.exe, pwsh.exe, or powershell.exe; otherwise "<program not shown>"), the
   argument count, the process ID, and the time limit.
+- For the DebugLocal example below, the requested profile, expected resources, and optional cache. These fixed
+  names describe the request only. The runner cannot verify resource startup or cleanup.
 - One fixed status line for each child line on the allow-list:
   - startup: the Grace pub-sub provider and authentication mode, that a Cosmos DB database and container are in use,
     listening addresses on a loopback or any-address host (scheme, host, and port), and "Application started.";
@@ -18,8 +20,8 @@ environment variable's value.
     prefix is FS, CS, MSB, NU, NETSDK, or BC;
   - tests: that a test failed, assembly outcome counts, and totals;
   - unhandled exceptions: the exception's type when it is a common System exception.
-  A child value that isn't on its list is replaced by fixed text such as "<not shown>"; test, resource, file, and
-  assembly names are never printed. At most 200 such lines are printed.
+  A child value that isn't on its list is replaced by fixed text such as "<not shown>". The runner never copies
+  test, resource, file, or assembly names from child output. At most 200 such lines are printed.
 - How many lines it held back from each stream, and how many were longer than 400 characters.
 - The teardown result and the exit code.
 
@@ -73,7 +75,24 @@ function Write-StdErr([string]$Text) { [Console]::Error.WriteLine($Text) }
 
 #region Fixed status projection of allowed lines
 
-# Every name the runner prints comes from these lists, never from child output. A child line can only select a name;
+# Recognize only the documented argument order. Extra options or application arguments can change the request.
+function Write-RequestedProfile([string]$Program, [string[]]$Command) {
+    if ($Program -ne 'dotnet.exe' -or $Command.Count -ne 6 -or
+        -not $Command[1].Equals('run') -or -not $Command[2].Equals('--project') -or
+        -not $Command[4].Equals('--launch-profile') -or -not $Command[5].Equals('DebugLocal')) { return }
+
+    $project = $Command[3].Replace('\', '/')
+    if ($project.StartsWith('./', [StringComparison]::Ordinal)) { $project = $project.Substring(2) }
+    if (-not $project.Equals('src/Grace.Aspire.AppHost') -and
+        -not $project.Equals('src/Grace.Aspire.AppHost/Grace.Aspire.AppHost.csproj')) { return }
+
+    Write-StdOut 'Requested profile: DebugLocal'
+    Write-StdOut 'Expected resources: grace-server, redis, azurite, cosmos'
+    Write-StdOut 'Optional resource: grace-cache'
+    Write-StdOut 'Resource startup and cleanup are unverified.'
+}
+
+# Every name in child status lines comes from these lists, never from child output. A child line can only select a name;
 # a value that isn't on its list is replaced by fixed text. Counts, ports, and compiler error numbers are printed as
 # the digits they matched.
 $TrustedNames = @{
@@ -640,6 +659,7 @@ try {
     $program = Get-TrustedOrText ([IO.Path]::GetFileName($resolved.Source)) "Program" "<program not shown>"
     $limit = if ($options.TimeoutSeconds -gt 0) { "{0}s" -f $options.TimeoutSeconds } else { "none" }
     Write-StdOut ("Started: {0} with {1} argument(s); process {2}; time limit {3}." -f $program, ($command.Count - 1), $process.Id, $limit)
+    Write-RequestedProfile $program $command
 
     while (-not $process.HasExited) {
         if ($options.TimeoutSeconds -gt 0 -and ([DateTime]::UtcNow - $startedAt).TotalSeconds -ge $options.TimeoutSeconds) {
