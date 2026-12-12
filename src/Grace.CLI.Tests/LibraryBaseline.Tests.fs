@@ -538,7 +538,7 @@ module LibraryBaselineTests =
                 |> Array.filter (fun op -> op.EchoPending)
                 |> Array.map (fun op -> Path.Combine(fixture.Configuration.RootDirectory, op.TargetPath.Replace('/', Path.DirectorySeparatorChar)))
 
-            do! LibrarySynchronization.classifyWatchObservations fixture.Configuration paths CancellationToken.None
+            do! LibrarySynchronization.classifyWatchObservations ignore fixture.Configuration paths CancellationToken.None
 
             Assert.That(
                 operations fixture

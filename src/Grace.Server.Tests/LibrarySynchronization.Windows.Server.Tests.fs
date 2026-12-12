@@ -2210,7 +2210,7 @@ module LibrarySynchronizationWindowsServerTests =
             configuration.RepositoryId <- repositoryId
             let operationsBeforeCapture = Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
             let uploadsBeforeCapture = proxy.ManifestUploadCount
-            do! Grace.CLI.Command.LibrarySynchronization.classifyWatchObservations configuration [| renamed |] CancellationToken.None
+            do! Grace.CLI.Command.LibrarySynchronization.classifyWatchObservations ignore configuration [| renamed |] CancellationToken.None
 
             let scope =
                 Grace.CLI.Command.WorkingDirectoryUpdateCoordination.Scope.create repositoryId copyB

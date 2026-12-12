@@ -419,8 +419,8 @@ module internal LibrarySynchronization =
             return value result
         }
 
-    /// Classifies actual Watch observations against terminal publication evidence under shared exclusion.
-    let classifyWatchObservations (configuration: GraceConfiguration) (paths: string array) cancellationToken =
+    /// Classifies Watch observations under the root lease. A locked path stays queued with its echo untouched.
+    let classifyWatchObservations retry (configuration: GraceConfiguration) (paths: string array) cancellationToken =
         task {
             let scope =
                 WorkingDirectoryUpdateCoordination.Scope.create configuration.RepositoryId configuration.RootDirectory
@@ -440,8 +440,13 @@ module internal LibrarySynchronization =
 
                     if current.Catalog.Libraries
                        |> Array.exists (fun root -> relative.StartsWith(root + "/", StringComparison.OrdinalIgnoreCase)) then
-                        consumeEcho configuration.GraceStatusFile configuration.RepositoryId relative (LibraryFilesystem.fingerprint path)
-                        |> ignore
+                        try
+                            let observed = LibraryFilesystem.watchFingerprint path
+
+                            consumeEcho configuration.GraceStatusFile configuration.RepositoryId relative observed
+                            |> ignore
+                        with
+                        | LibraryFilesystem.CaptureSourceLocked -> retry path
 
                 pruneClassified configuration.GraceStatusFile configuration.RepositoryId 128
         }

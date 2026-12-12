@@ -91,6 +91,60 @@ module LibraryWatchTests =
             Log = calls.Logs.Add
         }
 
+    /// Watch must reach capture on the same tick even when one observed file can't be read.
+    [<Test>]
+    let ``a locked observation lets Watch capture other edits on the same tick`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, startup = workingCopy "enabled"
+            configuration.ObjectDirectory <- Path.Combine(configuration.RootDirectory, ".grace", "objects")
+            let library = Directory.CreateDirectory(Path.Combine(configuration.RootDirectory, "Library"))
+            let path = Path.Combine(library.FullName, "a.txt")
+            let other = Path.Combine(library.FullName, "b.txt")
+            File.WriteAllText(path, "locked edit")
+            File.WriteAllText(other, "readable edit")
+            let calls = Calls()
+            let now = DateTime.UtcNow
+            let observations = Collections.Concurrent.ConcurrentDictionary<string, unit>(StringComparer.OrdinalIgnoreCase)
+            observations[path] <- ()
+            observations[other] <- ()
+
+            /// Drain the actual Watch queue before each sync.
+            let classify () = Watch.classifyLibraryObservations configuration observations CancellationToken.None :> Task
+
+            /// Use the normal scan and SQLite insert without submitting to a server.
+            let capture () =
+                LibrarySynchronization.captureSaved configuration
+                |> ignore
+
+                Task.CompletedTask
+
+            let tickPorts = { ports configuration (fun () -> now) calls (fun () -> Task.FromResult startup) capture with Classify = classify }
+
+            /// Hold the clock still so only a queued observation can trigger the second run.
+            let tick state = LibraryWatch.tick tickPorts CancellationToken.None (observations.Count > 0) false state
+
+            /// Read the actual saved paths from the copy's database.
+            let saves () =
+                readOperations configuration.GraceStatusFile configuration.RepositoryId
+                |> Array.map (fun op -> op.SourcePath)
+
+            use held = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+            let failure = Assert.Throws<IOException>(Action(fun () -> File.ReadAllBytes(path) |> ignore))
+            Assert.That(failure.HResult, Is.EqualTo(0x80070020))
+            let! first = tick (LibraryWatch.initialState now startup)
+            Assert.That(saves (), Is.EqualTo<string array>([| "Library/b.txt" |]), String.concat " " calls.Logs)
+            Assert.That(first.SyncFailures, Is.Zero)
+            Assert.That(observations.Keys, Is.EquivalentTo([| path |]))
+            held.Dispose()
+            let! second = tick first
+            Assert.That(second.SyncFailures, Is.Zero)
+            Assert.That(observations, Is.Empty)
+            Assert.That(saves (), Is.EquivalentTo([| "Library/a.txt"; "Library/b.txt" |]))
+        }
+
     /// Retries start at five seconds, double after each failure, and stop growing at five minutes.
     [<Test>]
     let ``retry delay doubles from five seconds and caps at five minutes`` () =

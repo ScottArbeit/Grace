@@ -265,6 +265,65 @@ module LibraryLocalStateTests =
             Assert.That(File.ReadAllBytes(LibraryFilesystem.objectPath configuration recovered.SourceObject.Value), Is.EqualTo<byte array>(edit))
         }
 
+    /// A byte-range lock after identification permits the open but stops a later read during staging.
+    [<Test>]
+    let ``a lock during the source copy leaves no partial object and permits retry`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let relative = "Library/item.bin"
+            let path = Path.Combine(configuration.RootDirectory, relative)
+            let bytes = Array.init 196609 (fun index -> byte (index % 251))
+            File.WriteAllBytes(path, bytes)
+            let identity = LibraryFilesystem.stableIdentity path
+
+            do
+                use held = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read)
+                held.Lock(131072L, 1L)
+                use probe = File.OpenRead(path)
+                Assert.That(probe.ReadByte(), Is.EqualTo(0))
+                probe.Position <- 131072L
+                let failure = Assert.Throws<IOException>(Action(fun () -> probe.ReadByte() |> ignore))
+                Assert.That(failure.HResult, Is.EqualTo(0x80070021))
+
+                try
+                    LibraryFilesystem.captureObject configuration relative identity
+                    |> ignore
+
+                    Assert.Fail("The locked source was published.")
+                with
+                | LibraryFilesystem.CaptureSourceLocked -> ()
+
+                Assert.That(Directory.GetFiles(configuration.ObjectDirectory, "*", SearchOption.AllDirectories), Is.Empty)
+
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+
+            let operation =
+                readOperations configuration.GraceStatusFile configuration.RepositoryId
+                |> Array.filter (fun op -> not op.Terminal)
+                |> Array.exactlyOne
+
+            Assert.That(File.ReadAllBytes(LibraryFilesystem.objectPath configuration operation.SourceObject.Value), Is.EqualTo<byte array>(bytes))
+        }
+
+    /// The same byte-range violation on the destination is a storage error, never a deferred working file.
+    [<Test>]
+    let ``a locked staging write still fails the copy`` () =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows filesystem contract.")
+
+        let root, _ = location ()
+        let path = Path.Combine(root, "staging.tmp")
+        use held = File.Open(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite)
+        held.Lock(0L, 1L)
+        use destination = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, 1)
+        use source = new MemoryStream(sampleBytes)
+        let failure = Assert.Throws<IOException>(Action(fun () -> LibraryFilesystem.copyCaptureSource source destination))
+        Assert.That(failure.HResult, Is.EqualTo(0x80070021))
+        Assert.That(destination.Length, Is.Zero)
+
     /// A sharing violation while verifying an existing object must still fail capture.
     [<Test>]
     let ``capture propagates a locked saved object`` () =
@@ -308,6 +367,7 @@ module LibraryLocalStateTests =
 
             do!
                 LibrarySynchronization.classifyWatchObservations
+                    ignore
                     configuration
                     [|
                         Path.Combine(configuration.RootDirectory, "Library", "item.bin")
@@ -501,7 +561,7 @@ module LibraryLocalStateTests =
                     File.Copy(source, destination)
                 }
 
-            do! LibrarySynchronization.classifyWatchObservations configuration [| destination |] Threading.CancellationToken.None
+            do! LibrarySynchronization.classifyWatchObservations ignore configuration [| destination |] Threading.CancellationToken.None
             Assert.That(LibrarySynchronization.captureSaved configuration, Is.False)
 
             Assert.That(
@@ -1431,7 +1491,7 @@ module LibraryLocalStateTests =
                     let fingerprint = Some $"{content.Blake3Hash}:{content.Sha256Hash}:{content.Size}"
 
                     if OperatingSystem.IsWindows() then
-                        do! LibrarySynchronization.classifyWatchObservations configuration [| target |] Threading.CancellationToken.None
+                        do! LibrarySynchronization.classifyWatchObservations ignore configuration [| target |] Threading.CancellationToken.None
 
                         Assert.That(
                             (readOperations db initial.RepositoryId

@@ -273,6 +273,21 @@ module internal LibraryFilesystem =
             stream.Dispose()
             reraise ()
 
+    /// A range lock can interrupt a read after the source opened. Keep writes outside the source lock handler.
+    let copyCaptureSource (source: Stream) (staged: Stream) =
+        let buffer = Buffers.ArrayPool<byte>.Shared.Rent (65536)
+
+        try
+            /// Only the working file's read can defer capture.
+            let read = readCaptureSource (fun (stream: Stream) -> stream.Read(buffer, 0, 65536))
+            let mutable count = read source
+
+            while count > 0 do
+                staged.Write(buffer, 0, count)
+                count <- read source
+        finally
+            Buffers.ArrayPool<byte>.Shared.Return (buffer)
+
     /// Publishes a complete verified snapshot before its caller can commit a saved operation.
     let captureObjectWith afterPublication (configuration: GraceConfiguration) relative expected =
         let sourcePath = Path.Combine(configuration.RootDirectory, relative)
@@ -288,7 +303,7 @@ module internal LibraryFilesystem =
 
             do
                 use staged = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, FileOptions.WriteThrough)
-                source.CopyTo(staged, 65536)
+                copyCaptureSource source staged
                 staged.Flush(true)
 
             let captured = stableIdentity temporary
@@ -337,6 +352,9 @@ module internal LibraryFilesystem =
             Some "directory"
         else
             None
+
+    /// Watch can defer a locked observation. Incoming changes still require the ordinary fingerprint check.
+    let watchFingerprint path = readCaptureSource fingerprint path
 
     /// Names the test-only variable whose text the CLI writes to a Library path just after sync's last check of that path
     /// and just before it displaces it, once per process, and only while GRACE_TESTING is "1". It lets a hosted test
