@@ -3696,3 +3696,140 @@ type BranchServer() =
                 Is.True
             )
         }
+
+    /// Verifies that each Branch setting command changes the setting that /branch/get then returns.
+    [<Test>]
+    member _.BranchSettingCommandsChangeTheSettingsBranchGetReturns() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! mainBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId mainBranch $"BranchSettings{Guid.NewGuid():N}"
+            let branchId = $"{branch.BranchId}"
+
+            let postOkAsync (route: string) (parameters: obj) =
+                task {
+                    let! response = Client.PostAsync(route, createJsonContent parameters)
+                    let! body = response.Content.ReadAsStringAsync()
+                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), $"{route}: {body}")
+                }
+
+            let featureRoutes: (string * (Branch.BranchDto -> bool)) list =
+                [
+                    "/branch/enableAutoRebase", (fun dto -> dto.AutoRebaseEnabled)
+                    "/branch/enableCheckpoint", (fun dto -> dto.CheckpointEnabled)
+                    "/branch/enableExternal", (fun dto -> dto.ExternalEnabled)
+                    "/branch/enableTag", (fun dto -> dto.TagEnabled)
+                ]
+
+            for route, readSetting in featureRoutes do
+                let! before = BranchServerTestHelpers.getBranchAsync repositoryId branchId
+                let target = not (readSetting before)
+                let parameters = Parameters.Branch.EnableFeatureParameters()
+                parameters.OwnerId <- ownerId
+                parameters.OrganizationId <- organizationId
+                parameters.RepositoryId <- repositoryId
+                parameters.BranchId <- branchId
+                parameters.Enabled <- target
+                parameters.CorrelationId <- generateCorrelationId ()
+
+                do! postOkAsync route parameters
+                let! after = BranchServerTestHelpers.getBranchAsync repositoryId branchId
+                Assert.That(readSetting after, Is.EqualTo(target), $"{route} sets the setting to {target}.")
+
+            // The route takes the case name, as the CLI sends it; BranchPromotionMode.ToString() returns its full name.
+            for promotionModeName, promotionMode in
+                [
+                    nameof BranchPromotionMode.GroupOnly, BranchPromotionMode.GroupOnly
+                    nameof BranchPromotionMode.Hybrid, BranchPromotionMode.Hybrid
+                ] do
+                let parameters = Parameters.Branch.SetPromotionModeParameters()
+                parameters.OwnerId <- ownerId
+                parameters.OrganizationId <- organizationId
+                parameters.RepositoryId <- repositoryId
+                parameters.BranchId <- branchId
+                parameters.PromotionMode <- promotionModeName
+                parameters.CorrelationId <- generateCorrelationId ()
+
+                do! postOkAsync "/branch/setPromotionMode" parameters
+                let! after = BranchServerTestHelpers.getBranchAsync repositoryId branchId
+                Assert.That(after.PromotionMode, Is.EqualTo(promotionMode))
+        }
+
+    /// Verifies that a Branch moved to a new parent records that parent and can rebase on the new parent's promotion.
+    [<Test>]
+    member _.UpdateParentBranchRecordsTheNewParentAndRebaseUsesItsPromotion() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! mainBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId mainBranch $"ParentChangeChild{Guid.NewGuid():N}"
+            let! newParent = BranchServerTestHelpers.createBranchAsync repositoryId mainBranch $"ParentChangeParent{Guid.NewGuid():N}"
+
+            // The new parent is fully set up, with promotions enabled and a promotion to rebase on, before any command
+            // asks whether it allows promotions.
+            let! newParentWithSave, _, _ =
+                BranchServerTestHelpers.createAnnotatableReferenceWithContentAsync
+                    repositoryId
+                    newParent
+                    $"parent-change/{Guid.NewGuid():N}/file.txt"
+                    "parent change"
+
+            let! newParent = BranchServerTestHelpers.promoteLatestSaveAsync repositoryId newParentWithSave
+            Assert.That(newParent.PromotionEnabled, Is.True)
+            Assert.That(newParent.LatestPromotion.ReferenceId, Is.Not.EqualTo(ReferenceId.Empty))
+            Assert.That(branch.ParentBranchId, Is.EqualTo(mainBranch.BranchId))
+
+            let parameters = Parameters.Branch.UpdateParentBranchParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organizationId
+            parameters.RepositoryId <- repositoryId
+            parameters.BranchId <- $"{branch.BranchId}"
+            parameters.NewParentBranchId <- $"{newParent.BranchId}"
+            parameters.CorrelationId <- generateCorrelationId ()
+
+            let! response = Client.PostAsync("/branch/updateParentBranch", createJsonContent parameters)
+            let! body = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+
+            let! moved = BranchServerTestHelpers.getBranchAsync repositoryId $"{branch.BranchId}"
+            Assert.That(moved.ParentBranchId, Is.EqualTo(newParent.BranchId))
+
+            let! rebased = BranchServerTestHelpers.rebaseBranchAsync repositoryId moved newParent.LatestPromotion.ReferenceId
+            Assert.That(rebased.ParentBranchId, Is.EqualTo(newParent.BranchId))
+            Assert.That(rebased.BasedOn.ReferenceId, Is.EqualTo(newParent.LatestPromotion.ReferenceId))
+        }
+
+    /// Verifies that deleting a Branch records the deletion that /branch/get returns when deleted Branches are included.
+    [<Test>]
+    member _.DeleteMarksTheBranchDeleted() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! mainBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId mainBranch $"DeleteBranch{Guid.NewGuid():N}"
+            Assert.That(branch.DeletedAt, Is.EqualTo(None))
+
+            let parameters = Parameters.Branch.DeleteBranchParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organizationId
+            parameters.RepositoryId <- repositoryId
+            parameters.BranchId <- $"{branch.BranchId}"
+            parameters.DeleteReason <- "Branch delete route test"
+            parameters.CorrelationId <- generateCorrelationId ()
+
+            let! response = Client.PostAsync("/branch/delete", createJsonContent parameters)
+            let! body = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+
+            let getParameters = BranchServerTestHelpers.getBranchParameters repositoryId $"{branch.BranchId}"
+            getParameters.IncludeDeleted <- true
+            let! getResponse = Client.PostAsync("/branch/get", createJsonContent getParameters)
+            let! getBody = getResponse.Content.ReadAsStringAsync()
+            Assert.That(getResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), getBody)
+
+            let deleted =
+                (deserialize<GraceReturnValue<Branch.BranchDto>> getBody)
+                    .ReturnValue
+
+            Assert.That(deleted.BranchId, Is.EqualTo(branch.BranchId))
+            Assert.That(deleted.DeletedAt.IsSome, Is.True)
+            Assert.That(deleted.DeleteReason, Is.EqualTo("Branch delete route test"))
+        }
