@@ -309,6 +309,38 @@ type Repository() =
             assertNameAlreadyExists status responseText
         }
 
+    /// Verifies the administrator who created a repository finds it by name, and a mistyped name gets the shared
+    /// not-found answer (#1117).
+    [<Test>]
+    member _.AMistypedRepositoryNameIsNotFound() =
+        task {
+            let! organization = createOrganizationAsync ()
+            let! repositoryId = createNamedRepositoryAsync organization "myrepo"
+
+            let getByNameAsync (repositoryName: string) =
+                task {
+                    let parameters = Parameters.Repository.GetRepositoryParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- organization
+                    parameters.RepositoryName <- repositoryName
+                    parameters.CorrelationId <- generateCorrelationId ()
+
+                    let! response = Client.PostAsync("/repository/get", createJsonContent parameters)
+                    let! responseText = response.Content.ReadAsStringAsync()
+                    return response.StatusCode, responseText
+                }
+
+            let! status, responseText = getByNameAsync "myrepo"
+            Assert.That(status, Is.EqualTo(HttpStatusCode.OK), responseText)
+            let found = deserialize<GraceReturnValue<Repository.RepositoryDto>> responseText
+            Assert.That($"{found.ReturnValue.RepositoryId}", Is.EqualTo(repositoryId), responseText)
+
+            let! status, responseText = getByNameAsync "myrpeo"
+            Assert.That(status, Is.EqualTo(HttpStatusCode.NotFound), responseText)
+            let error = deserialize<GraceError> responseText
+            Assert.That(error.Error, Is.EqualTo(Grace.Server.Security.EntityNotFound.Message), responseText)
+        }
+
     /// Verifies hosted repository creation initializes the actor-keyed empty Library catalog exposed by the remote contract.
     [<Test>]
     member _.CreateInitializesMatchingEmptyLibraryCatalog() =
