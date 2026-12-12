@@ -18,6 +18,10 @@
 Set-StrictMode -Version Latest
 
 $script:ContainerPrefixes = @('cosmosdb-emulator', 'azurite', 'redis')
+# Windows ARM64 uses a private LocalDB instance, which the AppHost owns directly.
+if (-not ($IsWindows -and [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64')) {
+  $script:ContainerPrefixes += 'operations-sql'
+}
 $script:ServiceBusSubscription = 'grace-server'
 $script:MarkerName = '--grace-isolated-run-id'
 $script:ServiceBusProject = Join-Path $PSScriptRoot 'DebugLocalServiceBus/DebugLocalServiceBus.fsproj'

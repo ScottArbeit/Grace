@@ -132,8 +132,20 @@ type AppHostImageTests() =
 
                 use! builder = DistributedApplicationTestingBuilder.CreateAsync<Projects.Grace_Aspire_AppHost>()
 
+                // Validate runs on x64 Linux. Resolve the same container model here even on a LocalDB host.
+                let resources =
+                    if LocalOperationsDatabase.UseLocalDb then
+                        let sql = Aspire.Hosting.DistributedApplication.CreateBuilder([||])
+
+                        Program.AddOperationsDatabase(sql, runId)
+                        |> ignore
+
+                        Seq.append builder.Resources sql.Resources
+                    else
+                        builder.Resources :> seq<_>
+
                 return
-                    builder.Resources
+                    resources
                     |> Seq.choose (fun resource ->
                         resource.Annotations.OfType<ContainerImageAnnotation>()
                         |> Seq.tryLast
@@ -195,6 +207,111 @@ type AppHostImageTests() =
             )
 
             Assert.That(validatePrePulledImages (), Is.EquivalentTo(images |> Map.values |> Set.ofSeq))
+        }
+
+/// Exercises the connection Grace.Server receives, starting only this run's private SQL database.
+[<TestFixture; NonParallelizable>]
+type AppHostOperationsTests() =
+    /// Resubmitting a committed batch on a fresh writer must leave one copy per repository.
+    [<Test>]
+    member _.RetriedSweepUsesOnlyTheRunsOperationsDatabase() =
+        task {
+            let runId = $"sql-{Guid.NewGuid():N}"
+
+            let profile =
+                [
+                    "GRACE_TESTING", "1"
+                    "GRACE_TEST_RUN_ID", runId
+                    "GRACE_TEST_FIXED_PORTS", null
+                    "ASPIRE_RESOURCE_MODE", "Local"
+                ]
+
+            let originals =
+                profile
+                |> List.map (fun (name, _) -> name, Environment.GetEnvironmentVariable name)
+
+            try
+                profile
+                |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
+
+                use! builder = DistributedApplicationTestingBuilder.CreateAsync<Projects.Grace_Aspire_AppHost>()
+
+                let server =
+                    builder.Resources
+                    |> Seq.find (fun r -> r.Name = "grace-server")
+
+                use timeout = new CancellationTokenSource(TimeSpan.FromMinutes 4.0)
+                let ct = timeout.Token
+                let variables = System.Collections.Generic.Dictionary<string, obj>()
+                let context = EnvironmentCallbackContext(builder.ExecutionContext, server, variables, ct)
+
+                for callback in server.Annotations.OfType<EnvironmentCallbackAnnotation>() do
+                    callback.Callback.Invoke(context) |> ignore
+
+                let key = Grace.Shared.Constants.EnvironmentVariables.OperationsSqlConnectionString
+                Assert.That(variables.ContainsKey key, Is.True, "Missing Operations SQL on Grace.Server")
+                let connection = variables[key] :?> IValueProvider
+
+                for resource in builder.Resources do
+                    if resource.Name <> "operations-sql"
+                       && resource.Name <> "operations" then
+                        resource.Annotations.Add(ExplicitStartupAnnotation())
+
+                use! app = builder.BuildAsync()
+                do! app.StartAsync(ct)
+                let! actual = connection.GetValueAsync(ct)
+
+                if OperatingSystem.IsWindows()
+                   && Runtime.InteropServices.RuntimeInformation.OSArchitecture = Runtime.InteropServices.Architecture.Arm64 then
+                    let target = Microsoft.Data.SqlClient.SqlConnectionStringBuilder(actual)
+                    Assert.That(target.DataSource.StartsWith(@"np:\\.\pipe\LOCALDB#", StringComparison.OrdinalIgnoreCase), Is.True)
+                    Assert.That(target.InitialCatalog, Does.StartWith "GraceOperations")
+                    let! restart = connection.GetValueAsync(ct)
+                    Assert.That((restart = actual), Is.True, "A Grace.Server restart must keep this run's ledger.")
+                else
+                    let notifications = app.Services.GetRequiredService<ResourceNotificationService>()
+                    let! _ = notifications.WaitForResourceHealthyAsync("operations", ct)
+                    let! expected = app.GetConnectionStringAsync("operations", ct)
+
+                    Assert.That(
+                        not (String.IsNullOrWhiteSpace expected)
+                        && actual = expected,
+                        Is.True,
+                        "Grace.Server must use this run's database."
+                    )
+
+                let repo = Guid.NewGuid()
+
+                let change: Grace.Types.RepositoryContentCounter.RepositoryStorageMeterChange =
+                    { Revision = 1L; LogicalBytesDelta = 123L; RecordedAt = NodaTime.Instant.FromUtc(2026, 12, 12, 0, 0) }
+
+                let batch = Application.storageChangeJson [ Grace.Actors.RepositoryStorageMeter.changeId ("pool", "manifest") change, change ]
+
+                let write repositoryId =
+                    let writer = Grace.Operations.Data.OperationsStorageChanges(actual)
+                    writer.RecordAsync(repositoryId, batch, ct)
+
+                do! write repo
+                do! write repo
+                do! write (Guid.NewGuid())
+                use sql = new Microsoft.Data.SqlClient.SqlConnection(actual)
+                do! sql.OpenAsync ct
+                use command = sql.CreateCommand()
+                command.CommandText <- "SELECT COUNT(DISTINCT RepositoryId), COUNT(*), SUM(LogicalBytesDelta) FROM ops.RepositoryStorageChange"
+                use! reader = command.ExecuteReaderAsync ct
+                let! found = reader.ReadAsync ct
+                Assert.That(found, Is.True)
+                Assert.That((reader.GetInt32 0, reader.GetInt32 1, reader.GetInt64 2), Is.EqualTo((2, 2, 246L)))
+            finally
+                originals
+                |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
+
+                [
+                    Program.GetTestRunStateRoot runId
+                    Program.GetTestRunLogDirectory runId
+                ]
+                |> List.filter Directory.Exists
+                |> List.iter (fun folder -> Directory.Delete(folder, true))
         }
 
 /// Starts the AppHost's own `redis` resource through Aspire, alone, under the hosted test profile, so the image Aspire

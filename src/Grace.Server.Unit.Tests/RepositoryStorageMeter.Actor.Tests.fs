@@ -209,6 +209,37 @@ type RepositoryStorageMeterTests() =
             Is.EqualTo 999999999
         )
 
+    /// Missing configuration must leave the original change pending and hinted for a later sweep.
+    [<Test>]
+    member _.``missing Operations SQL cannot advance the meter or release the counter``() =
+        task {
+            let counters = MeterTestCounters(repositoryId)
+            counters.Add manifestA "add" 100L |> ignore
+            let pending = (counters.Get manifestA).PendingMeterChanges
+            let persisted = ref { RepositoryStorageMeterDto.Default with RepositoryId = repositoryId }
+            let hints = HashSet [ manifestA ]
+            let writer = Grace.Operations.Data.OperationsStorageChanges(null)
+
+            let deps =
+                { dependencies counters persisted (HashSet()) with
+                    Record = fun repo batch -> writer.RecordAsync(repo, Grace.Server.Application.storageChangeJson batch, Threading.CancellationToken.None)
+                }
+
+            let retry () = Meter.sweepHinted hints (Meter.sweepWith deps persisted.Value) [ manifestA ]
+
+            for _ in 1..2 do
+                let! error = Assert.ThrowsAsync<InvalidOperationException>(fun () -> retry () :> Task)
+                Assert.That(error.Message, Does.Contain "Operations SQL")
+                Assert.That(hints, Does.Contain manifestA)
+                Assert.That(persisted.Value.RetainedManifestBytes, Is.Zero)
+                Assert.That(persisted.Value.AppliedChanges, Is.Empty)
+                Assert.That((counters.Get manifestA).PendingMeterChanges, Is.EqualTo pending)
+
+            do! quiesce counters persisted
+            Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo 100L)
+            Assert.That(counters.PendingCount, Is.Zero)
+        }
+
     /// SQL failure, lost acknowledgement and a failed meter write all leave the counter batch replayable.
     [<TestCase("sql")>]
     [<TestCase("lost")>]
@@ -259,11 +290,11 @@ type RepositoryStorageMeterTests() =
             let sweep () = Meter.sweepWith deps persisted.Value (manifestA :: targets)
 
             if failure = "persist" then
-                Assert.ThrowsAsync<Exception>(fun () -> sweep () :> Task)
-                |> ignore
+                let! error = Assert.ThrowsAsync<Exception>(fun () -> sweep () :> Task)
+                Assert.That(error.Message, Is.EqualTo "meter storage unavailable")
             else
-                Assert.ThrowsAsync<TimeoutException>(fun () -> sweep () :> Task)
-                |> ignore
+                let! _ = Assert.ThrowsAsync<TimeoutException>(fun () -> sweep () :> Task)
+                ()
 
             Assert.That(calls, Is.EqualTo 1)
             Assert.That(rows.Count, Is.EqualTo(if failure = "sql" then 0 else 4))
