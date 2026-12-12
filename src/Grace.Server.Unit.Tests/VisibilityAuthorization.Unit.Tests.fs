@@ -395,24 +395,27 @@ type DirectoryVersionObservableRootScanTests() =
         }
 
     /// Verifies the measured gap for root loads: 101 live references over 30 distinct roots load 30 roots, once each,
-    /// in first-seen order, and reach the same directory versions the per-reference loads reach.
+    /// in first-seen order, and reach every root and the child they share, each exactly once.
     [<Test>]
     member _.``reachable directory versions load each distinct root once``() =
         task {
             let branchDto = branch 1 ResourceVisibility.Public ResourceOwnership.RepositoryOwned String.Empty
             let roots = [| for _ in 1..30 -> Guid.NewGuid() |]
+            // A subdirectory every root shares, as unchanged subdirectories are shared between versions. It is not a root.
+            let sharedChild = Guid.NewGuid()
 
             let references =
                 [|
                     for index in 0..100 do
-                        reference branchDto (index % 99) ResourceVisibility.Public ResourceOwnership.RepositoryOwned None false roots[index % roots.Length]
+                        { reference branchDto 0 ResourceVisibility.Public ResourceOwnership.RepositoryOwned None false roots[index % roots.Length] with
+                            ReferenceId = Guid.NewGuid()
+                        }
                 |]
 
             let directoryVersionsUnder (rootDirectoryId: DirectoryVersionId) =
                 [|
                     { DirectoryVersionDto.Default with DirectoryVersion = Grace.Types.Common.DirectoryVersion(DirectoryVersionId = rootDirectoryId) }
-                    // Every root shares one child, as unchanged subdirectories are shared between versions.
-                    { DirectoryVersionDto.Default with DirectoryVersion = Grace.Types.Common.DirectoryVersion(DirectoryVersionId = roots[0]) }
+                    { DirectoryVersionDto.Default with DirectoryVersion = Grace.Types.Common.DirectoryVersion(DirectoryVersionId = sharedChild) }
                 |]
 
             let loads = List<DirectoryVersionId>()
@@ -423,19 +426,25 @@ type DirectoryVersionObservableRootScanTests() =
 
             let! reachable = DirectoryVersion.collectReachableDirectoryVersions load references
 
-            let perReferenceReachable =
-                references
-                |> Seq.collect (fun referenceDto -> directoryVersionsUnder referenceDto.DirectoryId)
-                |> Seq.map (fun directoryVersionDto -> directoryVersionDto.DirectoryVersion.DirectoryVersionId)
-                |> Set.ofSeq
-
-            Assert.That(references.Length, Is.EqualTo 101)
-            Assert.That(loads, Is.EqualTo(roots))
-
-            Assert.That(
+            let reachableIds =
                 reachable
                 |> Seq.map (fun directoryVersion -> directoryVersion.DirectoryVersionId)
-                |> Set.ofSeq,
-                Is.EqualTo perReferenceReachable
+                |> Seq.toList
+
+            Assert.That(references.Length, Is.EqualTo 101)
+
+            Assert.That(
+                references
+                |> Seq.map (fun referenceDto -> referenceDto.ReferenceId)
+                |> Seq.distinct
+                |> Seq.length,
+                Is.EqualTo 101
             )
+
+            Assert.That(roots, Does.Not.Contain sharedChild)
+            Assert.That(loads.Count, Is.EqualTo 30)
+            Assert.That(loads, Is.EqualTo(roots), "Each distinct root loads once, in first-seen order.")
+            Assert.That(reachableIds.Length, Is.EqualTo 31, "Every root and the shared child, each exactly once.")
+            Assert.That(reachableIds, Is.Unique)
+            Assert.That(Set.ofList reachableIds, Is.EqualTo(Set.ofArray (Array.append roots [| sharedChild |])))
         }
