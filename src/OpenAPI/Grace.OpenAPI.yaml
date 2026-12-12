@@ -795,7 +795,7 @@ paths:
         '200':
           $ref: '#/components/responses/BranchCommandResponse'
         '400':
-          $ref: '#/components/responses/400'
+          $ref: '#/components/responses/MissingDirectoryVersions400'
         '500':
           $ref: '#/components/responses/500'
   /branch/checkpoint:
@@ -830,7 +830,7 @@ paths:
         '200':
           $ref: '#/components/responses/BranchCommandResponse'
         '400':
-          $ref: '#/components/responses/400'
+          $ref: '#/components/responses/MissingDirectoryVersions400'
         '500':
           $ref: '#/components/responses/500'
   /branch/save:
@@ -865,7 +865,7 @@ paths:
         '200':
           $ref: '#/components/responses/BranchCommandResponse'
         '400':
-          $ref: '#/components/responses/400'
+          $ref: '#/components/responses/MissingDirectoryVersions400'
         '500':
           $ref: '#/components/responses/500'
   /branch/tag:
@@ -900,7 +900,7 @@ paths:
         '200':
           $ref: '#/components/responses/BranchCommandResponse'
         '400':
-          $ref: '#/components/responses/400'
+          $ref: '#/components/responses/MissingDirectoryVersions400'
         '500':
           $ref: '#/components/responses/500'
   /branch/createExternal:
@@ -935,7 +935,7 @@ paths:
         '200':
           $ref: '#/components/responses/BranchCommandResponse'
         '400':
-          $ref: '#/components/responses/400'
+          $ref: '#/components/responses/MissingDirectoryVersions400'
         '500':
           $ref: '#/components/responses/500'
   /branch/enablePromotion:
@@ -1956,7 +1956,7 @@ paths:
         '200':
           $ref: '#/components/responses/DirectoryVersionResponse'
         '400':
-          $ref: '#/components/responses/400'
+          $ref: '#/components/responses/MissingDirectoryVersions400'
         '500':
           $ref: '#/components/responses/500'
   /directory/getDirectoryVersionsRecursive:
@@ -1986,7 +1986,7 @@ paths:
         '200':
           $ref: '#/components/responses/DirectoryVersionListResponse'
         '400':
-          $ref: '#/components/responses/400'
+          $ref: '#/components/responses/MissingDirectoryVersions400'
         '500':
           $ref: '#/components/responses/500'
   /directory/getByDirectoryIds:
@@ -2124,7 +2124,7 @@ paths:
         '200':
           $ref: '#/components/responses/DirectoryCommandResponse'
         '400':
-          $ref: '#/components/responses/400'
+          $ref: '#/components/responses/MissingDirectoryVersions400'
         '500':
           $ref: '#/components/responses/500'
   /organization/create:
@@ -6068,8 +6068,6 @@ components:
           type: string
         StoragePoolId:
           type: string
-        ExpiresAt:
-          $ref: '#/components/schemas/Instant'
       required:
         - UploadSessionId
         - Blake3Hash
@@ -6077,7 +6075,6 @@ components:
         - Size
         - AuthorizedScope
         - StoragePoolId
-        - ExpiresAt
     LibraryContentReadDto:
       type: object
       properties:
@@ -6679,6 +6676,56 @@ components:
         CorrelationId: cli-20260604T181500Z-0001
         Properties:
           Path: /owner/get
+    MissingDirectoryVersionsError:
+      description: Grace domain error envelope for an operation that found DirectoryVersions the server does not have, or has condemned. Properties.MissingDirectoryVersionIds lists them, so a client can rebuild them from its working copy with fresh ids and retry once. Other failures of these operations use the same envelope without that property.
+      type: object
+      properties:
+        Exception:
+          type: object
+          description: Exception details the server caught, with an empty Message and StackTrace when it caught none.
+          properties:
+            Message:
+              type: string
+            StackTrace:
+              type: string
+            InnerException:
+              type:
+                - object
+                - 'null'
+              description: The inner exception, in this same shape, or null.
+        Error:
+          type: string
+          example: DirectoryVersion 'src' references missing child DirectoryVersionIds '7d1c2f4e-3b8a-4c5d-9e6f-0a1b2c3d4e5f'.
+        EventTime:
+          type: string
+          format: date-time
+          example: '2026-06-04T18:15:00Z'
+        CorrelationId:
+          type: string
+          example: cli-20260604T181500Z-0001
+        Properties:
+          type: object
+          properties:
+            MissingDirectoryVersionIds:
+              type: array
+              description: DirectoryVersions the server does not have or has condemned. Present only on that failure.
+              items:
+                type: string
+                format: uuid
+          additionalProperties:
+            type: string
+      required:
+        - Error
+        - EventTime
+        - CorrelationId
+        - Properties
+      example:
+        Error: DirectoryVersion 'src' references missing child DirectoryVersionIds '7d1c2f4e-3b8a-4c5d-9e6f-0a1b2c3d4e5f'.
+        EventTime: '2026-06-04T18:15:00Z'
+        CorrelationId: cli-20260604T181500Z-0001
+        Properties:
+          MissingDirectoryVersionIds:
+            - 7d1c2f4e-3b8a-4c5d-9e6f-0a1b2c3d4e5f
     GraceResult:
       oneOf:
         - $ref: '#/components/schemas/GraceReturnValue'
@@ -9760,6 +9807,22 @@ components:
                 CorrelationId: cli-20260604T181500Z-0001
                 Properties:
                   Path: /branch/create
+    MissingDirectoryVersions400:
+      description: Bad Request. When the operation found DirectoryVersions the server does not have, or has condemned, Properties.MissingDirectoryVersionIds lists them.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/MissingDirectoryVersionsError'
+          examples:
+            missingDirectoryVersions:
+              summary: DirectoryVersions the server does not have
+              value:
+                Error: DirectoryVersion 'src' references missing child DirectoryVersionIds '7d1c2f4e-3b8a-4c5d-9e6f-0a1b2c3d4e5f'.
+                EventTime: '2026-06-04T18:15:00Z'
+                CorrelationId: cli-20260604T181500Z-0001
+                Properties:
+                  MissingDirectoryVersionIds:
+                    - 7d1c2f4e-3b8a-4c5d-9e6f-0a1b2c3d4e5f
     BranchAnnotationResponse:
       description: OK
       content:
