@@ -4276,7 +4276,7 @@ type LibraryActorTests() =
 
             if scenario <> "cleaned-up-session"
                && scenario <> "expired" then
-                if scenario <> "abandoned" && scenario <> "session" then
+                if scenario <> "abandoned" then
                     try
                         let! _ = actor.PrepareContent (startFor upload operation) "corr-invalid-prepare"
                         Assert.Fail("Prepare must reject a different descriptor before reporting expiry.")
