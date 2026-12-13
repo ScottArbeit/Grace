@@ -34,13 +34,15 @@ pub struct CreateParameters {
     pub repository_name: Option<String>,
     #[serde(rename = "DirectoryVersionId", skip_serializing_if = "Option::is_none")]
     pub directory_version_id: Option<uuid::Uuid>,
+    #[serde(rename = "BranchId")]
+    pub branch_id: uuid::Uuid,
     #[serde(rename = "DirectoryVersion", skip_serializing_if = "Option::is_none")]
     pub directory_version: Option<Box<models::DirectoryVersion>>,
 }
 
 impl CreateParameters {
     /// Parameters for the /directory/create endpoint.
-    pub fn new() -> CreateParameters {
+    pub fn new(branch_id: uuid::Uuid) -> CreateParameters {
         CreateParameters {
             correlation_id: None,
             principal: None,
@@ -51,6 +53,7 @@ impl CreateParameters {
             repository_id: None,
             repository_name: None,
             directory_version_id: None,
+            branch_id,
             directory_version: None,
         }
     }

@@ -270,7 +270,7 @@ type ManifestContributionRedisRestartMeasurementTests() =
                 let! initialMetrics = BaselineRuntime.waitForCompletedSettlementSamplesAsync state
                 let! blockAddress, manifest, bytes = BaselineRuntime.createManifestAssetAsync state ownerId organizationId repositoryId 0
                 let root = BaselineRuntime.createRoot ownerId organizationId repositoryId 0 manifest bytes
-                do! BaselineRuntime.saveRootAsync state ownerId organizationId repositoryId root
+                do! BaselineRuntime.saveRootAsync state ownerId organizationId repositoryId defaultBranchId root
                 let seedRebaseReferenceId = Guid.NewGuid()
                 let seedSaveReferenceId = Guid.NewGuid()
 
@@ -407,7 +407,7 @@ type ManifestContributionRedisRestartMeasurementTests() =
                          |> Array.map (fun envelope -> envelope.MessageId))
 
                 let stimulusRoot = BaselineRuntime.createRoot ownerId organizationId repositoryId 0 manifest bytes
-                do! BaselineRuntime.saveRootAsync state ownerId organizationId repositoryId stimulusRoot
+                do! BaselineRuntime.saveRootAsync state ownerId organizationId repositoryId recoveryBranch.BranchId stimulusRoot
 
                 let recoveryAsset =
                     { seedAsset with

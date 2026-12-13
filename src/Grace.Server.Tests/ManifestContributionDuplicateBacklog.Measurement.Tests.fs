@@ -384,7 +384,7 @@ type ManifestContributionDuplicateBacklogMeasurementTests() =
                     let! blockAddress, manifest, bytes = BaselineRuntime.createManifestAssetAsync state ownerId organizationId repositoryId assetIndex
 
                     let root = BaselineRuntime.createRoot ownerId organizationId repositoryId assetIndex manifest bytes
-                    do! BaselineRuntime.saveRootAsync state ownerId organizationId repositoryId root
+                    do! BaselineRuntime.saveRootAsync state ownerId organizationId repositoryId defaultBranchId root
                     assetsWithoutBranches.Add(blockAddress, manifest, root)
                     assetIndex <- assetIndex + 1
 

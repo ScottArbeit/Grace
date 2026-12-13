@@ -1013,7 +1013,41 @@ module Branch =
                         //logToConsole
                         //    $"In Branch.Server.processCommand: command: {commandName}; OwnerId: {graceIds.OwnerIdString}; OrganizationId: {graceIds.OrganizationIdString}; RepositoryId: {graceIds.RepositoryIdString}; BranchId: {graceIds.BranchIdString}."
 
-                        match! actorProxy.Handle cmd (createMetadata context) with
+                        let dispatch =
+                            task {
+                                match cmd with
+                                | BranchCommand.Assign _
+                                | BranchCommand.Promote _
+                                | BranchCommand.Commit _
+                                | BranchCommand.Checkpoint _
+                                | BranchCommand.Save _
+                                | BranchCommand.Tag _
+                                | BranchCommand.CreateExternal _
+                                | BranchCommand.Rebase _ ->
+                                    let! policy =
+                                        task {
+                                            try
+                                                let! paths =
+                                                    PermissionEvaluatorDefaults.directoryWritePolicy graceIds graceIds.BranchId context.User correlationId
+
+                                                return Ok paths
+                                            with
+                                            | _ -> return Error(GraceError.Create PermissionEvaluation.UnavailableMessage correlationId)
+                                        }
+
+                                    match policy with
+                                    | Error error -> return Error error
+                                    | Ok None -> return Error(GraceError.Create "Reference path permission denied." correlationId)
+                                    | Ok (Some (grants, denials)) ->
+                                        return!
+                                            actorProxy.HandleWithDirectoryPermissions
+                                                cmd
+                                                (createMetadata context)
+                                                (Some(graceIds.RepositoryId, graceIds.BranchId, grants, denials))
+                                | _ -> return! actorProxy.Handle cmd (createMetadata context)
+                            }
+
+                        match! dispatch with
                         | Ok graceReturnValue ->
                             graceReturnValue
                                 .enhance(parameterDictionary)
@@ -1056,7 +1090,15 @@ module Branch =
                                 .enhance ("Path", context.Request.Path.Value)
                             |> ignore
 
-                            return! context |> result400BadRequest graceError
+                            match graceError.Error with
+                            | "Reference path permission denied." -> return! RequestErrors.FORBIDDEN "Forbidden." earlyReturn context
+                            | PermissionEvaluation.UnavailableMessage ->
+                                return!
+                                    (setStatusCode 503
+                                     >=> text PermissionEvaluation.UnavailableMessage)
+                                        earlyReturn
+                                        context
+                            | _ -> return! context |> result400BadRequest graceError
                     }
 
                 let validationResults = validations parameters

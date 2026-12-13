@@ -7,6 +7,7 @@ open Grace.Actors.Extensions.ActorProxy
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Server.Services
+open Grace.Server.Security
 open Grace.Server.Validations
 open Grace.Shared
 open Grace.Shared.Parameters.DirectoryVersion
@@ -59,6 +60,42 @@ module DirectoryVersion =
                 )
                 .Length
 
+    /// Check all candidates before allowing the first write. The Branch is never stored on the content.
+    let private canStage (context: HttpContext) (parameters: DirectoryVersionParameters) =
+        task {
+            let ids = getGraceIds context
+            let correlationId = getCorrelationId context
+
+            let target, candidates =
+                match parameters with
+                | :? CreateParameters as single -> single.BranchId, Seq.singleton single.DirectoryVersion
+                | :? SaveDirectoryVersionsParameters as batch -> batch.BranchId, seq batch.DirectoryVersions
+                | _ -> String.Empty, Seq.empty
+
+            match Guid.TryParse target with
+            | true, branchId when branchId <> Guid.Empty ->
+                let! policy = PermissionEvaluatorDefaults.directoryWritePolicy ids branchId context.User correlationId
+
+                match policy with
+                | Some paths when
+                    candidates
+                    |> Seq.forall (fun node ->
+                        node.RepositoryId = ids.RepositoryId
+                        && Authorization.canStageDirectory paths node.RelativePath)
+                    ->
+                    let actor = Branch.CreateActorProxy branchId ids.RepositoryId correlationId
+                    let! branch = actor.Get correlationId
+
+                    return
+                        branch.BranchId = branchId
+                        && branch.RepositoryId = ids.RepositoryId
+                        && branch.OwnerId = ids.OwnerId
+                        && branch.OrganizationId = ids.OrganizationId
+                        && branch.DeletedAt.IsNone
+                | _ -> return false
+            | _ -> return false
+        }
+
     /// Coordinates command processing for Grace Server. Each validation carries where its input came from, and only the
     /// first failed validation, in order, is described in the error.
     let private processCommandWithValidationOrigins<'T, 'Origin when 'T :> DirectoryVersionParameters>
@@ -76,11 +113,27 @@ module DirectoryVersion =
                 let! validationsPassed = validationResults |> allPass
 
                 if validationsPassed then
-                    let! cmd = command parameters context
+                    let! allowed =
+                        task {
+                            try
+                                let! decision = canStage context parameters
+                                return Some decision
+                            with
+                            | _ -> return None
+                        }
 
-                    match cmd with
-                    | Ok graceReturnValue -> return! context |> result200Ok graceReturnValue
-                    | Error graceError -> return! context |> result400BadRequest graceError
+                    match allowed with
+                    | None ->
+                        return!
+                            (setStatusCode 503
+                             >=> text PermissionEvaluation.UnavailableMessage)
+                                earlyReturn
+                                context
+                    | Some false -> return! RequestErrors.FORBIDDEN "Forbidden." earlyReturn context
+                    | Some true ->
+                        match! command parameters context with
+                        | Ok graceReturnValue -> return! context |> result200Ok graceReturnValue
+                        | Error graceError -> return! context |> result400BadRequest graceError
                 else
                     let mutable errorMessage = None
                     let mutable index = 0

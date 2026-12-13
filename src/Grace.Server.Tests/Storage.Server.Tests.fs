@@ -1738,7 +1738,8 @@ module private StorageManifestUploadHelpers =
     /// Saves directory versions response through the branch test routes.
     let saveDirectoryVersionsResponse repositoryId (directoryVersions: Grace.Types.Common.DirectoryVersion seq) =
         task {
-            let parameters = Parameters.DirectoryVersion.SaveDirectoryVersionsParameters()
+            let! branchId = BranchServerTestHelpers.stagingBranchId repositoryId
+            let parameters = Parameters.DirectoryVersion.SaveDirectoryVersionsParameters(BranchId = branchId)
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
