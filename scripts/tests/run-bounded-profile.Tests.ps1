@@ -51,6 +51,18 @@ class Child {
         'Optional resource: grace-cache'
         'Resource startup and cleanup are unverified.'
     )
+    # A failed isolated launch must still describe the request without claiming cleanup.
+    $fakeShell = Join-Path $root 'pwsh.exe'
+    Copy-Item -LiteralPath $fake -Destination $fakeShell
+    $isolated = Invoke-IsolatedProgram (Join-Path $PSHOME 'pwsh.exe') @(
+        '-NoProfile','-File',$runner,'-TimeoutSeconds','10','--',$fakeShell,
+        '-NoProfile','-File','./scripts/start-debuglocal.ps1','-Isolated','-Validation'
+    )
+    if ($isolated.Code -ne 17 -or $isolated.Err -or $isolated.Out.Contains('PRIVATE1256') -or
+        !$isolated.Out.Contains('Requested profile: isolated DebugLocal validation') -or
+        !$isolated.Out.Contains('Expected resources: grace-server, redis, azurite, cosmos')) {
+        throw 'Isolated failure lost its status, privacy or resource summary.'
+    }
     foreach ($case in @(
         @{ Name = 'local'; Project = 'src/Grace.Aspire.AppHost'; Profile = 'DebugLocal'; Local = $true }
         @{ Name = 'project-file'; Project = '.\src\Grace.Aspire.AppHost\Grace.Aspire.AppHost.csproj'; Profile = 'DebugLocal'; Local = $true }

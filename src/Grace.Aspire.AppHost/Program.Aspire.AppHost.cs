@@ -445,6 +445,14 @@ public partial class Program
                     Console.WriteLine($"Using Orleans silo port {orleansPorts.SiloPort} and gateway port {orleansPorts.GatewayPort}.");
                 }
 
+                // Hosted tests also need a private request-log directory on a shared machine.
+                if (testRunId is not null && isolatedRunId is null)
+                {
+                    var testTemp = GetIsolatedRunTempDirectory(testRunId);
+                    Directory.CreateDirectory(testTemp);
+                    graceServer.WithEnvironment("TEMP", testTemp).WithEnvironment("TMP", testTemp).WithEnvironment("TMPDIR", testTemp);
+                }
+
                 if (isolatedRunId is not null)
                 {
                     // An isolated stack shares no telemetry sink with another stack: no dashboard collects its traces,
