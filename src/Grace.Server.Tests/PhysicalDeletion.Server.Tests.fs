@@ -882,6 +882,13 @@ type PhysicalDeletionAspireTests() =
                 use! response = Client.PostAsync("/authorize/grant-role", createJsonContent grant)
                 Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, grant.RoleId)
 
+            // Check the second user's effective access while the resource is still active.
+            let getPath = $"/{kind}/get"
+            let correlationId = generateCorrelationId ()
+            let! getStatus, _ = postAsAsync secondUser getPath (withCorrelationId (resource.GetParameters id) correlationId) correlationId
+            let expectedStatus = if grantReader then HttpStatusCode.OK else HttpStatusCode.Forbidden
+            Assert.That(getStatus, Is.EqualTo expectedStatus, $"{getPath} before delete, grantReader={grantReader}")
+
             do!
                 AspireTestHost.OrleansClient.withClientAsync state (fun client ->
                     task {
