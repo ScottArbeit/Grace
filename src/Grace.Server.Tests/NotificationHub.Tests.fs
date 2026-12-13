@@ -401,52 +401,67 @@ module private WatchWalkthroughHelpers =
             let start = stream.Position
             let size = stream.Length - start
 
-            if size <= 0L || size > 65536L then
-                return [||]
+            if size < 0L then
+                return Error "truncated"
+            elif size = 0L then
+                return Error "no-bytes"
+            elif size > 65536L then
+                return Error "oversized"
             else
                 if start > 0L then stream.Position <- start - 1L
 
                 if start > 0L && stream.ReadByte() <> 10 then
-                    return [||]
+                    return Error "incomplete"
                 else
                     let bytes = Array.zeroCreate<byte> (int size)
                     do! stream.ReadExactlyAsync(bytes.AsMemory())
 
                     if bytes[bytes.Length - 1] <> 10uy then
-                        return [||]
+                        return Error "incomplete"
                     else
                         return
                             Text
                                 .UTF8Encoding(false, true)
                                 .GetString(bytes)
                                 .Split('\n')
+                            |> Ok
         }
 
     /// Only the exception immediately following a unique middleware error in this request's scope is relevant.
     let private applyFailureCategoryAsync (stream: FileStream) (traceId: Diagnostics.ActivityTraceId) =
         task {
             try
-                let! lines = if isNull stream then Task.FromResult [||] else readApplyLinesAsync stream
-                let trace = $", TraceId:{traceId}, ParentId:"
+                let! evidence =
+                    if isNull stream then
+                        Task.FromResult(Error "log-unavailable")
+                    else
+                        readApplyLinesAsync stream
 
-                let errors =
-                    lines
-                    |> Seq.pairwise
-                    |> Seq.filter (fun (header, _) ->
-                        header.Contains(" [Error] ValidateIdsMiddleware.Server: ")
-                        && header.Contains("An unhandled exception occurred in the ValidateIdsMiddleware middleware. [Scope: SpanId:")
-                        && header.Contains(trace))
-                    |> Seq.truncate 2
-                    |> Seq.toList
+                match evidence with
+                | Error reason -> return $"unknown reason={reason}"
+                | Ok lines ->
+                    let trace = $", TraceId:{traceId}, ParentId:"
 
-                match errors with
-                | [ _, line ] when line.StartsWith("System.TimeoutException:", StringComparison.Ordinal) -> return "timeout"
-                | [ _, line ] when line.StartsWith("System.InvalidOperationException:", StringComparison.Ordinal) -> return "invalid-operation"
-                | _ -> return "unknown"
+                    let errors =
+                        lines
+                        |> Seq.pairwise
+                        |> Seq.filter (fun (header, _) ->
+                            header.Contains(" [Error] ValidateIdsMiddleware.Server: ")
+                            && header.Contains("An unhandled exception occurred in the ValidateIdsMiddleware middleware. [Scope: SpanId:")
+                            && header.Contains(trace))
+                        |> Seq.truncate 2
+                        |> Seq.toList
+
+                    match errors with
+                    | [ _, line ] when line.StartsWith("System.TimeoutException:", StringComparison.Ordinal) -> return "timeout"
+                    | [ _, line ] when line.StartsWith("System.InvalidOperationException:", StringComparison.Ordinal) -> return "invalid-operation"
+                    | [] -> return "unknown reason=no-match"
+                    | [ _ ] -> return "unknown reason=unrecognized"
+                    | _ -> return "unknown reason=ambiguous"
             with
             | _ ->
                 // A missing or unreadable log must not replace the failed HTTP assertion.
-                return "unknown"
+                return "unknown reason=unreadable"
         }
 
     /// Give this apply its own trace even when the test runner has already started an activity.
@@ -467,7 +482,8 @@ module private WatchWalkthroughHelpers =
                 let elapsed = Diagnostics.Stopwatch.GetElapsedTime(started)
 
                 let! category = applyFailureCategoryAsync stream activity.TraceId
-                Assert.Fail($"category={category} elapsed_ms={int64 elapsed.TotalMilliseconds}")
+                // The route identifies the request. It cannot identify which downstream operation failed.
+                Assert.Fail($"status={int response.StatusCode} request=promotion-set-apply category={category} elapsed_ms={int64 elapsed.TotalMilliseconds}")
         }
 
     /// Posts one request as the bootstrap admin and fails the test unless the server accepts it.
