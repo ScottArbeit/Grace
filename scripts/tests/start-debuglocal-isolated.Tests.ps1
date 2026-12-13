@@ -90,6 +90,20 @@ Assert-That 'the AppHost gets only the run marker as its arguments' ((@($planA.A
 
 # ----- The AppHost is built and found as build steps, then its executable alone gets the connection string -----
 
+# Two bounded checks of the same worktree must never reuse a developer's stack or each other.
+$checkA = New-ValidationRunId
+$checkB = New-ValidationRunId
+$plans = foreach ($check in $checkA,$checkB) {
+  New-IsolatedDebugLocalPlan -RepoRoot $rootA -LaunchSettingsPath $launchSettings -UserProfile $scratch -ValidationRunId $check
+}
+Assert-That 'validation has private state, logs, emulator names and endpoints' (
+  $checkA -ne $checkB -and $checkA -ne $idA -and
+  $plans[0].Paths.StateRoot -ne $plans[1].Paths.StateRoot -and
+  $plans[0].Paths.LogDirectory -ne $planA.Paths.LogDirectory -and
+  $plans[0].Environment.GRACE_TEST_RUN_ID -eq $checkA -and
+  $plans[1].AppHostCommandLine -ceq "--grace-isolated-run-id=$checkB" -and
+  $plans[0].ServiceBusTopic -ne $plans[1].ServiceBusTopic -and
+  @($plans[0].ContainerNames | Where-Object { $_ -in $plans[1].ContainerNames }).Count -eq 0)
 $projectA = Join-Path $rootA 'src/Grace.Aspire.AppHost/Grace.Aspire.AppHost.csproj'
 $planNoBuild = New-IsolatedDebugLocalPlan -RepoRoot $rootA -LaunchSettingsPath $launchSettings -UserProfile $scratch -NoBuild
 Assert-That 'the launch builds the AppHost first, with build servers off' ((($planA.BuildArgs | Select-Object -First 2) -join '|') -ceq "build|$projectA" -and $planA.BuildArgs -contains '--disable-build-servers') "build: $($planA.BuildCommandLine)"
@@ -694,6 +708,10 @@ $shortTimeout = Invoke-StartScript @('-St', '25', '-Stop')
 Assert-That '-St still names -StartupTimeoutSeconds beside -Stop' ($shortTimeout.ExitCode -ne 0 -and $shortTimeout.Output -match '-Stop applies only with -Isolated' -and $shortTimeout.Output -notmatch 'ambiguous') "output: $($shortTimeout.Output)"
 $withUri = Invoke-StartScript @('-Isolated', '-GraceServerUri', 'http://localhost:5000')
 Assert-That '-Isolated refuses a fixed server URI' ($withUri.ExitCode -ne 0 -and $withUri.Output -match "GraceServerUri doesn't apply with -Isolated")
+$invalidStop = Invoke-StartScript @('-Isolated','-Stop','-StopValidationRun','wt-000000001258')
+Assert-That 'a validation stop refuses developer stack ids' ($invalidStop.ExitCode -ne 0 -and $invalidStop.Output -match 'local validation run id')
+$activeStop = Invoke-StartScript @('-Isolated','-Stop','-StopValidationRun',(New-ValidationRunId))
+Assert-That 'a validation stop refuses a live launcher' ($activeStop.ExitCode -ne 0 -and $activeStop.Output -match 'launcher may still be running')
 $noKey = Invoke-StartScript @('-Isolated', '-NoBuild')
 Assert-That '-Isolated without the test namespace stops before starting anything' ($noKey.ExitCode -ne 0 -and $noKey.Output -match 'needs GRACE_TEST_SERVICEBUS_CONNECTION_STRING' -and $noKey.Output -notmatch 'Starting this worktree')
 $emulatorKey = Invoke-StartScript @('-Isolated', '-NoBuild') "$fakeConnection;UseDevelopmentEmulator=true"

@@ -44,6 +44,9 @@ arguments, so arguments such as -p:Name=Value, empty arguments, and arguments wi
 pwsh -NoProfile -File ./scripts/run-bounded.ps1 -TimeoutSeconds 3600 -- dotnet test src/Grace.Server.Tests/Grace.Server.Tests.fsproj -c Release --no-build
 
 .EXAMPLE
+pwsh -NoProfile -File ./scripts/run-bounded.ps1 -TimeoutSeconds 600 -GraceSeconds 30 -- pwsh -NoProfile -File ./scripts/start-debuglocal.ps1 -Isolated -Validation
+
+.EXAMPLE
 pwsh -NoProfile -File ./scripts/run-bounded.ps1 -TimeoutSeconds 600 -GraceSeconds 30 -- dotnet run --project src/Grace.Aspire.AppHost --launch-profile DebugLocal
 #>
 
@@ -77,6 +80,15 @@ function Write-StdErr([string]$Text) { [Console]::Error.WriteLine($Text) }
 
 # Recognize only the documented argument order. Extra options or application arguments can change the request.
 function Write-RequestedProfile([string]$Program, [string[]]$Command) {
+    if ($Program -eq 'pwsh.exe' -and $Command.Count -eq 6 -and
+        $Command[1] -ceq '-NoProfile' -and $Command[2] -ceq '-File' -and
+        $Command[3].Replace('\','/') -ceq './scripts/start-debuglocal.ps1' -and
+        $Command[4] -ceq '-Isolated' -and $Command[5] -ceq '-Validation') {
+        Write-StdOut 'Requested profile: isolated DebugLocal validation'
+        Write-StdOut 'Expected resources: grace-server, redis, azurite, cosmos'
+        Write-StdOut 'Resource startup and cleanup are unverified.'
+        return
+    }
     if ($Program -ne 'dotnet.exe' -or $Command.Count -ne 6 -or
         -not $Command[1].Equals('run') -or -not $Command[2].Equals('--project') -or
         -not $Command[4].Equals('--launch-profile') -or -not $Command[5].Equals('DebugLocal')) { return }

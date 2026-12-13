@@ -97,7 +97,7 @@ module LibraryTransfer =
 
         completedAt + preparedContentWindow <= now
 
-    /// Validates the completed upload binding before a Library content change consumes it. Cleanup's
+    /// Checks the operation and principal before reporting inactivity expiry or consuming a completed upload. Cleanup's
     /// PhysicalStateDeleted leaves the session StateDeleted, with its identity but without its Library binding or
     /// manifest; a submit that finds this operation's session there is preparedContentExpired, not an exception (#1145).
     let validatePreparedUpload (now: Instant) repositoryId operationId principalId (upload: UploadSessionDto) =
@@ -111,30 +111,35 @@ module LibraryTransfer =
 
             Error RejectionReason.PreparedContentExpired
         else
-            let completed =
-                match upload.LifecycleState with
-                | UploadSessionLifecycleState.Finalized
-                | UploadSessionLifecycleState.RetentionPending -> true
-                | _ -> false
-
             let binding =
                 upload.LibraryPreparation
                 |> Option.defaultWith (fun () -> invalidOp "The upload session has no Library binding.")
 
-            let manifest =
-                upload.FinalizedManifest
-                |> Option.defaultWith (fun () -> invalidOp "The upload session has no completed manifest.")
-
-            if not completed
-               || upload.RepositoryId <> repositoryId
+            if upload.RepositoryId <> repositoryId
                || binding.OperationId <> operationId
-               || binding.PrincipalId <> principalId
-               || manifest.FileContentHash <> upload.FileContentHash then
+               || binding.PrincipalId <> principalId then
                 invalidOp "The completed upload does not match this Library operation."
-            elif windowPassed now upload then
+
+            match upload.LifecycleState with
+            | UploadSessionLifecycleState.Expired ->
+                if upload.UploadSessionId
+                   <> preparedUploadSessionId repositoryId operationId then
+                    invalidOp "The expired upload does not match this Library operation."
+
                 Error RejectionReason.PreparedContentExpired
-            else
-                Ok(binding, manifest)
+            | UploadSessionLifecycleState.Finalized
+            | UploadSessionLifecycleState.RetentionPending ->
+                let manifest =
+                    upload.FinalizedManifest
+                    |> Option.defaultWith (fun () -> invalidOp "The upload session has no completed manifest.")
+
+                if manifest.FileContentHash <> upload.FileContentHash then
+                    invalidOp "The completed upload does not match this Library operation."
+                elif windowPassed now upload then
+                    Error RejectionReason.PreparedContentExpired
+                else
+                    Ok(binding, manifest)
+            | _ -> invalidOp "The completed upload does not match this Library operation."
 
     /// Reads a completed upload before observing the expiry clock used by the consuming Library decision.
     let readAndValidatePreparedUpload (readUpload: unit -> Task<UploadSessionDto>) (getCurrentInstant: unit -> Instant) repositoryId operationId principalId =

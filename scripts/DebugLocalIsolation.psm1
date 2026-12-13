@@ -42,6 +42,13 @@ $script:NoBuildServerSettings = [ordered]@{ MSBUILDDISABLENODEREUSE = '1'; DOTNE
 # Two creation times name the same process when they differ by less than this. Win32_Process reports microseconds.
 $script:CreationTolerance = [TimeSpan]::FromMilliseconds(10).Ticks
 
+# Match AspireTestHost.newRunId so scheduled cleanup can identify this machine and owning process.
+function New-ValidationRunId {
+  $scope = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes("windows/$([Environment]::MachineName)"))).Substring(0,8).ToLowerInvariant()
+  $started = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds().ToString('x8')
+  return "$PID-$scope-$started-$([guid]::NewGuid().ToString('N').Substring(0,12))"
+}
+
 <# Returns a worktree's run id: `wt-` and 12 hex characters of a hash of its full path, case-insensitively. #>
 function Get-IsolatedRunId {
   param([Parameter(Mandatory)][string] $RepoRoot)
@@ -178,6 +185,7 @@ function Get-LaunchProfileEnvironment {
 #>
 function New-IsolatedDebugLocalPlan {
   param(
+    [string] $ValidationRunId,
     [Parameter(Mandatory)][string] $RepoRoot,
     [string] $ProjectPath = 'src/Grace.Aspire.AppHost/Grace.Aspire.AppHost.csproj',
     [string] $LaunchSettingsPath = 'src/Grace.Aspire.AppHost/Properties/launchSettings.json',
@@ -187,7 +195,10 @@ function New-IsolatedDebugLocalPlan {
   )
 
   $root = [IO.Path]::GetFullPath($RepoRoot)
-  $runId = Get-IsolatedRunId -RepoRoot $root
+  $runId = if ($ValidationRunId) {
+    if ($ValidationRunId -cnotmatch '^[1-9]\d{0,9}-[a-f0-9]{8}-[a-f0-9]{8}-[a-f0-9]{12}$') { throw 'Invalid validation run id.' }
+    $ValidationRunId
+  } else { Get-IsolatedRunId -RepoRoot $root }
   $project = if ([IO.Path]::IsPathRooted($ProjectPath)) { $ProjectPath } else { Join-Path $root $ProjectPath }
   $launchSettings = if ([IO.Path]::IsPathRooted($LaunchSettingsPath)) { $LaunchSettingsPath } else { Join-Path $root $LaunchSettingsPath }
   $topic = "grace-test-$([guid]::NewGuid().ToString('N'))"
