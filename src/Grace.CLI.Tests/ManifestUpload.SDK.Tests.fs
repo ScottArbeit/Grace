@@ -1691,3 +1691,106 @@ type ManifestUploadSdkTests() =
             finally
                 if File.Exists(tempPath) then File.Delete(tempPath)
         }
+
+    /// A dropped completion reply must lead back to the same manifest without sending the file twice.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    member _.LibraryRetriesLostCompletion(verified: bool) =
+        task {
+            let configuration = Grace.Shared.Client.Configuration.GraceConfiguration()
+            configuration.OwnerId <- Guid.NewGuid()
+            configuration.OrganizationId <- Guid.NewGuid()
+            configuration.RepositoryId <- Guid.NewGuid()
+            let operationId = Guid.NewGuid()
+            let sessionId = Guid.NewGuid()
+            let bytes = Array.create 64000 7uy
+            let path = Path.GetTempFileName()
+
+            let prepared: Grace.Types.Library.LibraryContentPreparationDto =
+                {
+                    UploadSessionId = sessionId
+                    AuthorizedScope = $"Library/{sessionId:D}"
+                    StoragePoolId = "prepared"
+                    Size = bytes.LongLength
+                    Sha256Hash = ManifestUploadSdkTests.ComputeSha256Hash bytes
+                    Blake3Hash = ContentAddress.computeBlake3Hex bytes
+                }
+
+            let mutable session =
+                { UploadSessionDto.Default with
+                    UploadSessionId = sessionId
+                    OwnerId = configuration.OwnerId
+                    OrganizationId = configuration.OrganizationId
+                    RepositoryId = configuration.RepositoryId
+                    StoragePoolId = prepared.StoragePoolId
+                    AuthorizedScope = prepared.AuthorizedScope
+                    FileContentHash = prepared.Blake3Hash
+                    ExpectedSize = prepared.Size
+                    ChunkingSuiteId = RabinChunking.SuiteName
+                    LibraryPreparation = Some { OperationId = operationId; PrincipalId = "writer"; ExpectedSha256 = prepared.Sha256Hash }
+                }
+
+            /// Return the current durable snapshot for this operation.
+            let reply id replay =
+                let result = { Session = session; OperationId = id; Events = []; WasIdempotentReplay = replay; Message = "ok" }
+                Task.FromResult(Ok(GraceReturnValue.Create result "retry"))
+
+            let mutable transfers = 0
+            let mutable completions = []
+
+            let client: ManifestUpload.ManifestUploadClient =
+                {
+                    StartSession =
+                        fun p ->
+                            Assert.That(p.OperationId, Is.EqualTo($"Library-prepare:{operationId:D}"))
+                            Assert.That(p.UploadSessionId, Is.EqualTo(sessionId))
+                            reply p.OperationId true
+                    DiscoverContentBlocks = fun p -> ManifestUploadSdkTests.EmptyDiscovery "retry" p.KeyChunkAddresses.Length
+                    IssueDedupeDiscovery = fun _ -> failwith "No candidates."
+                    ClaimReuseRanges = fun _ -> failwith "No candidates."
+                    RegisterBlockUpload = fun p -> reply p.OperationId false
+                    UploadContentBlock =
+                        fun p _ ->
+                            transfers <- transfers + 1
+                            Task.FromResult(Ok(GraceReturnValue.Create (ManifestUploadSdkTests.Placement p.ContentBlockAddress None) "retry"))
+                    ConfirmBlockUploaded = fun p -> reply p.OperationId false
+                    FinalizeManifest =
+                        fun p ->
+                            completions <- (p.OperationId, p.Manifest) :: completions
+
+                            if session.FinalizedManifest.IsNone then
+                                session <-
+                                    { session with
+                                        LifecycleState = UploadSessionLifecycleState.RetentionPending
+                                        CompletedAt = Some(NodaTime.Instant.FromUnixTimeSeconds 10L)
+                                        FinalizedManifest = Some p.Manifest
+                                        FinalizedManifestAddress = Some p.Manifest.ManifestAddress
+                                    }
+
+                                Task.FromResult(Error(GraceError.Create "lost reply" "retry"))
+                            else
+                                reply p.OperationId verified
+                }
+
+            /// Model the caller keeping its frozen request after a failed attempt.
+            let attempt retry =
+                task {
+                    try
+                        do! Grace.CLI.Command.LibraryManifestUpload.uploadPrepared client retry configuration operationId prepared "retry.bin" path "retry"
+                        return None
+                    with
+                    | :? InvalidOperationException as error -> return Some error.Message
+                }
+
+            try
+                File.WriteAllBytes(path, bytes)
+                let! first = attempt false
+                Assert.That(first, Is.EqualTo(Some "lost reply"))
+                let! second = attempt true
+                Assert.That(transfers, Is.EqualTo(1))
+                Assert.That(completions, Has.Length.EqualTo(2))
+                Assert.That(completions.Head = completions[1], Is.True)
+                Assert.That(second.IsNone, Is.EqualTo(verified))
+            finally
+                File.Delete path
+        }

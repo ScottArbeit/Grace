@@ -1570,6 +1570,7 @@ module internal LibrarySynchronization =
     /// expired, as stored after its replacement.
     let private submitLocal (configuration: GraceConfiguration) correlationId (operation: PendingOperation) =
         task {
+            let retry = operation.RequestJson.IsSome
             let mutable operation = operation
 
             use objectLease =
@@ -1635,12 +1636,26 @@ module internal LibrarySynchronization =
                        <> prepared.UploadSessionId then
                         invalidOp "Prepared Library session changed after the request was frozen."
 
-                    let objectPath = LibraryFilesystem.objectPath configuration operation.SourceObject.Value
+                    let source = operation.SourceObject.Value
 
-                    let! uploaded =
-                        LibraryManifestUpload.uploadPrepared configuration operation.OperationId prepared operation.SourcePath objectPath correlationId
+                    if source.Content.Blake3Hash <> prepared.Blake3Hash
+                       || source.Content.Sha256Hash <> prepared.Sha256Hash
+                       || source.Content.Size <> prepared.Size then
+                        invalidOp "Prepared Library content does not match the saved file."
 
-                    value uploaded |> ignore
+                    let objectPath = LibraryFilesystem.objectPath configuration source
+
+                    do!
+                        LibraryManifestUpload.uploadPrepared
+                            ManifestUpload.serverClient
+                            retry
+                            configuration
+                            operation.OperationId
+                            prepared
+                            operation.SourcePath
+                            objectPath
+                            correlationId
+
                     let updated = LibraryOperation.uploaded operation
                     updateOperation configuration.GraceStatusFile configuration.RepositoryId operation updated
                     operation <- updated
