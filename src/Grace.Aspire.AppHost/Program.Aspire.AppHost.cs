@@ -8,30 +8,293 @@ using Grace.Shared;
 using static Grace.Shared.Utilities;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using Microsoft.FSharp.Core;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
-using System.Text.Json;
+using System.Security.Cryptography;
 using static Grace.Types.Common;
 using static Shared::Grace.Shared.Constants;
 
 public partial class Program
 {
+    /// <summary>Defines the fixed Library Cosmos containers and their ordered hierarchical partition-key paths.</summary>
+    internal static readonly IReadOnlyDictionary<string, string[]> LibraryContainers =
+        new Dictionary<string, string[]>(StringComparer.Ordinal)
+        {
+            ["grace-library-control"] = ["/PartitionKey"],
+            ["grace-library-changes"] = ["/PartitionKey", "/PartitionKey2"],
+            ["grace-library-current"] = ["/PartitionKey", "/PartitionKey2"],
+            ["grace-library-receipts"] = ["/PartitionKey", "/PartitionKey2", "/PartitionKey3"],
+            ["grace-library-baselines"] = ["/PartitionKey", "/PartitionKey2", "/PartitionKey3"]
+        };
     private const string AspireResourceModeEnvVar = "ASPIRE_RESOURCE_MODE";
     private const string AspireResourceModeLocal = "Local";
     private const string AspireResourceModeAzure = "Azure";
     private const string GraceEventTopicResourceName = "grace-event-topic";
     private const string GraceEventSubscriptionResourceName = "grace-event-subscription";
-    private const string OperationalFactsTopicResourceName = "grace-operational-facts-topic";
-    private const string OperationalFactsProcessorSubscriptionName = "operational-facts-processor";
-    private const string OperationalFactsProcessorSubscriptionResourceName = "grace-operational-facts-processor-subscription";
-    private const string OperationalFactsProcessorSubscriptionSettingName = "grace__azure_service_bus__operational_facts_processor_subscription";
-    private const string OperationsSqlConnectionStringSettingName = "grace__operations__sql__connectionstring";
+    private const string OperationsSqlConnectionStringSettingName = EnvironmentVariables.OperationsSqlConnectionString;
+    internal const string DebugAzureBootstrapModeEnvironmentVariable = "GRACE_DEBUGAZURE_BOOTSTRAP_MODE";
+    internal const string DebugAzureBootstrapUserIdEnvironmentVariable = "GRACE_DEBUGAZURE_BOOTSTRAP_USER_ID";
+    internal const string DebugAzureBootstrapModeSuppress = "Suppress";
+    internal const string DebugAzureBootstrapModeExactUser = "ExactUser";
 
-    private static void Main(string[] args)
+    internal sealed record AuthorizationBootstrapSettings(string? Users, string? Groups);
+
+    /// <summary>Holds local emulator data, logs, and config for DebugLocal and test runs.</summary>
+    internal static string LocalStateRoot =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".grace", "aspire");
+
+    /// <summary>Holds a folder of disposable state for each test run.</summary>
+    internal static string TestRunsRoot => Path.Combine(LocalStateRoot, "test-runs");
+
+    /// <summary>Holds one test run's disposable state, such as its Azurite data, apart from every other run's.</summary>
+    internal static string GetTestRunStateRoot(string runId) => Path.Combine(TestRunsRoot, runId);
+
+    /// <summary>Holds a folder of Grace.Server logs for each test run.</summary>
+    internal static string TestRunLogsRoot => Path.Combine(LocalStateRoot, "logs", "test-runs");
+
+    /// <summary>Holds one test run's Grace.Server logs, so its failure diagnostics read its own newest log.</summary>
+    internal static string GetTestRunLogDirectory(string runId) => Path.Combine(TestRunLogsRoot, runId);
+
+    /// <summary>Names the file where a test run's Grace.Server records the address it bound.</summary>
+    internal static string GetGraceServerListenAddressFile(string runId) =>
+        Path.Combine(GetTestRunStateRoot(runId), "grace-server.address");
+
+    /// <summary>The argument `start-debuglocal.ps1 -Isolated` passes, with the run id after it, to mark a worktree's
+    /// isolated DebugLocal stack.</summary>
+    internal const string IsolatedRunArgumentPrefix = "--grace-isolated-run-id=";
+
+    /// <summary>Returns the run id an isolated DebugLocal launch passed, or null for every other launch.</summary>
+    internal static string? GetIsolatedRunId(string[] args) =>
+        args.LastOrDefault(argument => argument.StartsWith(IsolatedRunArgumentPrefix, StringComparison.Ordinal)) is { } marked
+        && marked.Length > IsolatedRunArgumentPrefix.Length
+            ? marked[IsolatedRunArgumentPrefix.Length..]
+            : null;
+
+    /// <summary>Builds the AppHost's options. An isolated DebugLocal stack runs without the Aspire dashboard: Grace.Server
+    /// gets the test namespace's Service Bus connection string, and the dashboard would show it among Grace.Server's
+    /// environment variables.</summary>
+    internal static DistributedApplicationOptions CreateBuilderOptions(string[] args) =>
+        new() { Args = args, DisableDashboard = GetIsolatedRunId(args) is not null };
+
+    /// <summary>The names under which an isolated stack's launcher can hand this process the test namespace's Service
+    /// Bus connection string.</summary>
+    private static readonly string[] IsolatedServiceBusConnectionStringSettings =
+        [EnvironmentVariables.AzureServiceBusConnectionString, "GRACE_TEST_SERVICEBUS_CONNECTION_STRING"];
+
+    /// <summary>Returns the Service Bus connection string an isolated stack's launcher handed this process, and removes
+    /// every name it could have used from this process's environment. Aspire's orchestrator copies that environment to
+    /// every process it starts, the build it coordinates for Grace.Server and the container runtime's commands included,
+    /// so the string reaches Grace.Server only as Grace.Server's own setting.</summary>
+    internal static string? TakeIsolatedServiceBusConnectionString()
+    {
+        var connectionString = Environment.GetEnvironmentVariable(EnvironmentVariables.AzureServiceBusConnectionString);
+
+        foreach (var name in IsolatedServiceBusConnectionStringSettings)
+        {
+            Environment.SetEnvironmentVariable(name, null);
+        }
+
+        return connectionString;
+    }
+
+    /// <summary>Holds an isolated DebugLocal stack's TEMP folder, where its Grace.Server writes its request logs.</summary>
+    internal static string GetIsolatedRunTempDirectory(string runId) => Path.Combine(GetTestRunStateRoot(runId), "temp");
+
+    /// <summary>A value Grace.Server reads as unset. Windows drops an empty environment variable, and the process would
+    /// then inherit the developer's own value.</summary>
+    internal const string UnsetValue = " ";
+
+    /// <summary>Gives a test run's Grace.Server port 0 at its first launch, and the port that launch bound at every
+    /// later launch, so a restart keeps the address the test host already uses.</summary>
+    internal static string GetGraceServerTestListenUrl(string listenAddressFile)
+    {
+        var recorded = Shared::Grace.Shared.Utilities.tryReadListenAddress(listenAddressFile);
+        var port = FSharpOption<Uri>.get_IsSome(recorded) ? recorded.Value.Port : 0;
+        return "http://127.0.0.1:" + port;
+    }
+
+    /// <summary>Chooses the hosted Grace.Cache's database path and managed root. A test run keeps them in its own state
+    /// folder, so it never shares a cache with DebugLocal or another run. DebugLocal uses both configured paths, or with
+    /// neither a Grace/Cache/DebugLocal folder under local application data, which must be an absolute path. That
+    /// folder is apart from a standalone `dotnet run`'s, so both can run at once. One path without the other is refused,
+    /// because the database records which ZIPs the managed root holds.</summary>
+    internal static (string DatabasePath, string ManagedRoot) GetGraceCacheStoragePaths(
+        string? testRunId,
+        string? configuredDatabasePath,
+        string? configuredManagedRoot,
+        string localApplicationData)
+    {
+        if (testRunId is not null)
+        {
+            var runCacheRoot = Path.Combine(GetTestRunStateRoot(testRunId), "cache");
+            return (Path.Combine(runCacheRoot, "cache.db"), Path.Combine(runCacheRoot, "managed"));
+        }
+
+        var hasDatabasePath = !string.IsNullOrWhiteSpace(configuredDatabasePath);
+        var hasManagedRoot = !string.IsNullOrWhiteSpace(configuredManagedRoot);
+
+        if (hasDatabasePath && hasManagedRoot)
+        {
+            return (configuredDatabasePath!, configuredManagedRoot!);
+        }
+
+        if (hasDatabasePath || hasManagedRoot)
+        {
+            throw new InvalidOperationException(
+                "Set both Cache__DatabasePath and Cache__ManagedRoot, or neither: the database and its managed root stay paired.");
+        }
+
+        if (string.IsNullOrWhiteSpace(localApplicationData) || !Path.IsPathFullyQualified(localApplicationData))
+        {
+            throw new InvalidOperationException(
+                "Grace.Cache needs Cache__DatabasePath and Cache__ManagedRoot: the local application data folder is "
+                + "unavailable, so there is no default.");
+        }
+
+        var localRoot = Path.Combine(localApplicationData, "Grace", "Cache", "DebugLocal");
+        return (Path.Combine(localRoot, "cache.db"), Path.Combine(localRoot, "managed"));
+    }
+
+    /// <summary>A range of Orleans silo and gateway port pairs: pair i is silo port SiloPortBase + i and gateway port
+    /// GatewayPortBase + i.</summary>
+    internal sealed record OrleansPortPool(int SiloPortBase, int GatewayPortBase, int PairCount);
+
+    /// <summary>The port pairs hosted test runs lease. The silo ports start above Orleans' default silo port and the
+    /// gateway ports above its default gateway port, which DebugLocal keeps, and both end below the OS's dynamic port
+    /// range, so a run's own outbound connections can't take one of its ports.</summary>
+    internal static readonly OrleansPortPool OrleansTestPortPool = new(11112, 30001, 800);
+
+    /// <summary>A hosted test run's Orleans silo and gateway ports. The lease holds a loopback UDP socket bound to each
+    /// port number. A bound port is exclusive across every process and account on the machine, so no other test run
+    /// leases the pair, and the OS frees it when the process exits, so a run that crashes frees its pair. No datagram
+    /// is ever sent or read, and the TCP ports Orleans binds are separate from these UDP ports.</summary>
+    internal sealed class OrleansPortLease(int siloPort, int gatewayPort, Socket siloToken, Socket gatewayToken) : IDisposable
+    {
+        internal int SiloPort { get; } = siloPort;
+        internal int GatewayPort { get; } = gatewayPort;
+
+        public void Dispose()
+        {
+            siloToken.Dispose();
+            gatewayToken.Dispose();
+        }
+    }
+
+    /// <summary>Claims a port number for this process by binding a loopback UDP socket to it without sharing, or
+    /// returns null when another socket holds it.</summary>
+    internal static Socket? TryClaimPortToken(int port)
+    {
+        var token = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        try
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                // Without this, Windows lets a later socket that sets SO_REUSEADDR bind the same port.
+                token.ExclusiveAddressUse = true;
+            }
+            else
+            {
+                token.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, false);
+            }
+
+            token.Bind(new IPEndPoint(IPAddress.Loopback, port));
+            return token;
+        }
+        catch (SocketException)
+        {
+            token.Dispose();
+            return null;
+        }
+    }
+
+    /// <summary>Leases the first pair in the pool whose port numbers no other process has claimed and whose two TCP
+    /// ports are free, or returns null when there is none.</summary>
+    internal static OrleansPortLease? TryLeaseOrleansPorts(OrleansPortPool pool, Func<int, bool> isFree)
+    {
+        for (var pair = 0; pair < pool.PairCount; pair++)
+        {
+            var siloPort = pool.SiloPortBase + pair;
+            var gatewayPort = pool.GatewayPortBase + pair;
+
+            // Claim first, then check, so no other test run can take either port between the check and the lease.
+            var siloToken = TryClaimPortToken(siloPort);
+            if (siloToken is null)
+            {
+                continue;
+            }
+
+            var gatewayToken = TryClaimPortToken(gatewayPort);
+            if (gatewayToken is not null && isFree(siloPort) && isFree(gatewayPort))
+            {
+                return new OrleansPortLease(siloPort, gatewayPort, siloToken, gatewayToken);
+            }
+
+            gatewayToken?.Dispose();
+            siloToken.Dispose();
+        }
+
+        return null;
+    }
+
+    /// <summary>Reports whether a silo could hold the TCP port alone now. The port must have no listener on any
+    /// address, which is the rule Grace.Server checks at startup, and this machine must let a process bind it, which
+    /// skips ports the OS reserves (Windows excludes some ranges for Hyper-V). It doesn't claim the port: the lease
+    /// keeps other test runs off it, and Grace.Server stops at startup if it finds another listener on it.</summary>
+    internal static bool IsPortFreeToBind(int port)
+    {
+        var listeners = System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners();
+        foreach (var listener in listeners)
+        {
+            if (listener.Port == port)
+            {
+                return false;
+            }
+        }
+
+        try
+        {
+            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            socket.Bind(new IPEndPoint(IPAddress.Any, port));
+            return true;
+        }
+        catch (SocketException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Each test run's Orleans port lease, by run id, held until the process exits.</summary>
+    private static readonly Dictionary<string, OrleansPortLease> orleansPortLeases = new(StringComparer.Ordinal);
+
+    /// <summary>Returns the run's Orleans port pair, leasing one the first time the run asks. A later launch of the
+    /// run's Grace.Server, such as a restart, gets the same pair, so the address in its membership row stays the
+    /// run's.</summary>
+    internal static OrleansPortLease GetOrleansPortLease(string runId)
+    {
+        lock (orleansPortLeases)
+        {
+            if (!orleansPortLeases.TryGetValue(runId, out var lease))
+            {
+                var pool = OrleansTestPortPool;
+                lease = TryLeaseOrleansPorts(pool, IsPortFreeToBind)
+                    ?? throw new InvalidOperationException(
+                        $"No Orleans port pair is free for this test run: other runs hold, or other listeners use, all "
+                        + $"{pool.PairCount} pairs from silo port {pool.SiloPortBase} and gateway port {pool.GatewayPortBase}.");
+                orleansPortLeases[runId] = lease;
+            }
+
+            return lease;
+        }
+    }
+
+    /// <summary>Starts the AppHost and returns its exit code. It returns rather than calling Environment.Exit, because
+    /// Aspire's test builder runs Main inside the test process, where Environment.Exit would end the test run.</summary>
+    private static int Main(string[] args)
     {
         try
         {
@@ -44,10 +307,12 @@ public partial class Program
                 .AddEnvironmentVariables()
                 .Build();
 
-            IDistributedApplicationBuilder builder = DistributedApplication.CreateBuilder(args);
+            var isolatedRunId = GetIsolatedRunId(args);
+            var isolatedServiceBusConnectionString = isolatedRunId is null ? null : TakeIsolatedServiceBusConnectionString();
+            IDistributedApplicationBuilder builder = DistributedApplication.CreateBuilder(CreateBuilderOptions(args));
 
             // Run-mode switch:
-            //   - Local (default): containers/emulators for Azurite, Cosmos emulator, ServiceBus emulator
+            //   - Local (default): Azurite, Cosmos emulator, and Redis with Azure Service Bus
             //   - Azure: debug locally, but use real Azure resources (connection strings from config/env/user-secrets)
             var resourceMode =
                 Environment.GetEnvironmentVariable(AspireResourceModeEnvVar)
@@ -61,24 +326,34 @@ public partial class Program
                 isRunMode &&
                 resourceMode.Equals(AspireResourceModeAzure, StringComparison.OrdinalIgnoreCase);
             var isTestRun =
-                Environment.GetEnvironmentVariable("GRACE_TESTING") is string testValue
+                Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTesting) is string testValue
                 && (testValue.Equals("1", StringComparison.OrdinalIgnoreCase)
                     || testValue.Equals("true", StringComparison.OrdinalIgnoreCase));
             var runSuffix = isTestRun
-                ? (Environment.GetEnvironmentVariable("GRACE_TEST_RUN_ID") ?? Guid.NewGuid().ToString("N"))
+                ? (Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTestRunId) ?? Guid.NewGuid().ToString("N"))
+                : null;
+            // Only the hosted test harness supplies GRACE_TEST_RUN_ID, and only its runs get disposable per-run folders.
+            // DebugLocal also sets GRACE_TESTING, and it must keep reusing the same Azurite data and log folder.
+            var testRunId = isTestRun && Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTestRunId) is { Length: > 0 } suppliedRunId
+                ? suppliedRunId
                 : null;
             static bool IsTruthy(string? value) =>
                 !string.IsNullOrWhiteSpace(value)
                 && (value.Equals("1", StringComparison.OrdinalIgnoreCase)
                     || value.Equals("true", StringComparison.OrdinalIgnoreCase)
                     || value.Equals("yes", StringComparison.OrdinalIgnoreCase));
-            var skipServiceBus = isTestRun && IsTruthy(Environment.GetEnvironmentVariable("GRACE_TEST_SKIP_SERVICEBUS"));
-            var useFixedTestPorts = isTestRun && IsTruthy(Environment.GetEnvironmentVariable("GRACE_TEST_FIXED_PORTS"));
-            var pubSubSystem = skipServiceBus ? "UnknownPubSubProvider" : "AzureServiceBus";
-            if (isTestRun)
+            var useFixedTestPorts = isTestRun && IsTruthy(Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTestFixedPorts));
+            if (isolatedRunId is not null && (isPublishMode || isAzureDebugRun || testRunId != isolatedRunId || useFixedTestPorts))
             {
-                CleanupDockerContainers(new[] { "servicebus-sql", "servicebus-emulator" });
+                throw new InvalidOperationException(
+                    $"An isolated DebugLocal stack runs only in Local mode with GRACE_TESTING=1, GRACE_TEST_RUN_ID={isolatedRunId}, and no GRACE_TEST_FIXED_PORTS. Start it with: pwsh ./scripts/start-debuglocal.ps1 -Isolated");
             }
+
+            const string pubSubSystem = "AzureServiceBus";
+
+            // A test run lets Aspire pick each emulator's host port, so runs from other worktrees, and DebugLocal, can
+            // run beside it. GRACE_TEST_FIXED_PORTS keeps the DebugLocal ports for a test run started by hand.
+            int? HostPort(int port) => isTestRun && !useFixedTestPorts ? null : port;
 
             // Redis: keep local container for both run modes (Local + Azure debug), and even in publish mode if you like.
             var redisContainerName = runSuffix is null ? "redis" : $"redis-{runSuffix}";
@@ -86,7 +361,8 @@ public partial class Program
                 .WithContainerName(redisContainerName)
                 //.WithLifetime(ContainerLifetime.Session)
                 .WithEnvironment("ACCEPT_EULA", "Y")
-                .WithEndpoint(targetPort: 6379, port: 6379);
+                .WithEndpoint(targetPort: 6379, port: HostPort(6379), name: "tcp", scheme: "tcp");
+            var redisEndpoint = redis.GetEndpoint("tcp");
             if (isTestRun)
             {
                 redis.WithLifetime(ContainerLifetime.Session);
@@ -100,11 +376,35 @@ public partial class Program
 
                 // Common settings for local debugging
                 var otlpEndpoint = configuration["grace:otlp_endpoint"] ?? "http://localhost:18889";
-                var stateRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".grace", "aspire");
-                var logDirectory = Path.Combine(stateRoot, "logs");
+                var stateRoot = LocalStateRoot;
+                var logDirectory =
+                    testRunId is null ? Path.Combine(stateRoot, "logs") : GetTestRunLogDirectory(testRunId);
 
                 Directory.CreateDirectory(stateRoot);
                 Directory.CreateDirectory(logDirectory);
+
+                // Hosted test runs don't host Grace.Cache: no test uses it, and the tests that need a cache start their
+                // own on port 0. A GRACE_TEST_FIXED_PORTS run keeps it, with its storage in the run's own folder, so no
+                // test run shares a cache database with DebugLocal or with another run.
+                IResourceBuilder<Aspire.Hosting.Dotnet.DotnetProjectResource>? graceCache = null;
+                if (testRunId is null || useFixedTestPorts)
+                {
+                    var cacheTargetPort = GetAvailableTcpPort();
+                    var cacheUrl = "http://127.0.0.1:" + cacheTargetPort;
+                    graceCache = builder.AddDotnetProject("grace-cache", "..\\Grace.Cache\\Grace.Cache.fsproj")
+                        .WithEnvironment("ASPNETCORE_URLS", cacheUrl)
+                        .WithHttpEndpoint(targetPort: cacheTargetPort, name: "http");
+                    var forwardedCacheKeys = new List<string>();
+                    var (cacheDatabasePath, cacheManagedRoot) = GetGraceCacheStoragePaths(
+                        testRunId,
+                        ResolveSetting(configuration, "Cache__DatabasePath"),
+                        ResolveSetting(configuration, "Cache__ManagedRoot"),
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify));
+                    AddOptionalEnvironment(graceCache, "Cache__DatabasePath", cacheDatabasePath, forwardedCacheKeys);
+                    AddOptionalEnvironment(graceCache, "Cache__ManagedRoot", cacheManagedRoot, forwardedCacheKeys);
+                    AddOptionalEnvironment(graceCache, configuration, "GRACE_CACHE_MAX_CONCURRENT_FILLS", forwardedCacheKeys);
+                    LogForwardedSettings("Grace.Cache local settings", forwardedCacheKeys);
+                }
 
                 // These get set in both Local and Azure-debug runs.
                 var orleansClusterId = configuration[getConfigKey(EnvironmentVariables.OrleansClusterId)] ?? "local";
@@ -118,7 +418,7 @@ public partial class Program
 
                 Console.WriteLine($"Using Orleans ClusterId='{orleansClusterId}' and ServiceId='{orleansServiceId}'.");
 
-                var graceServer = builder.AddProject("grace-server", "..\\Grace.Server\\Grace.Server.fsproj")
+                var graceServer = builder.AddDotnetProject("grace-server", "..\\Grace.Server\\Grace.Server.fsproj")
                     .WithParentRelationship(redis)
                     .WithEnvironment("ASPNETCORE_ENVIRONMENT", "Development")
                     .WithEnvironment("DOTNET_ENVIRONMENT", "Development")
@@ -127,20 +427,76 @@ public partial class Program
                     .WithEnvironment(EnvironmentVariables.DirectoryVersionContainerName, "directoryversions")
                     .WithEnvironment(EnvironmentVariables.DiffContainerName, "diffs")
                     .WithEnvironment(EnvironmentVariables.ZipFileContainerName, "zipfiles")
-                    .WithEnvironment(EnvironmentVariables.RedisHost, "127.0.0.1")
-                    .WithEnvironment(EnvironmentVariables.RedisPort, "6379")
                     .WithEnvironment(EnvironmentVariables.OrleansClusterId, orleansClusterId)
                     .WithEnvironment(EnvironmentVariables.OrleansServiceId, orleansServiceId)
                     .WithEnvironment(EnvironmentVariables.GracePubSubSystem, pubSubSystem)
                     .AsHttp2Service()
                     .WithOtlpExporter();
 
+                if (isTestRun && !useFixedTestPorts && runSuffix is not null)
+                {
+                    // Orleans listens with SO_REUSEADDR, so two silos on one port both start and a client can reach
+                    // the other run's silo. Each test run leases its own silo and gateway ports. DebugLocal and
+                    // GRACE_TEST_FIXED_PORTS runs keep Orleans' defaults.
+                    var orleansPorts = GetOrleansPortLease(runSuffix);
+                    graceServer
+                        .WithEnvironment(EnvironmentVariables.OrleansSiloPort, orleansPorts.SiloPort.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                        .WithEnvironment(EnvironmentVariables.OrleansGatewayPort, orleansPorts.GatewayPort.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    Console.WriteLine($"Using Orleans silo port {orleansPorts.SiloPort} and gateway port {orleansPorts.GatewayPort}.");
+                }
+
+                if (isolatedRunId is not null)
+                {
+                    // An isolated stack shares no telemetry sink with another stack: no dashboard collects its traces,
+                    // it sends none to Azure Monitor, and it writes its request logs under its own TEMP folder.
+                    // Grace.Server falls back to its configuration, user secrets included, for an unset Application
+                    // Insights connection string; the Azure Monitor off switch is read from the process environment only.
+                    var runTemp = GetIsolatedRunTempDirectory(isolatedRunId);
+                    Directory.CreateDirectory(runTemp);
+                    graceServer
+                        .WithEnvironment("OTLP_ENDPOINT_URL", UnsetValue)
+                        .WithEnvironment(EnvironmentVariables.ApplicationInsightsConnectionString, UnsetValue)
+                        .WithEnvironment(EnvironmentVariables.AzureMonitorDisabled, "true")
+                        .WithEnvironment("TEMP", runTemp)
+                        .WithEnvironment("TMP", runTemp);
+                    otlpEndpoint = "none: an isolated stack exports no traces";
+                }
+
+                graceCache?
+                    .WithReference(graceServer)
+                    .WithEnvironment("GRACE_SERVER_URI", graceServer.GetEndpoint("http"));
+
                 var forwardedAuthKeys = new List<string>();
                 AddOptionalEnvironment(graceServer, configuration, EnvironmentVariables.GraceAuthOidcAuthority, forwardedAuthKeys);
                 AddOptionalEnvironment(graceServer, configuration, EnvironmentVariables.GraceAuthOidcAudience, forwardedAuthKeys);
+                var authorizationBootstrapSettings = ResolveAuthorizationBootstrapSettings(configuration, isAzureDebugRun);
+                AddOptionalEnvironment(
+                    graceServer,
+                    EnvironmentVariables.GraceAuthzBootstrapSystemAdminUsers,
+                    authorizationBootstrapSettings.Users,
+                    forwardedAuthKeys);
+                AddOptionalEnvironment(
+                    graceServer,
+                    EnvironmentVariables.GraceAuthzBootstrapSystemAdminGroups,
+                    authorizationBootstrapSettings.Groups,
+                    forwardedAuthKeys);
                 LogForwardedSettings("Grace.Server auth settings", forwardedAuthKeys);
 
-                if (isTestRun && !useFixedTestPorts)
+                if (testRunId is not null && !useFixedTestPorts)
+                {
+                    // Grace.Server binds port 0, so the OS picks the port at bind time and nothing can take it first.
+                    // It records the port it bound for the test host, and a restart binds that same port again so
+                    // the test host's address stays valid. Aspire's proxy needs the port up front, so there's no
+                    // Aspire endpoint here.
+                    var listenAddressFile = GetGraceServerListenAddressFile(testRunId);
+                    graceServer
+                        .WithEnvironment(EnvironmentVariables.GraceListenAddressFile, listenAddressFile)
+                        .WithEnvironment(context =>
+                        {
+                            context.EnvironmentVariables["ASPNETCORE_URLS"] = GetGraceServerTestListenUrl(listenAddressFile);
+                        });
+                }
+                else if (isTestRun && !useFixedTestPorts)
                 {
                     var graceTargetPort = GetAvailableTcpPort();
 
@@ -163,33 +519,24 @@ public partial class Program
                     // DebugLocal (default): containers/emulators
                     // -------------------------
                     Console.WriteLine("Configuring Grace.Server for DebugLocal with local emulators.");
-                    var azuriteDataPath = Path.Combine(stateRoot, "azurite");
+                    graceServer.WithEnvironment(async context =>
+                    {
+                        var endpoint = await redisEndpoint.GetValueAsync(context.CancellationToken);
+                        if (string.IsNullOrWhiteSpace(endpoint))
+                        {
+                            throw new InvalidOperationException("Aspire did not allocate the local Redis endpoint.");
+                        }
+
+                        var endpointUri = new Uri(endpoint);
+                        context.EnvironmentVariables[EnvironmentVariables.RedisHost] = endpointUri.Host;
+                        context.EnvironmentVariables[EnvironmentVariables.RedisPort] = endpointUri.Port.ToString();
+                    });
+                    var azuriteDataPath =
+                        testRunId is null ? Path.Combine(stateRoot, "azurite") : Path.Combine(GetTestRunStateRoot(testRunId), "azurite");
                     var cosmosCertPath = Path.Combine(stateRoot, "cosmos-cert");
-                    var serviceBusConfigPath = Path.Combine(stateRoot, "servicebus");
 
                 Directory.CreateDirectory(azuriteDataPath);
                 Directory.CreateDirectory(cosmosCertPath);
-                Directory.CreateDirectory(serviceBusConfigPath);
-
-                var serviceBusTopicName =
-                    ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusTopic)
-                    ?? Constants.GraceEventStreamTopic;
-                var operationalFactsTopicName =
-                    ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusOperationalFactsTopic)
-                    ?? Constants.GraceOperationalFactsTopic;
-                var serviceBusSubscriptionName =
-                    ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusSubscription)
-                    ?? "grace-server";
-
-                // Create Service Bus emulator config (when enabled for tests)
-                string? serviceBusConfigFile = null;
-                if (!skipServiceBus)
-                {
-                    serviceBusConfigFile = Path.Combine(
-                        serviceBusConfigPath,
-                        $"config_{Process.GetCurrentProcess().Id}_{Guid.NewGuid():N}.json");
-                    CreateServiceBusConfiguration(serviceBusConfigFile, configuration);
-                }
 
                     var azuriteContainerName = runSuffix is null ? "azurite" : $"azurite-{runSuffix}";
                     var azurite = builder.AddContainer("azurite", "mcr.microsoft.com/azure-storage/azurite", "latest")
@@ -203,9 +550,9 @@ public partial class Program
                         .WithBindMount(azuriteDataPath, "/data")
                         //.WithLifetime(ContainerLifetime.Session)
                         .WithEnvironment("AZURITE_ACCOUNTS", "gracevcsdevelopment:Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==")
-                        .WithEndpoint(targetPort: 10000, port: 10000, name: "blob", scheme: "http")
-                        .WithEndpoint(targetPort: 10001, port: 10001, name: "queue", scheme: "http")
-                        .WithEndpoint(targetPort: 10002, port: 10002, name: "table", scheme: "http");
+                        .WithEndpoint(targetPort: 10000, port: HostPort(10000), name: "blob", scheme: "http")
+                        .WithEndpoint(targetPort: 10001, port: HostPort(10001), name: "queue", scheme: "http")
+                        .WithEndpoint(targetPort: 10002, port: HostPort(10002), name: "table", scheme: "http");
                     if (isTestRun)
                     {
                         azurite.WithLifetime(ContainerLifetime.Session);
@@ -225,7 +572,7 @@ public partial class Program
 #pragma warning disable ASPIRECOSMOSDB001
                     var cosmosEmulatorContainerName = runSuffix is null ? "cosmosdb-emulator" : $"cosmosdb-emulator-{runSuffix}";
                     var cosmos = builder.AddAzureCosmosDB("cosmos")
-                        .RunAsPreviewEmulator(emulator =>
+                        .RunAsEmulator(emulator =>
                         {
                             emulator
                                 .WithContainerName(cosmosEmulatorContainerName)
@@ -237,8 +584,8 @@ public partial class Program
                                 .WithEnvironment("ENABLE_OTLP_EXPORTER", "true")
                                 .WithEnvironment("LOG_LEVEL", "info")
                                 .WithArgs("--protocol", "https")
-                                .WithDataExplorer(1234)
-                                .WithGatewayPort(cosmosGatewayHostPort);
+                                .WithDataExplorer(HostPort(1234))
+                                .WithGatewayPort(HostPort(cosmosGatewayHostPort));
 
                             if (isTestRun)
                             {
@@ -247,9 +594,16 @@ public partial class Program
                         });
 #pragma warning restore ASPIRECOSMOSDB001
 
-                    _ = cosmos.AddCosmosDatabase(cosmosDatabaseName)
-                        .AddContainer(cosmosDbContainerName, "/PartitionKey");
+                    var cosmosDatabase = cosmos.AddCosmosDatabase(cosmosDatabaseName);
+                    _ = cosmosDatabase.AddContainer(cosmosDbContainerName, "/PartitionKey");
+
+                    foreach (var libraryContainer in LibraryContainers)
+                    {
+                        _ = cosmosDatabase.AddContainer(libraryContainer.Key, libraryContainer.Value);
+                    }
+
                     var cosmosConnStr = cosmos.Resource.ConnectionStringExpression;
+                    var libraryTokenSecret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
 
                     graceServer
                         .WithParentRelationship(azurite)
@@ -264,124 +618,43 @@ public partial class Program
                         .WithEnvironment(EnvironmentVariables.AzureCosmosDBConnectionString, cosmosConnStr)
                         .WithEnvironment(EnvironmentVariables.AzureCosmosDBDatabaseName, cosmosDatabaseName)
                         .WithEnvironment(EnvironmentVariables.AzureCosmosDBContainerName, cosmosDbContainerName)
+                        .WithEnvironment(EnvironmentVariables.LibrariesTokenSecret, libraryTokenSecret)
                         .WithEnvironment(EnvironmentVariables.GraceLogDirectory, logDirectory)
                         .WithEnvironment(EnvironmentVariables.DebugEnvironment, "Local");
 
-                    if (!skipServiceBus)
+                    if (testRunId is not null && !useFixedTestPorts)
                     {
-                        // Service Bus emulator
-                        var serviceBusSqlPassword = configuration["grace:azure_service_bus:sqlpassword"] ?? "SqlIsAwesome1!";
-                        var serviceBusConfigFilePath =
-                            serviceBusConfigFile ?? throw new InvalidOperationException("Service Bus config file was not created.");
-
-                        var serviceBusSqlResourceName = runSuffix is null ? "servicebus-sql" : $"servicebus-sql-{runSuffix}";
-                        var serviceBusSql = builder.AddContainer(serviceBusSqlResourceName, "mcr.microsoft.com/mssql/server", "2022-latest")
-                            .WithContainerName(serviceBusSqlResourceName)
-                            .WithEnvironment("ACCEPT_EULA", "Y")
-                            .WithEnvironment("MSSQL_SA_PASSWORD", serviceBusSqlPassword)
-                            //.WithLifetime(ContainerLifetime.Session)
-                            .WithEndpoint(targetPort: 1433, name: "sql", scheme: "tcp");
-                        if (isTestRun)
-                        {
-                            serviceBusSql.WithEnvironment("MSSQL_MEMORY_LIMIT_MB", "1024");
-                        }
-                        else
-                        {
-                            var memoryLimit = configuration["grace:azure_service_bus:sqlmemory"];
-                            if (!string.IsNullOrWhiteSpace(memoryLimit))
-                            {
-                                serviceBusSql.WithEnvironment("MSSQL_MEMORY_LIMIT_MB", memoryLimit);
-                            }
-                        }
-                        if (isTestRun)
-                        {
-                            serviceBusSql.WithLifetime(ContainerLifetime.Session);
-                        }
-
-                        var serviceBusSqlEndpoint = serviceBusSql.GetEndpoint("sql");
-
-                        var serviceBusEmulatorResourceName = runSuffix is null ? "servicebus-emulator" : $"servicebus-emulator-{runSuffix}";
-                        var serviceBusEmulator = builder.AddContainer(serviceBusEmulatorResourceName, "mcr.microsoft.com/azure-messaging/servicebus-emulator", "latest")
-                            .WithContainerName(serviceBusEmulatorResourceName)
-                            .WithParentRelationship(serviceBusSql)
-                            .WithEnvironment("ACCEPT_EULA", "Y")
-                            .WithEnvironment("MSSQL_SA_PASSWORD", serviceBusSqlPassword)
-                            .WithEnvironment("SQL_SERVER", serviceBusSqlResourceName)
-                            .WithEnvironment("SQL_WAIT_INTERVAL", "10")
-                            //.WithLifetime(ContainerLifetime.Session)
-                            .WithBindMount(serviceBusConfigFilePath, "/ServiceBus_Emulator/ConfigFiles/Config.json")
-                            .WithEndpoint(targetPort: 5672, port: 5672, name: "amqp", scheme: "amqp")
-                            .WithEndpoint(targetPort: 5300, port: 5300, name: "management", scheme: "http");
-                        if (isTestRun)
-                        {
-                            serviceBusEmulator.WithLifetime(ContainerLifetime.Session);
-                        }
-
-                        var serviceBusAmqpEndpoint = serviceBusEmulator.GetEndpoint("amqp");
-                        var serviceBusHostAndPort = serviceBusAmqpEndpoint.Property(EndpointProperty.HostAndPort);
-
-                        graceServer
-                            .WithParentRelationship(serviceBusEmulator)
-                            .WithEnvironment(
-                                EnvironmentVariables.AzureServiceBusConnectionString,
-                                ReferenceExpression.Create(
-                                    $"Endpoint=sb://{serviceBusHostAndPort};SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;"
-                                )
-                            )
-                            .WithEnvironment(EnvironmentVariables.AzureServiceBusNamespace, "sbemulatorns")
-                            .WithEnvironment(EnvironmentVariables.AzureServiceBusTopic, serviceBusTopicName)
-                            .WithEnvironment(EnvironmentVariables.AzureServiceBusOperationalFactsTopic, operationalFactsTopicName)
-                            .WithEnvironment(OperationalFactsProcessorSubscriptionSettingName, OperationalFactsProcessorSubscriptionName)
-                            .WithEnvironment(EnvironmentVariables.AzureServiceBusSubscription, serviceBusSubscriptionName);
-
-                        _ = builder.AddProject("grace-operations-worker", "..\\Grace.Operations.Worker\\Grace.Operations.Worker.fsproj")
-                            .WithParentRelationship(serviceBusSql)
-                            .WithParentRelationship(serviceBusEmulator)
-                            .WithEnvironment("DOTNET_ENVIRONMENT", "Development")
-                            .WithEnvironment("OTLP_ENDPOINT_URL", otlpEndpoint)
-                            .WithEnvironment(
-                                EnvironmentVariables.AzureServiceBusConnectionString,
-                                ReferenceExpression.Create(
-                                    $"Endpoint=sb://{serviceBusHostAndPort};SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;"
-                                )
-                            )
-                            .WithEnvironment(EnvironmentVariables.AzureServiceBusNamespace, "sbemulatorns")
-                            .WithEnvironment(EnvironmentVariables.AzureServiceBusOperationalFactsTopic, operationalFactsTopicName)
-                            .WithEnvironment(OperationalFactsProcessorSubscriptionSettingName, OperationalFactsProcessorSubscriptionName)
-                            .WithEnvironment(async context =>
-                            {
-                                var sqlEndpoint = await serviceBusSqlEndpoint.GetValueAsync(context.CancellationToken);
-                                if (string.IsNullOrWhiteSpace(sqlEndpoint))
-                                {
-                                    throw new InvalidOperationException("Service Bus SQL endpoint was not allocated for operations worker configuration.");
-                                }
-
-                                var sqlEndpointUri = new Uri(sqlEndpoint);
-                                var sqlDataSource = BuildSqlTcpDataSource(sqlEndpointUri.Host, sqlEndpointUri.Port);
-                                context.Logger.LogInformation(
-                                    "Configured operations worker SQL data source {SqlDataSource}.",
-                                    sqlDataSource);
-                                context.EnvironmentVariables[OperationsSqlConnectionStringSettingName] =
-                                    $"Server={sqlDataSource};Initial Catalog=GraceOperations;User ID=sa;Password={serviceBusSqlPassword};TrustServerCertificate=True;Encrypt=False;";
-                            })
-                            .WithEnvironment(EnvironmentVariables.DebugEnvironment, "Local")
-                            .WithOtlpExporter();
+                        // A run with its own run id, a hosted test run or an isolated DebugLocal stack, takes Service
+                        // Bus only from its launcher: a topic only that run uses, and the test namespace's connection
+                        // string. It never falls back to user secrets, a default topic, or the developer's namespace,
+                        // so two stacks on one machine can't receive each other's events. The connection string is a
+                        // setting of Grace.Server alone: the hosted harness adds it to Grace.Server itself, and an
+                        // isolated stack's Grace.Server gets the one its launcher handed this process.
+                        graceServer.WithEnvironment(EnvironmentVariables.AzureServiceBusNamespace, string.Empty);
+                        AddOptionalEnvironment(graceServer, EnvironmentVariables.AzureServiceBusConnectionString, isolatedServiceBusConnectionString, null);
+                        AddOptionalEnvironment(graceServer, EnvironmentVariables.AzureServiceBusTopic, Environment.GetEnvironmentVariable(EnvironmentVariables.AzureServiceBusTopic), null);
+                        AddOptionalEnvironment(graceServer, EnvironmentVariables.AzureServiceBusSubscription, Environment.GetEnvironmentVariable(EnvironmentVariables.AzureServiceBusSubscription), null);
                     }
                     else
                     {
-                        Console.WriteLine("Skipping Service Bus emulator for this test run (GRACE_TEST_SKIP_SERVICEBUS=1).");
+                        graceServer
+                            .WithEnvironment(EnvironmentVariables.AzureServiceBusConnectionString, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusConnectionString))
+                            .WithEnvironment(EnvironmentVariables.AzureServiceBusNamespace, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusNamespace))
+                            .WithEnvironment(EnvironmentVariables.AzureServiceBusTopic, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusTopic) ?? Constants.GraceEventStreamTopic)
+                            .WithEnvironment(EnvironmentVariables.AzureServiceBusSubscription, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusSubscription) ?? "grace-server");
                     }
-
                     Console.WriteLine("Grace.Server DebugLocal environment configured:");
-                    Console.WriteLine("  - Azurite at http://localhost:10000-10002");
+                    var fixedPorts = HostPort(cosmosGatewayHostPort) is not null;
+                    Console.WriteLine(fixedPorts ? "  - Azurite at http://localhost:10000-10002" : "  - Azurite and Cosmos on Aspire-assigned host ports");
                     Console.WriteLine($"  - Azurite data at {azuriteDataPath}");
-                    Console.WriteLine("  - Cosmos emulator at http://localhost:8081");
-                    if (!skipServiceBus)
+                    if (fixedPorts)
                     {
-                        Console.WriteLine("  - Service Bus emulator at amqp://localhost:5672");
-                        Console.WriteLine($"  - Service Bus config at {serviceBusConfigFile}");
+                        Console.WriteLine("  - Cosmos emulator at http://localhost:8081");
                     }
-                    Console.WriteLine("  - Aspire dashboard at http://localhost:18888");
+                    Console.WriteLine(testRunId is not null && !useFixedTestPorts
+                        ? $"  - Service Bus: Azure, this run's topic '{Environment.GetEnvironmentVariable(EnvironmentVariables.AzureServiceBusTopic) ?? "<none supplied>"}'."
+                        : "  - Service Bus: Azure.");
+                    Console.WriteLine(isolatedRunId is null ? "  - Aspire dashboard at http://localhost:18888" : "  - No Aspire dashboard: an isolated stack runs without one.");
                     Console.WriteLine($"  - OTLP endpoint {otlpEndpoint}");
                 }
                 else
@@ -394,14 +667,19 @@ public partial class Program
                     var azureStorageConnectionString = ResolveSetting(configuration, EnvironmentVariables.AzureStorageConnectionString);
                     var azureStorageAccountName = ResolveSetting(configuration, EnvironmentVariables.AzureStorageAccountName);
 
-                    if (string.IsNullOrWhiteSpace(azureStorageConnectionString))
+                    if (!string.IsNullOrWhiteSpace(azureStorageAccountName))
                     {
-                        azureStorageAccountName = GetRequiredSetting(configuration, EnvironmentVariables.AzureStorageAccountName);
+                        // An explicitly selected account must not be displaced by an old user-level connection string.
+                        azureStorageConnectionString = null;
                         Console.WriteLine($"Using Azure Storage account: {azureStorageAccountName}.");
+                    }
+                    else if (!string.IsNullOrWhiteSpace(azureStorageConnectionString))
+                    {
+                        Console.WriteLine("Using Azure Storage connection string from configuration.");
                     }
                     else
                     {
-                        Console.WriteLine("Using Azure Storage connection string from configuration.");
+                        azureStorageAccountName = GetRequiredSetting(configuration, EnvironmentVariables.AzureStorageAccountName);
                     }
 
                     var cosmosdbEndpoint = GetRequiredSetting(configuration, EnvironmentVariables.AzureCosmosDBEndpoint);
@@ -409,53 +687,65 @@ public partial class Program
 
                     var cosmosDatabaseName = GetRequiredSetting(configuration, EnvironmentVariables.AzureCosmosDBDatabaseName);
                     var cosmosContainerName = GetRequiredSetting(configuration, EnvironmentVariables.AzureCosmosDBContainerName);
+                    var libraryTokenSecret = GetRequiredSetting(configuration, EnvironmentVariables.LibrariesTokenSecret);
                     var serviceBusConnectionString = ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusConnectionString);
                     var serviceBusNamespace = ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusNamespace);
                     if (string.IsNullOrWhiteSpace(serviceBusConnectionString) && string.IsNullOrWhiteSpace(serviceBusNamespace))
                     {
                         throw new InvalidOperationException(
-                            $"DebugAzure requires '{EnvironmentVariables.AzureServiceBusConnectionString}' or '{EnvironmentVariables.AzureServiceBusNamespace}' for operational usage ingestion.");
+                            $"DebugAzure requires '{EnvironmentVariables.AzureServiceBusConnectionString}' or '{EnvironmentVariables.AzureServiceBusNamespace}' for Grace events.");
                     }
                     var serviceBusTopic = ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusTopic);
-                    var operationalFactsTopic = GetRequiredSetting(configuration, EnvironmentVariables.AzureServiceBusOperationalFactsTopic);
-                    EnsureDistinctServiceBusTopics(serviceBusTopic, operationalFactsTopic);
-                    var operationalFactsProcessorSubscription =
-                        GetRequiredSetting(configuration, OperationalFactsProcessorSubscriptionSettingName);
-                    EnsureOperationalFactsProcessorSubscription(operationalFactsProcessorSubscription);
                     var serviceBusSubscription = ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusSubscription);
                     var operationsSqlConnectionString = GetRequiredSetting(configuration, OperationsSqlConnectionStringSettingName);
+                    var redisHost = ResolveSetting(configuration, EnvironmentVariables.RedisHost);
+                    var redisPort = ResolveSetting(configuration, EnvironmentVariables.RedisPort);
+                    var redisTls = ResolveSetting(configuration, EnvironmentVariables.RedisTls);
+                    var redisUsername = ResolveSetting(configuration, EnvironmentVariables.RedisUsername);
+                    var redisPassword = ResolveSetting(configuration, EnvironmentVariables.RedisPassword);
+                    var redisCaCertificate = ResolveSetting(configuration, EnvironmentVariables.RedisCaCertificate);
+
+                    if (!string.IsNullOrWhiteSpace(redisHost))
+                    {
+                        if (!IsTruthy(redisTls)
+                            || string.IsNullOrWhiteSpace(redisPort)
+                            || string.IsNullOrWhiteSpace(redisUsername)
+                            || string.IsNullOrWhiteSpace(redisPassword)
+                            || string.IsNullOrWhiteSpace(redisCaCertificate))
+                        {
+                            throw new InvalidOperationException(
+                                "DebugAzure Redis requires explicit TLS, port, ACL username, password, and CA settings.");
+                        }
+                    }
 
                     graceServer
+                        .WithEnvironment(OperationsSqlConnectionStringSettingName, operationsSqlConnectionString)
                         .WithEnvironment(EnvironmentVariables.AzureStorageAccountName, azureStorageAccountName)
                         .WithEnvironment(EnvironmentVariables.AzureStorageConnectionString, azureStorageConnectionString)
                         .WithEnvironment(EnvironmentVariables.AzureCosmosDBEndpoint, cosmosdbEndpoint)
                         .WithEnvironment(EnvironmentVariables.AzureCosmosDBDatabaseName, cosmosDatabaseName)
                         .WithEnvironment(EnvironmentVariables.AzureCosmosDBContainerName, cosmosContainerName)
+                        .WithEnvironment(EnvironmentVariables.LibrariesTokenSecret, libraryTokenSecret)
                         .WithEnvironment(EnvironmentVariables.AzureServiceBusConnectionString, serviceBusConnectionString)
                         .WithEnvironment(EnvironmentVariables.AzureServiceBusNamespace, serviceBusNamespace)
                         .WithEnvironment(EnvironmentVariables.AzureServiceBusTopic, serviceBusTopic)
-                        .WithEnvironment(EnvironmentVariables.AzureServiceBusOperationalFactsTopic, operationalFactsTopic)
-                        .WithEnvironment(OperationalFactsProcessorSubscriptionSettingName, OperationalFactsProcessorSubscriptionName)
                         .WithEnvironment(EnvironmentVariables.AzureServiceBusSubscription, serviceBusSubscription)
+                        .WithEnvironment(EnvironmentVariables.RedisHost, redisHost ?? "127.0.0.1")
+                        .WithEnvironment(EnvironmentVariables.RedisPort, redisPort ?? "6379")
+                        .WithEnvironment(EnvironmentVariables.RedisTls, redisTls)
+                        .WithEnvironment(EnvironmentVariables.RedisUsername, redisUsername)
+                        .WithEnvironment(EnvironmentVariables.RedisPassword, redisPassword)
+                        .WithEnvironment(EnvironmentVariables.RedisCaCertificate, redisCaCertificate)
                         .WithEnvironment(EnvironmentVariables.GraceLogDirectory, logDirectory)
                         .WithEnvironment(EnvironmentVariables.DebugEnvironment, "Azure");
-
-                    _ = builder.AddProject("grace-operations-worker", "..\\Grace.Operations.Worker\\Grace.Operations.Worker.fsproj")
-                        .WithEnvironment("DOTNET_ENVIRONMENT", "Development")
-                        .WithEnvironment("OTLP_ENDPOINT_URL", otlpEndpoint)
-                        .WithEnvironment(EnvironmentVariables.AzureServiceBusConnectionString, serviceBusConnectionString)
-                        .WithEnvironment(EnvironmentVariables.AzureServiceBusNamespace, serviceBusNamespace)
-                        .WithEnvironment(EnvironmentVariables.AzureServiceBusOperationalFactsTopic, operationalFactsTopic)
-                        .WithEnvironment(OperationalFactsProcessorSubscriptionSettingName, OperationalFactsProcessorSubscriptionName)
-                        .WithEnvironment(OperationsSqlConnectionStringSettingName, operationsSqlConnectionString)
-                        .WithEnvironment(EnvironmentVariables.DebugEnvironment, "Azure")
-                        .WithOtlpExporter();
 
                     Console.WriteLine("Grace.Server DebugAzure environment configured (no emulators started):");
                     Console.WriteLine("  - Azure Storage: using DefaultAzureCredential.");
                     Console.WriteLine("  - Azure Cosmos: using DefaultAzureCredential.");
                     Console.WriteLine("  - Azure Service Bus: using DefaultAzureCredential.");
-                    Console.WriteLine($"  - Operational facts processor subscription: {operationalFactsProcessorSubscription}.");
+                    Console.WriteLine(string.IsNullOrWhiteSpace(redisHost)
+                        ? "  - Redis: using the local unauthenticated container."
+                        : "  - Redis: using the TLS-authenticated infrastructure lab endpoint.");
                     Console.WriteLine("  - Aspire dashboard at http://localhost:18888");
                     Console.WriteLine($"  - OTLP endpoint {otlpEndpoint}");
                 }
@@ -470,6 +760,11 @@ public partial class Program
                 var cosmosDatabase = cosmos.AddCosmosDatabase(configuration[getConfigKey(EnvironmentVariables.AzureCosmosDBDatabaseName)] ?? "grace-dev");
                 _ = cosmosDatabase.AddContainer(configuration[getConfigKey(EnvironmentVariables.AzureCosmosDBContainerName)] ?? "grace-events", "/PartitionKey");
 
+                foreach (var libraryContainer in LibraryContainers)
+                {
+                    _ = cosmosDatabase.AddContainer(libraryContainer.Key, libraryContainer.Value);
+                }
+
                 var storage = builder.AddAzureStorage("storage");
                 var blobStorage = storage.AddBlobContainer("directoryversions");
                 var diffStorage = storage.AddBlobContainer("diffs");
@@ -479,31 +774,16 @@ public partial class Program
                 var serviceBusTopicName =
                     configuration[getConfigKey(EnvironmentVariables.AzureServiceBusTopic)]
                     ?? Constants.GraceEventStreamTopic;
-                var operationalFactsTopicName =
-                    configuration[getConfigKey(EnvironmentVariables.AzureServiceBusOperationalFactsTopic)]
-                    ?? Constants.GraceOperationalFactsTopic;
-                EnsureDistinctServiceBusTopics(serviceBusTopicName, operationalFactsTopicName);
                 var graceEventSubscriptionName =
                     configuration[getConfigKey(EnvironmentVariables.AzureServiceBusSubscription)]
                     ?? "grace-server";
                 _ = serviceBus.AddServiceBusTopic(GraceEventTopicResourceName, serviceBusTopicName)
                     .AddServiceBusSubscription(GraceEventSubscriptionResourceName, graceEventSubscriptionName);
-                _ = serviceBus.AddServiceBusTopic(
-                        OperationalFactsTopicResourceName,
-                        operationalFactsTopicName)
-                    .WithProperties(topic =>
-                    {
-                        topic.RequiresDuplicateDetection = true;
-                        topic.DuplicateDetectionHistoryTimeWindow = TimeSpan.FromMinutes(5);
-                    })
-                    .AddServiceBusSubscription(
-                        OperationalFactsProcessorSubscriptionResourceName,
-                        OperationalFactsProcessorSubscriptionName);
 
                 var otlpEndpoint = configuration["grace:otlp_endpoint"] ?? "http://localhost:18889";
                 var publishLogDirectory = configuration["grace:log_directory"] ?? "/tmp/grace-logs";
 
-                var graceServer = builder.AddProject("grace-server", "..\\Grace.Server\\Grace.Server.fsproj")
+                var graceServer = builder.AddDotnetProject("grace-server", "..\\Grace.Server\\Grace.Server.fsproj")
                     .WithReference(cosmosDatabase)
                     .WithReference(blobStorage)
                     .WithReference(diffStorage)
@@ -517,6 +797,7 @@ public partial class Program
                     .WithEnvironment(EnvironmentVariables.GraceServerUri, configuration[getConfigKey(EnvironmentVariables.GraceServerUri)] ?? "https://localhost:5001")
                     .WithEnvironment(EnvironmentVariables.AzureCosmosDBDatabaseName, configuration[getConfigKey(EnvironmentVariables.AzureCosmosDBDatabaseName)] ?? "grace-dev")
                     .WithEnvironment(EnvironmentVariables.AzureCosmosDBContainerName, configuration[getConfigKey(EnvironmentVariables.AzureCosmosDBContainerName)] ?? "grace-events")
+                    .WithEnvironment(EnvironmentVariables.LibrariesTokenSecret, configuration[getConfigKey(EnvironmentVariables.LibrariesTokenSecret)] ?? string.Empty)
                     .WithEnvironment(EnvironmentVariables.DirectoryVersionContainerName, "directoryversions")
                     .WithEnvironment(EnvironmentVariables.DiffContainerName, "diffs")
                     .WithEnvironment(EnvironmentVariables.ZipFileContainerName, "zipfiles")
@@ -526,8 +807,6 @@ public partial class Program
                     .WithEnvironment(EnvironmentVariables.OrleansServiceId, configuration[getConfigKey(EnvironmentVariables.OrleansServiceId)] ?? "grace-prod")
                     .WithEnvironment(EnvironmentVariables.GracePubSubSystem, pubSubSystem)
                     .WithEnvironment(EnvironmentVariables.AzureServiceBusTopic, serviceBusTopicName)
-                    .WithEnvironment(EnvironmentVariables.AzureServiceBusOperationalFactsTopic, operationalFactsTopicName)
-                    .WithEnvironment(OperationalFactsProcessorSubscriptionSettingName, OperationalFactsProcessorSubscriptionName)
                     .WithEnvironment(EnvironmentVariables.AzureServiceBusSubscription, configuration[getConfigKey(EnvironmentVariables.AzureServiceBusSubscription)] ?? "grace-server")
                     .WithEnvironment(EnvironmentVariables.GraceLogDirectory, publishLogDirectory)
                     .WithEnvironment(EnvironmentVariables.GraceAuthOidcAuthority, configuration[EnvironmentVariables.GraceAuthOidcAuthority])
@@ -541,6 +820,17 @@ public partial class Program
                 var forwardedAuthKeys = new List<string>();
                 AddOptionalEnvironment(graceServer, configuration, EnvironmentVariables.GraceAuthOidcAuthority, forwardedAuthKeys);
                 AddOptionalEnvironment(graceServer, configuration, EnvironmentVariables.GraceAuthOidcAudience, forwardedAuthKeys);
+                var authorizationBootstrapSettings = ResolveAuthorizationBootstrapSettings(configuration, false);
+                AddOptionalEnvironment(
+                    graceServer,
+                    EnvironmentVariables.GraceAuthzBootstrapSystemAdminUsers,
+                    authorizationBootstrapSettings.Users,
+                    forwardedAuthKeys);
+                AddOptionalEnvironment(
+                    graceServer,
+                    EnvironmentVariables.GraceAuthzBootstrapSystemAdminGroups,
+                    authorizationBootstrapSettings.Groups,
+                    forwardedAuthKeys);
                 LogForwardedSettings("Grace.Server auth settings", forwardedAuthKeys);
 
                 Console.WriteLine("Grace.Server publish/production environment configured (Azure resources with MI by default).");
@@ -560,23 +850,24 @@ public partial class Program
                 appHost.Run();
                 sw.Stop();
                 logger.LogInformation("Aspire host exited normally. elapsedMs={Elapsed}", sw.ElapsedMilliseconds);
+                return 0;
             }
             catch (Exception ex)
             {
                 sw.Stop();
                 logger.LogError(ex, "Aspire host terminated with error. elapsedMs={Elapsed}", sw.ElapsedMilliseconds);
-                Environment.Exit(1);
+                return 1;
             }
         }
         catch (Exception ex)
         {
             Console.WriteLine($"Error starting Aspire host: {ex.Message}");
             Console.WriteLine(ex.StackTrace);
-            Environment.Exit(1);
+            return 1;
         }
     }
 
-    private static string? ResolveSetting(IConfiguration configuration, string name)
+    internal static string? ResolveSetting(IConfiguration configuration, string name)
     {
         var value = Environment.GetEnvironmentVariable(name);
         if (string.IsNullOrWhiteSpace(value))
@@ -616,69 +907,64 @@ public partial class Program
             $"Missing required setting '{name}' (or '{key}') for DebugAzure.");
     }
 
-    private static void EnsureDistinctServiceBusTopics(string? graceEventTopic, string? operationalFactsTopic)
-    {
-        if (string.IsNullOrWhiteSpace(graceEventTopic) || string.IsNullOrWhiteSpace(operationalFactsTopic))
-        {
-            return;
-        }
-
-        if (graceEventTopic.Trim().Equals(operationalFactsTopic.Trim(), StringComparison.OrdinalIgnoreCase))
-        {
-            throw new InvalidOperationException(
-                $"Service Bus topic '{EnvironmentVariables.AzureServiceBusOperationalFactsTopic}' must differ from '{EnvironmentVariables.AzureServiceBusTopic}' so usage facts cannot enter the GraceEvent topic/subscriber path.");
-        }
-    }
-
-    private static void EnsureOperationalFactsProcessorSubscription(string? subscriptionName)
-    {
-        if (!OperationalFactsProcessorSubscriptionName.Equals(subscriptionName?.Trim(), StringComparison.Ordinal))
-        {
-            throw new InvalidOperationException(
-                $"DebugAzure requires existing Azure Service Bus topic '{EnvironmentVariables.AzureServiceBusOperationalFactsTopic}' to contain durable subscription '{OperationalFactsProcessorSubscriptionName}'. Set '{OperationalFactsProcessorSubscriptionSettingName}' to '{OperationalFactsProcessorSubscriptionName}' after creating that subscription.");
-        }
-    }
-
-    internal static string BuildSqlTcpDataSource(object host, object port)
-    {
-        var hostValue = Convert.ToString(host)?.Trim();
-        var portValue = Convert.ToString(port)?.Trim();
-
-        if (string.IsNullOrWhiteSpace(hostValue))
-        {
-            throw new ArgumentException("SQL host is required.", nameof(host));
-        }
-
-        if (string.IsNullOrWhiteSpace(portValue))
-        {
-            throw new ArgumentException("SQL port is required.", nameof(port));
-        }
-
-        var normalizedHost = hostValue.StartsWith("tcp:", StringComparison.OrdinalIgnoreCase)
-            ? hostValue.Substring(4)
-            : hostValue;
-
-        if (normalizedHost.Equals("localhost", StringComparison.OrdinalIgnoreCase)
-            || normalizedHost.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase))
-        {
-            normalizedHost = IPAddress.Loopback.ToString();
-        }
-
-        return $"tcp:{normalizedHost},{portValue}";
-    }
-
-    private static void AddOptionalEnvironment(
-        IResourceBuilder<ProjectResource> resource,
+    private static void AddOptionalEnvironment<T>(
+        IResourceBuilder<T> resource,
         IConfiguration configuration,
         string name,
         IList<string> forwardedKeys)
+        where T : IResourceWithEnvironment
     {
-        var value = ResolveSetting(configuration, name);
+        AddOptionalEnvironment(resource, name, ResolveSetting(configuration, name), forwardedKeys);
+    }
+
+    private static void AddOptionalEnvironment<T>(
+        IResourceBuilder<T> resource,
+        string name,
+        string? value,
+        IList<string>? forwardedKeys)
+        where T : IResourceWithEnvironment
+    {
         if (!string.IsNullOrWhiteSpace(value))
         {
             resource.WithEnvironment(name, value);
             forwardedKeys?.Add(name);
         }
+    }
+
+    internal static AuthorizationBootstrapSettings ResolveAuthorizationBootstrapSettings(
+        IConfiguration configuration,
+        bool allowDebugAzureOverride)
+    {
+        if (allowDebugAzureOverride)
+        {
+            var mode = Environment.GetEnvironmentVariable(DebugAzureBootstrapModeEnvironmentVariable);
+
+            if (DebugAzureBootstrapModeSuppress.Equals(mode, StringComparison.Ordinal))
+            {
+                return new AuthorizationBootstrapSettings(null, null);
+            }
+
+            if (DebugAzureBootstrapModeExactUser.Equals(mode, StringComparison.Ordinal))
+            {
+                var exactUserId = Environment.GetEnvironmentVariable(DebugAzureBootstrapUserIdEnvironmentVariable);
+                if (string.IsNullOrWhiteSpace(exactUserId) || exactUserId.Contains(';'))
+                {
+                    throw new InvalidOperationException(
+                        $"{DebugAzureBootstrapModeExactUser} mode requires exactly one non-empty bootstrap user ID.");
+                }
+
+                return new AuthorizationBootstrapSettings(exactUserId, null);
+            }
+
+            if (!string.IsNullOrWhiteSpace(mode))
+            {
+                throw new InvalidOperationException($"Unsupported DebugAzure bootstrap mode '{mode}'.");
+            }
+        }
+
+        return new AuthorizationBootstrapSettings(
+            ResolveSetting(configuration, EnvironmentVariables.GraceAuthzBootstrapSystemAdminUsers),
+            ResolveSetting(configuration, EnvironmentVariables.GraceAuthzBootstrapSystemAdminGroups));
     }
 
     private static void LogForwardedSettings(string label, IList<string> forwardedKeys)
@@ -693,45 +979,6 @@ public partial class Program
         }
     }
 
-    private static void CleanupDockerContainers(IEnumerable<string> containerNames)
-    {
-        foreach (var name in containerNames)
-        {
-            try
-            {
-                var startInfo = new ProcessStartInfo("docker", $"rm -f {name}")
-                {
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-
-                using var proc = Process.Start(startInfo);
-                if (proc is null)
-                {
-                    continue;
-                }
-
-                if (!proc.WaitForExit(5000))
-                {
-                    try
-                    {
-                        proc.Kill(true);
-                    }
-                    catch
-                    {
-                        // Ignore cleanup errors to avoid failing test runs.
-                    }
-                }
-            }
-            catch
-            {
-                // Ignore cleanup errors to avoid failing test runs.
-            }
-        }
-    }
-
     private static int GetAvailableTcpPort()
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -739,130 +986,5 @@ public partial class Program
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
         listener.Stop();
         return port;
-    }
-
-    private static readonly JsonSerializerOptions jsonOptions = new()
-    {
-        WriteIndented = true,
-        PropertyNamingPolicy = null
-    };
-
-    /// <summary>
-    /// Creates the Service Bus Emulator configuration file with namespace, topics, and subscriptions.
-    /// </summary>
-    private static void CreateServiceBusConfiguration(string configFilePath, IConfiguration configuration)
-    {
-        var topicName =
-            ResolveSetting(configuration, Constants.EnvironmentVariables.AzureServiceBusTopic)
-            ?? Constants.GraceEventStreamTopic;
-        var operationalFactsTopicName =
-            ResolveSetting(configuration, Constants.EnvironmentVariables.AzureServiceBusOperationalFactsTopic)
-            ?? Constants.GraceOperationalFactsTopic;
-        EnsureDistinctServiceBusTopics(topicName, operationalFactsTopicName);
-        var subscriptionName =
-            ResolveSetting(configuration, Constants.EnvironmentVariables.AzureServiceBusSubscription)
-            ?? "grace-server";
-        var testSubscriptionName = $"{subscriptionName}-tests";
-
-        var config = new
-        {
-            UserConfig = new
-            {
-                Namespaces = new[]
-                {
-                    new
-                    {
-                        Name = "sbemulatorns",
-                        Queues = Array.Empty<object>(),
-                        Topics = new object[]
-                        {
-                            new
-                            {
-                                Name = topicName,
-                                Properties = new
-                                {
-                                    DefaultMessageTimeToLive = "PT1H",
-                                    DuplicateDetectionHistoryTimeWindow = "PT20S",
-                                    RequiresDuplicateDetection = false
-                                },
-                                Subscriptions = new[]
-                                {
-                                    new
-                                    {
-                                        Name = subscriptionName,
-                                        Properties = new
-                                        {
-                                            DeadLetteringOnMessageExpiration = false,
-                                            DefaultMessageTimeToLive = "PT1H",
-                                            LockDuration = "PT1M",
-                                            MaxDeliveryCount = 10,
-                                            ForwardDeadLetteredMessagesTo = "",
-                                            ForwardTo = "",
-                                            RequiresSession = false
-                                        },
-                                        Rules = Array.Empty<object>()
-                                    },
-                                    new
-                                    {
-                                        Name = testSubscriptionName,
-                                        Properties = new
-                                        {
-                                            DeadLetteringOnMessageExpiration = false,
-                                            DefaultMessageTimeToLive = "PT1H",
-                                            LockDuration = "PT1M",
-                                            MaxDeliveryCount = 10,
-                                            ForwardDeadLetteredMessagesTo = "",
-                                            ForwardTo = "",
-                                            RequiresSession = false
-                                        },
-                                        Rules = Array.Empty<object>()
-                                    }
-                                }
-                            },
-                            new
-                            {
-                                Name = operationalFactsTopicName,
-                                Properties = new
-                                {
-                                    DefaultMessageTimeToLive = "PT1H",
-                                    DuplicateDetectionHistoryTimeWindow = "PT5M",
-                                    RequiresDuplicateDetection = true
-                                },
-                                Subscriptions = new[]
-                                {
-                                    new
-                                    {
-                                        Name = OperationalFactsProcessorSubscriptionName,
-                                        Properties = new
-                                        {
-                                            DeadLetteringOnMessageExpiration = false,
-                                            DefaultMessageTimeToLive = "PT1H",
-                                            LockDuration = "PT1M",
-                                            MaxDeliveryCount = 10,
-                                            ForwardDeadLetteredMessagesTo = "",
-                                            ForwardTo = "",
-                                            RequiresSession = false
-                                        },
-                                        Rules = Array.Empty<object>()
-                                    }
-                                }
-                            }
-                        }
-                    }
-                },
-                Logging = new
-                {
-                    Type = "Console"
-                }
-            }
-        };
-
-        var json = JsonSerializer.Serialize(config, jsonOptions);
-        var existingJson = File.Exists(configFilePath) ? File.ReadAllText(configFilePath) : null;
-        if (existingJson != json)
-        {
-            Console.WriteLine($"Creating Service Bus Emulator config at {configFilePath}:\n{json}");
-            File.WriteAllText(configFilePath, json);
-        }
     }
 }

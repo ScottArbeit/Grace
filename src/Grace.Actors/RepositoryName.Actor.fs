@@ -49,3 +49,9 @@ module RepositoryName =
                 cachedRepositoryId <- Some repositoryId
 
                 Task.CompletedTask
+
+            /// Forgets the repository id this RepositoryName actor holds.
+            member this.ClearRepositoryId correlationId =
+                this.correlationId <- correlationId
+                cachedRepositoryId <- None
+                Task.CompletedTask

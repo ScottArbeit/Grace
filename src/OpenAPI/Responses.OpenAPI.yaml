@@ -21,6 +21,24 @@
                 CorrelationId: cli-20260604T181500Z-0001
                 Properties:
                   Path: /owner/get
+    MissingDirectoryVersions400:
+      description: >-
+        Bad Request. When the operation found DirectoryVersions the server does not have, or has condemned,
+        Properties.MissingDirectoryVersionIds lists them.
+      content:
+        application/json:
+          schema:
+            $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/MissingDirectoryVersionsError'
+          examples:
+            missingDirectoryVersions:
+              summary: DirectoryVersions the server does not have
+              value:
+                Error: DirectoryVersion 'src' references missing child DirectoryVersionIds '7d1c2f4e-3b8a-4c5d-9e6f-0a1b2c3d4e5f'.
+                EventTime: '2026-06-04T18:15:00Z'
+                CorrelationId: cli-20260604T181500Z-0001
+                Properties:
+                  MissingDirectoryVersionIds:
+                    - 7d1c2f4e-3b8a-4c5d-9e6f-0a1b2c3d4e5f
     '401':
       description: Unauthorized
       headers:
@@ -49,6 +67,40 @@
               value: Forbidden.
     '404':
       description: Not Found
+      content:
+        application/json:
+          schema:
+            $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/GraceError'
+    '409':
+      description: Conflict
+      content:
+        application/json:
+          schema:
+            $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/GraceError'
+    '410':
+      description: Gone
+      content:
+        application/json:
+          schema:
+            $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/GraceError'
+    PreparedContentExpired410:
+      description: >-
+        Gone. The operation's prepared content can't be used any more: its upload finished at least 15 minutes ago, or
+        cleanup deleted it. Properties.ReasonCode is preparedContentExpired, the reason code a submit's receipt carries
+        for the same expiry. Prepare the content again under a new OperationId.
+      content:
+        application/json:
+          schema:
+            $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/GraceError'
+          examples:
+            preparedContentExpired:
+              summary: The operation's prepared content expired
+              value:
+                Error: The prepared Library content expired. Prepare it again under a new operation.
+                EventTime: '2026-06-04T18:15:00Z'
+                CorrelationId: cli-20260604T181500Z-0001
+                Properties:
+                  ReasonCode: preparedContentExpired
     '500':
       description: Internal Server Error
       content:

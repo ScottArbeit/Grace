@@ -53,3 +53,9 @@ module OrganizationName =
                 if organizationId <> Guid.Empty then cachedOrganizationId <- Some organizationId
 
                 Task.CompletedTask
+
+            /// Forgets the organization id this OrganizationName actor holds.
+            member this.ClearOrganizationId correlationId =
+                this.correlationId <- correlationId
+                cachedOrganizationId <- None
+                Task.CompletedTask

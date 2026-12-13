@@ -9,7 +9,6 @@ open NUnit.Framework
 open System
 open System.CommandLine
 open System.IO
-open System.Text.RegularExpressions
 open System.Text.Json
 
 /// Groups command output contract registry coverage for the CLI test project.
@@ -17,14 +16,7 @@ open System.Text.Json
 [<NonParallelizable>]
 module CommandOutputContractRegistryTests =
 
-    /// Normalizes command identifiers so command-output coverage can compare documentation and parser surfaces.
-    let private commandId (identity: CommandIdentity) = identity.CommandId
-
     let private placeholderGuid = "11111111-1111-1111-1111-111111111111"
-
-    let private repoRoot = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", ".."))
-
-    let private machineReadableDocPath = Path.Combine(repoRoot, "docs", "Machine-readable CLI output.md")
 
     /// Builds an option placeholder token used when auditing command help output.
     let private optionPlaceholder optionName =
@@ -64,6 +56,7 @@ module CommandOutputContractRegistryTests =
         | "--title" -> "example text"
         | "--dir-perm" -> "Read"
         | "--event" -> "promotion-set.applied"
+        | "--expected-version" -> placeholderGuid
         | "--fire-at" -> "2026-01-01T00:00:00Z"
         | "--format" -> "json"
         | "--gate" -> "build"
@@ -80,7 +73,6 @@ module CommandOutputContractRegistryTests =
         | "--scope" -> "repository"
         | "--role" -> "RepositoryReader"
         | "--search-visibility" -> "Visible"
-        | "--set" -> "Active"
         | "--status" -> "Active"
         | "--type" -> "summary"
         | "--url" -> "https://example.test/webhook"
@@ -104,7 +96,7 @@ module CommandOutputContractRegistryTests =
     /// Finds command used by the test scenario.
     let private findCommand (commandPath: string list) =
         /// Tracks current changes so this scenario can assert the resulting side effect explicitly.
-        let mutable current: Command = GraceCommand.rootCommand :> Command
+        let mutable current: Command = GraceCommand.fullRootCommand.Value :> Command
 
         for commandName in commandPath do
             current <-
@@ -139,28 +131,6 @@ module CommandOutputContractRegistryTests =
             yield! commandPath
             yield! auditPlaceholderArgs entry
         |]
-
-    /// Counts by for test assertions.
-    let private countBy behavior =
-        CommandOutputContract.entries
-        |> List.filter (fun entry -> entry.CurrentJsonBehavior = behavior)
-        |> List.length
-
-    /// Asserts that set equal matches the expected contract.
-    let private assertSetEqual expected actual =
-        let expectedSet = Set.ofSeq expected
-        let actualSet = Set.ofSeq actual
-
-        if expectedSet <> actualSet then
-            let missing =
-                Set.difference expectedSet actualSet
-                |> String.concat ", "
-
-            let extra =
-                Set.difference actualSet expectedSet
-                |> String.concat ", "
-
-            Assert.Fail($"Set mismatch. Missing: {missing}. Extra: {extra}.")
 
     /// Captures stdout produced by the action.
     let private captureStdout action =
@@ -201,202 +171,71 @@ module CommandOutputContractRegistryTests =
         document.RootElement.ValueKind
         |> should equal JsonValueKind.Object
 
-    /// Counts entries for test assertions.
-    let private countEntries predicate =
+    /// Lists the dotted IDs of commands whose JSON output matches the predicate.
+    let private commandIdsWith predicate =
         CommandOutputContract.entries
-        |> List.filter predicate
-        |> List.length
-
-    /// Builds command ids for test data used to exercise CLI command Output Contract behavior.
-    let private commandIdsFor predicate =
-        CommandOutputContract.entries
-        |> List.filter predicate
+        |> List.filter (fun entry -> predicate entry.JsonOutput)
         |> List.map (fun entry -> entry.Identity.CommandId)
 
-    /// Builds markdown bullet ids after test data used to exercise CLI command Output Contract behavior.
-    let private markdownBulletIdsAfter (anchor: string) (markdown: string) =
-        let pattern =
-            Regex.Escape(anchor)
-            + @"\r?\n\r?\n(?<items>(?:- `[^`]+`\r?\n)+)"
-
-        let markdownMatch = Regex.Match(markdown, pattern)
-
-        markdownMatch.Success |> should equal true
-
-        markdownMatch
-            .Groups[ "items" ]
-            .Value.Split([| "\r\n"; "\n" |], StringSplitOptions.RemoveEmptyEntries)
-        |> Array.map (fun line ->
-            let itemMatch = Regex.Match(line.Trim(), @"^- `(?<id>[^`]+)`$")
-
-            itemMatch.Success |> should equal true
-
-            itemMatch.Groups["id"].Value)
-        |> Array.toList
-
-    /// Verifies that registry contains accepted inventory totals.
+    /// Verifies that commands shipping without a stable JSON success envelope are named explicitly.
     [<Test>]
-    let ``registry contains accepted inventory totals`` () =
-        CommandOutputContract.entries.Length
-        |> should equal 206
-
-        CommandOutputContract.routedEntries.Length
-        |> should equal 197
-
-        CommandOutputContract.sourceOnlyEntries.Length
-        |> should equal 9
-
-        countBy CommonRenderOutputEnvelope
-        |> should equal 185
-
-        countBy ImmediateJsonErrorOnly |> should equal 1
-
-        countBy HumanProgressOnlySuccess
-        |> should equal 10
-
-        countBy PartialManualSuccess |> should equal 0
-        countBy ManualJsonUnenveloped |> should equal 0
-        countBy HumanProcOnly |> should equal 1
-        countBy HumanOnly |> should equal 0
-        countBy UnroutedSourceOnly |> should equal 9
-
-    /// Verifies that final inventory dispositions cover every command exactly once.
-    [<Test>]
-    let ``final inventory dispositions cover every command exactly once`` () =
-        let jsonReady =
-            countEntries (fun entry ->
-                match entry.RouteDisposition, entry.EnvelopeContract with
-                | Routed, ExistingGraceResultEnvelope _ -> true
-                | _ -> false)
-
-        let intentionallyHumanOnly =
-            countEntries (fun entry ->
-                match entry.RouteDisposition, entry.EnvelopeContract with
-                | Routed, JsonModeErrorOnly _ -> true
-                | _ -> false)
-
-        let deferredV2 =
-            countEntries (fun entry ->
-                match entry.RouteDisposition, entry.EnvelopeContract with
-                | Routed, MigrationRequiredToGraceResultEnvelope _ -> true
-                | _ -> false)
-
-        let sourceOnly =
-            countEntries (fun entry ->
-                match entry.RouteDisposition, entry.EnvelopeContract with
-                | SourceOnlyUnrouted _, SourceOnlyUnsupported _ -> true
-                | _ -> false)
-
-        let deleted = 0
-
-        jsonReady |> should equal 185
-        intentionallyHumanOnly |> should equal 1
-        deferredV2 |> should equal 11
-        sourceOnly |> should equal 9
-        deleted |> should equal 0
-
-        jsonReady
-        + intentionallyHumanOnly
-        + deferredV2
-        + sourceOnly
-        + deleted
-        |> should equal CommandOutputContract.entries.Length
-
-    /// Verifies that every live leaf command has one registry entry.
-    [<Test>]
-    let ``every live leaf command has one registry entry`` () =
-        let discovered =
-            CommandOutputContract.discoverLeafCommands GraceCommand.rootCommand
-            |> List.map commandId
-
-        let registered =
-            CommandOutputContract.routedEntries
-            |> List.map (fun entry -> entry.Identity.CommandId)
-
-        let sourceOnlyIds =
-            CommandOutputContract.sourceOnlyEntries
-            |> List.map (fun entry -> entry.Identity.CommandId)
-
-        discovered.Length
-        |> should equal CommandOutputContract.routedEntries.Length
-
-        for sourceOnlyId in sourceOnlyIds do
-            discovered |> should not' (contain sourceOnlyId)
-
-        discovered.Length
-        |> should equal (discovered |> List.distinct |> List.length)
-
-        registered.Length
-        |> should equal (registered |> List.distinct |> List.length)
-
-        assertSetEqual discovered registered
-
-    /// Verifies that source only entries are explicit and unsupported.
-    [<Test>]
-    let ``source-only entries are explicit and unsupported`` () =
-        let sourceOnlyIds =
-            CommandOutputContract.sourceOnlyEntries
-            |> List.map (fun entry -> entry.Identity.CommandId)
-
-        sourceOnlyIds
+    let ``migration-required commands are an explicit list`` () =
+        commandIdsWith (fun jsonOutput -> jsonOutput = MigrationRequired)
+        |> List.sort
         |> should
             equal
             [
-                "reference.assign"
-                "reference.checkpoint"
-                "reference.commit"
-                "reference.create-external"
-                "reference.delete"
-                "reference.get"
-                "reference.promote"
-                "reference.save"
-                "reference.tag"
+                "branch.rebase"
+                "branch.status"
+                "branch.switch"
+                "diff.checkpoint"
+                "diff.commit"
+                "diff.directoryid"
+                "diff.promotion"
+                "diff.save"
+                "diff.sha"
+                "diff.tag"
+                "history.run"
             ]
 
-        for entry in CommandOutputContract.sourceOnlyEntries do
-            entry.CurrentJsonBehavior
-            |> should equal UnroutedSourceOnly
+        for entry in
+            CommandOutputContract.entries
+            |> List.filter (fun entry -> entry.JsonOutput = MigrationRequired) do
+            entry.SupportsSelect |> should equal false
 
-            match entry.RouteDisposition, entry.EnvelopeContract with
-            | SourceOnlyUnrouted _, SourceOnlyUnsupported _ -> ()
-            | other -> Assert.Fail($"Expected source-only unsupported disposition for {entry.Identity.CommandId}, got {other}.")
+            entry.ReturnValueContract.Status
+            |> should equal MetadataIncomplete
 
-            entry.Features.JsonMode
-            |> should equal UnsupportedUntilRouted
+            let schemaDocument = CommandOutputContract.introspectionDocument Schema entry
 
-            entry.Features.Schema
-            |> should equal UnsupportedUntilRouted
+            schemaDocument.Support.JsonOutput
+            |> should equal "MigrationRequired"
 
-            entry.Features.Examples
-            |> should equal UnsupportedUntilRouted
+            schemaDocument.Support.Select
+            |> should equal false
 
-            entry.Features.Select
-            |> should equal UnsupportedUntilRouted
+            match schemaDocument.Schema with
+            | Some schema ->
+                schema.Status
+                |> should equal "metadata-incomplete"
 
-    /// Verifies that routed backlog categories are represented.
+                schema.Envelope
+                |> should contain "not yet a stable GraceReturnValue<T>"
+            | None -> Assert.Fail($"Expected schema metadata for {entry.Identity.CommandId}.")
+
+            let examplesDocument = CommandOutputContract.introspectionDocument Examples entry
+
+            examplesDocument.Examples[0].Name
+            |> should equal "metadata-incomplete"
+
+    /// Verifies that watch is the only command whose JSON envelope depends on how it is invoked.
     [<Test>]
-    let ``routed backlog categories are represented`` () =
-        let behaviors =
-            CommandOutputContract.routedEntries
-            |> List.map (fun entry -> entry.CurrentJsonBehavior)
-            |> Set.ofList
-
-        behaviors.Contains HumanOnly |> should equal false
-
-        behaviors.Contains HumanProgressOnlySuccess
-        |> should equal true
-
-        behaviors.Contains ImmediateJsonErrorOnly
-        |> should equal true
-
-        behaviors.Contains ManualJsonUnenveloped
-        |> should equal false
-
-        behaviors.Contains PartialManualSuccess
-        |> should equal false
-
-        behaviors.Contains HumanProcOnly
-        |> should equal true
+    let ``watch is the only conditional JSON command`` () =
+        commandIdsWith (fun jsonOutput ->
+            match jsonOutput with
+            | Conditional _ -> true
+            | _ -> false)
+        |> should equal [ "watch" ]
 
     /// Verifies that registry metadata is consumable without invoking handlers.
     [<Test>]
@@ -406,41 +245,80 @@ module CommandOutputContractRegistryTests =
         match CommandOutputContract.tryFind identity with
         | Some entry ->
             entry.Identity.CommandId |> should equal "connect"
+            entry.JsonOutput |> should equal Supported
+            entry.SupportsSelect |> should equal true
 
-            entry.CurrentJsonBehavior
-            |> should equal CommonRenderOutputEnvelope
+            entry.ReturnValueContract.Status
+            |> should equal SchemaReady
 
-            entry.EnvelopeContract
-            |> should equal (ExistingGraceResultEnvelope RequiresCliDto)
+            let document = CommandOutputContract.introspectionDocument Schema entry
 
-            entry.Features.JsonMode
-            |> should equal ExistingBehavior
+            document.Support.JsonOutput
+            |> should equal "Supported"
 
-            entry.Features.Schema
-            |> should equal FutureInertIntrospection
-
-            entry.Features.Examples
-            |> should equal FutureInertIntrospection
-
-            entry.Features.Select
-            |> should equal ExistingBehavior
+            document.Support.Select |> should equal true
         | None -> Assert.Fail("connect should have a registry entry.")
 
-    /// Verifies that branch annotate registry entry is mutating because implicit save can update local state.
+    /// Verifies that the work item status change has only its explicit registry identity.
     [<Test>]
-    let ``branch annotate registry entry is mutating because implicit save can update local state`` () =
-        let identity = CommandOutputContract.commandIdentity [ "branch" ] "annotate"
+    let ``workitem set-status registry entry is the only status change identity`` () =
+        let identity = CommandOutputContract.commandIdentity [ "workitem" ] "set-status"
+        let oldIdentity = CommandOutputContract.commandIdentity [ "workitem" ] "status"
+
+        CommandOutputContract.tryFind oldIdentity
+        |> should equal None
 
         match CommandOutputContract.tryFind identity with
         | Some entry ->
-            entry.Mutating |> should equal true
+            entry.JsonOutput |> should equal Supported
+            entry.SupportsSelect |> should equal true
 
-            entry.Category
-            |> should equal MutatingStateTransition
+            entry.ReturnValueContract.Name
+            |> should equal "string"
+        | None -> Assert.Fail("workitem.set-status should have a registry entry.")
 
-            entry.ExecutionScope
-            |> should equal CompositeLocalAndServer
-        | None -> Assert.Fail("branch annotate should have a registry entry.")
+    /// Verifies that attachment creation has one canonical registry identity and no removed attach rows.
+    [<Test>]
+    let ``workitem attachments add is the only attachment creation registry identity`` () =
+        let identity = CommandOutputContract.commandIdentity [ "workitem"; "attachments" ] "add"
+
+        for oldCommand in [ "summary"; "prompt"; "notes" ] do
+            CommandOutputContract.commandIdentity [ "workitem"; "attach" ] oldCommand
+            |> CommandOutputContract.tryFind
+            |> should equal None
+
+        match CommandOutputContract.tryFind identity with
+        | Some entry ->
+            entry.JsonOutput |> should equal Supported
+
+            entry.ReturnValueContract.Name
+            |> should equal "AttachmentResult"
+        | None -> Assert.Fail("workitem.attachments.add should have a registry entry.")
+
+    /// Verifies that recoverable attachment deletion replaces bulk type-unlink registry identities.
+    [<Test>]
+    let ``workitem attachment deletion registry is specific and recoverable`` () =
+        for oldCommand in [ "summary"; "prompt"; "notes" ] do
+            CommandOutputContract.commandIdentity [ "workitem"; "links"; "remove" ] oldCommand
+            |> CommandOutputContract.tryFind
+            |> should equal None
+
+        let deleteEntry =
+            CommandOutputContract.commandIdentity [ "workitem"; "attachments" ] "delete"
+            |> CommandOutputContract.tryFind
+
+        let undeleteEntry =
+            CommandOutputContract.commandIdentity [ "workitem"; "attachments" ] "undelete"
+            |> CommandOutputContract.tryFind
+
+        deleteEntry.IsSome |> should equal true
+        undeleteEntry.IsSome |> should equal true
+
+        deleteEntry.Value.ReturnValueContract.Name
+        |> should equal "ArtifactDeletionResult"
+
+        undeleteEntry.Value.ReturnValueContract.Name
+        |> should equal "string"
 
     /// Verifies that diff blake3 json mode is centrally rendered instead of human progress only.
     [<Test>]
@@ -449,47 +327,25 @@ module CommandOutputContractRegistryTests =
 
         match CommandOutputContract.tryFind identity with
         | Some entry ->
-            entry.CurrentJsonBehavior
-            |> should equal CommonRenderOutputEnvelope
+            entry.JsonOutput |> should equal Supported
 
-            entry.EnvelopeContract
-            |> should equal (ExistingGraceResultEnvelope ReuseExistingApiOrSdkDto)
-
-            entry.Features.JsonMode
-            |> should equal ExistingBehavior
+            entry.ReturnValueContract.Status
+            |> should equal SchemaReady
         | None -> Assert.Fail("diff blake3 should have a registry entry.")
 
-    /// Verifies that current common renderer entries keep the grace envelope model.
+    /// Verifies that every supported entry has a parser-valid path with the recursive json option and central envelope behavior.
     [<Test>]
-    let ``current common renderer entries keep the Grace envelope model`` () =
-        let commonEntries =
+    let ``every supported entry has recursive json option and central envelope behavior`` () =
+        let supportedEntries =
             CommandOutputContract.entries
-            |> List.filter (fun entry -> entry.CurrentJsonBehavior = CommonRenderOutputEnvelope)
+            |> List.filter (fun entry -> entry.JsonOutput = Supported)
 
-        commonEntries.Length |> should equal 185
-
-        for entry in commonEntries do
-            match entry.EnvelopeContract with
-            | ExistingGraceResultEnvelope (ReuseExistingApiOrSdkDto
-            | RequiresCliDto) -> ()
-            | other -> Assert.Fail($"Expected existing Grace result envelope metadata for {entry.Identity.CommandId}, got {other}.")
-
-            entry.Features.Select
-            |> should equal ExistingBehavior
-
-    /// Verifies that every common renderer entry has recursive json option and central envelope behavior.
-    [<Test>]
-    let ``every common renderer entry has recursive json option and central envelope behavior`` () =
-        let commonEntries =
-            CommandOutputContract.entries
-            |> List.filter (fun entry -> entry.CurrentJsonBehavior = CommonRenderOutputEnvelope)
-
-        commonEntries.Length |> should equal 185
+        supportedEntries |> should not' (be Empty)
 
         let parserInvalidEntries =
-            commonEntries
+            supportedEntries
             |> List.choose (fun entry ->
-                let parseResult = GraceCommand.rootCommand.Parse(auditParseArgs entry)
+                let parseResult = GraceCommand.fullRootCommand.Value.Parse(auditParseArgs entry)
 
                 if parseResult.Errors.Count = 0 then
                     None
@@ -504,19 +360,14 @@ module CommandOutputContractRegistryTests =
         if not parserInvalidEntries.IsEmpty then
             parserInvalidEntries
             |> String.concat Environment.NewLine
-            |> fun errors -> Assert.Fail($"Expected parser-valid audit paths for common renderer entries:{Environment.NewLine}{errors}")
+            |> fun errors -> Assert.Fail($"Expected parser-valid audit paths for supported entries:{Environment.NewLine}{errors}")
 
-        for entry in commonEntries do
-            let parseResult = GraceCommand.rootCommand.Parse(auditParseArgs entry)
+        for entry in supportedEntries do
+            let parseResult = GraceCommand.fullRootCommand.Value.Parse(auditParseArgs entry)
 
             parseResult.Errors.Count |> should equal 0
 
             Common.json parseResult |> should equal true
-
-            match entry.EnvelopeContract with
-            | ExistingGraceResultEnvelope (ReuseExistingApiOrSdkDto
-            | RequiresCliDto) -> ()
-            | other -> Assert.Fail($"Expected central Grace result envelope metadata for {entry.Identity.CommandId}, got {other}.")
 
             let successValue = GraceReturnValue.Create $"success:{entry.Identity.CommandId}" $"corr-success-{entry.Identity.CommandId}"
 
@@ -558,7 +409,7 @@ module CommandOutputContractRegistryTests =
     [<Test>]
     let ``representative local dto envelopes use shared serializer contract`` () =
         let parseResult =
-            GraceCommand.rootCommand.Parse(
+            GraceCommand.fullRootCommand.Value.Parse(
                 [|
                     "--output"
                     "Json"
@@ -622,7 +473,7 @@ module CommandOutputContractRegistryTests =
     [<Test>]
     let ``maintenance list contents local dto serializes explicit dual hash fields`` () =
         let parseResult =
-            GraceCommand.rootCommand.Parse(
+            GraceCommand.fullRootCommand.Value.Parse(
                 [|
                     "--output"
                     "Json"
@@ -704,40 +555,61 @@ module CommandOutputContractRegistryTests =
         file.GetProperty("Blake3Hash").GetString()
         |> should equal "file-blake3"
 
-    /// Verifies that watch json mode is registered as immediate error only.
+    /// Verifies that watch json mode is registered as conditional check status output.
     [<Test>]
-    let ``watch json mode is registered as immediate error only`` () =
+    let ``watch json mode is registered as conditional check status output`` () =
         let identity = CommandOutputContract.commandIdentity [] "watch"
 
         match CommandOutputContract.tryFind identity with
         | Some entry ->
-            entry.CurrentJsonBehavior
-            |> should equal ImmediateJsonErrorOnly
+            match entry.JsonOutput with
+            | Conditional condition -> condition |> should contain "watch --check"
+            | other -> Assert.Fail($"Expected watch to be registered as Conditional JSON output, got {other}.")
 
-            match entry.EnvelopeContract with
-            | JsonModeErrorOnly reason ->
-                reason
-                |> should contain "short-circuited before command execution"
-            | other -> Assert.Fail($"Expected watch to be registered as JsonModeErrorOnly, got {other}.")
-
-            entry.Features.JsonMode
-            |> should equal ExistingBehavior
-
-            entry.Features.Select
-            |> should equal RequiresMigration
+            entry.SupportsSelect |> should equal true
 
             entry.ReturnValueContract.Status
-            |> should equal ContractUnsupported
+            |> should equal SchemaReady
 
             let schemaDocument = CommandOutputContract.introspectionDocument Schema entry
 
             match schemaDocument.Schema with
             | Some schema ->
-                schema.Status |> should equal "unsupported"
+                schema.Status |> should equal "schema-ready"
 
                 schema.Envelope
-                |> should contain "GraceError only in JSON mode"
-            | None -> Assert.Fail("watch schema introspection should include the explicit unsupported schema document.")
+                |> should contain "status envelope for status checks"
+
+                schema.Envelope
+                |> should contain "unavailable modes with nonzero exit codes"
+
+                schema.Envelope
+                |> should not' (contain "GraceError on unsupported or failed modes")
+
+                schema.ReturnValueContract
+                |> should equal "WatchCheckStatusDto"
+
+                use successSchema = JsonDocument.Parse(Grace.Shared.Utilities.serialize schema.SuccessSchema)
+
+                let watchStatusSchema =
+                    successSchema
+                        .RootElement
+                        .GetProperty("properties")
+                        .GetProperty("ReturnValue")
+
+                let requiredFields =
+                    watchStatusSchema
+                        .GetProperty("required")
+                        .EnumerateArray()
+                    |> Seq.map (fun field -> field.GetString())
+                    |> Set.ofSeq
+
+                requiredFields
+                |> should not' (contain "UpdatedAt")
+
+                requiredFields
+                |> should not' (contain "RootDirectoryId")
+            | None -> Assert.Fail("watch schema introspection should include the conditional status schema document.")
         | None -> Assert.Fail("watch should have a registry entry.")
 
     /// Verifies that schema ready registry entries describe success and error envelopes.
@@ -820,8 +692,10 @@ module CommandOutputContractRegistryTests =
         let cases =
             [
                 CommandOutputContract.commandIdentity [ "maintenance" ] "check-ignore-entries", "MaintenanceIgnoreEntriesDto"
+                CommandOutputContract.commandIdentity [ "maintenance" ] "clear-journal", "MaintenanceClearJournalDto"
                 CommandOutputContract.commandIdentity [ "maintenance" ] "list-contents", "MaintenanceListContentsDto"
                 CommandOutputContract.commandIdentity [ "maintenance" ] "scan", "MaintenanceScanDto"
+                CommandOutputContract.commandIdentity [ "maintenance" ] "show-journal", "MaintenanceShowJournalDto"
                 CommandOutputContract.commandIdentity [ "maintenance" ] "stats", "MaintenanceStatsDto"
                 CommandOutputContract.commandIdentity [ "maintenance" ] "update-index", "MaintenanceStatsDto"
             ]
@@ -869,14 +743,7 @@ module CommandOutputContractRegistryTests =
             entry.ReturnValueContract.Status
             |> should equal SchemaReady
 
-            entry.Features.Schema
-            |> should equal ExistingBehavior
-
-            entry.Features.Examples
-            |> should equal ExistingBehavior
-
-            entry.Features.Select
-            |> should equal ExistingBehavior
+            entry.JsonOutput |> should equal Supported
 
             let schemaDocument = CommandOutputContract.introspectionDocument Schema entry
 
@@ -905,69 +772,270 @@ module CommandOutputContractRegistryTests =
             |> should equal "success-envelope-shape"
         | None -> Assert.Fail("doctor should have a registry entry.")
 
-    /// Verifies that metadata incomplete registry entries are explicit.
+    /// Verifies that every success-envelope command exposes type-derived nested metadata.
     [<Test>]
-    let ``metadata incomplete registry entries are explicit`` () =
-        let identity = CommandOutputContract.commandIdentity [ "repository" ] "init"
+    let ``every success envelope has schema ready ReturnValue metadata`` () =
+        let eligibleEntries =
+            CommandOutputContract.entries
+            |> List.filter (fun entry -> entry.JsonOutput <> MigrationRequired)
 
-        match CommandOutputContract.tryFind identity with
-        | Some entry ->
+        eligibleEntries |> should not' (be Empty)
+
+        for entry in eligibleEntries do
             entry.ReturnValueContract.Status
-            |> should equal MetadataIncomplete
+            |> should equal SchemaReady
+
+            entry.SupportsSelect |> should equal true
 
             let schemaDocument = CommandOutputContract.introspectionDocument Schema entry
 
             match schemaDocument.Schema with
-            | Some schema ->
-                schema.Status
-                |> should equal "metadata-incomplete"
-
-                schema.Notes
-                |> should
-                    contain
-                    "The registry has envelope metadata for this command, but command-specific ReturnValue schema/example metadata has not been declared yet."
-            | None -> Assert.Fail("Metadata-incomplete schema introspection should include a schema document.")
+            | Some schema -> schema.Status |> should equal "schema-ready"
+            | None -> Assert.Fail($"Expected schema metadata for {entry.Identity.CommandId}.")
 
             let examplesDocument = CommandOutputContract.introspectionDocument Examples entry
             examplesDocument.Examples.Length |> should equal 2
 
             examplesDocument.Examples[0].Name
-            |> should equal "metadata-incomplete"
-        | None -> Assert.Fail("repository.init should have a registry entry.")
+            |> should equal "success-envelope-shape"
 
-    /// Verifies that dto and union contracts are not schema ready until their full emitted shapes are declared.
+    /// Requires every synchronization entrypoint to expose pause independently of participation and progress.
+    [<TestCase("enable"); TestCase("run"); TestCase("pause"); TestCase("resume"); TestCase("status")>]
+    let ``library synchronization schema exposes independent pause setting`` verb =
+        let entry =
+            CommandOutputContract.commandIdentity [ "library"; "sync" ] verb
+            |> CommandOutputContract.tryFind
+            |> Option.get
+
+        let document = CommandOutputContract.introspectionDocument Schema entry
+        use success = JsonDocument.Parse(Grace.Shared.Utilities.serialize document.Schema.Value.SuccessSchema)
+
+        let properties =
+            success
+                .RootElement
+                .GetProperty("properties")
+                .GetProperty("ReturnValue")
+                .GetProperty("properties")
+
+        Assert.That(
+            properties
+                .GetProperty("Paused")
+                .GetProperty("type")
+                .GetString(),
+            Is.EqualTo("boolean")
+        )
+
+        Assert.That(
+            properties
+                .GetProperty("Enabled")
+                .GetProperty("type")
+                .GetString(),
+            Is.EqualTo("boolean")
+        )
+
+        Assert.That(
+            properties
+                .GetProperty("State")
+                .GetProperty("type")
+                .GetString(),
+            Is.EqualTo("string")
+        )
+
+    /// Keeps rename introspection tied to the retained operation result emitted by the actual command.
     [<Test>]
-    let ``dto and union contracts are not schema ready until their full emitted shapes are declared`` () =
-        let cases =
+    let ``library rename schema describes the retained operation outcome`` () =
+        let entry =
+            CommandOutputContract.commandIdentity [ "library" ] "rename"
+            |> CommandOutputContract.tryFind
+            |> Option.get
+
+        let document = CommandOutputContract.introspectionDocument Schema entry
+        let schema = document.Schema |> Option.get
+        use success = JsonDocument.Parse(Grace.Shared.Utilities.serialize schema.SuccessSchema)
+
+        let result =
+            success
+                .RootElement
+                .GetProperty("properties")
+                .GetProperty("ReturnValue")
+
+        result.GetProperty("title").GetString()
+        |> should equal "RenameOutput"
+
+        let properties = result.GetProperty("properties")
+
+        properties.EnumerateObject()
+        |> Seq.map (fun property -> property.Name)
+        |> Seq.toList
+        |> should
+            equal
             [
-                CommandOutputContract.commandIdentity [ "repository" ] "get", "RepositoryDto metadata is incomplete"
-                CommandOutputContract.commandIdentity [ "workitem" ] "show", "WorkItemDto metadata is incomplete"
-                CommandOutputContract.commandIdentity [ "authorize" ] "check", "PermissionCheckResult metadata is incomplete"
+                "OperationId"
+                "SourcePath"
+                "TargetPath"
+                "Outcome"
+                "ReasonCode"
+                "Diagnostic"
             ]
 
-        for identity, expectedNote in cases do
-            match CommandOutputContract.tryFind identity with
-            | Some entry ->
-                entry.ReturnValueContract.Status
-                |> should equal MetadataIncomplete
+        properties
+            .GetProperty("OperationId")
+            .GetProperty("format")
+            .GetString()
+        |> should equal "uuid"
 
-                let schemaDocument = CommandOutputContract.introspectionDocument Schema entry
+        properties
+            .GetProperty("Outcome")
+            .GetProperty("type")
+            .GetString()
+        |> should equal "string"
 
-                match schemaDocument.Schema with
-                | Some schema ->
-                    schema.Status
-                    |> should equal "metadata-incomplete"
+    /// Verifies that refs keeps its current tuple and nested DTO serialization shape.
+    [<Test>]
+    let ``refs schema and example retain the BranchDto ReferenceDto tuple`` () =
+        let identity = CommandOutputContract.commandIdentity [ "branch" ] "get-references"
 
-                    schema.Notes
-                    |> List.exists (fun note -> note.Contains(expectedNote, StringComparison.Ordinal))
-                    |> should equal true
-                | None -> Assert.Fail($"Expected schema document for {identity.CommandId}.")
+        let entry =
+            CommandOutputContract.tryFind identity
+            |> Option.get
 
-                let examplesDocument = CommandOutputContract.introspectionDocument Examples entry
+        let schemaDocument = CommandOutputContract.introspectionDocument Schema entry
+        let schema = schemaDocument.Schema |> Option.get
+        use successSchema = JsonDocument.Parse(Grace.Shared.Utilities.serialize schema.SuccessSchema)
 
-                examplesDocument.Examples[0].Name
-                |> should equal "metadata-incomplete"
-            | None -> Assert.Fail($"{identity.CommandId} should have a registry entry.")
+        let returnValueSchema =
+            successSchema
+                .RootElement
+                .GetProperty("properties")
+                .GetProperty("ReturnValue")
+
+        returnValueSchema.GetProperty("type").GetString()
+        |> should equal "array"
+
+        let tupleItems = returnValueSchema.GetProperty("prefixItems")
+        tupleItems.GetArrayLength() |> should equal 2
+
+        let mutable branchIdSchema = Unchecked.defaultof<JsonElement>
+
+        tupleItems[0]
+            .GetProperty("properties")
+            .TryGetProperty("BranchId", &branchIdSchema)
+        |> should equal true
+
+        tupleItems[ 1 ].GetProperty("type").GetString()
+        |> should equal "array"
+
+        let mutable referenceIdSchema = Unchecked.defaultof<JsonElement>
+
+        tupleItems[1]
+            .GetProperty("items")
+            .GetProperty("properties")
+            .TryGetProperty("ReferenceId", &referenceIdSchema)
+        |> should equal true
+
+        let examplesDocument = CommandOutputContract.introspectionDocument Examples entry
+        use successExample = JsonDocument.Parse(Grace.Shared.Utilities.serialize examplesDocument.Examples[0].Document)
+        let returnValue = successExample.RootElement.GetProperty("ReturnValue")
+
+        returnValue.ValueKind
+        |> should equal JsonValueKind.Array
+
+        returnValue.GetArrayLength() |> should equal 2
+
+        returnValue[0].GetProperty("BranchId").ValueKind
+        |> should equal JsonValueKind.String
+
+        returnValue[1].ValueKind
+        |> should equal JsonValueKind.Array
+
+    /// Verifies representative record, collection, scalar, union, and option result shapes.
+    [<Test>]
+    let ``derived contracts cover representative serializer shapes`` () =
+        let returnValueSchema groupPath commandName =
+            let identity = CommandOutputContract.commandIdentity groupPath commandName
+
+            let entry =
+                CommandOutputContract.tryFind identity
+                |> Option.get
+
+            let schema =
+                (CommandOutputContract.introspectionDocument Schema entry)
+                    .Schema
+                |> Option.get
+
+            let document = JsonDocument.Parse(Grace.Shared.Utilities.serialize schema.SuccessSchema)
+
+            document,
+            document
+                .RootElement
+                .GetProperty("properties")
+                .GetProperty("ReturnValue")
+
+        let recordDocument, recordSchema = returnValueSchema [ "repository" ] "get"
+        use _recordDocument = recordDocument
+        let mutable repositoryIdSchema = Unchecked.defaultof<JsonElement>
+
+        recordSchema
+            .GetProperty("properties")
+            .TryGetProperty("RepositoryId", &repositoryIdSchema)
+        |> should equal true
+
+        let collectionDocument, collectionSchema = returnValueSchema [ "webhook" ] "list"
+        use _collectionDocument = collectionDocument
+
+        collectionSchema.GetProperty("type").GetString()
+        |> should equal "array"
+
+        let listDocument, listSchema = returnValueSchema [ "authenticate"; "token" ] "list"
+        use _listDocument = listDocument
+
+        listSchema.GetProperty("type").GetString()
+        |> should equal "array"
+
+        let scalarDocument, scalarSchema = returnValueSchema [ "branch" ] "get-recursive-size"
+        use _scalarDocument = scalarDocument
+
+        let scalarTypes =
+            scalarSchema.GetProperty("type").EnumerateArray()
+            |> Seq.map (fun typeName -> typeName.GetString())
+            |> Set.ofSeq
+
+        scalarTypes |> should contain "integer"
+
+        let diffEntry =
+            CommandOutputContract.tryFind (CommandOutputContract.commandIdentity [ "diff" ] "blake3")
+            |> Option.get
+
+        let diffExample =
+            (CommandOutputContract.introspectionDocument Examples diffEntry)
+                .Examples[0]
+
+        use diffDocument = JsonDocument.Parse(Grace.Shared.Utilities.serialize diffExample.Document)
+
+        diffDocument
+            .RootElement
+            .GetProperty(
+                "ReturnValue"
+            )
+            .ValueKind
+        |> should equal JsonValueKind.Object
+
+        let unionDocument, unionSchema = returnValueSchema [ "authorize" ] "check"
+        use _unionDocument = unionDocument
+
+        unionSchema.GetProperty("anyOf").GetArrayLength()
+        |> should equal 2
+
+        let optionDocument, optionSchema = returnValueSchema [ "review" ] "open"
+        use _optionDocument = optionDocument
+
+        optionSchema.GetProperty("anyOf").EnumerateArray()
+        |> Seq.exists (fun branch ->
+            let mutable typeSchema = Unchecked.defaultof<JsonElement>
+
+            branch.TryGetProperty("type", &typeSchema)
+            && typeSchema.GetString() = "null")
+        |> should equal true
 
     /// Verifies that examples for schema ready commands parse as grace envelopes.
     [<Test>]
@@ -990,7 +1058,7 @@ module CommandOutputContractRegistryTests =
             let successRoot = success.RootElement
 
             successRoot.GetProperty("ReturnValue").GetString()
-            |> should equal "Signed out."
+            |> should equal "example"
 
             let successProperties = successRoot.GetProperty("Properties")
 
@@ -1012,6 +1080,33 @@ module CommandOutputContractRegistryTests =
             |> should equal "correlation-id"
         | None -> Assert.Fail("authenticate.logout should have a registry entry.")
 
+    /// Verifies that maintenance show journal schemas include every journal row property.
+    [<Test>]
+    let ``maintenance show journal schema includes quarantine reason`` () =
+        let identity = CommandOutputContract.commandIdentity [ "maintenance" ] "show-journal"
+
+        match CommandOutputContract.tryFind identity with
+        | Some entry ->
+            let document = CommandOutputContract.introspectionDocument Schema entry
+            let schema = document.Schema |> Option.get
+            use success = JsonDocument.Parse(Grace.Shared.Utilities.serialize schema.SuccessSchema)
+
+            let rowSchema =
+                success
+                    .RootElement
+                    .GetProperty("properties")
+                    .GetProperty("ReturnValue")
+                    .GetProperty("properties")
+                    .GetProperty("Rows")
+                    .GetProperty("items")
+                    .GetProperty("properties")
+
+            let mutable quarantineReasonSchema = Unchecked.defaultof<JsonElement>
+
+            rowSchema.TryGetProperty("QuarantineReason", &quarantineReasonSchema)
+            |> should equal true
+        | None -> Assert.Fail("maintenance.show-journal should have a registry entry.")
+
     /// Verifies that all registry schema and example documents serialize as json.
     [<Test>]
     let ``all registry schema and example documents serialize as json`` () =
@@ -1030,85 +1125,3 @@ module CommandOutputContractRegistryTests =
                     .GetProperty("Id")
                     .GetString()
                 |> should equal entry.Identity.CommandId
-
-    /// Verifies that machine readable cli docs keep final inventory evidence current.
-    [<Test>]
-    let ``machine readable cli docs keep final inventory evidence current`` () =
-        let markdown = File.ReadAllText(machineReadableDocPath)
-
-        let docsTrackedEntries = CommandOutputContract.entries
-
-        /// Counts docs tracked for test assertions.
-        let countDocsTracked predicate =
-            docsTrackedEntries
-            |> List.filter predicate
-            |> List.length
-
-        /// Builds command ids for docs tracked test data used to exercise CLI command Output Contract behavior.
-        let commandIdsForDocsTracked predicate =
-            docsTrackedEntries
-            |> List.filter predicate
-            |> List.map (fun entry -> entry.Identity.CommandId)
-
-        let jsonReady =
-            countDocsTracked (fun entry ->
-                match entry.RouteDisposition, entry.EnvelopeContract with
-                | Routed, ExistingGraceResultEnvelope _ -> true
-                | _ -> false)
-
-        let intentionallyHumanOnly =
-            countDocsTracked (fun entry ->
-                match entry.RouteDisposition, entry.EnvelopeContract with
-                | Routed, JsonModeErrorOnly _ -> true
-                | _ -> false)
-
-        let deferredV2 =
-            commandIdsForDocsTracked (fun entry ->
-                match entry.RouteDisposition, entry.EnvelopeContract with
-                | Routed, MigrationRequiredToGraceResultEnvelope _ -> true
-                | _ -> false)
-
-        let sourceOnly =
-            commandIdsForDocsTracked (fun entry ->
-                match entry.RouteDisposition, entry.EnvelopeContract with
-                | SourceOnlyUnrouted _, SourceOnlyUnsupported _ -> true
-                | _ -> false)
-
-        let deleted = 0
-
-        [
-            $"Total leaf commands: `{docsTrackedEntries.Length}`"
-            $"JSON-ready routed commands: `{jsonReady}`"
-            $"Intentionally human-only commands: `{intentionallyHumanOnly}`"
-            $"Deferred routed commands with explicit V2 scope: `{deferredV2.Length}`"
-            $"Source-only/unrouted commands: `{sourceOnly.Length}`"
-            $"Deleted commands: `{deleted}`"
-            "Predicate, wildcard, function, rename, computed-field, metadata, and streaming projections"
-        ]
-        |> List.iter (fun expected ->
-            markdown.Contains(expected, StringComparison.Ordinal)
-            |> should equal true)
-
-        let sourceOnlyInDocs =
-            markdownBulletIdsAfter "The source-only/unrouted commands are defined in source but are not attached to `GraceCommand.rootCommand` in V1:" markdown
-
-        let deferredV2InDocs = markdownBulletIdsAfter "Current deferrals are:" markdown
-
-        assertSetEqual sourceOnly sourceOnlyInDocs
-        assertSetEqual deferredV2 deferredV2InDocs
-
-    /// Verifies that machine readable cli docs json snippets parse.
-    [<Test>]
-    let ``machine readable cli docs json snippets parse`` () =
-        let markdown = File.ReadAllText(machineReadableDocPath)
-        let matches = Regex.Matches(markdown, "```json\r?\n(?<json>.*?)\r?\n```", RegexOptions.Singleline)
-
-        matches.Count
-        |> should be (greaterThanOrEqualTo 3)
-
-        for markdownMatch in matches |> Seq.cast<Match> do
-            let json = markdownMatch.Groups["json"].Value
-            use parsed = JsonDocument.Parse(json)
-
-            parsed.RootElement.ValueKind
-            |> should not' (equal JsonValueKind.Undefined)

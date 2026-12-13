@@ -10,6 +10,7 @@ open Grace.Types.Branch
 open Grace.Types.DirectoryVersion
 open Grace.Types.Common
 open Grace.Types.Reference
+open Microsoft.Data.Sqlite
 open NUnit.Framework
 open System
 open System.Collections.Generic
@@ -90,6 +91,46 @@ module CurrentStateCaptureCliTests =
             (files |> Seq.sumBy (fun file -> int64 file.Size))
             DateTime.UtcNow
 
+    /// Builds a directory version whose hashes describe its complete direct-child graph.
+    let private completeDirectoryVersion
+        (configuration: GraceConfiguration)
+        (directoryVersionId: DirectoryVersionId)
+        (relativePath: RelativePath)
+        (directories: LocalDirectoryVersion seq)
+        (files: LocalFileVersion seq)
+        =
+        let directoryArray = directories |> Seq.toArray
+        let fileArray = files |> Seq.toArray
+
+        let entries =
+            seq {
+                yield!
+                    directoryArray
+                    |> Seq.map (fun directory ->
+                        Services.DirectoryVersionPreimageEntry.Directory directory.RelativePath directory.Size directory.Blake3Hash directory.Sha256Hash)
+
+                yield!
+                    fileArray
+                    |> Seq.map (fun file -> Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash)
+            }
+            |> Seq.toArray
+
+        LocalDirectoryVersion.CreateWithHashes
+            directoryVersionId
+            configuration.OwnerId
+            configuration.OrganizationId
+            configuration.RepositoryId
+            relativePath
+            (Services.computeSha256ForDirectoryEntries relativePath entries)
+            (Services.computeBlake3ForDirectory relativePath entries)
+            (List<DirectoryVersionId>(
+                directoryArray
+                |> Seq.map (fun directory -> directory.DirectoryVersionId)
+            ))
+            (List<LocalFileVersion>(fileArray))
+            (entries |> Seq.sumBy (fun entry -> entry.Size))
+            DateTime.UtcNow
+
     /// Builds file version test data used to exercise CLI current State Capture behavior.
     let private fileVersion (relativePath: RelativePath) (contents: string) =
         let bytes = Encoding.UTF8.GetBytes(contents)
@@ -118,6 +159,19 @@ module CurrentStateCaptureCliTests =
             RootDirectorySha256Hash = root.Sha256Hash
             RootDirectoryBlake3Hash = root.Blake3Hash
         }
+
+    /// Enumerates the current directory tree strictly through RootDirectoryId-reachable child identities.
+    let private reachableDirectoryVersions (status: GraceStatus) =
+        let rec visit directoryId =
+            seq {
+                let directory = status.Index[directoryId]
+                yield directory
+
+                for childId in directory.Directories do
+                    yield! visit childId
+            }
+
+        visit status.RootDirectoryId
 
     /// Builds reference dto test data used to exercise CLI current State Capture behavior.
     let private referenceDto referenceId directoryVersionId sha256Hash =
@@ -164,9 +218,13 @@ module CurrentStateCaptureCliTests =
         configuration.GraceStatusFile <- Path.Combine(configuration.GraceDirectory, Constants.GraceLocalStateDbFileName)
         configuration.GraceObjectCacheFile <- configuration.GraceStatusFile
         configuration.ConfigurationDirectory <- configuration.GraceDirectory
-        configuration.IsPopulated <- true
-        updateConfiguration configuration
-        configuration
+
+        Directory.CreateDirectory(configuration.ConfigurationDirectory)
+        |> ignore
+
+        saveConfigFile (Path.Combine(configuration.ConfigurationDirectory, Constants.GraceConfigFileName)) configuration
+        resetConfiguration ()
+        Current()
 
     /// Runs the supplied action with temp repo applied.
     let private withTempRepo (action: string -> GraceConfiguration -> unit) =
@@ -178,7 +236,7 @@ module CurrentStateCaptureCliTests =
         try
             Directory.CreateDirectory(root) |> ignore
             Environment.CurrentDirectory <- root
-            parseResult <- GraceCommand.rootCommand.Parse(Array.empty<string>)
+            parseResult <- GraceCommand.fullRootCommand.Value.Parse(Array.empty<string>)
             let configuration = configureForRoot root
             action root configuration
         finally
@@ -189,7 +247,222 @@ module CurrentStateCaptureCliTests =
             | Some configuration -> updateConfiguration configuration
             | None -> resetConfiguration ()
 
-            if Directory.Exists(root) then Directory.Delete(root, true)
+            if Directory.Exists(root) then
+                SqliteConnection.ClearAllPools()
+                Directory.Delete(root, true)
+
+    /// Counts rows in the local state database so tests can assert persisted structure without model shortcuts.
+    let private countLocalStateRows dbPath commandText parameterName parameterValue =
+        use connection = new SqliteConnection($"Data Source={dbPath}")
+        connection.Open()
+
+        use command = connection.CreateCommand()
+        command.CommandText <- commandText
+
+        command.Parameters.Add(parameterName, SqliteType.Text)
+        |> ignore
+
+        command.Parameters[parameterName].Value <- parameterValue
+        Convert.ToInt32(command.ExecuteScalar())
+
+    /// Verifies that a same-batch directory change and descendant file add replace the prior child identity.
+    [<Test>]
+    let ``issue1020 directory change plus descendant file add replaces prior same-path child identity`` () =
+        withTempRepo (fun root configuration ->
+            let nestedRelativePath = RelativePath "src/nested"
+            let addedFileRelativePath = RelativePath "src/nested/added.txt"
+            let nestedPath = Path.Combine(root, "src", "nested")
+            Directory.CreateDirectory(nestedPath) |> ignore
+            File.WriteAllText(Path.Combine(root, string addedFileRelativePath), "added content")
+
+            let nestedId = Guid.NewGuid()
+            let srcId = Guid.NewGuid()
+            let rootId = Guid.NewGuid()
+            let nested = completeDirectoryVersion configuration nestedId nestedRelativePath Seq.empty Seq.empty
+            let src = completeDirectoryVersion configuration srcId (RelativePath "src") [| nested |] Seq.empty
+            let previousRoot = completeDirectoryVersion configuration rootId Constants.RootDirectoryPath [| src |] Seq.empty
+            let previousStatus = graceStatusFromDirectories previousRoot [| previousRoot; src; nested |]
+
+            match LocalStateDb.validateCompleteStatusTree previousStatus with
+            | Ok () -> ()
+            | Error error -> Assert.Fail($"Prior status fixture must be production-valid: {error}")
+
+            let differences =
+                List<FileSystemDifference>(
+                    [|
+                        FileSystemDifference.Create DifferenceType.Change FileSystemEntryType.Directory nestedRelativePath
+                        FileSystemDifference.Create DifferenceType.Add FileSystemEntryType.File addedFileRelativePath
+                    |]
+                )
+
+            let updatedStatus, newDirectoryVersions =
+                (getNewGraceStatusAndDirectoryVersions previousStatus differences)
+                    .Result
+
+            let rebuiltNested =
+                newDirectoryVersions
+                |> Seq.filter (fun directory -> directory.RelativePath = nestedRelativePath)
+                |> Seq.exactlyOne
+
+            let rebuiltSrc =
+                newDirectoryVersions
+                |> Seq.filter (fun directory -> directory.RelativePath = RelativePath "src")
+                |> Seq.exactlyOne
+
+            rebuiltSrc.Directories
+            |> Seq.toArray
+            |> should equal [| rebuiltNested.DirectoryVersionId |]
+
+            reachableDirectoryVersions updatedStatus
+            |> Seq.countBy (fun directory -> directory.RelativePath)
+            |> Seq.filter (fun (_, count) -> count <> 1)
+            |> Seq.toArray
+            |> should equal Array.empty
+
+            match LocalStateDb.validateCompleteStatusTree updatedStatus with
+            | Ok () -> ()
+            | Error error -> Assert.Fail($"Updated status must be one complete rooted graph: {error}"))
+
+    /// Builds the directory versions a branch save would upload, through the same scan and merge steps as the save command.
+    let private buildSaveDirectoryVersions (previousStatus: GraceStatus) (savedDirectoryVersions: DirectoryVersion array) =
+        let differences =
+            (scanForDifferences previousStatus)
+                .GetAwaiter()
+                .GetResult()
+
+        let updatedStatus, newDirectoryVersions =
+            (getNewGraceStatusAndDirectoryVersions previousStatus differences)
+                .GetAwaiter()
+                .GetResult()
+
+        let uploadedDirectoryVersions =
+            applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions Array.empty<FileVersion> savedDirectoryVersions newDirectoryVersions
+
+        updatedStatus, uploadedDirectoryVersions
+
+    /// Asserts that every directory version carries the owner, organization, and repository the CLI is configured for.
+    let private assertConfiguredIdentity (configuration: GraceConfiguration) (directoryVersions: DirectoryVersion seq) =
+        for directoryVersion in directoryVersions do
+            Assert.That(directoryVersion.OwnerId, Is.EqualTo(configuration.OwnerId), $"OwnerId of '{directoryVersion.RelativePath}'")
+            Assert.That(directoryVersion.OrganizationId, Is.EqualTo(configuration.OrganizationId), $"OrganizationId of '{directoryVersion.RelativePath}'")
+            Assert.That(directoryVersion.RepositoryId, Is.EqualTo(configuration.RepositoryId), $"RepositoryId of '{directoryVersion.RelativePath}'")
+
+    /// Verifies that the first save in a new repository, with no local status yet, uploads root and nested directory versions for the configured repository.
+    [<Test>]
+    let ``issue1142 first save in a new repository builds every directory version with the configured identity`` () =
+        withTempRepo (fun root configuration ->
+            Directory.CreateDirectory(Path.Combine(root, "docs", "nested"))
+            |> ignore
+
+            File.WriteAllText(Path.Combine(root, "first.txt"), "first save")
+            File.WriteAllText(Path.Combine(root, "docs", "nested", "second.txt"), "nested first save")
+
+            let previousStatus = (readGraceStatusFile ()).GetAwaiter().GetResult()
+
+            Assert.That(previousStatus.RootDirectoryId, Is.EqualTo(DirectoryVersionId.Empty), "A new repository has no saved root yet.")
+            Assert.That(previousStatus.Index.Count, Is.EqualTo(0), "A new repository has no local status yet.")
+
+            // With no previous root, the save command asks for no saved directory versions and makes no server call.
+            let savedDirectoryVersions =
+                match (getSavedDirectoryVersionsForRootDirectory previousStatus.RootDirectoryId correlationId)
+                    .GetAwaiter()
+                    .GetResult()
+                    with
+                | Ok saved -> saved
+                | Error error -> failwith $"Expected no saved directory versions for a new repository, got: {error.Error}"
+
+            Assert.That(savedDirectoryVersions, Is.Empty)
+
+            let updatedStatus, uploadedDirectoryVersions = buildSaveDirectoryVersions previousStatus savedDirectoryVersions
+
+            uploadedDirectoryVersions
+            |> Seq.map (fun directoryVersion -> string directoryVersion.RelativePath)
+            |> Seq.sort
+            |> Seq.toArray
+            |> should
+                equal
+                [|
+                    Constants.RootDirectoryPath
+                    "docs"
+                    "docs/nested"
+                |]
+
+            assertConfiguredIdentity configuration uploadedDirectoryVersions
+
+            let uploadedRoot =
+                uploadedDirectoryVersions
+                |> Seq.filter (fun directoryVersion -> directoryVersion.RelativePath = Constants.RootDirectoryPath)
+                |> Seq.exactlyOne
+
+            Assert.That(uploadedRoot.DirectoryVersionId, Is.EqualTo(updatedStatus.RootDirectoryId))
+
+            uploadedRoot.Files
+            |> Seq.map (fun file -> string file.RelativePath)
+            |> Seq.toArray
+            |> should equal [| "first.txt" |]
+
+            uploadedDirectoryVersions
+            |> Seq.filter (fun directoryVersion -> directoryVersion.RelativePath = RelativePath "docs/nested")
+            |> Seq.exactlyOne
+            |> fun nested ->
+                nested.Files
+                |> Seq.map (fun file -> string file.RelativePath)
+                |> Seq.toArray
+            |> should equal [| "docs/nested/second.txt" |]
+
+            for localDirectoryVersion in reachableDirectoryVersions updatedStatus do
+                Assert.That(
+                    localDirectoryVersion.RepositoryId,
+                    Is.EqualTo(configuration.RepositoryId),
+                    $"Local status RepositoryId of '{localDirectoryVersion.RelativePath}'"
+                )
+
+            match LocalStateDb.validateCompleteStatusTree updatedStatus with
+            | Ok () -> ()
+            | Error error -> Assert.Fail($"First-save status must be one complete rooted graph: {error}"))
+
+    /// Verifies that a save in an already-initialized repository keeps the configured identity on new and rebuilt directory versions.
+    [<Test>]
+    let ``issue1142 save in an initialized repository keeps the configured identity on new and rebuilt directories`` () =
+        withTempRepo (fun root configuration ->
+            File.WriteAllText(Path.Combine(root, "existing.txt"), "already saved")
+
+            let initializedStatus =
+                (createNewGraceStatusFile GraceStatus.Default parseResult)
+                    .GetAwaiter()
+                    .GetResult()
+
+            Assert.That(initializedStatus.RootDirectoryId, Is.Not.EqualTo(DirectoryVersionId.Empty))
+
+            for localDirectoryVersion in initializedStatus.Index.Values do
+                Assert.That(localDirectoryVersion.RepositoryId, Is.EqualTo(configuration.RepositoryId))
+
+            Directory.CreateDirectory(Path.Combine(root, "added"))
+            |> ignore
+
+            File.WriteAllText(Path.Combine(root, "added", "new.txt"), "added after initialization")
+
+            // The root holds no unchanged child directories, so the save needs no saved directory versions from the server.
+            let updatedStatus, uploadedDirectoryVersions = buildSaveDirectoryVersions initializedStatus Array.empty
+
+            uploadedDirectoryVersions
+            |> Seq.map (fun directoryVersion -> string directoryVersion.RelativePath)
+            |> Seq.sort
+            |> Seq.toArray
+            |> should
+                equal
+                [|
+                    Constants.RootDirectoryPath
+                    "added"
+                |]
+
+            assertConfiguredIdentity configuration uploadedDirectoryVersions
+
+            Assert.That(updatedStatus.RootDirectoryId, Is.Not.EqualTo(initializedStatus.RootDirectoryId), "Adding a directory rebuilds the root.")
+
+            match LocalStateDb.validateCompleteStatusTree updatedStatus with
+            | Ok () -> ()
+            | Error error -> Assert.Fail($"Updated status must be one complete rooted graph: {error}"))
 
     /// Verifies that directory delete removes subtree reference from nearest surviving parent.
     [<Test>]
@@ -447,6 +720,280 @@ module CurrentStateCaptureCliTests =
             newDirectoryVersions[0].RelativePath
             |> should equal Constants.RootDirectoryPath)
 
+    /// Verifies that empty directory additions create directory-version status without uploaded files.
+    [<Test>]
+    let ``empty directory add creates GraceStatus directory version without uploaded files`` () =
+        withTempRepo (fun root configuration ->
+            let emptyPath = Path.Combine(root, "empty")
+
+            Directory.CreateDirectory(emptyPath) |> ignore
+
+            let rootId = Guid.NewGuid()
+            let previousRoot = directoryVersion configuration rootId Constants.RootDirectoryPath Seq.empty Seq.empty
+            let previousStatus = graceStatusFromDirectories previousRoot [| previousRoot |]
+
+            let differences =
+                List<FileSystemDifference>(
+                    [|
+                        FileSystemDifference.Create DifferenceType.Add FileSystemEntryType.Directory (RelativePath "empty")
+                    |]
+                )
+
+            let updatedStatus, newDirectoryVersions =
+                (getNewGraceStatusAndDirectoryVersions previousStatus differences)
+                    .Result
+
+            let emptyDirectory =
+                updatedStatus.Index.Values
+                |> Seq.find (fun directoryVersion -> directoryVersion.RelativePath = RelativePath "empty")
+
+            emptyDirectory.Directories.Count |> should equal 0
+            emptyDirectory.Files.Count |> should equal 0
+            emptyDirectory.Size |> should equal 0L
+
+            let updatedRoot = updatedStatus.Index[updatedStatus.RootDirectoryId]
+
+            updatedRoot.Directories
+            |> Seq.exists (fun directoryVersionId -> directoryVersionId = emptyDirectory.DirectoryVersionId)
+            |> should equal true
+
+            getChangedFileVersionsReferencedByUpdatedDirectories differences newDirectoryVersions
+            |> Seq.isEmpty
+            |> should equal true)
+
+    /// Verifies that a directory rename modeled as delete plus add preserves empty children in the added subtree.
+    [<Test>]
+    let ``directory rename delete plus add preserves empty child directories in added subtree`` () =
+        withTempRepo (fun root configuration ->
+            let oldRootRelativePath = RelativePath "old-assets"
+            let oldContentRelativePath = RelativePath "old-assets/content"
+            let oldEmptyChildRelativePath = RelativePath "old-assets/empty-child"
+            let oldFileRelativePath = RelativePath "old-assets/content/asset.txt"
+            let newRootRelativePath = RelativePath "new-assets"
+            let newContentRelativePath = RelativePath "new-assets/content"
+            let newEmptyChildRelativePath = RelativePath "new-assets/empty-child"
+
+            Directory.CreateDirectory(Path.Combine(root, string newContentRelativePath))
+            |> ignore
+
+            Directory.CreateDirectory(Path.Combine(root, string newEmptyChildRelativePath))
+            |> ignore
+
+            let rootId = Guid.NewGuid()
+            let oldRootId = Guid.NewGuid()
+            let oldContentId = Guid.NewGuid()
+            let oldEmptyChildId = Guid.NewGuid()
+            let oldFile = fileVersion oldFileRelativePath "old subtree content"
+            let oldContent = directoryVersion configuration oldContentId oldContentRelativePath Seq.empty [| oldFile |]
+            let oldEmptyChild = directoryVersion configuration oldEmptyChildId oldEmptyChildRelativePath Seq.empty Seq.empty
+            let oldRoot = directoryVersion configuration oldRootId oldRootRelativePath [| oldContentId; oldEmptyChildId |] Seq.empty
+            let previousRoot = directoryVersion configuration rootId Constants.RootDirectoryPath [| oldRootId |] Seq.empty
+
+            let previousStatus =
+                graceStatusFromDirectories
+                    previousRoot
+                    [|
+                        previousRoot
+                        oldRoot
+                        oldContent
+                        oldEmptyChild
+                    |]
+
+            let differences =
+                List<FileSystemDifference>(
+                    [|
+                        FileSystemDifference.Create DifferenceType.Delete FileSystemEntryType.Directory oldRootRelativePath
+                        FileSystemDifference.Create DifferenceType.Add FileSystemEntryType.Directory newRootRelativePath
+                        FileSystemDifference.Create DifferenceType.Add FileSystemEntryType.Directory newContentRelativePath
+                        FileSystemDifference.Create DifferenceType.Add FileSystemEntryType.Directory newEmptyChildRelativePath
+                    |]
+                )
+
+            let updatedStatus, newDirectoryVersions =
+                (getNewGraceStatusAndDirectoryVersions previousStatus differences)
+                    .Result
+
+            updatedStatus.Index.Values
+            |> Seq.exists (fun directoryVersion -> directoryVersion.RelativePath = oldRootRelativePath)
+            |> should equal false
+
+            updatedStatus.Index.Values
+            |> Seq.exists (fun directoryVersion -> directoryVersion.RelativePath = oldEmptyChildRelativePath)
+            |> should equal false
+
+            let newRoot =
+                updatedStatus.Index.Values
+                |> Seq.find (fun directoryVersion -> directoryVersion.RelativePath = newRootRelativePath)
+
+            let newEmptyChild =
+                updatedStatus.Index.Values
+                |> Seq.find (fun directoryVersion -> directoryVersion.RelativePath = newEmptyChildRelativePath)
+
+            newEmptyChild.Directories.Count |> should equal 0
+            newEmptyChild.Files.Count |> should equal 0
+            newEmptyChild.Size |> should equal 0L
+
+            newRoot.Directories
+            |> Seq.map (fun directoryId -> updatedStatus.Index[directoryId].RelativePath)
+            |> should
+                equivalent
+                [|
+                    newContentRelativePath
+                    newEmptyChildRelativePath
+                |]
+
+            let newContent =
+                updatedStatus.Index.Values
+                |> Seq.find (fun directoryVersion -> directoryVersion.RelativePath = newContentRelativePath)
+
+            newContent.Directories.Count |> should equal 0
+            newContent.Files.Count |> should equal 0
+
+            newDirectoryVersions
+            |> Seq.map (fun directoryVersion -> directoryVersion.RelativePath)
+            |> should
+                equivalent
+                [|
+                    newRootRelativePath
+                    newContentRelativePath
+                    newEmptyChildRelativePath
+                    Constants.RootDirectoryPath
+                |])
+
+    /// Verifies that empty LocalDirectoryVersion rows survive local status and object-cache persistence.
+    [<Test>]
+    let ``empty directory version persists to status and object cache without child rows`` () =
+        withTempRepo (fun _ configuration ->
+            let rootId = Guid.NewGuid()
+            let emptyId = Guid.NewGuid()
+            let empty = directoryVersion configuration emptyId (RelativePath "empty") Seq.empty Seq.empty
+            let root = directoryVersion configuration rootId Constants.RootDirectoryPath [| emptyId |] Seq.empty
+            let status = graceStatusFromDirectories root [| root; empty |]
+
+            (writeGraceStatusFile status)
+                .GetAwaiter()
+                .GetResult()
+
+            (upsertObjectCache status.Index.Values)
+                .GetAwaiter()
+                .GetResult()
+
+            let readBack = (readGraceStatusFile ()).GetAwaiter().GetResult()
+
+            readBack.Index.ContainsKey(emptyId)
+            |> should equal true
+
+            let readBackEmpty = readBack.Index[emptyId]
+
+            readBackEmpty.RelativePath
+            |> should equal (RelativePath "empty")
+
+            readBackEmpty.Directories.Count |> should equal 0
+            readBackEmpty.Files.Count |> should equal 0
+            readBackEmpty.Size |> should equal 0L
+
+            readBack.Index[rootId].Directories
+            |> Seq.exists (fun directoryVersionId -> directoryVersionId = emptyId)
+            |> should equal true
+
+            countLocalStateRows
+                configuration.GraceStatusFile
+                "SELECT COUNT(*) FROM object_cache_directories WHERE directory_version_id = $directory_version_id;"
+                "$directory_version_id"
+                $"{emptyId}"
+            |> should equal 1
+
+            countLocalStateRows
+                configuration.GraceStatusFile
+                "SELECT COUNT(*) FROM object_cache_directory_children WHERE parent_directory_version_id = $parent_directory_version_id;"
+                "$parent_directory_version_id"
+                $"{emptyId}"
+            |> should equal 0
+
+            countLocalStateRows
+                configuration.GraceStatusFile
+                "SELECT COUNT(*) FROM object_cache_directory_files WHERE directory_version_id = $directory_version_id;"
+                "$directory_version_id"
+                $"{emptyId}"
+            |> should equal 0)
+
+    /// Verifies that read-only current-state scans track non-ignored empty directories and skip ignored ones.
+    [<Test>]
+    let ``read-only current-state scan excludes configured Library`` () =
+        let root = Path.Combine(Path.GetTempPath(), $"grace-current-state-scan-{Guid.NewGuid():N}")
+        let graceDirectory = Path.Combine(root, Constants.GraceConfigDirectory)
+
+        try
+            Directory.CreateDirectory(Path.Combine(root, "empty"))
+            |> ignore
+
+            Directory.CreateDirectory(Path.Combine(root, "ignored"))
+            |> ignore
+
+            Directory.CreateDirectory(Path.Combine(root, "library"))
+            |> ignore
+
+            Directory.CreateDirectory(graceDirectory)
+            |> ignore
+
+            let previousRoot = rootDirectoryVersion rootDirectoryId rootSha
+            let previousStatus = graceStatusFromDirectories previousRoot [| previousRoot |]
+
+            let scanInput =
+                {
+                    RootDirectory = root
+                    GraceDirectory = graceDirectory
+                    GraceStatusFile = Path.Combine(graceDirectory, Constants.GraceLocalStateDbFileName)
+                    DirectoryIgnoreEntries = [| "ignored" |]
+                    FileIgnoreEntries = Array.empty
+                    Libraries = [| "library" |]
+                }
+
+            match (scanWorkingTreeForDifferencesReadOnly scanInput previousStatus)
+                .Result
+                with
+            | Error error -> Assert.Fail($"Expected scan success, got: {error}")
+            | Ok differences ->
+                differences
+                |> Seq.map (fun difference -> difference.DifferenceType, difference.FileSystemEntryType, difference.RelativePath)
+                |> should
+                    equal
+                    [|
+                        DifferenceType.Add, FileSystemEntryType.Directory, RelativePath "empty"
+                    |]
+        finally
+            if Directory.Exists(root) then Directory.Delete(root, true)
+
+    /// Verifies that materialization creates empty directories carried by directory-version DTOs.
+    [<Test>]
+    let ``updateWorkingDirectory materializes empty directory version`` () =
+        withTempRepo (fun root configuration ->
+            let previousRootId = Guid.NewGuid()
+            let updatedRootId = Guid.NewGuid()
+            let emptyId = Guid.NewGuid()
+            let previousRoot = directoryVersion configuration previousRootId Constants.RootDirectoryPath Seq.empty Seq.empty
+            let empty = directoryVersion configuration emptyId (RelativePath "empty") Seq.empty Seq.empty
+            let updatedRoot = directoryVersion configuration updatedRootId Constants.RootDirectoryPath [| emptyId |] Seq.empty
+            let previousStatus = graceStatusFromDirectories previousRoot [| previousRoot |]
+            let updatedStatus = graceStatusFromDirectories updatedRoot [| updatedRoot; empty |]
+
+            let directoryVersionDtos =
+                [|
+                    { DirectoryVersionDto.Default with DirectoryVersion = updatedRoot.ToDirectoryVersion }
+                    { DirectoryVersionDto.Default with DirectoryVersion = empty.ToDirectoryVersion }
+                |]
+
+            updateWorkingDirectory previousStatus updatedStatus directoryVersionDtos ReferenceId.Empty correlationId
+            |> fun task -> task.GetAwaiter().GetResult()
+
+            let emptyPath = Path.Combine(root, "empty")
+
+            Directory.Exists(emptyPath) |> should equal true
+
+            Directory.EnumerateFileSystemEntries(emptyPath)
+            |> Seq.isEmpty
+            |> should equal true)
+
     /// Builds default operations test data used to exercise CLI current State Capture behavior.
     let private defaultOperations branchDto =
         {
@@ -460,7 +1007,12 @@ module CurrentStateCaptureCliTests =
             GetSavedDirectoryVersions = fun _ -> Task.FromResult(Ok Array.empty<DirectoryVersion>)
             UploadDirectoryVersions = fun _ -> Task.FromResult(Ok())
             ApplyGraceStatusIncremental = fun _ _ _ -> Task.FromResult(())
+            ReadGraceStatusWithRevision = fun () -> Task.FromResult((graceStatus rootDirectoryId rootSha, 0L))
+            ApplyGraceStatusIncrementalIfRevision = fun revision _ _ _ -> Task.FromResult(Ok(revision + 1L))
             CreateSaveReference = fun _ _ -> Task.FromResult(Ok(Guid.NewGuid()))
+            EnsureLocalFileContent = fun _ -> Task.FromResult(true)
+            NewDirectoryVersionId = fun () -> Guid.NewGuid()
+            GetDirectoryVersion = fun _ -> Task.FromResult(Error(GraceError.Create "Not used by these tests." "current-state-tests"))
         }
 
     /// Verifies that explicit reference bypasses local state capture.
@@ -501,6 +1053,13 @@ module CurrentStateCaptureCliTests =
             {
                 UpdatedAt = Grace.Shared.Utilities.getCurrentInstant ()
                 IsStartupClaim = false
+                RepositoryId = RepositoryId.Empty
+                RepositoryName = RepositoryName String.Empty
+                BranchId = BranchId.Empty
+                BranchName = BranchName String.Empty
+                RootDirectory = Environment.CurrentDirectory
+                HasPendingWatchWork = false
+                IsWorkingTreeClean = true
                 RootDirectoryId = rootDirectoryId
                 RootDirectorySha256Hash = rootSha
                 RootDirectoryBlake3Hash = rootBlake3
@@ -1762,6 +2321,7 @@ module CurrentStateCaptureCliTests =
                     GraceStatusFile = Path.Combine(graceDirectory, Constants.GraceLocalStateDbFileName)
                     DirectoryIgnoreEntries = Array.empty
                     FileIgnoreEntries = Array.empty
+                    Libraries = Array.empty
                 }
 
             match (scanWorkingTreeForDifferencesReadOnly scanInput previousStatus)
@@ -1923,6 +2483,7 @@ module CurrentStateCaptureCliTests =
                     GraceStatusFile = Path.Combine(graceDirectory, Constants.GraceLocalStateDbFileName)
                     DirectoryIgnoreEntries = Array.empty
                     FileIgnoreEntries = Array.empty
+                    Libraries = Array.empty
                 }
 
             match (scanWorkingTreeForDifferencesReadOnly scanInput previousStatus)

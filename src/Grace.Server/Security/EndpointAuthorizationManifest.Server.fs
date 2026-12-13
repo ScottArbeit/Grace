@@ -23,10 +23,15 @@ module EndpointAuthorizationManifest =
         | AllOf of EndpointSecurity list
 
     /// Represents endpoint security definition used by Grace Server APIs and background services.
-    type EndpointSecurityDefinition = { Method: string; Path: string; Security: EndpointSecurity }
+    /// OpenWhenRepositoryDeleted keeps the endpoint answering when the repository its request names is deleted; every
+    /// other endpoint that names a repository answers 400 RepositoryIsDeleted then (#1220).
+    type EndpointSecurityDefinition = { Method: string; Path: string; Security: EndpointSecurity; OpenWhenRepositoryDeleted: bool }
 
     /// Describes an HTTP endpoint and the Grace permission it requires.
-    let endpoint method_ path security = { Method = method_; Path = path; Security = security }
+    let endpoint method_ path security = { Method = method_; Path = path; Security = security; OpenWhenRepositoryDeleted = false }
+
+    /// Keeps an endpoint answering when the repository its request names is deleted.
+    let openWhenRepositoryDeleted definition = { definition with OpenWhenRepositoryDeleted = true }
 
     let definitions: EndpointSecurityDefinition list =
         [
@@ -42,6 +47,12 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/authorize/upsert-path-permission" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/admin/deleteAllFromCosmosDB" (Authorized(SystemAdmin, System))
             endpoint "POST" "/admin/deleteAllRemindersFromCosmosDB" (Authorized(SystemAdmin, System))
+            endpoint "POST" "/admin/manifest-contribution/diagnose" (Authorized(SystemAdmin, System))
+            endpoint "POST" "/admin/directory-version-size/diagnose" (Authorized(SystemAdmin, System))
+            endpoint "POST" "/admin/text-content-size/diagnose" (Authorized(SystemAdmin, System))
+            endpoint "POST" "/admin/artifact-size/diagnose" (Authorized(SystemAdmin, System))
+            endpoint "POST" "/admin/library-content-size/diagnose" (Authorized(SystemAdmin, System))
+            endpoint "POST" "/admin/manifest-contribution/repair" (Authorized(SystemAdmin, System))
             endpoint "POST" "/approval/policy/create" (Authorized(ApprovalPolicyManage, Repository))
             endpoint "POST" "/approval/policy/list" (Authorized(ApprovalPolicyManage, Repository))
             endpoint "POST" "/approval/policy/show" (Authorized(ApprovalPolicyManage, Repository))
@@ -123,6 +134,9 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/branch/getCommits" Authenticated
             endpoint "POST" "/branch/getDiffsForReferenceType" Authenticated
             endpoint "POST" "/branch/getEvents" Authenticated
+            endpoint "POST" "/branch/getReferenceMaterializationBoundary" (Authorized(BranchRead, Branch))
+            endpoint "POST" "/branch/resolveReferenceEventBoundary" (Authorized(BranchRead, Branch))
+            endpoint "POST" "/branch/replayReferenceEvents" (Authorized(BranchRead, Branch))
             endpoint "POST" "/branch/getExternals" Authenticated
             endpoint "POST" "/branch/getParentBranch" Authenticated
             endpoint "POST" "/branch/getPromotions" Authenticated
@@ -151,6 +165,9 @@ module EndpointAuthorizationManifest =
                 (AnyOf [ Authorized(BranchAdmin, Branch)
                          Authorized(BranchWrite, Branch) ])
             endpoint "POST" "/branch/updateParentBranch" Authenticated
+            endpoint "GET" "/cache/artifact-grant-validation-key" AllowAnonymous
+            endpoint "POST" "/cache/prepareDirectoryVersionZip" Authenticated
+            endpoint "POST" "/cache/redeemDirectoryVersionZipFill" AllowAnonymous
             endpoint
                 "POST"
                 "/promotion-set/create"
@@ -203,6 +220,18 @@ module EndpointAuthorizationManifest =
                 (AnyOf [ Authorized(RepositoryAdmin, Repository)
                          Authorized(RepositoryWrite, Repository) ])
             endpoint "GET" "/healthz" AllowAnonymous
+            endpoint "POST" "/libraries/catalog/get" (Authorized(RepositoryRead, Repository))
+            endpoint "POST" "/libraries/list" (Authorized(LibraryRead, Repository))
+            endpoint "POST" "/libraries/add" (Authorized(RepositoryAdmin, Repository))
+            endpoint "POST" "/libraries/remove" (Authorized(RepositoryAdmin, Repository))
+            endpoint "POST" "/libraries/bootstrap/start" (Authorized(LibraryRead, Repository))
+            endpoint "POST" "/libraries/bootstrap/continue" (Authorized(LibraryRead, Repository))
+            endpoint "POST" "/libraries/changes/get" (Authorized(LibraryRead, Repository))
+            endpoint "POST" "/libraries/changes/submit" (Authorized(LibraryWrite, Repository))
+            endpoint "POST" "/libraries/content/prepare" (Authorized(LibraryWrite, Repository))
+            endpoint "POST" "/libraries/content/read" (Authorized(LibraryRead, Repository))
+            endpoint "GET" "/libraries/content/%s" AllowAnonymous
+            endpoint "POST" "/libraries/status/get" (Authorized(LibraryRead, Repository))
             endpoint
                 "POST"
                 "/organization/create"
@@ -255,6 +284,7 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/repository/delete" Authenticated
             endpoint "POST" "/repository/exists" Authenticated
             endpoint "POST" "/repository/get" (Authorized(RepositoryRead, Repository))
+            |> openWhenRepositoryDeleted
             endpoint "POST" "/repository/getBranches" Authenticated
             endpoint "POST" "/repository/getBranchesByBranchId" Authenticated
             endpoint "POST" "/repository/getReferencesByReferenceId" Authenticated
@@ -274,11 +304,13 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/repository/setStatus" Authenticated
             endpoint "POST" "/repository/setVisibility" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/undelete" Authenticated
+            |> openWhenRepositoryDeleted
             endpoint
                 "POST"
                 "/branch/revealReference"
                 (AnyOf [ Authorized(BranchAdmin, Branch)
                          Authorized(BranchWrite, Branch) ])
+            endpoint "GET" "/usage/storage" (Authorized(OwnerAdmin, Owner))
             endpoint "POST" "/review/checkpoint" Authenticated
             endpoint "POST" "/review/candidate/attestations" Authenticated
             endpoint "POST" "/review/candidate/cancel" Authenticated
@@ -308,6 +340,8 @@ module EndpointAuthorizationManifest =
                 "/work/create"
                 (AnyOf [ Authorized(RepositoryAdmin, Repository)
                          Authorized(RepositoryWrite, Repository) ])
+            endpoint "POST" "/work/description/set" (Authorized(RepositoryWrite, Repository))
+            endpoint "POST" "/work/description/clear" (Authorized(RepositoryWrite, Repository))
             endpoint "POST" "/work/add-summary" (Authorized(RepositoryWrite, Repository))
             endpoint "POST" "/work/get" (Authorized(RepositoryRead, Repository))
             endpoint "POST" "/work/link/artifact" (Authorized(RepositoryWrite, Repository))
@@ -317,6 +351,8 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/work/attachments/list" (Authorized(RepositoryRead, Repository))
             endpoint "POST" "/work/attachments/show" (Authorized(RepositoryRead, Repository))
             endpoint "POST" "/work/attachments/download" (Authorized(RepositoryRead, Repository))
+            endpoint "POST" "/work/attachments/delete" (Authorized(RepositoryWrite, Repository))
+            endpoint "POST" "/work/attachments/undelete" (Authorized(RepositoryWrite, Repository))
             endpoint "POST" "/work/links/remove/artifact" (Authorized(RepositoryWrite, Repository))
             endpoint "POST" "/work/links/remove/artifact-type" (Authorized(RepositoryWrite, Repository))
             endpoint "POST" "/work/links/remove/promotion-set" (Authorized(RepositoryWrite, Repository))
@@ -325,3 +361,13 @@ module EndpointAuthorizationManifest =
             endpoint "GET" "/metrics" (Authorized(SystemAdmin, System))
             endpoint "GET" "/notifications" Authenticated
         ]
+
+    /// The endpoints that keep answering when the repository their request names is deleted, as "METHOD /path".
+    let private openWhenRepositoryDeletedRoutes =
+        definitions
+        |> List.filter (fun definition -> definition.OpenWhenRepositoryDeleted)
+        |> List.map (fun definition -> $"{definition.Method} {definition.Path}")
+        |> fun routes -> System.Collections.Generic.HashSet<string>(routes, System.StringComparer.OrdinalIgnoreCase)
+
+    /// Reports whether the endpoint keeps answering when the repository its request names is deleted.
+    let isOpenWhenRepositoryDeleted (method_: string) (path: string) = openWhenRepositoryDeletedRoutes.Contains($"{method_} {path}")

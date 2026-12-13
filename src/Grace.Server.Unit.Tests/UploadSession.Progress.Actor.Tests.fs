@@ -1,0 +1,628 @@
+namespace Grace.Server.Tests
+
+open Grace.Actors.Interfaces
+open Grace.Shared
+open Grace.Shared.Utilities
+open Grace.Types.Common
+open Grace.Types.ContentBlockMetadata
+open Grace.Types.UploadSession
+open NodaTime
+open NUnit.Framework
+open Orleans.Runtime
+open System
+open System.Collections.Generic
+open System.Reflection
+open System.Threading
+open System.Threading.Tasks
+
+/// What one request left behind. `CommittedWrites` counts only the writes committed while the request ran, and the
+/// committed events and session are read from the stored document, not from the grain's memory.
+type UploadSessionProgressStep =
+    {
+        Step: string
+        /// `Ok (Some replay)` for an accepted command, `Ok None` for a read, and `Error` for a refused command.
+        Outcome: Result<bool option, string>
+        /// The session a read returned to its caller.
+        Reply: UploadSessionDto option
+        CommittedWrites: int
+        CommittedEvents: UploadSessionEvent array
+        CommittedSession: UploadSessionDto
+    }
+
+/// The stored events as their kind, operation and instant, so two reads compare by content.
+module UploadSessionProgressEvents =
+    let shape (events: UploadSessionEvent array) =
+        events
+        |> Array.map (fun stored ->
+            let kind, operationId =
+                match stored.Event with
+                | UploadSessionEventType.Started start -> "Started", start.OperationId
+                | UploadSessionEventType.BlockUploadIntentRegistered (operationId, _) -> "BlockUploadIntentRegistered", operationId
+                | UploadSessionEventType.BlockUploadConfirmed (operationId, _) -> "BlockUploadConfirmed", operationId
+                | other -> getDiscriminatedUnionCaseName other, String.Empty
+
+            kind, operationId, stored.Metadata.Timestamp)
+
+/// Drives one real UploadSession grain, over a stored event document, through the requests an upload makes, and records
+/// what each request leaves. Main has no inactivity deadline yet; #1276 keys its deadline off the progress these steps
+/// record or don't. Each test runs only the requests it needs, so one refused request fails only the tests that send it.
+///
+/// Current-main assumption, which a deadline implementation may change: these paths call no other grain, so any grain
+/// call fails the step. A deadline reminder could make one.
+type UploadSessionProgressFixture() =
+
+    let started = Instant.FromUtc(2026, 12, 7, 9, 0)
+    let fileBytes = Text.Encoding.UTF8.GetBytes("a block confirmed once and replayed")
+
+    let block =
+        match ContentBlockFormat.encode [ { PhysicalOffset = 0L; Bytes = fileBytes } ] with
+        | Ok block -> block
+        | Error error -> failwith $"The test content block did not encode: {error}"
+
+    let load (document: obj) = ActorTestHarness.fromCosmosGrainDocument<List<UploadSessionEvent>> (unbox<string> document)
+
+    let stored =
+        StoredGrainDocument<List<UploadSessionEvent>>(
+            (fun events -> box (ActorTestHarness.toCosmosGrainDocument events)),
+            load,
+            (fun () -> List<UploadSessionEvent>())
+        )
+
+    /// The events the stored document holds, as the last committed write left them.
+    let committedEvents () =
+        match stored.Document with
+        | Some document -> (load document).ToArray()
+        | None -> Array.empty
+
+    let otherGrainCalls = ResizeArray<string>()
+
+    let factory =
+        ActorTestHarness.grainFactory (fun grainInterface _ ->
+            otherGrainCalls.Add grainInterface.Name
+            failwith $"The upload session called {grainInterface.Name} on a path that calls no other grain.")
+
+    let metadata correlationId timestamp =
+        {
+            Timestamp = timestamp
+            CorrelationId = correlationId
+            Principal = "tester"
+            ClientType = Microsoft.FSharp.Core.Option.None
+            Properties = Dictionary<string, string>()
+        }
+
+    let mutable actor = Unchecked.defaultof<IUploadSessionActor>
+
+    /// Controls failures independently of the current activation.
+    member _.Storage = stored
+
+    /// Reads the last committed document without calling the actor.
+    member _.StoredEvents = committedEvents ()
+
+    /// Rebuild the expected snapshot from the separately deserialized document.
+    member _.StoredSession =
+        committedEvents ()
+        |> Array.fold (fun dto event -> UploadSessionDto.UpdateDto event dto) UploadSessionDto.Default
+
+    /// Reads event history through the current activation.
+    member _.History() = actor.GetEvents "history"
+
+    /// Exercise the confirmation handler's private replay branch without changing server visibility or accessing blobs.
+    member this.ServerReplay(session: UploadSessionDto) =
+        let server =
+            Assembly
+                .Load("Grace.Server")
+                .GetType("Grace.Server.Storage", true)
+
+        let flags = BindingFlags.NonPublic ||| BindingFlags.Public
+
+        let contextType = server.GetNestedType("UploadSessionRequestContext", flags)
+
+        let context =
+            Microsoft.FSharp.Reflection.FSharpValue.MakeRecord(
+                contextType,
+                [|
+                    box actor
+                    box (metadata "retry" started)
+                    box session.RepositoryId
+                    box session
+                |],
+                flags
+            )
+
+        let replay = server.GetMethod("tryReplayUploadSessionCommand", flags ||| BindingFlags.Static)
+
+        replay.Invoke(
+            null,
+            [|
+                context
+                box (this.Confirm "confirm")
+                box "confirm"
+                box "retry"
+            |]
+        )
+        :?> Task<GraceResult<UploadSessionDecision> option>
+
+    /// A separate command must never persist a rejected confirmation along with its own event.
+    member this.AnotherIntent() =
+        this.Handle
+            "another intent"
+            (UploadSessionCommand.RegisterBlockUploadIntent
+                {
+                    OperationId = "another"
+                    ContentBlockAddress = block.Address
+                    LogicalOffset = 0L
+                    LogicalLength = int64 fileBytes.Length
+                    ExpectedPayloadLength = block.Payload.LongLength
+                })
+            started
+
+    /// The instant the session started.
+    member _.Started = started
+
+    /// The block the upload confirms.
+    member _.Block = block
+
+    /// The grain factory the upload session and the actor context resolve other grains through.
+    member _.Factory = factory
+
+    /// Interfaces of any other grain the upload session called.
+    member _.OtherGrainCalls = otherGrainCalls.ToArray()
+
+    /// Every write committed to the stored document so far.
+    member _.Writes = stored.Writes
+
+    /// Starts one activation of the real grain over the stored document.
+    member _.Activate() =
+        task {
+            let grain = Grace.Actors.UploadSession.UploadSessionActor(stored.Activate())
+            ActorTestHarness.attachGrain grain (GrainId.Create("uploadsession", "upload-session-progress")) factory ignore
+            do! grain.OnActivateAsync(CancellationToken.None)
+            actor <- grain :> IUploadSessionActor
+        }
+
+    /// Runs `request` against the grain, counts only the writes committed while it ran, then reads what the stored
+    /// document holds. The recorder itself makes no grain call.
+    member private _.Record name (request: IUploadSessionActor -> Task<Result<bool option, string> * UploadSessionDto option>) =
+        task {
+            let writesBefore = stored.Writes
+            let! outcome, reply = request actor
+            let writes = stored.Writes - writesBefore
+            let events = committedEvents ()
+
+            return
+                {
+                    Step = name
+                    Outcome = outcome
+                    Reply = reply
+                    CommittedWrites = writes
+                    CommittedEvents = events
+                    CommittedSession =
+                        events
+                        |> Array.fold (fun dto event -> UploadSessionDto.UpdateDto event dto) UploadSessionDto.Default
+                }
+        }
+
+    /// Sends one command through the real Handle and records whether it was accepted.
+    member this.Handle name command (timestamp: Instant) =
+        this.Record name (fun grain ->
+            task {
+                match! grain.Handle command (metadata name timestamp) with
+                | Ok result -> return Ok(Some result.ReturnValue.WasIdempotentReplay), None
+                | Error error -> return Error error.Error, None
+            })
+
+    /// Sends a command the test needs only as setup, and fails the test if the session refuses it.
+    member private this.Require name command timestamp =
+        task {
+            let! step = this.Handle name command timestamp
+
+            match step.Outcome with
+            | Ok _ -> return step
+            | Error error -> return failwith $"Setup request {name} was refused: {error}"
+        }
+
+    /// The session the grain returns now, read outside any measured request.
+    member _.LiveSession() = actor.Get "progress-live-read"
+
+    /// A status poll's actor reads, Get then GetEvents; this doesn't run an HTTP status route.
+    member this.Poll() =
+        this.Record "status poll" (fun grain ->
+            task {
+                let! session = grain.Get "status poll"
+                let! _ = grain.GetEvents "status poll"
+                return Ok None, Some session
+            })
+
+    /// The actor reads GetContentBlockUploadUri makes for an active session: loadSessionForScope
+    /// (Storage.Server.fs:384-396) calls Get, and GetEvents only when Get returns an empty session. This substitute
+    /// skips the route's DTO reconstruction, its validation (Storage.Server.fs:1322-1370) and URI signing
+    /// (Storage.Server.fs:1582-1616), so it pins the session reads, not the route.
+    member this.ReadSessionAsTheUploadUriRouteDoes() =
+        this.Record "upload-URI route session reads" (fun grain ->
+            task {
+                let! session = grain.Get "upload-uri"
+
+                if session.UploadSessionId = UploadSessionId.Empty then
+                    let! _ = grain.GetEvents "upload-uri"
+                    ()
+
+                return Ok None, Some session
+            })
+
+    /// The block's confirmation under one operation ID.
+    member _.Confirm operationId =
+        UploadSessionCommand.ConfirmBlockUploaded
+            {
+                OperationId = operationId
+                ContentBlockAddress = block.Address
+                Payload = block.Payload
+                StoragePlacement =
+                    {
+                        StorageAccountName = "cas-account"
+                        StorageContainerName = StorageContainerName "cas-container"
+                        ObjectKey = StorageKeys.contentBlockObjectKey block.Address
+                        ETag = Some "etag-confirmed"
+                    }
+            }
+
+    /// Starts the session and registers the block's upload intent.
+    member this.StartAndRegister() =
+        task {
+            do! this.Activate()
+
+            let! _ =
+                this.Require
+                    "start"
+                    (UploadSessionCommand.Start
+                        {
+                            UploadSessionId = Guid.Parse("5f0f3a57-3c55-4f7b-9d4b-2f8b9e0c1276")
+                            OwnerId = Guid.Parse("4f512f0d-d6b0-488a-934c-db16840d2a8d")
+                            OrganizationId = Guid.Parse("2b4ffda8-1129-47df-9c0c-76371153a807")
+                            RepositoryId = Guid.Parse("75ce5e36-25f6-4da0-afdd-ad4ad56540d5")
+                            StoragePoolId = StoragePoolId "pool-session-progress"
+                            AuthorizedScope = "/src"
+                            FileContentHash = FileContentHash(ContentAddress.computeBlake3Hex fileBytes)
+                            ExpectedSize = int64 fileBytes.Length
+                            ChunkingSuiteId = RabinChunking.SuiteName
+                            SamplingPolicySnapshot = "sparse-key-v1"
+                            OperationId = "start"
+                            LibraryPreparation = None
+                        })
+                    started
+
+            let! _ =
+                this.Require
+                    "register intent"
+                    (UploadSessionCommand.RegisterBlockUploadIntent
+                        {
+                            OperationId = "intent"
+                            ContentBlockAddress = block.Address
+                            LogicalOffset = 0L
+                            LogicalLength = int64 fileBytes.Length
+                            ExpectedPayloadLength = block.Payload.LongLength
+                        })
+                    started
+
+            ()
+        }
+
+    /// The block's first confirmation, ten minutes after the start.
+    member this.ConfirmNewBlock() = this.Handle "confirm new block" (this.Confirm "confirm") (started.Plus(Duration.FromMinutes 10L))
+
+    /// The block's first confirmation as setup for a later request.
+    member this.RequireNewBlockConfirmed() = this.Require "confirm new block" (this.Confirm "confirm") (started.Plus(Duration.FromMinutes 10L))
+
+    /// The same confirmation sent again ten minutes later.
+    member this.ReplayConfirmation() = this.Handle "replay confirmation" (this.Confirm "confirm") (started.Plus(Duration.FromMinutes 20L))
+
+/// #1276, "A slow upload can finish": the progress and no-progress facts its deadline will key off, as main records them
+/// today. Main has no inactivity deadline; these tests pin what each request leaves so the deadline can build on it.
+[<Parallelizable(ParallelScope.Self)>]
+type UploadSessionProgressActorTests() =
+
+    /// Runs `body` with a fresh fixture inside the actor context.
+    let inActorContext (body: UploadSessionProgressFixture -> Task<unit>) =
+        let fixture = UploadSessionProgressFixture()
+        ActorTestHarness.withActorContext fixture.Factory (fun () -> body fixture :> Task)
+
+
+    /// Require the injected storage error, so an unrelated failure cannot satisfy an outage check.
+    let expectFailure (message: string) (request: unit -> Task) =
+        task {
+            try
+                do! request ()
+                Assert.Fail $"Expected {message}"
+            with
+            | :? System.IO.IOException as ex -> Assert.That(ex.Message, Is.EqualTo message)
+        }
+
+    /// Count confirmations in the independently deserialized document, including any duplicate.
+    let confirmations (fixture: UploadSessionProgressFixture) =
+        fixture.StoredEvents
+        |> Array.choose (fun event ->
+            match event.Event with
+            | UploadSessionEventType.BlockUploadConfirmed (id, block) -> Some(id, block)
+            | _ -> None)
+
+    /// Compare the live snapshot and history with storage before another write can conceal a discrepancy.
+    let checkSession (fixture: UploadSessionProgressFixture) (expected: int) =
+        task {
+            let! session = fixture.LiveSession()
+            let! history = fixture.History()
+            let saved = confirmations fixture
+            Assert.That(saved.Length, Is.EqualTo expected)
+            Assert.That(session, Is.EqualTo fixture.StoredSession)
+            Assert.That(session.ConfirmedBlockUploads, Is.EqualTo(Array.map snd saved))
+
+            for id, block in saved do
+                Assert.That(id, Is.EqualTo "confirm")
+                Assert.That(block.ContentBlockAddress, Is.EqualTo fixture.Block.Address)
+
+            Assert.That(ActorTestHarness.toCosmosGrainDocument (List<UploadSessionEvent>(history)), Is.EqualTo fixture.Storage.Document.Value)
+
+        }
+
+    /// Fail on either side of the commit, then leave storage available for retry.
+    let interrupt (fixture: UploadSessionProgressFixture) committed =
+        task {
+            let store = fixture.Storage
+            let fail _ = raise (System.IO.IOException "confirmation write")
+            if committed then store.AfterCommit <- fail else store.BeforeCommit <- fail
+            do! expectFailure "confirmation write" (fun () -> fixture.ConfirmNewBlock())
+            store.BeforeCommit <- ignore
+            store.AfterCommit <- ignore
+            Assert.That((confirmations fixture).Length, Is.EqualTo(if committed then 1 else 0))
+        }
+
+    /// Issue #1325. The first successful response must already have exactly one durable confirmation.
+    [<TestCase(false, false); TestCase(true, false); TestCase(false, true); TestCase(true, true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ConfirmationRetry(committed: bool, restart: bool) =
+        inActorContext (fun fixture ->
+            task {
+                let store = fixture.Storage
+                store.EnforceEtag <- true
+                do! fixture.StartAndRegister()
+                let mutable reads = 0
+                store.BeforeRead <- fun () -> reads <- reads + 1
+                let before = store.Writes
+                do! interrupt fixture committed
+                if restart then do! fixture.Activate()
+                let mutable attempts = 0
+                store.BeforeCommit <- fun _ -> attempts <- attempts + 1
+                let! retry = fixture.ReplayConfirmation()
+                Assert.That((confirmations fixture |> Array.map fst), Is.EqualTo [| "confirm" |], (sprintf "First retry returned %A" retry.Outcome))
+                Assert.That(attempts, Is.EqualTo(if committed then 0 else 1))
+                let minutes = if committed then 10L else 20L
+
+                Assert.That(
+                    (confirmations fixture |> Array.exactlyOne |> snd)
+                        .ConfirmedAt,
+                    Is.EqualTo(fixture.Started.Plus(Duration.FromMinutes minutes))
+                )
+
+                Assert.That(retry.Outcome, Is.EqualTo(Ok(Some committed): Result<bool option, string>))
+                Assert.That(store.Writes - before, Is.EqualTo 1)
+                do! checkSession fixture 1
+                Assert.That(reads, Is.EqualTo(if restart then 0 else 1))
+                do! fixture.Activate()
+                let! replay = fixture.ReplayConfirmation()
+                Assert.That(replay.Outcome, Is.EqualTo(Ok(Some true): Result<bool option, string>))
+                Assert.That(store.Writes - before, Is.EqualTo 1)
+                do! checkSession fixture 1
+            })
+
+    /// Issue #1325. Neither replay nor a later write can use an uncertain list while reloads fail.
+    [<TestCase(false, false); TestCase(true, false); TestCase(false, true); TestCase(true, true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ConfirmationReloadFailure(committed: bool, restart: bool) =
+        inActorContext (fun fixture ->
+            task {
+                let store = fixture.Storage
+                store.EnforceEtag <- true
+                do! fixture.StartAndRegister()
+                let! session = fixture.LiveSession()
+                do! interrupt fixture committed
+                let before = store.Writes
+                let mutable attempts = 0
+                let mutable failedReads = 0
+                store.BeforeCommit <- fun _ -> attempts <- attempts + 1
+
+                store.BeforeRead <-
+                    fun () ->
+                        failedReads <- failedReads + 1
+                        raise (System.IO.IOException "reload")
+
+                do! expectFailure "reload" (fun () -> fixture.ServerReplay session)
+                do! expectFailure "reload" (fun () -> fixture.LiveSession())
+                do! expectFailure "reload" (fun () -> fixture.ReplayConfirmation())
+                do! expectFailure "reload" (fun () -> fixture.AnotherIntent())
+                Assert.That(failedReads, Is.EqualTo 4)
+                Assert.That(attempts, Is.Zero)
+                Assert.That(store.RejectedWrites, Is.Zero)
+                if restart then do! fixture.Activate()
+                Assert.That(store.Writes, Is.EqualTo before)
+                let mutable reads = 0
+                store.BeforeRead <- fun () -> reads <- reads + 1
+                let! result = fixture.ServerReplay session
+
+                match result with
+                | Some (Ok reply) when committed ->
+                    Assert.That(reply.ReturnValue.WasIdempotentReplay, Is.True)
+                    Assert.That(reply.ReturnValue.Session, Is.EqualTo fixture.StoredSession)
+
+                    Assert.That(
+                        reply.ReturnValue.Session.ConfirmedBlockUploads[0]
+                            .ConfirmedAt,
+                        Is.EqualTo(fixture.Started.Plus(Duration.FromMinutes 10L))
+                    )
+                | None when not committed -> ()
+                | _ -> Assert.Fail $"Unexpected confirmation replay: {result}"
+
+                Assert.That(store.Writes, Is.EqualTo before)
+                Assert.That(attempts, Is.Zero)
+                do! checkSession fixture (if committed then 1 else 0)
+                let! next = fixture.AnotherIntent()
+                Assert.That(attempts, Is.EqualTo 1)
+                Assert.That(store.RejectedWrites, Is.Zero)
+                Assert.That(next.Outcome, Is.EqualTo(Ok(Some false): Result<bool option, string>))
+                Assert.That(store.Writes - before, Is.EqualTo 1)
+                do! checkSession fixture (if committed then 1 else 0)
+                Assert.That(reads, Is.EqualTo(if restart then 0 else 1))
+            })
+
+    /// A healthy confirmation and server replay need only the initial write.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.HealthyConfirmationCost() =
+        inActorContext (fun fixture ->
+            task {
+                do! fixture.StartAndRegister()
+                let store = fixture.Storage
+                let mutable reads = 0
+                store.BeforeRead <- fun () -> reads <- reads + 1
+                let before = store.Writes
+                let mutable attempts = 0
+                store.BeforeCommit <- fun _ -> attempts <- attempts + 1
+                let! first = fixture.RequireNewBlockConfirmed()
+                Assert.That(attempts, Is.EqualTo 1)
+                let! replay = fixture.ServerReplay first.CommittedSession
+
+                Assert.That(
+                    replay
+                    |> Option.exists (Result.exists (fun reply -> reply.ReturnValue.WasIdempotentReplay)),
+                    Is.True
+                )
+
+                do! checkSession fixture 1
+                Assert.That(attempts, Is.EqualTo 1)
+                Assert.That(reads, Is.Zero)
+                Assert.That(store.Writes - before, Is.EqualTo 1)
+            })
+
+    /// #1276 "A slow upload can finish": "Confirming new content ... moves the deadline to one hour from that
+    /// progress." Main records that progress as a committed BlockUploadConfirmed event whose ConfirmedAt is the
+    /// confirmation's instant; #1276's deadline keys off that instant.
+    ///
+    /// Current-main assumptions, which a deadline implementation may change: the confirmation commits exactly one write,
+    /// its event is the last one stored (a deadline event could follow it), and it calls no other grain.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ConfirmingNewContentRecordsProgressAtItsInstant() =
+        inActorContext (fun fixture ->
+            task {
+                do! fixture.StartAndRegister()
+                let! step = fixture.ConfirmNewBlock()
+                let confirmedAt = fixture.Started.Plus(Duration.FromMinutes 10L)
+
+                Assert.That(
+                    sprintf "%A" step.Outcome,
+                    Is.EqualTo(sprintf "%A" (Ok(Some false): Result<bool option, string>)),
+                    "A first confirmation is fresh work"
+                )
+
+                Assert.Multiple(
+                    Action (fun () ->
+                        Assert.That(step.CommittedWrites, Is.EqualTo 1, "One committed write (current main)")
+
+                        Assert.That(
+                            (match Array.tryLast step.CommittedEvents with
+                             | Some { Event = UploadSessionEventType.BlockUploadConfirmed (operationId, confirmed) } ->
+                                 operationId = "confirm"
+                                 && confirmed.ContentBlockAddress = fixture.Block.Address
+                             | _ -> false),
+                            Is.True,
+                            "The stored document ends with the block's BlockUploadConfirmed (current main)"
+                        )
+
+                        Assert.That(
+                            step.CommittedSession.ConfirmedBlockUploads
+                            |> Array.map (fun confirmed -> confirmed.ContentBlockAddress, confirmed.ConfirmedAt),
+                            Is.EqualTo [| fixture.Block.Address, confirmedAt |],
+                            "The committed progress instant"
+                        )
+
+                        Assert.That(step.CommittedSession.LastOperationId, Is.EqualTo(Some "confirm"), "LastOperationId")
+                        Assert.That(fixture.OtherGrainCalls, Is.Empty, "No other grain (current main)"))
+                )
+            })
+
+    /// #1276 "A slow upload can finish": "replaying a confirmation do[es] not move it." Main answers a replay of the same
+    /// confirmation as an idempotent replay (UploadSession.Actor.fs:1352-1357) that commits nothing, so both the stored
+    /// session and the live session a later Get returns keep the first progress instant and operation, even though the
+    /// replay arrived ten minutes later.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ReplayingAConfirmationRecordsNoNewProgress() =
+        inActorContext (fun fixture ->
+            task {
+                do! fixture.StartAndRegister()
+                let! confirmed = fixture.RequireNewBlockConfirmed()
+                let! replay = fixture.ReplayConfirmation()
+
+                Assert.That(
+                    sprintf "%A" replay.Outcome,
+                    Is.EqualTo(sprintf "%A" (Ok(Some true): Result<bool option, string>)),
+                    "The replay is answered as a replay"
+                )
+
+                let! live = fixture.LiveSession()
+
+                Assert.Multiple(
+                    Action (fun () ->
+                        Assert.That(replay.CommittedWrites, Is.Zero, "The replay commits nothing")
+
+                        Assert.That(
+                            UploadSessionProgressEvents.shape replay.CommittedEvents,
+                            Is.EqualTo(UploadSessionProgressEvents.shape confirmed.CommittedEvents),
+                            "The stored events are unchanged"
+                        )
+
+                        Assert.That(
+                            replay.CommittedSession,
+                            Is.EqualTo confirmed.CommittedSession,
+                            "The stored session, its progress instant included, is unchanged"
+                        )
+
+                        Assert.That(
+                            live.ConfirmedBlockUploads
+                            |> Array.map (fun confirmed -> confirmed.ContentBlockAddress, confirmed.ConfirmedAt),
+                            Is.EqualTo [| fixture.Block.Address, fixture.Started.Plus(Duration.FromMinutes 10L) |],
+                            "The live session keeps the first confirmation's instant"
+                        )
+
+                        Assert.That(live, Is.EqualTo replay.CommittedSession, "The live session matches the stored session"))
+                )
+            })
+
+    /// #1276 "A slow upload can finish": "Polling, requesting an upload URI ... do not move it." Main serves a status
+    /// poll's actor reads, and the actor reads the upload-URI route makes for an active session, without a command: neither commits
+    /// a write or changes the stored session, and each returns the session as stored. This doesn't run the URI route
+    /// itself; see ReadSessionAsTheUploadUriRouteDoes.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AStatusPollAndTheUploadUriRoutesSessionReadsLeaveTheSessionUnchanged() =
+        inActorContext (fun fixture ->
+            task {
+                do! fixture.StartAndRegister()
+                let! confirmed = fixture.RequireNewBlockConfirmed()
+                let! poll = fixture.Poll()
+                let! uri = fixture.ReadSessionAsTheUploadUriRouteDoes()
+
+                Assert.Multiple(
+                    Action (fun () ->
+                        for step in [ poll; uri ] do
+                            Assert.That(step.CommittedWrites, Is.Zero, $"{step.Step} commits nothing")
+
+                            Assert.That(
+                                UploadSessionProgressEvents.shape step.CommittedEvents,
+                                Is.EqualTo(UploadSessionProgressEvents.shape confirmed.CommittedEvents),
+                                $"{step.Step} leaves the stored events"
+                            )
+
+                            Assert.That(step.CommittedSession, Is.EqualTo confirmed.CommittedSession, $"{step.Step} leaves the stored session")
+                            Assert.That(step.Reply, Is.EqualTo(Some confirmed.CommittedSession), $"{step.Step} returns the stored session")
+
+                        Assert.That(fixture.OtherGrainCalls, Is.Empty, "No other grain (current main)"))
+                )
+            })

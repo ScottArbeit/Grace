@@ -19,8 +19,31 @@ module CreatorScopeAdminGrant =
         | InheritedAdminAlreadyApplies
         | DirectGrantPersisted
 
+    /// Why a created scope's creator-admin grant did not succeed. The scope itself was already created.
+    type CreatorAdminGrantFailure =
+        /// The grant could not be made or proven; the create answers 500.
+        | GrantFailed of GraceError
+        /// The grant was saved, but the permission check that confirms it could not run; the create answers a
+        /// retryable 503.
+        | ConfirmationUnavailable of GraceError
+
+        /// The error to report for this failure.
+        member this.GraceError =
+            match this with
+            | GrantFailed error
+            | ConfirmationUnavailable error -> error
+
+    /// Answers a create whose creator-admin grant failed after the scope was created: 503 when only the confirming
+    /// permission check could not run, 500 otherwise.
+    let postSuccessFailureResult (failure: CreatorAdminGrantFailure) (context: HttpContext) =
+        match failure with
+        | GrantFailed error -> context |> result500ServerError error
+        | ConfirmationUnavailable error ->
+            context
+            |> returnResult StatusCodes.Status503ServiceUnavailable error
+
     /// Represents admin check used by Grace Server APIs and background services.
-    type AdminCheck = Principal list -> Set<string> -> Operation -> Resource -> Task<PermissionCheckResult>
+    type AdminCheck = Principal list -> Set<string> -> Operation -> Resource -> Task<PermissionEvaluation>
 
     /// Represents grant creator admin used by Grace Server APIs and background services.
     type GrantCreatorAdmin = RoleAssignment -> Task<GraceResult<RoleAssignment list>>
@@ -65,16 +88,29 @@ module CreatorScopeAdminGrant =
         task {
             match creatorUserId with
             | None ->
-                return Error(GraceError.Create "Cannot grant creator admin because the authenticated principal has no mapped Grace user id." correlationId)
+                return
+                    Error(
+                        GrantFailed(
+                            GraceError.Create "Cannot grant creator admin because the authenticated principal has no mapped Grace user id." correlationId
+                        )
+                    )
             | Some userId when String.IsNullOrWhiteSpace userId ->
-                return Error(GraceError.Create "Cannot grant creator admin because the authenticated principal has no mapped Grace user id." correlationId)
+                return
+                    Error(
+                        GrantFailed(
+                            GraceError.Create "Cannot grant creator admin because the authenticated principal has no mapped Grace user id." correlationId
+                        )
+                    )
             | Some userId ->
                 let operation = adminOperationForScope scope
                 let resource = resourceForScope scope
 
+                // The first check only spares a redundant grant. When it cannot run, granting the creator admin directly
+                // is still correct, and the proof below decides the outcome.
                 match! checkAdmin principals effectiveClaims operation resource with
-                | Allowed _ -> return Ok InheritedAdminAlreadyApplies
-                | Denied _ ->
+                | Decided (Allowed _) -> return Ok InheritedAdminAlreadyApplies
+                | Decided (Denied _)
+                | CouldNotEvaluate _ ->
                     let creatorPrincipal = { PrincipalType = PrincipalType.User; PrincipalId = userId }
 
                     let assignment =
@@ -88,16 +124,27 @@ module CreatorScopeAdminGrant =
                         }
 
                     match! grantCreatorAdmin assignment with
-                    | Error error -> return Error error
+                    | Error error -> return Error(GrantFailed error)
                     | Ok _ ->
                         match! checkAdmin [ creatorPrincipal ] Set.empty operation resource with
-                        | Allowed _ -> return Ok DirectGrantPersisted
-                        | Denied reason ->
+                        | Decided (Allowed _) -> return Ok DirectGrantPersisted
+                        | CouldNotEvaluate _ ->
                             return
                                 Error(
-                                    GraceError.Create
-                                        $"Creator admin grant for role '{assignment.RoleId}' on the new scope could not be proven: {reason}"
-                                        correlationId
+                                    ConfirmationUnavailable(
+                                        GraceError.Create
+                                            $"Creator admin grant for role '{assignment.RoleId}' on the new scope was saved, but permission could not be checked to confirm it."
+                                            correlationId
+                                    )
+                                )
+                        | Decided (Denied reason) ->
+                            return
+                                Error(
+                                    GrantFailed(
+                                        GraceError.Create
+                                            $"Creator admin grant for role '{assignment.RoleId}' on the new scope could not be proven: {reason}"
+                                            correlationId
+                                    )
                                 )
         }
 

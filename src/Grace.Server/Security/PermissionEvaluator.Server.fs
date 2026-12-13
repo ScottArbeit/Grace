@@ -9,11 +9,25 @@ open Grace.Types.Common
 open System
 open System.Threading.Tasks
 
+/// The server-only outcome of one permission check. `Decided` carries the public allow or deny answer; `CouldNotEvaluate`
+/// means the check itself could not run, so the caller must answer "retry" instead of "forbidden". It never becomes an
+/// allow. Clients still see only `PermissionCheckResult`.
+type PermissionEvaluation =
+    | Decided of PermissionCheckResult
+    | CouldNotEvaluate of exn
+
+/// Shared wording for a permission check that could not run.
+module PermissionEvaluation =
+
+    /// The retryable answer a caller gets when a permission check could not run. It carries no exception text.
+    [<Literal>]
+    let UnavailableMessage = "Permission could not be checked. Retry the request."
+
 /// Defines the contract for igrace permission evaluator.
 type IGracePermissionEvaluator =
-    /// Defines the check async operation for implementers.
+    /// Evaluates one permission. Any failure to evaluate is reported as `CouldNotEvaluate`, never as a denial.
     abstract member CheckAsync:
-        principalSet: Principal list * effectiveClaims: Set<string> * operation: Operation * resource: Resource -> Task<PermissionCheckResult>
+        principalSet: Principal list * effectiveClaims: Set<string> * operation: Operation * resource: Resource -> Task<PermissionEvaluation>
 
 /// Contains Grace Server permission evaluator defaults behavior and supporting helpers.
 module PermissionEvaluatorDefaults =
@@ -63,7 +77,7 @@ type GracePermissionEvaluator
                         | Resource.Path (_, _, repositoryId, _) -> getPathPermissionsForRepository (repositoryId, correlationId)
                         | _ -> Task.FromResult List.empty
 
-                    return checkPermission roleCatalog allAssignments pathPermissions principalSet effectiveClaims operation resource
+                    return Decided(checkPermission roleCatalog allAssignments pathPermissions principalSet effectiveClaims operation resource)
                 with
-                | ex -> return Denied $"Authorization evaluation failed: {ex.Message}"
+                | ex -> return CouldNotEvaluate ex
             }

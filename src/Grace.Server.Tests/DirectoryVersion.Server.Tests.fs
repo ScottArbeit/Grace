@@ -8,11 +8,13 @@ open Grace.Shared.Validation.Errors
 open Grace.Types
 open Grace.Types.Common
 open Grace.Types.DirectoryVersion
+open Microsoft.Azure.Cosmos
 open NUnit.Framework
 open System
 open System.Collections.Generic
 open System.Net
 open System.Net.Http
+open System.Text.Json.Nodes
 
 /// Groups shared helpers for directory version server test helpers.
 module DirectoryVersionServerTestHelpers =
@@ -311,7 +313,12 @@ type DirectoryVersionServer() =
 
             let root = DirectoryVersionServerTestHelpers.createDirectoryVersion rootId repositoryId "/" [ child ]
 
-            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch root [ child; root ]
+            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync child
+            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync root
+
+            // Visibility: publish the created root through a Save Reference so the reads below can observe it.
+            let! referenceResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch root.DirectoryVersionId root.Sha256Hash
+            do! BranchServerTestHelpers.assertOk referenceResponse
 
             let! fetched = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repositoryId rootId
             DirectoryVersionServerTestHelpers.assertDirectoryVersionDto root fetched
@@ -361,9 +368,9 @@ type DirectoryVersionServer() =
             )
         }
 
-    /// Verifies the get by SHA returns default sentinel when no directory version matches scenario.
+    /// Verifies the get by SHA returns Grace's normal not-found error when no directory version matches.
     [<Test>]
-    member _.GetByShaReturnsDefaultSentinelWhenNoDirectoryVersionMatches() =
+    member _.GetByShaReturnsNotFoundErrorWhenNoDirectoryVersionMatches() =
         task {
             let repositoryId = repositoryIds[0]
             let missingDirectoryId = Guid.NewGuid()
@@ -371,12 +378,11 @@ type DirectoryVersionServer() =
             let getByShaParameters = DirectoryVersionServerTestHelpers.getBySha256HashParameters repositoryId missingDirectoryId missingSha256Hash
 
             let! getByShaResponse = Client.PostAsync("/directory/getBySha256Hash", createJsonContent getByShaParameters)
-            do! DirectoryVersionServerTestHelpers.assertOk getByShaResponse
-            let! getBySha = deserializeContent<GraceReturnValue<DirectoryVersionServerTestHelpers.DirectoryVersionModel>> getByShaResponse
 
-            Assert.That(getBySha.ReturnValue.DirectoryVersionId, Is.EqualTo(DirectoryVersion.Default.DirectoryVersionId))
-            Assert.That(getBySha.ReturnValue.Sha256Hash, Is.EqualTo(DirectoryVersion.Default.Sha256Hash))
-            Assert.That(getBySha.ReturnValue.Blake3Hash, Is.EqualTo(DirectoryVersion.Default.Blake3Hash))
+            do!
+                DirectoryVersionServerTestHelpers.assertBadRequestGraceError
+                    (DirectoryVersionError.getErrorMessage DirectoryVersionError.DirectoryDoesNotExist)
+                    getByShaResponse
         }
 
     /// Verifies the get by SHA rejects malformed prefixes before lookup scenario.
@@ -404,8 +410,17 @@ type DirectoryVersionServer() =
             let first, second, sharedPrefix =
                 DirectoryVersionServerTestHelpers.createSameSha256PrefixDirectoryPair repositoryId $"ambiguous-directory-sha/{Guid.NewGuid():N}"
 
+            let! saveResponse =
+                Client.PostAsync(
+                    "/directory/saveDirectoryVersions",
+                    createJsonContent (DirectoryVersionServerTestHelpers.saveParameters repositoryId [ first; second ])
+                )
+
+            do! DirectoryVersionServerTestHelpers.assertOk saveResponse
+
+            // Visibility: save a separate root over the pair and publish it through a Save Reference so the pair is observable.
             let root = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ first; second ]
-            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch root [ first; second; root ]
+            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch root [ root ]
 
             let getByShaParameters = DirectoryVersionServerTestHelpers.getBySha256HashParameters repositoryId first.DirectoryVersionId (Sha256Hash sharedPrefix)
 
@@ -428,7 +443,19 @@ type DirectoryVersionServer() =
 
             let root = DirectoryVersionServerTestHelpers.createDirectoryVersion rootId repositoryId "/" [ child ]
 
-            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch root [ child; root ]
+            let! saveResponse =
+                Client.PostAsync(
+                    "/directory/saveDirectoryVersions",
+                    createJsonContent (DirectoryVersionServerTestHelpers.saveParameters repositoryId [ child; root ])
+                )
+
+            do! DirectoryVersionServerTestHelpers.assertOk saveResponse
+            let! saveReturnValue = deserializeContent<GraceReturnValue<string>> saveResponse
+            Assert.That(saveReturnValue.ReturnValue, Is.EqualTo("Uploaded new directory versions."))
+
+            // Visibility: publish the saved root through a Save Reference so the reads below can observe it.
+            let! referenceResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch root.DirectoryVersionId root.Sha256Hash
+            do! BranchServerTestHelpers.assertOk referenceResponse
 
             let! fetchedRoot = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repositoryId rootId
             DirectoryVersionServerTestHelpers.assertDirectoryVersionDto root fetchedRoot
@@ -484,6 +511,155 @@ type DirectoryVersionServer() =
 
             let! fetchedChild = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repositoryId childId
             DirectoryVersionServerTestHelpers.assertDirectoryVersionDto child fetchedChild
+        }
+
+    /// Verifies that a directory whose own files total 0 bytes keeps Size = 0 through Cosmos grain storage: in the stored
+    /// event, over HTTP, in the recursive graph that `grace connect` checks, and after a grain activates from the stored
+    /// document. Also pins the compatibility limit: an event stored before Size was always written reads back as -1.
+    /// Visibility (#638) answers a DirectoryVersion read only when a Reference the caller can see reaches it, so the root
+    /// and each copied grain are published under a Save Reference on a public branch before they are read.
+    [<Test>]
+    member _.ZeroSizeDirectoryVersionSurvivesCosmosStorageAndRehydration() =
+        task {
+            let! repositoryId, branch = DirectoryVersionServerTestHelpers.createPublicRepositoryBranchAsync "ZeroSizeDirectoryVersion"
+            let childId = Guid.NewGuid()
+            let rootId = Guid.NewGuid()
+
+            let child = DirectoryVersionServerTestHelpers.createDirectoryVersion childId repositoryId "assets" []
+            child.Size <- 0L
+
+            let root = DirectoryVersionServerTestHelpers.createDirectoryVersion rootId repositoryId "." [ child ]
+            root.Size <- 0L
+
+            let! saveResponse =
+                Client.PostAsync(
+                    "/directory/saveDirectoryVersions",
+                    createJsonContent (DirectoryVersionServerTestHelpers.saveParameters repositoryId [ child; root ])
+                )
+
+            do! DirectoryVersionServerTestHelpers.assertOk saveResponse
+
+            /// Publishes a saved root through a Save Reference on the public branch, so Visibility lets the caller read it.
+            let publishRootAsync (publishedRoot: DirectoryVersionServerTestHelpers.DirectoryVersionModel) =
+                task {
+                    let! referenceResponse =
+                        BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch publishedRoot.DirectoryVersionId publishedRoot.Sha256Hash
+
+                    do! DirectoryVersionServerTestHelpers.assertOk referenceResponse
+                }
+
+            do! publishRootAsync root
+
+            let! fetchedChild = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repositoryId childId
+            Assert.That(fetchedChild.DirectoryVersion.Size, Is.EqualTo(0L))
+
+            let! recursiveResponse =
+                Client.PostAsync(
+                    "/directory/getDirectoryVersionsRecursive",
+                    createJsonContent (DirectoryVersionServerTestHelpers.getParameters repositoryId rootId)
+                )
+
+            do! DirectoryVersionServerTestHelpers.assertOk recursiveResponse
+            let! recursive = deserializeContent<GraceReturnValue<DirectoryVersionDto array>> recursiveResponse
+
+            let recursiveChild =
+                recursive.ReturnValue
+                |> Array.find (fun dto -> dto.DirectoryVersion.DirectoryVersionId = childId)
+
+            Assert.That(recursiveChild.DirectoryVersion.Size, Is.EqualTo(0L))
+
+            use cosmos = AspireTestHost.createCosmosClient HostState.Value
+            let container = cosmos.GetContainer(HostState.Value.CosmosDatabaseName, HostState.Value.CosmosContainerName)
+            let partitionKey = PartitionKey(repositoryId)
+
+            let query =
+                QueryDefinition("SELECT * FROM c WHERE c.State[0].Event.created.DirectoryVersionId = @directoryVersionId")
+                    .WithParameter("@directoryVersionId", $"{childId}")
+
+            use iterator = container.GetItemQueryIterator<JsonNode>(query, requestOptions = QueryRequestOptions(PartitionKey = partitionKey))
+            let storedDocuments = List<JsonNode>()
+
+            while iterator.HasMoreResults do
+                let! page = iterator.ReadNextAsync()
+                storedDocuments.AddRange(page)
+
+            Assert.That(storedDocuments, Has.Count.EqualTo(1), "Expected exactly one stored DirectoryVersion grain document for the child.")
+
+            /// Returns the DirectoryVersion carried by the first (Created) event in a stored grain document.
+            let createdEventOf (document: JsonNode) =
+                let state = document["State"]
+                let first = state[0]
+                let event = first["Event"]
+                event["created"]
+
+            let storedJson = storedDocuments[ 0 ].ToJsonString()
+            let storedCreated = createdEventOf storedDocuments[0]
+
+            Assert.That(storedCreated.AsObject().ContainsKey("Size"), Is.True, storedJson)
+            Assert.That(storedCreated[ "Size" ].GetValue<int64>(), Is.EqualTo(0L), storedJson)
+
+            /// Copies the server-written grain document to a never-activated DirectoryVersionId, so the next read
+            /// activates that grain from Cosmos storage rather than from memory.
+            let copyStoredDocumentAsync (removeSize: bool) =
+                task {
+                    let copyId = Guid.NewGuid()
+                    let copy = JsonNode.Parse(storedJson).AsObject()
+
+                    for systemProperty in
+                        copy
+                        |> Seq.map (fun property -> property.Key)
+                        |> Seq.filter (fun key -> key.StartsWith("_", StringComparison.Ordinal))
+                        |> Seq.toArray do
+                        copy.Remove(systemProperty) |> ignore
+
+                    copy["id"] <- JsonValue.Create(
+                        copy["id"]
+                            .GetValue<string>()
+                            .Replace($"{childId}", $"{copyId}")
+                            .Replace($"{childId:N}", $"{copyId:N}")
+                    )
+
+                    let created = (createdEventOf copy).AsObject()
+                    created["DirectoryVersionId"] <- JsonValue.Create($"{copyId}")
+
+                    if removeSize then created.Remove("Size") |> ignore
+
+                    let! _ = container.UpsertItemAsync<JsonNode>(copy, partitionKey)
+                    return copyId
+                }
+
+            /// Saves a new root over the copied grain and publishes it, so Visibility lets the caller read the copy. The
+            /// root's hashes match the original root's: a directory's hash names its children's paths, sizes and hashes,
+            /// never their DirectoryVersionIds, and a child stored without Size is hashed as Size 0.
+            let publishCopyAsync (copyId: DirectoryVersionId) =
+                task {
+                    let copyChild = DirectoryVersionServerTestHelpers.createDirectoryVersion copyId repositoryId "assets" []
+                    copyChild.Size <- 0L
+
+                    let copyRoot = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "." [ copyChild ]
+                    copyRoot.Size <- 0L
+
+                    let! copyRootSaveResponse =
+                        Client.PostAsync(
+                            "/directory/saveDirectoryVersions",
+                            createJsonContent (DirectoryVersionServerTestHelpers.saveParameters repositoryId [ copyRoot ])
+                        )
+
+                    do! DirectoryVersionServerTestHelpers.assertOk copyRootSaveResponse
+                    do! publishRootAsync copyRoot
+                }
+
+            let! rehydratedId = copyStoredDocumentAsync false
+            do! publishCopyAsync rehydratedId
+            let! rehydrated = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repositoryId rehydratedId
+            Assert.That(rehydrated.DirectoryVersion.DirectoryVersionId, Is.EqualTo(rehydratedId))
+            Assert.That(rehydrated.DirectoryVersion.Size, Is.EqualTo(0L))
+
+            let! preFixId = copyStoredDocumentAsync true
+            do! publishCopyAsync preFixId
+            let! preFix = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repositoryId preFixId
+            Assert.That(preFix.DirectoryVersion.DirectoryVersionId, Is.EqualTo(preFixId))
+            Assert.That(preFix.DirectoryVersion.Size, Is.EqualTo(Constants.InitialDirectorySize))
         }
 
     /// Verifies hidden directory ids are treated as absent for direct, batch, recursive, and zip directory routes.
@@ -596,9 +772,7 @@ type DirectoryVersionServer() =
 
             let! deletedShaResponse = DirectoryVersionServerTestHelpers.getBySha256HashResponseAsync Client repositoryId root.DirectoryVersionId root.Sha256Hash
 
-            do! DirectoryVersionServerTestHelpers.assertOk deletedShaResponse
-            let! deletedSha = deserializeContent<GraceReturnValue<DirectoryVersionServerTestHelpers.DirectoryVersionModel>> deletedShaResponse
-            Assert.That(deletedSha.ReturnValue.DirectoryVersionId, Is.EqualTo(DirectoryVersion.Default.DirectoryVersionId))
+            do! DirectoryVersionServerTestHelpers.assertBadRequestGraceError expectedMissing deletedShaResponse
 
             let deletedBlakeLookup = $"{root.Blake3Hash}"
 
@@ -711,9 +885,10 @@ type DirectoryVersionServer() =
             let! hiddenOnlyShaResponse =
                 DirectoryVersionServerTestHelpers.getBySha256HashResponseAsync observerClient repositoryId hiddenRoot.DirectoryVersionId hiddenRoot.Sha256Hash
 
-            do! DirectoryVersionServerTestHelpers.assertOk hiddenOnlyShaResponse
-            let! hiddenOnlySha = deserializeContent<GraceReturnValue<DirectoryVersionServerTestHelpers.DirectoryVersionModel>> hiddenOnlyShaResponse
-            Assert.That(hiddenOnlySha.ReturnValue.DirectoryVersionId, Is.EqualTo(DirectoryVersion.Default.DirectoryVersionId))
+            do!
+                DirectoryVersionServerTestHelpers.assertBadRequestGraceError
+                    (DirectoryVersionError.getErrorMessage DirectoryVersionError.DirectoryDoesNotExist)
+                    hiddenOnlyShaResponse
 
             let hiddenBlakeLookup = $"{hiddenBlakeRoot.Blake3Hash}"
 
@@ -736,4 +911,38 @@ type DirectoryVersionServer() =
             let! visibleSharedPrefix = deserializeContent<GraceReturnValue<DirectoryVersionServerTestHelpers.DirectoryVersionModel>> visibleSharedPrefixResponse
 
             DirectoryVersionServerTestHelpers.assertDirectoryVersion visibleRoot visibleSharedPrefix.ReturnValue
+        }
+
+    /// Verifies a rejected save names the DirectoryVersions entry and field that failed, and saves nothing from the request.
+    [<Test>]
+    member _.SaveDirectoryVersionsNamesTheEntryAndFieldOfAnEmptyRepositoryId() =
+        task {
+            let repositoryId = repositoryIds[2]
+            let childId = Guid.NewGuid()
+            let rootId = Guid.NewGuid()
+
+            let child = DirectoryVersionServerTestHelpers.createDirectoryVersion childId repositoryId "src" []
+
+            let root = DirectoryVersionServerTestHelpers.createDirectoryVersion rootId repositoryId "." [ child ]
+            root.RepositoryId <- RepositoryId.Empty
+
+            let! saveResponse =
+                Client.PostAsync(
+                    "/directory/saveDirectoryVersions",
+                    createJsonContent (DirectoryVersionServerTestHelpers.saveParameters repositoryId [ child; root ])
+                )
+
+            let invalidRepositoryId = DirectoryVersionError.getErrorMessage DirectoryVersionError.InvalidRepositoryId
+
+            do!
+                DirectoryVersionServerTestHelpers.assertBadRequestGraceError
+                    $"DirectoryVersions[1].RepositoryId (RelativePath \".\", DirectoryVersionId {rootId}): {invalidRepositoryId}"
+                    saveResponse
+
+            let! childResponse = Client.PostAsync("/directory/get", createJsonContent (DirectoryVersionServerTestHelpers.getParameters repositoryId childId))
+
+            do!
+                DirectoryVersionServerTestHelpers.assertBadRequestGraceError
+                    (DirectoryVersionError.getErrorMessage DirectoryVersionError.DirectoryDoesNotExist)
+                    childResponse
         }

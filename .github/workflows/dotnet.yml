@@ -7,6 +7,10 @@ on:
   #   branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+  packages: read
+
 jobs:
   build:
     #runs-on: arc-runner-set
@@ -21,10 +25,10 @@ jobs:
     - name: Setup .NET
       uses: actions/setup-dotnet@v5
       with:
-        dotnet-version: 10.0.x
-    - name: Install .NET Aspire workload
-      run: dotnet workload install aspire
+        global-json-file: global.json
     - name: Restore dependencies
+      env:
+        NuGetPackageSourceCredentials_github: Username=${{ github.actor }};Password=${{ secrets.GITHUB_TOKEN }}
       run: dotnet restore Grace.slnx
       working-directory: src
     - name: Build

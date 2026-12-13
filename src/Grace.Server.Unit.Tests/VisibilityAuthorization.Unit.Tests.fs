@@ -1,11 +1,23 @@
 namespace Grace.Server.Unit.Tests
 
+open Grace.Server
 open Grace.Server.Security
 open Grace.Server.Security.VisibilityAuthorization
+open Grace.Types.Authorization
+open Grace.Types.Branch
 open Grace.Types.Common
+open Grace.Types.DirectoryVersion
+open Grace.Types.Reference
 open Grace.Types.Visibility
+open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.DependencyInjection
+open NodaTime
 open NUnit.Framework
 open System
+open System.Collections.Generic
+open System.Security.Claims
+open System.Threading
+open System.Threading.Tasks
 
 /// Covers server-side visibility helper behavior without HTTP hosting or Aspire resources.
 [<Parallelizable(ParallelScope.All)>]
@@ -161,3 +173,278 @@ type VisibilityAuthorizationUnitTests() =
 
         Assert.That(canObserveReference anonymous noResourceAudience hidden, Is.False)
         Assert.That(canObservePromotionSet anonymous noResourceAudience hidden, Is.False)
+
+/// The directory-version hash lookup's observable-root scan (#1246, pulled forward from #1247): each branch's two
+/// permission checks run once for the branch, each distinct root is loaded once, and every answer stays the one the
+/// per-reference checks give.
+[<NonParallelizable>]
+type DirectoryVersionObservableRootScanTests() =
+
+    let ownerId = Guid.Parse("4b6f2c1e-1f0a-4c55-9d1e-7a1b2c3d4e01")
+    let organizationId = Guid.Parse("4b6f2c1e-1f0a-4c55-9d1e-7a1b2c3d4e02")
+    let repositoryId = Guid.Parse("4b6f2c1e-1f0a-4c55-9d1e-7a1b2c3d4e03")
+    let callerUserId = "observable-root-scan-caller"
+    let otherUserId = "observable-root-scan-other"
+
+    /// A permission evaluator that counts its checks and answers each operation as the scenario says.
+    let countingEvaluator (decide: Operation -> PermissionEvaluation) (checks: int ref) =
+        { new IGracePermissionEvaluator with
+            member _.CheckAsync(_, _, operation, _) =
+                Interlocked.Increment(&checks.contents) |> ignore
+                Task.FromResult(decide operation)
+        }
+
+    /// An authenticated request whose services hold the given evaluator.
+    let createContext (evaluator: IGracePermissionEvaluator) =
+        let context = DefaultHttpContext()
+
+        context.User <-
+            ClaimsPrincipal(
+                ClaimsIdentity(
+                    [
+                        Claim(PrincipalMapper.GraceUserIdClaim, callerUserId)
+                    ],
+                    "test"
+                )
+            )
+
+        context.RequestServices <-
+            ServiceCollection()
+                .AddSingleton<IGracePermissionEvaluator>(evaluator)
+                .BuildServiceProvider()
+
+        context
+
+    let allowed = Decided(Allowed "Granted by the test.")
+    let denied = Decided(Denied "Not granted by the test.")
+
+    /// The evaluator answers the scenarios cover: nothing granted, everything granted, or only one of the two checks.
+    let decisionScenarios: (string * (Operation -> PermissionEvaluation)) list =
+        [
+            "nothing granted", (fun _ -> denied)
+            "everything granted", (fun _ -> allowed)
+            "repository administration only", (fun operation -> if operation = Operation.RepositoryAdmin then allowed else denied)
+            "branch administration only", (fun operation -> if operation = Operation.BranchAdmin then allowed else denied)
+        ]
+
+    let branch index visibility ownership creator =
+        { BranchDto.Default with
+            OwnerId = ownerId
+            OrganizationId = organizationId
+            RepositoryId = repositoryId
+            BranchId = Guid.Parse($"4b6f2c1e-1f0a-4c55-9d1e-7a1b2c3d4f{index:D2}")
+            Visibility = visibility
+            Ownership = ownership
+            UserId = creator
+        }
+
+    let reference (branchDto: BranchDto) index visibility ownership creator deleted rootDirectoryId =
+        let branchNumber = int (branchDto.BranchId.ToByteArray()[15])
+
+        { ReferenceDto.Default with
+            ReferenceId = Guid.Parse($"4b6f2c1e-1f0a-4c55-9d1e-7a1b2c3d{branchNumber:D2}{index:D2}")
+            OwnerId = ownerId
+            OrganizationId = organizationId
+            RepositoryId = repositoryId
+            BranchId = branchDto.BranchId
+            DirectoryId = rootDirectoryId
+            Visibility = visibility
+            Ownership = ownership
+            CreatorUserId = creator
+            CreatedAt = Instant.FromUnixTimeSeconds(int64 index)
+            DeletedAt = if deleted then Some(Instant.FromUnixTimeSeconds 1L) else None
+        }
+
+    /// Branches the caller sees differently: public repository-owned, another contributor's private branch, and the
+    /// caller's own private branch.
+    let branches () =
+        [
+            branch 1 ResourceVisibility.Public ResourceOwnership.RepositoryOwned String.Empty
+            branch 2 ResourceVisibility.Private ResourceOwnership.ContributorOwned otherUserId
+            branch 3 ResourceVisibility.Private ResourceOwnership.ContributorOwned callerUserId
+        ]
+
+    /// Each branch's references: public, another contributor's private one, the caller's own private one, and a
+    /// deleted public one.
+    let referencesFor (branchDto: BranchDto) =
+        [|
+            reference branchDto 1 ResourceVisibility.Public ResourceOwnership.RepositoryOwned None false (Guid.NewGuid())
+            reference branchDto 2 ResourceVisibility.Private ResourceOwnership.ContributorOwned (Some otherUserId) false (Guid.NewGuid())
+            reference branchDto 3 ResourceVisibility.Private ResourceOwnership.ContributorOwned (Some callerUserId) false (Guid.NewGuid())
+            reference branchDto 4 ResourceVisibility.Public ResourceOwnership.RepositoryOwned None true (Guid.NewGuid())
+        |]
+
+    let idsOf (references: ReferenceDto seq) =
+        references
+        |> Seq.map (fun referenceDto -> referenceDto.ReferenceId)
+        |> Seq.toList
+
+    /// Verifies that the per-branch scan keeps exactly the references the per-reference check keeps, for every branch
+    /// shape and every evaluator answer.
+    [<Test>]
+    member _.``branch scan keeps exactly the references the per-reference check keeps``() =
+        task {
+            for (scenario, decide) in decisionScenarios do
+                for branchDto in branches () do
+                    let references = referencesFor branchDto
+                    let perReferenceChecks = ref 0
+                    let perReferenceContext = createContext (countingEvaluator decide perReferenceChecks)
+                    let expected = List<ReferenceDto>()
+
+                    for referenceDto in
+                        references
+                        |> Array.filter (fun referenceDto -> referenceDto.DeletedAt.IsNone) do
+                        let! visible = DirectoryVersion.canObserveReferenceInBranch perReferenceContext branchDto referenceDto
+
+                        if visible then expected.Add referenceDto
+
+                    let branchChecks = ref 0
+                    let branchContext = createContext (countingEvaluator decide branchChecks)
+                    let! actual = DirectoryVersion.getObservableLiveReferencesInBranch branchContext branchDto references
+
+                    Assert.That(idsOf actual, Is.EqualTo(idsOf expected), $"{scenario}; branch {branchDto.BranchId}")
+        }
+
+    /// Verifies the measured gap: the per-reference check spends two permission checks on every live reference, and
+    /// the per-branch scan spends two for the whole branch.
+    [<Test>]
+    member _.``branch scan runs the two branch permission checks once per branch``() =
+        task {
+            let branchDto = branch 1 ResourceVisibility.Public ResourceOwnership.RepositoryOwned String.Empty
+            let rootDirectoryId = Guid.NewGuid()
+
+            let references =
+                [|
+                    for index in 1..10 do
+                        reference branchDto index ResourceVisibility.Public ResourceOwnership.RepositoryOwned None false rootDirectoryId
+                    for index in 11..12 do
+                        reference branchDto index ResourceVisibility.Public ResourceOwnership.RepositoryOwned None true rootDirectoryId
+                |]
+
+            let perReferenceChecks = ref 0
+            let perReferenceContext = createContext (countingEvaluator (fun _ -> denied) perReferenceChecks)
+
+            for referenceDto in
+                references
+                |> Array.filter (fun referenceDto -> referenceDto.DeletedAt.IsNone) do
+                let! _ = DirectoryVersion.canObserveReferenceInBranch perReferenceContext branchDto referenceDto
+                ()
+
+            let branchChecks = ref 0
+            let branchContext = createContext (countingEvaluator (fun _ -> denied) branchChecks)
+            let! visible = DirectoryVersion.getObservableLiveReferencesInBranch branchContext branchDto references
+
+            Assert.That(perReferenceChecks.Value, Is.EqualTo 20)
+            Assert.That(branchChecks.Value, Is.EqualTo 2)
+            Assert.That(visible.Length, Is.EqualTo 10)
+        }
+
+    /// Verifies a branch with no live reference costs no permission check and contributes nothing.
+    [<Test>]
+    member _.``branch scan skips permission checks for a branch with no live reference``() =
+        task {
+            let branchDto = branch 2 ResourceVisibility.Private ResourceOwnership.ContributorOwned otherUserId
+
+            let references =
+                [|
+                    reference branchDto 1 ResourceVisibility.Public ResourceOwnership.RepositoryOwned None true (Guid.NewGuid())
+                |]
+
+            for candidate in [ references; Array.empty ] do
+                let checks = ref 0
+                let context = createContext (countingEvaluator (fun _ -> allowed) checks)
+                let! visible = DirectoryVersion.getObservableLiveReferencesInBranch context branchDto candidate
+                Assert.That(visible, Is.Empty)
+                Assert.That(checks.Value, Is.EqualTo 0)
+        }
+
+    /// Verifies a permission check that can't run fails the branch scan as it fails the per-reference check, so the
+    /// lookup still answers unavailable rather than a shortened list.
+    [<Test>]
+    member _.``branch scan fails like the per-reference check when a permission check cannot run``() =
+        task {
+            let unavailable = TimeoutException("observable-root-scan permission store detail")
+            let branchDto = branch 1 ResourceVisibility.Public ResourceOwnership.RepositoryOwned String.Empty
+            let references = referencesFor branchDto
+
+            let perReferenceContext = createContext (countingEvaluator (fun _ -> CouldNotEvaluate unavailable) (ref 0))
+
+            let! perReferenceFailure =
+                task {
+                    try
+                        let! _ = DirectoryVersion.canObserveReferenceInBranch perReferenceContext branchDto references[0]
+                        return None
+                    with
+                    | ex -> return Some ex
+                }
+
+            let branchContext = createContext (countingEvaluator (fun _ -> CouldNotEvaluate unavailable) (ref 0))
+
+            let! branchFailure =
+                task {
+                    try
+                        let! _ = DirectoryVersion.getObservableLiveReferencesInBranch branchContext branchDto references
+                        return None
+                    with
+                    | ex -> return Some ex
+                }
+
+            Assert.That(perReferenceFailure, Is.EqualTo(Some(unavailable :> exn)))
+            Assert.That(branchFailure, Is.EqualTo(Some(unavailable :> exn)))
+            Assert.That(perReferenceContext.Items.Count, Is.EqualTo branchContext.Items.Count)
+        }
+
+    /// Verifies the measured gap for root loads: 101 live references over 30 distinct roots load 30 roots, once each,
+    /// in first-seen order, and reach every root and the child they share, each exactly once.
+    [<Test>]
+    member _.``reachable directory versions load each distinct root once``() =
+        task {
+            let branchDto = branch 1 ResourceVisibility.Public ResourceOwnership.RepositoryOwned String.Empty
+            let roots = [| for _ in 1..30 -> Guid.NewGuid() |]
+            // A subdirectory every root shares, as unchanged subdirectories are shared between versions. It is not a root.
+            let sharedChild = Guid.NewGuid()
+
+            let references =
+                [|
+                    for index in 0..100 do
+                        { reference branchDto 0 ResourceVisibility.Public ResourceOwnership.RepositoryOwned None false roots[index % roots.Length] with
+                            ReferenceId = Guid.NewGuid()
+                        }
+                |]
+
+            let directoryVersionsUnder (rootDirectoryId: DirectoryVersionId) =
+                [|
+                    { DirectoryVersionDto.Default with DirectoryVersion = Grace.Types.Common.DirectoryVersion(DirectoryVersionId = rootDirectoryId) }
+                    { DirectoryVersionDto.Default with DirectoryVersion = Grace.Types.Common.DirectoryVersion(DirectoryVersionId = sharedChild) }
+                |]
+
+            let loads = List<DirectoryVersionId>()
+
+            let load rootDirectoryId =
+                loads.Add rootDirectoryId
+                Task.FromResult(directoryVersionsUnder rootDirectoryId :> seq<DirectoryVersionDto>)
+
+            let! reachable = DirectoryVersion.collectReachableDirectoryVersions load references
+
+            let reachableIds =
+                reachable
+                |> Seq.map (fun directoryVersion -> directoryVersion.DirectoryVersionId)
+                |> Seq.toList
+
+            Assert.That(references.Length, Is.EqualTo 101)
+
+            Assert.That(
+                references
+                |> Seq.map (fun referenceDto -> referenceDto.ReferenceId)
+                |> Seq.distinct
+                |> Seq.length,
+                Is.EqualTo 101
+            )
+
+            Assert.That(roots, Does.Not.Contain sharedChild)
+            Assert.That(loads.Count, Is.EqualTo 30)
+            Assert.That(loads, Is.EqualTo(roots), "Each distinct root loads once, in first-seen order.")
+            Assert.That(reachableIds.Length, Is.EqualTo 31, "Every root and the shared child, each exactly once.")
+            Assert.That(reachableIds, Is.Unique)
+            Assert.That(Set.ofList reachableIds, Is.EqualTo(Set.ofArray (Array.append roots [| sharedChild |])))
+        }

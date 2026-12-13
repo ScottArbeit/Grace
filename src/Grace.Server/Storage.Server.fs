@@ -25,7 +25,9 @@ open Grace.Types.UploadSession
 open Grace.Types.Repository
 open Grace.Types.Common
 open Grace.Types.Reference
+open Grace.Types.Library
 open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
 open System
 open System.Collections.Concurrent
@@ -874,7 +876,7 @@ module Storage =
                         | Some authoritativeMetadata when not (rangeMatches claimedRange authoritativeMetadata) ->
                             if firstError.IsNone then
                                 firstError <- Some(GraceError.Create $"{staleOrIncompleteMessage} {claimedRange.ContentBlockAddress}." correlationId)
-                        | Some authoritativeMetadata -> validatedCandidates.Add(claimedRange, authoritativeMetadata)
+                        | Some authoritativeMetadata -> validatedCandidates.Add((claimedRange, authoritativeMetadata))
 
                     candidateIndex <- candidateIndex + 1
 
@@ -1097,7 +1099,7 @@ module Storage =
                 events
                 |> Seq.tryPick (fun uploadSessionEvent ->
                     match uploadSessionEvent.Event with
-                    | UploadSessionEventType.Finalized (finalizeOperationId, manifestAddress) when finalizeOperationId = operationId -> Some manifestAddress
+                    | UploadSessionEventType.Finalized (finalizeOperationId, manifest) when finalizeOperationId = operationId -> Some manifest.ManifestAddress
                     | _ -> None)
 
             return operationAlreadyApplied, finalizedManifestAddress
@@ -1336,7 +1338,7 @@ module Storage =
                     return
                         Error(
                             GraceError.Create
-                                $"UploadSession must be active before issuing a ContentBlock upload URI; current state is {session.LifecycleState}."
+                                $"UploadSession must be active before issuing a ContentBlock upload URI; session {parameters.UploadSessionId} in repository {repositoryId} is currently {session.LifecycleState}."
                                 correlationId
                         )
                 else
@@ -1681,8 +1683,8 @@ module Storage =
                     match! StorageDownloadRequestBinding.bindGetDownloadUriParameters context correlationId with
                     | Error error -> return! context |> result400BadRequest error
                     | Ok parameters ->
-                        let organizationId, repositoryId = resolveStorageIds graceIds parameters
-                        let repositoryActor = Repository.CreateActorProxy organizationId repositoryId correlationId
+                        let _, repositoryId = resolveStorageIds graceIds parameters
+                        let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                         let! repositoryDto = repositoryActor.Get correlationId
 
                         match validateRepositoryExistsForStorageRequest repositoryId repositoryDto correlationId,
@@ -1729,8 +1731,11 @@ module Storage =
                                     return! context.WriteStringAsync $"{downloadUri}"
                 with
                 | ex ->
-                    context.SetStatusCode StatusCodes.Status500InternalServerError
-                    return! context.WriteTextAsync $"Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
+                    match AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context ex with
+                    | Some unavailable -> return! unavailable earlyReturn context
+                    | None ->
+                        context.SetStatusCode StatusCodes.Status500InternalServerError
+                        return! context.WriteTextAsync $"Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
             }
 
     /// Handles the Grace Server get content block upload uri request.
@@ -1809,10 +1814,13 @@ module Storage =
                                         return! context.WriteStringAsync downloadUri.AbsoluteUri
                 with
                 | ex ->
-                    context.SetStatusCode StatusCodes.Status500InternalServerError
-                    logToConsole $"Exception in GetContentBlockDownloadUri: {(ExceptionResponse.Create ex)}"
+                    match AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context ex with
+                    | Some unavailable -> return! unavailable earlyReturn context
+                    | None ->
+                        context.SetStatusCode StatusCodes.Status500InternalServerError
+                        logToConsole $"Exception in GetContentBlockDownloadUri: {(ExceptionResponse.Create ex)}"
 
-                    return! context.WriteTextAsync $"{getCurrentInstantExtended ()} Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
+                        return! context.WriteTextAsync $"{getCurrentInstantExtended ()} Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
             }
 
     /// Discovers reusable ContentBlocks for key chunks without exposing a per-chunk existence oracle.
@@ -1843,8 +1851,8 @@ module Storage =
                             )
                     else
                         let graceIds = getGraceIds context
-                        let organizationId, repositoryId = resolveStorageIds graceIds parameters
-                        let repositoryActor = Repository.CreateActorProxy organizationId repositoryId correlationId
+                        let _, repositoryId = resolveStorageIds graceIds parameters
+                        let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                         let! repositoryDto = repositoryActor.Get correlationId
 
                         match validateRepositoryExistsForStorageRequest repositoryId repositoryDto correlationId with
@@ -1866,7 +1874,9 @@ module Storage =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create (getErrorMessage StorageError.ObjectStorageException) correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create (getErrorMessage StorageError.ObjectStorageException) correlationId)
             }
 
     /// Handles the Grace Server start manifest upload session request.
@@ -1880,7 +1890,7 @@ module Storage =
                     let! parameters = context.BindJsonAsync<StartManifestUploadSessionParameters>()
                     let ownerId = resolveOwnerId graceIds parameters
                     let organizationId, repositoryId = resolveStorageIds graceIds parameters
-                    let repositoryActor = Repository.CreateActorProxy organizationId repositoryId correlationId
+                    let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                     let! repositoryDto = repositoryActor.Get correlationId
 
                     match validateRepositoryExistsForStorageRequest repositoryId repositoryDto correlationId with
@@ -1912,6 +1922,7 @@ module Storage =
                                                     ChunkingSuiteId = parameters.ChunkingSuiteId
                                                     SamplingPolicySnapshot = parameters.SamplingPolicySnapshot
                                                     OperationId = parameters.OperationId
+                                                    LibraryPreparation = None
                                                 }
 
                                         return! handleUploadSessionCommand context parameters command correlationId
@@ -1922,7 +1933,7 @@ module Storage =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{exceptionResponse}" correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.Create $"{exceptionResponse}" correlationId)
             }
 
     /// Handles the Grace Server issue dedupe discovery request.
@@ -1999,7 +2010,7 @@ module Storage =
                     else
                         return!
                             context
-                            |> result500ServerError (GraceError.Create exceptionText correlationId)
+                            |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.Create exceptionText correlationId)
             }
 
     /// Handles the Grace Server claim reuse ranges request.
@@ -2095,7 +2106,7 @@ module Storage =
                     else
                         return!
                             context
-                            |> result500ServerError (GraceError.Create exceptionText correlationId)
+                            |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.Create exceptionText correlationId)
             }
 
     /// Handles the Grace Server register content block upload request.
@@ -2130,7 +2141,7 @@ module Storage =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{exceptionResponse}" correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.Create $"{exceptionResponse}" correlationId)
             }
 
     /// Handles the Grace Server confirm content block upload request.
@@ -2251,7 +2262,7 @@ module Storage =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{exceptionResponse}" correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.Create $"{exceptionResponse}" correlationId)
             }
 
     /// Handles the Grace Server finalize manifest upload request.
@@ -2336,7 +2347,7 @@ module Storage =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{exceptionResponse}" correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.Create $"{exceptionResponse}" correlationId)
             }
 
     /// Gets an upload URI for the specified file version that can be used by a Grace client.
@@ -2349,8 +2360,8 @@ module Storage =
 
                 try
                     let! parameters = context.BindJsonAsync<GetUploadUriParameters>()
-                    let organizationId, repositoryId = resolveStorageIds graceIds parameters
-                    let repositoryActor = Repository.CreateActorProxy organizationId repositoryId correlationId
+                    let _, repositoryId = resolveStorageIds graceIds parameters
+                    let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                     let! repositoryDto = repositoryActor.Get correlationId
 
                     for fileVersion in parameters.FileVersions do
@@ -2411,8 +2422,8 @@ module Storage =
                                 context
                                 |> result400BadRequest (GraceError.Create (getErrorMessage VersionHashError.InvalidBlake3Hash) correlationId)
                         else
-                            let organizationId, repositoryId = resolveStorageIds graceIds parameters
-                            let repositoryActor = Repository.CreateActorProxy organizationId repositoryId correlationId
+                            let _, repositoryId = resolveStorageIds graceIds parameters
+                            let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                             let! repositoryDto = repositoryActor.Get correlationId
 
                             let uploadMetadata = ConcurrentQueue<StorageParameterContracts.UploadMetadata>()
@@ -2468,7 +2479,9 @@ module Storage =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create (getErrorMessage StorageError.ObjectStorageException) correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create (getErrorMessage StorageError.ObjectStorageException) correlationId)
             }
 
     /// Deletes all documents from Cosmos DB. After calling, the web connection will time-out, but the method will continue to run until Cosmos DB is empty.

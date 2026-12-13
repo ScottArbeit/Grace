@@ -198,6 +198,10 @@ module Constants =
     [<Literal>]
     let ClientVersionHeaderKey = "X-Grace-Client-Version"
 
+    /// The best-effort delivery header that identifies one live Grace Watch process.
+    [<Literal>]
+    let WatchProcessIdHeaderKey = "X-Grace-Watch-Process-Id"
+
     /// The response header that exposes SDK lifecycle status for recognized Grace clients.
     [<Literal>]
     let SdkLifecycleStatusHeaderKey = "X-Grace-Client-Support-Status"
@@ -224,6 +228,11 @@ module Constants =
         [<Literal>]
         let ApplicationInsightsConnectionString = "grace__applicationinsightsconnectionstring"
 
+        /// The environment variable that, when true, stops Grace.Server from sending telemetry to Azure Monitor.
+        /// Grace.Server reads it only from its process environment.
+        [<Literal>]
+        let AzureMonitorDisabled = "grace__azure_monitor__disabled"
+
         /// The environment variable that contains the Azure Cosmos DB Connection String.
         [<Literal>]
         let AzureCosmosDBConnectionString = "grace__azurecosmosdb__connectionstring"
@@ -235,6 +244,10 @@ module Constants =
         /// The environment variable that contains the name of the CosmosDB database to use for Grace.
         [<Literal>]
         let AzureCosmosDBDatabaseName = "grace__azurecosmosdb__database_name"
+
+        /// The environment variable that contains the base64 HMAC key protecting Library cursors and grants.
+        [<Literal>]
+        let LibrariesTokenSecret = "grace__libraries__token_secret"
 
         /// The environment variable that exposes the Cosmos DB endpoint when using managed identity.
         [<Literal>]
@@ -260,6 +273,11 @@ module Constants =
         /// and MUST NOT include a trailing slash.
         [<Literal>]
         let GraceServerUri = "GRACE_SERVER_URI"
+
+        /// The environment variable naming a file where Grace.Server or Grace.Cache records the HTTP addresses it bound
+        /// once it starts. Hosted tests set it so the process can bind port 0 and still be reached.
+        [<Literal>]
+        let GraceListenAddressFile = "GRACE_LISTEN_ADDRESS_FILE"
 
         /// The environment variable that contains a Grace personal access token
         /// for non-interactive authentication.
@@ -362,6 +380,10 @@ module Constants =
         [<Literal>]
         let GraceReminderBatchSize = "grace__reminder__batch__size"
 
+        /// Limits Unicode scalar values accepted for one immutable work-item text object.
+        [<Literal>]
+        let GraceTextContentMaxCharacters = "grace__text_content__max_characters"
+
         /// The environment variable that contains the name of the Orleans cluster to use.
         [<Literal>]
         let OrleansClusterId = "grace__orleans__clusterid"
@@ -370,13 +392,43 @@ module Constants =
         [<Literal>]
         let OrleansServiceId = "grace__orleans__serviceid"
 
+        /// The environment variable that holds the port the Orleans silo listens on for other silos. Hosted test runs
+        /// set it with OrleansGatewayPort; without both, the silo uses Orleans' default.
+        [<Literal>]
+        let OrleansSiloPort = "grace__orleans__siloport"
+
+        /// The environment variable that holds the port the Orleans silo listens on for clients. Hosted test runs set it
+        /// with OrleansSiloPort; without both, the silo uses Orleans' default.
+        [<Literal>]
+        let OrleansGatewayPort = "grace__orleans__gatewayport"
+
         /// The environment variable that contains the Redis host name.
         [<Literal>]
         let RedisHost = "grace__redis__host"
 
+        /// The environment variable that selects the Redis credential path.
+        [<Literal>]
+        let RedisAuthenticationMode = "grace__redis__authentication_mode"
+
         /// The environment variable that contains the Redis port number.
         [<Literal>]
         let RedisPort = "grace__redis__port"
+
+        /// The environment variable that enables certificate-validated TLS for Redis.
+        [<Literal>]
+        let RedisTls = "grace__redis__tls"
+
+        /// The environment variable that contains the Redis ACL username.
+        [<Literal>]
+        let RedisUsername = "grace__redis__username"
+
+        /// The environment variable that contains the Redis ACL password.
+        [<Literal>]
+        let RedisPassword = "grace__redis__password"
+
+        /// The environment variable that contains the Base64-encoded PEM certificate for the Redis custom trust root.
+        [<Literal>]
+        let RedisCaCertificate = "grace__redis__ca_certificate"
 
         /// The environment variable that selects the pub-sub provider.
         [<Literal>]
@@ -397,10 +449,6 @@ module Constants =
         /// Azure Service Bus topic name for Grace events.
         [<Literal>]
         let AzureServiceBusTopic = "grace__azure_service_bus__topic"
-
-        /// Azure Service Bus topic name for operational usage facts.
-        [<Literal>]
-        let AzureServiceBusOperationalFactsTopic = "grace__azure_service_bus__operational_facts_topic"
 
         /// Azure Service Bus subscription name for Grace events.
         [<Literal>]
@@ -433,6 +481,34 @@ module Constants =
         /// The environment variable that contains the directory for Grace Server log files.
         [<Literal>]
         let GraceLogDirectory = "grace__log_directory"
+
+        /// Enables Grace test-host features and local TestAuth mode when set to "1" or "true".
+        [<Literal>]
+        let GraceTesting = "GRACE_TESTING"
+
+        /// Identifies an isolated hosted test run for disposable emulator state and logs.
+        [<Literal>]
+        let GraceTestRunId = "GRACE_TEST_RUN_ID"
+
+        /// Keeps fixed emulator host ports during a manually started hosted test run.
+        [<Literal>]
+        let GraceTestFixedPorts = "GRACE_TEST_FIXED_PORTS"
+
+        /// Loopback gate port used by hosted tests to synchronize pre-append or cache-redemption races.
+        [<Literal>]
+        let GraceTestDescriptionClearPreAppendPort = "GRACE_TEST_DESCRIPTION_CLEAR_PRE_APPEND_PORT"
+
+        /// Trace output file path for local-state SQLite connection diagnostics.
+        [<Literal>]
+        let GraceLocalStateDbTracePath = "GRACE_LOCALSTATE_DB_TRACE_PATH"
+
+        /// Enables tracing of open local-state SQLite connections when non-empty.
+        [<Literal>]
+        let GraceLocalStateDbTraceOpen = "GRACE_LOCALSTATE_DB_TRACE_OPEN"
+
+        /// SQL Server connection string for the GraceOperations database.
+        [<Literal>]
+        let OperationsSqlConnectionString = "grace__operations__sql__connectionstring"
 
     /// The default CacheControl header for object storage.
     [<Literal>]
@@ -573,10 +649,6 @@ module Constants =
 
     /// A special Grace Event Actor Id used for publishing events in Grace.Server. Value: 63097EF4-9D67-4CFB-8010-938484668E4A.
     let GraceEventActorId = Guid("63097EF4-9D67-4CFB-8010-938484668E4A") // There's nothing special about this Guid. I just generated it one day.
-
-    /// The Service Bus topic that carries immutable operational usage facts.
-    [<Literal>]
-    let GraceOperationalFactsTopic = "grace-operational-facts"
 
     /// The name of the inter-process communication file used by grace watch to share status with other invocations of Grace.
     [<Literal>]

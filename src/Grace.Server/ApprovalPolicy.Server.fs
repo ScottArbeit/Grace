@@ -536,7 +536,7 @@ module ApprovalPolicy =
                 | Ok policy ->
                     return!
                         context
-                        |> Services.result200Ok (ApprovalStore.upsertPolicy policy)
+                        |> Services.result200Ok (GraceReturnValue.Create (ApprovalStore.upsertPolicy policy) (Services.getCorrelationId context))
             }
 
     /// Handles the Grace Server list request.
@@ -548,7 +548,9 @@ module ApprovalPolicy =
 
                 return!
                     context
-                    |> Services.result200Ok (ApprovalStore.listPolicies scope parameters.IncludeDeleted)
+                    |> Services.result200Ok (
+                        GraceReturnValue.Create (ApprovalStore.listPolicies scope parameters.IncludeDeleted) (Services.getCorrelationId context)
+                    )
             }
 
     /// Handles the Grace Server show request.
@@ -560,7 +562,10 @@ module ApprovalPolicy =
                 match tryParseGuid parameters.ApprovalPolicyId
                       |> Option.bind ApprovalStore.tryGetPolicy
                     with
-                | Some policy -> return! context |> Services.result200Ok policy
+                | Some policy ->
+                    return!
+                        context
+                        |> Services.result200Ok (GraceReturnValue.Create policy (Services.getCorrelationId context))
                 | None -> return! Services.result404NotFound context
             }
 
@@ -591,8 +596,14 @@ module ApprovalPolicy =
                             return!
                                 context
                                 |> Services.result200Ok (
-                                    ApprovalStore.upsertPolicy
-                                        { policy with CreatedBy = existing.CreatedBy; CreatedAt = existing.CreatedAt; UpdatedAt = Some(getCurrentInstant ()) }
+                                    GraceReturnValue.Create
+                                        (ApprovalStore.upsertPolicy
+                                            { policy with
+                                                CreatedBy = existing.CreatedBy
+                                                CreatedAt = existing.CreatedAt
+                                                UpdatedAt = Some(getCurrentInstant ())
+                                            })
+                                        (Services.getCorrelationId context)
                                 )
             }
 
@@ -609,7 +620,11 @@ module ApprovalPolicy =
                 | Some policy ->
                     return!
                         context
-                        |> Services.result200Ok (ApprovalStore.upsertPolicy { policy with Status = status; UpdatedAt = Some(getCurrentInstant ()) })
+                        |> Services.result200Ok (
+                            GraceReturnValue.Create
+                                (ApprovalStore.upsertPolicy { policy with Status = status; UpdatedAt = Some(getCurrentInstant ()) })
+                                (Services.getCorrelationId context)
+                        )
             }
 
     /// Handles the Grace Server enable request.
@@ -637,5 +652,7 @@ module ApprovalPolicy =
                     |> Seq.toArray
                     :> IReadOnlyList<Grace.Types.Webhooks.ApprovalPolicy>
 
-                return! context |> Services.result200Ok matches
+                return!
+                    context
+                    |> Services.result200Ok (GraceReturnValue.Create matches (Services.getCorrelationId context))
             }

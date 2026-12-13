@@ -1,5 +1,7 @@
 namespace Grace.Server
 
+#nowarn "44"
+
 open Asp.Versioning
 open Asp.Versioning.ApiExplorer
 open Azure.Core
@@ -20,10 +22,12 @@ open Grace.Server.Security
 open Grace.Server.Security.TestAuth
 open Grace.Shared.Converters
 open Grace.Shared.Parameters
+open Grace.Shared.Parameters.Library
 open Grace.Types.Automation
 open Grace.Types.Common
 open Grace.Types.Authorization
 open Grace.Types.PersonalAccessToken
+open Grace.Types.Library
 open Microsoft.AspNetCore.Authentication
 open Microsoft.AspNetCore.Authentication.JwtBearer
 open Microsoft.AspNetCore.Authorization
@@ -73,32 +77,146 @@ open System.Security.Claims
 /// Contains Grace Server application behavior and supporting helpers.
 module Application =
 
+    /// Waits until a local Cosmos sentinel write and its cleanup have both completed successfully.
+    let internal waitForLocalCosmosWriteReadiness
+        maxAttempts
+        (writeSentinel: CancellationToken -> Task)
+        (deleteSentinel: CancellationToken -> Task)
+        (delay: CancellationToken -> Task)
+        (log: ILogger)
+        (ct: CancellationToken)
+        =
+        task {
+            let mutable attempt = 0
+            let mutable writeConfirmed = false
+            let mutable ready = false
+            let mutable lastFailure: exn = null
+
+            while not ready && attempt < maxAttempts do
+                ct.ThrowIfCancellationRequested()
+                attempt <- attempt + 1
+
+                try
+                    if not writeConfirmed then
+                        do! writeSentinel ct
+                        writeConfirmed <- true
+
+                    do! deleteSentinel ct
+                    writeConfirmed <- false
+                    ready <- true
+                with
+                | ex ->
+                    lastFailure <- ex
+                    log.LogWarning("Cosmos DB container write probe not ready, retry {Try}...", attempt)
+
+                    if attempt < maxAttempts then do! delay ct
+
+            if not ready then
+                return raise (TimeoutException("Cosmos DB container did not become write-ready in time.", lastFailure))
+        }
+
+    /// Picks the Azure Monitor connection string, or an empty string when Grace.Server sends nothing to Azure Monitor.
+    /// The off switch is read only from the process environment, so no configuration source, user secrets
+    /// included, can turn Azure Monitor back on.
+    let resolveAzureMonitorConnectionString (getEnvironmentVariable: string -> string) (configuration: IConfiguration) =
+        let isTruthy (value: string) =
+            not (String.IsNullOrWhiteSpace value)
+            && (value.Equals("1", StringComparison.OrdinalIgnoreCase)
+                || value.Equals("true", StringComparison.OrdinalIgnoreCase)
+                || value.Equals("yes", StringComparison.OrdinalIgnoreCase))
+
+        if isTruthy (getEnvironmentVariable Constants.EnvironmentVariables.AzureMonitorDisabled) then
+            String.Empty
+        else
+            let connectionString = getEnvironmentVariable Constants.EnvironmentVariables.ApplicationInsightsConnectionString
+
+            if String.IsNullOrWhiteSpace connectionString then
+                configuration["Grace:ApplicationInsightsConnectionString"]
+            else
+                connectionString
+
     /// Represents cosmos warmup used by Grace Server APIs and background services.
-    type CosmosWarmup(cosmosClient: CosmosClient, log: ILogger<CosmosWarmup>) =
+    type CosmosWarmup(cosmosClient: CosmosClient, configuration: IConfiguration, log: ILogger<CosmosWarmup>) =
         interface IHostedService with
             /// Starts the host service after configuration bootstrap has completed.
             member _.StartAsync(ct: CancellationToken) : Task =
                 log.LogInformation("Waiting for Cosmos DB emulator to be ready...")
 
-                /// Implements rec for the server request pipeline.
-                let rec loop i =
-                    task {
-                        if i > 120 || ct.IsCancellationRequested then
-                            log.LogError("Cosmos DB emulator was not ready in time.")
+                let debugEnvironment = configuration[getConfigKey Constants.EnvironmentVariables.DebugEnvironment]
+                let isLocal = String.Equals(debugEnvironment, "Local", StringComparison.OrdinalIgnoreCase)
+
+                if isLocal then
+                    let databaseName = configuration[getConfigKey Constants.EnvironmentVariables.AzureCosmosDBDatabaseName]
+                    let containerName = configuration[getConfigKey Constants.EnvironmentVariables.AzureCosmosDBContainerName]
+
+                    if
+                        String.IsNullOrWhiteSpace(databaseName)
+                        || String.IsNullOrWhiteSpace(containerName)
+                    then
+                        invalidOp "Local Cosmos DB database and container names are required for write-readiness probing."
+
+                    let container = cosmosClient.GetContainer(databaseName, containerName)
+                    let sentinelId = $"grace-write-readiness-{Guid.NewGuid():N}"
+                    let sentinelPartitionKey = sentinelId
+                    let sentinel = Dictionary<string, obj>()
+                    sentinel["id"] <- sentinelId
+                    sentinel["PartitionKey"] <- sentinelPartitionKey
+                    sentinel["kind"] <- "grace-cosmos-write-readiness"
+
+                    /// Confirms the configured local Cosmos container accepts a durable item write.
+                    let writeSentinel probeCt =
+                        task {
+                            let! _ = cosmosClient.ReadAccountAsync()
+
+                            let! _ = container.UpsertItemAsync(sentinel, PartitionKey sentinelPartitionKey, cancellationToken = probeCt)
+
                             return ()
-                        else
+                        }
+                        :> Task
+
+                    /// Removes the local readiness sentinel, accepting confirmed absence after an uncertain delete response.
+                    let deleteSentinel probeCt =
+                        task {
                             try
-                                let! _ = cosmosClient.ReadAccountAsync()
-                                log.LogInformation("Cosmos DB emulator ready.")
+                                let! _ =
+                                    container.DeleteItemAsync<Dictionary<string, obj>>(
+                                        sentinelId,
+                                        PartitionKey sentinelPartitionKey,
+                                        cancellationToken = probeCt
+                                    )
+
                                 return ()
                             with
-                            | ex ->
-                                log.LogWarning("Cosmos DB emulator not ready, retry {Try}...", i)
-                                do! Task.Delay(1000, ct)
-                                return! loop (i + 1)
-                    }
+                            | :? CosmosException as ex when ex.StatusCode = System.Net.HttpStatusCode.NotFound ->
+                                // A previous delete may have committed before its response was lost.
+                                // NotFound confirms that cleanup is complete.
+                                return ()
 
-                loop 1 :> Task
+                        }
+                        :> Task
+
+                    waitForLocalCosmosWriteReadiness 120 writeSentinel deleteSentinel (fun probeCt -> Task.Delay(250, probeCt)) log ct :> Task
+                else
+
+                    /// Implements rec for the server request pipeline.
+                    let rec loop i =
+                        task {
+                            if i > 120 || ct.IsCancellationRequested then
+                                log.LogError("Cosmos DB emulator was not ready in time.")
+                                return ()
+                            else
+                                try
+                                    let! _ = cosmosClient.ReadAccountAsync()
+                                    log.LogInformation("Cosmos DB emulator ready.")
+                                    return ()
+                                with
+                                | ex ->
+                                    log.LogWarning("Cosmos DB emulator not ready, retry {Try}...", i)
+                                    do! Task.Delay(1000, ct)
+                                    return! loop (i + 1)
+                        }
+
+                    loop 1 :> Task
 
             /// Stops the host service during graceful server shutdown.
             member _.StopAsync(_ct: CancellationToken) : Task = Task.CompletedTask
@@ -111,7 +229,7 @@ module Application =
         do
             ApplicationContext.setConfiguration configuration
 
-            ApplicationContext.configurePubSubSettings ()
+            ApplicationContext.loadPubSubSettings ()
             |> ApplicationContext.setPubSubSettings
 
         let notLoggedIn = RequestErrors.UNAUTHORIZED "Basic" "Some Realm" "You must be logged in."
@@ -125,7 +243,11 @@ module Application =
                 )
                 .InformationalVersion
 
-        /// Implements repository resource from context for the server request pipeline.
+        /// Authorizes a repository route against the repository's recorded owner and organization, without reading it.
+        /// ValidateIds puts a repository in GraceIds only after confirming that its recorded owner and organization match
+        /// the request, from the repository's record or from a cache entry keyed by all three. A warm request therefore
+        /// makes no Orleans call to be authorized. `/repository/create`, the one route where ValidateIds takes the
+        /// request's repository ID as given, authorizes against the organization instead.
         let repositoryResourceFromContext (context: HttpContext) =
             task {
                 let graceIds = Services.getGraceIds context
@@ -387,6 +509,12 @@ module Application =
 
         /// Handles the Grace Server require repository write request.
         let requireRepositoryWrite: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.RepositoryWrite repositoryResourceFromContext
+
+        /// Requires repository-scoped library read permission.
+        let requireLibraryRead: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.LibraryRead repositoryResourceFromContext
+
+        /// Requires repository-scoped library write permission.
+        let requireLibraryWrite: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.LibraryWrite repositoryResourceFromContext
 
         /// Handles the Grace Server require artifact repository read request.
         let requireArtifactRepositoryRead: HttpHandler = AuthorizationMiddleware.requiresPermissionResolved artifactRepositoryPermissionFromQuery
@@ -1245,6 +1373,15 @@ module Application =
                                route "/getEvents" Branch.GetEvents
                                |> addMetadata typeof<Branch.GetBranchParameters>
 
+                               route "/getReferenceMaterializationBoundary" (composeHandlers requireBranchRead Branch.GetReferenceMaterializationBoundary)
+                               |> addMetadata typeof<Branch.GetReferenceMaterializationBoundaryParameters>
+
+                               route "/resolveReferenceEventBoundary" (composeHandlers requireBranchRead Branch.ResolveReferenceEventBoundary)
+                               |> addMetadata typeof<Branch.ResolveReferenceEventBoundaryParameters>
+
+                               route "/replayReferenceEvents" (composeHandlers requireBranchRead Branch.ReplayReferenceEvents)
+                               |> addMetadata typeof<Branch.ReplayReferenceEventsParameters>
+
                                route "/getExternals" Branch.GetExternals
                                |> addMetadata typeof<Branch.GetReferenceParameters>
 
@@ -1316,6 +1453,18 @@ module Application =
 
                                route "/populate" Diff.Populate
                                |> addMetadata typeof<Diff.PopulateParameters> ]
+                    ]
+                subRoute
+                    "/cache"
+                    [
+                        GET [ route "/artifact-grant-validation-key" Cache.GetArtifactGrantValidationKey
+                              |> addMetadata (AllowAnonymousAttribute()) ]
+                        POST [ route "/prepareDirectoryVersionZip" Cache.PrepareDirectoryVersionZip
+                               |> addMetadata typeof<Grace.Shared.Parameters.Cache.PrepareDirectoryVersionZipParameters>
+
+                               route "/redeemDirectoryVersionZipFill" Cache.RedeemDirectoryVersionZipFill
+                               |> addMetadata typeof<Grace.Shared.Parameters.Cache.RedeemDirectoryVersionZipFillParameters>
+                               |> addMetadata (AllowAnonymousAttribute()) ]
                     ]
                 subRoute
                     "/directory"
@@ -1435,6 +1584,12 @@ module Application =
                                route "/update" (composeHandlers requireRepositoryWrite WorkItem.Update)
                                |> addMetadata typeof<WorkItem.UpdateWorkItemParameters>
 
+                               route "/description/set" (composeHandlers requireRepositoryWrite WorkItem.SetDescription)
+                               |> addMetadata typeof<WorkItem.SetWorkItemDescriptionParameters>
+
+                               route "/description/clear" (composeHandlers requireRepositoryWrite WorkItem.ClearDescription)
+                               |> addMetadata typeof<WorkItem.ClearWorkItemDescriptionParameters>
+
                                route "/add-summary" (composeHandlers requireRepositoryWrite WorkItem.AddSummary)
                                |> addMetadata typeof<WorkItem.AddSummaryParameters>
 
@@ -1458,6 +1613,12 @@ module Application =
 
                                route "/attachments/download" (composeHandlers requireRepositoryRead WorkItem.DownloadAttachment)
                                |> addMetadata typeof<WorkItem.DownloadWorkItemAttachmentParameters>
+
+                               route "/attachments/delete" (composeHandlers requireRepositoryWrite WorkItem.DeleteAttachment)
+                               |> addMetadata typeof<WorkItem.DeleteWorkItemAttachmentParameters>
+
+                               route "/attachments/undelete" (composeHandlers requireRepositoryWrite WorkItem.UndeleteAttachment)
+                               |> addMetadata typeof<WorkItem.UndeleteWorkItemAttachmentParameters>
 
                                route "/links/remove/reference" (composeHandlers requireRepositoryWrite WorkItem.RemoveReferenceLink)
                                |> addMetadata typeof<WorkItem.RemoveReferenceLinkParameters>
@@ -1595,6 +1756,45 @@ module Application =
                                |> addMetadata typeof<Grace.Shared.Parameters.Artifact.CreateArtifactParameters> ]
 
                         GET [ routef "/%O/download-uri" (fun artifactId -> composeHandlers requireArtifactRepositoryRead (Artifact.GetDownloadUri artifactId)) ]
+                    ]
+                subRoute
+                    "/libraries"
+                    [
+                        POST [ route "/catalog/get" (composeHandlers requireRepositoryRead Library.GetCatalog)
+                               |> addMetadata typeof<GetLibraryCatalogParameters>
+
+                               route "/list" (composeHandlers requireLibraryRead Library.ListLibraries)
+                               |> addMetadata typeof<ListLibrariesParameters>
+
+                               route "/add" (composeHandlers requireRepositoryAdmin Library.AddLibrary)
+                               |> addMetadata typeof<AddLibraryParameters>
+
+                               route "/remove" (composeHandlers requireRepositoryAdmin Library.RemoveLibrary)
+                               |> addMetadata typeof<RemoveLibraryParameters>
+
+                               route "/bootstrap/start" (composeHandlers requireLibraryRead Library.StartBootstrap)
+                               |> addMetadata typeof<StartLibraryBootstrapParameters>
+
+                               route "/bootstrap/continue" (composeHandlers requireLibraryRead Library.ContinueBootstrap)
+                               |> addMetadata typeof<ContinueLibraryBootstrapParameters>
+
+                               route "/changes/get" (composeHandlers requireLibraryRead Library.GetChanges)
+                               |> addMetadata typeof<GetLibraryChangesParameters>
+
+                               route "/changes/submit" (composeHandlers requireLibraryWrite Library.SubmitChange)
+                               |> addMetadata typeof<SubmitLibraryChangeParameters>
+
+                               route "/content/prepare" (composeHandlers requireLibraryWrite Library.PrepareContent)
+                               |> addMetadata typeof<PrepareLibraryContentParameters>
+
+                               route "/content/read" (composeHandlers requireLibraryRead Library.PrepareContentRead)
+                               |> addMetadata typeof<PrepareLibraryContentReadParameters>
+
+                               route "/status/get" (composeHandlers requireLibraryRead Library.GetStatus)
+                               |> addMetadata typeof<GetLibraryStatusParameters> ]
+
+                        GET [ routef "/content/%s" Library.DownloadContent
+                              |> addMetadata (AllowAnonymousAttribute()) ]
                     ]
                 subRoute
                     "/repository"
@@ -1777,9 +1977,29 @@ module Application =
                                |> addMetadata typeof<Reminder.CreateReminderParameters> ]
                     ]
                 subRoute
+                    "/usage"
+                    [
+                        GET [ route "/storage" StorageUsage.GetStorage ]
+                    ]
+                subRoute
                     "/admin"
                     [
-                        POST [
+                        POST [ route "/directory-version-size/diagnose" (composeHandlers requireSystemAdmin DirectoryVersion.DiagnoseSize)
+                               |> addMetadata typeof<Repository.GetRepositoryParameters>
+
+                               route "/text-content-size/diagnose" (composeHandlers requireSystemAdmin WorkItem.DiagnoseTextContentSize)
+                               |> addMetadata typeof<Repository.GetRepositoryParameters>
+
+                               route "/artifact-size/diagnose" (composeHandlers requireSystemAdmin Artifact.DiagnoseSize)
+                               |> addMetadata typeof<Repository.GetRepositoryParameters>
+
+                               route "/library-content-size/diagnose" (composeHandlers requireSystemAdmin Library.DiagnoseContentSize)
+                               |> addMetadata typeof<Repository.GetRepositoryParameters>
+
+                               route "/manifest-contribution/diagnose" (composeHandlers requireSystemAdmin ManifestContributionDiagnosis.Diagnose)
+                               |> addMetadata typeof<ManifestContributionDiagnosis.DiagnoseManifestContributionParameters>
+
+                               route "/manifest-contribution/repair" (composeHandlers requireSystemAdmin ManifestContributionRepair.Repair)
 #if DEBUG
                                route "/deleteAllFromCosmosDB" (composeHandlers requireSystemAdmin Storage.DeleteAllFromCosmosDB)
                                route "/deleteAllRemindersFromCosmosDB" (composeHandlers requireSystemAdmin Storage.DeleteAllRemindersFromCosmosDB)
@@ -1834,13 +2054,11 @@ module Application =
 
             let configuration = configurationObj :?> IConfigurationRoot
 
-            let azureMonitorConnectionString =
-                let connectionString = Environment.GetEnvironmentVariable Constants.EnvironmentVariables.ApplicationInsightsConnectionString
+            match TextContentStorage.getMaximumCharacters () with
+            | Ok _ -> ()
+            | Error error -> invalidOp error
 
-                if String.IsNullOrWhiteSpace connectionString then
-                    configuration["Grace:ApplicationInsightsConnectionString"]
-                else
-                    connectionString
+            let azureMonitorConnectionString = resolveAzureMonitorConnectionString Environment.GetEnvironmentVariable configuration
 
             ApplicationContext.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
 
@@ -1888,6 +2106,7 @@ module Application =
                         .AddAspNetCoreInstrumentation()
                         .AddMeter("Microsoft.AspNetCore.Hosting")
                         .AddMeter("Microsoft.AspNetCore.Server.Kestrel")
+                        .AddMeter(ManifestContributionTelemetry.InstrumentationName)
                         .AddPrometheusExporter(fun prometheusOptions -> prometheusOptions.ScrapeEndpointPath <- "/metrics")
                     |> ignore
 
@@ -1904,6 +2123,7 @@ module Application =
                         .AddAspNetCoreInstrumentation()
                         .AddHttpClientInstrumentation()
                         .AddSource(graceServerAppId)
+                        .AddSource(ManifestContributionTelemetry.InstrumentationName)
                     |> ignore
 
                     if
@@ -1928,7 +2148,7 @@ module Application =
             |> ignore
 
             let isTesting =
-                match Environment.GetEnvironmentVariable("GRACE_TESTING") with
+                match Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting) with
                 | null -> false
                 | value ->
                     value.Equals("1", StringComparison.OrdinalIgnoreCase)
@@ -2005,6 +2225,43 @@ module Application =
             services.AddSingleton<IGracePermissionEvaluator, GracePermissionEvaluator>()
             |> ignore
 
+            services.AddSingleton<Func<RepositoryId, LibraryWriteAuthorization, CancellationToken, Task<PermissionCheckResult>>>(
+                Func<IServiceProvider, Func<RepositoryId, LibraryWriteAuthorization, CancellationToken, Task<PermissionCheckResult>>> (fun serviceProvider ->
+                    let evaluator = serviceProvider.GetRequiredService<IGracePermissionEvaluator>()
+
+                    let libraryAuthorizationLog =
+                        serviceProvider
+                            .GetRequiredService<ILoggerFactory>()
+                            .CreateLogger("LibraryWriteAuthorization.Server")
+
+                    // The Library actor refuses any write that is not Allowed. A check that cannot run is refused with the
+                    // unavailable message, which the Library routes answer as a retryable 503.
+                    Func<RepositoryId, LibraryWriteAuthorization, CancellationToken, Task<PermissionCheckResult>> (fun repositoryId authorization _ ->
+                        task {
+                            match!
+                                evaluator.CheckAsync
+                                    (
+                                        authorization.Principals |> Array.toList,
+                                        authorization.EffectiveClaims |> Set.ofArray,
+                                        Operation.LibraryWrite,
+                                        Resource.Repository(authorization.OwnerId, authorization.OrganizationId, repositoryId)
+                                    )
+                                with
+                            | Decided decision -> return decision
+                            | CouldNotEvaluate ex ->
+                                libraryAuthorizationLog.LogWarning(
+                                    ex,
+                                    "{CurrentInstant}: Node: {HostName}; RepositoryId: {RepositoryId}; Library write authorization could not be evaluated.",
+                                    getCurrentInstantExtended (),
+                                    getMachineName,
+                                    repositoryId
+                                )
+
+                                return Denied PermissionEvaluation.UnavailableMessage
+                        }))
+            )
+            |> ignore
+
             services.AddW3CLogging (fun options ->
                 options.FileName <- "Grace.Server.log-"
 
@@ -2039,24 +2296,30 @@ module Application =
                     |> ignore)
             |> ignore
 
-            services.AddSingleton<CosmosClient> (fun serviceProvider ->
+            services.AddSingleton<CosmosClient> (fun _ ->
                 let cosmosConnectionString = configuration.GetValue<string>(getConfigKey Constants.EnvironmentVariables.AzureCosmosDBConnectionString)
+                let debugEnvironment = configuration.GetValue<string>(getConfigKey Constants.EnvironmentVariables.DebugEnvironment)
+                let isLocal = String.Equals(debugEnvironment, "Local", StringComparison.OrdinalIgnoreCase)
+                let options = CosmosClientOptions()
+                options.ApplicationName <- "Grace.Server"
+                options.LimitToEndpoint <- false
+                options.UseSystemTextJsonSerializerWithOptions <- Constants.JsonSerializerOptions
 
-                let options =
-                    new CosmosClientOptions(
-                        ConnectionMode = ConnectionMode.Gateway,
-                        UseSystemTextJsonSerializerWithOptions = Constants.JsonSerializerOptions,
-                        HttpClientFactory =
-                            (fun () ->
-                                let httpHandler = new HttpClientHandler()
-                                httpHandler.ServerCertificateCustomValidationCallback <- HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
-                                new HttpClient(httpHandler, disposeHandler = true)),
-                        LimitToEndpoint = true // prevents discovery probes that can trigger TLS issues on emulator
-                    )
+                if isLocal
+                   && not
+                      <| AzureEnvironment.useManagedIdentityForCosmos then
+                    options.LimitToEndpoint <- true
+                    options.ConnectionMode <- ConnectionMode.Gateway
+                    options.EnableContentResponseOnWrite <- true
+                    options.ServerCertificateCustomValidationCallback <- Func<X509Certificate2, X509Chain, SslPolicyErrors, bool>(fun _ _ _ -> true)
 
-                options.ServerCertificateCustomValidationCallback <- Func<X509Certificate2, X509Chain, SslPolicyErrors, bool>(fun _ _ _ -> true)
+                    options.HttpClientFactory <-
+                        fun () ->
+                            let httpHandler = new HttpClientHandler()
+                            httpHandler.ServerCertificateCustomValidationCallback <- HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
+                            new HttpClient(httpHandler, disposeHandler = true)
 
-                if AzureEnvironment.useManagedIdentity then
+                if AzureEnvironment.useManagedIdentityForCosmos then
                     let endpoint =
                         AzureEnvironment.tryGetCosmosEndpointUri ()
                         |> Option.defaultWith (fun () -> invalidOp "Azure Cosmos DB endpoint must be configured when using a managed identity.")
@@ -2067,6 +2330,84 @@ module Application =
                         invalidOp "Azure Cosmos DB connection string is required when managed identity is disabled."
 
                     new CosmosClient(cosmosConnectionString, options))
+            |> ignore
+
+            let libraryTokenSecret = configuration.GetValue<string>(getConfigKey Constants.EnvironmentVariables.LibrariesTokenSecret)
+
+            if String.IsNullOrWhiteSpace libraryTokenSecret then
+                invalidOp "A library token secret is required."
+
+            let libraryTokenKey =
+                try
+                    Convert.FromBase64String libraryTokenSecret
+                with
+                | :? FormatException -> invalidOp "The library token secret must be valid base64."
+
+            if libraryTokenKey.Length < 32 then
+                invalidOp "The library token secret must decode to at least 32 bytes."
+
+            services.AddSingleton<byte array>(libraryTokenKey)
+            |> ignore
+
+            services.AddSingleton<IRepositoryCounterRecentResult> (fun serviceProvider ->
+                let redisHost = configuration.GetValue<string>(getConfigKey Constants.EnvironmentVariables.RedisHost)
+
+                let redisPort = configuration.GetValue<int>(getConfigKey Constants.EnvironmentVariables.RedisPort)
+                let redisTls = configuration.GetValue<bool>(getConfigKey Constants.EnvironmentVariables.RedisTls)
+                let redisAuthenticationMode = configuration[getConfigKey Constants.EnvironmentVariables.RedisAuthenticationMode]
+
+                if String.IsNullOrWhiteSpace redisHost then
+                    RepositoryCounterRecentResult.UnavailableRepositoryCounterRecentResult() :> IRepositoryCounterRecentResult
+                else
+                    let effectivePort = if redisPort > 0 then redisPort else 6379
+
+                    let loggerFactory = serviceProvider.GetRequiredService<ILoggerFactory>()
+                    let redisLog = loggerFactory.CreateLogger("RepositoryCounterRecentResult.Server")
+
+                    match RepositoryCounterRecentResult.selectAuthenticationMode redisAuthenticationMode redisTls with
+                    | RepositoryCounterRecentResult.RedisAuthenticationMode.MicrosoftEntra ->
+                        new RepositoryCounterRecentResult.RedisRepositoryCounterRecentResult(
+                            redisHost,
+                            effectivePort,
+                            defaultAzureCredential.Value,
+                            loggerFactory,
+                            redisLog
+                        )
+                        :> IRepositoryCounterRecentResult
+                    | RepositoryCounterRecentResult.RedisAuthenticationMode.AclTls ->
+                        let redisUsername = configuration[getConfigKey Constants.EnvironmentVariables.RedisUsername]
+                        let redisPassword = configuration[getConfigKey Constants.EnvironmentVariables.RedisPassword]
+                        let encodedCaCertificate = configuration[getConfigKey Constants.EnvironmentVariables.RedisCaCertificate]
+
+                        if String.IsNullOrWhiteSpace redisUsername
+                           || String.IsNullOrWhiteSpace redisPassword
+                           || String.IsNullOrWhiteSpace encodedCaCertificate then
+                            invalidOp "Redis TLS requires an ACL username, password, and custom CA certificate."
+
+                        let caCertificatePem =
+                            encodedCaCertificate
+                            |> Convert.FromBase64String
+                            |> Encoding.UTF8.GetString
+
+                        new RepositoryCounterRecentResult.RedisRepositoryCounterRecentResult(
+                            redisHost,
+                            effectivePort,
+                            redisUsername,
+                            redisPassword,
+                            caCertificatePem,
+                            redisLog
+                        )
+                        :> IRepositoryCounterRecentResult
+                    | RepositoryCounterRecentResult.RedisAuthenticationMode.Unauthenticated ->
+                        new RepositoryCounterRecentResult.RedisRepositoryCounterRecentResult(redisHost, effectivePort, redisLog)
+                        :> IRepositoryCounterRecentResult)
+            |> ignore
+
+            services.AddHostedService<RepositoryCounterRecentResult.RedisRepositoryCounterRecentResultWarmup>()
+            |> ignore
+
+            services.AddSingleton<IExactRelationshipStore> (fun _ ->
+                ManifestContributionAccounting.CosmosExactRelationshipStore(ApplicationContext.cosmosContainer) :> IExactRelationshipStore)
             |> ignore
 
             let apiVersioningBuilder =
@@ -2155,19 +2496,26 @@ module Application =
                             match gateDecision with
                             | PassThrough -> return! next.Invoke(context)
                             | RequirePermissionCheck ->
-                                let includeReason = Environment.GetEnvironmentVariable("GRACE_TESTING") = "1"
+                                let includeReason = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting) = "1"
                                 let principals = PrincipalMapper.getPrincipals context.User
                                 let claims = PrincipalMapper.getEffectiveClaims context.User
                                 let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
-                                let! permissionDecision = evaluator.CheckAsync(principals, claims, Operation.SystemAdmin, Resource.System)
-                                let finalDecision = MetricsAuthorization.decideAfterPermissionCheck includeReason permissionDecision
+                                let! permissionEvaluation = evaluator.CheckAsync(principals, claims, Operation.SystemAdmin, Resource.System)
 
-                                match finalDecision with
-                                | PassThrough -> return! next.Invoke(context)
-                                | RejectRequest (statusCode, message) ->
-                                    context.Response.StatusCode <- statusCode
-                                    do! context.Response.WriteAsync(message)
-                                | RequirePermissionCheck -> invalidOp "Metrics authorization produced an unexpected repeated permission check."
+                                match permissionEvaluation with
+                                | CouldNotEvaluate ex ->
+                                    AuthorizationMiddleware.logPermissionUnavailable context Operation.SystemAdmin "System" ex
+                                    context.Response.StatusCode <- StatusCodes.Status503ServiceUnavailable
+                                    do! context.Response.WriteAsync(PermissionEvaluation.UnavailableMessage)
+                                | Decided permissionDecision ->
+                                    let finalDecision = MetricsAuthorization.decideAfterPermissionCheck includeReason permissionDecision
+
+                                    match finalDecision with
+                                    | PassThrough -> return! next.Invoke(context)
+                                    | RejectRequest (statusCode, message) ->
+                                        context.Response.StatusCode <- statusCode
+                                        do! context.Response.WriteAsync(message)
+                                    | RequirePermissionCheck -> invalidOp "Metrics authorization produced an unexpected repeated permission check."
                             | RejectRequest (statusCode, message) ->
                                 context.Response.StatusCode <- statusCode
                                 do! context.Response.WriteAsync(message)
@@ -2177,6 +2525,10 @@ module Application =
                 .UseStatusCodePages()
                 //.UseMiddleware<TimingMiddleware>()
                 .UseMiddleware<ValidateIdsMiddleware>()
+                // A handler that lets a failure escape still answers the retryable 503 when a visibility check could not run.
+                .Use(
+                    AuthorizationMiddleware.answerUnavailableVisibilityChecks
+                )
                 .UseEndpoints(fun endpointBuilder ->
                     // Add Giraffe (Web API) endpoints
                     endpointBuilder.MapGiraffeEndpoints(endpoints)

@@ -492,7 +492,7 @@ module AgentCommand =
 
     /// Adds options or child commands to a command definition.
     let private addSummaryHandler (parseResult: ParseResult) =
-        async {
+        task {
             if verbose parseResult then printParseResult parseResult
 
             let graceIds = parseResult |> getNormalizedIdsAndNames
@@ -566,7 +566,7 @@ module AgentCommand =
                                             CorrelationId = graceIds.CorrelationId
                                         )
 
-                                    let! addSummaryResponse = WorkItem.AddSummary(parameters) |> Async.AwaitTask
+                                    let! addSummaryResponse = WorkItem.AddSummary(parameters)
 
                                     match addSummaryResponse with
                                     | Error error -> return Error error
@@ -624,11 +624,10 @@ module AgentCommand =
 
                                         return Ok(GraceReturnValue.Create result graceIds.CorrelationId)
         }
-        |> Async.StartAsTask
 
     /// Routes the bootstrap command from parsed options through validation, the SDK call, and result rendering.
     let private bootstrapHandler (parseResult: ParseResult) =
-        async {
+        task {
             let correlationId = getCorrelationId parseResult
             let stateFilePath = getLocalStateFilePath ()
 
@@ -705,11 +704,10 @@ module AgentCommand =
                         writeOperationSummary parseResult operationResult
                         return Ok(GraceReturnValue.Create operationResult correlationId)
         }
-        |> Async.StartAsTask
 
     /// Runs the work start flow with an injected service function so tests can exercise the command without the real SDK call.
     let internal workStartWith (startSession: StartAgentSessionParameters -> Task<GraceResult<AgentSessionOperationResult>>) (parseResult: ParseResult) =
-        async {
+        task {
             match ensureRepositoryContextIsAvailable parseResult with
             | Error error -> return Error error
             | Ok _ ->
@@ -786,7 +784,7 @@ module AgentCommand =
                                                 CorrelationId = graceIds.CorrelationId
                                             )
 
-                                        let! startResult = startSession startParameters |> Async.AwaitTask
+                                        let! startResult = startSession startParameters
 
                                         match startResult with
                                         | Error error -> return Error error
@@ -838,11 +836,10 @@ module AgentCommand =
                                                 writeOperationSummary parseResult normalizedResult
                                                 return Ok({ returnValue with ReturnValue = normalizedResult })
         }
-        |> Async.StartAsTask
 
     /// Runs the work stop flow with an injected service function so tests can exercise the command without the real SDK call.
     let internal workStopWith (stopSession: StopAgentSessionParameters -> Task<GraceResult<AgentSessionOperationResult>>) (parseResult: ParseResult) =
-        async {
+        task {
             match ensureRepositoryContextIsAvailable parseResult with
             | Error error -> return Error error
             | Ok _ ->
@@ -950,7 +947,7 @@ module AgentCommand =
                                             CorrelationId = graceIds.CorrelationId
                                         )
 
-                                    let! stopResult = stopSession stopParameters |> Async.AwaitTask
+                                    let! stopResult = stopSession stopParameters
 
                                     match stopResult with
                                     | Error error -> return Error error
@@ -969,11 +966,10 @@ module AgentCommand =
                                             writeOperationSummary parseResult normalizedResult
                                             return Ok({ returnValue with ReturnValue = normalizedResult })
         }
-        |> Async.StartAsTask
 
     /// Runs the work status flow with an injected service function so tests can exercise the command without the real SDK call.
     let internal workStatusWith (getStatus: GetAgentSessionStatusParameters -> Task<GraceResult<AgentSessionOperationResult>>) (parseResult: ParseResult) =
-        async {
+        task {
             match ensureRepositoryContextIsAvailable parseResult with
             | Error error -> return Error error
             | Ok _ ->
@@ -1065,7 +1061,7 @@ module AgentCommand =
                                                 CorrelationId = graceIds.CorrelationId
                                             )
 
-                                        let! statusResult = getStatus statusParameters |> Async.AwaitTask
+                                        let! statusResult = getStatus statusParameters
 
                                         match statusResult with
                                         | Error error -> return Error error
@@ -1094,7 +1090,6 @@ module AgentCommand =
                                                 writeOperationSummary parseResult returnValue.ReturnValue
                                                 return Ok returnValue
         }
-        |> Async.StartAsTask
 
     /// Routes the work start command from parsed options through validation, the SDK call, and result rendering.
     let private workStartHandler (parseResult: ParseResult) = workStartWith AgentSession.Start parseResult

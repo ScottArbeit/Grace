@@ -1,0 +1,664 @@
+namespace Grace.Server.Tests
+
+open Grace.Types.Common
+open Grace.Types.RepositoryContentCounter
+open Grace.Types.Usage
+open Microsoft.Extensions.Logging.Abstractions
+open NodaTime
+open NUnit.Framework
+open System
+open System.Collections.Generic
+open System.Threading.Tasks
+
+module MeterCounter = Grace.Actors.RepositoryContentCounter
+module Meter = Grace.Actors.RepositoryStorageMeter
+
+/// Durable counter snapshots for one repository, changed only through the counter's own decision and release functions.
+type internal MeterTestCounters(repositoryId: RepositoryId) =
+    let counters = Dictionary<Meter.CounterTarget, RepositoryContentCounterDto>()
+
+    let metadata =
+        {
+            Timestamp = Instant.FromUtc(2026, 11, 28, 12, 0)
+            CorrelationId = "storage-meter-test"
+            Principal = "tester"
+            ClientType = None
+            Properties = Dictionary<string, string>()
+        }
+
+    member _.Get target =
+        match counters.TryGetValue target with
+        | true, counter -> counter
+        | _ -> RepositoryContentCounterDto.Default
+
+    /// Runs one counter command the way a save or a release does; the result is what the counter persists.
+    member this.Handle (target: Meter.CounterTarget) command =
+        match MeterCounter.decideCommand Seq.empty (this.Get target) command metadata with
+        | Ok decision ->
+            counters[target] <- decision.Counter
+            decision
+        | Error error -> failwith error.Error
+
+    member this.Add (storagePoolId, manifestAddress) operationId size =
+        this.Handle
+            (storagePoolId, manifestAddress)
+            (RepositoryContentCounterCommand.AddReference(operationId, repositoryId, storagePoolId, manifestAddress, size))
+
+    member this.Remove (storagePoolId, manifestAddress) operationId =
+        this.Handle
+            (storagePoolId, manifestAddress)
+            (RepositoryContentCounterCommand.RemoveReference(operationId, repositoryId, storagePoolId, manifestAddress))
+
+    /// Applies a repair-only count replacement.
+    member this.Repair (storagePoolId, manifestAddress) rebuiltCount =
+        let current = this.Get(storagePoolId, manifestAddress)
+
+        let command =
+            {
+                OperationId = MeterCounter.repairOperationId repositoryId storagePoolId manifestAddress current.Revision rebuiltCount
+                RepositoryId = repositoryId
+                StoragePoolId = storagePoolId
+                ManifestAddress = manifestAddress
+                ExpectedRevision = current.Revision
+                RebuiltCount = rebuiltCount
+            }
+
+        match MeterCounter.decideRepairForKey None current command metadata with
+        | Ok decision -> counters[(storagePoolId, manifestAddress)] <- decision.Counter
+        | Error error -> failwith error.Error
+
+    member this.Release target revisions = counters[target] <- MeterCounter.releaseMeterChanges revisions (this.Get target)
+
+    member _.Targets = counters.Keys |> Seq.toList
+
+    member _.PendingCount =
+        counters.Values
+        |> Seq.sumBy (fun counter -> counter.PendingMeterChanges.Length)
+
+    /// Whether every counter's stored count, which the meter's query filters on, matches its pending list.
+    member _.StoredCountsMatch =
+        counters.Values
+        |> Seq.forall (fun counter -> counter.PendingMeterChangeCount = counter.PendingMeterChanges.Length)
+
+    /// The retained bytes Grace's own retention state has: the recorded size of every counter above zero.
+    member _.Expected =
+        counters.Values
+        |> Seq.sumBy (fun counter -> if counter.Count > 0L then counter.LogicalSize else 0L)
+
+/// Stores one meter document with an ETag, the way Orleans grain storage does: a write must name the current version.
+type internal MeterTestStore() =
+    member val Stored = RepositoryStorageMeterDto.Default with get, set
+    member val Version = 0 with get, set
+
+    /// Writes when `expectedVersion` is current; otherwise fails the version check, as Cosmos does on an ETag mismatch.
+    member this.Write (expectedVersion: int) (next: RepositoryStorageMeterDto) =
+        if expectedVersion <> this.Version then
+            invalidOp $"ETag mismatch: wrote against version {expectedVersion}, storage holds {this.Version}."
+
+        this.Stored <- next
+        this.Version <- this.Version + 1
+
+/// Covers the storage meter's sweep against the counter's real transitions, with failures injected at each step.
+[<Parallelizable(ParallelScope.All)>]
+type RepositoryStorageMeterTests() =
+    let repositoryId = Guid.Parse("6d1c0e43-3a51-4b36-9a06-3f0d46f1d2c1")
+    let manifestA: Meter.CounterTarget = "pool-main", "manifest:blake3:alpha"
+    let manifestB: Meter.CounterTarget = "pool-main", "manifest:blake3:beta"
+
+    /// Builds sweep dependencies over the counters. `faults` names the step that fails the next time it runs.
+    let dependencies (counters: MeterTestCounters) (persisted: RepositoryStorageMeterDto ref) (faults: HashSet<string>) : Meter.SweepDependencies =
+        {
+            Collect =
+                fun target ->
+                    task {
+                        if faults.Remove "collect" then failwith "counter unavailable"
+                        return (counters.Get target).PendingMeterChanges
+                    }
+            Release =
+                fun target revisions ->
+                    task {
+                        if faults.Remove "release-before" then failwith "release never ran"
+                        counters.Release target revisions
+
+                        if faults.Remove "release-response-lost" then
+                            failwith "release ran, response lost"
+                    }
+            Persist =
+                fun next ->
+                    task {
+                        if faults.Remove "persist" then failwith "meter storage unavailable"
+                        persisted.Value <- next
+                    }
+            ReportUnreached = fun _ _ -> ()
+        }
+
+    /// Sweeps from the meter's persisted state, the way a fresh activation does after a restart.
+    let sweepAfterRestart counters persisted faults = Meter.sweepWith (dependencies counters persisted faults) persisted.Value counters.Targets
+
+    /// Heals every fault and sweeps until nothing is pending or applied-unreleased.
+    let quiesce (counters: MeterTestCounters) (persisted: RepositoryStorageMeterDto ref) =
+        task {
+            let mutable rounds = 0
+
+            while (counters.PendingCount > 0
+                   || not persisted.Value.AppliedChanges.IsEmpty)
+                  && rounds < 10 do
+                let! _ = sweepAfterRestart counters persisted (HashSet())
+                rounds <- rounds + 1
+        }
+
+    /// Builds sweep dependencies whose releases can be switched off and whose writes fail above `maxStoredIds` ids, the
+    /// way Cosmos refuses a document over its item limit.
+    let limitedDependencies
+        (counters: MeterTestCounters)
+        (persisted: RepositoryStorageMeterDto ref)
+        (releasesWork: bool ref)
+        (maxStoredIds: int)
+        (largestWrite: int ref)
+        : Meter.SweepDependencies
+        =
+        {
+            Collect = fun target -> Task.FromResult (counters.Get target).PendingMeterChanges
+            Release =
+                fun target revisions ->
+                    task {
+                        if not releasesWork.Value then failwith "counter cannot release"
+                        counters.Release target revisions
+                    }
+            Persist =
+                fun next ->
+                    task {
+                        if next.AppliedChanges.Length > maxStoredIds then
+                            failwith "request entity too large"
+
+                        largestWrite.Value <- max largestWrite.Value next.AppliedChanges.Length
+                        persisted.Value <- next
+                    }
+            ReportUnreached = fun _ _ -> ()
+        }
+
+    /// Done-when check: a replayed counter intent plus a meter restart must not double count.
+    [<Test>]
+    member _.``replaying a counter add and restarting the meter counts the change once``() =
+        task {
+            let counters = MeterTestCounters(repositoryId)
+            let persisted = ref RepositoryStorageMeterDto.Default
+
+            let first = counters.Add manifestA "directory-version:root:add" 2765L
+            Assert.That(first.Intents, Is.Not.Empty, "The keep should emit the counter's zero-crossing intent.")
+
+            // The meter applies and persists the change, but the counter's release never runs.
+            let! applied = sweepAfterRestart counters persisted (HashSet [ "release-before" ])
+            Assert.That(applied.Meter.RetainedManifestBytes, Is.EqualTo 2765L)
+            Assert.That(counters.PendingCount, Is.EqualTo 1)
+
+            // The caller retries the same add, so the counter replays its intent; then the meter restarts and sweeps.
+            let replay = counters.Add manifestA "directory-version:root:add" 2765L
+            Assert.That(replay.WasIdempotentReplay, Is.True)
+            Assert.That(replay.Intents, Is.Not.Empty, "The replay should re-create the counter's intent.")
+
+            let! afterRestart = sweepAfterRestart counters persisted (HashSet())
+            Assert.That(afterRestart.Meter.RetainedManifestBytes, Is.EqualTo 2765L)
+
+            do! quiesce counters persisted
+            Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo 2765L)
+            Assert.That(persisted.Value.AppliedChanges, Is.Empty)
+            Assert.That(counters.PendingCount, Is.Zero)
+        }
+
+    /// Done-when check: a meter failure never fails the save, and the change is applied later without loss.
+    [<Test>]
+    member _.``a meter that cannot write never blocks a save and applies the change later``() =
+        task {
+            let counters = MeterTestCounters(repositoryId)
+            let persisted = ref RepositoryStorageMeterDto.Default
+            counters.Add manifestA "add-a" 2765L |> ignore
+
+            // The hint the counter sends after its commit fails; the commit has already happened and the save goes on.
+            do! MeterCounter.notifyMeterSafely NullLogger.Instance (fun () -> raise (InvalidOperationException "meter down"))
+
+            let sweep () = sweepAfterRestart counters persisted (HashSet [ "persist" ]) :> Task
+
+            Assert.ThrowsAsync<Exception>(fun () -> sweep ())
+            |> ignore
+
+            Assert.That(persisted.Value.RetainedManifestBytes, Is.Zero)
+
+            // Saves keep working while the meter is down.
+            counters.Add manifestB "add-b" 1000L |> ignore
+
+            counters.Add manifestA "add-a-branch-2" 2765L
+            |> ignore
+
+            Assert.That(counters.PendingCount, Is.EqualTo 2)
+
+            do! quiesce counters persisted
+            Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo 3765L)
+            Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo counters.Expected)
+        }
+
+    /// A release that ran but lost its response keeps the id applied, so the next sweep releases it without re-adding.
+    [<Test>]
+    member _.``a release whose response is lost is released again without counting twice``() =
+        task {
+            let counters = MeterTestCounters(repositoryId)
+            let persisted = ref RepositoryStorageMeterDto.Default
+            counters.Add manifestA "add-a" 2765L |> ignore
+
+            let! first = sweepAfterRestart counters persisted (HashSet [ "release-response-lost" ])
+            Assert.That(counters.PendingCount, Is.Zero)
+            Assert.That(first.Meter.AppliedChanges, Has.Length.EqualTo 1)
+
+            do! quiesce counters persisted
+            Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo 2765L)
+            Assert.That(persisted.Value.AppliedChanges, Is.Empty)
+        }
+
+    /// A counter that cannot be read is reported back, so a read never answers as if it had no changes.
+    [<Test>]
+    member _.``a counter that cannot be read is reported and applied on a later sweep``() =
+        task {
+            let counters = MeterTestCounters(repositoryId)
+            let persisted = ref RepositoryStorageMeterDto.Default
+            counters.Add manifestA "add-a" 2765L |> ignore
+
+            let reported = List<Meter.CounterTarget * string>()
+
+            let deps = { dependencies counters persisted (HashSet [ "collect" ]) with ReportUnreached = fun target ex -> reported.Add((target, ex.Message)) }
+
+            let! first = Meter.sweepWith deps persisted.Value counters.Targets
+            Assert.That(first.Unreached, Is.EqualTo [ manifestA ])
+            Assert.That(reported |> Seq.toList, Is.EqualTo [ manifestA, "counter unavailable" ], "The unreadable counter and its reason must be reported.")
+            Assert.That(first.Meter.RetainedManifestBytes, Is.Zero)
+
+            do! quiesce counters persisted
+            Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo 2765L)
+        }
+
+    /// Same content on another branch changes nothing; releasing the last reference reads as zero, not missing.
+    [<Test>]
+    member _.``only zero crossings move the total and the last release returns it to zero``() =
+        task {
+            let counters = MeterTestCounters(repositoryId)
+            let persisted = ref RepositoryStorageMeterDto.Default
+            counters.Add manifestA "branch-a" 2765L |> ignore
+            do! quiesce counters persisted
+            counters.Add manifestA "branch-b" 2765L |> ignore
+            Assert.That(counters.PendingCount, Is.Zero)
+            do! quiesce counters persisted
+            Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo 2765L)
+
+            counters.Remove manifestA "remove-b" |> ignore
+            counters.Remove manifestA "remove-a" |> ignore
+            counters.Add manifestA "branch-c" 2765L |> ignore
+            counters.Remove manifestA "remove-c" |> ignore
+            Assert.That(counters.PendingCount, Is.EqualTo 3)
+            Assert.That(counters.StoredCountsMatch, Is.True, "Crossings must keep the stored count with the list.")
+            do! quiesce counters persisted
+            Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo 0L)
+            Assert.That(counters.StoredCountsMatch, Is.True, "Releases must keep the stored count with the list.")
+        }
+
+    /// A repair from zero keeps the manifest again with no manifest in hand, so it adds the size the counter recorded.
+    [<Test>]
+    member _.``a repair from zero adds the recorded size``() =
+        task {
+            let counters = MeterTestCounters(repositoryId)
+            let persisted = ref RepositoryStorageMeterDto.Default
+            counters.Add manifestA "add-a" 2765L |> ignore
+            counters.Remove manifestA "remove-a" |> ignore
+            do! quiesce counters persisted
+            Assert.That(persisted.Value.RetainedManifestBytes, Is.Zero)
+
+            counters.Repair manifestA 2L
+            do! quiesce counters persisted
+            Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo 2765L)
+            Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo counters.Expected)
+        }
+
+    /// A failed counter write retires the activation so the next command reloads the stored snapshot and its ETag,
+    /// and no hint goes out for a change that may not have been committed.
+    [<Test>]
+    member _.``a failed counter write retires the activation and sends no hint``() =
+        task {
+            let counters = MeterTestCounters(repositoryId)
+            let keep = counters.Add manifestA "add-a" 2765L
+            let mutable retired = false
+            let mutable hinted = false
+
+            let commit () =
+                MeterCounter.commitSnapshot
+                    NullLogger.Instance
+                    (fun _ -> Task.FromException(TimeoutException "storage acknowledgement lost"))
+                    (fun () -> retired <- true)
+                    (fun _ ->
+                        hinted <- true
+                        Task.CompletedTask)
+                    RepositoryContentCounterDto.Default
+                    keep.Counter
+
+            Assert.ThrowsAsync<TimeoutException>(fun () -> commit ())
+            |> ignore
+
+            Assert.That(retired, Is.True)
+            Assert.That(hinted, Is.False)
+        }
+
+    /// After a commit, a hint that throws is swallowed: the save that made the commit still succeeds.
+    [<Test>]
+    member _.``a commit succeeds when the meter hint throws``() =
+        task {
+            let counters = MeterTestCounters(repositoryId)
+            let keep = counters.Add manifestA "add-a" 2765L
+            let mutable written = false
+            let mutable retired = false
+            let mutable hinted = false
+
+            do!
+                MeterCounter.commitSnapshot
+                    NullLogger.Instance
+                    (fun _ ->
+                        written <- true
+                        Task.CompletedTask)
+                    (fun () -> retired <- true)
+                    (fun _ ->
+                        hinted <- true
+                        Task.FromException(InvalidOperationException "meter down"))
+                    RepositoryContentCounterDto.Default
+                    keep.Counter
+
+            Assert.That(written, Is.True)
+            Assert.That(hinted, Is.True, "A commit that crosses zero must hint the meter.")
+            Assert.That(retired, Is.False)
+        }
+
+    /// A counter that stays unavailable is tried once per read, and the read reports it instead of looping.
+    [<Test>]
+    member _.``a read tries an unavailable counter once and reports it``() =
+        task {
+            let sweeps = List<Meter.CounterTarget list>()
+
+            let sweep _ targets =
+                task {
+                    sweeps.Add targets
+                    return ({ Meter = RepositoryStorageMeterDto.Default; Unreached = targets }: Meter.SweepResult)
+                }
+
+            let! outcome = Meter.drainForRead (fun _ -> Task.FromResult [ manifestA ]) sweep (fun () -> [ manifestA ]) Threading.CancellationToken.None
+
+            Assert.That(outcome, Is.EqualTo(Meter.CountersUnreached 1))
+            Assert.That(sweeps.Count, Is.EqualTo 1)
+        }
+
+    /// A stale query row for a counter with nothing pending ends the drain instead of repeating it.
+    [<Test>]
+    member _.``a read ends when only already attempted counters remain``() =
+        task {
+            let mutable sweeps = 0
+
+            let sweep _ _ =
+                task {
+                    sweeps <- sweeps + 1
+                    return ({ Meter = RepositoryStorageMeterDto.Default; Unreached = [] }: Meter.SweepResult)
+                }
+
+            let! outcome = Meter.drainForRead (fun _ -> Task.FromResult [ manifestA; manifestB ]) sweep (fun () -> []) Threading.CancellationToken.None
+            Assert.That(outcome, Is.EqualTo Meter.Drained)
+            Assert.That(sweeps, Is.EqualTo 1)
+        }
+
+    /// A read that runs out of time says so rather than answering with a partial drain.
+    [<Test>]
+    member _.``a read past its deadline reports that it ran out of time``() =
+        task {
+            use expired = new Threading.CancellationTokenSource()
+            expired.Cancel()
+            let sweep _ _ = Task.FromResult({ Meter = RepositoryStorageMeterDto.Default; Unreached = [] }: Meter.SweepResult)
+            let! outcome = Meter.drainForRead (fun _ -> Task.FromResult [ manifestA ]) sweep (fun () -> []) expired.Token
+            Assert.That(outcome, Is.EqualTo Meter.BudgetExhausted)
+        }
+
+    /// The sweep gets the read's deadline, and a deadline that passes during a sweep ends the read as out of time.
+    [<Test>]
+    member _.``a deadline that passes during a sweep ends the read as out of time``() =
+        task {
+            use deadline = new Threading.CancellationTokenSource()
+            let mutable sweepToken = Threading.CancellationToken.None
+
+            let sweep (token: Threading.CancellationToken) _ =
+                task {
+                    sweepToken <- token
+                    deadline.Cancel()
+                    return ({ Meter = RepositoryStorageMeterDto.Default; Unreached = [] }: Meter.SweepResult)
+                }
+
+            let! outcome = Meter.drainForRead (fun _ -> Task.FromResult [ manifestA ]) sweep (fun () -> []) deadline.Token
+            Assert.That(sweepToken, Is.EqualTo deadline.Token, "The sweep's counter calls must see the read's deadline.")
+            Assert.That(outcome, Is.EqualTo Meter.BudgetExhausted)
+        }
+
+    /// A backlog of applied ids left while counters could not release is released before new changes are applied, so a
+    /// write that would be too large with them never blocks the cleanup that makes room.
+    [<Test>]
+    member _.``a sweep releases earlier applied ids before it applies new changes``() =
+        task {
+            let counters = MeterTestCounters(repositoryId)
+            let persisted = ref RepositoryStorageMeterDto.Default
+            let releasesWork = ref false
+            let largestWrite = ref 0
+
+            let targets =
+                [
+                    for index in 1..6 -> ("pool-main", $"manifest:blake3:{index}"): Meter.CounterTarget
+                ]
+
+            targets
+            |> List.take 4
+            |> List.iter (fun target ->
+                counters.Add target $"add-{snd target}" 100L
+                |> ignore)
+
+            // Counters cannot release, so four applied ids stay in the meter.
+            let deps maxStoredIds = limitedDependencies counters persisted releasesWork maxStoredIds largestWrite
+            let! _ = Meter.sweepWithLimit 100 (deps 100) persisted.Value (targets |> List.take 4)
+            Assert.That(persisted.Value.AppliedChanges, Has.Length.EqualTo 4)
+
+            // Releases recover, two new changes arrive, and storage now refuses any write above four ids.
+            releasesWork.Value <- true
+
+            targets
+            |> List.skip 4
+            |> List.iter (fun target ->
+                counters.Add target $"add-{snd target}" 100L
+                |> ignore)
+
+            let! result = Meter.sweepWithLimit 100 (deps 4) persisted.Value targets
+            Assert.That(result.Unreached, Is.Empty)
+            Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo 600L)
+            Assert.That(persisted.Value.AppliedChanges, Is.Empty)
+            Assert.That(counters.PendingCount, Is.Zero)
+        }
+
+    /// While counters cannot release, the meter holds at most its cap of applied ids. Changes past the cap stay in their
+    /// counters, which are reported so a read does not answer without them, and they apply once releases recover.
+    [<Test>]
+    member _.``the meter never holds more applied ids than its cap``() =
+        task {
+            let counters = MeterTestCounters(repositoryId)
+            let persisted = ref RepositoryStorageMeterDto.Default
+            let releasesWork = ref false
+            let largestWrite = ref 0
+
+            let targets =
+                [
+                    for index in 1..6 -> ("pool-main", $"manifest:blake3:{index}"): Meter.CounterTarget
+                ]
+
+            targets
+            |> List.iter (fun target ->
+                counters.Add target $"add-{snd target}" 100L
+                |> ignore)
+
+            let deps = limitedDependencies counters persisted releasesWork Int32.MaxValue largestWrite
+            let! first = Meter.sweepWithLimit 4 deps persisted.Value targets
+            Assert.That(first.Unreached, Has.Length.EqualTo 2, "Counters past the cap must be reported, not drained.")
+            Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo 400L)
+
+            let! second = Meter.sweepWithLimit 4 deps persisted.Value targets
+            Assert.That(second.Unreached, Has.Length.EqualTo 2)
+            Assert.That(largestWrite.Value, Is.EqualTo 4)
+
+            releasesWork.Value <- true
+            let! third = Meter.sweepWithLimit 4 deps persisted.Value targets
+            Assert.That(third.Unreached, Is.Empty)
+            Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo 600L)
+            Assert.That(persisted.Value.AppliedChanges, Is.Empty)
+            Assert.That(largestWrite.Value, Is.EqualTo 4)
+        }
+
+    /// A meter write that committed but lost its acknowledgement reloads the stored state and ETag, so the next write
+    /// goes through and builds on what storage holds instead of failing the version check.
+    [<Test>]
+    member _.``a meter write whose acknowledgement is lost reloads before the next write``() =
+        task {
+            let store = MeterTestStore()
+            store.Stored <- { RepositoryStorageMeterDto.Default with RepositoryId = repositoryId; RetainedManifestBytes = 100L }
+            store.Version <- 1
+
+            // What the activation holds: its copy of the state and the version it last saw.
+            let mutable held = store.Stored
+            let mutable heldVersion = store.Version
+            let mutable loseNextAcknowledgement = true
+            let mutable retired = false
+
+            let write (next: RepositoryStorageMeterDto) =
+                task {
+                    store.Write heldVersion next
+
+                    if loseNextAcknowledgement then
+                        loseNextAcknowledgement <- false
+                        raise (TimeoutException "storage acknowledgement lost")
+
+                    held <- next
+                    heldVersion <- store.Version
+                }
+                :> Task
+
+            let reload () =
+                held <- store.Stored
+                heldVersion <- store.Version
+                Task.CompletedTask
+
+            let persist = Meter.persistWith write reload (fun () -> retired <- true)
+
+            Assert.ThrowsAsync<TimeoutException>(fun () -> persist { held with RetainedManifestBytes = 125L })
+            |> ignore
+
+            Assert.That(held.RetainedManifestBytes, Is.EqualTo 125L, "The activation should hold what storage committed.")
+            Assert.That(retired, Is.False)
+
+            do! persist { held with RetainedManifestBytes = held.RetainedManifestBytes + 10L }
+            Assert.That(store.Stored.RetainedManifestBytes, Is.EqualTo 135L)
+            Assert.That(store.Version, Is.EqualTo 3)
+        }
+
+    /// A failed write whose reload also fails retires the activation, so the next message loads the state fresh.
+    [<Test>]
+    member _.``a meter write that fails and cannot reload retires the activation``() =
+        task {
+            let mutable retired = false
+
+            let persist () =
+                Meter.persistWith
+                    (fun _ -> Task.FromException(TimeoutException "storage acknowledgement lost"))
+                    (fun () -> Task.FromException(InvalidOperationException "storage unreachable"))
+                    (fun () -> retired <- true)
+                    RepositoryStorageMeterDto.Default
+
+            Assert.ThrowsAsync<TimeoutException>(fun () -> persist ())
+            |> ignore
+
+            Assert.That(retired, Is.True)
+        }
+
+    /// A timer sweep that fails before saving keeps its counters hinted, so the timer tries them again.
+    [<Test>]
+    member _.``a sweep that fails keeps its counters hinted``() =
+        task {
+            let hints = HashSet<Meter.CounterTarget>([ manifestA; manifestB ])
+
+            let sweep (_: Meter.CounterTarget list) : Task<Meter.SweepResult> =
+                Task.FromException<Meter.SweepResult>(InvalidOperationException "meter storage unavailable")
+
+            Assert.ThrowsAsync<InvalidOperationException>(fun () -> Meter.sweepHinted hints sweep [ manifestA ] :> Task)
+            |> ignore
+
+            Assert.That(hints, Is.EquivalentTo [ manifestA; manifestB ])
+
+            let! _ =
+                Meter.sweepHinted
+                    hints
+                    (fun _ -> Task.FromResult({ Meter = RepositoryStorageMeterDto.Default; Unreached = [] }: Meter.SweepResult))
+                    [ manifestA ]
+
+            Assert.That(hints, Is.EquivalentTo [ manifestB ])
+        }
+
+    /// A query that cannot run fails the read instead of reporting that nothing is pending.
+    [<Test>]
+    member _.``a query with no container fails instead of finding nothing``() =
+        Assert.ThrowsAsync<InvalidOperationException>(fun () -> Meter.queryPendingCounters null repositoryId Threading.CancellationToken.None :> Task)
+        |> ignore
+
+    /// Every counter one query finds is swept before the next query, so a large backlog costs two queries, not one per batch.
+    [<Test>]
+    member _.``a read sweeps every counter a query finds before querying again``() =
+        task {
+            let pending =
+                HashSet<Meter.CounterTarget>(
+                    [
+                        for index in 1..4096 -> "pool-main", $"manifest:blake3:{index}"
+                    ]
+                )
+
+            let mutable queries = 0
+            let mutable rows = 0
+            let mutable sweeps = 0
+
+            // An immediately consistent query: it returns exactly the counters still pending.
+            let query _ =
+                queries <- queries + 1
+                let found = pending |> Seq.toList
+                rows <- rows + found.Length
+                Task.FromResult found
+
+            let sweep _ (targets: Meter.CounterTarget list) =
+                sweeps <- sweeps + 1
+                Assert.That(targets.Length, Is.LessThanOrEqualTo Meter.SweepBatchLimit)
+                targets |> List.iter (pending.Remove >> ignore)
+                Task.FromResult({ Meter = RepositoryStorageMeterDto.Default; Unreached = [] }: Meter.SweepResult)
+
+            let! outcome = Meter.drainForRead query sweep (fun () -> []) Threading.CancellationToken.None
+            Assert.That(outcome, Is.EqualTo Meter.Drained)
+            Assert.That(pending, Is.Empty)
+            Assert.That(sweeps, Is.EqualTo(4096 / Meter.SweepBatchLimit))
+            Assert.That(queries, Is.EqualTo 2)
+            Assert.That(rows, Is.EqualTo 4096)
+        }
+
+    /// An empty query that finishes after the deadline is not evidence that nothing is pending.
+    [<Test>]
+    member _.``an empty query that finishes after the deadline does not report drained``() =
+        task {
+            use deadline = new Threading.CancellationTokenSource()
+
+            let query _ =
+                task {
+                    deadline.Cancel()
+                    return ([]: Meter.CounterTarget list)
+                }
+
+            let sweep _ _ = Task.FromResult({ Meter = RepositoryStorageMeterDto.Default; Unreached = [] }: Meter.SweepResult)
+            let! outcome = Meter.drainForRead query sweep (fun () -> []) deadline.Token
+            Assert.That(outcome, Is.EqualTo Meter.BudgetExhausted)
+        }

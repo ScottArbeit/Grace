@@ -10,11 +10,13 @@ open Microsoft.Data.Sqlite
 open NUnit.Framework
 open Spectre.Console
 open System
+open System.Collections.Generic
 open System.IO
 open System.Net
 open System.Security.Cryptography
 open System.Text
 open System.Text.Json
+open System.Threading
 open System.Threading.Tasks
 open Grace.Types.Common
 
@@ -162,6 +164,326 @@ module DoctorCliTests =
 
     /// Builds local state db path test data used to exercise CLI doctor behavior.
     let private localStateDbPath root = Path.Combine(root, Constants.GraceConfigDirectory, Constants.GraceLocalStateDbFileName)
+
+    /// Returns a private Working Directory Update contract value or fails at its construction boundary.
+    let private required =
+        function
+        | Ok value -> value
+        | Error error -> invalidOp error
+
+    /// Computes the dual content identity stored by one deterministic pending-Reference fixture.
+    let private contentHashes (bytes: byte array) =
+        let sha256 =
+            SHA256.HashData(bytes)
+            |> Convert.ToHexString
+            |> fun value -> Sha256Hash(value.ToLowerInvariant())
+
+        sha256, Blake3Hash(ContentAddress.computeBlake3Hex bytes)
+
+    /// Builds one exact Reference repair fixture, optionally leaving its pending completion for a concurrent producer.
+    let private seedPendingReferenceRepair root bytes persistInitially =
+        writeGraceConfig root "http://127.0.0.1:5000"
+        |> ignore
+
+        Configuration.resetConfiguration ()
+        let configuration = Configuration.Current()
+        let previousBranchId = configuration.BranchId
+        let selectedBranchId = BranchId.NewGuid()
+        let rootDirectoryId = DirectoryVersionId.NewGuid()
+        let relativePath = RelativePath "selected.txt"
+        let sha256, blake3 = contentHashes bytes
+
+        let file =
+            LocalFileVersion.CreateWithHashes
+                relativePath
+                sha256
+                blake3
+                false
+                (int64 bytes.Length)
+                (Grace.Shared.Utilities.getCurrentInstant ())
+                true
+                DateTime.UtcNow
+
+        let entries =
+            [|
+                Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash
+            |]
+
+        let rootDirectory =
+            LocalDirectoryVersion.CreateWithHashes
+                rootDirectoryId
+                configuration.OwnerId
+                configuration.OrganizationId
+                configuration.RepositoryId
+                (RelativePath Constants.RootDirectoryPath)
+                (Services.computeSha256ForDirectoryEntries (RelativePath Constants.RootDirectoryPath) entries)
+                (Services.computeBlake3ForDirectory (RelativePath Constants.RootDirectoryPath) entries)
+                (List<DirectoryVersionId>())
+                (List<LocalFileVersion>([| file |]))
+                file.Size
+                DateTime.UtcNow
+
+        let index = GraceIndex()
+        index[rootDirectoryId] <- rootDirectory
+
+        let targetStatus =
+            { GraceStatus.Default with
+                Index = index
+                RootDirectoryId = rootDirectoryId
+                RootDirectorySha256Hash = rootDirectory.Sha256Hash
+                RootDirectoryBlake3Hash = rootDirectory.Blake3Hash
+            }
+
+        let target =
+            WorkingDirectoryUpdateContracts.Target.create
+                configuration.RepositoryId
+                selectedBranchId
+                targetStatus.RootDirectoryId
+                targetStatus.RootDirectorySha256Hash
+                targetStatus.RootDirectoryBlake3Hash
+            |> required
+
+        let referenceId = ReferenceId.NewGuid()
+
+        let operation =
+            WorkingDirectoryUpdateContracts.Operation.branchSwitchWithSelection
+                previousBranchId
+                (WorkingDirectoryUpdateContracts.BranchSelection.Reference referenceId)
+                target
+            |> required
+
+        LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile targetStatus
+        |> fun replacement -> replacement.GetAwaiter().GetResult()
+
+        let persistPending () =
+            LocalStateDb.commitWorkingDirectoryUpdateCompletion
+                configuration.GraceStatusFile
+                targetStatus
+                [| rootDirectory |]
+                (LocalStateDb.WorkingDirectoryUpdateCompletionDetails.BranchFinalization(previousBranchId, referenceId))
+                target
+                operation
+            |> fun pending -> pending.GetAwaiter().GetResult()
+            |> ignore
+
+        if persistInitially then persistPending ()
+
+        let selectedPath = Path.Combine(root, string relativePath)
+        File.WriteAllBytes(selectedPath, bytes)
+        File.SetLastWriteTimeUtc(selectedPath, file.LastWriteTimeUtc)
+        configuration, previousBranchId, selectedBranchId, target, operation, file.LastWriteTimeUtc, persistPending
+
+    /// Verifies explicit Doctor repair completes the recorded Reference without entering server reconstruction.
+    [<Test>]
+    let ``doctor repair resumes pending Reference finalization without rewriting working bytes`` () =
+        withTempDir (fun root ->
+            withIsolatedHome root (fun _ ->
+                let repositoryRoot = Path.Combine(root, "repository")
+
+                Directory.CreateDirectory(repositoryRoot)
+                |> ignore
+
+                Environment.CurrentDirectory <- repositoryRoot
+                let bytes = Encoding.UTF8.GetBytes("doctor pending Reference completion")
+                let configuration, _, selectedBranchId, target, operation, expectedLastWriteTimeUtc, _ = seedPendingReferenceRepair repositoryRoot bytes true
+
+                let selectedPath = Path.Combine(repositoryRoot, "selected.txt")
+
+                try
+                    let exitCode, standardOut, standardError =
+                        runWithCapturedStdoutAndStderr [| "--output"
+                                                          "Json"
+                                                          "doctor"
+                                                          "--repair-local-state" |]
+
+                    exitCode |> should equal 0
+                    standardError |> should equal String.Empty
+
+                    standardOut
+                    |> should contain "Completed pending Reference finalization"
+
+                    Configuration.resetConfiguration ()
+
+                    Configuration.Current().BranchId
+                    |> should equal selectedBranchId
+
+                    File.ReadAllBytes(selectedPath)
+                    |> should equal bytes
+
+                    File.GetLastWriteTimeUtc(selectedPath)
+                    |> should equal expectedLastWriteTimeUtc
+
+                    LocalStateDb.readWorkingDirectoryUpdateCompletion configuration.GraceStatusFile target operation
+                    |> fun completion -> completion.GetAwaiter().GetResult()
+                    |> should equal (Some LocalStateDb.WorkingDirectoryUpdateCompletion.Terminal)
+                finally
+                    Configuration.resetConfiguration ()
+                    SqliteConnection.ClearAllPools()))
+
+    /// Verifies Doctor refuses changed working bytes before Reference completion effects and retains restartability.
+    [<Test>]
+    let ``doctor repair retains pending Reference finalization when working bytes changed`` () =
+        withTempDir (fun root ->
+            withIsolatedHome root (fun _ ->
+                let repositoryRoot = Path.Combine(root, "repository")
+
+                Directory.CreateDirectory(repositoryRoot)
+                |> ignore
+
+                Environment.CurrentDirectory <- repositoryRoot
+                let expectedBytes = Encoding.UTF8.GetBytes("doctor expected Reference bytes")
+                let changedBytes = Encoding.UTF8.GetBytes("doctor changed Reference bytes")
+
+                let configuration, previousBranchId, _, target, operation, expectedLastWriteTimeUtc, _ =
+                    seedPendingReferenceRepair repositoryRoot expectedBytes true
+
+                let selectedPath = Path.Combine(repositoryRoot, "selected.txt")
+                File.WriteAllBytes(selectedPath, changedBytes)
+                File.SetLastWriteTimeUtc(selectedPath, expectedLastWriteTimeUtc)
+
+                File.GetLastWriteTimeUtc(selectedPath)
+                |> should equal expectedLastWriteTimeUtc
+
+                try
+                    let exitCode, standardOut, standardError =
+                        runWithCapturedStdoutAndStderr [| "--output"
+                                                          "Json"
+                                                          "doctor"
+                                                          "--repair-local-state" |]
+
+                    exitCode |> should equal -1
+                    standardError |> should equal String.Empty
+
+                    standardOut
+                    |> should contain "working-tree bytes or paths do not match"
+
+                    Configuration.resetConfiguration ()
+
+                    Configuration.Current().BranchId
+                    |> should equal previousBranchId
+
+                    File.ReadAllBytes(selectedPath)
+                    |> should equal changedBytes
+
+                    LocalStateDb.readWorkingDirectoryUpdateCompletion configuration.GraceStatusFile target operation
+                    |> fun completion -> completion.GetAwaiter().GetResult()
+                    |> should equal (Some LocalStateDb.WorkingDirectoryUpdateCompletion.Pending)
+                finally
+                    Configuration.resetConfiguration ()
+                    SqliteConnection.ClearAllPools()))
+
+    /// Verifies Doctor waits for the WDU owner and decides pending recovery only after acquiring the shared lease.
+    [<Test>]
+    let ``doctor repair waits for pending Reference produced by the current WDU lease owner`` () =
+        withTempDir (fun root ->
+            withIsolatedHome root (fun _ ->
+                let repositoryRoot = Path.Combine(root, "repository")
+
+                Directory.CreateDirectory(repositoryRoot)
+                |> ignore
+
+                Environment.CurrentDirectory <- repositoryRoot
+                let bytes = Encoding.UTF8.GetBytes("doctor lease-held pending Reference")
+
+                let configuration, previousBranchId, selectedBranchId, target, operation, _, persistPending =
+                    seedPendingReferenceRepair repositoryRoot bytes false
+
+                let originalParseResult = Services.parseResult
+                Services.parseResult <- GraceCommand.fullRootCommand.Value.Parse(Array.empty<string>)
+
+                let scope =
+                    WorkingDirectoryUpdateCoordination.Scope.create configuration.RepositoryId configuration.RootDirectory
+                    |> required
+
+                let lease =
+                    WorkingDirectoryUpdateCoordination.Lease.acquire scope CancellationToken.None
+                    |> fun pendingLease -> pendingLease.GetAwaiter().GetResult()
+
+                let mutable leaseDisposed = false
+
+                try
+                    let repair = WorkingDirectoryUpdate.repairPendingReferenceFinalization CancellationToken.None
+
+                    repair.IsCompleted |> should equal false
+
+                    Configuration.resetConfiguration ()
+
+                    Configuration.Current().BranchId
+                    |> should equal previousBranchId
+
+                    LocalStateDb.readWorkingDirectoryUpdateCompletion configuration.GraceStatusFile target operation
+                    |> fun completion -> completion.GetAwaiter().GetResult()
+                    |> should equal None
+
+                    persistPending ()
+
+                    repair.IsCompleted |> should equal false
+
+                    WorkingDirectoryUpdateCoordination.Lease.dispose lease
+                    leaseDisposed <- true
+
+                    match repair.GetAwaiter().GetResult() with
+                    | Some (WorkingDirectoryUpdateContracts.Outcome.Updated _) -> ()
+                    | outcome -> Assert.Fail($"Expected lease-held pending Reference completion, received {outcome}.")
+
+                    Configuration.resetConfiguration ()
+
+                    Configuration.Current().BranchId
+                    |> should equal selectedBranchId
+
+                    LocalStateDb.readWorkingDirectoryUpdateCompletion configuration.GraceStatusFile target operation
+                    |> fun completion -> completion.GetAwaiter().GetResult()
+                    |> should equal (Some LocalStateDb.WorkingDirectoryUpdateCompletion.Terminal)
+                finally
+                    if not leaseDisposed then WorkingDirectoryUpdateCoordination.Lease.dispose lease
+
+                    Services.parseResult <- originalParseResult
+                    Configuration.resetConfiguration ()
+                    SqliteConnection.ClearAllPools()))
+
+    /// Verifies repair rejects a persisted rewrite after cached configuration acquisition before server or SQLite work.
+    [<Test; Category("OperationalConfigurationSnapshotRace")>]
+    let ``doctor repair rejects cached and first persisted configuration mismatch before side effects`` () =
+        withTempDir (fun root ->
+            withIsolatedHome root (fun _ ->
+                let cachedServerUri = "http://127.0.0.1:59999"
+                let persistedServerUri = "http://127.0.0.1:59998"
+                let configPath = writeGraceConfig root cachedServerUri
+                Configuration.resetConfiguration ()
+                Configuration.Current() |> ignore
+                let originalConfig = File.ReadAllText(configPath)
+                let mutable serverReadCalls = 0
+
+                Doctor.setAfterRepairCachedConfigurationForTests (fun () ->
+                    File.WriteAllText(configPath, originalConfig.Replace(cachedServerUri, persistedServerUri)))
+
+                Doctor.setBeforeRepairFirstServerReadForTests (fun () -> serverReadCalls <- serverReadCalls + 1)
+
+                try
+                    let exitCode, standardOut, standardError =
+                        runWithCapturedStdoutAndStderr [| "--output"
+                                                          "Json"
+                                                          "doctor"
+                                                          "--repair-local-state" |]
+
+                    exitCode |> should equal -1
+                    standardError |> should equal String.Empty
+
+                    use document = JsonDocument.Parse(standardOut)
+
+                    document
+                        .RootElement
+                        .GetProperty("Error")
+                        .GetString()
+                    |> should contain "cached and persisted repository configuration do not match"
+
+                    serverReadCalls |> should equal 0
+
+                    File.Exists(localStateDbPath root)
+                    |> should equal false
+                finally
+                    Doctor.resetAfterRepairCachedConfigurationForTests ()
+                    Doctor.resetBeforeRepairFirstServerReadForTests ()))
 
     /// Gets corrupt backups needed by the test scenario.
     let private getCorruptBackups root =
@@ -435,6 +757,7 @@ module DoctorCliTests =
             "state.db.required-indexes"
             "state.db.integrity-check"
             "state.db.foreign-key-check"
+            "state.db.watch-journal"
             "object-cache.index-readable"
         |]
 
@@ -507,7 +830,23 @@ module DoctorCliTests =
             standardOut |> should contain "--check"
             standardOut |> should contain "--strict"
 
+            standardOut
+            |> should contain "--repair-local-state"
+
             Directory.Exists(Path.Combine(root, ".grace"))
+            |> should equal false)
+
+    /// Verifies that explicit repair without repository configuration fails without creating local state.
+    [<Test>]
+    let ``doctor repair without configuration is non destructive`` () =
+        withTempDir (fun root ->
+            let exitCode, _, _ =
+                runWithCapturedStdoutAndStderr [| "doctor"
+                                                  "--repair-local-state" |]
+
+            exitCode |> should not' (equal 0)
+
+            Directory.Exists(Path.Combine(root, Constants.GraceConfigDirectory))
             |> should equal false)
 
     /// Verifies that doctor list checks emits clean json envelope without config.
@@ -535,12 +874,12 @@ module DoctorCliTests =
             |> should equal "Ok"
 
             returnValue.GetProperty("Checks").GetArrayLength()
-            |> should equal 27
+            |> should equal 28
 
             returnValue
                 .GetProperty("Catalog")
                 .GetArrayLength()
-            |> should equal 27
+            |> should equal 28
 
             let catalogIds =
                 returnValue
@@ -581,6 +920,9 @@ module DoctorCliTests =
 
             catalogIds
             |> should contain "state.db.foreign-key-check"
+
+            catalogIds
+            |> should contain "state.db.watch-journal"
 
             catalogIds
             |> should contain "object-cache.index-readable"
@@ -642,7 +984,7 @@ module DoctorCliTests =
                         |> Seq.map (fun check -> check.GetProperty("Id").GetString())
                         |> Set.ofSeq
 
-                    catalogIds.Count |> should equal 27
+                    catalogIds.Count |> should equal 28
 
                     catalogIds |> should contain "config.file.parse"
 
@@ -663,6 +1005,9 @@ module DoctorCliTests =
 
                     catalogIds
                     |> should contain "state.db.file-present"
+
+                    catalogIds
+                    |> should contain "state.db.watch-journal"
 
                     catalogIds
                     |> should contain "object-cache.index-readable"
@@ -2594,12 +2939,335 @@ module DoctorCliTests =
                 (findCheckById checks "state.db.schema-version")
                     .GetProperty("Summary")
                     .GetString()
-                |> should contain "schema_version is 4"
+                |> should contain $"schema_version is {LocalStateDb.SchemaVersion}"
 
                 (findCheckById checks "object-cache.index-readable")
                     .GetProperty("Summary")
                     .GetString()
                 |> should contain "without mutation"))
+
+    /// Verifies that doctor reports malformed Watch journal table shape without repairing local state.
+    [<Test>]
+    let ``doctor local-state reports malformed watch journal shape`` () =
+        withTempDir (fun root ->
+            withIsolatedHome root (fun _ ->
+                ensureValidLocalStateDb root
+
+                let dbPath = localStateDbPath root
+
+                do
+                    use connection = openRawConnection dbPath
+                    executeNonQuery connection "DROP TABLE watch_journal;"
+                    executeNonQuery connection "CREATE TABLE watch_journal (sequence INTEGER PRIMARY KEY, created_at_unix_ticks INTEGER NOT NULL);"
+
+                let beforeRoot = snapshotFiles root
+
+                /// Verifies that the CLI doctor scenario exits with the expected process status.
+                let exitCode, standardOut, standardError =
+                    runWithCapturedStdoutAndStderr [| "--output"
+                                                      "Json"
+                                                      "doctor"
+                                                      "--check"
+                                                      "state.db.watch-journal" |]
+
+                exitCode |> should equal 1
+
+                use document = assertCleanJsonOutput standardOut standardError
+
+                let check =
+                    document
+                        .RootElement
+                        .GetProperty("ReturnValue")
+                        .GetProperty("Checks")[0]
+
+                check.GetProperty("Status").GetString()
+                |> should equal "Failed"
+
+                check.GetProperty("Summary").GetString()
+                |> should contain "Watch journal table shape is invalid"
+
+                snapshotFiles root |> should equal beforeRoot))
+
+    /// Verifies that doctor reports missing Watch recovery metadata when journal rows exist.
+    [<Test>]
+    let ``doctor local-state reports missing watch journal metadata with rows`` () =
+        withTempDir (fun root ->
+            withIsolatedHome root (fun _ ->
+                ensureValidLocalStateDb root
+
+                let dbPath = localStateDbPath root
+
+                do
+                    use connection = openRawConnection dbPath
+
+                    executeNonQuery
+                        connection
+                        "INSERT INTO watch_journal (sequence, created_at_unix_ticks, difference_type, entry_type, relative_path) VALUES (1, 1, 'Change', 'File', 'doctor-one.txt');"
+
+                    executeNonQuery connection "DELETE FROM meta WHERE key = 'AppliedThroughSequence';"
+
+                let beforeRoot = snapshotFiles root
+
+                /// Verifies that the CLI doctor scenario exits with the expected process status.
+                let exitCode, standardOut, standardError =
+                    runWithCapturedStdoutAndStderr [| "--output"
+                                                      "Json"
+                                                      "doctor"
+                                                      "--check"
+                                                      "state.db.watch-journal" |]
+
+                exitCode |> should equal 1
+
+                use document = assertCleanJsonOutput standardOut standardError
+
+                let check =
+                    document
+                        .RootElement
+                        .GetProperty("ReturnValue")
+                        .GetProperty("Checks")[0]
+
+                check.GetProperty("Status").GetString()
+                |> should equal "Failed"
+
+                check.GetProperty("Summary").GetString()
+                |> should contain "applied-through metadata is missing"
+
+                snapshotFiles root |> should equal beforeRoot))
+
+    /// Verifies that doctor reports malformed Watch journal allocation without repairing local state.
+    [<Test>]
+    let ``doctor local-state reports malformed watch journal allocation without rows`` () =
+        withTempDir (fun root ->
+            withIsolatedHome root (fun _ ->
+                ensureValidLocalStateDb root
+
+                let dbPath = localStateDbPath root
+
+                do
+                    use connection = openRawConnection dbPath
+                    executeNonQuery connection "DELETE FROM meta WHERE key = 'AppliedThroughSequence';"
+                    executeNonQuery connection "INSERT INTO sqlite_sequence (name, seq) VALUES ('watch_journal', 'not-a-number');"
+
+                let beforeRoot = snapshotFiles root
+
+                /// Verifies that the CLI doctor scenario exits with the expected process status.
+                let exitCode, standardOut, standardError =
+                    runWithCapturedStdoutAndStderr [| "--output"
+                                                      "Json"
+                                                      "doctor"
+                                                      "--check"
+                                                      "state.db.watch-journal" |]
+
+                exitCode |> should equal 1
+
+                use document = assertCleanJsonOutput standardOut standardError
+
+                let check =
+                    document
+                        .RootElement
+                        .GetProperty("ReturnValue")
+                        .GetProperty("Checks")[0]
+
+                check.GetProperty("Status").GetString()
+                |> should equal "Failed"
+
+                check.GetProperty("Summary").GetString()
+                |> should contain "malformed"
+
+                snapshotFiles root |> should equal beforeRoot))
+
+    /// Verifies that doctor reports duplicate Watch recovery metadata without repairing local state.
+    [<Test>]
+    let ``doctor local-state reports duplicate watch journal metadata`` () =
+        withTempDir (fun root ->
+            withIsolatedHome root (fun _ ->
+                ensureValidLocalStateDb root
+
+                let dbPath = localStateDbPath root
+
+                do
+                    use connection = openRawConnection dbPath
+                    executeNonQuery connection "DROP TABLE meta;"
+                    executeNonQuery connection "CREATE TABLE meta (key TEXT NOT NULL, value TEXT NOT NULL);"
+                    executeNonQuery connection "INSERT INTO meta (key, value) VALUES ('schema_version', '7');"
+
+                    executeNonQuery connection "INSERT INTO meta (key, value) VALUES ('AppliedThroughSequence', '0');"
+
+                    executeNonQuery connection "INSERT INTO meta (key, value) VALUES ('AppliedThroughSequence', '1');"
+
+                let beforeRoot = snapshotFiles root
+
+                /// Verifies that the CLI doctor scenario exits with the expected process status.
+                let exitCode, standardOut, standardError =
+                    runWithCapturedStdoutAndStderr [| "--output"
+                                                      "Json"
+                                                      "doctor"
+                                                      "--check"
+                                                      "state.db.watch-journal" |]
+
+                exitCode |> should equal 1
+
+                use document = assertCleanJsonOutput standardOut standardError
+
+                let check =
+                    document
+                        .RootElement
+                        .GetProperty("ReturnValue")
+                        .GetProperty("Checks")[0]
+
+                check.GetProperty("Status").GetString()
+                |> should equal "Failed"
+
+                check.GetProperty("Summary").GetString()
+                |> should contain "malformed"
+
+                snapshotFiles root |> should equal beforeRoot))
+
+    /// Verifies that doctor reports meta tables that cannot preserve one row per key without repairing local state.
+    [<Test>]
+    let ``doctor local-state reports malformed meta key uniqueness`` () =
+        withTempDir (fun root ->
+            withIsolatedHome root (fun _ ->
+                ensureValidLocalStateDb root
+
+                let dbPath = localStateDbPath root
+
+                do
+                    use connection = openRawConnection dbPath
+                    executeNonQuery connection "DROP TABLE meta;"
+                    executeNonQuery connection "CREATE TABLE meta (key TEXT NOT NULL, value TEXT NOT NULL);"
+                    executeNonQuery connection "INSERT INTO meta (key, value) VALUES ('schema_version', '7');"
+
+                    executeNonQuery connection "INSERT INTO meta (key, value) VALUES ('AppliedThroughSequence', '0');"
+
+                let beforeRoot = snapshotFiles root
+
+                /// Verifies that the CLI doctor scenario exits with the expected process status.
+                let exitCode, standardOut, standardError =
+                    runWithCapturedStdoutAndStderr [| "--output"
+                                                      "Json"
+                                                      "doctor"
+                                                      "--check"
+                                                      "state.db.watch-journal" |]
+
+                exitCode |> should equal 1
+
+                use document = assertCleanJsonOutput standardOut standardError
+
+                let check =
+                    document
+                        .RootElement
+                        .GetProperty("ReturnValue")
+                        .GetProperty("Checks")[0]
+
+                check.GetProperty("Status").GetString()
+                |> should equal "Failed"
+
+                check.GetProperty("Summary").GetString()
+                |> should contain "malformed"
+
+                snapshotFiles root |> should equal beforeRoot))
+
+    /// Verifies that doctor reports meta tables whose hidden constraints would ignore default Watch metadata writes.
+    [<Test>]
+    let ``doctor local-state reports constrained meta default insert shape`` () =
+        withTempDir (fun root ->
+            withIsolatedHome root (fun _ ->
+                ensureValidLocalStateDb root
+
+                let dbPath = localStateDbPath root
+
+                do
+                    use connection = openRawConnection dbPath
+                    executeNonQuery connection "ALTER TABLE meta RENAME TO meta_valid;"
+
+                    executeNonQuery
+                        connection
+                        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, required_marker TEXT NOT NULL CHECK (required_marker = 'seeded'));"
+
+                    executeNonQuery
+                        connection
+                        "INSERT INTO meta (key, value, required_marker) SELECT key, value, 'seeded' FROM meta_valid WHERE key <> 'AppliedThroughSequence';"
+
+                    executeNonQuery connection "DROP TABLE meta_valid;"
+
+                let beforeRoot = snapshotFiles root
+
+                /// Verifies that the CLI doctor scenario exits with the expected process status.
+                let exitCode, standardOut, standardError =
+                    runWithCapturedStdoutAndStderr [| "--output"
+                                                      "Json"
+                                                      "doctor"
+                                                      "--check"
+                                                      "state.db.watch-journal" |]
+
+                exitCode |> should equal 1
+
+                use document = assertCleanJsonOutput standardOut standardError
+
+                let check =
+                    document
+                        .RootElement
+                        .GetProperty("ReturnValue")
+                        .GetProperty("Checks")[0]
+
+                check.GetProperty("Status").GetString()
+                |> should equal "Failed"
+
+                check.GetProperty("Summary").GetString()
+                |> should contain "malformed"
+
+                snapshotFiles root |> should equal beforeRoot))
+
+    /// Verifies that doctor reports stale Watch journal allocation without repairing local state.
+    [<Test>]
+    let ``doctor local-state reports stale watch journal allocation with rows`` () =
+        withTempDir (fun root ->
+            withIsolatedHome root (fun _ ->
+                ensureValidLocalStateDb root
+
+                let dbPath = localStateDbPath root
+
+                do
+                    use connection = openRawConnection dbPath
+
+                    executeNonQuery
+                        connection
+                        "INSERT INTO watch_journal (sequence, created_at_unix_ticks, difference_type, entry_type, relative_path) VALUES (1, 1, 'Change', 'File', 'doctor-one.txt');"
+
+                    executeNonQuery
+                        connection
+                        "INSERT INTO watch_journal (sequence, created_at_unix_ticks, difference_type, entry_type, relative_path) VALUES (2, 2, 'Delete', 'File', 'doctor-two.txt');"
+
+                    executeNonQuery connection "UPDATE sqlite_sequence SET seq = 1 WHERE name = 'watch_journal';"
+
+                let beforeRoot = snapshotFiles root
+
+                /// Verifies that the CLI doctor scenario exits with the expected process status.
+                let exitCode, standardOut, standardError =
+                    runWithCapturedStdoutAndStderr [| "--output"
+                                                      "Json"
+                                                      "doctor"
+                                                      "--check"
+                                                      "state.db.watch-journal" |]
+
+                exitCode |> should equal 1
+
+                use document = assertCleanJsonOutput standardOut standardError
+
+                let check =
+                    document
+                        .RootElement
+                        .GetProperty("ReturnValue")
+                        .GetProperty("Checks")[0]
+
+                check.GetProperty("Status").GetString()
+                |> should equal "Failed"
+
+                check.GetProperty("Summary").GetString()
+                |> should contain "applied-through metadata is missing"
+
+                snapshotFiles root |> should equal beforeRoot))
 
     /// Verifies that doctor missing local state parent reports check result without creating files.
     [<Test>]
@@ -2731,7 +3399,7 @@ module DoctorCliTests =
                         |> should equal "Ok"
 
                         checks[ 0 ].GetProperty("Summary").GetString()
-                        |> should contain "schema_version is 4"
+                        |> should contain $"schema_version is {LocalStateDb.SchemaVersion}"
 
                         let trace = readTrace tracePath
                         trace |> should contain repoDbPath
@@ -3296,6 +3964,18 @@ notes.txt # inline comment
                 [
                     [| "doctor"; "--schema" |], "schema"
                     [| "doctor"; "--examples" |], "examples"
+                    [|
+                        "doctor"
+                        "--repair-local-state"
+                        "--schema"
+                    |],
+                    "schema"
+                    [|
+                        "doctor"
+                        "--repair-local-state"
+                        "--examples"
+                    |],
+                    "examples"
                 ] do
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr args

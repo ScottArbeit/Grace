@@ -1,337 +1,238 @@
-# Contributing to Grace Version Control System
+# Contributing to Grace
 
-Thanks for considering a contribution to **Grace Version Control System**.
+Thanks for considering a contribution to Grace. The repo is mostly F# on .NET 11. This file covers setup and how work
+moves from an idea to merged code, for people and agents alike. Scale the process to the change: a typo fix needs a
+branch and a PR, not an epic.
 
-This repo is primarily **F#** and targets **.NET 10**.
+## Setup
 
-## Quick start
+You need:
 
-1. Fork the repo and create your branch in your fork.
-2. Run the prerequisite check:
-
-   - From the repo root:
-     - `pwsh ./scripts/bootstrap.ps1`
-       - Optional: `-SkipDocker` if you don’t have Docker available yet.
-
-3. Build:
-
-   - `dotnet build ./src/Grace.slnx`
-
-4. Test:
-
-   - `dotnet test ./src/Grace.slnx` (optionally add `-c Release`)
-   - Or run the repo validator: `pwsh ./scripts/validate.ps1 -Full`
-
-5. Format F#:
-
-   - From `./src`: `dotnet tool run fantomas --recurse .`
-
-## Contribution workflow
-
-- Use the **GitHub fork + pull request** workflow.
-- Keep PRs focused (one change per PR whenever practical).
-- Follow the repository development process in [`docs/Development process.md`](./docs/Development%20process.md):
-  create or confirm the GitHub issue, owned paths, risk surfaces, validation plan, docs impact, and definition of done before
-  editing.
-- Use a focused branch for each issue. Maintainers and agents should use issue-owned worktrees for repo-local work.
-- Prefer vertical slices with focused validation and a commit after each completed slice.
-- Before treating coding work as complete, run the local review-only subagent loop described in
-  `docs/Development process.md`; use the dedicated Code Review capability when available, address every issue, and stop
-  only after the reviewer reports no issues.
-- Open normal ready-for-review pull requests unless a maintainer explicitly asks for a draft pull request.
-- Add or update tests when changing behavior.
-- Please add any useful AI prompts you used for diagnosis or implementation to the PR description.
-
-## Prerequisites
-
-- **.NET 10 SDK** (see: <https://dotnet.microsoft.com/download>)
-- **PowerShell 7+** (see: <https://learn.microsoft.com/powershell/>)
-- **Docker Desktop** or **Podman** (recommended for local emulators / Aspire DebugLocal)
-  - Windows/macOS: <https://www.docker.com/products/docker-desktop/>
-  - Linux: use Docker Engine for your distro
-
-`pwsh ./scripts/bootstrap.ps1` is the recommended sanity check. It verifies tools and performs `dotnet tool restore`
-and `dotnet restore`.
-
-## Build
+- the .NET SDK selected by `global.json` (<https://dotnet.microsoft.com/download>);
+- PowerShell 7+ (<https://learn.microsoft.com/powershell/>);
+- Docker Desktop or Podman, for the local emulators and Aspire integration tests.
+- [Azure Service Bus settings](src/docs/ENVIRONMENT.md#azure-service-bus-for-local-aspire) for local development or hosted tests.
 
 From the repo root:
 
-- `dotnet build ./src/Grace.slnx`
+```powershell
+pwsh ./scripts/bootstrap.ps1     # checks tools, restores .NET tools and packages; -SkipDocker if you have no Docker yet
+dotnet build ./src/Grace.slnx
+```
 
-## Tests
+F# is formatted with Fantomas, and `Validate` checks changed F# files in its `lint` job (along with markdownlint,
+`git diff --check`, and OpenAPI/SDK metadata checks). Format the files you touch from `./src`:
 
-From the repo root:
+```powershell
+dotnet tool run fantomas <files>
+```
 
-- `dotnet test ./src/Grace.slnx` (optionally `-c Release`)
+Build in Release before running `--no-build` tests; coding, CLI, server, and project-boundary rules are enforced by the
+executable contract tests in `Grace.Types.Tests`, `Grace.CLI.Tests`, `Grace.Server.Unit.Tests`, and
+`Grace.Authorization.Tests`.
 
-This repo also includes a validation script:
+### Running Grace locally
 
-- Fast loop: `pwsh ./scripts/validate.ps1 -Fast`
-- Full validation (includes Aspire integration coverage): `pwsh ./scripts/validate.ps1 -Full`
+`pwsh ./scripts/dev-local.ps1` starts Grace Server and its emulators through the Aspire AppHost and prints a personal
+access token, along with the commands that set `GRACE_SERVER_URI` and `GRACE_TOKEN`. The README's "Running Grace
+locally" section walks through a first repository. `pwsh ./scripts/start-debugazure.ps1` runs against real Azure
+resources instead.
 
-## Formatting (required)
+Keep local secrets in .NET user-secrets for `Grace.Server`; keys use `__` for hierarchy:
 
-F# is formatted with **Fantomas**.
+```powershell
+dotnet user-secrets set --project ./src/Grace.Server/Grace.Server.fsproj "grace__azurecosmosdb__connectionstring" "<value>"
+```
 
-From `./src`:
+Environment variables, run modes, and test toggles are listed in `src/docs/ENVIRONMENT.md`.
 
-- Apply formatting: `dotnet tool run fantomas --recurse .`
+## The lifecycle
 
-If you’re proposing CI changes, CI should enforce formatting checks (if it doesn’t already).
+| Stage | What to check |
+| --- | --- |
+| Ready to implement | The outcome, scope, and acceptance checks are clear. Resolve decisions that affect this slice. |
+| Ready to publish | The PR delivers its agreed slice, focused checks pass, and the author has checked the diff. Start CI and independent review together. |
+| Ready to merge | Required evidence, review, repairs, CI, and Scott's approval cover the exact head. |
+| Ready to close the issue | The work has landed where promised and all issue checks are satisfied, even if it took several PRs. |
 
-Fantomas:
+Outside contributors use the GitHub fork and pull request flow. Include any AI prompts that helped with diagnosis or
+implementation in the PR description. Omit secrets and private information.
 
-- <https://github.com/fsprojects/fantomas>
+## Planning
 
-## Running Grace locally (Aspire)
+Keep planning in chat until asked to track or implement work. Define the outcome, why it matters, what is out of
+scope, and observable "Done when" checks. Identify risks to stored data, ordering, permissions, and public contracts.
+For a new read route, specify freshness after a write, failure responses, deadline, and expected documents and grain
+calls per read.
+
+Check prior decisions and look up facts. Adjust implementation steps within the agreed scope. Ask Scott with a
+recommendation before changing the outcome, domain terms, durable state rules, who decides, permissions, public
+contracts, or material risk. If blocked, name the action, dependency, and owner. Continue independent work.
+
+### Stateful or destructive work
 
-Grace can be run locally using **Docker containers and emulators**, via the Aspire AppHost launch configuration:
+When correctness depends on effect order, commit points, interrupted work, restart, ambiguous retries, concurrency,
+or agreement between stores, build a disposable executable model before production code. Inject failures between
+steps and restart from saved state. Have a fresh reviewer compare the model's commit points with the code and look for
+missing realistic sequences. Run those cases and record the result (proven, simplified, or blocked) and decisions
+in the issue. Keep the model off the production branch.
+
+## Issues
+
+Create issues with `gh issue create --body-file <file>`, copying the sections below the front matter of
+`.github/ISSUE_TEMPLATE/task.md`. One issue owns one outcome. List the surfaces it changes so reviewers can check
+propagation. Decisions and their reasons live in the issue and its PR.
+
+### Epics
+
+For multi-step work, record the outcome, decisions, and dependencies in an epic. Start with a **tracer**, the
+smallest useful behavior through the real public interface. Create only that child and necessary prerequisites.
+Plan subsequent children from what you learn when the tracer lands.
+
+Link children with GitHub's native sub-issue relationship (body checklists and comments are not enough):
+
+```powershell
+$query = @'
+mutation($parent: ID!, $child: ID!) {
+  addSubIssue(input: { issueId: $parent, subIssueId: $child, replaceParent: true }) {
+    subIssue { number parent { number } }
+  }
+}
+'@
+$parentId = gh issue view <epic-number> --json id --jq .id
+$childId = gh issue view <child-number> --json id --jq .id
+gh api graphql -f query=$query -F parent=$parentId -F child=$childId
+```
 
-- `DebugLocal`: local containers/emulators (e.g., Azurite, Cosmos emulator, Service Bus emulator)
-- `DebugAzure`: runs locally but expects real Azure resources (Cosmos DB, Blob Storage, Service Bus, etc.)
+Each child normally branches from and merges to `main`, and must be safe on `main` by itself (inert until used is fine).
+Use a long-lived `epic/<number>-<slug>` integration branch only when Scott agrees that children cannot land
+independently; then the final epic-to-`main` PR is the release candidate.
 
-Where to look in the repo:
+## Branches and worktrees
 
-- `Grace.Aspire.AppHost/Properties/launchSettings.json`
-- `Grace.Aspire.AppHost/Program.Aspire.AppHost.cs`
+Assign the issue to yourself, then branch from current `origin/main`:
 
-Aspire:
+```powershell
+git fetch --prune origin
+git worktree add ../Grace-gh-184 -b agent/184-short-slug origin/main
+```
+
+Keep one writer per issue. Leave unrelated changes alone. Record unexpected dependencies on the issue.
+Sequence changes that touch the same F# compile list, `Startup.Server.fs`, or shared test helper.
 
-- <https://learn.microsoft.com/dotnet/aspire/>
+## Building in slices
+
+Check relevant behavior on the base. Record what already works, what fails and why, and what cannot run yet.
+Keep behavior that must survive a refactor in the acceptance checks. If the baseline contradicts the goal,
+resolve the discrepancy before changing the promise.
 
-## Configuration and secrets
+1. Start with the observable result through the real caller. Use an existing test if it catches the failure.
+   For a gap, write the failing test before the fix. Derive the expected result from the contract or a known example.
+1. Make the smallest complete change that passes. Refactor while the checks stay green.
+1. Format, run focused checks and `git diff --check`, review your diff, and commit.
 
-Grace supports multiple configuration sources (depending on your setup):
+## Verification
 
-- Environment variables
-- `.NET user-secrets` (recommended for local dev)
-- `appsettings*.json` (project-specific)
-- Aspire launch profiles (`DebugLocal` / `DebugAzure`)
-- Azure resource configuration (when using `DebugAzure`)
+Apply every relevant row to this PR's scope. Record the command, revision, and result. A skipped test or failed
+setup leaves the behavior unverified.
 
-### Using .NET user-secrets (recommended)
+| Change | Evidence |
+| --- | --- |
+| Markdown and agent guidance | `npx --yes markdownlint-cli2 <files>` and `git diff --check` |
+| Mechanical code changes (rename, move, formatting) | Build and existing tests |
+| Logic or contract types | Focused tests from the issue's examples and FsCheck properties where an invariant matters |
+| User-visible CLI, HTTP route, or SDK behavior | Tests plus a **demo** (below) |
+| Durable state, effect order, retries, restart | Start with the executable model. Force the costliest interruption or retry through a real caller, such as a sync pass or server route. Stop between durable steps, restart, and check the user-visible outcome. |
+| Authorization or hidden resources | A test that an unauthorized caller can't tell hidden from missing |
+| Scripts or workflows | Parse them, then a meaningful dry run |
+| Performance | Measured numbers before and after |
+| Windows-only behavior (Library sync, the Windows filesystem contract) | The `windows-cli` job in `Validate`, plus `pwsh ./scripts/validate-windows-hosted.ps1` on the PR head. A skipped test is not a pass. |
 
-The simplest developer setup is to store secrets in **user-secrets** for the `Grace.Server` project.
+**Test sensitivity.** For new or changed behavioral tests, show the intended assertion failing without the behavior
+and passing on the head. Use the base or temporarily remove the relevant logic in an isolated copy (red-on-revert).
+For a new API, a stub can let the test compile. Compilation errors don't count. A characterization test can pass
+before and after a refactor. Demonstrate that it catches a plausible break in the preserved behavior. Mechanical
+edits and Markdown changes need no new test.
 
-User-secrets documentation:
+**Demo.** Use the PR head. Run the real command or route. For an SDK change, use a CLI command that exercises it
+or a short `dotnet fsi` script. Include the command and trimmed, safe output. Omit tokens and private data.
 
-- <https://learn.microsoft.com/aspnet/core/security/app-secrets>
+For a separate local stack, run `& ./scripts/start-debuglocal.ps1 -Isolated` in PowerShell 7.7+ with the
+[test Service Bus setting](src/docs/ENVIRONMENT.md#azure-service-bus-for-local-aspire).
+Stop your stack with `& ./scripts/start-debuglocal.ps1 -Isolated -Stop`. If using the default stack, verify the
+server on port 5000 is running your revision. Leave other people's processes alone.
 
-Examples (run from the repo root):
+Use focused checks locally. Let GitHub `Validate` run the broader suite. `pwsh ./scripts/validate.ps1 -Fast` is an optional broad local
+check (no Aspire). `-Full` runs everything, including the Aspire integration tests; use it to reproduce or diagnose
+integration failures, or when CI is unavailable.
 
-- List secrets:
-  - `dotnet user-secrets list --project ./src/Grace.Server/Grace.Server.fsproj`
+When `Validate` fails, read the newest run for the current head and separate failures your change caused from unrelated
+ones before fixing anything. Before you re-run a failure your change didn't cause, record it: open an issue titled
+`Flaky: <test name>` with the run link and the failing output, or add the run to the issue that already exists.
 
-- Set a secret:
-  - `dotnet user-secrets set --project ./src/Grace.Server/Grace.Server.fsproj "grace__azurecosmosdb__connectionstring" "<value>"`
+On `main`, `Validate` runs hosted tests for one commit at a time, in the `main-hosted` slot. A manual run uses the
+workflow file from the branch you pick in **Use workflow from**, so start a hosted run by hand only on `main` or on a
+branch that already contains the current `.github/workflows/validate.yml`. An older branch runs its older workflow,
+which doesn't wait for that slot. A re-run reuses the original event's commit and ref, so it can't show that a later
+workflow change works. To see one take effect, use a new event: the next push to `main`, or a new manual run on `main`.
+To check what a run used:
 
-- Remove a secret:
-  - `dotnet user-secrets remove --project ./src/Grace.Server/Grace.Server.fsproj "grace__azurecosmosdb__connectionstring"`
+- Event, ref, and attempt: `gh run view <run-id> --json event,headBranch,headSha,attempt`. An `attempt` above 1 is a
+  re-run of the original event.
+- Workflow definition: the run page's **Workflow file** view shows the YAML that run used.
+- Tested commit: for a successful hosted run on `main`, the **Hosted validation report** job's pass line names the
+  commit hosted tests ran on, which matches `headSha`.
 
-Notes:
+## Pull requests
 
-- Keys frequently use `__` to map to hierarchical configuration. See:
-  <https://learn.microsoft.com/aspnet/core/fundamentals/configuration/>.
-- The Aspire AppHost can read the server user-secrets id and forward selected auth settings (see `Grace.Aspire.AppHost/AGENTS.md`).
+When focused checks pass on the complete slice, push it and open or update a ready-for-review PR using the
+[template](.github/PULL_REQUEST_TEMPLATE.md). Start independent review while CI runs. Update results as they arrive.
 
-## Environment variables
+- Use `Closes #123` only for a PR into `main` that completes the issue.
+- Use `Part of #123` for partial work or a PR into an epic branch. Identify the checks this PR covers and leave
+  the rest on the issue. A partial PR must work safely on its target branch.
 
-The canonical list of environment variables is defined in `Grace.Shared/Constants.Shared.fs` under `Constants.EnvironmentVariables`.
+## Review
 
-In general, values may come from:
+Give a fresh reviewer the issue, agreed scope, base, head, and diff. Use a different provider when possible,
+otherwise a different model. Give the reviewer a separate checkout at the PR head. Follow the
+[review rubric](.github/code_review_instructions.md) for one full review and focused checks of repairs.
 
-- your shell environment,
-- Aspire launch profile environment,
-- `.NET user-secrets` for `Grace.Server`,
-- or Azure resources (when using `DebugAzure`).
+Decide which findings to accept and record why. For each defect, identify the broken rule, check other callers
+that rely on it, and repair all affected paths in scope together. List the rule and callers in the PR. Track
+unrelated concerns separately. Bring product choices to Scott and continue work that doesn't depend on them.
 
-### Client variables
+Scott may request a **Shape Review** for persisted, wire, or public types. Explain the changed types and the states
+they allow in a short HTML report.
 
-- `GRACE_SERVER_URI`
-  - Grace server base URI.
-  - Must include port.
-  - Must not include a trailing slash.
-  - Example: `http://localhost:5000`
+## Merge and cleanup
 
-- `GRACE_TOKEN`
-  - Personal access token for non-interactive auth.
+Require a completed review, verified repairs, all evidence for this PR, and green `Validate` on the final head.
+Windows-only changes also require green `windows-hosted` on that head. Scott approves every merge for the exact
+head he reviewed. A new head needs his approval.
 
-- `GRACE_TOKEN_FILE`
-  - Overrides the local token file path.
+1. Confirm the target branch contains the change. Close the issue only after verifying all its checks on the
+   intended branch. Otherwise keep it open, update dependencies, and advance the next slice.
+1. Remove only the merged PR's branches and worktrees after checking for unpushed work, local changes, and other
+   users. Keep shared epic branches and checkouts needed for remaining work.
+1. Run `git fetch --prune` and fast-forward local `main` with `git pull --ff-only` when safe.
 
-### Telemetry
+## Escapes
 
-- `grace__applicationinsightsconnectionstring`
-  - Application Insights connection string.
-  - Source: user-secrets/env/Azure App Insights resource.
+When a bug reaches `main` or Scott catches one at approval, open an issue labeled `escape`. Identify the missed
+check. Add it to the verification table or rubric if it's missing. Add a behavioral test only for a coverage gap,
+before implementing the fix.
 
-### Azure Cosmos DB
+## Working with subagents
 
-- `grace__azurecosmosdb__connectionstring`
-  - Cosmos DB connection string.
-  - Source: user-secrets/env/Azure Cosmos DB.
+Subagents are optional for independent review and parallel read-only investigation. Give each a fresh context,
+the issue, exact revision, task, and expected result.
 
-- `grace__azurecosmosdb__endpoint`
-  - Cosmos DB endpoint for managed identity scenarios.
-  - Source: Azure Cosmos DB account endpoint.
+## Earlier docs
 
-- `grace__azurecosmosdb__database_name`
-  - Cosmos database name.
+Grace used to keep design notes, decision records, and feature write-ups under `docs/`. They restated the code and
+drifted from it, so they were removed. The `docs-archive-2026-11-27` tag keeps them:
 
-- `grace__azurecosmosdb__container_name`
-  - Cosmos container name.
-
-### Azure Storage (Blob)
-
-- `grace__azure_storage__connectionstring`
-  - Storage connection string.
-
-- `grace__azure_storage__account_name`
-  - Overrides storage account name (managed identity).
-
-- `grace__azure_storage__endpoint_suffix`
-  - Storage endpoint suffix (default: `core.windows.net`).
-
-- `grace__azure_storage__key`
-  - Storage account key.
-
-- `grace__azure_storage__directoryversion_container_name`
-  - Container name for DirectoryVersions.
-
-- `grace__azure_storage__diff_container_name`
-  - Container name for cached diffs.
-
-- `grace__azure_storage__zipfile_container_name`
-  - Container name for zip files.
-
-### Azure Service Bus
-
-- `grace__azure_service_bus__connectionstring`
-  - Service Bus connection string.
-
-- `grace__azure_service_bus__namespace`
-  - Fully qualified namespace (for example `sb://<name>.servicebus.windows.net`).
-
-- `grace__azure_service_bus__topic`
-  - Topic name for Grace events.
-
-- `grace__azure_service_bus__operational_facts_topic`
-  - Topic name for operational usage facts. This must differ from the Grace events topic.
-
-- `grace__azure_service_bus__operational_facts_processor_subscription`
-  - DebugAzure acknowledgement that the existing operational facts topic has the durable
-    `operational-facts-processor` subscription.
-
-- `grace__azure_service_bus__subscription`
-  - Subscription name for Grace events.
-
-### Pub/Sub provider selection
-
-- `grace__pubsub__system`
-  - Selects the pub-sub provider implementation.
-
-### Orleans
-
-- `grace__orleans__clusterid`
-  - Orleans cluster id.
-
-- `grace__orleans__serviceid`
-  - Orleans service id.
-
-Orleans:
-
-- <https://learn.microsoft.com/dotnet/orleans/>
-
-### Redis
-
-- `grace__redis__host`
-  - Redis host.
-
-- `grace__redis__port`
-  - Redis port.
-
-Redis:
-
-- <https://redis.io/docs/latest/>
-
-### Auth (OIDC)
-
-These are used for external auth providers such as Auth0 / OIDC.
-
-- `grace__auth__oidc__authority`
-- `grace__auth__oidc__audience`
-- `grace__auth__oidc__cli_client_id`
-- `grace__auth__oidc__cli_redirect_port`
-- `grace__auth__oidc__cli_scopes`
-- `grace__auth__oidc__m2m_client_id`
-- `grace__auth__oidc__m2m_client_secret`
-- `grace__auth__oidc__m2m_scopes`
-
-OpenID Connect:
-
-- <https://openid.net/developers/how-connect-works/>
-
-### Auth (deprecated Microsoft auth)
-
-These constants are marked deprecated in code:
-
-- `grace__auth__microsoft__client_id`
-- `grace__auth__microsoft__client_secret`
-- `grace__auth__microsoft__tenant_id`
-- `grace__auth__microsoft__authority`
-- `grace__auth__microsoft__api_scope`
-- `grace__auth__microsoft__cli_client_id`
-
-### PAT policy
-
-- `grace__auth__pat__default_lifetime_days`
-- `grace__auth__pat__max_lifetime_days`
-- `grace__auth__pat__allow_no_expiry`
-
-### Authorization bootstrap
-
-- `grace__authz__bootstrap__system_admin_users`
-  - Semicolon-delimited list of user principals to bootstrap as SystemAdmin.
-
-- `grace__authz__bootstrap__system_admin_groups`
-  - Semicolon-delimited list of group principals to bootstrap as SystemAdmin.
-
-### Reminders and metrics
-
-- `grace__reminder__batch__size`
-  - Batch size for reminder retrieval/publish.
-
-- `grace__metrics__allow_anonymous`
-  - Allows anonymous access to Prometheus scraping endpoint.
-
-Prometheus:
-
-- <https://prometheus.io/docs/introduction/overview/>
-
-### Other providers (placeholders / future)
-
-- `grace__aws_sqs__queue_url`
-- `grace__aws_sqs__region`
-- `grace__gcp__projectid`
-- `grace__gcp__topic`
-- `grace__gcp__subscription`
-
-### Debugging/logging
-
-- `grace__debug_environment`
-  - Debug environment flag.
-
-- `grace__log_directory`
-  - Directory for Grace Server log files.
-
-## Pull request checklist
-
-- [ ] Builds: `dotnet build ./src/Grace.slnx`
-- [ ] Tests: `dotnet test ./src/Grace.slnx`
-- [ ] Formatting: run `dotnet tool run fantomas --recurse .` from `./src`
-- [ ] Focused validation for the touched behavior is listed in the PR
-- [ ] Local review-only subagent loop completed with no remaining issues
-- [ ] Skipped validation is listed with a reason
-- [ ] Documentation updated (if behavior changed)
-- [ ] Docs impact, residual risk, and rollback or recovery notes are recorded when relevant
+```powershell
+git show "docs-archive-2026-11-27:docs/Libraries.md"
+```
