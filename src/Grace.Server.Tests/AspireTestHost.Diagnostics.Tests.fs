@@ -324,8 +324,8 @@ type IsolatedLaunchPlan =
 [<NonParallelizable>]
 type TestRunIsolationTests() =
 
-    /// The process-id space of the test host doing the cleanup, and the one a test host in WSL would have.
-    let localScope = "aaaaaaaa"
+    /// Model builds create real folders, even though they never start the emulators.
+    let localScope = AspireTestHost.TestRunResources.localProcessScope.Value
     let otherScope = "bbbbbbbb"
 
     /// Names a run's owner.
@@ -333,17 +333,16 @@ type TestRunIsolationTests() =
 
     /// Names what a run id says about its run.
     let identity owner startedAt : AspireTestHost.TestRunResources.RunIdentity = { Owner = owner; StartedAt = startedAt }
-    /// When cleanup runs, and when the recent runs started.
-    let now = DateTimeOffset(2026, 11, 28, 12, 0, 0, TimeSpan.Zero)
-    let recently = now.AddHours(-1.0)
+    let now = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+    let recently = now
 
     /// Builds a run id; `fill` picks the GUID, so each run's id differs.
     let runId scope processId (startedAt: DateTimeOffset) (fill: char) =
         AspireTestHost.TestRunResources.newRunId (owner scope processId) startedAt (Guid(String(fill, 32)))
 
-    let liveProcessId = 100
-    let liveRunId = runId localScope liveProcessId recently '1'
-    let exitedRunId = runId localScope 200 recently '2'
+    let liveProcessId = Environment.ProcessId
+    let liveRunId = AspireTestHost.TestRunResources.newRunId (owner localScope liveProcessId) recently (Guid.NewGuid())
+    let exitedRunId = AspireTestHost.TestRunResources.newRunId (owner localScope liveProcessId) recently (Guid.NewGuid())
     let olderFormatRunId = "33333333333333333333333333333333"
 
     /// A live run from another process-id space whose process id isn't in use in this one.
@@ -882,6 +881,12 @@ type TestRunIsolationTests() =
                 |> Seq.map (fun provider -> describeSettingValue (box provider))
             )
         | other -> string other
+
+    /// Delete only the unique model directories created by this fixture.
+    [<OneTimeTearDown>]
+    member _.CleanModelDirectories() =
+        removeRunFolders liveRunId
+        removeRunFolders exitedRunId
 
     /// A run's teardown removes its own emulators and leaves every other run's, and DebugLocal's, in place.
     [<Test>]
@@ -1827,7 +1832,10 @@ type TestRunIsolationTests() =
     [<Test>]
     member _.IsolatedStackGivesTheServiceBusKeyToGraceServerAlone() =
         task {
-            let runId = "wt-000000001258"
+            let runId =
+                "wt-"
+                + Guid.NewGuid().ToString("N").Substring(0, 12)
+
             let marker = Program.IsolatedRunArgumentPrefix + runId
 
             let isolatedLaunch =
@@ -1910,7 +1918,10 @@ type TestRunIsolationTests() =
     [<Test>]
     member _.IsolatedGraceServerSendsNothingToAzureMonitorWhateverItsConfigurationSays() =
         task {
-            let runId = "wt-000000001259"
+            let runId =
+                "wt-"
+                + Guid.NewGuid().ToString("N").Substring(0, 12)
+
             let marker = Program.IsolatedRunArgumentPrefix + runId
 
             let syntheticConnectionString = "InstrumentationKey=00000000-0000-0000-0000-000000001258;IngestionEndpoint=https://grace-1258-synthetic.invalid/"
@@ -2039,10 +2050,14 @@ type TestRunIsolationTests() =
     [<Test>]
     member _.AnIsolatedLaunchMustBeItsOwnRun() =
         task {
+            let runId =
+                "wt-"
+                + Guid.NewGuid().ToString("N").Substring(0, 12)
+
             let launch =
                 [
                     "GRACE_TESTING", "1"
-                    "GRACE_TEST_RUN_ID", "wt-000000001259"
+                    "GRACE_TEST_RUN_ID", runId
                     "GRACE_TEST_FIXED_PORTS", null
                     "ASPIRE_RESOURCE_MODE", "Local"
                 ]
@@ -2072,7 +2087,7 @@ type TestRunIsolationTests() =
                         Console.SetOut original
                 }
 
-            removeRunFolders "wt-000000001259"
+            removeRunFolders runId
             Assert.That(failure, Is.Not.EqualTo(None: string option))
             Assert.That(console.ToString(), Does.Contain "An isolated DebugLocal stack runs only")
         }
@@ -2085,7 +2100,9 @@ type TestRunIsolationTests() =
     [<Test>]
     member _.RunScopedServiceBusNeverFallsBackToTheDevelopersSettings() =
         task {
-            let runId = "wt-000000001258"
+            let runId =
+                "wt-"
+                + Guid.NewGuid().ToString("N").Substring(0, 12)
 
             let developerServiceBus =
                 [

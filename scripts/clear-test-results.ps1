@@ -18,6 +18,8 @@ $deleted = 0
 $deferred = 0
 $bytes = 0L
 $failures = 0
+$containers = $null
+$pendingRuns = [Collections.Generic.List[string]]::new()
 
 # Reject redirected ancestors and paths outside the selected, local result root.
 function Test-DirectGracePath([string]$Path) {
@@ -88,7 +90,26 @@ foreach ($name in $groups.Keys) {
             if ($size -lt 0) { $total = -1; break }
             $total += $size
         }
-        if ($total -lt 0) { $deferred++; continue }
+        if ($total -lt 0) {
+            if ($name -match "^\d+-$scope-" -and (Test-Path -LiteralPath (Join-Path $aspire "test-runs/$name/debuglocal-isolated.json"))) {
+                $pendingRuns.Add($name)
+            }
+            $deferred++
+            continue
+        }
+        # Never erase an emulator's backing directory after a forced exit. Report the exact run for recovery.
+        if ($name -match "^\d+-$scope-" -and (Test-Path -LiteralPath (Join-Path $aspire "test-runs/$name"))) {
+            if ($null -eq $containers) {
+                $inventory = @(docker ps -a --format '{{.Names}}' 2>$null)
+                if ($LASTEXITCODE -ne 0) { throw 'Cannot verify emulator ownership.' }
+                $containers = $inventory
+            }
+            if ($containers -cmatch "^(azurite|cosmosdb-emulator|redis|operations-sql)-$name$") {
+                $pendingRuns.Add($name)
+                $deferred++
+                continue
+            }
+        }
         foreach ($entry in $groups[$name]) {
             $root = if ($entry.PSIsContainer) { $entry.Parent.FullName } else { $entry.DirectoryName }
             $absolute = [IO.Path]::GetFullPath((Join-Path $root $name))
@@ -107,5 +128,5 @@ foreach ($name in $groups.Keys) {
         Write-Warning "Could not expire Grace result $name. Check ownership and open files."
     }
 }
-[pscustomobject]@{ Machine=$env:COMPUTERNAME; CheckedUtc=[DateTime]::UtcNow; Deleted=$deleted; Bytes=$bytes; Retained=$deferred; Errors=$failures }
+[pscustomobject]@{ Machine=$env:COMPUTERNAME; CheckedUtc=[DateTime]::UtcNow; Deleted=$deleted; Bytes=$bytes; Retained=$deferred; PendingRuns=$pendingRuns.ToArray(); Errors=$failures }
 if ($failures) { throw 'Some expired results could not be removed.' }

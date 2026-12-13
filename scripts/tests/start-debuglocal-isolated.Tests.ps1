@@ -708,6 +708,10 @@ $shortTimeout = Invoke-StartScript @('-St', '25', '-Stop')
 Assert-That '-St still names -StartupTimeoutSeconds beside -Stop' ($shortTimeout.ExitCode -ne 0 -and $shortTimeout.Output -match '-Stop applies only with -Isolated' -and $shortTimeout.Output -notmatch 'ambiguous') "output: $($shortTimeout.Output)"
 $withUri = Invoke-StartScript @('-Isolated', '-GraceServerUri', 'http://localhost:5000')
 Assert-That '-Isolated refuses a fixed server URI' ($withUri.ExitCode -ne 0 -and $withUri.Output -match "GraceServerUri doesn't apply with -Isolated")
+$invalidStop = Invoke-StartScript @('-Isolated','-Stop','-StopValidationRun','wt-000000001258')
+Assert-That 'a validation stop refuses developer stack ids' ($invalidStop.ExitCode -ne 0 -and $invalidStop.Output -match 'local validation run id')
+$activeStop = Invoke-StartScript @('-Isolated','-Stop','-StopValidationRun',(New-ValidationRunId))
+Assert-That 'a validation stop refuses a live launcher' ($activeStop.ExitCode -ne 0 -and $activeStop.Output -match 'launcher may still be running')
 $noKey = Invoke-StartScript @('-Isolated', '-NoBuild')
 Assert-That '-Isolated without the test namespace stops before starting anything' ($noKey.ExitCode -ne 0 -and $noKey.Output -match 'needs GRACE_TEST_SERVICEBUS_CONNECTION_STRING' -and $noKey.Output -notmatch 'Starting this worktree')
 $emulatorKey = Invoke-StartScript @('-Isolated', '-NoBuild') "$fakeConnection;UseDevelopmentEmulator=true"

@@ -19,6 +19,7 @@
   with `&` or `pwsh -File` starts no stack and leaves the calling session's location, modules and environment as they
   were.
   -Isolated -Validation starts a fresh stack, checks its endpoint and authentication, then stops its own resources.
+  After interruption, use -Isolated -Stop -StopValidationRun <run-id> to finish that run's cleanup.
   Use pwsh -File for validation. It issues no PAT and keeps per-run diagnostics for scheduled cleanup.
   -Isolated -Stop stops that stack and keeps its data, and still works on PowerShell 7.6. The AppHost runs without a
   window, so this is how to stop the stack.
@@ -28,6 +29,7 @@
 param(
   [switch] $Isolated,
   [switch] $Validation,
+  [string] $StopValidationRun,
   [switch] $Stop,
   [string] $LaunchProfile = "DebugLocal",
   [string] $ProjectPath = "src/Grace.Aspire.AppHost/Grace.Aspire.AppHost.csproj",
@@ -708,13 +710,24 @@ if ($Isolated -and $SkipAuthProbe) {
 }
 
 if ($Validation -and (!$Isolated -or $Stop)) { throw 'Validation requires -Isolated without -Stop.' }
+if ($PSBoundParameters.ContainsKey('StopValidationRun')) {
+  $scope = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes("windows/$([Environment]::MachineName)"))).Substring(0,8).ToLowerInvariant()
+  if (!$Isolated -or !$Stop -or $StopValidationRun -cnotmatch "^([1-9]\d{0,9})-$scope-[a-f0-9]{8}-[a-f0-9]{12}$") {
+    throw 'Use -Isolated -Stop with a local validation run id.'
+  }
+  try {
+    $owner = [Diagnostics.Process]::GetProcessById([int]$Matches[1])
+    $owner.Dispose()
+    throw 'The validation launcher may still be running.'
+  } catch [ArgumentException] { }
+}
 $logRoot = Join-Path $repoRoot ".grace/logs"
 if (!$Validation) { New-Item -ItemType Directory -Path $logRoot -Force | Out-Null }
 
 if ($Isolated) {
   Import-Module (Join-Path $scriptDir "DebugLocalIsolation.psm1") -Force
   $validationRunId = if ($Validation) { New-ValidationRunId }
-  $isolatedRunId = if ($Validation) { $validationRunId } else { Get-IsolatedRunId -RepoRoot $repoRoot }
+  $isolatedRunId = if ($Validation) { $validationRunId } elseif ($StopValidationRun) { $StopValidationRun } else { Get-IsolatedRunId -RepoRoot $repoRoot }
   $isolatedPaths = Get-IsolatedRunPaths -RunId $isolatedRunId
   if ($Validation) {
     $logRoot = $isolatedPaths.LogDirectory
@@ -737,6 +750,10 @@ if ($Isolated) {
     param([string] $Reason)
     Write-Step "Stopping isolated DebugLocal stack $isolatedRunId ($Reason)." "Yellow"
     $currentState = Read-IsolatedLauncherState -Path $isolatedPaths.LauncherState
+    if ($StopValidationRun -and ($null -eq $currentState -or $currentState.RunId -cne $StopValidationRun -or
+        $currentState.RepoRoot -ne $repoRoot -or $currentState.Validation -ne $true)) {
+      throw 'Missing matching validation record for this checkout.'
+    }
     $result = Stop-IsolatedDebugLocal -RunId $isolatedRunId -State $currentState -DeleteTopic $deleteTopic -ExitWaitSeconds ([Math]::Max($CleanupWaitSeconds, 1) * 6)
     foreach ($action in $result.Actions) { Write-Detail $action ($(if ($action -like 'could not*' -or $action -like 'left*') { "Red" } else { "DarkGray" })) }
     if ($result.Actions.Count -eq 0) { Write-Detail "Nothing of run $isolatedRunId was running." }
@@ -777,6 +794,7 @@ if ($Isolated) {
   $isolatedStdoutLog = Join-Path $logRoot "start-debuglocal-$isolatedRunId-$isolatedRunStamp.stdout.log"
   $isolatedStderrLog = Join-Path $logRoot "start-debuglocal-$isolatedRunId-$isolatedRunStamp.stderr.log"
   $isolatedNeedsCleanup = $false
+  $isolatedError = $null
   # This launch's job, once it starts an AppHost; the reuse path has none and trusts the record.
   $runJob = $null
   $isolatedLock = Enter-IsolatedRunLock -Paths $isolatedPaths
@@ -915,6 +933,7 @@ if ($Isolated) {
       # Record the topic before creating it, so a stop deletes it even if this launch fails partway.
       $launchedAtUtc = (Get-Date).ToUniversalTime()
       $newState = [pscustomobject]@{
+        Validation          = [bool]$Validation
         RunId               = $isolatedRunId
         RepoRoot            = $repoRoot
         StartedAtUtc        = $launchedAtUtc.ToString("o")
@@ -1058,8 +1077,13 @@ if ($Isolated) {
   } finally {
     try {
       if ($Validation -and $isolatedNeedsCleanup) {
-        if (!(& $stopIsolatedStack "validation ended")) { throw 'Validation cleanup is incomplete.' }
-        Write-Step "Validation resources stopped."
+        try {
+          if (!(& $stopIsolatedStack "validation ended")) { throw 'Validation cleanup is incomplete.' }
+          Write-Step "Validation resources stopped."
+        } catch {
+          if ($null -eq $isolatedError) { throw }
+          Write-Warning "Cleanup also failed for validation run $isolatedRunId. Retry its stop."
+        }
       }
     } finally {
       if ($null -ne $runJob) { $runJob.Dispose() }
