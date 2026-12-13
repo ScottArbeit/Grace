@@ -138,6 +138,11 @@ jobs:
       GraceBuildNumber: ${{ github.run_number }}
       GraceSourceRevisionId: ${{ github.sha }}
       RUN_HOSTED_TESTS: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+      GRACE_EXPORT_READER_BASELINE: &reader-enabled >-
+        ${{ github.repository == 'ScottArbeit/Grace' &&
+        (github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+        (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
     steps:
       - uses: actions/checkout@v6
       - &setup-dotnet
@@ -217,12 +222,22 @@ jobs:
 
           exit "${pull_failed}"
       - name: Test every solution project through the shared Full profile
+        id: tests
         if: env.RUN_HOSTED_TESTS == 'true'
         env:
           GRACE_TEST_SERVER_CLEANUP: "0"
           GRACE_TEST_SERVICEBUS_CONNECTION_STRING: ${{ secrets.GRACE_TEST_SERVICEBUS_CONNECTION_STRING }}
           GRACE_TEST_RESULTS_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: pwsh ./scripts/validate.ps1 -Full -SkipFormat -SkipBuild -Configuration Release -ReportHostedTestNames
+      - &upload-reader
+        name: Keep the public reader baseline for one day
+        if: env.GRACE_EXPORT_READER_BASELINE == 'true' && steps.tests.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: visibility-reader-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/visibility-reader.json
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Test every non-hosted project on fork pull requests
         if: env.RUN_HOSTED_TESTS != 'true'
@@ -360,6 +375,7 @@ jobs:
       GraceBuildNumber: ${{ github.run_number }}
       GraceSourceRevisionId: ${{ github.sha }}
       RUN_HOSTED_TESTS: "true"
+      GRACE_EXPORT_READER_BASELINE: *reader-enabled
     outputs:
       tested: ${{ steps.tests.outcome }}
     steps:
@@ -382,6 +398,7 @@ jobs:
           GRACE_TEST_SERVER_CLEANUP: "0"
           GRACE_TEST_SERVICEBUS_CONNECTION_STRING: ${{ secrets.GRACE_TEST_SERVICEBUS_CONNECTION_STRING }}
         run: pwsh ./scripts/validate.ps1 -Full -SkipFormat -SkipBuild -Configuration Release
+      - *upload-reader
 
   # Main only: the verdict for this commit. It succeeds only when hosted tests ran on this exact commit and passed. It
   # fails when the Hosted slot failed, which can happen before the tests start (a build failure, for example). It is

@@ -353,7 +353,8 @@ function Invoke-FullSolutionTests([string]$Configuration) {
     $runName = "{0:yyyyMMdd-HHmmss}-{1}" -f (Get-Date), [guid]::NewGuid().ToString("N").Substring(0, 8)
     $resultsDirectory = Join-Path (Get-Location).Path (Join-Path "TestResults/validate-full" $runName)
     $hangArguments = Get-FullTestHangArguments $resultsDirectory
-    if ($ReportHostedTestNames) { $hangArguments += @("--logger", "trx") }
+    $exportReader = $env:GRACE_EXPORT_READER_BASELINE -ceq "true"
+    if ($ReportHostedTestNames -or $exportReader) { $hangArguments += @("--logger", "trx") }
 
     Write-Host ("Running: dotnet test `"src/Grace.slnx`" -c {0} --no-build --no-restore {1}" -f $Configuration, ($hangArguments -join " "))
     # The exit code is read here, never through an exception, whatever the caller's preference.
@@ -380,6 +381,13 @@ function Invoke-FullSolutionTests([string]$Configuration) {
         throw "Grace solution tests failed with exit code $testExitCode."
     }
 
+    if ($exportReader) {
+        try {
+            & (Join-Path $PSScriptRoot "export-visibility-reader.ps1") -ResultsDirectory $resultsDirectory
+        } catch {
+            throw "Could not verify the public reader baseline for this test run."
+        }
+    }
     Remove-EmptyTestResultsDirectory $resultsDirectory
 }
 
