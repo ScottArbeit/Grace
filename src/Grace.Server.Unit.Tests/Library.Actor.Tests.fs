@@ -321,7 +321,7 @@ type LibraryActorTests() =
         { manifest with ManifestAddress = ContentAddress.computeManifestAddressForManifest manifest }
 
     /// `operationId`'s upload, prepared at `timestamp` and finished at `completedAt`, so its window ends
-    /// `LibraryTransfer.preparedContentWindow` after `completedAt`.
+    /// one hour after `completedAt`.
     let preparedUpload completedAt =
         let manifest = preparedManifest ()
 
@@ -2815,14 +2815,14 @@ type LibraryActorTests() =
                 Assert.That(retryHasMore, Is.False))
         )
 
-    /// #1145: finished content stays consumable until `LibraryTransfer.preparedContentWindow` after its upload finished,
+    /// #1145: finished content stays consumable until one hour after its upload finished,
     /// and not at that instant.
     [<Test>]
-    member _.PreparedUploadExpiresFifteenMinutesAfterItFinishes() =
+    member _.PreparedUploadExpiresOneHourAfterItFinishes() =
         let completedAt = timestamp + Duration.FromMinutes 3L
         let upload = preparedUpload completedAt
-        let deadline = completedAt + Duration.FromMinutes 15L
-        Assert.That(LibraryTransfer.preparedContentWindow, Is.EqualTo(Duration.FromMinutes 15L))
+        let deadline = completedAt + Duration.FromHours 1.0
+
 
         let before = LibraryTransfer.validatePreparedUpload (deadline - Duration.FromTicks(1L)) repositoryId operationId "user:test" upload
 
@@ -2838,7 +2838,7 @@ type LibraryActorTests() =
 
                 match atBoundary with
                 | Error reason -> Assert.That(reason, Is.EqualTo(RejectionReason.PreparedContentExpired))
-                | Ok _ -> Assert.Fail("Expected the preparation to expire 15 minutes after its upload finished."))
+                | Ok _ -> Assert.Fail("Expected the preparation to expire one hour after its upload finished."))
         )
 
     /// #1145 "Long upload": an upload that finishes 40 minutes after it was prepared, and is submitted 5 minutes after it
@@ -2853,15 +2853,15 @@ type LibraryActorTests() =
         | Ok (_, manifest) -> Assert.That(manifest, Is.EqualTo(upload.FinalizedManifest.Value))
         | Error reason -> Assert.Fail($"Expected a long upload submitted 5 minutes after it finished to validate, got {reason}.")
 
-    /// #1145 "Long upload": the same upload submitted 16 minutes after it finishes is preparedContentExpired.
+    /// #1145 "Long upload": the same upload submitted 61 minutes after it finishes is preparedContentExpired.
     [<Test>]
-    member _.ALongUploadSubmittedSixteenMinutesAfterItFinishesIsPreparedContentExpired() =
+    member _.ALongUploadSubmittedSixtyOneMinutesAfterItFinishesIsPreparedContentExpired() =
         let completedAt = timestamp + Duration.FromMinutes 40L
         let upload = preparedUpload completedAt
 
-        match LibraryTransfer.validatePreparedUpload (completedAt + Duration.FromMinutes 16L) repositoryId operationId "user:test" upload with
+        match LibraryTransfer.validatePreparedUpload (completedAt + Duration.FromMinutes 61L) repositoryId operationId "user:test" upload with
         | Error reason -> Assert.That(reason, Is.EqualTo RejectionReason.PreparedContentExpired)
-        | Ok _ -> Assert.Fail("Expected an upload submitted 16 minutes after it finished to be expired.")
+        | Ok _ -> Assert.Fail("Expected an upload submitted 61 minutes after it finished to be expired.")
 
     /// A finished upload session always carries CompletedAt, so one without it is a broken invariant, not an expiry.
     [<Test>]
@@ -2908,7 +2908,7 @@ type LibraryActorTests() =
     [<Test>]
     member _.PreparedUploadExpiryIsObservedAfterAwaitedRead() =
         task {
-            let upload = preparedUpload (timestamp - Duration.FromMinutes 15L)
+            let upload = preparedUpload (timestamp - Duration.FromHours 1.0)
             let readStarted = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
             let releaseRead = TaskCompletionSource<UploadSessionDto>(TaskCreationOptions.RunContinuationsAsynchronously)
             let mutable currentInstant = timestamp - Duration.FromTicks(1L)
@@ -4159,11 +4159,11 @@ type LibraryActorTests() =
             return receiptOf submitted, storage, fileId, operation
         }
 
-    /// #1145 "Long upload" review: a submit 16 minutes after its upload finished is rejected with preparedContentExpired
+    /// #1145 "Long upload" review: a submit 61 minutes after its upload finished is rejected with preparedContentExpired
     /// by the window alone, and keeps that receipt; the file is unchanged. With the window check removed, it's accepted.
     member private this.WindowPassedIsRejected() =
         task {
-            let! receipt, storage, fileId, operation = this.SubmitThroughTheWindow (Duration.FromMinutes 1L) (Duration.FromMinutes 16L) "corr-window-passed"
+            let! receipt, storage, fileId, operation = this.SubmitThroughTheWindow (Duration.FromMinutes 1L) (Duration.FromMinutes 61L) "corr-window-passed"
 
             Assert.Multiple(
                 Action (fun () ->
@@ -4174,12 +4174,12 @@ type LibraryActorTests() =
             )
         }
 
-    /// #1145 "Long upload": an upload that finished 40 minutes after it was prepared, submitted through the real actor 5
-    /// minutes after it finished, is accepted and changes the file. With the window counted from preparation (45 minutes
+    /// #1145 "Long upload": an upload that finished 40 minutes after it was prepared, submitted through the real actor 30
+    /// minutes after it finished, is accepted and changes the file. With the window counted from preparation (70 minutes
     /// ago), the same edit is preparedContentExpired.
     member private this.LongUploadIsAccepted() =
         task {
-            let! receipt, storage, fileId, operation = this.SubmitThroughTheWindow (Duration.FromMinutes 40L) (Duration.FromMinutes 5L) "corr-long-upload"
+            let! receipt, storage, fileId, operation = this.SubmitThroughTheWindow (Duration.FromMinutes 40L) (Duration.FromMinutes 30L) "corr-long-upload"
 
             Assert.Multiple(
                 Action (fun () ->
@@ -4283,7 +4283,7 @@ type LibraryActorTests() =
 
             let finished =
                 SystemClock.Instance.GetCurrentInstant()
-                - Duration.FromMinutes 16L
+                - Duration.FromMinutes 61L
 
             this.PrepareAgain (operationUpload operation finished) operation (Error RejectionReason.PreparedContentExpired) :> Task
         | "prepare-within-window" ->
@@ -4293,7 +4293,7 @@ type LibraryActorTests() =
                 operationUpload
                     operation
                     (SystemClock.Instance.GetCurrentInstant()
-                     - Duration.FromMinutes 5L)
+                     - Duration.FromMinutes 16L)
 
             this.PrepareAgain upload operation (Ok upload) :> Task
         | other -> invalidArg (nameof scenario) $"No #1144 story is named {other}."
@@ -4362,15 +4362,15 @@ type LibraryActorTests() =
     [<TestCase("live-folder-same-length"); TestCase("live-folder-too-long")>]
     member _.AnEditIntoAnotherCopysFolderChecksThePathByThatFoldersName(scenario: string) = folderRestoreInChild scenario
 
-    /// #1145 "Long upload": a submit 16 minutes after its upload finished is rejected as expired by the window alone,
+    /// #1145 "Long upload": a submit 61 minutes after its upload finished is rejected as expired by the window alone,
     /// while the session is still RetentionPending with its binding and manifest.
     [<Test>]
-    member _.ASubmitSixteenMinutesAfterItsUploadFinishedIsExpiredByTheWindowAlone() = folderRestoreInChild "window-passed"
+    member _.ASubmitSixtyOneMinutesAfterItsUploadFinishedIsExpiredByTheWindowAlone() = folderRestoreInChild "window-passed"
 
-    /// #1145 "Long upload": an upload that finished 40 minutes after it was prepared, submitted 5 minutes after it
+    /// #1145 "Long upload": an upload that finished 40 minutes after it was prepared, submitted 30 minutes after it
     /// finished, is accepted through the actor. Counted from preparation, it was expired.
     [<Test>]
-    member _.ALongUploadSubmittedFiveMinutesAfterItFinishesIsAcceptedThroughTheActor() = folderRestoreInChild "long-upload-accepted"
+    member _.ALongUploadSubmittedThirtyMinutesAfterItFinishesIsAcceptedThroughTheActor() = folderRestoreInChild "long-upload-accepted"
 
     /// #1145 "Cleaned-up session": a submit after cleanup deleted its upload session is a permanent preparedContentExpired
     /// receipt, not an exception.

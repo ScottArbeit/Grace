@@ -29,8 +29,8 @@ module LibraryTransfer =
     let counterOperationId operationId contentVersionId = $"library:{operationId:N}:content:{contentVersionId:N}"
 
     /// How long finished Library content stays consumable: counted from when its upload finished
-    /// (UploadSessionDto.CompletedAt), not from when it was prepared, so an upload of any length can submit (#1145).
-    let preparedContentWindow = Duration.FromMinutes 15L
+    /// (UploadSessionDto.CompletedAt), not from when it was prepared, because first finalization is progress (#1276).
+    let preparedContentWindow = Grace.Actors.Constants.UploadSessionInactivityWindow
 
     /// Names the test-only setting that makes one finished upload in each named repository in this server process see
     /// its window as passed, so a hosted test can expire an upload without waiting (#1145). Its value is a ';'-separated

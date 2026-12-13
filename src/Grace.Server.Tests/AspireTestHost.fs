@@ -87,7 +87,7 @@ module AspireTestHost =
     let lostStorageAcknowledgementRepositoryId = Guid.Parse("0e6c2b7a-4f1d-4c39-8a5e-2d7b9f3c1a84")
 
     /// The one repository where the hosted server finds the first finished Library upload it checks past its window, so
-    /// a test can prove an expired save is prepared again and syncs without waiting 15 minutes (#1145).
+    /// a test can prove an expired save is prepared again and syncs without waiting an hour (#1276).
     let libraryUploadExpiredRepositoryId = Guid.Parse("7d3a9e21-5c4b-4f86-b0d2-9e1f6a3c8b57")
 
     /// The one repository where the hosted server finds the second finished Library upload it checks past its window, so

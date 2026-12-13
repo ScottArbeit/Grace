@@ -95,16 +95,22 @@ type DedupeIndexCluster(storagePoolId: StoragePoolId) =
         with
         | :? TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException
 
-    let reminder =
-        ActorTestHarness.dispatchProxy<IGatedReminderActor> (fun methodInfo _ ->
+    let reminders = Dictionary<string, Grace.Types.Reminder.ReminderDto>()
+
+    let reminder key =
+        ActorTestHarness.dispatchProxy<IGatedReminderActor> (fun methodInfo arguments ->
             match methodInfo.Name with
             | "get_GrainContext" ->
                 ActorTestHarness.dispatchProxy<IGrainContext> (fun methodInfo _ ->
                     match methodInfo.Name with
-                    | "get_GrainId" -> box (GrainId.Create("reminder", "dedupe-index-cluster"))
+                    | "get_GrainId" -> box (GrainId.Create("reminder", key))
                     | name -> failwith $"Unexpected reminder context call {name}.")
                 |> box
-            | "Create" -> box Task.CompletedTask
+            | "Get" -> box (Task.FromResult(reminders.GetValueOrDefault(key, Grace.Types.Reminder.ReminderDto.Default)))
+            | "Create" ->
+                count "Reminder.Create"
+                reminders[key] <- unbox arguments[0]
+                box Task.CompletedTask
             | name -> failwith $"Unexpected reminder call {name}.")
 
     /// Counts one storage point read of a record of `kind`: an activation's read, or a `ReadStateAsync` reload.
@@ -399,12 +405,15 @@ type DedupeIndexCluster(storagePoolId: StoragePoolId) =
                     postingGrains[key] <- grain :> IDedupeTokenPostingActor
                     box (this.CountedProxy<IDedupeTokenPostingActor> "Posting" (Some(Posting, key)) (fun () -> box postingGrains[key]))
                 elif grainInterface = typeof<IReminderActor> then
-                    box reminder
+                    box (reminder key)
                 else
                     failwith $"Unexpected grain {grainInterface.Name}."
 
             proxies[(grainInterface, key)] <- proxy
             proxy
+
+    /// Expiry tests expect one stored Reminder throughout the session.
+    member _.PendingReminder = Seq.exactlyOne reminders.Values
 
     /// Runs `body` with this cluster as the process-wide actor context.
     member this.Run(body: unit -> Task) =
@@ -750,9 +759,12 @@ type DedupeIndexActorTests() =
 
         /// Interrupt only the expected merge. A premature release must reach storage and fail the hold assertion.
         let interruptMerge message (pending: List<ContentBlockMetadataEvent>) =
-            match pending[pending.Count - 1].Event with
-            | ContentBlockMetadataEventType.PhysicalRangesMerged (id, _) when id = mergeId -> raise (InvalidOperationException message)
-            | _ -> ()
+            if
+                pending.Exists (fun entry ->
+                    match entry.Event with
+                    | ContentBlockMetadataEventType.PhysicalRangesMerged (id, _) -> id = mergeId
+                    | _ -> false) then
+                raise (InvalidOperationException message)
 
         /// Read the committed events, never the activation's working copy.
         let events (doc: StoredGrainDocument<List<ContentBlockMetadataEvent>>) =
@@ -808,7 +820,7 @@ type DedupeIndexActorTests() =
                     }
 
                 Assert.That(stored.Document.Value, Is.EqualTo(saved))
-                Assert.That((block included).UploadHolds.Contains owner, Is.True, "A must remain held across the interrupted merge")
+                Assert.That((block included).UploadHolds.Contains owner, Is.EqualTo(not loseMergeReply), "A stays held exactly until its metadata commits")
                 Assert.That((block included).Metadata.IsSome, Is.EqualTo(loseMergeReply))
                 Assert.That((block excluded).RetiredUploadHolds.Contains owner, Is.True, "X can retire while A is pending")
                 Assert.That((block excluded).UploadHolds, Is.Empty)
@@ -818,7 +830,13 @@ type DedupeIndexActorTests() =
 
                 included.BeforeCommit <- ignore
                 included.AfterCommit <- ignore
-                let mergesBefore = cluster.Calls "Metadata.MergePhysicalRanges"
+
+                /// Count attempts independently of whether this address carries an upload intent.
+                let mergeCalls () =
+                    cluster.Calls "Metadata.MergePhysicalRanges"
+                    + cluster.Calls "Metadata.MergeAndReleaseUploadHold"
+
+                let mergesBefore = mergeCalls ()
                 let hintsBefore = cluster.Calls "BlockWindows.MetadataChanged"
                 let registrationsBefore = cluster.Calls "Manifest.Register"
 
@@ -841,16 +859,12 @@ type DedupeIndexActorTests() =
                         |> Seq.toList
 
                     Assert.That(merges, Is.EqualTo([ mergeId ]))
-                    Assert.That(included.Writes, Is.EqualTo(3), "Acquire, merge and release once each")
+                    Assert.That(included.Writes, Is.EqualTo(2), "Acquire, then merge and release together")
                     Assert.That(excluded.Writes, Is.EqualTo(2))
                     Assert.That(stored.Writes, Is.EqualTo(sessionWrites))
                     Assert.That(stored.Document.Value, Is.EqualTo(saved))
 
-                Assert.That(
-                    cluster.Calls "Metadata.MergePhysicalRanges"
-                    - mergesBefore,
-                    Is.EqualTo(if loseMergeReply then 0 else 1)
-                )
+                Assert.That(mergeCalls () - mergesBefore, Is.EqualTo(if loseMergeReply then 0 else 1))
 
                 Assert.That(
                     cluster.Calls "BlockWindows.MetadataChanged"
@@ -863,6 +877,56 @@ type DedupeIndexActorTests() =
                     - registrationsBefore,
                     Is.Zero
                 )
+            })
+
+    /// Losing the first merge reply leaves one block retired and the next held. Either recovery path finishes both.
+    [<TestCase(false); TestCase(true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.PartialCompletionAfterLostReply(replay: bool) =
+        let cluster = DedupeIndexCluster(storagePoolId)
+        let stored = sessionDocument ()
+        let file = distinctFile "partial" 2
+
+        let blocks =
+            file.Blocks
+            |> Array.map (fun b -> cluster.BlockDocument b.Address)
+
+        /// Read retirement from the stored document after losing the reply.
+        let retired (doc: StoredGrainDocument<List<ContentBlockMetadataEvent>>) =
+            ActorTestHarness.fromCosmosGrainDocument<List<ContentBlockMetadataEvent>> (unbox<string> doc.Document.Value)
+            |> Seq.fold (fun dto e -> ContentBlockMetadataDto.UpdateDto e dto) ContentBlockMetadataDto.Empty
+            |> fun dto -> dto.RetiredUploadHolds.Contains(repositoryId, file.SessionId)
+
+        cluster.Run (fun () ->
+            task {
+                let! actor = uploadInto cluster repositoryId authorizedScope file stored file false
+
+                for block in blocks do
+                    block.AfterCommit <- fun _ -> failwith "lost first merge reply"
+
+                let! failure = tryHandle actor (finalizeCommand file) "interrupt"
+                Assert.That(failure, Is.EqualTo(Some "lost first merge reply"))
+                Assert.That(blocks |> Array.filter retired, Has.Length.EqualTo 1)
+
+                for block in blocks do
+                    block.AfterCommit <- ignore
+
+                cluster.RestartBlocks()
+                let! restarted = cluster.ActivateSession file.SessionId stored
+
+                if replay then
+                    let! _ = handle restarted (finalizeCommand file) "replay"
+                    ()
+                else
+                    let! result =
+                        (restarted :?> Grace.Actors.UploadSession.UploadSessionActor)
+                            .RecoverFinalizedUploadHolds(metadata "cleanup")
+
+                    Assert.That(Result.isOk result, Is.True)
+
+                for block in blocks do
+                    Assert.That(retired block, Is.True)
+                    Assert.That(block.Writes, Is.EqualTo 2)
             })
 
     /// Finalize writes the manifest record before it returns and nothing else in the index; the scoped lookup works at
@@ -1665,6 +1729,8 @@ type DedupeIndexActorTests() =
                                     "GetEvents"
                                     "GetRangePresence"
                                     "MergePhysicalRanges"
+                                    "MergeAndReleaseUploadHold"
+                                    "ReleaseCompletedUploadHold"
                                 |]
                                 |> Array.map (fun name -> name, cluster.Calls $"Metadata.{name}")
 
@@ -1674,6 +1740,20 @@ type DedupeIndexActorTests() =
                             let finalizeMetadata =
                                 Array.map2 (fun (name, after) (_, before) -> name, after - before) (metadataCalls ()) metadataBefore
                                 |> Map.ofArray
+
+                            let blockWrites =
+                                file.Blocks
+                                |> Array.sumBy (fun block -> (cluster.BlockDocument block.Address).Writes)
+
+                            let reminders = cluster.Calls "Reminder.Create"
+
+                            TestContext.Progress.WriteLine(
+                                $"Upload {blockCount} blocks: {blockWrites} metadata writes and {reminders} Reminder writes through completion"
+                            )
+
+                            Assert.That(blockWrites, Is.EqualTo(2 * blockCount), "Each block needs one acquisition and one combined merge and release")
+                            Assert.That(reminders, Is.EqualTo 2, "Only Start and retention schedule a Reminder")
+                            Assert.That(finalizeMetadata["ReleaseCompletedUploadHold"], Is.Zero, "Successful merges require no extra grain round trip")
 
                             let finalizeWrites = writes ()
                             let finalizeReads = reads ()
@@ -1744,7 +1824,13 @@ type DedupeIndexActorTests() =
                             // Finalize's authoritative ContentBlockMetadata work, unchanged by the keyed index: two Get calls
                             // and one merge per new block, and no other metadata read.
                             Assert.That(finalizeMetadata["Get"], Is.EqualTo(2 * blockCount), "ContentBlockMetadata.Get calls per Finalize")
-                            Assert.That(finalizeMetadata["MergePhysicalRanges"], Is.EqualTo blockCount, "ContentBlockMetadata merges per Finalize")
+
+                            Assert.That(
+                                finalizeMetadata["MergePhysicalRanges"]
+                                + finalizeMetadata["MergeAndReleaseUploadHold"],
+                                Is.EqualTo blockCount,
+                                "ContentBlockMetadata merges per Finalize"
+                            )
 
                             Assert.That(
                                 finalizeMetadata["Exists"]

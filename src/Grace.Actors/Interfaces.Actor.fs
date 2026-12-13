@@ -641,6 +641,15 @@ module Interfaces =
         abstract member MergePhysicalRanges:
             merge: MergeContentBlockPhysicalRanges -> eventMetadata: EventMetadata -> Task<GraceResult<ContentBlockMetadataDecision>>
 
+        /// Commit a finalized block's ranges and retire the matching upload intent in the same state write.
+        abstract member MergeAndReleaseUploadHold:
+            merge: MergeContentBlockPhysicalRanges ->
+            repositoryId: RepositoryId ->
+            uploadSessionId: UploadSessionId ->
+            finalizeOperationId: UploadSessionOperationId ->
+            eventMetadata: EventMetadata ->
+                Task<GraceResult<ContentBlockMetadataDecision>>
+
         /// Applies one deterministic manifest-retention delta without serializing a new command union case across Orleans.
         abstract member AdjustActiveManifestCount:
             adjust: AdjustContentBlockActiveManifestCount -> eventMetadata: EventMetadata -> Task<GraceResult<ContentBlockMetadataDecision>>

@@ -587,6 +587,97 @@ module Services =
             | Ok containerClient -> return Ok(containerClient.GetBlockBlobClient placement.ObjectKey)
         }
 
+    /// Implements content block payload validation error for staged and existing content blocks.
+    let private contentBlockPayloadValidationError contentBlockAddress error correlationId =
+        GraceError.Create $"ContentBlock payload for {contentBlockAddress} is invalid: {error}." correlationId
+
+    /// Implements decode content block payload for staged and existing content blocks.
+    let decodeContentBlockPayload contentBlockAddress (payload: byte array) correlationId =
+        match ContentBlockFormat.decode payload with
+        | Error error -> Error(contentBlockPayloadValidationError contentBlockAddress error correlationId)
+        | Ok decodedBlock ->
+            match ContentBlockFormat.validateAddress contentBlockAddress decodedBlock with
+            | Error error -> Error(contentBlockPayloadValidationError contentBlockAddress error correlationId)
+            | Ok () -> Ok decodedBlock
+
+    /// Implements content block payloads are equivalent for staged and existing content blocks.
+    let private contentBlockPayloadsAreEquivalent (expected: ContentBlockFormat.DecodedContentBlock) (actual: ContentBlockFormat.DecodedContentBlock) =
+        expected.Address = actual.Address
+        && expected.Payload.SequenceEqual(actual.Payload)
+        && expected.Chunks.Length = actual.Chunks.Length
+        && Array.forall2
+            (fun (expectedChunk: ContentBlockFormat.ContentBlockChunk) (actualChunk: ContentBlockFormat.ContentBlockChunk) ->
+                expectedChunk.LogicalOffset = actualChunk.LogicalOffset
+                && expectedChunk.PhysicalOffset = actualChunk.PhysicalOffset
+                && expectedChunk.Length = actualChunk.Length
+                && expectedChunk.Address = actualChunk.Address
+                && expectedChunk.Bytes.SequenceEqual(actualChunk.Bytes))
+            expected.Chunks
+            actual.Chunks
+
+    /// Read the bytes and version together for staging and conditional creation conflicts.
+    let readContentBlockPayloadFromPlacement (placement: Grace.Types.ContentBlockMetadata.ContentBlockStoragePlacement) correlationId =
+        task {
+            try
+                match! getAzureContentBlockClientForPlacement placement correlationId with
+                | Error error -> return Error error
+                | Ok blobClient ->
+                    let! downloadResult = blobClient.DownloadContentAsync()
+                    return Ok(downloadResult.Value.Content.ToArray(), Some(downloadResult.Value.Details.ETag.ToString()))
+            with
+            | :? RequestFailedException as ex ->
+                return Error(GraceError.Create $"ContentBlock payload could not be read from object storage: {ex.Message}" correlationId)
+        }
+
+    /// Determines whether existing blob conflict.
+    let private isExistingBlobConflict (ex: RequestFailedException) =
+        ex.Status = int HttpStatusCode.Conflict
+        || ex.Status = int HttpStatusCode.PreconditionFailed
+        || String.Equals(ex.ErrorCode, "BlobAlreadyExists", StringComparison.OrdinalIgnoreCase)
+
+    /// Create once under the session's hold. An existing block is shared only after checking its contents.
+    let materializeValidatedContentBlock (confirmation: ConfirmBlockUploaded) (checkExpiry: unit -> Task<bool>) correlationId =
+        task {
+            let placement = confirmation.StoragePlacement
+            let address = confirmation.ContentBlockAddress
+
+            match! getAzureContentBlockClientForPlacement placement correlationId with
+            | Error error -> return Error error
+            | Ok client ->
+                use stream = new MemoryStream(confirmation.Payload, writable = false)
+                let options = BlobUploadOptions(Conditions = BlobRequestConditions(IfNoneMatch = ETag.All))
+
+                let! expired = checkExpiry ()
+
+                if expired then
+                    return Error(GraceError.Create "UploadSession expired before ContentBlock creation." correlationId)
+                else
+                    try
+                        let! uploaded = client.UploadAsync(stream, options)
+                        return Ok { placement with ETag = Some(uploaded.Value.ETag.ToString()) }
+                    with
+                    | :? RequestFailedException as ex when isExistingBlobConflict ex ->
+                        match! readContentBlockPayloadFromPlacement placement correlationId with
+                        | Error error -> return Error error
+                        | Ok (existing, tag) ->
+                            match decodeContentBlockPayload address existing correlationId, decodeContentBlockPayload address confirmation.Payload correlationId
+                                with
+                            | Error error, _ ->
+                                return
+                                    Error(
+                                        GraceError.Create
+                                            $"Existing final ContentBlock {address} is invalid and cannot be treated as a successful upload: {error.Error}"
+                                            correlationId
+                                    )
+                            | _, Error error -> return Error error
+                            | Ok previous, Ok staged when not (contentBlockPayloadsAreEquivalent previous staged) ->
+                                return
+                                    Error(GraceError.Create $"Existing final ContentBlock {address} does not match the staged validated payload." correlationId)
+                            | Ok _, Ok _ -> return Ok { placement with ETag = tag }
+                    | :? RequestFailedException as ex ->
+                        return Error(GraceError.Create $"ContentBlock payload could not be materialized to final CAS storage: {ex.Message}" correlationId)
+        }
+
     /// Returns content block staging object key data from Services storage or actor state.
     let getContentBlockStagingObjectKey (repositoryId: RepositoryId) (uploadSessionId: UploadSessionId) (contentBlockAddress: ContentBlockAddress) =
         $"staging/repositories/{repositoryId}/upload-sessions/{uploadSessionId:N}/content-blocks/{contentBlockAddress}"
