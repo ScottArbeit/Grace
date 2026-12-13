@@ -833,6 +833,44 @@ type UploadSessionActorTests() =
         for expectedState, recorded in openSessions do
             Assert.That(isDueAt openClock recorded, Is.True, $"A {expectedState} session is due at its deadline.")
 
+    /// #1276, Reminder decision A: a session's cleanup Reminder id is derived from its repository and UploadSessionId and
+    /// never stored. The same session always derives the same id; another session, or the same UploadSessionId in
+    /// another repository, derives another. It is an RFC 9562 version 8 id, so it never equals a version 4
+    /// `ReminderId.NewGuid()`.
+    [<Test>]
+    member _.TheCleanupReminderIdIsDerivedFromTheSession() =
+        let otherSessionId = Guid.Parse("0b5f7e3a-9c1d-4e2f-8a6b-5c4d3e2f1276")
+        let otherRepositoryId = Guid.Parse("7c2e9a41-3b5d-4f60-a8e1-9d0c2b4f1276")
+        let reminderId = UploadSessionActor.cleanupReminderId repositoryId sessionId
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(UploadSessionActor.cleanupReminderId repositoryId sessionId, Is.EqualTo reminderId, "The same session derives the same id.")
+
+                Assert.That(UploadSessionActor.cleanupReminderId repositoryId otherSessionId, Is.Not.EqualTo reminderId, "Another session derives another id.")
+
+                Assert.That(
+                    UploadSessionActor.cleanupReminderId otherRepositoryId sessionId,
+                    Is.Not.EqualTo reminderId,
+                    "The same UploadSessionId in another repository derives another id."
+                )
+
+                Assert.That(reminderId, Is.Not.EqualTo sessionId, "The id is not the UploadSessionId itself.")
+                Assert.That(reminderId.Version, Is.EqualTo 8, "A version 8 id, never a version 4 NewGuid.")
+                Assert.That(reminderId.Variant >>> 2, Is.EqualTo 0b10, "The RFC 9562 variant.")
+                Assert.That(ReminderId.NewGuid().Version, Is.EqualTo 4, "NewGuid mints version 4 ids."))
+        )
+
+    /// #1276: the cleanup Reminder id is pinned to its exact value, derived independently of the helper, so a changed
+    /// namespace, input layout, byte order, version or variant fails here. Inputs: RepositoryId
+    /// 75ce5e36-25f6-4da0-afdd-ad4ad56540d5 and UploadSessionId ab6fd828-87a3-4b7a-9c2e-5a83f5e8b1b0.
+    [<Test>]
+    member _.TheCleanupReminderIdHasItsKnownValue() =
+        Assert.That(
+            UploadSessionActor.cleanupReminderId (Guid.Parse "75ce5e36-25f6-4da0-afdd-ad4ad56540d5") (Guid.Parse "ab6fd828-87a3-4b7a-9c2e-5a83f5e8b1b0"),
+            Is.EqualTo(Guid.Parse "05dbfee6-835a-8b68-a419-0d3ca2704e7f")
+        )
+
     /// Verifies that finalized Session Rejects Lifecycle Mutation.
     [<Test>]
     member _.FinalizedSessionRejectsLifecycleMutation() =
@@ -2735,8 +2773,7 @@ type UploadSessionActorTests() =
         let stateDeletedReplayRefreshIndex =
             finalizeBranch.IndexOf("this.LoadAuthoritativeFinalizedManifestMetadata decision finalize metadata", replayGuardIndex, StringComparison.Ordinal)
 
-        let replayDedupeRepairIndex =
-            finalizeBranch.IndexOf("this.RegisterFinalizedManifestInDedupe decision finalize replayMetadata metadata", StringComparison.Ordinal)
+        let replayDedupeRepairIndex = finalizeBranch.IndexOf("this.RegisterFinalizedManifestInDedupe decision finalize metadata", StringComparison.Ordinal)
 
         let replayCleanupEnsureIndex =
             finalizeBranch.IndexOf("this.EnsureFinalizeCleanupReminder decision finalize metadata", replayGuardIndex, StringComparison.Ordinal)
@@ -2751,13 +2788,13 @@ type UploadSessionActorTests() =
 
         let applyFinalizedIndex = finalizeBranch.IndexOf("this.ApplyEvents finalizationEvents", StringComparison.Ordinal)
 
-        let mergePrevalidatedIndex = finalizeBranch.IndexOf("this.MergePrevalidatedContentBlockMetadata prevalidatedMerges metadata", StringComparison.Ordinal)
+        let mergePrevalidatedIndex = finalizeBranch.IndexOf("this.MergePrevalidatedContentBlockMetadata", StringComparison.Ordinal)
 
         let applyRetentionIndex = finalizeBranch.IndexOf("this.ApplyEvents retentionEvents", StringComparison.Ordinal)
 
         let scheduleCleanupIndex = finalizeBranch.IndexOf("this.ScheduleFinalizeCleanupReminder decision finalize metadata", StringComparison.Ordinal)
 
-        let dedupeIndex = finalizeBranch.IndexOf("this.RegisterFinalizedManifestInDedupe decision finalize Array.empty metadata", StringComparison.Ordinal)
+        let dedupeIndex = finalizeBranch.LastIndexOf("this.RegisterFinalizedManifestInDedupe decision finalize metadata", StringComparison.Ordinal)
 
         Assert.That(replayGuardIndex, Is.GreaterThanOrEqualTo(0), "Finalize replays must not derive metadata merge side effects from the replay command body.")
 
@@ -2770,7 +2807,7 @@ type UploadSessionActorTests() =
         Assert.That(
             replayMetadataRepairIndex,
             Is.GreaterThan(replayManifestValidateIndex),
-            "Finalize replays must repair ContentBlockMetadata side effects before repairing DedupeIndex metadata records."
+            "Finalize replays must repair ContentBlockMetadata side effects before repeating the DedupeIndex registration."
         )
 
         Assert.That(
@@ -2782,7 +2819,7 @@ type UploadSessionActorTests() =
         Assert.That(
             replayDedupeRepairIndex,
             Is.GreaterThan(replayMetadataRepairIndex),
-            "Finalize replays must repair DedupeIndex registration with repaired/current authoritative ContentBlockMetadata before returning success."
+            "Finalize replays must repeat the DedupeIndex registration after repairing authoritative ContentBlockMetadata, before returning success."
         )
 
         Assert.That(
@@ -2869,7 +2906,7 @@ type UploadSessionActorTests() =
         let mergeSource = actorSource.Substring(mergeStart, registerStart - mergeStart)
         let prevalidateIndex = mergeSource.IndexOf("this.PrevalidateFinalizedContentBlockMetadata decision finalize metadata", StringComparison.Ordinal)
         let revalidateIndex = mergeSource.IndexOf("this.RevalidatePrevalidatedContentBlockMetadata prevalidatedMerges metadata", StringComparison.Ordinal)
-        let mergePrevalidatedIndex = mergeSource.IndexOf("this.MergePrevalidatedContentBlockMetadata prevalidatedMerges metadata", StringComparison.Ordinal)
+        let mergePrevalidatedIndex = mergeSource.IndexOf("this.MergePrevalidatedContentBlockMetadata", StringComparison.Ordinal)
 
         Assert.That(prevalidateIndex, Is.GreaterThanOrEqualTo(0), "Finalize must validate all claimed/current metadata before side-effecting merges.")
 

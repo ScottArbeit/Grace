@@ -52,6 +52,8 @@
     <Compile Include="ManifestContributionGroupedMeasurement.Tests.fs" />
     <Compile Include="ServiceBusReceiveBudget.fs" />
     <Compile Include="ServiceBusReceiveBudget.Tests.fs" />
+    <Compile Include="ApplyFailure.fs" />
+    <Compile Include="ApplyFailure.Tests.fs" />
     <Compile Include="Notification.Server.Tests.fs" />
     <Compile Include="PromotionSet.CommandValidation.Tests.fs" />
     <Compile Include="PromotionSet.DirectoryHash.Tests.fs" />
@@ -60,18 +62,25 @@
     <Compile Include="UploadSession.Actor.Tests.fs" />
     <Compile Include="Library.Serialization.Tests.fs" />
     <Compile Include="DirectoryVersionSerialization.Tests.fs" />
+    <Compile Include="MissingDirectoryVersions.Serialization.Tests.fs" />
+    <Compile Include="MissingDirectoryVersionChecks.Tests.fs" />
     <Compile Include="Library.Actor.Tests.fs" />
     <Compile Include="ContentBlockMetadata.Actor.Tests.fs" />
     <Compile Include="RepositoryContentCounter.Actor.Tests.fs" />
+    <Compile Include="ContentBlockMetadata.Persistence.Actor.Tests.fs" />
     <Compile Include="UploadSession.Restart.Actor.Tests.fs" />
-    <Compile Include="UploadSession.DedupeWrites.Actor.Tests.fs" />
-    <Compile Include="UploadSession.Progress.Actor.Tests.fs" />
+    <Compile Include="DedupeIndexMeasurement.fs" />
+    <Compile Include="DedupeIndex.Actor.Tests.fs" />
+    <Compile Include="DedupeIndexLocalRequestUnits.Tests.fs" />
     <Compile Include="ReminderDelivery.Server.Tests.fs" />
+    <Compile Include="UploadSession.Progress.Actor.Tests.fs" />
+    <Compile Include="UploadSession.CleanupReminder.Actor.Tests.fs" />
     <Compile Include="RepositoryStorageMeter.Actor.Tests.fs" />
     <Compile Include="StorageUsage.Server.Tests.fs" />
     <Compile Include="PermissionUnavailable.Server.Tests.fs" />
     <Compile Include="ManifestContributionWorkflow.Actor.Tests.fs" />
     <Compile Include="Reminder.Actor.Tests.fs" />
+    <Compile Include="CosmosTestContainer.fs" />
     <Compile Include="PhysicalDeletionGuard.Tests.fs" />
     <Compile Include="ManifestContributionAccounting.Server.Tests.fs" />
     <Compile Include="ManifestContributionDiagnosis.Server.Tests.fs" />
@@ -97,6 +106,7 @@
     <Compile Include="Queue.Server.Tests.fs" />
     <Compile Include="OrleansFilters.Server.Tests.fs" />
     <Compile Include="Branch.Server.Tests.fs" />
+    <Compile Include="NotificationHub.EntryPoint.Tests.fs" />
     <Compile Include="TextContent.Server.Tests.fs" />
     <Compile Include="WorkItem.Server.Tests.fs" />
     <Compile Include="WorkItem.Attachments.Tests.fs" />
@@ -105,6 +115,7 @@
     <Compile Include="ProjectBoundary.Unit.Tests.fs" />
     <Compile Include="ServerContract.Unit.Tests.fs" />
     <Compile Include="RepositoryGet.Server.Tests.fs" />
+    <Compile Include="DeletedStateGeneration.Tests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

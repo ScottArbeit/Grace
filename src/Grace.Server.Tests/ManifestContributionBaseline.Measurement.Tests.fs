@@ -516,9 +516,9 @@ module internal BaselineRuntime =
             file.Size
 
     /// Persists one root before any branch-created setup delivery begins.
-    let saveRootAsync state ownerId organizationId repositoryId root =
+    let saveRootAsync state ownerId organizationId repositoryId branchId root =
         task {
-            let parameters = Parameters.DirectoryVersion.SaveDirectoryVersionsParameters()
+            let parameters = Parameters.DirectoryVersion.SaveDirectoryVersionsParameters(BranchId = string branchId)
             parameters.OwnerId <- string ownerId
             parameters.OrganizationId <- string organizationId
             parameters.RepositoryId <- string repositoryId
@@ -957,7 +957,7 @@ type ManifestContributionBaselineMeasurementTests() =
                     let! blockAddress, manifest, bytes = BaselineRuntime.createManifestAssetAsync state ownerId organizationId repositoryId assetIndex
 
                     let root = BaselineRuntime.createRoot ownerId organizationId repositoryId assetIndex manifest bytes
-                    do! BaselineRuntime.saveRootAsync state ownerId organizationId repositoryId root
+                    do! BaselineRuntime.saveRootAsync state ownerId organizationId repositoryId defaultBranchId root
                     assetsWithoutBranches.Add(blockAddress, manifest, root)
                     assetIndex <- assetIndex + 1
 

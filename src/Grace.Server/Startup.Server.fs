@@ -1423,7 +1423,7 @@ module Application =
                                route "/promote" (composeHandlers requireBranchWriteOrAdmin Branch.Promote)
                                |> addMetadata typeof<Branch.CreateReferenceParameters>
 
-                               route "/rebase" Branch.Rebase
+                               route "/rebase" (composeHandlers requireBranchWriteOrAdmin Branch.Rebase)
                                |> addMetadata typeof<Branch.RebaseParameters>
 
                                route "/save" (composeHandlers requireBranchWriteOrAdmin Branch.Save)
@@ -1465,7 +1465,7 @@ module Application =
                 subRoute
                     "/directory"
                     [
-                        POST [ route "/create" (composeHandlers requireRepositoryWriteOrAdmin DirectoryVersion.Create)
+                        POST [ route "/create" (composeHandlers requireRepositoryRead DirectoryVersion.Create)
                                |> addMetadata typeof<DirectoryVersion.CreateParameters>
 
                                route "/get" DirectoryVersion.Get
@@ -1486,7 +1486,7 @@ module Application =
                                route "/getZipFile" DirectoryVersion.GetZipFile
                                |> addMetadata typeof<DirectoryVersion.GetZipFileParameters>
 
-                               route "/saveDirectoryVersions" (composeHandlers requireRepositoryWriteOrAdmin DirectoryVersion.SaveDirectoryVersions)
+                               route "/saveDirectoryVersions" (composeHandlers requireRepositoryRead DirectoryVersion.SaveDirectoryVersions)
                                |> addMetadata typeof<DirectoryVersion.SaveDirectoryVersionsParameters> ]
                     ]
                 subRoute "/notifications" [ GET [] ]
@@ -1981,10 +1981,20 @@ module Application =
                     "/admin"
                     [
                         POST [ route "/directory-version-size/diagnose" (composeHandlers requireSystemAdmin DirectoryVersion.DiagnoseSize)
+                               |> addMetadata typeof<Repository.GetRepositoryParameters>
+
                                route "/text-content-size/diagnose" (composeHandlers requireSystemAdmin WorkItem.DiagnoseTextContentSize)
+                               |> addMetadata typeof<Repository.GetRepositoryParameters>
+
                                route "/artifact-size/diagnose" (composeHandlers requireSystemAdmin Artifact.DiagnoseSize)
+                               |> addMetadata typeof<Repository.GetRepositoryParameters>
+
                                route "/library-content-size/diagnose" (composeHandlers requireSystemAdmin Library.DiagnoseContentSize)
+                               |> addMetadata typeof<Repository.GetRepositoryParameters>
+
                                route "/manifest-contribution/diagnose" (composeHandlers requireSystemAdmin ManifestContributionDiagnosis.Diagnose)
+                               |> addMetadata typeof<ManifestContributionDiagnosis.DiagnoseManifestContributionParameters>
+
                                route "/manifest-contribution/repair" (composeHandlers requireSystemAdmin ManifestContributionRepair.Repair)
 #if DEBUG
                                route "/deleteAllFromCosmosDB" (composeHandlers requireSystemAdmin Storage.DeleteAllFromCosmosDB)

@@ -44,6 +44,7 @@ type TestHostState =
         ServiceBusTopic: string
         ServiceBusServerSubscription: string
         ServiceBusTestSubscription: string
+        RunId: string option
     }
 
 /// Captures the command result and fresh Aspire resource snapshot for one pinned Redis restart.
@@ -85,6 +86,22 @@ module AspireTestHost =
     /// The one repository where the hosted server commits a storage meter write and then reports it as failed, so a
     /// test can prove a lost acknowledgement is retried and the bytes are counted once (#1181).
     let lostStorageAcknowledgementRepositoryId = Guid.Parse("0e6c2b7a-4f1d-4c39-8a5e-2d7b9f3c1a84")
+
+    /// The one repository where the hosted server finds the first finished Library upload it checks past its window, so
+    /// a test can prove an expired save is prepared again and syncs without waiting an hour (#1276).
+    let libraryUploadExpiredRepositoryId = Guid.Parse("7d3a9e21-5c4b-4f86-b0d2-9e1f6a3c8b57")
+
+    /// The one repository where the hosted server finds the second finished Library upload it checks past its window, so
+    /// a test can expire an edit of a file the first upload created (#1145).
+    let libraryUploadSecondExpiredRepositoryId = Guid.Parse("c4e81f36-29ad-4b70-9e5c-71f0a2d8b3e9")
+
+    /// The one repository where the hosted server finds the first finished Library upload it checks, whether by a
+    /// prepare or a submit, past its window, so a test can prepare an upload again after its window passed (#1145).
+    let libraryUploadPreparedAgainRepositoryId = Guid.Parse("5b0f7c42-e8d1-4a96-bc37-0d2e94a1f6c8")
+
+    /// The one repository where the hosted server finds the first finished Library upload it checks past its window, so
+    /// a test can prepare a save again after its window passed and have its submit rejected for another reason (#1145).
+    let libraryUploadRejectedAfterExpiryRepositoryId = Guid.Parse("e2a94d17-6c3b-4f58-a0d9-38b7c51e2f64")
 
     let private sharedStateLock = new SemaphoreSlim(1, 1)
     let mutable private sharedState: TestHostState option = None
@@ -504,66 +521,8 @@ module AspireTestHost =
             |> Seq.filter (fun name -> tryRunIdOfContainer name = Some runId)
             |> Seq.toList
 
-        /// Reports whether a run's owner may still be running. An owner from another process-id space, such as a WSL
-        /// test host seen from Windows, can't be checked here, so it counts as running and keeps its containers.
-        let mayBeRunning (localScope: string) (isProcessAlive: int -> bool) (owner: RunOwner) =
-            owner.ProcessScope <> localScope
-            || isProcessAlive owner.ProcessId
-
-        /// How long a hosted test run can last. A run older than this counts as finished even when its owner can't be
-        /// checked: one from a WSL boot that has since restarted, or one whose process id the OS has reused.
-        let maxRunAge = TimeSpan.FromDays 1.0
-
-        /// Reports whether a run has finished: it started more than `maxRunAge` before `now`, or its owner has exited.
-        let hasFinished (mayBeRunning: RunOwner -> bool) (now: DateTimeOffset) (run: RunIdentity) =
-            now - run.StartedAt > maxRunAge
-            || not (mayBeRunning run.Owner)
-
-        /// Reports whether a run has finished, so startup can remove what it left. A run id that doesn't name its owner
-        /// and start time, which older test code wrote, never counts, so a worktree that hasn't picked up this format
-        /// keeps its containers.
-        let isOrphaned (hasFinished: RunIdentity -> bool) (runId: string) = tryIdentity runId |> Option.exists hasFinished
-
-        /// Returns the test containers whose run has finished, which startup removes.
-        let orphanedContainers (hasFinished: RunIdentity -> bool) (names: string seq) =
-            names
-            |> Seq.filter (fun name ->
-                tryRunIdOfContainer name
-                |> Option.exists (isOrphaned hasFinished))
-            |> Seq.toList
-
-        /// Reports whether a process is running. A process id the OS has reused counts as running, which leaves an
-        /// orphan in place, rather than risk removing a live run's containers, until it passes `maxRunAge`.
-        let isProcessAlive (processId: int) =
-            try
-                use proc = Process.GetProcessById processId
-                not proc.HasExited
-            with
-            | :? ArgumentException -> false
-            | _ -> true
-
-        /// Reports whether a run has finished, judged from this test host now.
-        let localRunHasFinished (run: RunIdentity) = hasFinished (mayBeRunning localProcessScope.Value isProcessAlive) DateTimeOffset.UtcNow run
-
         /// Names this test host as a run's owner.
         let currentOwner () = { ProcessScope = localProcessScope.Value; ProcessId = Environment.ProcessId }
-
-        /// Removes orphaned containers and returns why each removal that failed did. Another run's startup may be
-        /// removing the same orphan, and an orphan holds nothing this run uses, so a failure is reported, never raised.
-        let removeOrphanedContainersAsync (remove: string -> Task<ProcessResult>) (hasFinished: RunIdentity -> bool) (names: string seq) =
-            task {
-                let failures = List<string>()
-
-                for name in orphanedContainers hasFinished names do
-                    let! result = remove name
-
-                    if result.ExitCode <> Some 0 then
-                        failures.Add(formatProcessFailure $"Docker cleanup ({name})" result)
-                    elif not (String.IsNullOrWhiteSpace result.StdOut) then
-                        Console.WriteLine($"Docker cleanup: removed {name}.")
-
-                return failures |> Seq.toList
-            }
 
     /// Lists the name of every container Docker knows on this machine.
     let private listDockerContainerNamesAsync () =
@@ -596,7 +555,7 @@ module AspireTestHost =
                 raise (AggregateException("One or more Grace integration containers could not be removed.", failures))
         }
 
-    /// Deletes run folders. A folder that can't be deleted now is left for a later run's startup to retry.
+    /// Deletes run folders. The coordinator retries stale directories that could not be deleted.
     let private removeRunFolders (folders: string list) =
         for folder in folders do
             try
@@ -606,56 +565,13 @@ module AspireTestHost =
             with
             | ex -> Console.WriteLine($"Test run cleanup: could not remove {folder}: {ex.Message}")
 
-    /// The folders that hold one subfolder per run, named by run id: disposable state, and Grace.Server logs.
-    let internal runFolderRoots () =
-        [
-            Program.TestRunsRoot
-            Program.TestRunLogsRoot
-        ]
-
-    /// Returns the run folders under the given roots whose run has finished, which startup removes.
-    let internal orphanedRunFolders (hasFinished: TestRunResources.RunIdentity -> bool) (roots: string list) =
-        roots
-        |> List.filter Directory.Exists
-        |> List.collect (fun root ->
-            Directory.GetDirectories root
-            |> Array.filter (
-                Path.GetFileName
-                >> TestRunResources.isOrphaned hasFinished
-            )
-            |> Array.toList)
-
-    /// At startup, removes the containers and state that finished runs left behind. It never touches a live run's
-    /// younger than `maxRunAge`, so hosted runs from other worktrees keep going.
-    let private cleanupOrphanedTestRunsAsync () =
+    /// Capture ownership at launch. A later host can change the process environment.
+    let private cleanupCurrentTestRunAsync (runId: string) =
         task {
             if shouldCleanupDocker () then
                 let! names = listDockerContainerNamesAsync ()
-
-                let! failures =
-                    TestRunResources.removeOrphanedContainersAsync
-                        (fun name -> runProcessAsync "docker" $"rm -f {name}" (TimeSpan.FromSeconds(20.0)))
-                        TestRunResources.localRunHasFinished
-                        names
-
-                failures
-                |> List.iter (fun failure -> Console.WriteLine($"Docker cleanup: left an orphan for a later run. {failure}"))
-
-                orphanedRunFolders TestRunResources.localRunHasFinished (runFolderRoots ())
-                |> removeRunFolders
-        }
-
-    /// At teardown, removes this run's own containers and state. Its Grace.Server logs stay for a post-mortem until a
-    /// later run's startup removes them.
-    let private cleanupCurrentTestRunAsync () =
-        task {
-            if shouldCleanupDocker () then
-                match tryGetEnvironmentValue "GRACE_TEST_RUN_ID" with
-                | None -> ()
-                | Some runId ->
-                    let! names = listDockerContainerNamesAsync ()
-                    do! removeDockerContainersAsync (TestRunResources.ownedBy runId names)
-                    removeRunFolders [ Program.GetTestRunStateRoot runId ]
+                do! removeDockerContainersAsync (TestRunResources.ownedBy runId names)
+                removeRunFolders [ Program.GetTestRunStateRoot runId ]
         }
 
     /// Formats log tail for diagnostics.
@@ -727,7 +643,7 @@ module AspireTestHost =
                     // Attach only this run's container logs; other worktrees' runs may share the Docker host.
                     let ownContainers =
                         match tryGetEnvironmentValue "GRACE_TEST_RUN_ID" with
-                        | None -> containers
+                        | None -> [||]
                         | Some runId ->
                             let ownNames =
                                 TestRunResources.ownedBy runId (containers |> Seq.map snd)
@@ -1539,6 +1455,7 @@ module AspireTestHost =
 
     /// Defines start new host behavior for the surrounding tests used by the server integration aspire Test Host scenario.
     let private startNewHostAsync (bootstrapUserId: string) =
+        let runId = TestRunResources.newRunId (TestRunResources.currentOwner ()) DateTimeOffset.UtcNow (Guid.NewGuid())
         let mutable appToCleanup: DistributedApplication option = None
         let mutable topicToCleanup: (string * string) option = None
 
@@ -1552,10 +1469,7 @@ module AspireTestHost =
             if String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("GRACE_TEST_SERVER_CLEANUP")) then
                 Environment.SetEnvironmentVariable("GRACE_TEST_SERVER_CLEANUP", "1")
 
-            Environment.SetEnvironmentVariable(
-                "GRACE_TEST_RUN_ID",
-                TestRunResources.newRunId (TestRunResources.currentOwner ()) DateTimeOffset.UtcNow (Guid.NewGuid())
-            )
+            Environment.SetEnvironmentVariable("GRACE_TEST_RUN_ID", runId)
 
             Environment.SetEnvironmentVariable("ASPIRE_RESOURCE_MODE", "Local")
             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceAuthOidcAuthority, "https://auth.grace.test")
@@ -1572,9 +1486,7 @@ module AspireTestHost =
             topicToCleanup <- Some(serviceBusConnectionString, serviceBusTopic)
             do! createTestServiceBusTopicAsync serviceBusConnectionString serviceBusTopic serviceBusSubscription
 
-            logProgress "Docker cleanup starting."
-            do! cleanupOrphanedTestRunsAsync ()
-            logProgress "Docker cleanup complete."
+            // Never sweep other runs at startup. The coordinator expires finished results separately.
             logProgress "building Aspire AppHost."
             let! builder = DistributedApplicationTestingBuilder.CreateAsync<Projects.Grace_Aspire_AppHost>()
             let descriptionClearPreAppendTestGatePort, _ = startDescriptionClearPreAppendTestGate 0
@@ -1597,6 +1509,10 @@ module AspireTestHost =
                 .WithEnvironment(descriptionClearPreAppendTestGatePortEnvironmentVariable, string descriptionClearPreAppendTestGatePort)
                 .WithEnvironment(Grace.Actors.LibraryWake.FaultRepositoryIdVariable, libraryWakeFaultRepositoryId.ToString("D"))
                 .WithEnvironment(Grace.Actors.LostStorageAcknowledgement.RepositoryIdVariable, lostStorageAcknowledgementRepositoryId.ToString("D"))
+                .WithEnvironment(
+                    Grace.Actors.LibraryTransfer.ExpiredWindowRepositoryIdVariable,
+                    $"{libraryUploadExpiredRepositoryId:D};{libraryUploadSecondExpiredRepositoryId:D}@2;{libraryUploadPreparedAgainRepositoryId:D};{libraryUploadRejectedAfterExpiryRepositoryId:D}"
+                )
             |> ignore
 
             let! app = builder.BuildAsync()
@@ -1763,6 +1679,7 @@ module AspireTestHost =
                     ServiceBusConnectionString = serviceBusConnectionString
                     ServiceBusTopic = serviceBusTopic
                     ServiceBusServerSubscription = serviceBusSubscription
+                    RunId = Some runId
                     ServiceBusTestSubscription = $"{serviceBusSubscription}-tests"
                 }
 
@@ -1784,7 +1701,11 @@ module AspireTestHost =
                         task {
                             match appToCleanup with
                             | None -> ()
-                            | Some app -> do! FixtureLifecycle.cleanupAsync (fun () -> task { do! app.DisposeAsync().AsTask() }) cleanupCurrentTestRunAsync
+                            | Some app ->
+                                do!
+                                    FixtureLifecycle.cleanupAsync
+                                        (fun () -> task { do! app.DisposeAsync().AsTask() })
+                                        (fun () -> cleanupCurrentTestRunAsync runId)
                         }
 
                     let cleanupTopic () =
@@ -1859,7 +1780,13 @@ module AspireTestHost =
     let stopIsolatedAsync (state: TestHostState) =
         task {
             try
-                let cleanupHost () = FixtureLifecycle.cleanupAsync (fun () -> task { do! state.App.DisposeAsync().AsTask() }) cleanupCurrentTestRunAsync
+                let cleanupHost () =
+                    FixtureLifecycle.cleanupAsync
+                        (fun () -> task { do! state.App.DisposeAsync().AsTask() })
+                        (fun () ->
+                            match state.RunId with
+                            | Some id -> cleanupCurrentTestRunAsync id
+                            | None -> task { return () })
 
                 logProgress "stopping Aspire before deleting the Azure Service Bus topic."
                 do! FixtureLifecycle.cleanupAsync cleanupHost (fun () -> deleteTestServiceBusTopicAsync state.ServiceBusConnectionString state.ServiceBusTopic)
@@ -2505,6 +2432,7 @@ module AspireTestHost =
         open Orleans.Configuration
         open Orleans.Hosting
         open Orleans.Serialization
+        open Orleans.Serialization.NodaTime
 
         /// Runs `useClient` with a client connected to the hosted silo, then disconnects it.
         let withClientAsync (state: TestHostState) (useClient: IClusterClient -> Task) =
@@ -2524,7 +2452,11 @@ module AspireTestHost =
                                 options.TableServiceClient <- TableServiceClient(azureStorageConnectionString))
                             |> ignore
 
+                            // The same codecs the silo registers, so grain results carrying NodaTime values decode here.
                             clientBuilder.Services.AddSerializer (fun serializerBuilder ->
+                                serializerBuilder.AddNodaTimeSerializers()
+                                |> ignore
+
                                 serializerBuilder.AddJsonSerializer(
                                     isSupported =
                                         (fun valueType ->
@@ -2585,8 +2517,8 @@ module AspireTestHost =
                 |> Option.defaultValue "No Grace.Server log file captured."
         }
 
-    /// Returns every line of the newest Grace.Server file log, read while the server may still be writing it.
-    let readGraceServerFileLogLinesAsync (state: TestHostState) =
+    /// Locate the newest server log without retaining a sorted list of files.
+    let tryGetGraceServerLogPathAsync (state: TestHostState) =
         task {
             let! env = getEnvironmentVariablesAsync state.App graceServerResourceName
 
@@ -2594,17 +2526,27 @@ module AspireTestHost =
                   |> Map.tryFind Constants.EnvironmentVariables.GraceLogDirectory
                 with
             | Some directory when Directory.Exists directory ->
-                match Directory.EnumerateFiles(directory, "*.log")
-                      |> Seq.sortByDescending File.GetLastWriteTimeUtc
-                      |> Seq.tryHead
-                    with
-                | Some path ->
-                    use stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite ||| FileShare.Delete)
-                    use reader = new StreamReader(stream)
-                    let! text = reader.ReadToEndAsync()
-                    return text.Split('\n') |> Array.toList
-                | None -> return []
-            | _ -> return []
+                let files = DirectoryInfo(directory).EnumerateFiles("*.log")
+                let latest = System.Linq.Enumerable.MaxBy(files, (fun file -> file.LastWriteTimeUtc))
+
+                return
+                    Option.ofObj latest
+                    |> Option.map (fun file -> file.FullName)
+            | _ -> return None
+        }
+
+    /// Returns every line of the newest Grace.Server file log, read while the server may still be writing it.
+    let readGraceServerFileLogLinesAsync (state: TestHostState) =
+        task {
+            let! path = tryGetGraceServerLogPathAsync state
+
+            match path with
+            | Some path ->
+                use stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite ||| FileShare.Delete)
+                use reader = new StreamReader(stream)
+                let! text = reader.ReadToEndAsync()
+                return text.Split('\n') |> Array.toList
+            | None -> return []
         }
 
     /// Peeks active and dead-letter messages on the Grace.Server subscription for subscriber diagnostics.

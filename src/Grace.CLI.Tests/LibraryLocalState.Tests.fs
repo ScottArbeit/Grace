@@ -225,6 +225,129 @@ module LibraryLocalStateTests =
             return configuration, (readRepository db initial.RepositoryId).Value, first.Accepted.Value.Item
         }
 
+    /// An exclusive lock leaves the accepted item alone while the same scan saves a later file.
+    [<Test>]
+    let ``capture retries a locked edit without losing other saves`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, state, item = renameCopy ()
+            let library = Path.Combine(configuration.RootDirectory, "Library")
+            let path = Path.Combine(library, "item.bin")
+            let edit = [| 4uy; 5uy |]
+            File.WriteAllBytes(path, edit)
+            File.WriteAllText(Path.Combine(library, "another.bin"), "other save")
+
+            let pending () =
+                readOperations configuration.GraceStatusFile state.RepositoryId
+                |> Array.filter (fun operation -> not operation.Terminal)
+
+            do
+                use held = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                let failure = Assert.Throws<IOException>(Action(fun () -> File.ReadAllBytes(path) |> ignore))
+                Assert.That(failure.HResult, Is.EqualTo(0x80070020))
+                let result = LibrarySynchronization.captureSavedAfter (LibrarySynchronization.composeNamesWith ignore) ignore configuration
+                Assert.That(result.LeftForNextCapture, Is.True)
+                Assert.That(pending () |> Array.map (fun op -> op.SourcePath), Is.EqualTo<string array>([| "Library/another.bin" |]))
+
+            Assert.That(File.ReadAllBytes(path), Is.EqualTo<byte array>(edit))
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.False)
+            let saves = pending ()
+            Assert.That(saves.Length, Is.EqualTo(2))
+
+            let recovered =
+                saves
+                |> Array.find (fun op -> op.SourcePath = "Library/item.bin")
+
+            Assert.That(recovered.MaterializedBase, Is.EqualTo(Some item))
+            Assert.That(File.ReadAllBytes(LibraryFilesystem.objectPath configuration recovered.SourceObject.Value), Is.EqualTo<byte array>(edit))
+        }
+
+    /// A byte-range lock after identification permits the open but stops a later read during staging.
+    [<Test>]
+    let ``a lock during the source copy leaves no partial object and permits retry`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let relative = "Library/item.bin"
+            let path = Path.Combine(configuration.RootDirectory, relative)
+            let bytes = Array.init 196609 (fun index -> byte (index % 251))
+            File.WriteAllBytes(path, bytes)
+            let identity = LibraryFilesystem.stableIdentity path
+
+            do
+                use held = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read)
+                held.Lock(131072L, 1L)
+                use probe = File.OpenRead(path)
+                Assert.That(probe.ReadByte(), Is.EqualTo(0))
+                probe.Position <- 131072L
+                let failure = Assert.Throws<IOException>(Action(fun () -> probe.ReadByte() |> ignore))
+                Assert.That(failure.HResult, Is.EqualTo(0x80070021))
+
+                try
+                    LibraryFilesystem.captureObject configuration relative identity
+                    |> ignore
+
+                    Assert.Fail("The locked source was published.")
+                with
+                | LibraryFilesystem.CaptureSourceLocked -> ()
+
+                Assert.That(Directory.GetFiles(configuration.ObjectDirectory, "*", SearchOption.AllDirectories), Is.Empty)
+
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+
+            let operation =
+                readOperations configuration.GraceStatusFile configuration.RepositoryId
+                |> Array.filter (fun op -> not op.Terminal)
+                |> Array.exactlyOne
+
+            Assert.That(File.ReadAllBytes(LibraryFilesystem.objectPath configuration operation.SourceObject.Value), Is.EqualTo<byte array>(bytes))
+        }
+
+    /// The same byte-range violation on the destination is a storage error, never a deferred working file.
+    [<Test>]
+    let ``a locked staging write still fails the copy`` () =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows filesystem contract.")
+
+        let root, _ = location ()
+        let path = Path.Combine(root, "staging.tmp")
+        use held = File.Open(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite)
+        held.Lock(0L, 1L)
+        use destination = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, 1)
+        use source = new MemoryStream(sampleBytes)
+        let failure = Assert.Throws<IOException>(Action(fun () -> LibraryFilesystem.copyCaptureSource source destination))
+        Assert.That(failure.HResult, Is.EqualTo(0x80070021))
+        Assert.That(destination.Length, Is.Zero)
+
+    /// A sharing violation while verifying an existing object must still fail capture.
+    [<Test>]
+    let ``capture propagates a locked saved object`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let relative = "Library/item.bin"
+            let path = Path.Combine(configuration.RootDirectory, relative)
+            File.WriteAllText(path, "changed")
+            let saved = LibraryFilesystem.captureObject configuration relative (LibraryFilesystem.stableIdentity path)
+            use held = File.Open(LibraryFilesystem.objectPath configuration saved, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+
+            let failure =
+                Assert.Throws<IOException>(
+                    Action (fun () ->
+                        LibrarySynchronization.captureSaved configuration
+                        |> ignore)
+                )
+
+            Assert.That(failure.HResult, Is.EqualTo(0x80070020))
+        }
+
     /// Checks persisted pause against real saved/terminal rows, capture, classification and stale completion callers.
     [<Test>]
     let ``pause preserves progress and exact work while stale callers cannot complete`` () =
@@ -244,6 +367,7 @@ module LibraryLocalStateTests =
 
             do!
                 LibrarySynchronization.classifyWatchObservations
+                    ignore
                     configuration
                     [|
                         Path.Combine(configuration.RootDirectory, "Library", "item.bin")
@@ -437,7 +561,7 @@ module LibraryLocalStateTests =
                     File.Copy(source, destination)
                 }
 
-            do! LibrarySynchronization.classifyWatchObservations configuration [| destination |] Threading.CancellationToken.None
+            do! LibrarySynchronization.classifyWatchObservations ignore configuration [| destination |] Threading.CancellationToken.None
             Assert.That(LibrarySynchronization.captureSaved configuration, Is.False)
 
             Assert.That(
@@ -1367,7 +1491,7 @@ module LibraryLocalStateTests =
                     let fingerprint = Some $"{content.Blake3Hash}:{content.Sha256Hash}:{content.Size}"
 
                     if OperatingSystem.IsWindows() then
-                        do! LibrarySynchronization.classifyWatchObservations configuration [| target |] Threading.CancellationToken.None
+                        do! LibrarySynchronization.classifyWatchObservations ignore configuration [| target |] Threading.CancellationToken.None
 
                         Assert.That(
                             (readOperations db initial.RepositoryId
@@ -1431,7 +1555,7 @@ module LibraryLocalStateTests =
                         not operation.Terminal
                         && operation.OperationId <> dependent.OperationId)
 
-                Assert.That(File.ReadAllBytes(LibraryFilesystem.objectPath configuration captured.SourceObject.Value), Is.EqualTo<byte>(laterBytes))
+                Assert.That(File.ReadAllBytes(LibraryFilesystem.objectPath configuration captured.SourceObject.Value), Is.EqualTo<byte array>(laterBytes))
                 Assert.That(captured.MaterializedBase, Is.EqualTo(Some last.Accepted.Value.Item))
                 Assert.That(captured.RequestJson.IsNone, Is.True)
 
@@ -3989,4 +4113,259 @@ module LibraryLocalStateTests =
                     |]
                 )
             )
+        }
+
+    /// #1145: Grace's answer to a save submitted after its upload's window passed, or after its upload session was
+    /// cleaned up: a permanent preparedContentExpired receipt.
+    let private expiredReceipt (operation: PendingOperation) : LibraryOperationReceiptDto =
+        {
+            OperationId = operation.OperationId
+            RequestHash = "hash"
+            Outcome = OutcomeKind.Rejected
+            Change = None
+            ReasonCode = Some RejectionReason.PreparedContentExpired
+            CurrentLibraryCatalog = None
+        }
+
+    /// Stores a save's progress the way submit does before it hears back: its request frozen and its upload complete.
+    let private storeUploaded (configuration: Grace.Shared.Client.Configuration.GraceConfiguration) (save: PendingOperation) =
+        let uploaded =
+            save
+            |> LibraryOperation.freezeRequest "frozen-request"
+            |> LibraryOperation.uploaded
+
+        updateOperation configuration.GraceStatusFile configuration.RepositoryId save uploaded
+        uploaded
+
+    /// The operations still live for one saved object: not terminal, and holding exactly that object.
+    let private liveFor (configuration: Grace.Shared.Client.Configuration.GraceConfiguration) (saved: SavedObject) =
+        readOperations configuration.GraceStatusFile configuration.RepositoryId
+        |> Array.filter (fun operation ->
+            not operation.Terminal
+            && operation.SourceObject = Some saved)
+
+    /// #1145 "Crash during the swap": a save of a new file is rejected as preparedContentExpired. The copy crashes after
+    /// retiring it and before inserting its replacement, or after inserting the replacement and before the swap commits,
+    /// or just after the swap commits. Each time, the save is still live exactly once, and after the next run's resubmit
+    /// replays the same receipt, exactly one live operation carries the save: a new operation with the same intent and
+    /// saved object, while the expired one keeps its request and receipt. The object is still there, and capture doesn't
+    /// record the same bytes again. On main, the rejection raises and the save stays pending on every run.
+    [<TestCase("after-retire"); TestCase("after-insert"); TestCase("after-commit")>]
+    let ``a crash during an expired save's replacement leaves exactly one live operation for the save`` (crashPoint: string) =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            File.WriteAllBytes(Path.Combine(configuration.RootDirectory, "Library/new.bin"), [| 7uy; 8uy; 9uy |])
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+            let save = pendingSaves configuration |> Array.exactlyOne
+            let saved = save.SourceObject.Value
+            let objectPath = LibraryFilesystem.objectPath configuration saved
+            let uploaded = storeUploaded configuration save
+            let crash _ _ = raise (IOException "The copy crashed.")
+            let none _ _ = ()
+
+            match crashPoint with
+            | "after-retire" ->
+                throws<IOException> (fun () ->
+                    LibrarySynchronization.recordReceiptWith crash none configuration uploaded (expiredReceipt uploaded)
+                    |> ignore)
+            | "after-insert" ->
+                throws<IOException> (fun () ->
+                    LibrarySynchronization.recordReceiptWith none crash configuration uploaded (expiredReceipt uploaded)
+                    |> ignore)
+            | _ ->
+                LibrarySynchronization.recordReceipt configuration uploaded (expiredReceipt uploaded)
+                |> ignore
+
+            let afterCrash = liveFor configuration saved
+            Assert.That(afterCrash.Length, Is.EqualTo 1, "The crash left the save live exactly once.")
+            Assert.That(File.Exists objectPath, Is.True, "The crash kept the saved object.")
+
+            // The next run resubmits whatever is still live with its frozen request, and Grace replays its receipt.
+            match afterCrash[0].Receipt with
+            | Some _ when afterCrash[0].OperationId = save.OperationId ->
+                LibrarySynchronization.recordReceipt configuration afterCrash[0] (expiredReceipt uploaded)
+                |> ignore
+            | _ -> ()
+
+            let live = liveFor configuration saved |> Array.exactlyOne
+
+            let retired =
+                readOperations configuration.GraceStatusFile configuration.RepositoryId
+                |> Array.find (fun operation -> operation.OperationId = save.OperationId)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(live.OperationId, Is.Not.EqualTo save.OperationId, "The save is carried by a new operation.")
+                    Assert.That(live.CreatedAtTicks, Is.EqualTo save.CreatedAtTicks, "The replacement keeps the save's place.")
+
+                    match live.Work, save.Work with
+                    | OperationWork.SavedFile (replaced, progress), OperationWork.SavedFile (original, _) ->
+                        Assert.That(replaced, Is.EqualTo original, "The replacement has the save's intent.")
+                        Assert.That(progress, Is.EqualTo SavedFileProgress.Captured, "The replacement prepares its upload again.")
+                    | _ -> Assert.Fail("The replacement isn't a saved file.")
+
+                    Assert.That(retired.Terminal, Is.True, "The expired operation is retired.")
+                    Assert.That(LibraryOperation.replacementOf retired, Is.EqualTo(Some live.OperationId))
+                    Assert.That(retired.Receipt, Is.EqualTo(Some(expiredReceipt uploaded)), "The expired operation keeps its receipt.")
+                    Assert.That(retired.RequestJson, Is.EqualTo(Some "frozen-request"), "The expired operation keeps its request.")
+                    Assert.That(File.Exists objectPath, Is.True, "The saved object is still there.")
+                    Assert.That(LibrarySynchronization.captureSaved configuration, Is.False, "Capture recorded the same bytes again."))
+            )
+        }
+
+    /// #1145 "Chained save": a save of a new file chained on its create (SavedBase.PendingCreate) waits on the create's
+    /// replacement after the create expires, not on the retired create, submits once the replacement applies, and edits
+    /// the item the replacement created. Pruning keeps the retired create and its replacement while the chained save
+    /// waits. On main, the chained save waits on the expired create forever.
+    [<Test>]
+    let ``a save chained on an expired create follows its replacement and submits once it applies`` () =
+        task {
+            let _, db = location ()
+            do! initialize db
+            let initial, _ = prepared ()
+            enable db initial
+            let configuration = Grace.Shared.Client.Configuration.GraceConfiguration()
+            configuration.GraceStatusFile <- db
+            configuration.RepositoryId <- initial.RepositoryId
+            let placement = { Parent = { Kind = "root"; LibraryPath = Some "Library"; ItemId = None }; Name = "notes.txt" }
+            let create = savedNotes 1L [| 1uy |] (SavedBase.NewFile placement)
+            let chained = savedNotes 2L [| 2uy |] (SavedBase.PendingCreate(create.OperationId, placement))
+            insertOperation db initial.RepositoryId create
+            insertOperation db initial.RepositoryId chained
+            let uploaded = storeUploaded configuration create
+
+            let retired = LibrarySynchronization.recordReceipt configuration uploaded (expiredReceipt uploaded)
+            let operations = readOperations db initial.RepositoryId
+
+            let replacement =
+                LibraryOperation.carrying operations create.OperationId
+                |> Option.get
+
+            Assert.That(replacement.OperationId, Is.Not.EqualTo create.OperationId)
+            Assert.That(LibraryOperation.replacementOf retired, Is.EqualTo(Some replacement.OperationId))
+
+            Assert.That(
+                LibrarySynchronization.editBase operations chained,
+                Is.EqualTo((Error replacement.OperationId: Result<LibraryItemDto option, Guid>)),
+                "The chained save doesn't wait on the replacement create."
+            )
+
+            let calls = ResizeArray<Guid>()
+            let created = fileItem (Guid.NewGuid()) "notes.txt" [| 1uy |] "opaque-created"
+
+            let server (operation: PendingOperation) =
+                task {
+                    calls.Add operation.OperationId
+                    return acceptSave created None operation
+                }
+
+            let! _ = LibrarySynchronization.submitReady Threading.CancellationToken.None server operations
+            Assert.That(calls, Is.EqualTo([ replacement.OperationId ]), "Only the replacement submits while it hasn't applied.")
+
+            // The replacement is accepted and applies.
+            let accepted = acceptSave created None replacement
+            updateOperation db initial.RepositoryId replacement accepted
+
+            let preparedReplacement =
+                accepted
+                |> LibraryOperation.prepare
+                    {
+                        ExpectedCursor = initial.AppliedCursor
+                        ExpectedAncestry = [||]
+                        ExpectedTarget = TargetObservation.Absent
+                        SourcePath = "Library/notes.txt"
+                        TargetPath = "Library/notes.txt"
+                        Echo = EchoState.Clear
+                    }
+
+            updateOperation db initial.RepositoryId accepted preparedReplacement
+            complete db (readRepository db initial.RepositoryId).Value preparedReplacement
+
+            // A later change moves the applied tip past the replacement, so only the chained save keeps it.
+            let current = (readRepository db initial.RepositoryId).Value
+
+            let laterChange =
+                { accepted.Accepted.Value with
+                    OperationId = Guid.NewGuid()
+                    Item =
+                        { created with
+                            ItemId = Guid.NewGuid()
+                            LastChangeCursor = "opaque-later"
+                            Namespace = Some { created.Namespace.Value with Name = "other.bin" }
+                        }
+                }
+
+            let later = { incoming current.AppliedCursor "Library/other.bin" "Library/other.bin" None EchoState.Clear laterChange with CreatedAtTicks = 3L }
+            insertOperation db initial.RepositoryId later
+            complete db current later
+            pruneClassified db initial.RepositoryId 0
+            let afterApply = readOperations db initial.RepositoryId
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        afterApply
+                        |> Array.map (fun operation -> operation.OperationId),
+                        Is.EquivalentTo(
+                            [|
+                                create.OperationId
+                                replacement.OperationId
+                                chained.OperationId
+                                later.OperationId
+                            |]
+                        ),
+                        "Pruning removed part of the chain the pending save waits on."
+                    )
+
+                    Assert.That(
+                        LibrarySynchronization.editBase afterApply chained,
+                        Is.EqualTo((Ok(Some created): Result<LibraryItemDto option, Guid>)),
+                        "The chained save doesn't edit the item its predecessor's replacement created."
+                    ))
+            )
+
+            calls.Clear()
+            let! _ = LibrarySynchronization.submitReady Threading.CancellationToken.None server afterApply
+            Assert.That(calls, Is.EqualTo([ chained.OperationId ]), "The chained save didn't submit once the replacement applied.")
+        }
+
+    /// #1145 "Prepare after cleanup": a save whose upload finished, but which crashed before recording it, prepares again
+    /// after the window passed or cleanup ran, and Grace answers that the upload expired. Its frozen request goes in
+    /// without an upload, Grace answers with the permanent preparedContentExpired receipt, and the save is replaced the
+    /// same way. Before, a save had to be recorded as uploaded to take any rejection.
+    [<Test>]
+    let ``a save rejected as expired before its upload was recorded is replaced`` () =
+        task {
+            let _, db = location ()
+            do! initialize db
+            let initial, _ = prepared ()
+            enable db initial
+            let configuration = Grace.Shared.Client.Configuration.GraceConfiguration()
+            configuration.GraceStatusFile <- db
+            configuration.RepositoryId <- initial.RepositoryId
+            let placement = { Parent = { Kind = "root"; LibraryPath = Some "Library"; ItemId = None }; Name = "notes.txt" }
+            let save = savedNotes 1L [| 1uy |] (SavedBase.NewFile placement)
+            insertOperation db initial.RepositoryId save
+            let frozen = LibraryOperation.freezeRequest "frozen-request" save
+            updateOperation db initial.RepositoryId save frozen
+            Assert.That(frozen.Uploaded, Is.False)
+
+            let retired = LibrarySynchronization.recordReceiptAfterExpiredPrepare configuration frozen (expiredReceipt frozen)
+
+            let live =
+                readOperations db initial.RepositoryId
+                |> Array.filter (fun operation -> not operation.Terminal)
+                |> Array.exactlyOne
+
+            Assert.That(LibraryOperation.replacementOf retired, Is.EqualTo(Some live.OperationId))
+            Assert.That(live.SourceObject, Is.EqualTo save.SourceObject)
+
+            let contentChanged = { expiredReceipt frozen with ReasonCode = Some RejectionReason.ContentChanged }
+
+            throws<InvalidOperationException> (fun () ->
+                LibraryOperation.receive contentChanged frozen
+                |> ignore)
         }

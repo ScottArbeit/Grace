@@ -55,12 +55,6 @@ export interface LibraryContentPreparationDto {
      * @memberof LibraryContentPreparationDto
      */
     StoragePoolId: string;
-    /**
-     *
-     * @type {Date}
-     * @memberof LibraryContentPreparationDto
-     */
-    ExpiresAt: Date;
 }
 
 /**
@@ -73,7 +67,6 @@ export function instanceOfLibraryContentPreparationDto(value: object): value is 
     if (!('Size' in value) || value['Size'] === undefined) return false;
     if (!('AuthorizedScope' in value) || value['AuthorizedScope'] === undefined) return false;
     if (!('StoragePoolId' in value) || value['StoragePoolId'] === undefined) return false;
-    if (!('ExpiresAt' in value) || value['ExpiresAt'] === undefined) return false;
     return true;
 }
 
@@ -93,7 +86,6 @@ export function LibraryContentPreparationDtoFromJSONTyped(json: any, ignoreDiscr
         'Size': json['Size'],
         'AuthorizedScope': json['AuthorizedScope'],
         'StoragePoolId': json['StoragePoolId'],
-        'ExpiresAt': (new Date(json['ExpiresAt'])),
     };
 }
 
@@ -114,6 +106,5 @@ export function LibraryContentPreparationDtoToJSONTyped(value?: LibraryContentPr
         'Size': value['Size'],
         'AuthorizedScope': value['AuthorizedScope'],
         'StoragePoolId': value['StoragePoolId'],
-        'ExpiresAt': value['ExpiresAt'].toISOString(),
     };
 }

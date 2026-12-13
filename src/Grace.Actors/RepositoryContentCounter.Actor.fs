@@ -111,16 +111,18 @@ module RepositoryContentCounter =
             ]
         | _ -> []
 
-    /// Applies events changes to the RepositoryContentCounter actor state.
-    let private applyEvents (events: RepositoryContentCounterEvent list) (counter: RepositoryContentCounterDto) =
+    /// Applies events changes to the RepositoryContentCounter actor state. A zero crossing records its storage meter
+    /// change at `recordedAt`.
+    let private applyEvents (recordedAt: NodaTime.Instant) (events: RepositoryContentCounterEvent list) (counter: RepositoryContentCounterDto) =
         events
-        |> List.fold (fun current event -> RepositoryContentCounterDto.UpdateDto event current) counter
+        |> List.fold (fun current event -> RepositoryContentCounterDto.UpdateDto recordedAt event current) counter
 
-    /// Coordinates ok decision logic for the RepositoryContentCounter actor.
+    /// Coordinates ok decision logic for the RepositoryContentCounter actor. The counter's own clock, read as it
+    /// decides, is the time any storage meter change it records here starts; the caller's metadata time never is.
     let private okDecision counter operationId events intents wasReplay message =
         Ok
             {
-                Counter = applyEvents events counter
+                Counter = applyEvents (getCurrentInstant ()) events counter
                 OperationId = operationId
                 Events = events
                 Intents = intents
@@ -408,7 +410,7 @@ module RepositoryContentCounter =
                                     Revision = counter.Revision + 1L
                                 }
                     }
-                    |> RepositoryContentCounterDto.WithMeterChangeForCrossing counter.Count command.RebuiltCount (counter.Revision + 1L)
+                    |> RepositoryContentCounterDto.WithMeterChangeForCrossing counter.Count command.RebuiltCount (counter.Revision + 1L) (getCurrentInstant ())
 
                 Ok
                     {

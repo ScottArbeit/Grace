@@ -48,37 +48,34 @@ Environment variables, run modes, and test toggles are listed in `src/docs/ENVIR
 
 ## The lifecycle
 
-```text
-plan -> issue -> branch -> slices (test, change, commit) -> PR -> Validate + review -> fix pass -> approval -> merge -> cleanup
-```
+| Stage | What to check |
+| --- | --- |
+| Ready to implement | The outcome, scope, and acceptance checks are clear. Resolve decisions that affect this slice. |
+| Ready to publish | The PR delivers its agreed slice, focused checks pass, and the author has checked the diff. Start CI and independent review together. |
+| Ready to merge | Required evidence, review, repairs, CI, and Scott's approval cover the exact head. |
+| Ready to close the issue | The work has landed where promised and all issue checks are satisfied, even if it took several PRs. |
 
-Outside contributors use the usual GitHub fork and pull request flow; the rest of this file still applies. Include any
-AI prompts that helped with diagnosis or implementation in the PR description.
+Outside contributors use the GitHub fork and pull request flow. Include any AI prompts that helped with diagnosis or
+implementation in the PR description. Omit secrets and private information.
 
 ## Planning
 
-A request to plan stays in chat until someone asks for tracked work. A good plan states:
+Keep planning in chat until asked to track or implement work. Define the outcome, why it matters, what is out of
+scope, and observable "Done when" checks. Identify risks to stored data, ordering, permissions, and public contracts.
+For a new read route, specify freshness after a write, failure responses, deadline, and expected documents and grain
+calls per read.
 
-- the goal: what a user or operator will be able to do or see, and why it matters for Grace;
-- done when: checks anyone can run on the finished PR (a command and its expected output, a test that fails on `main`
-  today, an HTTP call, a screenshot);
-- what is deliberately left out;
-- the risky parts: durable state, effect order, authority, public or persisted contracts;
-- for a new read route: how soon a read must reflect a write, what the caller gets when a dependency fails, the
-  deadline, and what one read costs at the size you expect (documents read, grain calls).
+Check prior decisions and look up facts. Adjust implementation steps within the agreed scope. Ask Scott with a
+recommendation before changing the outcome, domain terms, durable state rules, who decides, permissions, public
+contracts, or material risk. If blocked, name the action, dependency, and owner. Continue independent work.
 
-Ask about real product decisions and bring a recommendation. Look up facts yourself.
+### Stateful or destructive work
 
-### Stateful or destructive work: prove the algorithm first
-
-When correctness depends on effect order, commit points, partial failure, restart, retries with unknown outcomes,
-concurrency, or more than one authoritative store, build a small throwaway executable witness before writing production
-code. It should model the states and effects, inject failure at each meaningful step, restart from the captured state,
-and end with a verdict: proven, simplified, or blocked. Keep it off the production branch and carry its decisions into
-the issue. A diagram is not proof. Before production code, give the witness and the issue to a reviewer with fresh
-context. Ask for an order of events a realistic actor could cause that the witness doesn't run, and for any step where
-the witness's commit point differs from the real code's. Add what it finds to the witness, rerun it, and record the
-decisions in the issue.
+When correctness depends on effect order, commit points, interrupted work, restart, ambiguous retries, concurrency,
+or agreement between stores, build a disposable executable model before production code. Inject failures between
+steps and restart from saved state. Have a fresh reviewer compare the model's commit points with the code and look for
+missing realistic sequences. Run those cases and record the result (proven, simplified, or blocked) and decisions
+in the issue. Keep the model off the production branch.
 
 ## Issues
 
@@ -88,10 +85,9 @@ propagation. Decisions and their reasons live in the issue and its PR.
 
 ### Epics
 
-For multi-step work, create an epic issue that holds the outcome, the decisions made, and a short dependency list. Then
-create only the first child: a **tracer**, the thinnest slice that proves one user-visible behavior end to end through
-the real public boundary. Plan the next children after the tracer lands, using what it taught. If more than two enabling
-PRs are needed before the tracer, the slice or scope is too big.
+For multi-step work, record the outcome, decisions, and dependencies in an epic. Start with a **tracer**, the
+smallest useful behavior through the real public interface. Create only that child and necessary prerequisites.
+Plan subsequent children from what you learn when the tracer lands.
 
 Link children with GitHub's native sub-issue relationship (body checklists and comments are not enough):
 
@@ -121,62 +117,52 @@ git fetch --prune origin
 git worktree add ../Grace-gh-184 -b agent/184-short-slug origin/main
 ```
 
-Leave unrelated local changes alone. If the work needs files well outside what the issue described, say so on the issue
-before continuing.
-
-Don't run parallel branches that edit the same `.fsproj` compile list, `Startup.Server.fs`, or shared test helpers; F#
-compile order makes those conflicts predictable. Land them one after another.
+Keep one writer per issue. Leave unrelated changes alone. Record unexpected dependencies on the issue.
+Sequence changes that touch the same F# compile list, `Startup.Server.fs`, or shared test helper.
 
 ## Building in slices
 
-Before the first slice, try each "Done when" check by hand on current `main` and note on the issue what `main` does
-today. Each check should fail for the reason the issue gives. If one already passes, fails for a different reason, or
-needs something that doesn't exist yet (a route, a command, a user action that produces the state), correct the issue
-first: narrow the check, or name the missing piece as a prerequisite. If that changes what the issue promises, ask
-Scott.
+Check relevant behavior on the base. Record what already works, what fails and why, and what cannot run yet.
+Keep behavior that must survive a refactor in the acceptance checks. If the baseline contradicts the goal,
+resolve the discrepancy before changing the promise.
 
-Work in vertical slices. For each behavior change:
-
-1. Write a focused test that fails for the right reason.
-2. Make the smallest change that passes it.
-3. Refactor while it stays green.
-4. Format, run the focused proof, run `git diff --check`, and commit.
-
-Mechanical edits and Markdown changes don't need a failing test first; their proof is the build, lint, or a rendered
-check.
+1. Start with the observable result through the real caller. Use an existing test if it catches the failure.
+   For a gap, write the failing test before the fix. Derive the expected result from the contract or a known example.
+1. Make the smallest complete change that passes. Refactor while the checks stay green.
+1. Format, run focused checks and `git diff --check`, review your diff, and commit.
 
 ## Verification
 
-The issue's "Done when" list is the contract, and the PR shows evidence for each item on its head. Choose the proof by
-the kind of change; a change gets every row that applies.
+Apply every relevant row to this PR's scope. Record the command, revision, and result. A skipped test or failed
+setup leaves the behavior unverified.
 
-| Change | Proof |
+| Change | Evidence |
 | --- | --- |
 | Markdown and agent guidance | `npx --yes markdownlint-cli2 <files>` and `git diff --check` |
-| Mechanical code: rename, move, formatting | Build and existing tests; no new tests |
-| Logic or contract types | Focused tests from the issue's examples; FsCheck properties where an invariant matters |
+| Mechanical code changes (rename, move, formatting) | Build and existing tests |
+| Logic or contract types | Focused tests from the issue's examples and FsCheck properties where an invariant matters |
 | User-visible CLI, HTTP route, or SDK behavior | Tests plus a **demo** (below) |
-| Durable state, effect order, retries, restart | The algorithm witness first, then a test that forces the costliest interruption or retry through the real caller (a sync pass, a server route): stop between the two durable steps, restart, and assert what the user ends up with. |
+| Durable state, effect order, retries, restart | Start with the executable model. Force the costliest interruption or retry through a real caller, such as a sync pass or server route. Stop between durable steps, restart, and check the user-visible outcome. |
 | Authorization or hidden resources | A test that an unauthorized caller can't tell hidden from missing |
 | Scripts or workflows | Parse them, then a meaningful dry run |
 | Performance | Measured numbers before and after |
 | Windows-only behavior (Library sync, the Windows filesystem contract) | The `windows-cli` job in `Validate`, plus `pwsh ./scripts/validate-windows-hosted.ps1` on the PR head. A skipped test is not a pass. |
 
-**Red-on-revert.** Every new or changed test must fail when the behavior it covers is absent. Run it against the base,
-or against the head with the change's logic reverted or stubbed out, and record "red without the change, green with it"
-in the PR. A compile error isn't red: for new API, stub the new member (throw or return a default) and show the test
-failing on an assertion. A test that can't go red only re-derives the code; rewrite it or drop it. Tests edited only by
-a mechanical change are exempt.
+**Test sensitivity.** For new or changed behavioral tests, show the intended assertion failing without the behavior
+and passing on the head. Use the base or temporarily remove the relevant logic in an isolated copy (red-on-revert).
+For a new API, a stub can let the test compile. Compilation errors don't count. A characterization test can pass
+before and after a refactor. Demonstrate that it catches a plausible break in the preserved behavior. Mechanical
+edits and Markdown changes need no new test.
 
-**Demo.** For a change a user can see, stop any Grace already running on `:5000` (the script reuses a healthy server,
-which may be an old build), start local Grace with `pwsh ./scripts/start-debuglocal.ps1`, and set the environment it
-prints. Run the command or call the route the way a user would; for an SDK change, run a CLI command that goes through
-the changed path, or a short `dotnet fsi` script that calls the SDK. Paste the command and trimmed output under the
-"Done when" item it proves, with tokens redacted, and stop the AppHost with the `Stop-Process` command the script
-printed. Changes users can't see skip this.
+**Demo.** Use the PR head. Run the real command or route. For an SDK change, use a CLI command that exercises it
+or a short `dotnet fsi` script. Include the command and trimmed, safe output. Omit tokens and private data.
 
-Focused local proof shows a slice is correct; GitHub `Validate` certifies the pull request across the whole repository,
-so don't run the full suite locally just to repeat it. `pwsh ./scripts/validate.ps1 -Fast` is an optional broad local
+For a separate local stack, run `& ./scripts/start-debuglocal.ps1 -Isolated` in PowerShell 7.7+ with the
+[test Service Bus setting](src/docs/ENVIRONMENT.md#azure-service-bus-for-local-aspire).
+Stop your stack with `& ./scripts/start-debuglocal.ps1 -Isolated -Stop`. If using the default stack, verify the
+server on port 5000 is running your revision. Leave other people's processes alone.
+
+Use focused checks locally. Let GitHub `Validate` run the broader suite. `pwsh ./scripts/validate.ps1 -Fast` is an optional broad local
 check (no Aspire). `-Full` runs everything, including the Aspire integration tests; use it to reproduce or diagnose
 integration failures, or when CI is unavailable.
 
@@ -199,52 +185,48 @@ To check what a run used:
 
 ## Pull requests
 
-Open a normal, ready-for-review PR once the first complete version is pushed and its focused proof passes. Use
-`.github/PULL_REQUEST_TEMPLATE.md`. Link the issue with `Closes #123` (or `Part of #123` for a PR into an epic branch).
-Keep the body short: what changed, the evidence for each "Done when" item on this head, the review outcome, and what
-wasn't verified.
+When focused checks pass on the complete slice, push it and open or update a ready-for-review PR using the
+[template](.github/PULL_REQUEST_TEMPLATE.md). Start independent review while CI runs. Update results as they arrive.
+
+- Use `Closes #123` only for a PR into `main` that completes the issue.
+- Use `Part of #123` for partial work or a PR into an epic branch. Identify the checks this PR covers and leave
+  the rest on the issue. A partial PR must work safely on its target branch.
 
 ## Review
 
-Every PR gets one independent review of the whole change, from a reviewer with fresh context. Use a model from a
-different provider than the one that wrote the change if possible, and otherwise a different model from the same
-provider. Brief the reviewer with the issue and the diff, not the implementer's summary, and give it its own worktree at
-the PR head so it can run tests. The rubric is `.github/code_review_instructions.md`: check the
-evidence first, then look for what can be removed, then for defects. A defect finding comes with a failing test, a
-reproduction, or direct static evidence; speculative hardening is not a finding.
+Give a fresh reviewer the issue, agreed scope, base, head, and diff. Use a different provider when possible,
+otherwise a different model. Give the reviewer a separate checkout at the PR head. Follow the
+[review rubric](.github/code_review_instructions.md) for one full review and focused checks of repairs.
 
-Decide once which findings to accept, fix them together in one pass, then have the same reviewer (or a fresh one) check
-only those fixes and anything they directly affect. Before fixing an accepted defect, state the rule it broke and find
-the other callers or steps that rely on the same rule; fix every one that breaks it in the same pass, and list the rule
-and the places you checked in the PR's Review section. Do not restart a whole-diff review because the head changed.
-Concerns outside the issue's goal become new issues, not fixes in this PR. If the fix check turns up a new blocker
-outside the fixes, or the review shows the issue needs a new product decision, stop and ask Scott.
+Decide which findings to accept and record why. For each defect, identify the broken rule, check other callers
+that rely on it, and repair all affected paths in scope together. List the rule and callers in the PR. Track
+unrelated concerns separately. Bring product choices to Scott and continue work that doesn't depend on them.
 
-For changes to persisted, wire, or public types, Scott may also ask for a **Shape Review**: a short HTML report that
-explains the changed types and what states they allow.
+Scott may request a **Shape Review** for persisted, wire, or public types. Explain the changed types and the states
+they allow in a short HTML report.
 
 ## Merge and cleanup
 
-Scott approves every merge, and the approval covers the exact head he reviewed. The PR needs a green `Validate` on that
-head; a change to Windows-only behavior also needs a green `windows-hosted` status on that head. After merge:
+Require a completed review, verified repairs, all evidence for this PR, and green `Validate` on the final head.
+Windows-only changes also require green `windows-hosted` on that head. Scott approves every merge for the exact
+head he reviewed. A new head needs his approval.
 
-1. Confirm `main` contains the change and the issue is closed.
-2. Delete the remote branch, remove the worktree, and delete the local branch.
-3. Run `git fetch --prune` and `git pull --ff-only` on local `main`.
-
-For an epic, update its dependency list and choose the next child.
+1. Confirm the target branch contains the change. Close the issue only after verifying all its checks on the
+   intended branch. Otherwise keep it open, update dependencies, and advance the next slice.
+1. Remove only the merged PR's branches and worktrees after checking for unpushed work, local changes, and other
+   users. Keep shared epic branches and checkouts needed for remaining work.
+1. Run `git fetch --prune` and fast-forward local `main` with `git pull --ff-only` when safe.
 
 ## Escapes
 
-When a bug reaches `main`, or Scott catches one at approval, open an issue labeled `escape` that names the check that
-would have caught it. Fix the bug, then add that one check to the Verification table or the review rubric. The process
-grows from real escapes, not imagined ones.
+When a bug reaches `main` or Scott catches one at approval, open an issue labeled `escape`. Identify the missed
+check. Add it to the verification table or rubric if it's missing. Add a behavioral test only for a coverage gap,
+before implementing the fix.
 
 ## Working with subagents
 
-Subagents are optional. Use them for independent review and for parallel read-only investigation. One issue has one
-writer at a time. Give a subagent a fresh context and a complete brief: the issue, the exact revision, what to do, and
-what to return.
+Subagents are optional for independent review and parallel read-only investigation. Give each a fresh context,
+the issue, exact revision, task, and expected result.
 
 ## Earlier docs
 

@@ -207,6 +207,16 @@ module Branch =
         graceError.Properties.Add("Path", context.Request.Path.Value)
         context.Items[ branchHashLookupErrorItemKey ] <- graceError
 
+    /// Records a pre-change rejection when the selected root's recursive traversal is missing declared DirectoryVersions,
+    /// naming them so a client can rebuild exactly what is gone.
+    let private setMissingDirectoryVersionsError (context: HttpContext) (missingDirectoryVersionIds: DirectoryVersionId array) correlationId =
+        let graceError =
+            GraceError.Create "Reference root DirectoryVersion's tree is missing DirectoryVersions." correlationId
+            |> Grace.Types.DirectoryVersion.MissingDirectoryVersions.addTo (List.ofArray missingDirectoryVersionIds)
+
+        graceError.Properties[ "Path" ] <- context.Request.Path.Value
+        context.Items[ branchHashLookupErrorItemKey ] <- graceError
+
     /// Gets try get branch hash lookup error data needed by the server flow.
     let private tryGetBranchHashLookupError (context: HttpContext) =
         let mutable item = null
@@ -1003,7 +1013,41 @@ module Branch =
                         //logToConsole
                         //    $"In Branch.Server.processCommand: command: {commandName}; OwnerId: {graceIds.OwnerIdString}; OrganizationId: {graceIds.OrganizationIdString}; RepositoryId: {graceIds.RepositoryIdString}; BranchId: {graceIds.BranchIdString}."
 
-                        match! actorProxy.Handle cmd (createMetadata context) with
+                        let dispatch =
+                            task {
+                                match cmd with
+                                | BranchCommand.Assign _
+                                | BranchCommand.Promote _
+                                | BranchCommand.Commit _
+                                | BranchCommand.Checkpoint _
+                                | BranchCommand.Save _
+                                | BranchCommand.Tag _
+                                | BranchCommand.CreateExternal _
+                                | BranchCommand.Rebase _ ->
+                                    let! policy =
+                                        task {
+                                            try
+                                                let! paths =
+                                                    PermissionEvaluatorDefaults.directoryWritePolicy graceIds graceIds.BranchId context.User correlationId
+
+                                                return Ok paths
+                                            with
+                                            | _ -> return Error(GraceError.Create PermissionEvaluation.UnavailableMessage correlationId)
+                                        }
+
+                                    match policy with
+                                    | Error error -> return Error error
+                                    | Ok None -> return Error(GraceError.Create "Reference path permission denied." correlationId)
+                                    | Ok (Some (grants, denials)) ->
+                                        return!
+                                            actorProxy.HandleWithDirectoryPermissions
+                                                cmd
+                                                (createMetadata context)
+                                                (Some(graceIds.RepositoryId, graceIds.BranchId, grants, denials))
+                                | _ -> return! actorProxy.Handle cmd (createMetadata context)
+                            }
+
+                        match! dispatch with
                         | Ok graceReturnValue ->
                             graceReturnValue
                                 .enhance(parameterDictionary)
@@ -1046,7 +1090,15 @@ module Branch =
                                 .enhance ("Path", context.Request.Path.Value)
                             |> ignore
 
-                            return! context |> result400BadRequest graceError
+                            match graceError.Error with
+                            | "Reference path permission denied." -> return! RequestErrors.FORBIDDEN "Forbidden." earlyReturn context
+                            | PermissionEvaluation.UnavailableMessage ->
+                                return!
+                                    (setStatusCode 503
+                                     >=> text PermissionEvaluation.UnavailableMessage)
+                                        earlyReturn
+                                        context
+                            | _ -> return! context |> result400BadRequest graceError
                     }
 
                 let validationResults = validations parameters
@@ -1240,6 +1292,9 @@ module Branch =
                 let directoryVersionActor = DirectoryVersion.CreateActorProxy directoryVersion.DirectoryVersionId repositoryId correlationId
                 let! descendants = directoryVersionActor.GetRecursiveDirectoryVersions false correlationId
 
+                // The traversal is already read for the Library check; checking it in memory adds no reads.
+                let missingDirectoryVersionIds = Grace.Actors.MissingDirectoryVersionChecks.inTraversal directoryVersion descendants
+
                 let candidatePaths =
                     seq {
                         yield string directoryVersion.RelativePath
@@ -1260,7 +1315,7 @@ module Branch =
                                 })
                     }
 
-                return!
+                let! command =
                     libraryCheckedReferenceCommand
                         context
                         (Services.tryFindLibraryPathAndAnchor repositoryId correlationId)
@@ -1270,6 +1325,11 @@ module Branch =
                         candidatePaths
                         referenceText
                         correlationId
+
+                if missingDirectoryVersionIds.Length > 0 then
+                    setMissingDirectoryVersionsError context missingDirectoryVersionIds correlationId
+
+                return command
             // These paths never read the Library catalog, so the Reference is left unanchored rather than inferred.
             | Services.NoMatches -> return createCommand (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
             | Services.AmbiguousMatches _ ->

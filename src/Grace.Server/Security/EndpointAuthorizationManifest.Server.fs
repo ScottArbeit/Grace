@@ -23,10 +23,15 @@ module EndpointAuthorizationManifest =
         | AllOf of EndpointSecurity list
 
     /// Represents endpoint security definition used by Grace Server APIs and background services.
-    type EndpointSecurityDefinition = { Method: string; Path: string; Security: EndpointSecurity }
+    /// OpenWhenRepositoryDeleted keeps the endpoint answering when the repository its request names is deleted; every
+    /// other endpoint that names a repository answers 400 RepositoryIsDeleted then (#1220).
+    type EndpointSecurityDefinition = { Method: string; Path: string; Security: EndpointSecurity; OpenWhenRepositoryDeleted: bool }
 
     /// Describes an HTTP endpoint and the Grace permission it requires.
-    let endpoint method_ path security = { Method = method_; Path = path; Security = security }
+    let endpoint method_ path security = { Method = method_; Path = path; Security = security; OpenWhenRepositoryDeleted = false }
+
+    /// Keeps an endpoint answering when the repository its request names is deleted.
+    let openWhenRepositoryDeleted definition = { definition with OpenWhenRepositoryDeleted = true }
 
     let definitions: EndpointSecurityDefinition list =
         [
@@ -147,7 +152,11 @@ module EndpointAuthorizationManifest =
                 "/branch/promote"
                 (AnyOf [ Authorized(BranchAdmin, Branch)
                          Authorized(BranchWrite, Branch) ])
-            endpoint "POST" "/branch/rebase" Authenticated
+            endpoint
+                "POST"
+                "/branch/rebase"
+                (AnyOf [ Authorized(BranchAdmin, Branch)
+                         Authorized(BranchWrite, Branch) ])
             endpoint
                 "POST"
                 "/branch/save"
@@ -201,8 +210,9 @@ module EndpointAuthorizationManifest =
             endpoint
                 "POST"
                 "/directory/create"
-                (AnyOf [ Authorized(RepositoryAdmin, Repository)
-                         Authorized(RepositoryWrite, Repository) ])
+                (AllOf [ Authorized(RepositoryRead, Repository)
+                         Authorized(BranchWrite, Branch)
+                         Authorized(PathWrite, Path) ])
             endpoint "POST" "/directory/get" Authenticated
             endpoint "POST" "/directory/getByDirectoryIds" Authenticated
             endpoint "POST" "/directory/getBySha256Hash" Authenticated
@@ -212,8 +222,9 @@ module EndpointAuthorizationManifest =
             endpoint
                 "POST"
                 "/directory/saveDirectoryVersions"
-                (AnyOf [ Authorized(RepositoryAdmin, Repository)
-                         Authorized(RepositoryWrite, Repository) ])
+                (AllOf [ Authorized(RepositoryRead, Repository)
+                         Authorized(BranchWrite, Branch)
+                         Authorized(PathWrite, Path) ])
             endpoint "GET" "/healthz" AllowAnonymous
             endpoint "POST" "/libraries/catalog/get" (Authorized(RepositoryRead, Repository))
             endpoint "POST" "/libraries/list" (Authorized(LibraryRead, Repository))
@@ -279,6 +290,7 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/repository/delete" Authenticated
             endpoint "POST" "/repository/exists" Authenticated
             endpoint "POST" "/repository/get" (Authorized(RepositoryRead, Repository))
+            |> openWhenRepositoryDeleted
             endpoint "POST" "/repository/getBranches" Authenticated
             endpoint "POST" "/repository/getBranchesByBranchId" Authenticated
             endpoint "POST" "/repository/getReferencesByReferenceId" (Authorized(RepositoryRead, Repository))
@@ -298,6 +310,7 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/repository/setStatus" Authenticated
             endpoint "POST" "/repository/setVisibility" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/undelete" Authenticated
+            |> openWhenRepositoryDeleted
             endpoint "GET" "/usage/storage" (Authorized(OwnerAdmin, Owner))
             endpoint "POST" "/review/checkpoint" Authenticated
             endpoint "POST" "/review/candidate/attestations" Authenticated
@@ -349,3 +362,13 @@ module EndpointAuthorizationManifest =
             endpoint "GET" "/metrics" (Authorized(SystemAdmin, System))
             endpoint "GET" "/notifications" Authenticated
         ]
+
+    /// The endpoints that keep answering when the repository their request names is deleted, as "METHOD /path".
+    let private openWhenRepositoryDeletedRoutes =
+        definitions
+        |> List.filter (fun definition -> definition.OpenWhenRepositoryDeleted)
+        |> List.map (fun definition -> $"{definition.Method} {definition.Path}")
+        |> fun routes -> System.Collections.Generic.HashSet<string>(routes, System.StringComparer.OrdinalIgnoreCase)
+
+    /// Reports whether the endpoint keeps answering when the repository its request names is deleted.
+    let isOpenWhenRepositoryDeleted (method_: string) (path: string) = openWhenRepositoryDeletedRoutes.Contains($"{method_} {path}")

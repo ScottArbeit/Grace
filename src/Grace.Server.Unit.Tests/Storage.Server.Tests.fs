@@ -1,5 +1,6 @@
 namespace Grace.Server.Tests
 
+open Giraffe
 open Grace.Server
 open Grace.Actors.Interfaces
 open Grace.Shared
@@ -8,11 +9,14 @@ open Grace.Types.ContentBlockMetadata
 open Grace.Types.Repository
 open Grace.Types.Library
 open Grace.Types.UploadSession
+open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.DependencyInjection
 open NUnit.Framework
 open System
 open System.IO
 open System.Reflection
 open System.Text
+open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 
@@ -65,6 +69,34 @@ type StorageContentBlockSdkContract() =
     let libraryManifest () =
         let payload = bytes "Library upload payload"
         buildManifest "fastcdc-v1" payload [| contentBlockPayload 0L payload |]
+
+    /// Answers a scoped lookup the way the dedupe index does: a point read of the manifest record by its key, then of
+    /// the block's metadata by its key. `records` and `metadata` stand in for the stored records.
+    let scopedLookup
+        (records: DedupeIndex.DedupeManifestRecord list)
+        (metadata: ContentBlockMetadata list)
+        (storagePoolId: StoragePoolId)
+        (repositoryId: RepositoryId)
+        (authorizedScope: RelativePath)
+        (manifestAddress: ManifestAddress)
+        (contentBlockAddress: ContentBlockAddress)
+        =
+        let key = DedupeIndex.manifestRecordKey storagePoolId repositoryId manifestAddress
+
+        let record =
+            records
+            |> List.tryFind (fun record -> DedupeIndex.manifestRecordKey record.StoragePoolId record.RepositoryId record.ManifestAddress = key)
+
+        let blockMetadata =
+            metadata
+            |> List.tryFind (fun item ->
+                item.StoragePoolId = storagePoolId
+                && item.ContentBlockAddress = contentBlockAddress)
+
+        match record with
+        | Some record when DedupeIndex.manifestRecordAuthorizesBlock storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress record ->
+            DedupeIndex.authoritativeMetadataForBlock storagePoolId contentBlockAddress blockMetadata
+        | _ -> None
 
     /// Asserts the content Block Parameter Shape condition so failures identify the violated server unit storage invariant.
     let assertContentBlockParameterShape typeName =
@@ -163,13 +195,6 @@ type StorageContentBlockSdkContract() =
                 ETag = Some "etag-recorded"
             }
 
-        let currentRoutePlacement =
-            { recordedPlacement with
-                StorageAccountName = "current-account"
-                StorageContainerName = StorageContainerName "current-container"
-                ObjectKey = "cas/content/aaaaaaaa"
-            }
-
         let metadata =
             { ContentBlockMetadata.Empty with
                 StoragePoolId = storagePoolId
@@ -178,97 +203,149 @@ type StorageContentBlockSdkContract() =
                 MetadataVersion = 7L
             }
 
-        let registration: DedupeIndex.RuntimeFinalizedManifestRegistration =
-            {
-                StoragePoolId = storagePoolId
-                Session = { UploadSessionDto.Default with AuthorizedScope = authorizedScope }
-                ManifestAddress = manifestAddress
-                Blocks =
-                    [|
-                        { Address = contentBlockAddress; ChunkAddresses = Array.empty }
-                    |]
-            }
-
-        let state = { DedupeIndex.DedupeIndexState.Empty with FinalizedManifests = [| registration |]; MetadataRecords = [| metadata |] }
-
         let repositoryId = Guid.Parse("36805fab-e95a-409e-84c2-4b02698d18c8")
         let otherRepositoryId = Guid.Parse("d12cf61c-d824-4199-98d0-b83b57e1ecc5")
-        let registration = { registration with Session = { registration.Session with RepositoryId = repositoryId } }
-        let state = { state with FinalizedManifests = [| registration |] }
 
-        let selected = Storage.tryFindFinalizedScopedContentBlockMetadata storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress state
+        let recordAt (scope: string) : DedupeIndex.DedupeManifestRecord =
+            {
+                StoragePoolId = storagePoolId
+                RepositoryId = repositoryId
+                AuthorizedScopes =
+                    [|
+                        DedupeIndex.normalizeScopePath scope
+                    |]
+                ManifestAddress = manifestAddress
+                ContentBlockAddresses = [| contentBlockAddress |]
+            }
 
-        Assert.That(selected, Is.EqualTo(Some metadata))
-        Assert.That(selected.Value.StoragePlacement, Is.Not.EqualTo(currentRoutePlacement))
+        let lookup records pool repo scope manifest block = scopedLookup records [ metadata ] pool repo scope manifest block
 
-        let parentScopeRegistration = { registration with Session = { registration.Session with AuthorizedScope = "/download" } }
+        let exact = [ recordAt authorizedScope ]
 
-        let parentScopeState = { state with FinalizedManifests = [| parentScopeRegistration |] }
+        Assert.That(lookup exact storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress, Is.EqualTo(Some metadata))
 
-        let parentScopeRejected =
-            Storage.tryFindFinalizedScopedContentBlockMetadata storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress parentScopeState
+        let parentScope = [ recordAt "/download" ]
+        Assert.That(lookup parentScope storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress, Is.EqualTo(None))
+        Assert.That(lookup parentScope storagePoolId repositoryId "/download/sibling.bin" manifestAddress contentBlockAddress, Is.EqualTo(None))
 
-        Assert.That(parentScopeRejected, Is.EqualTo(None))
+        Assert.That(
+            lookup parentScope storagePoolId repositoryId "/download-sibling/recorded-placement.bin" manifestAddress contentBlockAddress,
+            Is.EqualTo(None)
+        )
 
-        let sameDirectorySiblingRejected =
-            Storage.tryFindFinalizedScopedContentBlockMetadata
-                storagePoolId
-                repositoryId
-                "/download/sibling.bin"
-                manifestAddress
-                contentBlockAddress
-                parentScopeState
+        let rootScope = [ recordAt "/" ]
+        Assert.That(lookup rootScope storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress, Is.EqualTo(None))
+        Assert.That(lookup rootScope storagePoolId repositoryId "/" manifestAddress contentBlockAddress, Is.EqualTo(Some metadata))
 
-        Assert.That(sameDirectorySiblingRejected, Is.EqualTo(None))
+        Assert.That(lookup exact storagePoolId repositoryId "/other/scope.bin" manifestAddress contentBlockAddress, Is.EqualTo(None))
 
-        let rootScopeRegistration = { registration with Session = { registration.Session with AuthorizedScope = "/" } }
+        Assert.That(lookup exact storagePoolId repositoryId "   " manifestAddress contentBlockAddress, Is.EqualTo(None))
+        Assert.That(lookup exact storagePoolId repositoryId authorizedScope "manifest-other" contentBlockAddress, Is.EqualTo(None))
+        Assert.That(lookup exact "pool-other" repositoryId authorizedScope manifestAddress contentBlockAddress, Is.EqualTo(None))
+        Assert.That(lookup exact storagePoolId otherRepositoryId authorizedScope manifestAddress contentBlockAddress, Is.EqualTo(None))
 
-        let rootScopeState = { state with FinalizedManifests = [| rootScopeRegistration |] }
+    /// Verifies that the content block download handler asks the scoped lookup for exactly the request's storage pool,
+    /// repository, scope, manifest, and block, and signs the placement that lookup returns.
+    [<Test>]
+    member _.ContentBlockDownloadHandlerLooksUpTheRequestScopeAndSignsItsPlacement() =
+        task {
+            let correlationId = "content-block-download-handler"
+            let ownerId = Guid.Parse("5f0b4d7e-3c1a-4c55-9a51-0d8a3f6b2e11")
+            let organizationId = Guid.Parse("8a2e6c90-77d4-4f3b-b1a8-6e5d0c4f9a22")
+            let repositoryId = Guid.Parse("c3d9a1f4-2b6e-4d80-9e17-4a5b6c7d8e33")
+            let storagePoolId = StoragePoolId "pool-download-handler"
+            let authorizedScope = "/download/handler.bin"
+            let manifestAddress = ManifestAddress(String('b', 64))
+            let contentBlockAddress = ContentBlockAddress(String('c', 64))
 
-        let rootScopeSelected =
-            Storage.tryFindFinalizedScopedContentBlockMetadata storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress rootScopeState
+            let placement =
+                {
+                    StorageAccountName = "handler-account"
+                    StorageContainerName = StorageContainerName "handler-container"
+                    ObjectKey = "cas/content/handler"
+                    ETag = Some "etag-handler"
+                }
 
-        Assert.That(rootScopeSelected, Is.EqualTo(None))
+            let metadata =
+                { ContentBlockMetadata.Empty with
+                    StoragePoolId = storagePoolId
+                    ContentBlockAddress = contentBlockAddress
+                    StoragePlacement = placement
+                    MetadataVersion = 3L
+                }
 
-        let exactRootScopeSelected =
-            Storage.tryFindFinalizedScopedContentBlockMetadata storagePoolId repositoryId "/" manifestAddress contentBlockAddress rootScopeState
+            let signedUri = Uri("https://handler-account.blob.core.windows.net/handler-container/cas/content/handler?sig=test")
+            let lookups = ResizeArray<CorrelationId * StoragePoolId * RepositoryId * RelativePath * ManifestAddress * ContentBlockAddress>()
+            let signed = ResizeArray<ContentBlockStoragePlacement * CorrelationId>()
 
-        Assert.That(exactRootScopeSelected, Is.EqualTo(Some metadata))
+            let scopedLookup correlationId pool repository scope manifest block =
+                lookups.Add((correlationId, pool, repository, scope, manifest, block))
+                Task.FromResult(Some metadata)
 
-        let namesakeSiblingRejected =
-            Storage.tryFindFinalizedScopedContentBlockMetadata
-                storagePoolId
-                repositoryId
-                "/download-sibling/recorded-placement.bin"
-                manifestAddress
-                contentBlockAddress
-                parentScopeState
+            let signReadUri placement correlationId =
+                signed.Add((placement, correlationId))
+                Task.FromResult(Ok signedUri)
 
-        Assert.That(namesakeSiblingRejected, Is.EqualTo(None))
+            use services =
+                ServiceCollection()
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                    .BuildServiceProvider()
 
-        let rejected =
-            Storage.tryFindFinalizedScopedContentBlockMetadata storagePoolId repositoryId "/other/scope.bin" manifestAddress contentBlockAddress state
+            let parameters = Parameters.Storage.GetContentBlockDownloadUriParameters()
+            parameters.OwnerId <- $"{ownerId}"
+            parameters.OrganizationId <- $"{organizationId}"
+            parameters.RepositoryId <- $"{repositoryId}"
+            parameters.StoragePoolId <- storagePoolId
+            parameters.AuthorizedScope <- authorizedScope
+            parameters.ManifestAddress <- manifestAddress
+            parameters.ContentBlockAddress <- contentBlockAddress
+            parameters.CorrelationId <- correlationId
 
-        Assert.That(rejected, Is.EqualTo(None))
+            let context = DefaultHttpContext()
+            context.RequestServices <- services
+            context.Request.Method <- "POST"
+            context.Request.Path <- PathString "/storage/getContentBlockDownloadUri"
+            context.Request.ContentType <- "application/json"
+            context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(parameters, Constants.JsonSerializerOptions)))
+            context.Response.Body <- new MemoryStream()
+            context.Items[ Constants.CorrelationId ] <- correlationId
 
-        let blankScopeRejected = Storage.tryFindFinalizedScopedContentBlockMetadata storagePoolId repositoryId "   " manifestAddress contentBlockAddress state
+            context.Items[ nameof GraceIds ] <-
+                { GraceIds.Default with
+                    OwnerId = ownerId
+                    OwnerIdString = $"{ownerId}"
+                    OrganizationId = organizationId
+                    OrganizationIdString = $"{organizationId}"
+                    RepositoryId = repositoryId
+                    RepositoryIdString = $"{repositoryId}"
+                    CorrelationId = correlationId
+                    HasOwner = true
+                    HasOrganization = true
+                    HasRepository = true
+                }
 
-        Assert.That(blankScopeRejected, Is.EqualTo(None))
+            let handler = Storage.getContentBlockDownloadUriWith scopedLookup signReadUri
+            let! _ = handler (fun ctx -> Task.FromResult(Some ctx)) context
+            context.Response.Body.Position <- 0L
+            use reader = new StreamReader(context.Response.Body)
+            let! body = reader.ReadToEndAsync()
 
-        let wrongManifestRejected =
-            Storage.tryFindFinalizedScopedContentBlockMetadata storagePoolId repositoryId authorizedScope "manifest-other" contentBlockAddress state
+            Assert.That(
+                List.ofSeq lookups,
+                Is.EqualTo(
+                    [
+                        (correlationId, storagePoolId, repositoryId, authorizedScope, manifestAddress, contentBlockAddress)
+                    ]
+                ),
+                "The handler must ask the scoped lookup once, for exactly the request's pool, repository, scope, manifest, and block."
+            )
 
-        Assert.That(wrongManifestRejected, Is.EqualTo(None))
-
-        let wrongPoolRejected =
-            Storage.tryFindFinalizedScopedContentBlockMetadata "pool-other" repositoryId authorizedScope manifestAddress contentBlockAddress state
-
-        Assert.That(wrongPoolRejected, Is.EqualTo(None))
-
-        let crossRepositoryRejected =
-            Storage.tryFindFinalizedScopedContentBlockMetadata storagePoolId otherRepositoryId authorizedScope manifestAddress contentBlockAddress state
-
-        Assert.That(crossRepositoryRejected, Is.EqualTo(None))
+            Assert.That(List.ofSeq signed, Is.EqualTo([ (placement, correlationId) ]), "The handler must sign the placement the lookup returned.")
+            Assert.That(context.Response.StatusCode, Is.EqualTo(StatusCodes.Status200OK))
+            Assert.That(body, Is.EqualTo(signedUri.AbsoluteUri))
+        }
+        :> Task
 
     /// Verifies that confirm Content Block Upload Rejects Blank Operation Id Before Materialization.
     [<Test>]
@@ -305,7 +382,6 @@ type StorageContentBlockSdkContract() =
             (container: string)
             objectKey
             version
-            : ContentBlockMetadata
             =
             { ContentBlockMetadata.Empty with
                 StoragePoolId = storagePoolId
@@ -320,74 +396,45 @@ type StorageContentBlockSdkContract() =
                 MetadataVersion = version
             }
 
-        let registration
+        let record
             (storagePoolId: StoragePoolId)
             (manifestAddress: ManifestAddress)
             (contentBlockAddress: ContentBlockAddress)
-            : DedupeIndex.RuntimeFinalizedManifestRegistration
+            : DedupeIndex.DedupeManifestRecord
             =
             {
                 StoragePoolId = storagePoolId
-                Session = { UploadSessionDto.Default with RepositoryId = repositoryId; AuthorizedScope = authorizedScope }
+                RepositoryId = repositoryId
+                AuthorizedScopes = [| authorizedScope |]
                 ManifestAddress = manifestAddress
-                Blocks =
-                    [|
-                        { Address = contentBlockAddress; ChunkAddresses = Array.empty }
-                    |]
+                ContentBlockAddresses = [| contentBlockAddress |]
             }
 
         let oldMetadata = metadata storagePoolId oldContentBlockAddress "old-account" "old-container" "historical/cas/content/old" 11L
-
         let replacementMetadata = metadata storagePoolId newContentBlockAddress "new-account" "new-container" "historical/cas/content/new" 12L
-
         let otherPoolMetadata = metadata otherStoragePoolId oldContentBlockAddress "other-pool-account" "other-pool-container" "other-pool/cas/content/old" 21L
 
-        let state =
-            { DedupeIndex.DedupeIndexState.Empty with
-                FinalizedManifests =
-                    [|
-                        registration storagePoolId oldManifestAddress oldContentBlockAddress
-                        registration storagePoolId newManifestAddress newContentBlockAddress
-                        registration otherStoragePoolId oldManifestAddress oldContentBlockAddress
-                    |]
-                MetadataRecords =
-                    [|
-                        oldMetadata
-                        replacementMetadata
-                        otherPoolMetadata
-                    |]
-            }
+        let records =
+            [
+                record storagePoolId oldManifestAddress oldContentBlockAddress
+                record storagePoolId newManifestAddress newContentBlockAddress
+                record otherStoragePoolId oldManifestAddress oldContentBlockAddress
+            ]
 
-        let oldSelection =
-            Storage.tryFindFinalizedScopedContentBlockMetadata storagePoolId repositoryId authorizedScope oldManifestAddress oldContentBlockAddress state
+        let lookup =
+            scopedLookup
+                records
+                [
+                    oldMetadata
+                    replacementMetadata
+                    otherPoolMetadata
+                ]
 
-        Assert.That(oldSelection, Is.EqualTo(Some oldMetadata))
-
-        let replacementSelection =
-            Storage.tryFindFinalizedScopedContentBlockMetadata storagePoolId repositoryId authorizedScope newManifestAddress newContentBlockAddress state
-
-        Assert.That(replacementSelection, Is.EqualTo(Some replacementMetadata))
-
-        let otherPoolSelection =
-            Storage.tryFindFinalizedScopedContentBlockMetadata otherStoragePoolId repositoryId authorizedScope oldManifestAddress oldContentBlockAddress state
-
-        Assert.That(otherPoolSelection, Is.EqualTo(Some otherPoolMetadata))
-
-        let mismatchedPathSelection =
-            Storage.tryFindFinalizedScopedContentBlockMetadata
-                storagePoolId
-                repositoryId
-                "/download/other-path.bin"
-                oldManifestAddress
-                oldContentBlockAddress
-                state
-
-        Assert.That(mismatchedPathSelection, Is.EqualTo(None))
-
-        let mismatchedBlockSelection =
-            Storage.tryFindFinalizedScopedContentBlockMetadata storagePoolId repositoryId authorizedScope oldManifestAddress newContentBlockAddress state
-
-        Assert.That(mismatchedBlockSelection, Is.EqualTo(None))
+        Assert.That(lookup storagePoolId repositoryId authorizedScope oldManifestAddress oldContentBlockAddress, Is.EqualTo(Some oldMetadata))
+        Assert.That(lookup storagePoolId repositoryId authorizedScope newManifestAddress newContentBlockAddress, Is.EqualTo(Some replacementMetadata))
+        Assert.That(lookup otherStoragePoolId repositoryId authorizedScope oldManifestAddress oldContentBlockAddress, Is.EqualTo(Some otherPoolMetadata))
+        Assert.That(lookup storagePoolId repositoryId "/download/other-path.bin" oldManifestAddress oldContentBlockAddress, Is.EqualTo(None))
+        Assert.That(lookup storagePoolId repositoryId authorizedScope oldManifestAddress newContentBlockAddress, Is.EqualTo(None))
 
     /// Verifies that default Repository Dedupe Pool Resolution Uses Repository Storage Pool.
     [<Test>]
@@ -945,25 +992,21 @@ type StorageContentBlockSdkContract() =
             "Claimed metadata hydration must skip stale claims for manifest blocks already satisfied by confirmed uploads."
         )
 
-    /// Verifies that download Authorization Uses Targeted Dedupe Index Lookup Instead Of Full Snapshot State.
+    /// Verifies that download authorization uses the keyed scoped lookup, never a snapshot of the index.
     [<Test>]
-    member _.DownloadAuthorizationUsesTargetedDedupeIndexLookupInsteadOfFullSnapshotState() =
-        let methodInfo = typeof<IDedupeIndexActor>.GetMethod ("TryGetFinalizedScopedContentBlockMetadata", BindingFlags.Public ||| BindingFlags.Instance)
-
-        Assert.That(methodInfo, Is.Not.Null)
-
+    member _.DownloadAuthorizationUsesTheKeyedScopedLookup() =
         let storageServerPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server", "Storage.Server.fs"))
         let storageServerSource = File.ReadAllText(storageServerPath)
 
-        Assert.That(storageServerSource, Does.Contain("TryGetFinalizedScopedContentBlockMetadata"))
-        Assert.That(storageServerSource, Does.Not.Contain("SnapshotState correlationId"))
+        Assert.That(storageServerSource, Does.Contain("DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadata"))
+        Assert.That(storageServerSource, Does.Not.Contain("Snapshot correlationId"))
 
     /// Verifies that content Block Download Sas Uses Finalized Placement Instead Of Current Route.
     [<Test>]
     member _.ContentBlockDownloadSasUsesFinalizedPlacementInsteadOfCurrentRoute() =
         let storageServerPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server", "Storage.Server.fs"))
         let storageServerSource = File.ReadAllText(storageServerPath)
-        let handlerStart = storageServerSource.IndexOf("let GetContentBlockDownloadUri: HttpHandler =", StringComparison.Ordinal)
+        let handlerStart = storageServerSource.IndexOf("let internal getContentBlockDownloadUriWith", StringComparison.Ordinal)
         let handlerEnd = storageServerSource.IndexOf("/// Discovers reusable ContentBlocks", handlerStart, StringComparison.Ordinal)
 
         Assert.That(handlerStart, Is.GreaterThanOrEqualTo(0))
@@ -974,8 +1017,16 @@ type StorageContentBlockSdkContract() =
 
         Assert.That(
             compactedSource,
-            Does.Contain("Ok storagePlacement -> match! createAzureContentBlockSasUriForPlacement storagePlacement azureBlobReadPermissions correlationId"),
+            Does.Contain("Ok storagePlacement -> match! signReadUri storagePlacement correlationId"),
             "Download URI generation must use the finalized ContentBlockMetadata.StoragePlacement returned by the DedupeIndex lookup."
+        )
+
+        Assert.That(
+            compactedSource,
+            Does.Contain(
+                "getContentBlockDownloadUriWith DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadata (fun placement correlationId -> createAzureContentBlockSasUriForPlacement placement azureBlobReadPermissions correlationId)"
+            ),
+            "The route must sign the placement with the read SAS signer and look it up through the scoped DedupeIndex lookup."
         )
 
         Assert.That(
@@ -1006,8 +1057,8 @@ type StorageContentBlockSdkContract() =
 
         Assert.That(storageServerSource, Does.Contain("StoragePoolId = storagePoolId"))
         Assert.That(storageServerSource, Does.Contain("parameters.StoragePoolId"))
-        Assert.That(storageServerSource, Does.Contain("validateManifestForContentBlockDownload repositoryId parameters"))
-        Assert.That(storageServerSource, Does.Contain("DedupeIndex.discover storagePoolId"))
+        Assert.That(storageServerSource, Does.Contain("validateManifestForContentBlockDownload scopedLookup repositoryId parameters"))
+        Assert.That(storageServerSource, Does.Contain("DedupeIndexActor.discover correlationId storagePoolId keyChunkAddresses"))
 
     /// Verifies that discover Content Blocks Validates Repository Before Resolving Shared Dedupe Pool.
     [<Test>]
@@ -1026,7 +1077,7 @@ type StorageContentBlockSdkContract() =
             handlerSource.IndexOf("validateRepositoryExistsForStorageRequest repositoryId repositoryDto correlationId", StringComparison.Ordinal)
 
         let poolResolution = handlerSource.IndexOf("resolveRepositoryDedupeStoragePoolId repositoryDto correlationId", StringComparison.Ordinal)
-        let dedupeLookup = handlerSource.IndexOf("dedupeIndexActor.Snapshot correlationId", StringComparison.Ordinal)
+        let dedupeLookup = handlerSource.IndexOf("DedupeIndexActor.discover correlationId storagePoolId keyChunkAddresses", StringComparison.Ordinal)
 
         Assert.That(repositoryValidation, Is.GreaterThanOrEqualTo(0))
         Assert.That(poolResolution, Is.GreaterThan(repositoryValidation))

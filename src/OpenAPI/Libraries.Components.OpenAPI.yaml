@@ -233,8 +233,7 @@
           minimum: 1
         AuthorizedScope: { type: string }
         StoragePoolId: { type: string }
-        ExpiresAt: { $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant' }
-      required: [UploadSessionId, Blake3Hash, Sha256Hash, Size, AuthorizedScope, StoragePoolId, ExpiresAt]
+      required: [UploadSessionId, Blake3Hash, Sha256Hash, Size, AuthorizedScope, StoragePoolId]
     LibraryContentReadDto:
       type: object
       properties:

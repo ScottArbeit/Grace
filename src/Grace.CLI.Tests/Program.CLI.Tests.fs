@@ -1750,7 +1750,7 @@ module HelpDoesNotReadConfigTests =
             )
 
         let output: Common.LocalOutputDto.RepositoryInitDto =
-            { Message = "Initialized repository."; DirectoryCount = None; FileCount = None; TotalFileSize = None; RootSha256Hash = None }
+            { Message = "Initialized repository."; DirectoryCount = None; FileCount = None; TotalFileSize = None; RootSha256Hash = None; RootBlake3Hash = None }
 
         /// Builds standard out test data used to exercise CLI program behavior.
         let standardOut, standardError =
@@ -1785,6 +1785,156 @@ module HelpDoesNotReadConfigTests =
             )
             .ValueKind
         |> should equal JsonValueKind.Null
+
+        returnValue
+            .GetProperty(
+                "RootBlake3Hash"
+            )
+            .ValueKind
+        |> should equal JsonValueKind.Null
+
+    // Distinct per-algorithm values so each assertion proves which algorithm a line or field shows.
+    let private initRootBlake3Hash = "b1a2e3c4" + String.replicate 56 "b"
+    let private initRootSha256Hash = "5e6a2f1d" + String.replicate 56 "5"
+
+    /// Builds the local status that repository init renders: a root and one child directory holding one file.
+    let private initGraceStatus () =
+        let rootDirectoryVersion = LocalDirectoryVersion()
+        rootDirectoryVersion.DirectoryVersionId <- Guid.NewGuid()
+        rootDirectoryVersion.RelativePath <- Constants.RootDirectoryPath
+        rootDirectoryVersion.Sha256Hash <- initRootSha256Hash
+        rootDirectoryVersion.Blake3Hash <- initRootBlake3Hash
+
+        let childDirectoryVersion = LocalDirectoryVersion()
+        childDirectoryVersion.DirectoryVersionId <- Guid.NewGuid()
+        childDirectoryVersion.RelativePath <- "src"
+        childDirectoryVersion.Sha256Hash <- String.replicate 64 "c"
+        childDirectoryVersion.Blake3Hash <- String.replicate 64 "d"
+
+        childDirectoryVersion.Files.Add(
+            LocalFileVersion.CreateWithHashes
+                "src/a.txt"
+                (String.replicate 64 "e")
+                (String.replicate 64 "f")
+                false
+                12L
+                NodaTime.Instant.MinValue
+                false
+                DateTime.UtcNow
+        )
+
+        let index = GraceIndex()
+        index[rootDirectoryVersion.DirectoryVersionId] <- rootDirectoryVersion
+        index[childDirectoryVersion.DirectoryVersionId] <- childDirectoryVersion
+        { GraceStatus.Default with Index = index }
+
+    /// Returns the single root hash line without ANSI styling, so assertions pin its exact text and hash length.
+    let private rootHashLine (output: string) =
+        Text
+            .RegularExpressions
+            .Regex
+            .Replace(output, @"\x1b\[[0-9;]*m", String.Empty)
+            .Split('\n')
+        |> Array.map (fun line -> line.Trim())
+        |> Array.filter (fun line -> line.Contains("Root BLAKE3 version hash:", StringComparison.Ordinal))
+        |> Array.exactlyOne
+
+    /// Captures repository init human summary output for the supplied init arguments.
+    let private captureInitSummary (extraArgs: string array) =
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(Array.append [| "repository"; "init" |] extraArgs)
+
+        parseResult.Errors.Count |> should equal 0
+
+        let output = Command.Repository.toInitOutput (initGraceStatus ())
+
+        captureOutput (fun () -> Command.Repository.writeInitSummary (Common.HashOptions.bindVersionHashDisplayMode parseResult) output)
+
+    /// Verifies that repository init JSON carries both full root hashes under explicit algorithm field names.
+    [<Test>]
+    let ``repository init JSON carries full BLAKE3 and SHA-256 root hashes`` () =
+        let parseResult =
+            GraceCommand.fullRootCommand.Value.Parse(
+                [|
+                    "--output"
+                    "Json"
+                    "repository"
+                    "init"
+                |]
+            )
+
+        let output = Command.Repository.toInitOutput (initGraceStatus ())
+
+        let standardOut, standardError =
+            captureStdoutAndStderr (fun () ->
+                Common.renderOutput parseResult (Ok(GraceReturnValue.Create output "corr-repository-init"))
+                |> should equal 0)
+
+        standardError |> should equal String.Empty
+
+        let returnValue =
+            (assertGraceEnvelope standardOut)
+                .GetProperty("ReturnValue")
+
+        returnValue
+            .GetProperty("RootBlake3Hash")
+            .GetString()
+        |> should equal initRootBlake3Hash
+
+        returnValue
+            .GetProperty("RootSha256Hash")
+            .GetString()
+        |> should equal initRootSha256Hash
+
+        returnValue
+            .GetProperty("DirectoryCount")
+            .GetInt32()
+        |> should equal 2
+
+        returnValue.GetProperty("FileCount").GetInt32()
+        |> should equal 1
+
+        returnValue
+            .GetProperty("TotalFileSize")
+            .GetInt64()
+        |> should equal 12L
+
+    /// Verifies that repository init human output shows the BLAKE3 root hash by default and never SHA-256.
+    [<Test>]
+    let ``repository init human output shows BLAKE3 root hash by default`` () =
+        let standardOut = captureInitSummary Array.empty
+
+        rootHashLine standardOut
+        |> should equal $"Root BLAKE3 version hash: {initRootBlake3Hash.Substring(0, 8)}"
+
+        standardOut |> should not' (contain "SHA-256")
+
+        standardOut
+        |> should not' (contain (initRootSha256Hash.Substring(0, 8)))
+
+        standardOut
+        |> should contain "Number of directories scanned: 2."
+
+        standardOut
+        |> should contain "Number of files scanned: 1; total file size: 12."
+
+    /// Verifies that repository init shows SHA-256 only when --show-sha256 opts in, and full values with --full-hashes.
+    [<Test>]
+    let ``repository init shows SHA-256 root hash only with show-sha256`` () =
+        captureInitSummary [| "--show-sha256" |]
+        |> rootHashLine
+        |> should equal $"Root BLAKE3 version hash: {initRootBlake3Hash.Substring(0, 8)} (SHA-256 {initRootSha256Hash.Substring(0, 8)})"
+
+        // Full hashes can wrap; drop ANSI styling and whitespace so the assertion does not depend on console width.
+        let fullOutput =
+            Text.RegularExpressions.Regex.Replace(
+                captureInitSummary [| "--show-sha256"
+                                      "--full-hashes" |],
+                @"\x1b\[[0-9;]*m|\s",
+                String.Empty
+            )
+
+        fullOutput
+        |> should contain $"RootBLAKE3versionhash:{initRootBlake3Hash}(SHA-256{initRootSha256Hash})"
 
     /// Verifies that review report show json validation error emits clean grace envelope.
     [<Test>]

@@ -83,6 +83,12 @@ export interface SaveDirectoryVersionsParameters {
     DirectoryVersionId?: string;
     /**
      *
+     * @type {string}
+     * @memberof SaveDirectoryVersionsParameters
+     */
+    BranchId: string;
+    /**
+     *
      * @type {Array<DirectoryVersion>}
      * @memberof SaveDirectoryVersionsParameters
      */
@@ -93,6 +99,7 @@ export interface SaveDirectoryVersionsParameters {
  * Check if a given object implements the SaveDirectoryVersionsParameters interface.
  */
 export function instanceOfSaveDirectoryVersionsParameters(value: object): value is SaveDirectoryVersionsParameters {
+    if (!('BranchId' in value) || value['BranchId'] === undefined) return false;
     return true;
 }
 
@@ -115,6 +122,7 @@ export function SaveDirectoryVersionsParametersFromJSONTyped(json: any, ignoreDi
         'RepositoryId': json['RepositoryId'] == null ? undefined : json['RepositoryId'],
         'RepositoryName': json['RepositoryName'] == null ? undefined : json['RepositoryName'],
         'DirectoryVersionId': json['DirectoryVersionId'] == null ? undefined : json['DirectoryVersionId'],
+        'BranchId': json['BranchId'],
         'DirectoryVersions': json['DirectoryVersions'] == null ? undefined : ((json['DirectoryVersions'] as Array<any>).map(DirectoryVersionFromJSON)),
     };
 }
@@ -139,6 +147,7 @@ export function SaveDirectoryVersionsParametersToJSONTyped(value?: SaveDirectory
         'RepositoryId': value['RepositoryId'],
         'RepositoryName': value['RepositoryName'],
         'DirectoryVersionId': value['DirectoryVersionId'],
+        'BranchId': value['BranchId'],
         'DirectoryVersions': value['DirectoryVersions'] == null ? undefined : ((value['DirectoryVersions'] as Array<any>).map(DirectoryVersionToJSON)),
     };
 }

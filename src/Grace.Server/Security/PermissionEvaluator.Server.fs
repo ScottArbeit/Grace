@@ -47,6 +47,36 @@ module PermissionEvaluatorDefaults =
             return! actorProxy.GetPathPermissions None correlationId
         }
 
+    /// Read the assigned Branch and its enclosing grants once for a batch or Reference.
+    let directoryWritePolicy (ids: GraceIds) branchId user correlationId =
+        task {
+            let branch = Resource.Branch(ids.OwnerId, ids.OrganizationId, ids.RepositoryId, branchId)
+            let repository = Resource.Repository(ids.OwnerId, ids.OrganizationId, ids.RepositoryId)
+            let principals = PrincipalMapper.getPrincipals user
+
+            let! assignments =
+                scopesForResource branch
+                |> List.map (fun scope -> getAssignmentsForScope (scope, correlationId))
+                |> Task.WhenAll
+
+            let operations = effectiveOperations (RoleCatalog.getAll ()) (List.concat assignments) principals
+            let repositoryOps = operations repository
+
+            if
+                PrincipalMapper.tryGetUserId user |> Option.isNone
+                || not
+                    (
+                        repositoryOps.Contains RepositoryRead
+                        && (operations branch).Contains BranchWrite
+                    )
+            then
+                return None
+            else
+                let! rules = getPathPermissionsForRepository (ids.RepositoryId, correlationId)
+                let policy = directoryWritePaths (repositoryOps.Contains PathWrite) rules (PrincipalMapper.getEffectiveClaims user)
+                return Some policy
+        }
+
 /// Represents grace permission evaluator used by Grace Server APIs and background services.
 type GracePermissionEvaluator
     (
