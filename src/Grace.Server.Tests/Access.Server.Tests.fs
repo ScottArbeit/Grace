@@ -1728,9 +1728,11 @@ type EndpointAuthorizationTests() =
                     ))
 
             Assert.That(newSaves, Has.Length.EqualTo(1))
+            let published = newSaves[0]
             let! saved = BranchServerTestHelpers.getBranchAsync repositoryId target
             let save = saved.LatestSave
-            Assert.That(save.ReferenceId, Is.EqualTo(newSaves[0].ReferenceId))
+            Assert.That(save.ReferenceId, Is.EqualTo(published.ReferenceId))
+            Assert.That(saved.LatestReference.ReferenceId, Is.EqualTo(published.ReferenceId))
             Assert.That(save.BranchId, Is.EqualTo(branch.BranchId))
             Assert.That(status.RootDirectoryId, Is.Not.EqualTo(DirectoryVersionId.Empty))
             Assert.That(save.DirectoryId, Is.EqualTo(status.RootDirectoryId))
@@ -1740,9 +1742,33 @@ type EndpointAuthorizationTests() =
             Assert.That(unchanged.LatestReference.ReferenceId, Is.EqualTo(parent.LatestReference.ReferenceId))
             Assert.That(unchanged.LatestSave.ReferenceId, Is.EqualTo(parent.LatestSave.ReferenceId))
 
-            use! listing = BranchServerTestHelpers.listContentsByShaAndBlake3HashResponseAsync repositoryId saved save.Sha256Hash save.Blake3Hash
+            // Follow the published Save. A hash lookup could find the staged tree even if the Save points elsewhere.
+            let listContents =
+                Parameters.Branch.ListContentsParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    BranchId = target,
+                    ReferenceId = string published.ReferenceId,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            use! listing = Client.PostAsync("/branch/listContents", createJsonContent listContents)
             listing.EnsureSuccessStatusCode() |> ignore
             let! contents = deserializeContent<GraceReturnValue<Grace.Types.DirectoryVersion.DirectoryVersionDto array>> listing
+
+            let root =
+                contents.ReturnValue
+                |> Seq.map (fun dto -> dto.DirectoryVersion)
+                |> Seq.filter (fun directory -> directory.RelativePath = Constants.RootDirectoryPath)
+                |> Seq.exactlyOne
+
+            Assert.That(root.DirectoryVersionId, Is.EqualTo(status.RootDirectoryId))
+            Assert.That(root.Sha256Hash, Is.EqualTo(status.RootDirectorySha256Hash))
+            Assert.That(root.Blake3Hash, Is.EqualTo(status.RootDirectoryBlake3Hash))
+            Assert.That(root.DirectoryVersionId, Is.EqualTo(published.DirectoryId))
+            Assert.That(root.Sha256Hash, Is.EqualTo(published.Sha256Hash))
+            Assert.That(root.Blake3Hash, Is.EqualTo(published.Blake3Hash))
 
             let file =
                 contents.ReturnValue
