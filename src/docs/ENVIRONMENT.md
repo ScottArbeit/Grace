@@ -293,8 +293,13 @@ These capture failure classification, retryability, cleanup notes, and runtime m
 
 ### Operations SQL
 
-- `grace__operations__sql__connectionstring`: SQL Server connection string for the `GraceOperations` database. Aspire
-  and the infrastructure lab pass it to Grace Server. DebugAzure and the infrastructure lab point it at Azure SQL.
+- `grace__operations__sql__connectionstring` selects the persistent SQL Server 2025 development database on Workstation
+  for DebugLocal, including isolated launches. DebugAzure and the infrastructure lab point it at Azure SQL.
+- `GRACE_TEST_OPERATIONS_SQL_CONNECTION_STRING` selects the separate SQL Server 2025 test database on Workstation.
+  Local hosted tests require this setting in the test process and never fall back to the development database.
+  Both local databases have the `ops` schema and `ops.RepositoryStorageChange` table provisioned in advance.
+- Hosted GitHub Actions jobs set `GRACE_TEST_OPERATIONS_SQL_CONTAINER=1` to start a per-run Aspire SQL Server
+  container with the `2025-latest` tag. Leave this unset for local runs.
 
 ### Redis
 

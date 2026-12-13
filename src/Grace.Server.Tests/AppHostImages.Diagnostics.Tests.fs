@@ -117,6 +117,7 @@ type AppHostImageTests() =
 
             let hostedTestRunProfile =
                 [
+                    "GRACE_TEST_OPERATIONS_SQL_CONTAINER", "1"
                     "GRACE_TESTING", "1"
                     "GRACE_TEST_RUN_ID", runId
                     "GRACE_TEST_FIXED_PORTS", null
@@ -133,20 +134,8 @@ type AppHostImageTests() =
 
                 use! builder = DistributedApplicationTestingBuilder.CreateAsync<Projects.Grace_Aspire_AppHost>()
 
-                // Validate runs on x64 Linux. Resolve the same container model here even on a LocalDB host.
-                let resources =
-                    if LocalOperationsDatabase.UseLocalDb then
-                        let sql = Aspire.Hosting.DistributedApplication.CreateBuilder([||])
-
-                        Program.AddOperationsDatabase(sql, runId)
-                        |> ignore
-
-                        Seq.append builder.Resources sql.Resources
-                    else
-                        builder.Resources :> seq<_>
-
                 return
-                    resources
+                    builder.Resources
                     |> Seq.choose (fun resource ->
                         resource.Annotations.OfType<ContainerImageAnnotation>()
                         |> Seq.tryLast
@@ -207,140 +196,11 @@ type AppHostImageTests() =
                 )
             )
 
+            Assert.That(images |> Map.tryFind "operations-sql", Is.EqualTo(Some "mcr.microsoft.com/mssql/server:2025-latest"))
             Assert.That(validatePrePulledImages (), Is.EquivalentTo(images |> Map.values |> Set.ofSeq))
         }
 
-/// The isolated launcher kills the marked AppHost and gives its descendants time to finish.
-[<TestFixture; NonParallelizable>]
-type LocalDbLifetimeTests() =
-    /// The provider names its private instance and its database alike.
-    let instanceName (connection: string) =
-        SqlConnectionStringBuilder(
-            connection
-        )
-            .InitialCatalog
-
-    /// Read the private database's actual files rather than assuming where LocalDB puts them.
-    let files (connection: string) =
-        use sql = new SqlConnection(connection)
-        sql.Open()
-        use command = sql.CreateCommand()
-        command.CommandText <- "SELECT physical_name FROM sys.database_files"
-        use reader = command.ExecuteReader()
-
-        [
-            while reader.Read() do
-                yield reader.GetString 0
-        ]
-
-    /// SqlLocalDB info <name> can return success for a missing instance. Check exact membership instead.
-    let registered name =
-        let start = ProcessStartInfo("SqlLocalDB.exe", "info", UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true)
-        use tool = Process.Start start
-
-        let names =
-            tool
-                .StandardOutput
-                .ReadToEnd()
-                .Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
-
-        tool.WaitForExit()
-        Assert.That(tool.ExitCode, Is.Zero)
-        Assert.That(names, Is.Not.Empty, "An empty listing cannot establish removal.")
-        names |> Array.contains name
-
-    /// A failed stop can leave a stopped instance registered. Try deletion and preserve both errors if it fails too.
-    [<TestCase(false)>]
-    [<TestCase(true)>]
-    member _.FailedStopStillAttemptsDeletion(deleteFails: bool) =
-        let stopError = InvalidOperationException("stop acknowledgement lost")
-        let deleteError = InvalidOperationException("delete failed")
-        let mutable registeredAfterStop = true
-
-        let error =
-            Assert.Catch (fun () ->
-                LocalOperationsDatabase.StopAndDelete(
-                    (fun () -> raise stopError),
-                    (fun () ->
-                        if deleteFails then raise deleteError
-                        registeredAfterStop <- false)
-                ))
-
-        if deleteFails then
-            Assert.That(error, Is.TypeOf<AggregateException>())
-            Assert.That((error :?> AggregateException).InnerExceptions, Is.EqualTo [ stopError; deleteError ])
-        else
-            Assert.That(registeredAfterStop, Is.False)
-            Assert.That(error, Is.SameAs stopError)
-
-    /// Hold another live run open across abrupt termination, application failure and normal shutdown.
-    [<Test>]
-    member _.OnlyTheExitingAppHostLosesItsDatabase() =
-        task {
-            if not LocalOperationsDatabase.UseLocalDb then
-                Assert.Ignore("LocalDB is used only on Windows ARM64.")
-
-            use other = new LocalOperationsDatabase()
-            let! otherConnection = other.GetValueAsync()
-            let otherFiles = files otherConnection
-
-            let otherName = instanceName otherConnection
-
-            Assert.That(otherFiles, Is.Not.Empty)
-
-            for exit in [ "kill"; "fail"; "stop" ] do
-                let start =
-                    ProcessStartInfo("dotnet", UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, CreateNoWindow = true)
-
-                start.ArgumentList.Add(typeof<LocalDbLifetimeTests>.Assembly.Location)
-                start.ArgumentList.Add("--localdb-lifetime")
-                use host = Process.Start start
-                use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 60.0)
-
-                try
-                    let! connection = host.StandardOutput.ReadLineAsync(timeout.Token)
-
-                    let name = instanceName connection
-
-                    let ownedFiles = files connection
-                    TestContext.Progress.WriteLine($"LocalDB {exit} run {name}")
-                    Assert.That(name, Is.Not.EqualTo otherName)
-                    Assert.That(registered name, Is.True)
-                    Assert.That(ownedFiles, Is.Not.Empty)
-                    Assert.That(ownedFiles |> List.forall File.Exists, Is.True)
-
-                    if exit = "fail" then
-                        // Lose the owner's SQL connection before shutdown. Only this child's random instance may stop.
-                        Assert.That(name, Does.Match("^GraceOperations[0-9a-f]{32}$"))
-                        use stop = Process.Start(ProcessStartInfo("SqlLocalDB.exe", $"stop {name} -k", UseShellExecute = false, CreateNoWindow = true))
-                        do! stop.WaitForExitAsync(timeout.Token)
-                        Assert.That(stop.ExitCode, Is.Zero)
-
-                    if exit = "kill" then host.Kill() else host.StandardInput.WriteLine exit
-                    do! host.WaitForExitAsync(timeout.Token)
-
-                    if exit <> "kill" then
-                        Assert.That(host.ExitCode, Is.EqualTo(if exit = "fail" then 1 else 0))
-
-                    let removed () =
-                        not (registered name)
-                        && not (ownedFiles |> List.exists File.Exists)
-
-                    let deadline = Stopwatch.StartNew()
-
-                    while not (removed ())
-                          && deadline.Elapsed < TimeSpan.FromSeconds 20.0 do
-                        do! System.Threading.Tasks.Task.Delay(200, timeout.Token)
-
-                    Assert.That(removed (), Is.True, $"LocalDB {exit} left {name} or its files behind")
-                    Assert.That(registered otherName, Is.True)
-                    Assert.That(files otherConnection, Is.EquivalentTo otherFiles)
-                finally
-                    host.StandardInput.Close()
-                    if not host.HasExited then host.Kill()
-        }
-
-/// Exercises the connection Grace.Server receives, starting only this run's private SQL database.
+/// Exercises Grace.Server's SQL target without starting the other Aspire resources.
 [<TestFixture; NonParallelizable>]
 type AppHostOperationsTests() =
     /// Resubmitting a committed batch on a fresh writer must leave one copy per repository.
@@ -381,7 +241,7 @@ type AppHostOperationsTests() =
 
                 let key = Grace.Shared.Constants.EnvironmentVariables.OperationsSqlConnectionString
                 Assert.That(variables.ContainsKey key, Is.True, "Missing Operations SQL on Grace.Server")
-                let connection = variables[key] :?> IValueProvider
+                let container = Environment.GetEnvironmentVariable("GRACE_TEST_OPERATIONS_SQL_CONTAINER") = "1"
 
                 for resource in builder.Resources do
                     if resource.Name <> "operations-sql"
@@ -389,27 +249,49 @@ type AppHostOperationsTests() =
                         resource.Annotations.Add(ExplicitStartupAnnotation())
 
                 use! app = builder.BuildAsync()
-                do! app.StartAsync(ct)
-                let! actual = connection.GetValueAsync(ct)
 
-                if OperatingSystem.IsWindows()
-                   && Runtime.InteropServices.RuntimeInformation.OSArchitecture = Runtime.InteropServices.Architecture.Arm64 then
-                    let target = Microsoft.Data.SqlClient.SqlConnectionStringBuilder(actual)
-                    Assert.That(target.DataSource.StartsWith(@"np:\\.\pipe\LOCALDB#", StringComparison.OrdinalIgnoreCase), Is.True)
-                    Assert.That(target.InitialCatalog, Does.StartWith "GraceOperations")
-                    let! restart = connection.GetValueAsync(ct)
-                    Assert.That((restart = actual), Is.True, "A Grace.Server restart must keep this run's ledger.")
-                else
-                    let notifications = app.Services.GetRequiredService<ResourceNotificationService>()
-                    let! _ = notifications.WaitForResourceHealthyAsync("operations", ct)
-                    let! expected = app.GetConnectionStringAsync("operations", ct)
+                let! actual =
+                    task {
+                        if container then
+                            do! app.StartAsync(ct)
+                            let notifications = app.Services.GetRequiredService<ResourceNotificationService>()
+                            let! _ = notifications.WaitForResourceHealthyAsync("operations", ct)
+                            let! expected = app.GetConnectionStringAsync("operations", ct)
 
-                    Assert.That(
-                        not (String.IsNullOrWhiteSpace expected)
-                        && actual = expected,
-                        Is.True,
-                        "Grace.Server must use this run's database."
-                    )
+                            let! value =
+                                (variables[key] :?> IValueProvider)
+                                    .GetValueAsync(ct)
+
+                            Assert.That(
+                                (not (String.IsNullOrWhiteSpace expected)
+                                 && value = expected),
+                                Is.True,
+                                "Wrong CI database"
+                            )
+
+                            return value
+                        else
+                            let value = variables[key] :?> string
+                            let expected = Environment.GetEnvironmentVariable("GRACE_TEST_OPERATIONS_SQL_CONNECTION_STRING")
+
+                            Assert.That(
+                                (not (String.IsNullOrWhiteSpace expected)
+                                 && value = expected),
+                                Is.True,
+                                "Wrong test database"
+                            )
+
+                            return value
+                    }
+
+                // CI starts with an empty database. Give both writers the same preprovisioned schema as Workstation.
+                if container then
+                    do!
+                        Grace
+                            .Operations
+                            .Data
+                            .OperationsUsageSchema(actual)
+                            .EnsureCreatedAsync ct
 
                 let repo = Guid.NewGuid()
 
@@ -418,21 +300,39 @@ type AppHostOperationsTests() =
 
                 let batch = Application.storageChangeJson [ Grace.Actors.RepositoryStorageMeter.changeId ("pool", "manifest") change, change ]
 
+                /// Start a fresh writer for each attempt so no call depends on an earlier in-memory acknowledgement.
                 let write repositoryId =
                     let writer = Grace.Operations.Data.OperationsStorageChanges(actual)
                     writer.RecordAsync(repositoryId, batch, ct)
 
-                do! write repo
-                do! write repo
-                do! write (Guid.NewGuid())
-                use sql = new Microsoft.Data.SqlClient.SqlConnection(actual)
+                let other = Guid.NewGuid()
+                use sql = new SqlConnection(actual)
                 do! sql.OpenAsync ct
                 use command = sql.CreateCommand()
-                command.CommandText <- "SELECT COUNT(DISTINCT RepositoryId), COUNT(*), SUM(LogicalBytesDelta) FROM ops.RepositoryStorageChange"
-                use! reader = command.ExecuteReaderAsync ct
-                let! found = reader.ReadAsync ct
-                Assert.That(found, Is.True)
-                Assert.That((reader.GetInt32 0, reader.GetInt32 1, reader.GetInt64 2), Is.EqualTo((2, 2, 246L)))
+                command.Parameters.Add("@first", System.Data.SqlDbType.UniqueIdentifier).Value <- repo
+                command.Parameters.Add("@second", System.Data.SqlDbType.UniqueIdentifier).Value <- other
+                let scope = " FROM ops.RepositoryStorageChange WHERE RepositoryId IN (@first, @second)"
+
+                try
+                    // Independent servers can start together. Both can retry after losing an acknowledgement.
+                    let! _ = System.Threading.Tasks.Task.WhenAll([| write repo; write other |])
+                    do! write repo
+                    do! write other
+
+                    command.CommandText <-
+                        "SELECT COUNT(DISTINCT RepositoryId), COUNT(*), SUM(LogicalBytesDelta)"
+                        + scope
+
+                    use! reader = command.ExecuteReaderAsync ct
+                    let! found = reader.ReadAsync ct
+                    Assert.That(found, Is.True)
+                    Assert.That((reader.GetInt32 0, reader.GetInt32 1, reader.GetInt64 2), Is.EqualTo((2, 2, 246L)))
+                finally
+                    command.CommandText <-
+                        "IF OBJECT_ID(N'ops.RepositoryStorageChange', N'U') IS NOT NULL DELETE"
+                        + scope
+
+                    command.ExecuteNonQuery() |> ignore
             finally
                 originals
                 |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
@@ -489,6 +389,8 @@ type AppHostRedisResourceTests() =
 
             let hostedTestRunProfile =
                 [
+                    "GRACE_TEST_OPERATIONS_SQL_CONNECTION_STRING", "Server=unused.invalid;Database=unused"
+                    "GRACE_TEST_OPERATIONS_SQL_CONTAINER", null
                     "GRACE_TESTING", "1"
                     "GRACE_TEST_RUN_ID", runId
                     "GRACE_TEST_FIXED_PORTS", null

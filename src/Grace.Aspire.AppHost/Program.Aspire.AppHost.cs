@@ -250,12 +250,19 @@ public partial class Program
         }
     }
 
-    /// <summary>Use an Aspire-assigned port and session storage so parallel local stacks cannot share a ledger.</summary>
-    internal static IResourceBuilder<SqlServerDatabaseResource> AddOperationsDatabase(IDistributedApplicationBuilder builder, string? runSuffix) =>
-        builder.AddSqlServer("operations-sql")
-            .WithContainerName(runSuffix is null ? "operations-sql" : $"operations-sql-{runSuffix}")
-            .WithLifetime(ContainerLifetime.Session)
-            .AddDatabase("operations", "GraceOperations");
+    /// <summary>Hosted validation must choose its own SQL target before creating any external resources.</summary>
+    internal static string? HostedOperationsConnection()
+    {
+        if (Environment.GetEnvironmentVariable("GRACE_TEST_OPERATIONS_SQL_CONTAINER") == "1")
+            return null;
+
+        const string name = "GRACE_TEST_OPERATIONS_SQL_CONNECTION_STRING";
+        var connection = Environment.GetEnvironmentVariable(name);
+        if (string.IsNullOrWhiteSpace(connection))
+            throw new InvalidOperationException($"Set {name} to the SQL Server 2025 test database connection string.");
+
+        return connection;
+    }
 
     /// <summary>Starts the AppHost and returns its exit code. It returns rather than calling Environment.Exit, because
     /// Aspire's test builder runs Main inside the test process, where Environment.Exit would end the test run.</summary>
@@ -263,21 +270,6 @@ public partial class Program
     {
         try
         {
-            if (args is [LocalOperationsDatabase.OwnerArgument] && LocalOperationsDatabase.UseLocalDb)
-            {
-                try
-                {
-                    LocalOperationsDatabase.RunOwner();
-                    return 0;
-                }
-                catch (Exception error)
-                {
-                    // Standard output carries only the connection string.
-                    Console.Error.WriteLine($"LocalDB owner failed: {error.Message}");
-                    return 1;
-                }
-            }
-
             var environmentName = Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT") ?? "Development";
 
             var configuration = new ConfigurationBuilder()
@@ -348,7 +340,6 @@ public partial class Program
                 redis.WithLifetime(ContainerLifetime.Session);
             }
 
-            using var localDb = new LocalOperationsDatabase();
             if (!isPublishMode)
             {
                 // =========================
@@ -495,20 +486,27 @@ public partial class Program
                     // DebugLocal (default): containers/emulators
                     // -------------------------
                     Console.WriteLine("Configuring Grace.Server for DebugLocal with local emulators.");
-                    // Like the Cosmos emulator, SQL belongs to this session. Grace.Server creates the ops schema.
-                    if (LocalOperationsDatabase.UseLocalDb)
+                    // Both DebugLocal launchers set GRACE_TESTING. The isolated launcher also supplies a run id.
+                    var hosted = testRunId is not null && isolatedRunId is null;
+                    var connection = hosted
+                        ? HostedOperationsConnection()
+                        : ResolveSetting(configuration, OperationsSqlConnectionStringSettingName)
+                            ?? throw new InvalidOperationException($"Set {OperationsSqlConnectionStringSettingName} for DebugLocal.");
+
+                    if (connection is null)
                     {
-                        graceServer.WithEnvironment(context =>
-                        {
-                            context.EnvironmentVariables[OperationsSqlConnectionStringSettingName] = localDb;
-                        });
-                    }
-                    else
-                    {
-                        var operations = AddOperationsDatabase(builder, runSuffix);
+                        var operations = builder.AddSqlServer("operations-sql")
+                            .WithImageTag("2025-latest")
+                            .WithContainerName($"operations-sql-{testRunId}")
+                            .WithLifetime(ContainerLifetime.Session)
+                            .AddDatabase("operations", "GraceOperations");
                         graceServer
                             .WithEnvironment(OperationsSqlConnectionStringSettingName, operations.Resource.ConnectionStringExpression)
                             .WaitFor(operations);
+                    }
+                    else
+                    {
+                        graceServer.WithEnvironment(OperationsSqlConnectionStringSettingName, connection);
                     }
 
                     graceServer.WithEnvironment(async context =>
