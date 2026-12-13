@@ -90,6 +90,20 @@ Assert-That 'the AppHost gets only the run marker as its arguments' ((@($planA.A
 
 # ----- The AppHost is built and found as build steps, then its executable alone gets the connection string -----
 
+# Two bounded checks of the same worktree must never reuse a developer's stack or each other.
+$checkA = New-ValidationRunId
+$checkB = New-ValidationRunId
+$plans = foreach ($check in $checkA,$checkB) {
+  New-IsolatedDebugLocalPlan -RepoRoot $rootA -LaunchSettingsPath $launchSettings -UserProfile $scratch -ValidationRunId $check
+}
+Assert-That 'validation has private state, logs, emulator names and endpoints' (
+  $checkA -ne $checkB -and $checkA -ne $idA -and
+  $plans[0].Paths.StateRoot -ne $plans[1].Paths.StateRoot -and
+  $plans[0].Paths.LogDirectory -ne $planA.Paths.LogDirectory -and
+  $plans[0].Environment.GRACE_TEST_RUN_ID -eq $checkA -and
+  $plans[1].AppHostCommandLine -ceq "--grace-isolated-run-id=$checkB" -and
+  $plans[0].ServiceBusTopic -ne $plans[1].ServiceBusTopic -and
+  @($plans[0].ContainerNames | Where-Object { $_ -in $plans[1].ContainerNames }).Count -eq 0)
 $projectA = Join-Path $rootA 'src/Grace.Aspire.AppHost/Grace.Aspire.AppHost.csproj'
 $planNoBuild = New-IsolatedDebugLocalPlan -RepoRoot $rootA -LaunchSettingsPath $launchSettings -UserProfile $scratch -NoBuild
 Assert-That 'the launch builds the AppHost first, with build servers off' ((($planA.BuildArgs | Select-Object -First 2) -join '|') -ceq "build|$projectA" -and $planA.BuildArgs -contains '--disable-build-servers') "build: $($planA.BuildCommandLine)"
