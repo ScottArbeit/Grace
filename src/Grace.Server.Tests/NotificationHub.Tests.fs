@@ -395,75 +395,6 @@ module private WatchWalkthroughHelpers =
             | _ -> return null
         }
 
-    /// Read one boundary byte and at most 64 KiB of complete lines. Never infer uniqueness from a partial tail.
-    let private readApplyLinesAsync (stream: FileStream) =
-        task {
-            let start = stream.Position
-            let size = stream.Length - start
-
-            if size < 0L then
-                return Error "truncated"
-            elif size = 0L then
-                return Error "no-bytes"
-            elif size > 65536L then
-                return Error "oversized"
-            else
-                if start > 0L then stream.Position <- start - 1L
-
-                if start > 0L && stream.ReadByte() <> 10 then
-                    return Error "incomplete"
-                else
-                    let bytes = Array.zeroCreate<byte> (int size)
-                    do! stream.ReadExactlyAsync(bytes.AsMemory())
-
-                    if bytes[bytes.Length - 1] <> 10uy then
-                        return Error "incomplete"
-                    else
-                        return
-                            Text
-                                .UTF8Encoding(false, true)
-                                .GetString(bytes)
-                                .Split('\n')
-                            |> Ok
-        }
-
-    /// Only the exception immediately following a unique middleware error in this request's scope is relevant.
-    let private applyFailureCategoryAsync (stream: FileStream) (traceId: Diagnostics.ActivityTraceId) =
-        task {
-            try
-                let! evidence =
-                    if isNull stream then
-                        Task.FromResult(Error "log-unavailable")
-                    else
-                        readApplyLinesAsync stream
-
-                match evidence with
-                | Error reason -> return $"unknown reason={reason}"
-                | Ok lines ->
-                    let trace = $", TraceId:{traceId}, ParentId:"
-
-                    let errors =
-                        lines
-                        |> Seq.pairwise
-                        |> Seq.filter (fun (header, _) ->
-                            header.Contains(" [Error] ValidateIdsMiddleware.Server: ")
-                            && header.Contains("An unhandled exception occurred in the ValidateIdsMiddleware middleware. [Scope: SpanId:")
-                            && header.Contains(trace))
-                        |> Seq.truncate 2
-                        |> Seq.toList
-
-                    match errors with
-                    | [ _, line ] when line.StartsWith("System.TimeoutException:", StringComparison.Ordinal) -> return "timeout"
-                    | [ _, line ] when line.StartsWith("System.InvalidOperationException:", StringComparison.Ordinal) -> return "invalid-operation"
-                    | [] -> return "unknown reason=no-match"
-                    | [ _ ] -> return "unknown reason=unrecognized"
-                    | _ -> return "unknown reason=ambiguous"
-            with
-            | _ ->
-                // A missing or unreadable log must not replace the failed HTTP assertion.
-                return "unknown reason=unreadable"
-        }
-
     /// Give this apply its own trace even when the test runner has already started an activity.
     let postApplyAsync (parameters: 'T) =
         task {
@@ -481,7 +412,7 @@ module private WatchWalkthroughHelpers =
             if not response.IsSuccessStatusCode then
                 let elapsed = Diagnostics.Stopwatch.GetElapsedTime(started)
 
-                let! category = applyFailureCategoryAsync stream activity.TraceId
+                let! category = ApplyFailure.applyFailureCategoryAsync stream activity.TraceId
                 // The route identifies the request. It cannot identify which downstream operation failed.
                 Assert.Fail($"status={int response.StatusCode} request=promotion-set-apply category={category} elapsed_ms={int64 elapsed.TotalMilliseconds}")
         }
