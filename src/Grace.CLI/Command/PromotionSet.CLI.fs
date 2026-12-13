@@ -430,7 +430,11 @@ module PromotionSetCommand =
                 AnsiConsole.Write(table)
 
     /// Builds command objects or parameters for execution.
-    let private buildConflictStepDisplay (graceIds: GraceIds) (step: PromotionSetStep) =
+    let private buildConflictStepDisplay
+        (getArtifactDownloadUri: GraceIds -> ArtifactId -> Task<GraceResult<Grace.Types.Artifact.ArtifactDownloadUriResult>>)
+        (graceIds: GraceIds)
+        (step: PromotionSetStep)
+        =
         task {
             let baseDisplay =
                 {
@@ -451,7 +455,7 @@ module PromotionSetCommand =
         }
 
     /// Renders conflict summary results only when the selected output mode includes human-readable console text.
-    let private renderConflictSummary (parseResult: ParseResult) (result: ConflictShowResult) =
+    let private renderConflictSummary (parseResult: ParseResult) (promotionSet: PromotionSetDto) (result: ConflictShowResult) =
         if
             not (parseResult |> json)
             && not (parseResult |> silent)
@@ -462,9 +466,20 @@ module PromotionSetCommand =
                 $"[bold]Status:[/] {Markup.Escape(result.Status)}  [bold]Computation:[/] {Markup.Escape(result.StepsComputationStatus)}  [bold]Attempt:[/] {result.StepsComputationAttempt}"
             )
 
+            let isBlocked = promotionSet.Status = PromotionSetStatus.Blocked
+
+            if isBlocked then
+                match promotionSet.StepsComputationError with
+                | Option.Some reason when not (String.IsNullOrWhiteSpace reason) -> AnsiConsole.MarkupLine($"[red]Blocked:[/] {Markup.Escape(reason)}")
+                | _ -> AnsiConsole.MarkupLine("[red]Blocked:[/] The blocking details are unavailable.")
+
             if List.isEmpty result.ConflictedSteps then
-                AnsiConsole.MarkupLine("[yellow]No conflicts found on the current PromotionSet steps.[/]")
+                if not isBlocked then
+                    AnsiConsole.MarkupLine("[yellow]No conflicts found on the current PromotionSet steps.[/]")
             else
+                if isBlocked then
+                    AnsiConsole.MarkupLine("[yellow]These conflict rows come from the saved steps and may not match the computation that blocked.[/]")
+
                 let table = Table(Border = TableBorder.Rounded)
 
                 table.AddColumns(
@@ -503,7 +518,11 @@ module PromotionSetCommand =
                 AnsiConsole.Write(table)
 
     /// Routes the show conflicts command from parsed options through validation, the SDK call, and result rendering.
-    let private showConflictsHandler (parseResult: ParseResult) =
+    let private showConflictsWithHandler
+        (getPromotionSet: GraceIds -> PromotionSetId -> Task<GraceResult<PromotionSetDto>>)
+        (getArtifactDownloadUri: GraceIds -> ArtifactId -> Task<GraceResult<Grace.Types.Artifact.ArtifactDownloadUriResult>>)
+        (parseResult: ParseResult)
+        =
         task {
             try
                 if parseResult |> verbose then printParseResult parseResult
@@ -527,7 +546,7 @@ module PromotionSetCommand =
 
                         let! displays =
                             conflictedSteps
-                            |> List.map (buildConflictStepDisplay graceIds)
+                            |> List.map (buildConflictStepDisplay getArtifactDownloadUri graceIds)
                             |> List.toArray
                             |> Task.WhenAll
 
@@ -540,10 +559,21 @@ module PromotionSetCommand =
                                 ConflictedSteps = displays |> Array.toList
                             }
 
-                        renderConflictSummary parseResult result
+                        renderConflictSummary parseResult promotionSet result
                         return Ok(GraceReturnValue.Create result graceIds.CorrelationId)
             with
             | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+        }
+
+    /// Runs the show conflicts command with injected reads and returns the CLI exit code.
+    let internal showConflictsWith
+        (getPromotionSet: GraceIds -> PromotionSetId -> Task<GraceResult<PromotionSetDto>>)
+        (getArtifactDownloadUri: GraceIds -> ArtifactId -> Task<GraceResult<Grace.Types.Artifact.ArtifactDownloadUriResult>>)
+        (parseResult: ParseResult)
+        =
+        task {
+            let! result = showConflictsWithHandler getPromotionSet getArtifactDownloadUri parseResult
+            return result |> renderOutput parseResult
         }
 
     /// Executes the show conflicts command by binding ParseResult values to the SDK request and CLI output contract.
@@ -552,10 +582,7 @@ module PromotionSetCommand =
 
         /// Runs the asynchronous show conflicts action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) : Task<int> =
-            task {
-                let! result = showConflictsHandler parseResult
-                return result |> renderOutput parseResult
-            }
+            showConflictsWith getPromotionSet getArtifactDownloadUri parseResult
 
     /// Routes the create promotion set command from parsed options through validation, the SDK call, and result rendering.
     let private createPromotionSetHandler (parseResult: ParseResult) =
