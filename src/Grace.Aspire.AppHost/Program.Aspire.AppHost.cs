@@ -253,7 +253,7 @@ public partial class Program
     /// <summary>Hosted validation must choose its own SQL target before creating any external resources.</summary>
     internal static string? HostedOperationsConnection()
     {
-        if (Environment.GetEnvironmentVariable("GRACE_TEST_OPERATIONS_SQL_CONTAINER") == "1")
+        if (Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTestOperationsSqlContainer) == "1")
             return null;
 
         const string name = "GRACE_TEST_OPERATIONS_SQL_CONNECTION_STRING";
