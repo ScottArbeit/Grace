@@ -1320,6 +1320,111 @@ type ManifestUploadSdkTests() =
                 if File.Exists(tempPath) then File.Delete(tempPath)
         }
 
+    /// A Library retry learns about confirmed A from registration, even though Start only supplies the prepared session.
+    [<TestCase(true, true)>]
+    [<TestCase(false, true)>]
+    [<TestCase(true, false)>]
+    member _.ManifestUploadRetriesOnlyMissingPayloads(sameSession: bool, matchingLength: bool) =
+        task {
+            let bytes = Array.zeroCreate<byte> (RabinChunking.MaximumChunkSize + 4096)
+            bytes[bytes.Length - 1] <- 1uy
+            let path = Path.Combine(Path.GetTempPath(), $"grace-retry-{Guid.NewGuid():N}.bin")
+            let correlationId = "retry"
+
+            try
+                File.WriteAllBytes(path, bytes)
+
+                let file =
+                    FileVersion.CreateWithHashes
+                        "retry.bin"
+                        (ManifestUploadSdkTests.ComputeSha256Hash bytes)
+                        (Blake3Hash(ContentAddress.computeBlake3Hex bytes))
+                        String.Empty
+                        true
+                        bytes.LongLength
+
+                let request = ManifestUploadSdkTests.CreateRequest path file correlationId
+
+                let prepared =
+                    { UploadSessionDto.Default with
+                        UploadSessionId = Guid.NewGuid()
+                        RepositoryId = request.RepositoryId
+                        AuthorizedScope = request.AuthorizedScope
+                        StoragePoolId = StoragePoolId "prepared"
+                    }
+
+                let registrationId = if sameSession then prepared.UploadSessionId else Guid.NewGuid()
+                let registered = ResizeArray<ContentBlockAddress>()
+                let sent = ResizeArray<ContentBlockAddress>()
+                let confirmed = ResizeArray<ContentBlockAddress>()
+                let mutable prior = None
+
+                /// Return the prepared identity instead of the SDK's new attempt ID.
+                let decision session operationId =
+                    let result = { Session = session; OperationId = operationId; Events = []; WasIdempotentReplay = false; Message = "accepted" }
+                    Task.FromResult(Ok(GraceReturnValue.Create result correlationId))
+
+                let client: ManifestUpload.ManifestUploadClient =
+                    {
+                        StartSession = fun p -> decision prepared p.OperationId
+                        DiscoverContentBlocks = fun p -> ManifestUploadSdkTests.EmptyDiscovery correlationId p.KeyChunkAddresses.Length
+                        IssueDedupeDiscovery = fun _ -> failwith "No candidates."
+                        ClaimReuseRanges = fun _ -> failwith "No candidates."
+                        RegisterBlockUpload =
+                            fun p ->
+                                registered.Add p.ContentBlockAddress
+
+                                if prior.IsNone then
+                                    prior <-
+                                        Some
+                                            {
+                                                ContentBlockAddress = p.ContentBlockAddress
+                                                PayloadLength = if matchingLength then p.ExpectedPayloadLength else p.ExpectedPayloadLength + 1L
+                                                StoragePlacement = ManifestUploadSdkTests.Placement p.ContentBlockAddress None
+                                                Ranges = Array.empty
+                                                ConfirmedAt = NodaTime.Instant.FromUnixTimeSeconds 1L
+                                            }
+
+                                decision { prepared with UploadSessionId = registrationId; ConfirmedBlockUploads = Option.toArray prior } p.OperationId
+                        UploadContentBlock =
+                            fun p _ ->
+                                sent.Add p.ContentBlockAddress
+                                Task.FromResult(Ok(GraceReturnValue.Create (ManifestUploadSdkTests.Placement p.ContentBlockAddress None) correlationId))
+                        ConfirmBlockUploaded =
+                            fun p ->
+                                confirmed.Add p.ContentBlockAddress
+                                decision prepared p.OperationId
+                        FinalizeManifest =
+                            fun p ->
+                                Assert.That(
+                                    p.Manifest.Blocks
+                                    |> Seq.map (fun block -> block.Address),
+                                    Is.EqualTo(registered)
+                                )
+
+                                decision prepared p.OperationId
+                    }
+
+                let! result = ManifestUpload.uploadFileWithClient client request
+
+                match result with
+                | Error error -> Assert.Fail(error.Error)
+                | Ok response ->
+                    Assert.That(registered, Has.Count.EqualTo(2))
+
+                    let expected =
+                        if sameSession && matchingLength then
+                            [| registered[1] |]
+                        else
+                            registered.ToArray()
+
+                    Assert.That(sent, Is.EqualTo(expected), "Only matching confirmation in the prepared session permits skipping A.")
+                    Assert.That(confirmed, Is.EqualTo(expected))
+                    Assert.That(response.ReturnValue.UploadedBlockCount, Is.EqualTo(expected.Length))
+            finally
+                if File.Exists path then File.Delete path
+        }
+
     /// Verifies that manifest upload registers every duplicate block occurrence but uploads payload once.
     [<Test>]
     member _.ManifestUploadRegistersEveryDuplicateBlockOccurrenceButUploadsPayloadOnce() =
