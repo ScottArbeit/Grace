@@ -79,6 +79,7 @@ module RestartDurabilityHelpers =
                 ServiceBusConnectionString = serviceBusConnectionString
                 ServiceBusTopic = serviceBusTopic
                 ServiceBusServerSubscription = serviceBusServerSubscription
+                RunId = None
                 ServiceBusTestSubscription = serviceBusTestSubscription
             }
         | None ->

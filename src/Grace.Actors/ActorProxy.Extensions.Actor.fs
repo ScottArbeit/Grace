@@ -64,7 +64,7 @@ module ActorProxy =
         /// Creates an ActorProxy for a BranchName actor, and adds the correlationId to the server's MemoryCache so
         ///   it's available in the OnActivateAsync() method.
         let CreateActorProxy (repositoryId: RepositoryId) (branchName: BranchName) (correlationId: string) =
-            let grain = orleansClient.CreateActorProxyWithCorrelationId<IBranchNameActor>($"{repositoryId}|{branchName}", correlationId)
+            let grain = orleansClient.CreateActorProxyWithCorrelationId<IBranchNameActor>($"{repositoryId}|{normalizeNameForKey branchName}", correlationId)
             let orleansContext = Dictionary<string, obj>()
             orleansContext.Add(Constants.ActorNameProperty, ActorName.BranchName)
             orleansContext.Add(nameof RepositoryId, repositoryId)

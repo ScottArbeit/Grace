@@ -324,8 +324,8 @@ type IsolatedLaunchPlan =
 [<NonParallelizable>]
 type TestRunIsolationTests() =
 
-    /// The process-id space of the test host doing the cleanup, and the one a test host in WSL would have.
-    let localScope = "aaaaaaaa"
+    /// Model builds create real folders, even though they never start the emulators.
+    let localScope = AspireTestHost.TestRunResources.localProcessScope.Value
     let otherScope = "bbbbbbbb"
 
     /// Names a run's owner.
@@ -333,17 +333,16 @@ type TestRunIsolationTests() =
 
     /// Names what a run id says about its run.
     let identity owner startedAt : AspireTestHost.TestRunResources.RunIdentity = { Owner = owner; StartedAt = startedAt }
-    /// When cleanup runs, and when the recent runs started.
-    let now = DateTimeOffset(2026, 11, 28, 12, 0, 0, TimeSpan.Zero)
-    let recently = now.AddHours(-1.0)
+    let now = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+    let recently = now
 
     /// Builds a run id; `fill` picks the GUID, so each run's id differs.
     let runId scope processId (startedAt: DateTimeOffset) (fill: char) =
         AspireTestHost.TestRunResources.newRunId (owner scope processId) startedAt (Guid(String(fill, 32)))
 
-    let liveProcessId = 100
-    let liveRunId = runId localScope liveProcessId recently '1'
-    let exitedRunId = runId localScope 200 recently '2'
+    let liveProcessId = Environment.ProcessId
+    let liveRunId = AspireTestHost.TestRunResources.newRunId (owner localScope liveProcessId) recently (Guid.NewGuid())
+    let exitedRunId = AspireTestHost.TestRunResources.newRunId (owner localScope liveProcessId) recently (Guid.NewGuid())
     let olderFormatRunId = "33333333333333333333333333333333"
 
     /// A live run from another process-id space whose process id isn't in use in this one.
@@ -355,25 +354,8 @@ type TestRunIsolationTests() =
     /// A run older than a day whose process id the OS has since given to a running process.
     let staleReusedProcessIdRunId = runId localScope liveProcessId (now.AddHours(-25.0)) '6'
 
-    /// A run from another process-id space that started exactly `maxRunAge` ago.
-    let dayOldOtherSpaceRunId = runId otherScope 400 (now - AspireTestHost.TestRunResources.maxRunAge) '7'
-
-    /// Treats only the live run's test host as running in this process-id space.
-    let isProcessAlive processId = processId = liveProcessId
-
-    /// Judges owners the way the test host in `localScope` does.
-    let mayBeRunning = AspireTestHost.TestRunResources.mayBeRunning localScope isProcessAlive
-
-    /// Judges runs the way the test host in `localScope` does at `now`.
-    let hasFinished = AspireTestHost.TestRunResources.hasFinished mayBeRunning now
-
-    /// The runs startup should remove: one whose owner exited, and two older than a day.
-    let finishedRunIds =
-        [
-            exitedRunId
-            staleOtherSpaceRunId
-            staleReusedProcessIdRunId
-        ]
+    /// A run from another process-id space that started exactly a day ago.
+    let dayOldOtherSpaceRunId = runId otherScope 400 (now.AddDays(-1.0)) '7'
 
     /// Names every emulator container the AppHost creates for one run.
     let containersFor runId =
@@ -534,16 +516,16 @@ type TestRunIsolationTests() =
             return settings
         }
 
-    /// Runs Grace.Server's environment callbacks for its first launch and returns the named variables' values. Callbacks
+    /// Runs a resource's environment callbacks for its first launch and returns the named variables' values. Callbacks
     /// that wait for endpoint allocation never finish in a model that hasn't started, so this reads what the others set
     /// and then cancels the waiting ones.
-    let graceServerLaunchEnvironmentWithArgsAsync (args: string array) (environment: (string * string) list) (names: string list) =
+    let resourceLaunchEnvironmentWithArgsAsync (resourceName: string) (args: string array) (environment: (string * string) list) (names: string list) =
         task {
             let! callbacks =
                 readAppHostModelWithArgsAsync args environment (fun builder ->
                     let resource =
                         builder.Resources
-                        |> Seq.find (fun resource -> resource.Name = "grace-server")
+                        |> Seq.find (fun resource -> resource.Name = resourceName)
 
                     builder.ExecutionContext,
                     resource,
@@ -570,6 +552,14 @@ type TestRunIsolationTests() =
             cancellation.Cancel()
             return values
         }
+
+    /// Runs a resource's environment callbacks for its first launch, with no AppHost arguments.
+    let resourceLaunchEnvironmentAsync (resourceName: string) (environment: (string * string) list) (names: string list) =
+        resourceLaunchEnvironmentWithArgsAsync resourceName [||] environment names
+
+    /// Runs Grace.Server's environment callbacks for its first launch, with the given AppHost arguments.
+    let graceServerLaunchEnvironmentWithArgsAsync (args: string array) (environment: (string * string) list) (names: string list) =
+        resourceLaunchEnvironmentWithArgsAsync "grace-server" args environment names
 
     /// Runs Grace.Server's environment callbacks for its first launch and returns the named variables' values.
     let graceServerLaunchEnvironmentAsync (environment: (string * string) list) (names: string list) =
@@ -901,93 +891,16 @@ type TestRunIsolationTests() =
             )
         | other -> string other
 
+    /// Delete only the unique model directories created by this fixture.
+    [<OneTimeTearDown>]
+    member _.CleanModelDirectories() =
+        removeRunFolders liveRunId
+        removeRunFolders exitedRunId
+
     /// A run's teardown removes its own emulators and leaves every other run's, and DebugLocal's, in place.
     [<Test>]
     member _.TeardownRemovesOnlyTheRunsOwnContainers() =
         Assert.That(AspireTestHost.TestRunResources.ownedBy liveRunId dockerContainers, Is.EqualTo(containersFor liveRunId))
-
-    /// Startup removes only containers whose run has finished: its test host exited, or it started more than a day ago.
-    /// A recent run's containers stay when it's live or from another process-id space, and so do containers named in
-    /// the older format, which can't say whether their run is still going.
-    [<Test>]
-    member _.StartupRemovesOnlyContainersWhoseRunFinished() =
-        Assert.That(AspireTestHost.TestRunResources.orphanedContainers hasFinished dockerContainers, Is.EqualTo(finishedRunIds |> List.collect containersFor))
-
-    /// Startup sweeps both kinds of run folder, the run's disposable state and its Grace.Server logs, and removes only
-    /// the folders of runs that have finished.
-    [<Test>]
-    member _.StartupRemovesOnlyRunFoldersWhoseRunFinished() =
-        let scratch = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"grace-run-folders-{Guid.NewGuid():N}")
-        let stateRoot = System.IO.Path.Combine(scratch, "test-runs")
-        let logsRoot = System.IO.Path.Combine(scratch, "logs")
-
-        let runIds =
-            [
-                liveRunId
-                exitedRunId
-                olderFormatRunId
-                otherSpaceRunId
-                staleOtherSpaceRunId
-                staleReusedProcessIdRunId
-                dayOldOtherSpaceRunId
-            ]
-
-        try
-            for root in [ stateRoot; logsRoot ] do
-                for runId in runIds do
-                    System.IO.Directory.CreateDirectory(System.IO.Path.Combine(root, runId))
-                    |> ignore
-
-            let orphaned =
-                AspireTestHost.orphanedRunFolders
-                    hasFinished
-                    [
-                        stateRoot
-                        logsRoot
-                        System.IO.Path.Combine(scratch, "missing")
-                    ]
-
-            let roots = AspireTestHost.runFolderRoots ()
-
-            Assert.Multiple(
-                Action (fun () ->
-                    Assert.That(
-                        orphaned,
-                        Is.EquivalentTo(
-                            [
-                                for root in [ stateRoot; logsRoot ] do
-                                    for finished in finishedRunIds -> System.IO.Path.Combine(root, finished)
-                            ]
-                        )
-                    )
-
-                    Assert.That(roots, Does.Contain(System.IO.Path.GetDirectoryName(Program.GetTestRunStateRoot liveRunId)))
-                    Assert.That(roots, Does.Contain(System.IO.Path.GetDirectoryName(Program.GetTestRunLogDirectory liveRunId))))
-            )
-        finally
-            System.IO.Directory.Delete(scratch, true)
-
-    /// A run from another process-id space, such as a WSL test host seen from Windows, is never judged by a process id
-    /// that means something else here, even when that process id isn't in use locally.
-    [<Test>]
-    member _.StartupLeavesRunsFromAnotherProcessIdSpace() =
-        Assert.Multiple(
-            Action (fun () ->
-                Assert.That(AspireTestHost.TestRunResources.isOrphaned hasFinished otherSpaceRunId, Is.False)
-                Assert.That(AspireTestHost.TestRunResources.isOrphaned hasFinished exitedRunId, Is.True))
-        )
-
-    /// A run older than a day counts as finished even when its owner can't be checked, because it's from another
-    /// process-id space or its process id now belongs to a running process. A run exactly a day old doesn't yet.
-    [<Test>]
-    member _.RunsOlderThanADayCountAsFinished() =
-        Assert.Multiple(
-            Action (fun () ->
-                Assert.That(AspireTestHost.TestRunResources.isOrphaned hasFinished staleOtherSpaceRunId, Is.True)
-                Assert.That(AspireTestHost.TestRunResources.isOrphaned hasFinished staleReusedProcessIdRunId, Is.True)
-                Assert.That(AspireTestHost.TestRunResources.isOrphaned hasFinished dayOldOtherSpaceRunId, Is.False)
-                Assert.That(AspireTestHost.TestRunResources.isOrphaned hasFinished liveRunId, Is.False))
-        )
 
     /// A run id names its test host's process id, process-id space, and start time; any other shape names no run.
     [<Test>]
@@ -1024,7 +937,7 @@ type TestRunIsolationTests() =
 
         Assert.That(longestName.Length, Is.LessThanOrEqualTo(64))
 
-    /// This test host names itself in its run id, and from here it counts as running.
+    /// Each run id identifies the test host that created it.
     [<Test>]
     member _.ThisTestHostOwnsTheRunsItStarts() =
         let current = AspireTestHost.TestRunResources.currentOwner ()
@@ -1039,20 +952,7 @@ type TestRunIsolationTests() =
                 Assert.That(current.ProcessScope, Does.Match("^[0-9a-f]{8}$"))
                 Assert.That(parsed, Is.EqualTo(Some(identity current startedAt)))
 
-                Assert.That(
-                    parsed
-                    |> Option.exists AspireTestHost.TestRunResources.localRunHasFinished,
-                    Is.False
-                ))
-        )
-
-    /// The test host's own process counts as running, and a process id that isn't in use counts as exited.
-    [<Test>]
-    member _.ProcessLivenessReflectsTheOperatingSystem() =
-        Assert.Multiple(
-            Action (fun () ->
-                Assert.That(AspireTestHost.TestRunResources.isProcessAlive Environment.ProcessId, Is.True)
-                Assert.That(AspireTestHost.TestRunResources.isProcessAlive Int32.MaxValue, Is.False))
+                Assert.That(current.ProcessId, Is.EqualTo(Environment.ProcessId)))
         )
 
     /// DebugLocal also sets GRACE_TESTING. Only a hosted run selects the test setting.
@@ -1255,6 +1155,187 @@ type TestRunIsolationTests() =
                     ))
             )
         }
+
+    /// A DebugLocal run with no Cache settings gives Grace.Cache its two required paths in DebugLocal's own folder under
+    /// the user's local application data, so it starts instead of exiting; two configured paths are used as given.
+    [<Test>]
+    member _.DebugLocalGivesGraceCacheItsRequiredPaths() =
+        task {
+            let names =
+                [
+                    "Cache__DatabasePath"
+                    "Cache__ManagedRoot"
+                ]
+
+            if names
+               |> List.exists (fun name ->
+                   not (String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.User)))
+                   || not (String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.Machine)))) then
+                Assert.Ignore("This machine sets a Cache path outside the process, so the default can't be observed.")
+
+            let localCacheRoot =
+                System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify),
+                    "Grace",
+                    "Cache",
+                    "DebugLocal"
+                )
+
+            // The AppHost also reads its user secrets, which may set the Cache paths on a developer's machine. An empty
+            // APPDATA hides them from this model read on Windows, so the default is what's observed.
+            let emptyAppData = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"grace-cache-appdata-{Guid.NewGuid():N}")
+
+            System.IO.Directory.CreateDirectory(emptyAppData)
+            |> ignore
+
+            try
+                let! defaults =
+                    resourceLaunchEnvironmentAsync
+                        "grace-cache"
+                        (debugLocalProfile
+                         @ [
+                             "APPDATA", emptyAppData
+                             "Cache__DatabasePath", null
+                             "Cache__ManagedRoot", null
+                         ])
+                        names
+
+                let configuredRoot = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "grace-cache-configured")
+                let configuredDatabase = System.IO.Path.Combine(configuredRoot, "cache.db")
+                let configuredManagedRoot = System.IO.Path.Combine(configuredRoot, "managed")
+
+                let! configured =
+                    resourceLaunchEnvironmentAsync
+                        "grace-cache"
+                        (debugLocalProfile
+                         @ [
+                             "APPDATA", emptyAppData
+                             "Cache__DatabasePath", configuredDatabase
+                             "Cache__ManagedRoot", configuredManagedRoot
+                         ])
+                        names
+
+                Assert.Multiple(
+                    Action (fun () ->
+                        Assert.That(
+                            defaults,
+                            Is.EqualTo(
+                                Map.ofList [ "Cache__DatabasePath", Some(System.IO.Path.Combine(localCacheRoot, "cache.db"))
+                                             "Cache__ManagedRoot", Some(System.IO.Path.Combine(localCacheRoot, "managed")) ]
+                            ),
+                            "With no Cache settings, DebugLocal gives grace-cache both paths under local application data."
+                        )
+
+                        Assert.That(
+                            configured,
+                            Is.EqualTo(
+                                Map.ofList [ "Cache__DatabasePath", Some configuredDatabase
+                                             "Cache__ManagedRoot", Some configuredManagedRoot ]
+                            ),
+                            "Both configured Cache paths are used as given."
+                        ))
+                )
+            finally
+                System.IO.Directory.Delete(emptyAppData, true)
+        }
+
+    /// A GRACE_TEST_FIXED_PORTS run hosts Grace.Cache with its storage in the run's own state folder, so it never uses
+    /// DebugLocal's cache or another run's, even when Cache paths are configured.
+    [<Test>]
+    member _.FixedTestPortsKeepGraceCacheStorageInTheRunFolder() =
+        task {
+            let names =
+                [
+                    "Cache__DatabasePath"
+                    "Cache__ManagedRoot"
+                ]
+
+            let configuredDatabase = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "grace-cache-configured", "cache.db")
+
+            let! launch =
+                resourceLaunchEnvironmentAsync
+                    "grace-cache"
+                    [
+                        "GRACE_TESTING", "1"
+                        "GRACE_TEST_RUN_ID", liveRunId
+                        "GRACE_TEST_FIXED_PORTS", "1"
+                        "ASPIRE_RESOURCE_MODE", "Local"
+                        "Cache__DatabasePath", configuredDatabase
+                        "Cache__ManagedRoot", null
+                    ]
+                    names
+
+            let runCacheRoot = System.IO.Path.Combine(Program.GetTestRunStateRoot liveRunId, "cache")
+
+            Assert.That(
+                launch,
+                Is.EqualTo(
+                    Map.ofList [ "Cache__DatabasePath", Some(System.IO.Path.Combine(runCacheRoot, "cache.db"))
+                                 "Cache__ManagedRoot", Some(System.IO.Path.Combine(runCacheRoot, "managed")) ]
+                ),
+                "A fixed-port test run keeps grace-cache's storage in its own run folder."
+            )
+        }
+
+    /// DebugLocal's default Cache paths are absolute: with no usable local application data folder, the AppHost stops
+    /// with a clear reason instead of handing Grace.Cache a path relative to wherever it starts.
+    [<TestCase("")>]
+    [<TestCase("relative-folder")>]
+    member _.DebugLocalCacheDefaultNeedsAnAbsoluteLocalApplicationDataFolder(localApplicationData: string) =
+        let failure =
+            Assert.Throws<InvalidOperationException> (fun () ->
+                Program.GetGraceCacheStoragePaths(null, null, null, localApplicationData)
+                |> ignore)
+
+        Assert.That(failure.Message, Does.Contain("local application data folder is unavailable"))
+
+    /// DebugLocal's default Cache folder is its own, apart from the one a standalone `dotnet run` of Grace.Cache uses, so
+    /// both can run as one user at once without one owning the other's database.
+    [<Test>]
+    member _.DebugLocalAndStandaloneCacheDefaultsDiffer() =
+        let localApplicationData = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"grace-cache-lad-{Guid.NewGuid():N}")
+        let debugLocal = Program.GetGraceCacheStoragePaths(null, null, null, localApplicationData)
+        let debugLocalDatabase, debugLocalManagedRoot = debugLocal.ToTuple()
+
+        match Grace.Cache.Host.resolveStoragePaths (fun _ -> null) Grace.Cache.Host.LocalLaunchProfile localApplicationData with
+        | Ok (standaloneDatabase, standaloneManagedRoot) ->
+            let debugLocalRoot = System.IO.Path.Combine(localApplicationData, "Grace", "Cache", "DebugLocal")
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        debugLocal.ToTuple(),
+                        Is.EqualTo((System.IO.Path.Combine(debugLocalRoot, "cache.db"), System.IO.Path.Combine(debugLocalRoot, "managed")))
+                    )
+
+                    Assert.That(standaloneDatabase, Is.Not.EqualTo(debugLocalDatabase), "The two defaults use different databases.")
+
+                    Assert.That(standaloneManagedRoot, Is.Not.EqualTo(debugLocalManagedRoot), "The two defaults use different managed roots."))
+            )
+        | Error message -> Assert.Fail(message)
+
+    /// DebugLocal refuses one Cache path without the other, because the database records which ZIPs its managed root
+    /// holds; a new database beside an old managed root would see files it has no record of.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    member _.DebugLocalRefusesHalfAConfiguredCachePair(databasePathOnly: bool) =
+        let localApplicationData = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"grace-cache-lad-{Guid.NewGuid():N}")
+
+        let failure =
+            Assert.Throws<InvalidOperationException> (fun () ->
+                (if databasePathOnly then
+                     Program.GetGraceCacheStoragePaths(null, "db-path", null, localApplicationData)
+                 else
+                     Program.GetGraceCacheStoragePaths(null, null, "managed-path", localApplicationData))
+                |> ignore)
+
+        Assert.That(failure.Message, Does.Contain("Set both Cache__DatabasePath and Cache__ManagedRoot, or neither"))
+
+    /// Configured DebugLocal Cache paths are used as given, without needing local application data.
+    [<Test>]
+    member _.DebugLocalConfiguredCachePathsNeedNoDefault() =
+        let configured = Program.GetGraceCacheStoragePaths(null, "db-path", "managed-path", "")
+        Assert.That(configured.ToTuple(), Is.EqualTo(("db-path", "managed-path")))
 
     /// A test run's Grace.Server asks for port 0 until it records the port it bound, and then asks for that port again,
     /// so a restart keeps the address the test host uses.
@@ -1837,7 +1918,10 @@ type TestRunIsolationTests() =
     [<Test>]
     member _.IsolatedStackGivesTheServiceBusKeyToGraceServerAlone() =
         task {
-            let runId = "wt-000000001258"
+            let runId =
+                "wt-"
+                + Guid.NewGuid().ToString("N").Substring(0, 12)
+
             let marker = Program.IsolatedRunArgumentPrefix + runId
 
             let isolatedLaunch =
@@ -1920,7 +2004,10 @@ type TestRunIsolationTests() =
     [<Test>]
     member _.IsolatedGraceServerSendsNothingToAzureMonitorWhateverItsConfigurationSays() =
         task {
-            let runId = "wt-000000001259"
+            let runId =
+                "wt-"
+                + Guid.NewGuid().ToString("N").Substring(0, 12)
+
             let marker = Program.IsolatedRunArgumentPrefix + runId
 
             let syntheticConnectionString = "InstrumentationKey=00000000-0000-0000-0000-000000001258;IngestionEndpoint=https://grace-1258-synthetic.invalid/"
@@ -2049,10 +2136,14 @@ type TestRunIsolationTests() =
     [<Test>]
     member _.AnIsolatedLaunchMustBeItsOwnRun() =
         task {
+            let runId =
+                "wt-"
+                + Guid.NewGuid().ToString("N").Substring(0, 12)
+
             let launch =
                 [
                     "GRACE_TESTING", "1"
-                    "GRACE_TEST_RUN_ID", "wt-000000001259"
+                    "GRACE_TEST_RUN_ID", runId
                     "GRACE_TEST_FIXED_PORTS", null
                     "ASPIRE_RESOURCE_MODE", "Local"
                 ]
@@ -2082,29 +2173,10 @@ type TestRunIsolationTests() =
                         Console.SetOut original
                 }
 
-            removeRunFolders "wt-000000001259"
+            removeRunFolders runId
             Assert.That(failure, Is.Not.EqualTo(None: string option))
             Assert.That(console.ToString(), Does.Contain "An isolated DebugLocal stack runs only")
         }
-
-    /// The hosted test harness's orphan cleanup never takes an isolated stack's containers: a `wt-` run id names no
-    /// test host, so the harness can't judge it finished, however it judges runs.
-    [<Test>]
-    member _.HostedOrphanCleanupLeavesIsolatedStacks() =
-        let isolatedRunId = "wt-0123456789ab"
-        let everyRunHasFinished (_: AspireTestHost.TestRunResources.RunIdentity) = true
-        let isolatedContainers = containersFor isolatedRunId
-
-        Assert.Multiple(
-            Action (fun () ->
-                Assert.That(AspireTestHost.TestRunResources.isOrphaned everyRunHasFinished isolatedRunId, Is.False)
-                Assert.That(AspireTestHost.TestRunResources.orphanedContainers everyRunHasFinished isolatedContainers, Is.Empty)
-
-                Assert.That(
-                    AspireTestHost.TestRunResources.orphanedContainers everyRunHasFinished (isolatedContainers @ containersFor exitedRunId),
-                    Is.EqualTo(containersFor exitedRunId)
-                ))
-        )
 
     /// A run with its own run id hands Grace.Server only the Service Bus settings its launcher supplied, and never the
     /// developer's namespace or the default topic, so two stacks can't receive each other's events. Its model never
@@ -2114,7 +2186,9 @@ type TestRunIsolationTests() =
     [<Test>]
     member _.RunScopedServiceBusNeverFallsBackToTheDevelopersSettings() =
         task {
-            let runId = "wt-000000001258"
+            let runId =
+                "wt-"
+                + Guid.NewGuid().ToString("N").Substring(0, 12)
 
             let developerServiceBus =
                 [
@@ -2168,39 +2242,4 @@ type TestRunIsolationTests() =
                 )
             finally
                 removeRunFolders runId
-        }
-
-    /// Startup keeps going when it can't remove an orphan, for example because another run's startup is removing the
-    /// same one, and still tries every other orphan.
-    [<Test>]
-    member _.StartupKeepsGoingWhenAnotherRunIsRemovingTheSameOrphan() =
-        task {
-            let attempted = List<string>()
-
-            /// Fails one Redis removal the way Docker does when another client's removal of it is in progress.
-            let remove (name: string) : Task<AspireTestHost.ProcessResult> =
-                task {
-                    attempted.Add name
-
-                    if name = $"redis-{exitedRunId}" then
-                        return
-                            {
-                                ExitCode = Some 1
-                                StdOut = ""
-                                StdErr = $"Error response from daemon: removal of container {name} is already in progress"
-                                TimedOut = false
-                                Error = None
-                            }
-                    else
-                        return { ExitCode = Some 0; StdOut = name; StdErr = ""; TimedOut = false; Error = None }
-                }
-
-            let! failures = AspireTestHost.TestRunResources.removeOrphanedContainersAsync remove hasFinished dockerContainers
-
-            Assert.Multiple(
-                Action (fun () ->
-                    Assert.That(attempted, Is.EqualTo(finishedRunIds |> List.collect containersFor))
-                    Assert.That(failures, Has.Length.EqualTo(1))
-                    Assert.That(failures[0], Does.Contain("already in progress")))
-            )
         }

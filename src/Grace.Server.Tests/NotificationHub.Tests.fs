@@ -13,6 +13,7 @@ open NUnit.Framework
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
+open System.IO
 open System.Net.Http
 open System.Threading
 open System.Threading.Tasks
@@ -372,6 +373,50 @@ type NotificationHubTests() =
 /// Groups the admin setup and Watch wiring of the hosted Watch walkthrough.
 module private WatchWalkthroughHelpers =
 
+    /// Keep the same file open across apply. A rotated log must not supply an unrelated byte range.
+    let private openApplyLogAsync () =
+        task {
+            try
+                let! path = AspireTestHost.tryGetGraceServerLogPathAsync HostState.Value
+
+                match path with
+                | Some path ->
+                    let stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite ||| FileShare.Delete, 1)
+
+                    try
+                        stream.Seek(0L, SeekOrigin.End) |> ignore
+                        return stream
+                    with
+                    | _ ->
+                        stream.Dispose()
+                        return null
+                | None -> return null
+            with
+            | _ -> return null
+        }
+
+    /// Give this apply its own trace even when the test runner has already started an activity.
+    let postApplyAsync (parameters: 'T) =
+        task {
+            use! stream = openApplyLogAsync ()
+            use activity = new Diagnostics.Activity("Watch promotion apply")
+
+            activity
+                .SetParentId(Diagnostics.ActivityTraceId.CreateRandom(), Diagnostics.ActivitySpanId.CreateRandom(), Diagnostics.ActivityTraceFlags.None)
+                .Start()
+            |> ignore
+
+            let started = Diagnostics.Stopwatch.GetTimestamp()
+            use! response = Client.PostAsync("/promotion-set/apply", createJsonContent parameters)
+
+            if not response.IsSuccessStatusCode then
+                let elapsed = Diagnostics.Stopwatch.GetElapsedTime(started)
+
+                let! category = ApplyFailure.applyFailureCategoryAsync stream activity.TraceId
+                // The route identifies the request. It cannot identify which downstream operation failed.
+                Assert.Fail($"status={int response.StatusCode} request=promotion-set-apply category={category} elapsed_ms={int64 elapsed.TotalMilliseconds}")
+        }
+
     /// Posts one request as the bootstrap admin and fails the test unless the server accepts it.
     let postAdminOkAsync (route: string) (parameters: 'T) =
         task {
@@ -435,7 +480,7 @@ module private WatchWalkthroughHelpers =
             update.PromotionPointers <- [ input ]
             do! postAdminOkAsync "/promotion-set/update-input-promotions" update
 
-            do! postAdminOkAsync "/promotion-set/apply" (scopedPromotionSet (Parameters.PromotionSet.ApplyPromotionSetParameters()) repositoryId promotionSetId)
+            do! postApplyAsync (scopedPromotionSet (Parameters.PromotionSet.ApplyPromotionSetParameters()) repositoryId promotionSetId)
             return promotionSetId
         }
 

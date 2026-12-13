@@ -334,6 +334,14 @@ type ManifestUploadSdkTests() =
                     Assert.That(uploadedBlocks.Keys, Is.EquivalentTo(confirmedBlocks.Keys))
 
                     Assert.That(
+                        uploadedBlocks.Values
+                        |> Seq.forall (fun bytes -> bytes.Length > 0),
+                        Is.True
+                    )
+
+                    Assert.That(confirmedBlocks.Values |> Seq.sumBy Array.length, Is.Zero, "Confirm must not transmit the uploaded bytes again.")
+
+                    Assert.That(
                         confirmedPlacements.Values
                         |> Seq.map (fun placement -> placement.StorageAccountName),
                         Is.All.EqualTo("custom-shard-account")

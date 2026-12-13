@@ -335,7 +335,7 @@ module Maintenance =
         task {
             try
                 if parseResult |> verbose then printParseResult parseResult
-                let graceIds = parseResult |> getNormalizedIdsAndNames
+                let! graceIds = getDirectoryWriteIds parseResult
 
                 if parseResult |> json then
                     let! previousGraceStatus = readGraceStatusFile ()
@@ -564,14 +564,8 @@ module Maintenance =
                                                 (fun (directoryVersionGroup: LocalDirectoryVersion array) (ct: CancellationToken) ->
                                                     ValueTask(
                                                         task {
-                                                            let saveDirectoryVersionsParameters = SaveDirectoryVersionsParameters()
-                                                            saveDirectoryVersionsParameters.OwnerId <- graceIds.OwnerIdString
-                                                            saveDirectoryVersionsParameters.OwnerName <- graceIds.OwnerName
-                                                            saveDirectoryVersionsParameters.OrganizationId <- graceIds.OrganizationIdString
-                                                            saveDirectoryVersionsParameters.OrganizationName <- graceIds.OrganizationName
-                                                            saveDirectoryVersionsParameters.RepositoryId <- graceIds.RepositoryIdString
-                                                            saveDirectoryVersionsParameters.RepositoryName <- graceIds.RepositoryName
-                                                            saveDirectoryVersionsParameters.CorrelationId <- getCorrelationId parseResult
+                                                            let saveDirectoryVersionsParameters =
+                                                                directoryWriteParameters graceIds (getCorrelationId parseResult)
 
                                                             saveDirectoryVersionsParameters.DirectoryVersions <-
                                                                 directoryVersionGroup

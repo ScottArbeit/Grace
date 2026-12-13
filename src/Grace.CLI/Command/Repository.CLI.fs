@@ -715,7 +715,9 @@ module Repository =
                                                                 (fun directoryVersionGroup ct ->
                                                                     ValueTask(
                                                                         task {
-                                                                            let saveParameters = SaveDirectoryVersionsParameters()
+                                                                            let saveParameters =
+                                                                                SaveDirectoryVersionsParameters(BranchId = string (Current().BranchId))
+
                                                                             saveParameters.OwnerId <- parameters.OwnerId
                                                                             saveParameters.OwnerName <- parameters.OwnerName
                                                                             saveParameters.OrganizationId <- parameters.OrganizationId
