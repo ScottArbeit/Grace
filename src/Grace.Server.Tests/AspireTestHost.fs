@@ -778,7 +778,6 @@ module AspireTestHost =
 
     let private waitForResourceHealthyWithProgressContextAsync
         (notificationService: ResourceNotificationService)
-        (app: DistributedApplication)
         (resourceName: string)
         (ct: CancellationToken)
         (restartContext: string option)
@@ -791,32 +790,12 @@ module AspireTestHost =
                 ()
             with
             | ex ->
-                let details = describeResourceState notificationService resourceName
-                let! logLines = getResourceLogsAsync app resourceName
-
-                let lastLines =
-                    logLines
-                    |> List.rev
-                    |> List.truncate 50
-                    |> List.rev
-                    |> String.concat Environment.NewLine
-
-                let logDetails =
-                    if String.IsNullOrWhiteSpace lastLines then
-                        "No logs captured."
-                    else
-                        $"Last logs:{Environment.NewLine}{lastLines}"
-
-                raise (Exception($"{resourceName} failed to start. {details}{Environment.NewLine}{logDetails}", ex))
+                // Health reports, inner exceptions and resource logs can contain other tests' data.
+                raise (Exception($"{resourceName} failed to start. Health wait failed ({ex.GetType().Name})."))
         }
 
-    let private waitForResourceHealthyAsync
-        (notificationService: ResourceNotificationService)
-        (app: DistributedApplication)
-        (resourceName: string)
-        (ct: CancellationToken)
-        =
-        waitForResourceHealthyWithProgressContextAsync notificationService app resourceName ct None
+    let private waitForResourceHealthyAsync (notificationService: ResourceNotificationService) (resourceName: string) (ct: CancellationToken) =
+        waitForResourceHealthyWithProgressContextAsync notificationService resourceName ct None
 
     /// Groups shared helpers for fixture diagnostics.
     module FixtureDiagnostics =
@@ -1247,8 +1226,6 @@ module AspireTestHost =
 
             failwith $"Missing required startup env var(s) for resource '{resourceName}': {missingText}. Env: {envDetails}"
 
-    let private tryGetLatestLogTail = FixtureDiagnostics.tryGetLatestLogTail
-
     /// Gets the namespace-scoped credential used only by hosted test runs.
     let private requireTestServiceBusConnectionString () =
         let setting = "GRACE_TEST_SERVICEBUS_CONNECTION_STRING"
@@ -1644,13 +1621,13 @@ module AspireTestHost =
             match tryFindResourceByName app azuriteResourceName with
             | Some _ ->
                 Console.WriteLine($"Azurite resource detected: {azuriteResourceName}")
-                do! waitForResourceHealthyAsync notificationService app azuriteResourceName cts.Token
+                do! waitForResourceHealthyAsync notificationService azuriteResourceName cts.Token
             | None -> Console.WriteLine("Azurite resource not found in model.")
 
             match tryFindResourceByName app redisResourceName with
             | Some _ ->
                 Console.WriteLine($"Redis resource detected: {redisResourceName}")
-                do! waitForResourceHealthyAsync notificationService app redisResourceName cts.Token
+                do! waitForResourceHealthyAsync notificationService redisResourceName cts.Token
             | None -> Console.WriteLine("Redis resource not found in model.")
 
             let cosmosResourceName =
@@ -1695,7 +1672,7 @@ module AspireTestHost =
             do! waitForCosmosReadyAsync app cosmosResourceName cosmosConnectionString cosmosDatabaseName cosmosContainerName
 
             try
-                do! waitForResourceHealthyAsync notificationService app graceServerResourceName cts.Token
+                do! waitForResourceHealthyAsync notificationService graceServerResourceName cts.Token
             with
             | ex ->
                 let details = describeResourceState notificationService graceServerResourceName
@@ -2158,7 +2135,7 @@ module AspireTestHost =
 
                     raise (InvalidOperationException($"Grace.Server start failed during {normalizedContext}: {errorMessage}"))
 
-                do! waitForResourceHealthyWithProgressContextAsync notificationService state.App graceServerResourceName cts.Token None
+                do! waitForResourceHealthyWithProgressContextAsync notificationService graceServerResourceName cts.Token None
 
                 let healthObservedAt = DateTimeOffset.UtcNow
                 do! waitForGraceServerHttpReadyAsync state.Client cts.Token
@@ -2237,7 +2214,7 @@ module AspireTestHost =
 
                 let! _ = postCommandEventTask
 
-                do! waitForResourceHealthyWithProgressContextAsync notificationService state.App redisResourceName cts.Token None
+                do! waitForResourceHealthyWithProgressContextAsync notificationService redisResourceName cts.Token None
                 let mutable postCommandEvent = Unchecked.defaultof<ResourceEvent>
 
                 if not (notificationService.TryGetCurrentState(redisResourceName, &postCommandEvent)) then
@@ -2281,7 +2258,7 @@ module AspireTestHost =
             return drainedCount
         }
 
-    /// Waits for for owner created event to become observable in the test host.
+    /// Waits for the requested Owner Created event without retaining unrelated message bodies.
     let waitForOwnerCreatedEventAsync (state: TestHostState) (ownerId: string) =
         task {
             /// Defines client behavior for the surrounding tests used by the server integration aspire Test Host scenario.
@@ -2291,8 +2268,7 @@ module AspireTestHost =
 
             let sw = Stopwatch.StartNew()
             let timeout = TimeSpan.FromSeconds(30.0)
-            let lastBodies = ResizeArray<string>()
-            let maxBodies = 5
+            let mutable receivedCount = 0
 
             let mutable parsedOwnerId = Guid.Empty
             let hasParsedOwnerId = Guid.TryParse(ownerId, &parsedOwnerId)
@@ -2302,19 +2278,7 @@ module AspireTestHost =
                 let remaining = timeout - sw.Elapsed
 
                 if remaining <= TimeSpan.Zero then
-                    let diagnostics =
-                        StringBuilder()
-                            .AppendLine("Timed out waiting for Owner Created event on Service Bus test subscription.")
-                            .AppendLine($"GraceServerBaseAddress: {state.GraceServerBaseAddress}")
-                            .AppendLine($"ServiceBusTopic: {state.ServiceBusTopic}")
-                            .AppendLine($"ServiceBusSubscription: {state.ServiceBusServerSubscription}")
-                            .AppendLine($"ServiceBusTestSubscription: {state.ServiceBusTestSubscription}")
-                            .AppendLine($"ServiceBusEndpoint: {describeServiceBusEndpoint state.ServiceBusConnectionString}")
-                            .AppendLine($"LastMessageBodies({lastBodies.Count}):")
-                            .AppendLine(String.Join(Environment.NewLine, lastBodies))
-                            .ToString()
-
-                    raise (TimeoutException(diagnostics))
+                    raise (TimeoutException($"Timed out waiting for Owner Created on the Service Bus test subscription. Messages received: {receivedCount}."))
 
                 let waitTime =
                     if remaining < TimeSpan.FromSeconds(2.0) then
@@ -2327,9 +2291,7 @@ module AspireTestHost =
                 if not (isNull message) then
                     let body = message.Body.ToString()
 
-                    if lastBodies.Count >= maxBodies then lastBodies.RemoveAt(0)
-
-                    lastBodies.Add(body)
+                    receivedCount <- receivedCount + 1
 
                     /// Tries to resolve match owner created without failing the caller.
                     let tryMatchOwnerCreated (ownerEvent: Owner.OwnerEvent) =
@@ -2425,23 +2387,17 @@ module AspireTestHost =
             use _receiver = receiver
 
             let sw = Stopwatch.StartNew()
-            let lastBodies = ResizeArray<string>()
-            let maxBodies = 10
 
             let tryMatch (message: ServiceBusReceivedMessage) =
                 let body = message.Body.ToString()
-
-                if lastBodies.Count >= maxBodies then lastBodies.RemoveAt(0)
-
-                lastBodies.Add(body)
 
                 try
                     let graceEvent = JsonSerializer.Deserialize<Events.GraceEvent>(body, Constants.JsonSerializerOptions)
 
                     if predicate graceEvent then Some graceEvent else None
                 with
-                | ex ->
-                    Console.WriteLine($"Service Bus test subscription message was not a GraceEvent: {ex.Message}; Body={body}")
+                | _ ->
+                    Console.WriteLine("Could not deserialize or evaluate a GraceEvent on the Service Bus test subscription.")
                     None
 
             return!
@@ -2453,18 +2409,12 @@ module AspireTestHost =
                     tryMatch
         }
 
-    /// Waits for for grace event to become observable in the test host.
+    /// Waits for the matching event. Callers supply a fixed operation name without event data.
     let waitForGraceEventAsync (state: TestHostState) (timeout: TimeSpan) (description: string) (predicate: Events.GraceEvent -> bool) =
         task {
             match! tryWaitForGraceEventAsync state timeout predicate with
             | Some graceEvent -> return graceEvent
-            | None ->
-                return
-                    raise (
-                        TimeoutException(
-                            $"Timed out waiting for {description} on Service Bus test subscription. Topic={state.ServiceBusTopic}; TestSubscription={state.ServiceBusTestSubscription}; Endpoint={describeServiceBusEndpoint state.ServiceBusConnectionString}"
-                        )
-                    )
+            | None -> return raise (TimeoutException($"Timed out waiting for {description} on the Service Bus test subscription."))
         }
 
     /// Waits for a matching GraceEvent and returns the real Service Bus envelope that carried it.
@@ -2494,12 +2444,7 @@ module AspireTestHost =
 
             return
                 found
-                |> Option.defaultWith (fun () ->
-                    raise (
-                        TimeoutException(
-                            $"Timed out waiting for {description} and its Service Bus envelope. Topic={state.ServiceBusTopic}; TestSubscription={state.ServiceBusTestSubscription}."
-                        )
-                    ))
+                |> Option.defaultWith (fun () -> raise (TimeoutException($"Timed out waiting for {description} and its Service Bus envelope.")))
         }
 
     /// Creates a permissive local Cosmos client for integration assertions against the Aspire emulator.
@@ -2584,9 +2529,6 @@ module AspireTestHost =
             return createLiveAzureStorageContainerClient connectionString repositoryId
         }
 
-    /// Returns current Grace.Server resource logs for focused Aspire failure diagnostics.
-    let getGraceServerLogsAsync (state: TestHostState) = getResourceLogsAsync state.App graceServerResourceName
-
     /// Returns the Redis endpoint published by the running Aspire application model.
     let getRedisEndpoint (state: TestHostState) =
         let endpointName =
@@ -2594,21 +2536,6 @@ module AspireTestHost =
             |> Option.defaultWith (fun () -> getEndpointName state.App redisResourceName)
 
         state.App.GetEndpoint(redisResourceName, endpointName)
-
-    /// Returns the latest Grace.Server file-log tail for focused Aspire failure diagnostics.
-    let getGraceServerFileLogAsync (state: TestHostState) =
-        task {
-            let! env = getEnvironmentVariablesAsync state.App graceServerResourceName
-
-            let configuredDirectory =
-                env
-                |> Map.tryFind Constants.EnvironmentVariables.GraceLogDirectory
-
-            return
-                configuredDirectory
-                |> Option.bind tryGetLatestLogTail
-                |> Option.defaultValue "No Grace.Server log file captured."
-        }
 
     /// Returns every line of the newest Grace.Server file log, read while the server may still be writing it.
     let readGraceServerFileLogLinesAsync (state: TestHostState) =
@@ -2679,11 +2606,5 @@ module AspireTestHost =
                 | :? CosmosException as ex when ex.StatusCode = System.Net.HttpStatusCode.NotFound -> do! Task.Delay(TimeSpan.FromMilliseconds(250.0))
 
             if not found then
-                let! logs = getGraceServerLogsAsync state
-                let! fileLog = getGraceServerFileLogAsync state
-                let! subscription = describeGraceServerSubscriptionAsync state
-
-                Assert.Fail(
-                    $"Timed out waiting for exact relationship {key.PartitionKey}/{key.ItemId}.{Environment.NewLine}Grace.Server logs:{Environment.NewLine}{logs}{Environment.NewLine}Grace.Server file log:{Environment.NewLine}{fileLog}{Environment.NewLine}{subscription}"
-                )
+                Assert.Fail("Timed out waiting for the exact relationship after 30 seconds.")
         }

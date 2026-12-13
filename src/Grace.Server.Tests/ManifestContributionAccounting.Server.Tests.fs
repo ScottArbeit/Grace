@@ -404,7 +404,8 @@ type ManifestContributionAccountingAspireTests() =
             )
 
             let! subscription = AspireTestHost.describeGraceServerSubscriptionAsync state
-            Assert.That(subscription, Does.Not.Contain($"Reference/{referenceId}/Created delivery="))
+            let pending = subscription.Contains($"Reference/{referenceId}/Created delivery=", StringComparison.Ordinal)
+            Assert.That(pending, Is.False, "Reference Created delivery remains in the active or dead-letter subscription peek.")
         }
 
 /// #1157 hosted checks of one manifest counter whose pending-removal list is full. The fixtures hold confirmations back
