@@ -979,11 +979,380 @@ module private VisibilityBaseline =
 
         TestContext.AddTestAttachment(path)
 
+
+/// A repository rule observes both the public control and the later reveal, independent of the reader.
+module private VisibilityDelivery =
+    open Grace.Types.Webhooks
+    open Grace.Types.Automation
+    open Microsoft.AspNetCore.Builder
+    open Microsoft.AspNetCore.Hosting
+    open Microsoft.AspNetCore.Http
+    open System.Collections.Concurrent
+
+    /// Check the refusal at each phase, even if the server returns the same successful empty list every time.
+    let assertRefusal (expected: (HttpStatusCode * string) option) (actual: HttpStatusCode * string) =
+        Assert.That(fst actual, Is.EqualTo(HttpStatusCode.Forbidden), "Reader delivery list must be forbidden.")
+        Assert.That(expected |> Option.forall ((=) actual), Is.True, "Reader delivery refusal changed between snapshots.")
+
+    /// Match a receiver POST to the rule's recorded delivery and to the terminal Reference from the apply.
+    let verifySignals
+        (expected: (Guid * Guid) array)
+        (received: (Guid * Guid * Guid) array)
+        (history: WebhookDelivery array)
+        (events: AutomationEventEnvelope array)
+        =
+        let ids = received |> Array.distinct
+        Assert.That(ids.Length, Is.EqualTo expected.Length, "Unexpected logical webhook count.")
+        Assert.That(history.Length, Is.EqualTo expected.Length, "Unexpected authorized history count.")
+        Assert.That(events.Length, Is.EqualTo expected.Length, "Unexpected reader Watch count.")
+
+        for setId, terminal in expected do
+            let matches =
+                ids
+                |> Array.filter (fun (_, s, t) -> s = setId && t = terminal)
+
+            Assert.That(matches.Length, Is.EqualTo 1, "Expected one matching receiver delivery.")
+            let deliveryId, _, _ = matches[0]
+
+            Assert.That(
+                history
+                |> Array.exists (fun d ->
+                    d.WebhookDeliveryId = deliveryId
+                    && d.Status = WebhookDeliveryStatus.Succeeded
+                    && d.EventName = ExternalWebhookEventRegistry.PromotionSetAppliedName),
+                Is.True,
+                "Receiver and authorized history disagree."
+            )
+
+            let watched =
+                events
+                |> Array.filter (fun e ->
+                    use data = JsonDocument.Parse(e.DataJson)
+
+                    data
+                        .RootElement
+                        .GetProperty("promotionSetId")
+                        .GetGuid() = setId
+                    && data
+                        .RootElement
+                        .GetProperty("terminalPromotionReferenceId")
+                        .GetGuid() = terminal)
+
+            Assert.That(watched.Length, Is.EqualTo 1, "Expected one matching reader Watch event.")
+
+    /// Bind an OS-assigned loopback port. Never persist request bodies or headers.
+    let receiver (received: ConcurrentQueue<Guid * Guid * Guid>) =
+        let builder = WebApplication.CreateSlimBuilder(Array.empty<string>)
+
+        Microsoft.Extensions.Logging.LoggingBuilderExtensions.ClearProviders(builder.Logging)
+        |> ignore
+
+        builder.WebHost.UseUrls("http://127.0.0.1:0")
+        |> ignore
+
+        let app = builder.Build()
+
+        app.Run(
+            RequestDelegate (fun context ->
+                task {
+                    context.Response.StatusCode <- 400
+
+                    try
+                        use! body = JsonDocument.ParseAsync(context.Request.Body)
+                        let json = body.RootElement
+                        let delivery = Guid.Parse(string context.Request.Headers["x-grace-webhook-delivery-id"])
+
+                        if context.Request.Method = "POST"
+                           && json.GetProperty("eventName").GetString() = ExternalWebhookEventRegistry.PromotionSetAppliedName then
+                            received.Enqueue(
+                                (delivery,
+                                 json.GetProperty("promotionSetId").GetGuid(),
+                                 json
+                                     .GetProperty("terminalPromotionReferenceId")
+                                     .GetGuid())
+                            )
+
+                            context.Response.StatusCode <- 204
+                        else
+                            received.Enqueue((Guid.Empty, Guid.Empty, Guid.Empty))
+                    with
+                    | _ -> received.Enqueue((Guid.Empty, Guid.Empty, Guid.Empty))
+                })
+        )
+
+        app
+
+    /// Register a repository-wide rule. A rule limited to the sibling would miss leaks from main.
+    let ruleAsync (admin: HttpClient) repositoryId url =
+        task {
+            let create =
+                Parameters.Webhook.CreateWebhookRuleParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    Name = $"visibility-{Guid.NewGuid():N}",
+                    EventName = ExternalWebhookEventRegistry.PromotionSetAppliedName,
+                    EventVersion = 1,
+                    Url = url,
+                    UrlSafety = OutboundUrlSafety.LocalUnsafeDevOnly,
+                    AcknowledgeUnsafeLocalDevelopment = true,
+                    SigningSecretVersion = "test-secret-v1",
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            let! result = admin.PostAsync("/webhook/rule/create", createJsonContent create)
+            let! rule = VisibilityBaseline.readAsync<WebhookRule> "Create receiver rule" result
+            return string rule.WebhookRuleId
+        }
+
+    /// Apply the set and read its terminal Reference through the authorized event route.
+    let applyAsync (reviewer: HttpClient) repositoryId setId =
+        task {
+            let apply =
+                Parameters.PromotionSet.ApplyPromotionSetParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    PromotionSetId = setId,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            do! VisibilityBaseline.postAsync reviewer "/promotion-set/apply" apply
+
+            let get =
+                Parameters.PromotionSet.GetPromotionSetEventsParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    PromotionSetId = setId,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            let! result = reviewer.PostAsync("/promotion-set/get-events", createJsonContent get)
+            let! events = VisibilityBaseline.readAsync<PromotionSet.PromotionSetEvent array> "Read apply events" result
+
+            let terminal =
+                events
+                |> Array.choose (fun e ->
+                    match e.Event with
+                    | PromotionSet.PromotionSetEventType.Applied id -> Some id
+                    | _ -> None)
+                |> Array.exactlyOne
+
+            return Guid.Parse setId, terminal
+        }
+
+    /// Exercise Watch under the reader's own identity throughout private apply and reveal.
+    let observeAsync
+        (contributor: HttpClient)
+        contributorId
+        (reviewer: HttpClient)
+        reviewerId
+        (reader: HttpClient)
+        readerId
+        repositoryId
+        (main: Branch.BranchDto)
+        =
+        task {
+            let received = ConcurrentQueue<Guid * Guid * Guid>()
+            let watched = ConcurrentQueue<AutomationEventEnvelope>()
+            use app = receiver received
+            do! app.StartAsync()
+            let! ruleId = ruleAsync reviewer repositoryId (app.Urls |> Seq.exactlyOne)
+
+            let enable =
+                Parameters.Webhook.EnableWebhookRuleParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    WebhookRuleId = ruleId,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            let disable =
+                Parameters.Webhook.DisableWebhookRuleParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    WebhookRuleId = ruleId,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            let caller =
+                reader.DefaultRequestHeaders.GetValues("x-grace-user-id")
+                |> Seq.exactlyOne
+
+            Assert.That((caller = readerId && caller <> reviewerId), Is.True, "Watch must run as the reader.")
+
+            use connection =
+                HubConnectionBuilder()
+                    .WithUrl(
+                        $"{graceServerBaseAddress}/notifications",
+                        fun (options: HttpConnectionOptions) ->
+                            options.Transports <- Microsoft.AspNetCore.Http.Connections.HttpTransportType.ServerSentEvents
+                            options.Headers.Add("x-grace-user-id", caller)
+                    )
+                    .AddJsonProtocol(fun options -> Grace.CLI.Command.Watch.configureGraceSignalRJsonProtocolForWatchTests options)
+                    .Build()
+
+            use subscription =
+                connection.On<AutomationEventEnvelope>(
+                    "NotifyAutomationEvent",
+                    Action<AutomationEventEnvelope> (fun event ->
+                        if event.RepositoryId = main.RepositoryId
+                           && event.EventType = AutomationEventType.PromotionSetApplied then
+                            watched.Enqueue(event))
+                )
+
+            do! connection.StartAsync()
+            do! connection.InvokeAsync("RegisterRepository", main.RepositoryId)
+            let connectionId = connection.ConnectionId
+
+            /// Use the same rule, scope and options for both identities and all three reads.
+            let listAsync (client: HttpClient) =
+                let p =
+                    Parameters.Webhook.ListWebhookDeliveriesParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        WebhookRuleId = ruleId,
+                        IncludeTerminal = true,
+                        CorrelationId = generateCorrelationId ()
+                    )
+
+                client.PostAsync("/webhook/delivery/list", createJsonContent p)
+
+            /// Authorization middleware returns plain text. Compare it exactly without printing it.
+            let snapshotAsync baseline (expected: (Guid * Guid) array) =
+                task {
+                    use! denied = listAsync reader
+                    let! text = denied.Content.ReadAsStringAsync()
+                    let refusal = denied.StatusCode, text
+                    assertRefusal baseline refusal
+                    let timer = Diagnostics.Stopwatch.StartNew()
+                    let mutable history = [||]
+                    let mutable doneWaiting = false
+                    // Give delayed private events time to arrive before reveal can legitimately publish them.
+                    let mutable completeSince = None
+
+                    while not doneWaiting do
+                        let! response = listAsync reviewer
+                        let! records = VisibilityBaseline.readAsync<WebhookDelivery array> "Authorized delivery list" response
+                        history <- records
+
+                        let successful =
+                            records
+                            |> Array.filter (fun r -> r.Status = WebhookDeliveryStatus.Succeeded)
+
+                        let complete =
+                            received.Count >= expected.Length
+                            && watched.Count >= expected.Length
+                            && successful.Length >= expected.Length
+
+                        if complete && completeSince.IsNone then completeSince <- Some timer.Elapsed
+
+                        let settled =
+                            completeSince
+                            |> Option.exists (fun first -> timer.Elapsed - first >= TimeSpan.FromSeconds 3.)
+
+                        doneWaiting <-
+                            expected.Length = 0
+                            || settled
+                            || timer.Elapsed >= TimeSpan.FromSeconds 45.
+
+                        if not doneWaiting then do! Task.Delay 500
+
+                    Assert.That(
+                        (connection.State = HubConnectionState.Connected
+                         && connection.ConnectionId = connectionId),
+                        Is.True,
+                        "Reader Watch disconnected."
+                    )
+
+                    verifySignals expected (received.ToArray()) history (watched.ToArray())
+                    return refusal
+                }
+
+            let! outcome =
+                task {
+                    try
+                        do! VisibilityBaseline.postAsync reviewer "/webhook/rule/enable" enable
+                        let! before = snapshotAsync None [||]
+                        let! branchId = VisibilityBaseline.createBranchAsync contributor repositoryId main "PublicWebhookControl" "Public" "RepositoryOwned"
+                        let! response = getBranchResponseAsync contributor repositoryId branchId
+                        let! sibling = VisibilityBaseline.readAsync<Branch.BranchDto> "Public sibling" response
+                        let! sourceId = VisibilityBaseline.createBranchAsync contributor repositoryId sibling "PublicInput" "Public" "RepositoryOwned"
+                        let payload = Guid.NewGuid().ToByteArray()
+                        let! save, root = VisibilityBaseline.prepareSaveAsync contributor repositoryId sourceId "control.bin" "Public input" payload
+                        do! VisibilityBaseline.postAsync contributor "/branch/save" save
+                        let publicId = string (Guid.NewGuid())
+
+                        let create =
+                            Parameters.PromotionSet.CreatePromotionSetParameters(
+                                OwnerId = ownerId,
+                                OrganizationId = organizationId,
+                                RepositoryId = repositoryId,
+                                PromotionSetId = publicId,
+                                TargetBranchId = branchId,
+                                Visibility = "Public",
+                                Ownership = "RepositoryOwned",
+                                CorrelationId = generateCorrelationId ()
+                            )
+
+                        do! VisibilityBaseline.postAsync reviewer "/promotion-set/create" create
+
+                        let update =
+                            Parameters.PromotionSet.UpdatePromotionSetInputPromotionsParameters(
+                                OwnerId = ownerId,
+                                OrganizationId = organizationId,
+                                RepositoryId = repositoryId,
+                                PromotionSetId = publicId,
+                                CorrelationId = generateCorrelationId ()
+                            )
+
+                        update.PromotionPointers <-
+                            [
+                                { BranchId = Guid.Parse sourceId; ReferenceId = save.ReferenceId; DirectoryVersionId = root.DirectoryVersionId }
+                            ]
+
+                        do! VisibilityBaseline.postAsync reviewer "/promotion-set/update-input-promotions" update
+                        let! control = applyAsync reviewer repositoryId publicId
+                        let! privateId, _ = VisibilityBaseline.contributorWorkAsync contributorId contributor reviewerId reviewer repositoryId main payload
+                        let! hidden = applyAsync reviewer repositoryId privateId
+                        let! _ = snapshotAsync (Some before) [| control |]
+
+                        let reveal =
+                            Parameters.Branch.RevealReferenceParameters(
+                                OwnerId = ownerId,
+                                OrganizationId = organizationId,
+                                RepositoryId = repositoryId,
+                                BranchId = string main.BranchId,
+                                ReferenceId = snd hidden,
+                                OperationId = string (Guid.NewGuid()),
+                                Reason = "Visibility test",
+                                CorrelationId = generateCorrelationId ()
+                            )
+
+                        do! VisibilityBaseline.postAsync reviewer "/branch/revealReference" reveal
+                        let! _ = snapshotAsync (Some before) [| control; hidden |]
+                        return None
+                    with
+                    | ex -> return Some ex
+                }
+
+            do! VisibilityBaseline.postAsync reviewer "/webhook/rule/disable" disable
+            do! app.StopAsync()
+
+            match outcome with
+            | Some ex -> return raise ex
+            | None -> return ()
+        }
+
 /// Follows one repository through the public routes with three independent user identities.
 [<NonParallelizable>]
 type VisibilityServer() =
-    /// Keep all three clients alive through the last read in each fresh repository.
-    let scenarioAsync finish =
+    /// Give both scenarios the same roles and separate authenticated clients.
+    let withSeatsAsync scenario =
         task {
             let! repositoryId = VisibilityBaseline.createPublicRepositoryAsync ()
 
@@ -1015,131 +1384,146 @@ type VisibilityServer() =
             Assert.That(repository.RepositoryType, Is.EqualTo(RepositoryType.Public))
             let! response = getBranchByNameResponseAsync contributor repositoryId "main"
             let! main = VisibilityBaseline.readAsync<Branch.BranchDto> "Get main" response
-            let! siblingId = VisibilityBaseline.createBranchAsync contributor repositoryId main "PublicControl" "Public" "RepositoryOwned"
-
-            let seats =
-                [|
-                    "contributor", contributorId, contributor
-                    "reviewer", reviewerId, reviewer
-                    "reader", readerId, reader
-                |]
-
-            let capture beforeSave (seat, _, client) =
-                VisibilityBaseline.captureAsync repositoryId main.BranchId (Guid.Parse siblingId) beforeSave (seat, client)
-
-            let! beforeReads =
-                seats
-                |> Array.map (capture true)
-                |> System.Threading.Tasks.Task.WhenAll
-
-            let before = Array.map fst beforeReads
-
-            /// Task.WhenAll preserves seat order. Check both rows and the client before recording each response.
-            let captureDiffsAsync afterSave =
-                task {
-                    let views, expectedPath =
-                        match afterSave with
-                        | None -> before, None
-                        | Some (after, path) -> after, Some path
-
-                    let snapshots = ResizeArray()
-
-                    for (seat, userId, client), initial, current in Array.zip3 seats before views do
-                        Assert.That(initial.Seat, Is.EqualTo(seat))
-                        Assert.That(current.Seat, Is.EqualTo(seat))
-
-                        let caller =
-                            client.DefaultRequestHeaders.GetValues("x-grace-user-id")
-                            |> Seq.exactlyOne
-
-                        Assert.That((caller = userId), Is.True, $"{seat} Diff must use its own client.")
-
-                        let! diff =
-                            VisibilityBaseline.readDiffAsync
-                                client
-                                repositoryId
-                                initial.PublicControl.DirectoryId
-                                current.PublicControl.DirectoryId
-                                expectedPath
-
-                        snapshots.Add({| current with Diff = diff |})
-
-                    let rows = snapshots.ToArray()
-
-                    let readerRow =
-                        rows
-                        |> Array.find (fun row -> row.Seat = "reader")
-
-                    return rows, readerRow.Diff
-                }
-
-            let! beforeSnapshot, beforeDiff = captureDiffsAsync None
-            let payload = Guid.NewGuid().ToByteArray()
-            let! referenceId, root, notifications = VisibilityBaseline.saveAsync seats contributor repositoryId siblingId payload
-
-            let! afterReads =
-                seats
-                |> Array.map (capture false)
-                |> System.Threading.Tasks.Task.WhenAll
-
-            let after = Array.map fst afterReads
-            let savedContents = VisibilityBaseline.directoryContents root
-
-            for previous, current in Array.zip before after do
-                Assert.That(previous.Main, Is.EqualTo(before[0].Main), previous.Seat)
-                Assert.That(previous.PublicControl, Is.EqualTo(before[0].PublicControl), previous.Seat)
-                Assert.That(current.Main, Is.EqualTo(previous.Main), current.Seat)
-                Assert.That(current.BranchIds, Is.EqualTo(previous.BranchIds), current.Seat)
-                Assert.That(current.PublicControl, Is.EqualTo(after[0].PublicControl), current.Seat)
-                Assert.That(current.PublicControl.Queue, Is.EqualTo(previous.PublicControl.Queue), current.Seat)
-                Assert.That(previous.PublicControl.ReferenceIds, Is.Not.Empty, previous.Seat)
-                Assert.That(previous.PublicControl.ReferenceIds, Does.Not.Contain(referenceId), current.Seat)
-                // History is newest first, so the Save leads and every earlier Reference keeps its order.
-                Assert.That(current.PublicControl.ReferenceIds, Is.EqualTo(Array.append [| referenceId |] previous.PublicControl.ReferenceIds), current.Seat)
-
-                Assert.That(current.PublicControl.LatestReferenceId, Is.EqualTo(referenceId), current.Seat)
-                Assert.That(current.PublicControl.ReferenceType, Is.EqualTo(string ReferenceType.Save), current.Seat)
-                Assert.That(current.PublicControl.DirectoryId, Is.EqualTo(root.DirectoryVersionId), current.Seat)
-                Assert.That(current.PublicControl.Sha256, Is.EqualTo(string root.Sha256Hash), current.Seat)
-                Assert.That(current.PublicControl.Blake3, Is.EqualTo(string root.Blake3Hash), current.Seat)
-                Assert.That(current.PublicControl.Contents, Is.EqualTo(savedContents), current.Seat)
-
-            let downloads = System.Collections.Generic.Dictionary<string, _>()
-
-            for ((seat, _, _) as user), (view, observedRoot) in Array.zip seats afterReads do
-                Assert.That(view.Seat, Is.EqualTo(seat))
-                let observed = view.PublicControl
-                Assert.That(observedRoot.DirectoryVersionId, Is.EqualTo(observed.DirectoryId), seat)
-                let! download = VisibilityBaseline.verifyContentAsync user repositoryId observed.LatestReferenceId observedRoot "control.bin" payload
-                downloads.Add(seat, download)
-
-            let path, content = downloads["reader"]
-            let! afterSnapshot, afterDiff = captureDiffsAsync (Some(after, path))
-
-            VisibilityBaseline.attach
-                repositoryId
-                {|
-                    RepositoryId = repositoryId
-                    BeforePublicSave = beforeSnapshot
-                    AfterPublicSave = afterSnapshot
-                    ContributorWatch = notifications["contributor"]
-                    ReviewerWatch = notifications["reviewer"]
-                    ReaderWatch = notifications["reader"]
-                    ContributorDownload = snd downloads["contributor"]
-                    ReviewerDownload = snd downloads["reviewer"]
-                    ReaderDownload = content
-                    ReaderDiff = {| BeforePublicSave = beforeDiff; AfterPublicSave = afterDiff |}
-                |}
-
-            let! setId, save =
-                VisibilityBaseline.protectAsync "Contributor work" (fun () ->
-                    VisibilityBaseline.contributorWorkAsync contributorId contributor reviewerId reviewer repositoryId main payload)
-
-            do! VisibilityBaseline.protectAsync "Reviewer checkpoint" (fun () -> finish reviewerId reviewer main setId save)
+            return! scenario contributor contributorId reviewer reviewerId reader readerId repositoryId main
         }
+
+    /// Keep the original public baseline separate from the private apply and reveal assertions.
+    let scenarioAsync finish =
+        withSeatsAsync (fun contributor contributorId reviewer reviewerId reader readerId repositoryId main ->
+            task {
+                let! siblingId = VisibilityBaseline.createBranchAsync contributor repositoryId main "PublicControl" "Public" "RepositoryOwned"
+
+                let seats =
+                    [|
+                        "contributor", contributorId, contributor
+                        "reviewer", reviewerId, reviewer
+                        "reader", readerId, reader
+                    |]
+
+                let capture beforeSave (seat, _, client) =
+                    VisibilityBaseline.captureAsync repositoryId main.BranchId (Guid.Parse siblingId) beforeSave (seat, client)
+
+                let! beforeReads =
+                    seats
+                    |> Array.map (capture true)
+                    |> System.Threading.Tasks.Task.WhenAll
+
+                let before = Array.map fst beforeReads
+
+                /// Task.WhenAll preserves seat order. Check both rows and the client before recording each response.
+                let captureDiffsAsync afterSave =
+                    task {
+                        let views, expectedPath =
+                            match afterSave with
+                            | None -> before, None
+                            | Some (after, path) -> after, Some path
+
+                        let snapshots = ResizeArray()
+
+                        for (seat, userId, client), initial, current in Array.zip3 seats before views do
+                            Assert.That(initial.Seat, Is.EqualTo(seat))
+                            Assert.That(current.Seat, Is.EqualTo(seat))
+
+                            let caller =
+                                client.DefaultRequestHeaders.GetValues("x-grace-user-id")
+                                |> Seq.exactlyOne
+
+                            Assert.That((caller = userId), Is.True, $"{seat} Diff must use its own client.")
+
+                            let! diff =
+                                VisibilityBaseline.readDiffAsync
+                                    client
+                                    repositoryId
+                                    initial.PublicControl.DirectoryId
+                                    current.PublicControl.DirectoryId
+                                    expectedPath
+
+                            snapshots.Add({| current with Diff = diff |})
+
+                        let rows = snapshots.ToArray()
+
+                        let readerRow =
+                            rows
+                            |> Array.find (fun row -> row.Seat = "reader")
+
+                        return rows, readerRow.Diff
+                    }
+
+                let! beforeSnapshot, beforeDiff = captureDiffsAsync None
+                let payload = Guid.NewGuid().ToByteArray()
+                let! referenceId, root, notifications = VisibilityBaseline.saveAsync seats contributor repositoryId siblingId payload
+
+                let! afterReads =
+                    seats
+                    |> Array.map (capture false)
+                    |> System.Threading.Tasks.Task.WhenAll
+
+                let after = Array.map fst afterReads
+                let savedContents = VisibilityBaseline.directoryContents root
+
+                for previous, current in Array.zip before after do
+                    Assert.That(previous.Main, Is.EqualTo(before[0].Main), previous.Seat)
+                    Assert.That(previous.PublicControl, Is.EqualTo(before[0].PublicControl), previous.Seat)
+                    Assert.That(current.Main, Is.EqualTo(previous.Main), current.Seat)
+                    Assert.That(current.BranchIds, Is.EqualTo(previous.BranchIds), current.Seat)
+                    Assert.That(current.PublicControl, Is.EqualTo(after[0].PublicControl), current.Seat)
+                    Assert.That(current.PublicControl.Queue, Is.EqualTo(previous.PublicControl.Queue), current.Seat)
+                    Assert.That(previous.PublicControl.ReferenceIds, Is.Not.Empty, previous.Seat)
+                    Assert.That(previous.PublicControl.ReferenceIds, Does.Not.Contain(referenceId), current.Seat)
+                    // History is newest first, so the Save leads and every earlier Reference keeps its order.
+                    Assert.That(
+                        current.PublicControl.ReferenceIds,
+                        Is.EqualTo(Array.append [| referenceId |] previous.PublicControl.ReferenceIds),
+                        current.Seat
+                    )
+
+                    Assert.That(current.PublicControl.LatestReferenceId, Is.EqualTo(referenceId), current.Seat)
+                    Assert.That(current.PublicControl.ReferenceType, Is.EqualTo(string ReferenceType.Save), current.Seat)
+                    Assert.That(current.PublicControl.DirectoryId, Is.EqualTo(root.DirectoryVersionId), current.Seat)
+                    Assert.That(current.PublicControl.Sha256, Is.EqualTo(string root.Sha256Hash), current.Seat)
+                    Assert.That(current.PublicControl.Blake3, Is.EqualTo(string root.Blake3Hash), current.Seat)
+                    Assert.That(current.PublicControl.Contents, Is.EqualTo(savedContents), current.Seat)
+
+                let downloads = System.Collections.Generic.Dictionary<string, _>()
+
+                for ((seat, _, _) as user), (view, observedRoot) in Array.zip seats afterReads do
+                    Assert.That(view.Seat, Is.EqualTo(seat))
+                    let observed = view.PublicControl
+                    Assert.That(observedRoot.DirectoryVersionId, Is.EqualTo(observed.DirectoryId), seat)
+                    let! download = VisibilityBaseline.verifyContentAsync user repositoryId observed.LatestReferenceId observedRoot "control.bin" payload
+                    downloads.Add(seat, download)
+
+                let path, content = downloads["reader"]
+                let! afterSnapshot, afterDiff = captureDiffsAsync (Some(after, path))
+
+                VisibilityBaseline.attach
+                    repositoryId
+                    {|
+                        RepositoryId = repositoryId
+                        BeforePublicSave = beforeSnapshot
+                        AfterPublicSave = afterSnapshot
+                        ContributorWatch = notifications["contributor"]
+                        ReviewerWatch = notifications["reviewer"]
+                        ReaderWatch = notifications["reader"]
+                        ContributorDownload = snd downloads["contributor"]
+                        ReviewerDownload = snd downloads["reviewer"]
+                        ReaderDownload = content
+                        ReaderDiff = {| BeforePublicSave = beforeDiff; AfterPublicSave = afterDiff |}
+                    |}
+
+                let! setId, save =
+                    VisibilityBaseline.protectAsync "Contributor work" (fun () ->
+                        VisibilityBaseline.contributorWorkAsync contributorId contributor reviewerId reviewer repositoryId main payload)
+
+                do! VisibilityBaseline.protectAsync "Reviewer checkpoint" (fun () -> finish reviewerId reviewer main setId save)
+            })
 
     /// Keep unexpected client and fixture diagnostics out of both test results.
     let runAsync finish = VisibilityBaseline.protectAsync "Visibility scenario" (fun () -> scenarioAsync finish)
+
+    /// Check all three delivery refusals independently of the baseline's branch ordering assertions.
+    [<Test>]
+    member _.ReaderWatchAndWebhookDelivery() = VisibilityBaseline.protectAsync "Visibility delivery" (fun () -> withSeatsAsync VisibilityDelivery.observeAsync)
 
     /// Stop after both users confirm the private set contains the verified Save.
     [<Test>]
