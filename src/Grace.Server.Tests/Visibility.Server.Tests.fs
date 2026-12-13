@@ -1,0 +1,1150 @@
+namespace Grace.Server.Tests
+
+open Azure.Storage.Blobs.Specialized
+open Grace.Server.Tests.BranchServerTestHelpers
+open Grace.Server.Tests.Services
+open Grace.Shared
+open Grace.Shared.Services
+open Grace.Shared.Utilities
+open Grace.Types
+open Grace.Types.Common
+open Grace.Types.Visibility
+open Microsoft.AspNetCore.Http.Connections.Client
+open Microsoft.AspNetCore.SignalR.Client
+open Microsoft.Extensions.DependencyInjection
+open NUnit.Framework
+open System
+open System.IO
+open System.Net
+open System.Net.Http
+open System.Text.Json
+open System.Threading
+open System.Threading.Tasks
+
+/// Compares public reads before and after a contributor saves to a sibling of main.
+module private VisibilityBaseline =
+    /// Discard exception details such as signed URIs, response fragments and SDK diagnostics.
+    let protectAsync (operation: string) (work: unit -> Task<'T>) =
+        task {
+            try
+                return! work ()
+            with
+            | :? AssertionException as failure -> return raise failure
+            | :? Azure.RequestFailedException as error -> return raise (AssertionException($"{operation} failed (status {error.Status})."))
+            | :? HttpRequestException as error when error.StatusCode.HasValue ->
+                return raise (AssertionException($"{operation} failed (HTTP {int error.StatusCode.Value})."))
+            | _ -> return raise (AssertionException($"{operation} failed."))
+        }
+
+    /// Keep server error bodies out of NUnit's recorded assertion results.
+    let postAsync (client: HttpClient) (route: string) parameters =
+        protectAsync route (fun () ->
+            task {
+                use! response = client.PostAsync(route, createJsonContent parameters)
+                Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), route)
+            })
+
+    /// Grant the same repository roles as the shared setup without reporting its raw response.
+    let grantAsync repositoryId principalId roleId =
+        postAsync
+            Client
+            "/authorize/grant-role"
+            (Parameters.Access.GrantRoleParameters(
+                OwnerId = ownerId,
+                OrganizationId = organizationId,
+                RepositoryId = repositoryId,
+                PrincipalType = "User",
+                PrincipalId = principalId,
+                ScopeKind = "repo",
+                RoleId = roleId,
+                Source = "test",
+                CorrelationId = generateCorrelationId ()
+            ))
+
+    /// Create a fresh repository and grant the caller permission to make it public.
+    let createPublicRepositoryAsync () =
+        task {
+            let repositoryId = string (Guid.NewGuid())
+
+            let create =
+                Parameters.Repository.CreateRepositoryParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    RepositoryName = $"VisibilityBaseline{Guid.NewGuid():N}",
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            do! postAsync Client "/repository/create" create
+            do! grantAsync repositoryId testUserId "RepositoryAdmin"
+
+            let visibility =
+                Parameters.Repository.SetRepositoryVisibilityParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    Visibility = "Public",
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            do! postAsync Client "/repository/setVisibility" visibility
+            return repositoryId
+        }
+
+    /// Use the same status-only check for the public and contributor branches.
+    let createBranchAsync client repositoryId (parent: Branch.BranchDto) name visibility ownership =
+        task {
+            let branchId = string (Guid.NewGuid())
+
+            let create =
+                Parameters.Branch.CreateBranchParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    BranchId = branchId,
+                    BranchName = name,
+                    ParentBranchId = string parent.BranchId,
+                    ParentBranchName = string parent.BranchName,
+                    ReferenceId = Guid.NewGuid(),
+                    Visibility = visibility,
+                    Ownership = ownership,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            do! postAsync client "/branch/create" create
+            return branchId
+        }
+
+    /// Identify the operation even when the server returns malformed JSON.
+    let readAsync<'T> (operation: string) (response: HttpResponseMessage) =
+        protectAsync operation (fun () ->
+            task {
+                use response = response
+                Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), operation)
+                let! result = deserializeContent<GraceReturnValue<'T>> response
+                return result.ReturnValue
+            })
+
+    /// The Reference fields every public read of one Reference must agree on.
+    let identify (reference: Reference.ReferenceDto) =
+        reference.ReferenceId,
+        reference.OwnerId,
+        reference.OrganizationId,
+        reference.RepositoryId,
+        reference.BranchId,
+        string reference.ReferenceType,
+        reference.DirectoryId,
+        string reference.Sha256Hash,
+        string reference.Blake3Hash
+
+    /// Check each Reference against the Branch even when all routes agree on the wrong scope.
+    let checkReferenceScope (branch: Branch.BranchDto) (seat: string) (reference: Reference.ReferenceDto) =
+        Assert.That(reference.OwnerId, Is.EqualTo(branch.OwnerId), seat)
+        Assert.That(reference.OrganizationId, Is.EqualTo(branch.OrganizationId), seat)
+        Assert.That(reference.RepositoryId, Is.EqualTo(branch.RepositoryId), seat)
+        Assert.That(reference.BranchId, Is.EqualTo(branch.BranchId), seat)
+
+    /// Main's Promotion and the sibling's Rebase are distinct References to the same empty directory.
+    let checkInitialRoot (seat: string) (main: Reference.ReferenceDto) (sibling: Reference.ReferenceDto) (root: DirectoryVersion) =
+        Assert.That(sibling.ReferenceId, Is.Not.EqualTo(main.ReferenceId), seat)
+        Assert.That(sibling.DirectoryId, Is.EqualTo(main.DirectoryId), seat)
+        Assert.That(sibling.Sha256Hash, Is.EqualTo(main.Sha256Hash), seat)
+        Assert.That(sibling.Blake3Hash, Is.EqualTo(main.Blake3Hash), seat)
+        Assert.That(root.RelativePath, Is.EqualTo(Constants.RootDirectoryPath), seat)
+        Assert.That(root.Size, Is.Zero, seat)
+        Assert.That(root.Files, Is.Empty, seat)
+        Assert.That(root.Directories, Is.Empty, seat)
+
+    /// The CLI lists PromotionSets in queue order. This repository creates none, so there are no IDs to fetch.
+    let checkPublicQueue (seat: string) (queue: Queue.PromotionQueue) =
+        let ids = List.toArray queue.PromotionSetIds
+        Assert.That(ids.Length, Is.Zero, seat)
+        Assert.That(queue.RunningPromotionSetId.IsSome, Is.False, seat)
+        Assert.That(queue.State, Is.EqualTo(Queue.QueueState.Idle), seat)
+        // With no visible work the route returns PromotionQueue.Default, even for an existing branch.
+        Assert.That(queue.TargetBranchId, Is.EqualTo(Guid.Empty), seat)
+        {| State = string queue.State; HasRunningPromotionSet = queue.RunningPromotionSetId.IsSome; PromotionSetCount = ids.Length; PromotionSetIds = ids |}
+
+    /// Read the caller's queue for the same branch used for Reference history.
+    let captureQueueAsync (client: HttpClient) repositoryId branchId seat =
+        task {
+            let parameters =
+                Parameters.Queue.QueueStatusParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    TargetBranchId = branchId,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            let! response = client.PostAsync("/queue/status", createJsonContent parameters)
+            let! queue = readAsync<Queue.PromotionQueue> "Queue status" response
+            return checkPublicQueue seat queue
+        }
+
+    /// Compare direct entries without recording file names, blob URIs or the directory response.
+    let directoryContents (root: DirectoryVersion) =
+        let files =
+            root.Files
+            |> Seq.map (fun file -> file.RelativePath, file.Size, file.IsBinary, file.Sha256Hash, file.Blake3Hash)
+            |> Seq.sort
+            |> Seq.toArray
+
+        let children = root.Directories |> Seq.sort |> Seq.toArray
+        let entries = root.RelativePath, root.Size, children, files
+
+        {|
+            FileCount = files.Length
+            ChildCount = children.Length
+            EntriesSha256 =
+                JsonSerializer.SerializeToUtf8Bytes(entries)
+                |> sha256Hex
+        |}
+
+    /// Check the directory against the Branch and its independently retrieved Reference, even for a shared root.
+    let checkDirectory (branch: Branch.BranchDto) (seat: string) (reference: Reference.ReferenceDto) (root: DirectoryVersion) =
+        Assert.That((root.OwnerId = branch.OwnerId), Is.True, $"{seat} directory owner")
+        Assert.That((root.OrganizationId = branch.OrganizationId), Is.True, $"{seat} directory organization")
+        Assert.That((root.RepositoryId = branch.RepositoryId), Is.True, $"{seat} directory repository")
+        Assert.That((root.DirectoryVersionId <> Guid.Empty), Is.True, $"{seat} directory ID")
+
+        Assert.That(
+            (root.RelativePath = Constants.RootDirectoryPath
+             || root.RelativePath = "/"),
+            Is.True,
+            $"{seat} root path"
+        )
+
+        Assert.That(root.HashesValidated, Is.True, seat)
+        Assert.That((root.Sha256Hash = reference.Sha256Hash), Is.True, $"{seat} directory SHA-256")
+        Assert.That((root.Blake3Hash = reference.Blake3Hash), Is.True, $"{seat} directory BLAKE3")
+
+    /// Hash lookups must agree with the ID read on public contents, even when equal contents have different IDs.
+    let checkHashResult branch seat reference expected (actual: DirectoryVersion) =
+        checkDirectory branch seat reference actual
+        let contents = directoryContents actual
+        Assert.That((contents = expected), Is.True, $"{seat} contents differ from the directory read by ID.")
+
+        {| DirectoryId = actual.DirectoryVersionId; Sha256 = string actual.Sha256Hash; Blake3 = string actual.Blake3Hash; Contents = contents |}
+
+    /// Read each distinct root by ID and both full hashes once per seat and snapshot.
+    let captureBranchAsync repositoryId (seat: string) client (listed: Branch.BranchDto) name (mainRoot: DirectoryVersion option) =
+        task {
+            let branchId = string listed.BranchId
+            let! response = getBranchResponseAsync client repositoryId branchId
+            let! branch = readAsync<Branch.BranchDto> "Get Branch" response
+            assertBranchMatches repositoryId branchId name branch
+            assertBranchMatches repositoryId branchId name listed
+            Assert.That(branch.Ownership, Is.EqualTo(ResourceOwnership.RepositoryOwned), seat)
+            Assert.That(listed.Ownership, Is.EqualTo(branch.Ownership), seat)
+            Assert.That(branch.Visibility, Is.EqualTo(listed.Visibility), seat)
+            let latest = branch.LatestReference
+            Assert.That(latest.ReferenceId, Is.Not.EqualTo(Guid.Empty), seat)
+            checkReferenceScope branch seat latest
+            Assert.That(identify listed.LatestReference, Is.EqualTo(identify latest), seat)
+            let! history = postBranchReferencesRouteAsync client "/branch/getReferences" repositoryId branchId
+            let! references = readAsync<Reference.ReferenceDto array> "Reference history" history
+            Array.iter (checkReferenceScope branch seat) references
+
+            let ids =
+                references
+                |> Array.map (fun item -> item.ReferenceId)
+
+            let row =
+                references
+                |> Array.filter (fun item -> item.ReferenceId = latest.ReferenceId)
+                |> Array.exactlyOne
+
+            Assert.That(identify row, Is.EqualTo(identify latest), seat)
+            let! lookup = postBranchReferenceLookupAsync client repositoryId branchId (string latest.ReferenceId)
+            let! reference = readAsync<Reference.ReferenceDto> "Reference lookup" lookup
+            checkReferenceScope branch seat reference
+            assertBranchReferenceShape repositoryId branchId reference
+            Assert.That(identify reference, Is.EqualTo(identify latest), seat)
+
+            let! root, contents, hashReads =
+                match mainRoot with
+                | Some root when root.DirectoryVersionId = reference.DirectoryId ->
+                    checkDirectory branch seat reference root
+                    Task.FromResult(root, directoryContents root, Array.empty)
+                | _ ->
+                    task {
+                        let! response = DirectoryVersionServerTestHelpers.getDirectoryVersionResponseAsync client repositoryId reference.DirectoryId
+                        let! dto = readAsync<DirectoryVersion.DirectoryVersionDto> "Get directory" response
+                        let root = dto.DirectoryVersion
+                        Assert.That(root.DirectoryVersionId, Is.EqualTo(reference.DirectoryId), seat)
+                        checkDirectory branch seat reference root
+                        let contents = directoryContents root
+
+                        let! shaResponse =
+                            DirectoryVersionServerTestHelpers.getBySha256HashResponseAsync client repositoryId reference.DirectoryId reference.Sha256Hash
+
+                        let! shaRoot = readAsync<DirectoryVersion> "Directory by SHA-256" shaResponse
+                        let bySha256 = checkHashResult branch $"{seat} SHA-256" reference contents shaRoot
+
+                        let! blakeResponse = DirectoryVersionServerTestHelpers.getByBlake3HashResponseAsync client repositoryId reference.Blake3Hash
+                        let! blakeRoot = readAsync<DirectoryVersion> "Directory by BLAKE3" blakeResponse
+                        let byBlake3 = checkHashResult branch $"{seat} BLAKE3" reference contents blakeRoot
+
+                        return
+                            root,
+                            contents,
+                            [|
+                                {| DirectoryId = root.DirectoryVersionId; BySha256 = bySha256; ByBlake3 = byBlake3 |}
+                            |]
+                    }
+
+            let! queue = captureQueueAsync client repositoryId branchId seat
+
+            return
+                {|
+                    BranchId = branch.BranchId
+                    Visibility = string branch.Visibility
+                    LatestReferenceId = latest.ReferenceId
+                    ReferenceType = string reference.ReferenceType
+                    DirectoryId = reference.DirectoryId
+                    Sha256 = string reference.Sha256Hash
+                    Blake3 = string reference.Blake3Hash
+                    Contents = contents
+                    ReferenceIds = ids
+                    Queue = queue
+                |},
+                root,
+                hashReads
+        }
+
+    /// Main can be reader-visible before Issue #638 decision 9 gives it an explicit Public label.
+    let captureAsync repositoryId mainId siblingId beforeSave (seat: string, client: HttpClient) =
+        task {
+            let parameters =
+                Parameters.Repository.GetBranchesParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    MaxCount = 100,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            let! response = client.PostAsync("/repository/getBranches", createJsonContent parameters)
+            let! branches = readAsync<Branch.BranchDto array> "/repository/getBranches" response
+
+            let ids =
+                branches
+                |> Array.map (fun branch -> branch.BranchId)
+
+            Assert.That(ids, Is.EquivalentTo([| mainId; siblingId |]), seat)
+
+            let main =
+                branches
+                |> Array.find (fun branch -> branch.BranchId = mainId)
+
+            let sibling =
+                branches
+                |> Array.find (fun branch -> branch.BranchId = siblingId)
+
+            Assert.That(sibling.Visibility, Is.EqualTo(ResourceVisibility.Public), seat)
+            Assert.That(sibling.ParentBranchId, Is.EqualTo(mainId), seat)
+            let! mainView, mainRoot, mainReads = captureBranchAsync repositoryId seat client main "main" None
+            let! control, controlRoot, controlReads = captureBranchAsync repositoryId seat client sibling "PublicControl" (Some mainRoot)
+
+            if beforeSave then
+                checkInitialRoot seat main.LatestReference sibling.LatestReference mainRoot
+
+            return
+                {|
+                    Seat = seat
+                    BranchIds = ids
+                    Main = mainView
+                    MainExplicitlyPublic = (main.Visibility = ResourceVisibility.Public)
+                    PublicControl = control
+                    // Both Branch views can refer to one ID. Each hash response can have its own equivalent ID.
+                    DirectoryHashReads = Array.append mainReads controlReads
+                |},
+                controlRoot
+        }
+
+    /// The Diff actor orders IDs by key. Only the file entry tells us whether the Save added the downloaded path.
+    let checkDiff (repositoryId: string) (initialId: Guid) (currentId: Guid) expectedAddedPath (diff: Diff.DiffDto) =
+        Assert.That(diff.RepositoryId, Is.EqualTo(Guid.Parse repositoryId))
+
+        Assert.That(
+            [|
+                diff.DirectoryVersionId1
+                diff.DirectoryVersionId2
+            |],
+            Is.EquivalentTo([| initialId; currentId |])
+        )
+
+        let addedPath =
+            match expectedAddedPath with
+            | None ->
+                Assert.That(diff.HasDifferences, Is.False)
+                Assert.That(diff.Differences.Count, Is.Zero)
+                Assert.That(diff.FileDiffs.Count, Is.Zero)
+                None
+            | Some path ->
+                Assert.That(currentId, Is.Not.EqualTo(initialId))
+                Assert.That(diff.HasDifferences, Is.True)
+
+                let added =
+                    diff.Differences
+                    |> Seq.filter (fun entry -> entry.FileSystemEntryType = FileSystemEntryType.File)
+                    |> Seq.exactlyOne
+
+                Assert.That(added.DifferenceType, Is.EqualTo(DifferenceType.Add))
+                Assert.That((added.RelativePath = path), Is.True, "The added file must match the reader's download.")
+                Some added.RelativePath
+
+        {| InitialDirectoryId = initialId; CurrentDirectoryId = currentId; HasDifferences = diff.HasDifferences; AddedPath = addedPath |}
+
+    /// Compare this user's public sibling root with its original version through the ID route.
+    let readDiffAsync (client: HttpClient) repositoryId initialId currentId expectedAddedPath =
+        task {
+            let parameters =
+                Parameters.Diff.GetDiffParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    DirectoryVersionId1 = initialId,
+                    DirectoryVersionId2 = currentId,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            let! response = client.PostAsync("/diff/getDiff", createJsonContent parameters)
+            let! diff = readAsync<Diff.DiffDto> "Get Diff" response
+            return checkDiff repositoryId initialId currentId expectedAddedPath diff
+        }
+
+    /// Keep each Watch alive until the single HTTP Save and all three observations finish.
+    let watchSaveAsync (seats: (string * string * HttpClient) array) (client: HttpClient) (save: Parameters.Branch.CreateReferenceParameters) =
+        let repositoryId = Guid.Parse save.RepositoryId
+        let branchId = Guid.Parse save.BranchId
+        let timeout = TimeSpan.FromSeconds 45.
+
+        let watches =
+            seats
+            |> Array.map (fun (seat, userId, seatClient) ->
+                let caller =
+                    seatClient.DefaultRequestHeaders.GetValues("x-grace-user-id")
+                    |> Seq.exactlyOne
+
+                Assert.That((caller = userId), Is.True, $"{seat} Watch must use its own client.")
+                seat, caller, TaskCompletionSource<Reference.CurrentBranchReferenceNotification>(TaskCreationOptions.RunContinuationsAsynchronously))
+
+        Assert.That(
+            watches
+            |> Array.distinctBy (fun (_, caller, _) -> caller)
+            |> Array.length,
+            Is.EqualTo(3)
+        )
+
+        /// Wait under one deadline even if several connections miss the Save.
+        let publishAsync () =
+            task {
+                // This HTTP Save supplies no Watch process header, so none of the connections is excluded.
+                use! result = client.PostAsync("/branch/save", createJsonContent save)
+                Assert.That(result.StatusCode, Is.EqualTo(HttpStatusCode.OK), "Public Save")
+                use delivery = new CancellationTokenSource(timeout)
+                let mutable observations = Map.empty
+
+                for seat, _, received in watches do
+                    let! observed =
+                        task {
+                            try
+                                return! received.Task.WaitAsync(delivery.Token)
+                            with
+                            | :? OperationCanceledException -> return raise (AssertionException($"{seat} Watch did not receive the public Save."))
+                        }
+
+                    Assert.That(observed.RepositoryId, Is.EqualTo(repositoryId), seat)
+                    Assert.That(observed.BranchId, Is.EqualTo(branchId), seat)
+                    Assert.That(observed.ReferenceType, Is.EqualTo(ReferenceType.Save), seat)
+                    Assert.That(observed.DirectoryId, Is.EqualTo(save.DirectoryVersionId), seat)
+
+                    observations <-
+                        Map.add
+                            seat
+                            {|
+                                RepositoryId = observed.RepositoryId
+                                BranchId = observed.BranchId
+                                ReferenceId = observed.ReferenceId
+                                ReferenceType = string observed.ReferenceType
+                                DirectoryId = observed.DirectoryId
+                            |}
+                            observations
+
+                return observations
+            }
+
+        /// Each nested scope owns its subscription and connection, including during partial registration failures.
+        let rec registerAsync (token: CancellationToken) index =
+            task {
+                if index < watches.Length then
+                    let _, caller, received = watches[index]
+
+                    use connection =
+                        HubConnectionBuilder()
+                            .WithUrl(
+                                $"{graceServerBaseAddress}/notifications",
+                                fun (options: HttpConnectionOptions) ->
+                                    options.Transports <- Microsoft.AspNetCore.Http.Connections.HttpTransportType.ServerSentEvents
+                                    options.Headers.Add("x-grace-user-id", caller)
+                            )
+                            .AddJsonProtocol(fun options -> Grace.CLI.Command.Watch.configureGraceSignalRJsonProtocolForWatchTests options)
+                            .Build()
+
+                    use subscription =
+                        connection.On<Reference.CurrentBranchReferenceNotification>(
+                            "NotifyCurrentBranchReference",
+                            Action<Reference.CurrentBranchReferenceNotification> (fun notification ->
+                                if notification.ReferenceId = save.ReferenceId then
+                                    received.TrySetResult(notification) |> ignore)
+                        )
+
+                    do! connection.StartAsync(token)
+                    do! connection.InvokeAsync("RegisterCurrentBranchSource", repositoryId, branchId, Guid.NewGuid().ToString("N"), token)
+                    return! registerAsync token (index + 1)
+                else
+                    return! publishAsync ()
+            }
+
+        task {
+            use registration = new CancellationTokenSource(timeout)
+            return! registerAsync registration.Token 0
+        }
+
+    /// Prepare one binary file and its root through the caller who will Save it.
+    let prepareSaveAsync (client: HttpClient) repositoryId branchId (path: string) message (payload: byte array) =
+        task {
+            let file = FileVersion.CreateWithHashes (path) (sha256Hex payload) (blake3Hex payload) String.Empty true (int64 payload.Length)
+
+            let root = createRootDirectoryVersion repositoryId file
+
+            let upload =
+                Parameters.Storage.GetUploadMetadataForFilesParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    CorrelationId = generateCorrelationId (),
+                    FileVersions = [| file |]
+                )
+
+            let! response = client.PostAsync("/storage/getUploadMetadataForFiles", createJsonContent upload)
+            let! metadata = readAsync<Parameters.Storage.UploadMetadata array> "Upload metadata" response
+            use stream = new MemoryStream(payload, false)
+
+            let! _ =
+                protectAsync "Upload blob" (fun () ->
+                    BlockBlobClient((Array.exactlyOne metadata).BlobUriWithSasToken)
+                        .UploadAsync(stream, Azure.Storage.Blobs.Models.BlobUploadOptions()))
+
+            let directories =
+                Parameters.DirectoryVersion.SaveDirectoryVersionsParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            directories.DirectoryVersions.Add(root)
+            use! saved = client.PostAsync("/directory/saveDirectoryVersions", createJsonContent directories)
+            Assert.That(saved.StatusCode, Is.EqualTo(HttpStatusCode.OK), "Save directory")
+
+            let save =
+                Parameters.Branch.CreateReferenceParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    CorrelationId = generateCorrelationId (),
+                    BranchId = branchId,
+                    ReferenceId = Guid.NewGuid(),
+                    DirectoryVersionId = root.DirectoryVersionId,
+                    Sha256Hash = root.Sha256Hash,
+                    Message = message
+                )
+
+            return save, root
+        }
+
+    /// Only the public control uses all three Watch connections.
+    let saveAsync seats client repositoryId siblingId payload =
+        task {
+            let! save, root = prepareSaveAsync client repositoryId siblingId "control.bin" "Public visibility control" payload
+            let! notifications = watchSaveAsync seats client save
+            return save.ReferenceId, root, notifications
+        }
+
+    /// Keep both byte arrays out of NUnit failure messages.
+    let checkBytes (seat: string) (expected: byte array) (bytes: byte array) =
+        Assert.That((bytes = expected), Is.True, $"{seat} downloaded bytes must match the original Save.")
+
+    /// Download the only file through the same user's observed Reference and root.
+    let verifyContentAsync
+        (seat: string, userId: string, client: HttpClient)
+        repositoryId
+        referenceId
+        (root: DirectoryVersion)
+        (path: string)
+        (expected: byte array)
+        =
+        task {
+            let caller =
+                client.DefaultRequestHeaders.GetValues("x-grace-user-id")
+                |> Seq.exactlyOne
+
+            Assert.That((caller = userId), Is.True, $"{seat} download must use its own client.")
+            let file = root.Files |> Seq.exactlyOne
+            Assert.That((file.RelativePath = path), Is.True, $"{seat} must download the saved path.")
+            Assert.That((file.Sha256Hash = sha256Hex expected), Is.True, $"{seat} file SHA-256")
+            Assert.That((file.Blake3Hash = blake3Hex expected), Is.True, $"{seat} file BLAKE3")
+
+            let download =
+                Parameters.Storage.GetDownloadUriParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    CorrelationId = generateCorrelationId (),
+                    ReferenceId = referenceId,
+                    RelativePath = file.RelativePath,
+                    Sha256Hash = file.Sha256Hash,
+                    Blake3Hash = file.Blake3Hash
+                )
+
+            use! result = client.PostAsync("/storage/getDownloadUri", createJsonContent download)
+            Assert.That(result.StatusCode, Is.EqualTo(HttpStatusCode.OK), "Get download URI")
+            let! uri = result.Content.ReadAsStringAsync()
+            let! downloaded = protectAsync $"{seat} download blob" (fun () -> BlockBlobClient(Uri uri).DownloadContentAsync())
+            let bytes = downloaded.Value.Content.ToArray()
+            checkBytes seat expected bytes
+
+            return
+                file.RelativePath,
+                {| ReferenceId = referenceId; DirectoryId = root.DirectoryVersionId; ByteCount = bytes.Length; Sha256 = string (sha256Hex bytes) |}
+        }
+
+    /// Compare every view of the Save with the request, including who owns the Branch and Reference.
+    let checkContributorSave
+        (seat: string)
+        userId
+        (main: Branch.BranchDto)
+        branchId
+        referenceId
+        (root: DirectoryVersion)
+        (branch: Branch.BranchDto)
+        (history: Reference.ReferenceDto array)
+        (lookup: Reference.ReferenceDto)
+        =
+        Assert.That(
+            (branch.BranchId = branchId
+             && branch.ParentBranchId = main.BranchId
+             && branch.OwnerId = main.OwnerId
+             && branch.OrganizationId = main.OrganizationId
+             && branch.RepositoryId = main.RepositoryId),
+            Is.True,
+            $"{seat} Branch scope"
+        )
+
+        Assert.That(
+            (branch.UserId = userId
+             && branch.Visibility = ResourceVisibility.Private
+             && branch.Ownership = ResourceOwnership.ContributorOwned),
+            Is.True,
+            $"{seat} Branch ownership"
+        )
+
+        let rows =
+            history
+            |> Array.filter (fun item -> item.ReferenceId = referenceId)
+
+        Assert.That((rows.Length = 1), Is.True, $"{seat} Save in history")
+
+        let expected =
+            referenceId,
+            main.OwnerId,
+            main.OrganizationId,
+            main.RepositoryId,
+            branchId,
+            string ReferenceType.Save,
+            root.DirectoryVersionId,
+            string root.Sha256Hash,
+            string root.Blake3Hash
+
+        for source, item in
+            [
+                "latest", branch.LatestReference
+                "latest Save", branch.LatestSave
+                "history", rows[0]
+                "lookup", lookup
+            ] do
+            Assert.That((identify item = expected), Is.True, $"{seat} Save identity from {source}")
+
+            Assert.That(
+                (item.Visibility = ResourceVisibility.Private
+                 && item.Ownership = ResourceOwnership.ContributorOwned
+                 && item.CreatorUserId = Some(userId)),
+                Is.True,
+                $"{seat} Save ownership from {source}"
+            )
+
+    /// Open a private PromotionSet and verify its single Save input as contributor and reviewer.
+    let openPromotionSetAsync (client: HttpClient) reviewerId (reviewer: HttpClient) (branch: Branch.BranchDto) (save: Reference.ReferenceDto) =
+        task {
+            let setId = Guid.NewGuid()
+
+            /// Scope each request to the Branch we read back after the Save.
+            let scope (parameters: Parameters.PromotionSet.PromotionSetParameters) =
+                parameters.OwnerId <- string branch.OwnerId
+                parameters.OrganizationId <- string branch.OrganizationId
+                parameters.RepositoryId <- string branch.RepositoryId
+                parameters.PromotionSetId <- string setId
+                parameters.CorrelationId <- generateCorrelationId ()
+
+            let create =
+                Parameters.PromotionSet.CreatePromotionSetParameters(
+                    TargetBranchId = string branch.ParentBranchId,
+                    Visibility = "Private",
+                    Ownership = "ContributorOwned"
+                )
+
+            scope create
+            use! created = client.PostAsync("/promotion-set/create", createJsonContent create)
+            Assert.That(created.StatusCode, Is.EqualTo(HttpStatusCode.OK), "Create contributor PromotionSet")
+
+            let update = Parameters.PromotionSet.UpdatePromotionSetInputPromotionsParameters()
+            scope update
+
+            update.PromotionPointers <-
+                [
+                    { BranchId = branch.BranchId; ReferenceId = save.ReferenceId; DirectoryVersionId = save.DirectoryId }
+                ]
+
+            use! updated = client.PostAsync("/promotion-set/update-input-promotions", createJsonContent update)
+            Assert.That(updated.StatusCode, Is.EqualTo(HttpStatusCode.OK), "Set contributor PromotionSet input")
+
+            /// Read the same set independently and compare each response with the original Save.
+            let checkReadAsync seat (reader: HttpClient) =
+                task {
+                    let get = Parameters.PromotionSet.GetPromotionSetParameters()
+                    scope get
+                    let! response = reader.PostAsync("/promotion-set/get", createJsonContent get)
+                    let! observed = readAsync<PromotionSet.PromotionSetDto> "Get PromotionSet" response
+
+                    Assert.That(
+                        (observed.PromotionSetId = setId
+                         && observed.OwnerId = branch.OwnerId
+                         && observed.OrganizationId = branch.OrganizationId
+                         && observed.RepositoryId = branch.RepositoryId
+                         && observed.TargetBranchId = branch.ParentBranchId),
+                        Is.True,
+                        $"{seat} PromotionSet scope"
+                    )
+
+                    Assert.That(
+                        (observed.CreatorUserId = Some branch.UserId
+                         && observed.Visibility = ResourceVisibility.Private
+                         && observed.Ownership = ResourceOwnership.ContributorOwned),
+                        Is.True,
+                        $"{seat} PromotionSet ownership"
+                    )
+
+                    Assert.That((observed.Steps.Length = 1), Is.True, $"{seat} PromotionSet input count")
+                    let input = observed.Steps.Head.OriginalPromotion
+
+                    Assert.That(
+                        (input.BranchId = branch.BranchId
+                         && input.ReferenceId = save.ReferenceId
+                         && input.DirectoryVersionId = save.DirectoryId),
+                        Is.True,
+                        $"{seat} PromotionSet Save input"
+                    )
+                }
+
+            do! checkReadAsync "Contributor" client
+
+            let caller =
+                reviewer.DefaultRequestHeaders.GetValues("x-grace-user-id")
+                |> Seq.exactlyOne
+
+            Assert.That((caller = reviewerId && caller <> branch.UserId), Is.True, "Reviewer must use their own client.")
+            do! checkReadAsync "Reviewer" reviewer
+            return string setId
+        }
+
+    /// Seed main through the fixture client, independently of the three users.
+    let seedPolicyAsync repositoryId (main: Branch.BranchDto) =
+        task {
+            let seed =
+                Grace.Server.Policy.SeedPolicySnapshotParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    TargetBranchId = string main.BranchId,
+                    PolicySnapshotId = $"{Guid.NewGuid():N}{Guid.NewGuid():N}",
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            use! response = Client.PostAsync("/policy/_seedSnapshot", createJsonContent seed)
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), "Seed policy for main")
+            return seed.PolicySnapshotId
+        }
+
+    /// Read the fresh set's checkpoints independently of the public projection.
+    let readCheckpointsAsync (setId: Guid) =
+        task {
+            let mutable rows = []
+
+            do!
+                AspireTestHost.OrleansClient.withClientAsync HostState.Value (fun client ->
+                    task {
+                        let actor = client.GetGrain<Grace.Actors.Interfaces.IReviewActor>(setId)
+                        let! checkpoints = actor.GetCheckpoints(generateCorrelationId ())
+                        rows <- List.ofSeq checkpoints
+                    }
+                    :> Task)
+
+            return rows
+        }
+
+    /// Check the latest checkpoint on this fresh set without printing private detail on failure.
+    let checkAttribution (stored: Review.ReviewCheckpoint) reviewerId setId (candidate: Parameters.Review.CandidateAttestationsResult) =
+        Assert.That(
+            (candidate.Identity.CandidateId = setId
+             && candidate.Identity.PromotionSetId = setId),
+            Is.True,
+            "Reviewed candidate"
+        )
+
+        let checkpoint =
+            candidate.Attestations
+            |> List.filter (fun row -> row.Name = "ReviewCheckpoint")
+            |> List.exactlyOne
+
+        Assert.That((checkpoint.Status = Parameters.Review.ProjectionSourceStates.Authoritative), Is.True, "Checkpoint projection status")
+
+        Assert.That(
+            checkpoint.Detail.StartsWith($"Checkpoint '{stored.ReviewCheckpointId}' by '", StringComparison.Ordinal),
+            Is.True,
+            "Projected checkpoint ID"
+        )
+
+        Assert.That((stored.Reviewer = reviewerId), Is.True, "Checkpoint must name the designated reviewer.")
+        Assert.That(checkpoint.Detail.Contains($" by '{reviewerId}' at '", StringComparison.Ordinal), Is.True, "Checkpoint must name the designated reviewer.")
+
+    /// Submit the verified Save. Candidate detail identifies the reviewer but omits the stored ReferenceId and snapshot.
+    let checkpointAsync
+        (read: Guid -> Task<Review.ReviewCheckpoint list>)
+        reviewerId
+        (reviewer: HttpClient)
+        (main: Branch.BranchDto)
+        setId
+        (save: Reference.ReferenceDto)
+        =
+        task {
+            let current =
+                Parameters.Policy.GetPolicyParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = string main.RepositoryId,
+                    TargetBranchId = string main.BranchId,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            /// Resolve the effective policy, including any policy already present on main.
+            let currentAsync () =
+                task {
+                    let! response = reviewer.PostAsync("/policy/current", createJsonContent current)
+                    return! readAsync<Policy.PolicySnapshot option> "Current policy" response
+                }
+
+            let! existing = currentAsync ()
+
+            let! policy =
+                task {
+                    match existing with
+                    | Some _ -> return existing
+                    | None ->
+                        let! _ = seedPolicyAsync (string main.RepositoryId) main
+                        return! currentAsync ()
+                }
+
+            let snapshot =
+                policy
+                |> Option.defaultWith (fun () -> raise (AssertionException("Missing policy for main.")))
+
+            Assert.That(
+                (snapshot.OwnerId = main.OwnerId
+                 && snapshot.OrganizationId = main.OrganizationId
+                 && snapshot.RepositoryId = main.RepositoryId
+                 && snapshot.TargetBranchId = main.BranchId
+                 && not (String.IsNullOrWhiteSpace snapshot.PolicySnapshotId)),
+                Is.True,
+                "Expected a policy for main."
+            )
+
+            let checkpoint =
+                Parameters.Review.ReviewCheckpointParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = string main.RepositoryId,
+                    PromotionSetId = setId,
+                    ReviewedUpToReferenceId = string save.ReferenceId,
+                    PolicySnapshotId = snapshot.PolicySnapshotId,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            use! submitted = reviewer.PostAsync("/review/checkpoint", createJsonContent checkpoint)
+            Assert.That(submitted.StatusCode, Is.EqualTo(HttpStatusCode.OK), "Submit reviewer checkpoint")
+
+            let key = Guid.Parse setId
+            let! rows = read key
+            Assert.That((rows.Length = 1), Is.True, "Stored checkpoint count")
+            let stored = rows.Head
+            Assert.That((stored.PromotionSetId = Some key), Is.True, "Stored checkpoint PromotionSet")
+            Assert.That((stored.ReviewedUpToReferenceId = save.ReferenceId), Is.True, "Stored checkpoint Save")
+            Assert.That((stored.PolicySnapshotId = snapshot.PolicySnapshotId), Is.True, "Stored checkpoint policy")
+
+            let candidate =
+                Parameters.Review.CandidateProjectionParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = string main.RepositoryId,
+                    CandidateId = setId,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            let! response = reviewer.PostAsync("/review/candidate/attestations", createJsonContent candidate)
+            let! detail = readAsync<Parameters.Review.CandidateAttestationsResult> "Candidate attestations" response
+            checkAttribution stored reviewerId setId detail
+        }
+
+    /// Read the contributor's Branch, References, directory and bytes through one user's own client.
+    let readContributorSaveAsync
+        (seat: string, readerId: string, client: HttpClient)
+        contributorId
+        repositoryId
+        main
+        branchId
+        (save: Parameters.Branch.CreateReferenceParameters)
+        (root: DirectoryVersion)
+        path
+        payload
+        =
+        task {
+            let! response = getBranchResponseAsync client repositoryId branchId
+            let! branch = readAsync<Branch.BranchDto> "Get Branch" response
+            let! historyResponse = postBranchReferencesRouteAsync client "/branch/getReferences" repositoryId branchId
+            let! history = readAsync<Reference.ReferenceDto array> "Reference history" historyResponse
+            let! lookup = postBranchReferenceLookupAsync client repositoryId branchId (string save.ReferenceId)
+            let! reference = readAsync<Reference.ReferenceDto> "Reference lookup" lookup
+            checkContributorSave seat contributorId main (Guid.Parse branchId) save.ReferenceId root branch history reference
+            let! directory = DirectoryVersionServerTestHelpers.getDirectoryVersionResponseAsync client repositoryId reference.DirectoryId
+            let! dto = readAsync<DirectoryVersion.DirectoryVersionDto> "Get directory" directory
+            let observed = dto.DirectoryVersion
+            Assert.That((observed.DirectoryVersionId = reference.DirectoryId), Is.True, $"{seat} Save directory")
+            checkDirectory branch seat reference observed
+            Assert.That((directoryContents observed = directoryContents root), Is.True, $"{seat} Save contents")
+            let! _ = verifyContentAsync (seat, readerId, client) repositoryId reference.ReferenceId observed path payload
+            return branch, reference
+        }
+
+    /// Verify the contributor's saved bytes, both users' reads of the set, then the reviewer's own read of the Save.
+    let contributorWorkAsync userId (client: HttpClient) reviewerId reviewer repositoryId main (publicBytes: byte array) =
+        task {
+            let caller =
+                client.DefaultRequestHeaders.GetValues("x-grace-user-id")
+                |> Seq.exactlyOne
+
+            Assert.That((caller = userId), Is.True, "Contributor must use their own client.")
+            let! branchId = createBranchAsync client repositoryId main "ContributorWork" "Private" "ContributorOwned"
+            let payload = Guid.NewGuid().ToByteArray()
+            Assert.That((payload <> publicBytes), Is.True, "The contributor must Save distinct bytes.")
+            let path = "work.bin"
+            let! save, root = prepareSaveAsync client repositoryId branchId path "Contributor work" payload
+            use! saved = client.PostAsync("/branch/save", createJsonContent save)
+            Assert.That(saved.StatusCode, Is.EqualTo(HttpStatusCode.OK), "Contributor Save")
+            let read seat readerId reader = readContributorSaveAsync (seat, readerId, reader) userId repositoryId main branchId save root path payload
+            let! branch, reference = read "Contributor" userId client
+            let! setId = openPromotionSetAsync client reviewerId reviewer branch reference
+            let! _ = read "Reviewer" reviewerId reviewer
+            return setId, reference
+        }
+
+    /// Check the persisted evidence for every user before registering the NUnit attachment.
+    let attach repositoryId (evidence: 'T) =
+        let path = Path.Combine(TestContext.CurrentContext.WorkDirectory, $"visibility-baseline-{repositoryId}.json")
+        File.WriteAllText(path, JsonSerializer.Serialize(evidence))
+        let recorded = JsonSerializer.Deserialize<'T>(File.ReadAllText(path))
+
+        Assert.That((recorded = evidence), Is.True, "The attachment must preserve every user's snapshots, Diffs, Watch results and download.")
+
+        TestContext.AddTestAttachment(path)
+
+/// Follows one repository through the public routes with three independent user identities.
+[<NonParallelizable>]
+type VisibilityServer() =
+    /// Keep all three clients alive through the last read in each fresh repository.
+    let scenarioAsync finish =
+        task {
+            let! repositoryId = VisibilityBaseline.createPublicRepositoryAsync ()
+
+            let contributorId = string (Guid.NewGuid())
+            let reviewerId = string (Guid.NewGuid())
+            let readerId = string (Guid.NewGuid())
+            do! VisibilityBaseline.grantAsync repositoryId contributorId "RepositoryContributor"
+            // Until Issue #1250, a repository admin performs the review.
+            do! VisibilityBaseline.grantAsync repositoryId reviewerId "RepositoryAdmin"
+            do! VisibilityBaseline.grantAsync repositoryId readerId "RepositoryReader"
+            use contributor = createClientWithUserId contributorId
+            use reviewer = createClientWithUserId reviewerId
+            use reader = createClientWithUserId readerId
+
+            let! repositoryResponse =
+                reader.PostAsync(
+                    "/repository/get",
+                    createJsonContent (
+                        Parameters.Repository.GetRepositoryParameters(
+                            OwnerId = ownerId,
+                            OrganizationId = organizationId,
+                            RepositoryId = repositoryId,
+                            CorrelationId = generateCorrelationId ()
+                        )
+                    )
+                )
+
+            let! repository = VisibilityBaseline.readAsync<Grace.Types.Repository.RepositoryDto> "Get repository" repositoryResponse
+            Assert.That(repository.RepositoryType, Is.EqualTo(RepositoryType.Public))
+            let! response = getBranchByNameResponseAsync contributor repositoryId "main"
+            let! main = VisibilityBaseline.readAsync<Branch.BranchDto> "Get main" response
+            let! siblingId = VisibilityBaseline.createBranchAsync contributor repositoryId main "PublicControl" "Public" "RepositoryOwned"
+
+            let seats =
+                [|
+                    "contributor", contributorId, contributor
+                    "reviewer", reviewerId, reviewer
+                    "reader", readerId, reader
+                |]
+
+            let capture beforeSave (seat, _, client) =
+                VisibilityBaseline.captureAsync repositoryId main.BranchId (Guid.Parse siblingId) beforeSave (seat, client)
+
+            let! beforeReads =
+                seats
+                |> Array.map (capture true)
+                |> System.Threading.Tasks.Task.WhenAll
+
+            let before = Array.map fst beforeReads
+
+            /// Task.WhenAll preserves seat order. Check both rows and the client before recording each response.
+            let captureDiffsAsync afterSave =
+                task {
+                    let views, expectedPath =
+                        match afterSave with
+                        | None -> before, None
+                        | Some (after, path) -> after, Some path
+
+                    let snapshots = ResizeArray()
+
+                    for (seat, userId, client), initial, current in Array.zip3 seats before views do
+                        Assert.That(initial.Seat, Is.EqualTo(seat))
+                        Assert.That(current.Seat, Is.EqualTo(seat))
+
+                        let caller =
+                            client.DefaultRequestHeaders.GetValues("x-grace-user-id")
+                            |> Seq.exactlyOne
+
+                        Assert.That((caller = userId), Is.True, $"{seat} Diff must use its own client.")
+
+                        let! diff =
+                            VisibilityBaseline.readDiffAsync
+                                client
+                                repositoryId
+                                initial.PublicControl.DirectoryId
+                                current.PublicControl.DirectoryId
+                                expectedPath
+
+                        snapshots.Add({| current with Diff = diff |})
+
+                    let rows = snapshots.ToArray()
+
+                    let readerRow =
+                        rows
+                        |> Array.find (fun row -> row.Seat = "reader")
+
+                    return rows, readerRow.Diff
+                }
+
+            let! beforeSnapshot, beforeDiff = captureDiffsAsync None
+            let payload = Guid.NewGuid().ToByteArray()
+            let! referenceId, root, notifications = VisibilityBaseline.saveAsync seats contributor repositoryId siblingId payload
+
+            let! afterReads =
+                seats
+                |> Array.map (capture false)
+                |> System.Threading.Tasks.Task.WhenAll
+
+            let after = Array.map fst afterReads
+            let savedContents = VisibilityBaseline.directoryContents root
+
+            for previous, current in Array.zip before after do
+                Assert.That(previous.Main, Is.EqualTo(before[0].Main), previous.Seat)
+                Assert.That(previous.PublicControl, Is.EqualTo(before[0].PublicControl), previous.Seat)
+                Assert.That(current.Main, Is.EqualTo(previous.Main), current.Seat)
+                Assert.That(current.BranchIds, Is.EqualTo(previous.BranchIds), current.Seat)
+                Assert.That(current.PublicControl, Is.EqualTo(after[0].PublicControl), current.Seat)
+                Assert.That(current.PublicControl.Queue, Is.EqualTo(previous.PublicControl.Queue), current.Seat)
+                Assert.That(previous.PublicControl.ReferenceIds, Is.Not.Empty, previous.Seat)
+                Assert.That(previous.PublicControl.ReferenceIds, Does.Not.Contain(referenceId), current.Seat)
+                // History is newest first, so the Save leads and every earlier Reference keeps its order.
+                Assert.That(current.PublicControl.ReferenceIds, Is.EqualTo(Array.append [| referenceId |] previous.PublicControl.ReferenceIds), current.Seat)
+
+                Assert.That(current.PublicControl.LatestReferenceId, Is.EqualTo(referenceId), current.Seat)
+                Assert.That(current.PublicControl.ReferenceType, Is.EqualTo(string ReferenceType.Save), current.Seat)
+                Assert.That(current.PublicControl.DirectoryId, Is.EqualTo(root.DirectoryVersionId), current.Seat)
+                Assert.That(current.PublicControl.Sha256, Is.EqualTo(string root.Sha256Hash), current.Seat)
+                Assert.That(current.PublicControl.Blake3, Is.EqualTo(string root.Blake3Hash), current.Seat)
+                Assert.That(current.PublicControl.Contents, Is.EqualTo(savedContents), current.Seat)
+
+            let downloads = System.Collections.Generic.Dictionary<string, _>()
+
+            for ((seat, _, _) as user), (view, observedRoot) in Array.zip seats afterReads do
+                Assert.That(view.Seat, Is.EqualTo(seat))
+                let observed = view.PublicControl
+                Assert.That(observedRoot.DirectoryVersionId, Is.EqualTo(observed.DirectoryId), seat)
+                let! download = VisibilityBaseline.verifyContentAsync user repositoryId observed.LatestReferenceId observedRoot "control.bin" payload
+                downloads.Add(seat, download)
+
+            let path, content = downloads["reader"]
+            let! afterSnapshot, afterDiff = captureDiffsAsync (Some(after, path))
+
+            VisibilityBaseline.attach
+                repositoryId
+                {|
+                    RepositoryId = repositoryId
+                    BeforePublicSave = beforeSnapshot
+                    AfterPublicSave = afterSnapshot
+                    ContributorWatch = notifications["contributor"]
+                    ReviewerWatch = notifications["reviewer"]
+                    ReaderWatch = notifications["reader"]
+                    ContributorDownload = snd downloads["contributor"]
+                    ReviewerDownload = snd downloads["reviewer"]
+                    ReaderDownload = content
+                    ReaderDiff = {| BeforePublicSave = beforeDiff; AfterPublicSave = afterDiff |}
+                |}
+
+            let! setId, save =
+                VisibilityBaseline.protectAsync "Contributor work" (fun () ->
+                    VisibilityBaseline.contributorWorkAsync contributorId contributor reviewerId reviewer repositoryId main payload)
+
+            do! VisibilityBaseline.protectAsync "Reviewer checkpoint" (fun () -> finish reviewerId reviewer main setId save)
+        }
+
+    /// Keep unexpected client and fixture diagnostics out of both test results.
+    let runAsync finish = VisibilityBaseline.protectAsync "Visibility scenario" (fun () -> scenarioAsync finish)
+
+    /// Stop after both users confirm the private set contains the verified Save.
+    [<Test>]
+    member _.ThreeUserPublicBaseline() = runAsync (fun _ _ _ _ _ -> Task.FromResult(()))
+
+    /// Verify the stored Save and policy, then require credit for the designated reviewer.
+    [<Test; Explicit("Select separately for Issue #1249 reviewer checkpoint coverage.")>]
+    member _.ThreeUserReviewerCheckpoint() = runAsync (VisibilityBaseline.checkpointAsync VisibilityBaseline.readCheckpointsAsync)
