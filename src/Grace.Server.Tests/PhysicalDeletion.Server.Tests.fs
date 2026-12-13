@@ -455,7 +455,7 @@ type PhysicalDeletionAspireTests() =
         task {
             let correlationId = generateCorrelationId ()
             let! status, body = postAsync $"/{resource.Kind}/get" (withCorrelationId (resource.GetParameters id) correlationId) correlationId
-            Assert.That(status, Is.EqualTo HttpStatusCode.OK, $"{resource.Kind}: get after the reminder. Body: {body}")
+            Assert.That(status, Is.EqualTo HttpStatusCode.OK, $"{resource.Kind}: creator could not read the active resource. Body: {body}")
             use document = JsonDocument.Parse body
             let dto = document.RootElement.GetProperty("ReturnValue")
 
@@ -908,9 +908,11 @@ type PhysicalDeletionAspireTests() =
                         let! active = readDeletedAtAsync "after create"
                         Assert.That(active.IsNone, Is.True, "Expected an active resource")
                         do! assertRefusedAsync "delete" (resource.DeleteParameters id) active
+                        do! assertReadsUndeletedAsync resource id
                         let! _ = deleteAsync resource id
                         let! deleted = readDeletedAtAsync "after creator delete"
                         Assert.That(deleted.IsSome, Is.True, "Expected a deleted resource")
+                        // Both get routes reject deleted resources, so only the actor can show the preserved timestamp here.
                         do! assertRefusedAsync "undelete" (resource.UndeleteParameters id) deleted
                         do! undeleteAsync resource id
                     })
