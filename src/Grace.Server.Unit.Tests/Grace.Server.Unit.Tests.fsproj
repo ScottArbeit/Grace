@@ -52,6 +52,8 @@
     <Compile Include="ManifestContributionGroupedMeasurement.Tests.fs" />
     <Compile Include="ServiceBusReceiveBudget.fs" />
     <Compile Include="ServiceBusReceiveBudget.Tests.fs" />
+    <Compile Include="ApplyFailure.fs" />
+    <Compile Include="ApplyFailure.Tests.fs" />
     <Compile Include="Notification.Server.Tests.fs" />
     <Compile Include="PromotionSet.CommandValidation.Tests.fs" />
     <Compile Include="PromotionSet.DirectoryHash.Tests.fs" />
