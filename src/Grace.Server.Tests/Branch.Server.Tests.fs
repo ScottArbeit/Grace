@@ -393,10 +393,25 @@ module BranchServerTestHelpers =
             Assert.That(response.GetRawResponse().Status, Is.EqualTo(int HttpStatusCode.Created))
         }
 
+    /// Test setup stages reusable content on the Repository's initial Branch.
+    let stagingBranchId repositoryId =
+        task {
+            match Array.tryFindIndex ((=) repositoryId) repositoryIds with
+            | Some index -> return repositoryDefaultBranchIds[index]
+            | None ->
+                let parameters = getBranchParameters repositoryId String.Empty
+                parameters.BranchName <- Constants.InitialBranchName
+                use! response = Client.PostAsync("/branch/get", createJsonContent parameters)
+                do! assertOk response
+                let! result = deserializeContent<GraceReturnValue<Branch.BranchDto>> response
+                return string result.ReturnValue.BranchId
+        }
+
     /// Saves directory version through the branch test routes.
     let private saveDirectoryVersionAsync repositoryId (directoryVersion: Grace.Types.Common.DirectoryVersion) =
         task {
-            let parameters = Parameters.DirectoryVersion.SaveDirectoryVersionsParameters()
+            let! branchId = stagingBranchId repositoryId
+            let parameters = Parameters.DirectoryVersion.SaveDirectoryVersionsParameters(BranchId = branchId)
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
@@ -410,7 +425,8 @@ module BranchServerTestHelpers =
     /// Saves directory versions through the branch test routes.
     let saveDirectoryVersionsAsync repositoryId (directoryVersions: Grace.Types.Common.DirectoryVersion seq) =
         task {
-            let parameters = Parameters.DirectoryVersion.SaveDirectoryVersionsParameters()
+            let! branchId = stagingBranchId repositoryId
+            let parameters = Parameters.DirectoryVersion.SaveDirectoryVersionsParameters(BranchId = branchId)
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
@@ -1311,6 +1327,52 @@ type BranchServer() =
             let! afterBranch = BranchServerTestHelpers.getBranchAsync repositoryId $"{branch.BranchId}"
             Assert.That(afterBranch.LatestSave.ReferenceId, Is.EqualTo(branch.LatestSave.ReferenceId))
             Assert.That(afterBranch.LatestSave.DirectoryId, Is.EqualTo(branch.LatestSave.DirectoryId))
+        }
+
+    /// Verifies a save naming a root DirectoryVersion the server does not have answers with the typed missing id.
+    [<Test>]
+    member _.SaveWithAbsentRootAnswersWithTypedMissingDirectoryVersionId() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let branchId = repositoryDefaultBranchIds[0]
+            let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId branchId
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"AbsentRoot{Guid.NewGuid():N}"
+            let _, neverSavedRoot = BranchServerTestHelpers.createDotRootWithChildDirectoryVersions repositoryId $"absent-root/{Guid.NewGuid():N}"
+
+            let! response = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch neverSavedRoot.DirectoryVersionId neverSavedRoot.Sha256Hash
+
+            let! responseBody = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), responseBody)
+            Assert.That(responseBody, Does.Contain("Reference root DirectoryVersion does not exist."))
+
+            Assert.That(
+                Grace.Types.DirectoryVersion.MissingDirectoryVersions.get (deserialize<GraceError> responseBody),
+                Is.EqualTo([| neverSavedRoot.DirectoryVersionId |])
+            )
+        }
+
+    /// Verifies SaveDirectoryVersions names a child the server does not have, and leaves out ids in the same request.
+    [<Test>]
+    member _.SaveDirectoryVersionsWithAbsentChildAnswersWithTypedMissingDirectoryVersionId() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let neverSavedChild, root = BranchServerTestHelpers.createDotRootWithChildDirectoryVersions repositoryId $"absent-child/{Guid.NewGuid():N}"
+
+            let parameters = Parameters.DirectoryVersion.SaveDirectoryVersionsParameters(BranchId = repositoryDefaultBranchIds[0])
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organizationId
+            parameters.RepositoryId <- repositoryId
+            parameters.CorrelationId <- generateCorrelationId ()
+            parameters.DirectoryVersions.Add(root)
+
+            let! response = Client.PostAsync("/directory/saveDirectoryVersions", createJsonContent parameters)
+            let! responseBody = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), responseBody)
+
+            Assert.That(
+                Grace.Types.DirectoryVersion.MissingDirectoryVersions.get (deserialize<GraceError> responseBody),
+                Is.EqualTo([| neverSavedChild.DirectoryVersionId |])
+            )
         }
 
     /// Verifies the assign with SHA only root prefix ignores newer child directory match scenario.

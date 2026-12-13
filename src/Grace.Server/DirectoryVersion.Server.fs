@@ -7,6 +7,7 @@ open Grace.Actors.Extensions.ActorProxy
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Server.Services
+open Grace.Server.Security
 open Grace.Server.Validations
 open Grace.Shared
 open Grace.Shared.Parameters.DirectoryVersion
@@ -59,6 +60,42 @@ module DirectoryVersion =
                 )
                 .Length
 
+    /// Check all candidates before allowing the first write. The Branch is never stored on the content.
+    let private canStage (context: HttpContext) (parameters: DirectoryVersionParameters) =
+        task {
+            let ids = getGraceIds context
+            let correlationId = getCorrelationId context
+
+            let target, candidates =
+                match parameters with
+                | :? CreateParameters as single -> single.BranchId, Seq.singleton single.DirectoryVersion
+                | :? SaveDirectoryVersionsParameters as batch -> batch.BranchId, seq batch.DirectoryVersions
+                | _ -> String.Empty, Seq.empty
+
+            match Guid.TryParse target with
+            | true, branchId when branchId <> Guid.Empty ->
+                let! policy = PermissionEvaluatorDefaults.directoryWritePolicy ids branchId context.User correlationId
+
+                match policy with
+                | Some paths when
+                    candidates
+                    |> Seq.forall (fun node ->
+                        node.RepositoryId = ids.RepositoryId
+                        && Authorization.canStageDirectory paths node.RelativePath)
+                    ->
+                    let actor = Branch.CreateActorProxy branchId ids.RepositoryId correlationId
+                    let! branch = actor.Get correlationId
+
+                    return
+                        branch.BranchId = branchId
+                        && branch.RepositoryId = ids.RepositoryId
+                        && branch.OwnerId = ids.OwnerId
+                        && branch.OrganizationId = ids.OrganizationId
+                        && branch.DeletedAt.IsNone
+                | _ -> return false
+            | _ -> return false
+        }
+
     /// Coordinates command processing for Grace Server. Each validation carries where its input came from, and only the
     /// first failed validation, in order, is described in the error.
     let private processCommandWithValidationOrigins<'T, 'Origin when 'T :> DirectoryVersionParameters>
@@ -76,11 +113,27 @@ module DirectoryVersion =
                 let! validationsPassed = validationResults |> allPass
 
                 if validationsPassed then
-                    let! cmd = command parameters context
+                    let! allowed =
+                        task {
+                            try
+                                let! decision = canStage context parameters
+                                return Some decision
+                            with
+                            | _ -> return None
+                        }
 
-                    match cmd with
-                    | Ok graceReturnValue -> return! context |> result200Ok graceReturnValue
-                    | Error graceError -> return! context |> result400BadRequest graceError
+                    match allowed with
+                    | None ->
+                        return!
+                            (setStatusCode 503
+                             >=> text PermissionEvaluation.UnavailableMessage)
+                                earlyReturn
+                                context
+                    | Some false -> return! RequestErrors.FORBIDDEN "Forbidden." earlyReturn context
+                    | Some true ->
+                        match! command parameters context with
+                        | Ok graceReturnValue -> return! context |> result200Ok graceReturnValue
+                        | Error graceError -> return! context |> result400BadRequest graceError
                 else
                     let mutable errorMessage = None
                     let mutable index = 0
@@ -126,13 +179,45 @@ module DirectoryVersion =
             (fun () error -> DirectoryVersionError.getErrorMessage error)
             command
 
-    /// Coordinates process query processing for Grace Server.
-    let processQuery<'T, 'U when 'T :> DirectoryVersionParameters>
+    /// Builds the GraceError for a failed DirectoryVersion query validation. When the query names one DirectoryVersion
+    /// and that DirectoryVersion does not exist, the error carries it as a typed missing DirectoryVersion.
+    let directoryVersionQueryValidationError
+        (correlationId: CorrelationId)
+        (error: DirectoryVersionError option)
+        (queriedDirectoryVersionIds: DirectoryVersionId seq)
+        =
+        let graceError = GraceError.Create (DirectoryVersionError.getErrorMessage error) correlationId
+
+        match error with
+        | Some DirectoryVersionError.DirectoryDoesNotExist ->
+            graceError
+            |> MissingDirectoryVersions.addTo queriedDirectoryVersionIds
+        | _ -> graceError
+
+    /// Checks a single DirectoryVersion read. When validation passed on a stale existence cache but the actor holds no
+    /// state, the read returns the default DTO; that is the same reclaimed DirectoryVersion, so it gets the typed missing
+    /// answer naming the queried ids instead of a 200 with an empty record.
+    let directoryVersionGetResult
+        (correlationId: CorrelationId)
+        (queriedDirectoryVersionIds: DirectoryVersionId seq)
+        (directoryVersionDto: DirectoryVersionDto)
+        : Result<DirectoryVersionDto, GraceError>
+        =
+        if directoryVersionDto.DirectoryVersion.DirectoryVersionId = DirectoryVersionId.Empty then
+            Error(directoryVersionQueryValidationError correlationId (Some DirectoryVersionError.DirectoryDoesNotExist) queriedDirectoryVersionIds)
+        else
+            Ok directoryVersionDto
+
+    /// Coordinates query processing for Grace Server, naming the DirectoryVersions the query asked for so a
+    /// DirectoryDoesNotExist answer can carry them as typed missing DirectoryVersions.
+    let private processQueryNamingDirectoryVersions<'T, 'U when 'T :> DirectoryVersionParameters>
         (context: HttpContext)
         (parameters: 'T)
         (validations: Validations<'T>)
         maxCount
         (query: QueryResult<IDirectoryVersionActor, 'U>)
+        (queriedDirectoryVersionIds: 'T -> DirectoryVersionId seq)
+        (checkQueryResult: CorrelationId -> DirectoryVersionId seq -> 'U -> Result<'U, GraceError>)
         =
         task {
             use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
@@ -149,19 +234,24 @@ module DirectoryVersion =
 
                     let! queryResult = query context maxCount actorProxy
 
-                    let graceReturnValue = GraceReturnValue.Create queryResult correlationId
+                    match checkQueryResult correlationId (queriedDirectoryVersionIds parameters) queryResult with
+                    | Error graceError ->
+                        graceError.Properties[ "Path" ] <- context.Request.Path.Value
+                        return! context |> result400BadRequest graceError
+                    | Ok queryResult ->
+                        let graceReturnValue = GraceReturnValue.Create queryResult correlationId
 
-                    let graceIds = getGraceIds context
-                    graceReturnValue.Properties[ nameof OwnerId ] <- graceIds.OwnerId
-                    graceReturnValue.Properties[ nameof OrganizationId ] <- graceIds.OrganizationId
-                    graceReturnValue.Properties[ nameof RepositoryId ] <- graceIds.RepositoryId
-                    graceReturnValue.Properties[ nameof BranchId ] <- graceIds.BranchId
+                        let graceIds = getGraceIds context
+                        graceReturnValue.Properties[ nameof OwnerId ] <- graceIds.OwnerId
+                        graceReturnValue.Properties[ nameof OrganizationId ] <- graceIds.OrganizationId
+                        graceReturnValue.Properties[ nameof RepositoryId ] <- graceIds.RepositoryId
+                        graceReturnValue.Properties[ nameof BranchId ] <- graceIds.BranchId
 
-                    return! context |> result200Ok graceReturnValue
+                        return! context |> result200Ok graceReturnValue
                 else
                     let! error = validationResults |> getFirstError
 
-                    let graceError = GraceError.Create (DirectoryVersionError.getErrorMessage error) correlationId
+                    let graceError = directoryVersionQueryValidationError correlationId error (queriedDirectoryVersionIds parameters)
 
                     graceError.Properties.Add("Path", context.Request.Path.Value)
                     return! context |> result400BadRequest graceError
@@ -171,6 +261,23 @@ module DirectoryVersion =
                     context
                     |> result500ServerError (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
         }
+
+    /// Coordinates process query processing for Grace Server.
+    let processQuery<'T, 'U when 'T :> DirectoryVersionParameters>
+        (context: HttpContext)
+        (parameters: 'T)
+        (validations: Validations<'T>)
+        maxCount
+        (query: QueryResult<IDirectoryVersionActor, 'U>)
+        =
+        processQueryNamingDirectoryVersions context parameters validations maxCount query (fun _ -> Seq.empty) (fun _ _ result -> Ok result)
+
+    /// Names the DirectoryVersion a single-id query reads, so a client that reads a reclaimed DirectoryVersion learns
+    /// it is missing.
+    let private queriedDirectoryVersionId (parameters: GetParameters) =
+        match Guid.TryParse(parameters.DirectoryVersionId) with
+        | true, directoryVersionId -> Seq.singleton directoryVersionId
+        | false, _ -> Seq.empty
 
     /// Create a new directory version.
     let Create: HttpHandler =
@@ -245,7 +352,7 @@ module DirectoryVersion =
                     }
 
                 let! parameters = context |> parse<GetParameters>
-                return! processQuery context parameters validations 1 query
+                return! processQueryNamingDirectoryVersions context parameters validations 1 query queriedDirectoryVersionId directoryVersionGetResult
             }
 
     /// Get a directory version and all of its children.
@@ -281,8 +388,9 @@ module DirectoryVersion =
                         return directoryVersionDtos :> IEnumerable<DirectoryVersionDto>
                     }
 
+
                 let! parameters = context |> parse<GetParameters>
-                return! processQuery context parameters validations 1 query
+                return! processQueryNamingDirectoryVersions context parameters validations 1 query queriedDirectoryVersionId (fun _ _ result -> Ok result)
             }
 
     /// Get a list of directory versions by directory ids.
@@ -514,6 +622,48 @@ module DirectoryVersion =
                 return! processQuery context parameters validations 1 query
             }
 
+    /// Combines the per-entry create results of one SaveDirectoryVersions request into the route's answer.
+    ///
+    /// The answer lists every missing DirectoryVersion the entries reported, except ids in the request itself: an entry
+    /// that failed for its own reason is not missing on the server, and resending it would not help.
+    let combineSaveDirectoryVersionsResults
+        (correlationId: CorrelationId)
+        (requestDirectoryVersionIds: DirectoryVersionId seq)
+        (results: GraceResult<string> seq)
+        : GraceResult<string>
+        =
+        let results = results |> Seq.toArray
+
+        let hasError =
+            results
+            |> Array.exists (fun result ->
+                match result with
+                | Ok _ -> false
+                | Error _ -> true)
+
+        if not hasError then
+            Ok(GraceReturnValue.Create "Uploaded new directory versions." correlationId)
+        else
+            let requestIds = HashSet<DirectoryVersionId>(requestDirectoryVersionIds)
+            let missingIds = List<DirectoryVersionId>()
+            let sb = stringBuilderPool.Get()
+
+            try
+                for result in results do
+                    match result with
+                    | Ok _ -> ()
+                    | Error error ->
+                        sb.Append($"{error.Error}; ") |> ignore
+
+                        for missingId in MissingDirectoryVersions.get error do
+                            if not (requestIds.Contains missingId) then missingIds.Add missingId
+
+                GraceError.Create (sb.ToString()) correlationId
+                |> MissingDirectoryVersions.addTo missingIds
+                |> Error
+            finally
+                stringBuilderPool.Return(sb)
+
     /// Save a list of directory versions.
     let SaveDirectoryVersions: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
@@ -632,27 +782,12 @@ module DirectoryVersion =
 
                                     logToConsole $"{exceptionResponse}"
 
-                        let firstError =
-                            results
-                            |> Seq.tryFind (fun result ->
-                                match result with
-                                | Ok _ -> false
-                                | Error _ -> true)
-
-                        match firstError with
-                        | None -> return Ok(GraceReturnValue.Create "Uploaded new directory versions." correlationId)
-                        | Some error ->
-                            let sb = stringBuilderPool.Get()
-
-                            try
-                                for result in results do
-                                    match result with
-                                    | Ok _ -> ()
-                                    | Error error -> sb.Append($"{error.Error}; ") |> ignore
-
-                                return Error(GraceError.Create (sb.ToString()) correlationId)
-                            finally
-                                stringBuilderPool.Return(sb)
+                        return
+                            combineSaveDirectoryVersionsResults
+                                correlationId
+                                (parameters.DirectoryVersions
+                                 |> Seq.map (fun directoryVersion -> directoryVersion.DirectoryVersionId))
+                                results
                     }
 
                 return! processCommandWithValidationOrigins context validations describeFailure command

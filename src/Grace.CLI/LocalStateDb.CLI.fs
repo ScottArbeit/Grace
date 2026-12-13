@@ -4228,8 +4228,13 @@ module LocalStateDb =
                     })
         }
 
-    let applyStatusIncrementalWithRevision
+    /// Raised inside a conditional status transaction when the committed revision is not the one the caller read.
+    exception private LocalStatusRevisionMovedException of expected: int64 * actual: int64
+
+    /// Applies an incremental status mutation, first checking the committed revision when one is expected.
+    let private applyStatusIncrementalCore
         (dbPath: string)
+        (expectedRevision: int64 option)
         (newGraceStatus: GraceStatus)
         (newDirectoryVersions: IEnumerable<LocalDirectoryVersion>)
         (differences: IEnumerable<FileSystemDifference>)
@@ -4246,6 +4251,14 @@ module LocalStateDb =
                             executeNonQuery connection "BEGIN IMMEDIATE;"
 
                             try
+                                match expectedRevision with
+                                | Some expected ->
+                                    let actual = readLocalStatusRevisionInternal connection
+
+                                    if actual <> expected then
+                                        raise (LocalStatusRevisionMovedException(expected, actual))
+                                | None -> ()
+
                                 setStatusMeta connection newGraceStatus
 
                                 use directoryCommand = connection.CreateCommand()
@@ -4380,6 +4393,32 @@ module LocalStateDb =
                         finally
                             connection.Dispose()
                     })
+        }
+
+    /// Applies an incremental local status mutation and returns the revision it committed.
+    let applyStatusIncrementalWithRevision
+        (dbPath: string)
+        (newGraceStatus: GraceStatus)
+        (newDirectoryVersions: IEnumerable<LocalDirectoryVersion>)
+        (differences: IEnumerable<FileSystemDifference>)
+        =
+        applyStatusIncrementalCore dbPath None newGraceStatus newDirectoryVersions differences
+
+    /// Applies an incremental local status mutation only if the committed revision is still `expectedRevision`, in the
+    /// same transaction as the write. Returns the committed revision, or Error with the revision another writer committed.
+    let applyStatusIncrementalIfRevision
+        (dbPath: string)
+        (expectedRevision: int64)
+        (newGraceStatus: GraceStatus)
+        (newDirectoryVersions: IEnumerable<LocalDirectoryVersion>)
+        (differences: IEnumerable<FileSystemDifference>)
+        =
+        task {
+            try
+                let! committed = applyStatusIncrementalCore dbPath (Some expectedRevision) newGraceStatus newDirectoryVersions differences
+                return Ok committed
+            with
+            | LocalStatusRevisionMovedException (_, actual) -> return Error actual
         }
 
     /// Applies an incremental local status mutation while preserving the existing unit-returning caller contract.

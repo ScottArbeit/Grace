@@ -272,7 +272,7 @@ type RepositoryLibraryActor
             let! now, upload, validation =
                 LibraryTransfer.readAndValidatePreparedUpload
                     (fun () -> actor.Get correlationId)
-                    (fun () -> SystemClock.Instance.GetCurrentInstant())
+                    (fun () -> LibraryTransfer.uploadCheckInstant repositoryId uploadSessionId)
                     repositoryId
                     operationId
                     principalId
@@ -986,7 +986,16 @@ type RepositoryLibraryActor
                 if existing.LifecycleState = UploadSessionLifecycleState.NotStarted then
                     match! actor.Handle (UploadSessionCommand.Start start) (EventMetadata.New correlationId "RepositoryLibraryActor") with
                     | Error error -> return invalidOp $"Library upload preparation failed: {error.Error}"
-                    | Ok _ -> return! actor.Get correlationId
+                    | Ok _ ->
+                        let! started = actor.Get correlationId
+                        return Ok started
+                elif existing.LifecycleState = UploadSessionLifecycleState.StateDeleted then
+                    // #1145: cleanup deleted the session's state, binding included. The session id is derived from this
+                    // operation, so it's this operation's upload, and it can't be used again.
+                    if existing.RepositoryId <> start.RepositoryId then
+                        invalidOp "The Library operation is already bound to another upload descriptor."
+
+                    return Error RejectionReason.PreparedContentExpired
                 else
                     let actual =
                         existing.LibraryPreparation
@@ -1004,7 +1013,15 @@ type RepositoryLibraryActor
                        || actual.ExpectedSha256 <> expected.ExpectedSha256 then
                         invalidOp "The Library operation is already bound to another upload descriptor."
 
-                    return existing
+                    // #1145: a finished upload whose window passed can't be submitted, so handing it back would only lead
+                    // to a rejected submit.
+                    match existing.LifecycleState with
+                    | UploadSessionLifecycleState.Finalized
+                    | UploadSessionLifecycleState.RetentionPending when
+                        LibraryTransfer.windowPassed (LibraryTransfer.uploadCheckInstant start.RepositoryId existing.UploadSessionId) existing
+                        ->
+                        return Error RejectionReason.PreparedContentExpired
+                    | _ -> return Ok existing
             }
 
         member this.InitializeCatalog catalog _ =

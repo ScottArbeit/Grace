@@ -61,6 +61,45 @@ open System.Text.RegularExpressions
 open Microsoft.Azure.Amqp
 open Azure.Core.Amqp
 
+/// Checks a save or Reference create runs on the DirectoryVersions it read, on the server. A DirectoryVersion is missing
+/// when its actor holds no state, or condemned when DeletedAt is set; either way a new save must not reference it.
+module MissingDirectoryVersionChecks =
+    /// Reports whether a DirectoryVersion state read cannot be referenced by a new save or Reference.
+    let isMissingOrCondemned (directoryVersionDto: DirectoryVersionDto) =
+        directoryVersionDto.DirectoryVersion.DirectoryVersionId = DirectoryVersionId.Empty
+        || directoryVersionDto.DeletedAt.IsSome
+
+    /// Returns the DirectoryVersionIds that the root or a DirectoryVersion in a recursive traversal declares as a
+    /// child, but that the traversal does not hold, or holds condemned. An empty array means the traversal is
+    /// complete. It checks only the traversal it is given: a stale but complete cached traversal, or a deletion after
+    /// the read, is not caught here.
+    let inTraversal (root: DirectoryVersion) (traversal: DirectoryVersionDto seq) : DirectoryVersionId array =
+        let held = System.Collections.Generic.Dictionary<DirectoryVersionId, DirectoryVersionDto>()
+
+        for directoryVersionDto in traversal do
+            let directoryVersionId = directoryVersionDto.DirectoryVersion.DirectoryVersionId
+
+            if directoryVersionId <> DirectoryVersionId.Empty then
+                held[directoryVersionId] <- directoryVersionDto
+
+        // A missing or condemned entry declares nothing trustworthy, so only present entries add declared children.
+        let declaring =
+            Seq.append
+                [ root ]
+                (held.Values
+                 |> Seq.filter (fun directoryVersionDto -> not (isMissingOrCondemned directoryVersionDto))
+                 |> Seq.map (fun directoryVersionDto -> directoryVersionDto.DirectoryVersion))
+
+        declaring
+        |> Seq.collect (fun directoryVersion -> directoryVersion.Directories)
+        |> Seq.filter (fun childId ->
+            childId <> DirectoryVersionId.Empty
+            && match held.TryGetValue childId with
+               | true, childDto -> isMissingOrCondemned childDto
+               | _ -> true)
+        |> Seq.distinct
+        |> Seq.toArray
+
 /// Groups Orleans actor helpers for services keys, proxies, state, or workflow transitions.
 module Services =
     /// Wraps server grace index records exchanged by actor queries or projections.
@@ -546,6 +585,97 @@ module Services =
             match! getCasContainerClient shard correlationId with
             | Error error -> return Error error
             | Ok containerClient -> return Ok(containerClient.GetBlockBlobClient placement.ObjectKey)
+        }
+
+    /// Implements content block payload validation error for staged and existing content blocks.
+    let private contentBlockPayloadValidationError contentBlockAddress error correlationId =
+        GraceError.Create $"ContentBlock payload for {contentBlockAddress} is invalid: {error}." correlationId
+
+    /// Implements decode content block payload for staged and existing content blocks.
+    let decodeContentBlockPayload contentBlockAddress (payload: byte array) correlationId =
+        match ContentBlockFormat.decode payload with
+        | Error error -> Error(contentBlockPayloadValidationError contentBlockAddress error correlationId)
+        | Ok decodedBlock ->
+            match ContentBlockFormat.validateAddress contentBlockAddress decodedBlock with
+            | Error error -> Error(contentBlockPayloadValidationError contentBlockAddress error correlationId)
+            | Ok () -> Ok decodedBlock
+
+    /// Implements content block payloads are equivalent for staged and existing content blocks.
+    let private contentBlockPayloadsAreEquivalent (expected: ContentBlockFormat.DecodedContentBlock) (actual: ContentBlockFormat.DecodedContentBlock) =
+        expected.Address = actual.Address
+        && expected.Payload.SequenceEqual(actual.Payload)
+        && expected.Chunks.Length = actual.Chunks.Length
+        && Array.forall2
+            (fun (expectedChunk: ContentBlockFormat.ContentBlockChunk) (actualChunk: ContentBlockFormat.ContentBlockChunk) ->
+                expectedChunk.LogicalOffset = actualChunk.LogicalOffset
+                && expectedChunk.PhysicalOffset = actualChunk.PhysicalOffset
+                && expectedChunk.Length = actualChunk.Length
+                && expectedChunk.Address = actualChunk.Address
+                && expectedChunk.Bytes.SequenceEqual(actualChunk.Bytes))
+            expected.Chunks
+            actual.Chunks
+
+    /// Read the bytes and version together for staging and conditional creation conflicts.
+    let readContentBlockPayloadFromPlacement (placement: Grace.Types.ContentBlockMetadata.ContentBlockStoragePlacement) correlationId =
+        task {
+            try
+                match! getAzureContentBlockClientForPlacement placement correlationId with
+                | Error error -> return Error error
+                | Ok blobClient ->
+                    let! downloadResult = blobClient.DownloadContentAsync()
+                    return Ok(downloadResult.Value.Content.ToArray(), Some(downloadResult.Value.Details.ETag.ToString()))
+            with
+            | :? RequestFailedException as ex ->
+                return Error(GraceError.Create $"ContentBlock payload could not be read from object storage: {ex.Message}" correlationId)
+        }
+
+    /// Determines whether existing blob conflict.
+    let private isExistingBlobConflict (ex: RequestFailedException) =
+        ex.Status = int HttpStatusCode.Conflict
+        || ex.Status = int HttpStatusCode.PreconditionFailed
+        || String.Equals(ex.ErrorCode, "BlobAlreadyExists", StringComparison.OrdinalIgnoreCase)
+
+    /// Create once under the session's hold. An existing block is shared only after checking its contents.
+    let materializeValidatedContentBlock (confirmation: ConfirmBlockUploaded) (checkExpiry: unit -> Task<bool>) correlationId =
+        task {
+            let placement = confirmation.StoragePlacement
+            let address = confirmation.ContentBlockAddress
+
+            match! getAzureContentBlockClientForPlacement placement correlationId with
+            | Error error -> return Error error
+            | Ok client ->
+                use stream = new MemoryStream(confirmation.Payload, writable = false)
+                let options = BlobUploadOptions(Conditions = BlobRequestConditions(IfNoneMatch = ETag.All))
+
+                let! expired = checkExpiry ()
+
+                if expired then
+                    return Error(GraceError.Create "UploadSession expired before ContentBlock creation." correlationId)
+                else
+                    try
+                        let! uploaded = client.UploadAsync(stream, options)
+                        return Ok { placement with ETag = Some(uploaded.Value.ETag.ToString()) }
+                    with
+                    | :? RequestFailedException as ex when isExistingBlobConflict ex ->
+                        match! readContentBlockPayloadFromPlacement placement correlationId with
+                        | Error error -> return Error error
+                        | Ok (existing, tag) ->
+                            match decodeContentBlockPayload address existing correlationId, decodeContentBlockPayload address confirmation.Payload correlationId
+                                with
+                            | Error error, _ ->
+                                return
+                                    Error(
+                                        GraceError.Create
+                                            $"Existing final ContentBlock {address} is invalid and cannot be treated as a successful upload: {error.Error}"
+                                            correlationId
+                                    )
+                            | _, Error error -> return Error error
+                            | Ok previous, Ok staged when not (contentBlockPayloadsAreEquivalent previous staged) ->
+                                return
+                                    Error(GraceError.Create $"Existing final ContentBlock {address} does not match the staged validated payload." correlationId)
+                            | Ok _, Ok _ -> return Ok { placement with ETag = tag }
+                    | :? RequestFailedException as ex ->
+                        return Error(GraceError.Create $"ContentBlock payload could not be materialized to final CAS storage: {ex.Message}" correlationId)
         }
 
     /// Returns content block staging object key data from Services storage or actor state.
@@ -1406,8 +1536,9 @@ module Services =
                 // We don't have a BranchId or BranchName, so we can't resolve the BranchId.
                 return None
             else
-                // We have no BranchId, but we do have a BranchName.
-                // Check if we have an active BranchName actor with a cached result.
+                // Hold the same gate as physical deletion through the storage read and both cache writes.
+                use! held = nameLookupGate.AcquireAsync [ branchNameKey (string repositoryId) branchName ]
+
                 match memoryCache.GetBranchNameEntry(repositoryId, branchName) with
                 | Some branchGuid ->
                     // We have a cached result.
@@ -4368,20 +4499,127 @@ module Services =
                     (fun (directoryVersion: DirectoryVersion) -> directoryVersion.Blake3Hash)
         }
 
-    /// Returns root directory version resolution by hash query data from Services storage or actor state.
+    /// True when the lookup asked for one exact full hash pair and every candidate carries exactly that pair. A prefix
+    /// lookup never qualifies: its `TOP` read can leave out a candidate with a different full pair.
+    let private allCarryTheRequestedFullHashPair (sha256Hash: Sha256Hash) (blake3Hash: Blake3Hash) (candidates: DirectoryVersion array) =
+        candidates.Length > 1
+        && not (String.IsNullOrWhiteSpace(string sha256Hash))
+        && not (String.IsNullOrWhiteSpace(string blake3Hash))
+        && candidates
+           |> Array.forall (fun candidate ->
+               String.Equals(string candidate.Sha256Hash, string sha256Hash, StringComparison.OrdinalIgnoreCase)
+               && String.Equals(string candidate.Blake3Hash, string blake3Hash, StringComparison.OrdinalIgnoreCase))
+
+    /// Settles a root hash lookup for an exact full SHA-256 and BLAKE3 pair that found several DirectoryVersions with that
+    /// pair: the one a live
+    /// Reference points to is chosen when it is the only such DirectoryVersionId. Several live References to that same id
+    /// count as one target. No target, more than one, or a target outside the lookup's candidates leaves the ambiguity
+    /// unchanged. A live Reference is one whose projected events leave DeletedAt unset.
+    ///
+    /// `openLiveReferenceQuery` runs the single Reference query for the candidates; it is opened only on this ambiguous
+    /// path, and its pages are read only until a second distinct target is seen.
+    let internal preferUniqueLiveReferenceTarget
+        (openLiveReferenceQuery: DirectoryVersion array -> ReferencePageSource)
+        (sha256Hash: Sha256Hash)
+        (blake3Hash: Blake3Hash)
+        (resolution: VersionHashPrefixResolution<DirectoryVersion>)
+        =
+        task {
+            match resolution with
+            | AmbiguousMatches candidates when allCarryTheRequestedFullHashPair sha256Hash blake3Hash candidates ->
+                let targets = HashSet<DirectoryVersionId>()
+                let source = openLiveReferenceQuery candidates
+
+                while targets.Count < 2 && source.HasMoreResults() do
+                    let! page = source.ReadNextAsync()
+
+                    for referenceDto in page do
+                        if isNotDeletedReference referenceDto then
+                            targets.Add referenceDto.DirectoryId |> ignore
+
+                if targets.Count = 1 then
+                    match candidates
+                          |> Array.tryFind (fun candidate -> targets.Contains candidate.DirectoryVersionId)
+                        with
+                    | Some target -> return UniqueMatch target
+                    | None -> return resolution
+                else
+                    return resolution
+            | _ -> return resolution
+        }
+
+    /// Opens the one Reference query `preferUniqueLiveReferenceTarget` runs: References in the Repository's partition that
+    /// point to one of the candidates, or that carry the candidates' full hash pair.
+    let private openLiveReferenceTargetQuery (repositoryId: RepositoryId) correlationId (candidates: DirectoryVersion array) =
+        match actorStateStorageProvider with
+        | AzureCosmosDb ->
+            let queryText = stringBuilderPool.Get()
+
+            try
+                queryText.Append(
+                    """
+                    SELECT c.State
+                    FROM c
+                    WHERE c.GrainType = @grainType
+                        AND c.PartitionKey = @partitionKey
+                        AND (
+                            (STRINGEQUALS(c.State[0].Event.created.Sha256Hash, @sha256Hash, true)
+                                AND STRINGEQUALS(c.State[0].Event.created.Blake3Hash, @blake3Hash, true))
+                            OR c.State[0].Event.created.DirectoryId IN ("""
+                )
+                |> ignore
+
+                candidates
+                |> Array.iteri (fun index _ ->
+                    queryText.Append(if index = 0 then $"@directoryId{index}" else $", @directoryId{index}")
+                    |> ignore)
+
+                queryText.Append("))") |> ignore
+
+                let queryDefinition =
+                    QueryDefinition(queryText.ToString())
+                        .WithParameter("@grainType", StateName.Reference)
+                        .WithParameter("@partitionKey", repositoryId)
+                        .WithParameter("@sha256Hash", candidates[0].Sha256Hash)
+                        .WithParameter("@blake3Hash", candidates[0].Blake3Hash)
+
+                candidates
+                |> Array.iteri (fun index candidate ->
+                    queryDefinition.WithParameter($"@directoryId{index}", $"{candidate.DirectoryVersionId}")
+                    |> ignore)
+
+                let readPage (iterator: FeedIterator<ReferenceEventValue>) =
+                    task {
+                        addTiming TimingFlag.BeforeStorageQuery "getLiveReferenceTargets" correlationId
+                        let! results = iterator.ReadNextAsync()
+                        addTiming TimingFlag.AfterStorageQuery "getLiveReferenceTargets" correlationId
+                        return results
+                    }
+
+                openReferenceQuery readPage queryDefinition
+            finally
+                stringBuilderPool.Return(queryText)
+        | Unknown
+        | MongoDB -> { HasMoreResults = (fun () -> false); ReadNextAsync = (fun () -> Task.FromResult(Array.empty<ReferenceDto>)) }
+
+    /// Returns root directory version resolution by hash query data from Services storage or actor state. When several
+    /// root DirectoryVersions carry the exact full hash pair asked for, the unique live Reference target among them is chosen.
     let getRootDirectoryVersionResolutionByHashQuery (repositoryId: RepositoryId) (sha256Hash: Sha256Hash) (blake3Hash: Blake3Hash) correlationId =
         task {
-            if
-                not (String.IsNullOrEmpty(string blake3Hash))
-                && not (String.IsNullOrEmpty(string sha256Hash))
-            then
-                return! getRootDirectoryVersionResolutionByHashPrefixes repositoryId sha256Hash blake3Hash correlationId
-            elif not (String.IsNullOrEmpty(string blake3Hash)) then
-                return! getRootDirectoryVersionResolutionByBlake3Hash repositoryId blake3Hash correlationId
-            elif not (String.IsNullOrEmpty(string sha256Hash)) then
-                return! getRootDirectoryVersionResolutionBySha256Hash repositoryId sha256Hash correlationId
-            else
-                return NoMatches
+            let! resolution =
+                if
+                    not (String.IsNullOrEmpty(string blake3Hash))
+                    && not (String.IsNullOrEmpty(string sha256Hash))
+                then
+                    getRootDirectoryVersionResolutionByHashPrefixes repositoryId sha256Hash blake3Hash correlationId
+                elif not (String.IsNullOrEmpty(string blake3Hash)) then
+                    getRootDirectoryVersionResolutionByBlake3Hash repositoryId blake3Hash correlationId
+                elif not (String.IsNullOrEmpty(string sha256Hash)) then
+                    getRootDirectoryVersionResolutionBySha256Hash repositoryId sha256Hash correlationId
+                else
+                    Task.FromResult NoMatches
+
+            return! preferUniqueLiveReferenceTarget (openLiveReferenceTargetQuery repositoryId correlationId) sha256Hash blake3Hash resolution
         }
 
     /// Returns root directory version by hash query data from Services storage or actor state.

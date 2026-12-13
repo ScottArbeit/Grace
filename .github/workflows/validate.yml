@@ -85,6 +85,19 @@ jobs:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
           path: sdk-check
           persist-credentials: false
+      - name: Read the OpenAPI Generator pin and cache path
+        id: generator
+        working-directory: sdk-check
+        shell: pwsh
+        run: |
+          . ./sdk/scripts/generate-sdk-clients.ps1
+          "path=$(Get-OpenApiGeneratorJarPath)" >> $env:GITHUB_OUTPUT
+          "key=openapi-generator-cli-$OpenApiGeneratorVersion-$OpenApiGeneratorJarSha256" >> $env:GITHUB_OUTPUT
+      - name: Cache the OpenAPI Generator JAR
+        uses: actions/cache@v5
+        with:
+          path: ${{ steps.generator.outputs.path }}
+          key: ${{ steps.generator.outputs.key }}
       - name: Check generated SDK client harness freshness
         working-directory: sdk-check
         run: pwsh -NoProfile -File ./sdk/scripts/generate-sdk-clients.ps1 -Mode Check

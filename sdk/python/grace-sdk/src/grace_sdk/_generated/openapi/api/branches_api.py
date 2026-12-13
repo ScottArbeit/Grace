@@ -676,7 +676,7 @@ class BranchesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -745,7 +745,7 @@ class BranchesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -814,7 +814,7 @@ class BranchesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -956,7 +956,7 @@ class BranchesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1025,7 +1025,7 @@ class BranchesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1094,7 +1094,7 @@ class BranchesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1516,7 +1516,7 @@ class BranchesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1585,7 +1585,7 @@ class BranchesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1654,7 +1654,7 @@ class BranchesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -8236,7 +8236,7 @@ class BranchesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -8305,7 +8305,7 @@ class BranchesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -8374,7 +8374,7 @@ class BranchesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -8516,7 +8516,7 @@ class BranchesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -8585,7 +8585,7 @@ class BranchesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -8654,7 +8654,7 @@ class BranchesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(

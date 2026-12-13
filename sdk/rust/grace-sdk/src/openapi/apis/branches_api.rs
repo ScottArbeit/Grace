@@ -37,7 +37,7 @@ pub enum AssignBranchError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum CheckpointBranchError {
-    Status400(models::GraceError),
+    Status400(models::MissingDirectoryVersionsError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -46,7 +46,7 @@ pub enum CheckpointBranchError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum CommitBranchError {
-    Status400(models::GraceError),
+    Status400(models::MissingDirectoryVersionsError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -64,7 +64,7 @@ pub enum CreateBranchError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum CreateExternalBranchReferenceError {
-    Status400(models::GraceError),
+    Status400(models::MissingDirectoryVersionsError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -280,7 +280,7 @@ pub enum ResolveReferenceEventBoundaryError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SaveBranchError {
-    Status400(models::GraceError),
+    Status400(models::MissingDirectoryVersionsError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -289,7 +289,7 @@ pub enum SaveBranchError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum TagBranchError {
-    Status400(models::GraceError),
+    Status400(models::MissingDirectoryVersionsError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }

@@ -68,7 +68,8 @@ module DirectoryVersionServerTestHelpers =
 
     /// Builds create parameters for route calls.
     let createParameters (directoryVersion: DirectoryVersionModel) =
-        let parameters = Parameters.DirectoryVersion.CreateParameters()
+        let index = Array.findIndex ((=) (string directoryVersion.RepositoryId)) repositoryIds
+        let parameters = Parameters.DirectoryVersion.CreateParameters(BranchId = repositoryDefaultBranchIds[index])
         parameters.OwnerId <- ownerId
         parameters.OrganizationId <- organizationId
         parameters.RepositoryId <- $"{directoryVersion.RepositoryId}"
@@ -110,7 +111,8 @@ module DirectoryVersionServerTestHelpers =
 
     /// Builds save parameters for route calls.
     let saveParameters (repositoryId: string) (directoryVersions: DirectoryVersionModel seq) =
-        let parameters = Parameters.DirectoryVersion.SaveDirectoryVersionsParameters()
+        let index = Array.findIndex ((=) repositoryId) repositoryIds
+        let parameters = Parameters.DirectoryVersion.SaveDirectoryVersionsParameters(BranchId = repositoryDefaultBranchIds[index])
         parameters.OwnerId <- ownerId
         parameters.OrganizationId <- organizationId
         parameters.RepositoryId <- repositoryId

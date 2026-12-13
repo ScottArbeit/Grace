@@ -43,7 +43,7 @@ module MemoryCache =
     [<Literal>]
     let orleansContextPrefix = "Orl"
 
-    /// Normalizes an organization or repository name for use in a cache or name-actor key. Storage compares these names
+    /// Normalizes an organization, repository or branch name for use in a cache or name-actor key. Storage compares these names
     ///   ignoring case (STRINGEQUALS with ignoreCase), and Grace names are ASCII, so every spelling that storage treats as
     ///   the same name gets the same key.
     let normalizeNameForKey (name: string) = if isNull name then name else name.ToLowerInvariant()
@@ -54,6 +54,9 @@ module MemoryCache =
     /// The cache key for a repository name within an owner and organization.
     let repositoryNameKey (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryName: string) =
         $"{repositoryNamePrefix}:{ownerId}:{organizationId}:{normalizeNameForKey repositoryName}"
+
+    /// Matches the case-insensitive Branch lookup within one repository.
+    let branchNameKey (repositoryId: string) (branchName: string) = $"{branchNamePrefix}:{normalizeNameForKey repositoryId}-{normalizeNameForKey branchName}"
 
     /// Wraps microsoft records exchanged by actor queries or projections.
     type Microsoft.Extensions.Caching.Memory.IMemoryCache with
@@ -210,24 +213,24 @@ module MemoryCache =
 
         /// Create a new entry in MemoryCache to link a BranchName with a BranchId.
         member this.CreateBranchNameEntry(repositoryId: string, branchName: string, branchId: BranchId) =
-            this.CreateWithDefaultExpirationTime $"{branchNamePrefix}:{repositoryId}-{branchName}" branchId
+            this.CreateWithDefaultExpirationTime (branchNameKey repositoryId branchName) branchId
 
         /// Create a new entry in MemoryCache to link a BranchName with a BranchId.
         member this.CreateBranchNameEntry(repositoryId: RepositoryId, branchName: string, branchId: BranchId) =
-            this.CreateWithDefaultExpirationTime $"{branchNamePrefix}:{repositoryId}-{branchName}" branchId
+            this.CreateWithDefaultExpirationTime (branchNameKey (string repositoryId) branchName) branchId
 
         /// Check if we have an entry in MemoryCache for a BranchName, and return the BranchId if we have it.
-        member this.GetBranchNameEntry(repositoryId: string, branchName: string) = this.GetFromCache<BranchId> $"{branchNamePrefix}:{repositoryId}-{branchName}"
+        member this.GetBranchNameEntry(repositoryId: string, branchName: string) = this.GetFromCache<BranchId>(branchNameKey repositoryId branchName)
 
         /// Check if we have an entry in MemoryCache for a BranchName, and return the BranchId if we have it.
         member this.GetBranchNameEntry(repositoryId: RepositoryId, branchName: string) =
-            this.GetFromCache<BranchId> $"{branchNamePrefix}:{repositoryId}-{branchName}"
+            this.GetFromCache<BranchId>(branchNameKey (string repositoryId) branchName)
 
         /// Remove an entry in MemoryCache for a BranchName.
-        member this.RemoveBranchNameEntry(repositoryId: string, branchName: string) = this.Remove($"{branchNamePrefix}:{repositoryId}-{branchName}")
+        member this.RemoveBranchNameEntry(repositoryId: string, branchName: string) = this.Remove(branchNameKey repositoryId branchName)
 
         /// Remove an entry in MemoryCache for a BranchName.
-        member this.RemoveBranchNameEntry(repositoryId: RepositoryId, branchName: string) = this.Remove($"{branchNamePrefix}:{repositoryId}-{branchName}")
+        member this.RemoveBranchNameEntry(repositoryId: RepositoryId, branchName: string) = this.Remove(branchNameKey (string repositoryId) branchName)
 
 
         /// Create a new entry in MemoryCache to store the current thread count information.
@@ -430,7 +433,7 @@ module MemoryCache =
                     }
             }
 
-    /// The process-wide gate for organization and repository names.
+    /// The process-wide gate for organization, repository and branch names.
     let nameLookupGate = NameGate()
 
     /// Runs a by-name lookup, from its storage read through publishing what it found, while holding the name's gate.

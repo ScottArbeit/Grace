@@ -246,10 +246,8 @@ module internal LibraryConflictCopyMove =
         receiptConflictCopy operation
         |> Option.exists (fun (_, name) -> pathsEqual (nameOf operation.SourcePath) name)
 
-    /// Finds an operation by id among these.
-    let private find (operations: Operation array) id =
-        operations
-        |> Array.tryFind (fun value -> value.OperationId = id)
+    /// Finds the operation that carries `id`'s intent among these: `id`'s own, or its replacement after it expired (#1145).
+    let private find (operations: Operation array) id = LibraryOperation.carrying operations id
 
     /// Whether an operation belongs to a moved chain: its own move is recorded, or it chains on an operation whose move
     /// is, directly or through other saves.
@@ -351,9 +349,10 @@ module internal LibraryConflictCopyMove =
 
             let rec chainedOn (operation: Operation) =
                 operation.PredecessorId
-                |> Option.exists (fun id ->
-                    id = moved.OperationId
-                    || (find operations id |> Option.exists chainedOn))
+                |> Option.bind (find operations)
+                |> Option.exists (fun predecessor ->
+                    predecessor.OperationId = moved.OperationId
+                    || chainedOn predecessor)
 
             let chained =
                 operations
@@ -491,8 +490,9 @@ module internal LibraryConflictCopyMove =
             match operation.Work with
             | OperationWork.SavedFile ({ Base = SavedBase.PendingSave (id, _) }, _) ->
                 find operations id
-                |> Option.bind acceptance
-                |> Option.filter (fun receipt -> receipt.Change.OperationId = id)
+                |> Option.bind (fun predecessor ->
+                    acceptance predecessor
+                    |> Option.filter (fun receipt -> receipt.Change.OperationId = predecessor.OperationId))
                 |> Option.map (fun receipt -> receipt.Change.Item)
             | _ -> None
 

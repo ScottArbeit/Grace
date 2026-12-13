@@ -205,7 +205,7 @@ type StartupPermissionWrapperManifestTests() =
                 |> List.map (fun wrapper -> startupWrapperSecurity[wrapper])
             )
 
-    /// Verifies the manifest records what Startup.Server.fs enforces for every route in its endpoints table.
+    /// Verifies the manifest records the Startup wrappers and any additional checks in the handler.
     [<Test>]
     member _.ManifestAgreesWithStartupPermissionWrappers() =
         let startupRoutes = parseStartupRouteHandlers ()
@@ -226,11 +226,21 @@ type StartupPermissionWrapperManifestTests() =
             startupRoutes
             |> List.filter (fun (method_, path, _) -> not (checkedOutside.Contains(method_, path)))
             |> List.choose (fun (method_, path, handlerText) ->
-                let enforced = startupSecurityFor handlerText
+                let wrapped = startupSecurityFor handlerText
+
+                // DirectoryVersion.canStage checks Branch and path permissions after the RepositoryRead wrapper.
+                let enforced =
+                    match method_, path with
+                    | "POST", "/directory/create"
+                    | "POST", "/directory/saveDirectoryVersions" ->
+                        AllOf [ wrapped
+                                Authorized(Operation.BranchWrite, ResourceKind.Branch)
+                                Authorized(Operation.PathWrite, ResourceKind.Path) ]
+                    | _ -> wrapped
 
                 match manifestSecurity (method_, path) with
                 | Some recorded when recorded = enforced -> None
-                | Some recorded -> Some $"{method_} {path}: Startup.Server.fs enforces {enforced}, manifest records {recorded}."
+                | Some recorded -> Some $"{method_} {path}: expected {enforced} from the wrappers and handler, manifest records {recorded}."
                 | None -> Some $"{method_} {path}: Startup.Server.fs registers it, the manifest does not.")
 
         if not disagreements.IsEmpty then

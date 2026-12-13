@@ -433,8 +433,20 @@ type EndpointAuthorizationManifestTests() =
                 "OrganizationWrite"
             ]
             "POST", "/branch/create", [ "RepositoryAdmin"; "RepositoryWrite" ]
-            "POST", "/directory/create", [ "RepositoryAdmin"; "RepositoryWrite" ]
-            "POST", "/directory/saveDirectoryVersions", [ "RepositoryAdmin"; "RepositoryWrite" ]
+            "POST",
+            "/directory/create",
+            [
+                "RepositoryRead"
+                "BranchWrite"
+                "PathWrite"
+            ]
+            "POST",
+            "/directory/saveDirectoryVersions",
+            [
+                "RepositoryRead"
+                "BranchWrite"
+                "PathWrite"
+            ]
         ]
         |> List.iter (fun (method_, path, expectedOperationNames) -> assertRouteUsesCanonicalOperationNames method_ path expectedOperationNames)
 
@@ -447,6 +459,7 @@ type EndpointAuthorizationManifestTests() =
             "POST", "/branch/commit"
             "POST", "/branch/createExternal"
             "POST", "/branch/promote"
+            "POST", "/branch/rebase"
             "POST", "/branch/save"
             "POST", "/branch/tag"
         ]
@@ -459,8 +472,6 @@ type EndpointAuthorizationManifestTests() =
     member _.RepositoryContainedCreationRoutesRequireRepositoryWriteOrAdminOperations() =
         [
             "POST", "/artifact/create"
-            "POST", "/directory/create"
-            "POST", "/directory/saveDirectoryVersions"
             "POST", "/promotion-set/create"
             "POST", "/reminder/create"
             "POST", "/validation-set/create"

@@ -155,7 +155,7 @@ type SignInOnlyRouteListTests() =
             |> List.map (fun name -> route "POST" $"{prefix}/{name}" Authenticated knownGap)
 
         List.concat [
-                      // #1242: eleven Branch commands.
+                      // Issue #1242 covers the remaining ten Branch commands.
                       gaps
                           "/branch"
                           [
@@ -169,7 +169,6 @@ type SignInOnlyRouteListTests() =
                               "enableTag"
                               "setPromotionMode"
                               "updateParentBranch"
-                              "rebase"
                           ]
                       // #1243: four diff routes and the batch reference lookup.
                       gaps

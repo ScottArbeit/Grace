@@ -614,9 +614,9 @@ module LibraryAdmissionHttpTests =
         }
 
     /// Posts directory versions to save and returns the status and body, so a test can read a rejection.
-    let private trySaveDirectoryVersions repository (directoryVersions: Grace.Types.Common.DirectoryVersion list) =
+    let private trySaveDirectoryVersions repository branchId (directoryVersions: Grace.Types.Common.DirectoryVersion list) =
         task {
-            let parameters = Parameters.DirectoryVersion.SaveDirectoryVersionsParameters()
+            let parameters = Parameters.DirectoryVersion.SaveDirectoryVersionsParameters(BranchId = branchId)
             scope repository parameters
             parameters.CorrelationId <- generateCorrelationId ()
 
@@ -645,7 +645,7 @@ module LibraryAdmissionHttpTests =
             do! BranchServerTestHelpers.saveDirectoryVersionsAsync repository [ docs; shared; ownedRoot ]
             let! _ = addLibrary repository "Shared"
 
-            let! savedStatus, savedBody = trySaveDirectoryVersions repository [ directory "Shared/notes" [] ]
+            let! savedStatus, savedBody = trySaveDirectoryVersions repository branchId [ directory "Shared/notes" [] ]
             Assert.That(savedStatus, Is.EqualTo HttpStatusCode.BadRequest, savedBody)
             Assert.That((deserialize<GraceError> savedBody).Error, Does.Contain "Path 'Shared/notes' belongs to the current Library policy and cannot be saved")
 
@@ -672,7 +672,7 @@ module LibraryAdmissionHttpTests =
         task {
             let repository = Guid.NewGuid().ToString("D")
             let repositoryId = Guid.Parse repository
-            let! _ = administeredRepository repository
+            let! branchId = administeredRepository repository
 
             let! control =
                 LibraryActorSnapshots.takeFrom<LibraryControlDocument>
@@ -682,7 +682,7 @@ module LibraryAdmissionHttpTests =
                     (fun control -> control.Catalog.RepositoryId = repositoryId)
                     "Library control"
 
-            let! status, body = trySaveDirectoryVersions repository []
+            let! status, body = trySaveDirectoryVersions repository branchId []
             do! LibraryActorSnapshots.restoreTo HostState.Value "grace-library-control" control
             Assert.That(status, Is.EqualTo HttpStatusCode.OK, body)
         }

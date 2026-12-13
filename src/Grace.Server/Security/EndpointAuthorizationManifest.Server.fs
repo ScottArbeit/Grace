@@ -152,7 +152,11 @@ module EndpointAuthorizationManifest =
                 "/branch/promote"
                 (AnyOf [ Authorized(BranchAdmin, Branch)
                          Authorized(BranchWrite, Branch) ])
-            endpoint "POST" "/branch/rebase" Authenticated
+            endpoint
+                "POST"
+                "/branch/rebase"
+                (AnyOf [ Authorized(BranchAdmin, Branch)
+                         Authorized(BranchWrite, Branch) ])
             endpoint
                 "POST"
                 "/branch/save"
@@ -206,8 +210,9 @@ module EndpointAuthorizationManifest =
             endpoint
                 "POST"
                 "/directory/create"
-                (AnyOf [ Authorized(RepositoryAdmin, Repository)
-                         Authorized(RepositoryWrite, Repository) ])
+                (AllOf [ Authorized(RepositoryRead, Repository)
+                         Authorized(BranchWrite, Branch)
+                         Authorized(PathWrite, Path) ])
             endpoint "POST" "/directory/get" Authenticated
             endpoint "POST" "/directory/getByDirectoryIds" Authenticated
             endpoint "POST" "/directory/getBySha256Hash" Authenticated
@@ -217,8 +222,9 @@ module EndpointAuthorizationManifest =
             endpoint
                 "POST"
                 "/directory/saveDirectoryVersions"
-                (AnyOf [ Authorized(RepositoryAdmin, Repository)
-                         Authorized(RepositoryWrite, Repository) ])
+                (AllOf [ Authorized(RepositoryRead, Repository)
+                         Authorized(BranchWrite, Branch)
+                         Authorized(PathWrite, Path) ])
             endpoint "GET" "/healthz" AllowAnonymous
             endpoint "POST" "/libraries/catalog/get" (Authorized(RepositoryRead, Repository))
             endpoint "POST" "/libraries/list" (Authorized(LibraryRead, Repository))

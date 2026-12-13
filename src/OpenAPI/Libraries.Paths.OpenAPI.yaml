@@ -165,6 +165,7 @@
           $ref: './Responses.OpenAPI.yaml#/400'
         '403': { $ref: './Responses.OpenAPI.yaml#/403' }
         '409': { $ref: './Responses.OpenAPI.yaml#/409' }
+        '410': { $ref: './Responses.OpenAPI.yaml#/PreparedContentExpired410' }
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
   /libraries/content/read:
