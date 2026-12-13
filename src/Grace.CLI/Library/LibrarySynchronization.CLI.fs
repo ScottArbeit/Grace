@@ -1568,7 +1568,15 @@ module internal LibrarySynchronization =
     /// Freezes saved content or an explicit namespace intent; a chained save resolves only from its predecessor's
     /// recorded acceptance (see editBase). Returns the operation as stored after its acceptance, or, for a save that
     /// expired, as stored after its replacement.
-    let private submitLocal (configuration: GraceConfiguration) correlationId (operation: PendingOperation) =
+    let internal submitLocalWith
+        (checkCatalog: GraceConfiguration -> string -> RepositoryState -> System.Threading.Tasks.Task<unit>)
+        (prepare: PrepareLibraryContentParameters -> System.Threading.Tasks.Task<Result<GraceReturnValue<LibraryContentPreparationDto>, GraceError>>)
+        (submit: SubmitLibraryChangeParameters -> System.Threading.Tasks.Task<Result<GraceReturnValue<LibraryOperationReceiptDto>, GraceError>>)
+        transport
+        (configuration: GraceConfiguration)
+        correlationId
+        (operation: PendingOperation)
+        =
         task {
             let retry = operation.RequestJson.IsSome
             let mutable operation = operation
@@ -1597,17 +1605,11 @@ module internal LibrarySynchronization =
                     parameters.Blake3Hash <- content.Blake3Hash
                     parameters.Sha256Hash <- content.Sha256Hash
                     parameters.Size <- content.Size
-                    let! result = Libraries.PrepareContent parameters
+                    let! result = prepare parameters
 
                     match result with
-                    // #1145: the upload finished, and its window passed or cleanup deleted it, before this copy recorded
-                    // the upload. Nothing is left to upload, so the frozen request goes in as it is, and Grace answers it
-                    // with its permanent preparedContentExpired receipt, which replaces the save (recordReceipt).
-                    | Error error when
-                        operation.RequestJson.IsSome
-                        && preparedContentExpired error
-                        ->
-                        uploadExpired <- true
+                    // Only Submit's permanent expiry receipt authorizes replacing this Save.
+                    | Error error when preparedContentExpired error -> uploadExpired <- true
                     | _ -> prepared <- Some(value result)
 
                 let! request =
@@ -1615,14 +1617,16 @@ module internal LibrarySynchronization =
                         match operation.RequestJson with
                         | Some json -> return deserialize<SubmitLibraryChangeParameters> json
                         | None ->
-                            let request =
-                                changeRequest
-                                    configuration
-                                    correlationId
-                                    operation
-                                    prior
-                                    (prepared
-                                     |> Option.map (fun value -> value.UploadSessionId))
+                            // Prepare may have committed Start but lost its reply before we froze the request.
+                            // Recover the session Grace bound to this operation without starting another upload.
+                            let sessionId =
+                                if uploadExpired then
+                                    Some(LibraryIdentity.deterministicGuid configuration.RepositoryId operation.OperationId "upload-session")
+                                else
+                                    prepared
+                                    |> Option.map (fun value -> value.UploadSessionId)
+
+                            let request = changeRequest configuration correlationId operation prior sessionId
 
                             let updated = LibraryOperation.freezeRequest (serialize request) operation
                             updateOperation configuration.GraceStatusFile configuration.RepositoryId operation updated
@@ -1647,7 +1651,7 @@ module internal LibrarySynchronization =
 
                     do!
                         LibraryManifestUpload.uploadPrepared
-                            ManifestUpload.serverClient
+                            transport
                             retry
                             configuration
                             operation.OperationId
@@ -1662,7 +1666,7 @@ module internal LibrarySynchronization =
                 | None -> ()
 
                 do! checkCatalog configuration correlationId (state configuration)
-                let! result = Libraries.SubmitChange request
+                let! result = submit request
                 let receipt = value result
 
                 let expectedHash =
@@ -1684,6 +1688,9 @@ module internal LibrarySynchronization =
             else
                 return operation
         }
+
+    /// Submits a local operation through the Library and manifest endpoints.
+    let private submitLocal = submitLocalWith checkCatalog Libraries.PrepareContent Libraries.SubmitChange ManifestUpload.serverClient
 
     /// Submits, in capture order, each unsubmitted local operation whose edit base is ready, and returns whether it
     /// submitted any. Readiness is decided from the operations already read plus each acceptance a submit in this pass
