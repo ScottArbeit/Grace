@@ -170,6 +170,7 @@ module UploadSession =
             | None -> true
             | Some cleanupOperationId when
                 session.LifecycleState = UploadSessionLifecycleState.RetentionPending
+                && session.CleanupReminderScheduledAt.IsNone
                 && cleanupOperationId = expectedCleanupOperationId
                 ->
                 true
@@ -396,6 +397,12 @@ module UploadSession =
     let private findBlockIntents (session: UploadSessionDto) contentBlockAddress =
         session.BlockUploadIntents
         |> Array.filter (fun intent -> intent.ContentBlockAddress = contentBlockAddress)
+
+    /// Index intents by address, including an unconfirmed intent later satisfied by a reuse claim.
+    let private uploadIntentAddresses (session: UploadSessionDto) =
+        session.BlockUploadIntents
+        |> Seq.map (fun intent -> intent.ContentBlockAddress)
+        |> HashSet<ContentBlockAddress>
 
     /// Coordinates content block error logic for the UploadSession actor.
     let private contentBlockError error = $"ContentBlock payload is invalid: {error}."
@@ -895,7 +902,11 @@ module UploadSession =
                                     ContentBlockMetadataCommand.MergePhysicalRanges
                                         {
                                             OperationId =
-                                                $"{finalizeOperationId}:repository:{session.RepositoryId:N}:upload-session:{session.UploadSessionId:N}:content-block-metadata:{firstClaimedRange.ContentBlockAddress}"
+                                                ContentBlockMetadata.completionMergeOperationId
+                                                    finalizeOperationId
+                                                    session.RepositoryId
+                                                    session.UploadSessionId
+                                                    firstClaimedRange.ContentBlockAddress
                                             StoragePoolId = storagePoolId
                                             ContentBlockAddress = firstClaimedRange.ContentBlockAddress
                                             BlockFormatVersion = authoritativeMetadata.BlockFormatVersion
@@ -922,7 +933,11 @@ module UploadSession =
                     ContentBlockMetadataCommand.MergePhysicalRanges
                         {
                             OperationId =
-                                $"{finalizeOperationId}:repository:{session.RepositoryId:N}:upload-session:{session.UploadSessionId:N}:content-block-metadata:{confirmedBlock.ContentBlockAddress}"
+                                ContentBlockMetadata.completionMergeOperationId
+                                    finalizeOperationId
+                                    session.RepositoryId
+                                    session.UploadSessionId
+                                    confirmedBlock.ContentBlockAddress
                             StoragePoolId = storagePoolId
                             ContentBlockAddress = confirmedBlock.ContentBlockAddress
                             BlockFormatVersion = 1s
@@ -1079,7 +1094,11 @@ module UploadSession =
                                 ContentBlockMetadataCommand.MergePhysicalRanges
                                     {
                                         OperationId =
-                                            $"{finalizeOperationId}:repository:{session.RepositoryId:N}:upload-session:{session.UploadSessionId:N}:content-block-metadata:{firstClaimedRange.ContentBlockAddress}"
+                                            ContentBlockMetadata.completionMergeOperationId
+                                                finalizeOperationId
+                                                session.RepositoryId
+                                                session.UploadSessionId
+                                                firstClaimedRange.ContentBlockAddress
                                         StoragePoolId = storagePoolId
                                         ContentBlockAddress = firstClaimedRange.ContentBlockAddress
                                         BlockFormatVersion = authoritativeMetadata.BlockFormatVersion
@@ -1365,6 +1384,13 @@ module UploadSession =
         elif
             match command with
             | UploadSessionCommand.ConfirmBlockUploaded _ -> hasAppliedBlockUploadConfirmedOperationId events operationId
+            | UploadSessionCommand.DeletePhysicalState _ ->
+                // An earlier upload intent can have the ID derived for cleanup. Only a recorded deletion permits replay.
+                events
+                |> Seq.exists (fun recorded ->
+                    match recorded.Event with
+                    | UploadSessionEventType.PhysicalStateDeleted id -> id = operationId
+                    | _ -> false)
             | _ -> hasAppliedOperationId events operationId
         then
             okDecision session operationId [] true "Upload session command replayed."
@@ -1517,20 +1543,21 @@ module UploadSession =
         { decision with Events = events; Session = applyEvents events session }
 
     /// How long an open upload session may go without genuine progress before it may expire (#1276).
-    let internal inactivityWindow = Duration.FromHours 1.0
+    let internal inactivityWindow = UploadSessionInactivityWindow
 
     /// When an upload session's inactivity window closes: one hour after the latest genuine progress its recorded
     /// events show. Genuine progress is the Start, the first confirmation of each ContentBlock address, a claim that
     /// adds a reuse range not claimed before, and the first Finalized. Confirming an already-confirmed address again,
     /// under any operation ID, is not progress. None when no Start is recorded. It reads no clock and does no I/O.
-    let internal inactivityDeadline (events: seq<UploadSessionEvent>) =
+    type private InactivityProgress() =
         let confirmedAddresses = HashSet<ContentBlockAddress>(StringComparer.Ordinal)
         let claimedRangeKeys = HashSet<string>(StringComparer.Ordinal)
         let mutable started = false
         let mutable finalized = false
         let mutable latestProgress: Instant option = None
 
-        for uploadSessionEvent in events do
+        /// Apply a committed event once, including when rebuilding after a restart.
+        member _.Record(uploadSessionEvent: UploadSessionEvent) =
             let isProgress =
                 match uploadSessionEvent.Event with
                 | UploadSessionEventType.Started _ when not started ->
@@ -1556,11 +1583,19 @@ module UploadSession =
                 | Some latest when latest >= progressAt -> ()
                 | _ -> latestProgress <- Some progressAt
 
-        if started then
-            latestProgress
-            |> Option.map (fun latest -> latest.Plus(inactivityWindow))
-        else
-            None
+        /// Activation time, retries and outage duration never enter this calculation.
+        member _.Deadline =
+            if started then
+                latestProgress
+                |> Option.map (fun latest -> latest.Plus(inactivityWindow))
+            else
+                None
+
+    /// Reconstruct the same deadline from the event document without an actor or a clock.
+    let internal inactivityDeadline (events: seq<UploadSessionEvent>) =
+        let progress = InactivityProgress()
+        Seq.iter progress.Record events
+        progress.Deadline
 
     /// Whether an upload session may expire for inactivity at `now`: only a started session that is still open, at or
     /// after `effectiveDeadline`. A session that never started, or that already finalized, expired, was abandoned, or
@@ -1575,37 +1610,26 @@ module UploadSession =
           Some deadline -> now >= deadline
         | _ -> false
 
-    /// Where one accepted decision moves the session's single cleanup Reminder (#1276): the Reminder's derived id
-    /// (`cleanupReminderId`, from the session's Start) and its new inactivity deadline when `decidedEvents` record
-    /// genuine progress, so the caller makes exactly one Reminder write, to that id at that instant; or None, so it makes
-    /// none. A replay or a read decides no events and never moves it; neither do a repeated confirmation, discovery, an
-    /// upload intent, Abandon or Expire. Progress stamped no later than earlier progress leaves the deadline, so it moves
-    /// nothing. It reads no clock and does no I/O.
-    let internal inactivityReminderMove (recordedEvents: seq<UploadSessionEvent>) (decidedEvents: UploadSessionEvent list) =
-        let events = Seq.append recordedEvents decidedEvents
-
-        match inactivityDeadline recordedEvents, inactivityDeadline events with
-        | before, Some after when before <> Some after ->
-            events
-            |> Seq.tryPick (fun uploadSessionEvent ->
-                match uploadSessionEvent.Event with
-                | UploadSessionEventType.Started start -> Some(cleanupReminderId start.RepositoryId start.UploadSessionId, after)
-                | _ -> None)
-        | _ -> None
-
     /// Implements the Orleans grain for session actor.
-    type UploadSessionActor([<PersistentState(StateName.UploadSession, Constants.GraceActorStorage)>] state: IPersistentState<List<UploadSessionEvent>>) =
+    type UploadSessionActor internal (state: IPersistentState<List<UploadSessionEvent>>, clock: IClock) =
         inherit Grain()
 
         let log = loggerFactory.CreateLogger("UploadSession.Actor")
         let mutable uploadSessionDto = UploadSessionDto.Default
         let mutable needsReload = false
+        let mutable progress = InactivityProgress()
 
         /// Rebuild the snapshot from the events loaded with the current storage version.
         let rebuildSnapshot () =
+            progress <- InactivityProgress()
+
             uploadSessionDto <-
                 state.State
-                |> Seq.fold (fun dto event -> UploadSessionDto.UpdateDto event dto) UploadSessionDto.Default
+                |> Seq.fold
+                    (fun dto event ->
+                        progress.Record event
+                        UploadSessionDto.UpdateDto event dto)
+                    UploadSessionDto.Default
 
             needsReload <- false
 
@@ -1616,6 +1640,10 @@ module UploadSession =
                     do! state.ReadStateAsync()
                     rebuildSnapshot ()
             }
+
+        /// Orleans activates the session with the silo clock. Request timestamps do not determine expiry.
+        new([<PersistentState(StateName.UploadSession, Constants.GraceActorStorage)>] state: IPersistentState<List<UploadSessionEvent>>) =
+            UploadSessionActor(state, SystemClock.Instance)
 
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
@@ -1641,8 +1669,188 @@ module UploadSession =
 
                 do! state.WriteStateAsync()
 
+                List.iter progress.Record events
                 uploadSessionDto <- applyEvents events uploadSessionDto
                 needsReload <- false
+            }
+
+        /// Replace the one session-scoped wakeup, including the transition to terminal retention.
+        member private this.ScheduleCleanup(session: UploadSessionDto, operationId, due, correlationId) =
+            let cleanup = createCleanupReminderState session.UploadSessionId session.RepositoryId operationId correlationId
+
+            ReminderDto.CreateWithId
+                (cleanupReminderId session.RepositoryId session.UploadSessionId)
+                actorName
+                this.IdentityString
+                session.OwnerId
+                session.OrganizationId
+                session.RepositoryId
+                ReminderTypes.PhysicalDeletion
+                due
+                (ReminderState.UploadSessionPhysicalDeletion cleanup)
+                correlationId
+            |> createReminder
+
+        /// Keep the inactivity wakeup until abandonment or expiry and all hold releases have committed.
+        /// A lost reply resumes at the original terminal timestamp, even if retention was already scheduled.
+        member private this.CloseSession(terminal: UploadSessionEvent, recorded: bool) =
+            task {
+                let session = uploadSessionDto
+                let metadata = terminal.Metadata
+                let operationId = eventOperationId terminal
+                let due = metadata.Timestamp.Plus(DefaultPhysicalDeletionReminderDuration)
+
+                let id = cleanupReminderId session.RepositoryId session.UploadSessionId
+
+                let! pending =
+                    (Reminder.CreateActorProxy id metadata.CorrelationId)
+                        .Get metadata.CorrelationId
+
+                let retentionScheduled = recorded && pending.ReminderTime = due
+
+                // Abandon can arrive before the last hour of inactivity has elapsed. Repair a missing
+                // or late wakeup from stored progress without moving an earlier delivery forward.
+                let wakeup =
+                    match terminal.Event with
+                    | UploadSessionEventType.Abandoned _ -> defaultArg progress.Deadline metadata.Timestamp
+                    | _ -> metadata.Timestamp
+
+                if not retentionScheduled
+                   && (pending.ReminderId = ReminderId.Empty
+                       || pending.ReminderTime > wakeup) then
+                    do! this.ScheduleCleanup(session, operationId, wakeup, metadata.CorrelationId)
+
+                if not recorded then do! this.ApplyEvents [ terminal ]
+
+                for intent in
+                    session.BlockUploadIntents
+                    |> Array.distinctBy (fun intent -> intent.ContentBlockAddress) do
+                    let key = ContentBlockMetadataActorKey.Create session.StoragePoolId intent.ContentBlockAddress
+                    let block = orleansClient.CreateActorProxyWithCorrelationId<IContentBlockMetadataActor>(key, metadata.CorrelationId)
+
+                    match! block.ReleaseUploadHold session.RepositoryId session.UploadSessionId metadata with
+                    | Error error -> invalidOp error.Error
+                    | Ok () -> ()
+
+                if not retentionScheduled then
+                    do! this.ScheduleCleanup(session, operationId, due, metadata.CorrelationId)
+
+                do! this.ApplyEvents(cleanupEvents session operationId metadata)
+            }
+
+        /// Resume the terminal event before accepting another command or delivery.
+        member private this.FinishClosure() =
+            if uploadSessionDto.LifecycleState = UploadSessionLifecycleState.Expired
+               || uploadSessionDto.LifecycleState = UploadSessionLifecycleState.Abandoned then
+                this.CloseSession(state.State[state.State.Count - 1], true)
+            else
+                Task.FromResult()
+
+        /// The persisted progress alone sets the deadline. Return true only when this turn replaced the
+        /// inactivity Reminder. The expiry operation has its own id, so a refused command cannot replay as a success.
+        member private this.CheckExpiry(now, correlationId) =
+            task {
+                let due = isDueForInactivityExpiry uploadSessionDto progress.Deadline now
+
+                if due then
+                    let metadata =
+                        { Timestamp = now; CorrelationId = correlationId; Principal = "system"; ClientType = None; Properties = Dictionary<string, string>() }
+
+                    let expire = UploadSessionCommand.Expire(Guid.NewGuid().ToString("N"))
+
+                    match decideCommand state.State uploadSessionDto expire metadata with
+                    | Ok decision -> do! this.CloseSession(decision.Events.Head, false)
+                    | Error error -> invalidOp error.Error
+
+                else
+                    do! this.FinishClosure()
+
+                return due
+            }
+
+        /// Validate before acquiring a hold. A caller with no final placement needs conditional creation
+        /// under that hold. A caller that has already materialized the block supplies its existing placement.
+        member private this.ConfirmUpload(confirmation: ConfirmBlockUploaded, metadata: EventMetadata) =
+            task {
+                let session = uploadSessionDto
+                let address = confirmation.ContentBlockAddress
+                let create = confirmation.StoragePlacement = ContentBlockStoragePlacement.Empty
+
+                let prepared =
+                    if create then
+                        resolveUploadSessionStoragePoolRoute session.RepositoryId session.StoragePoolId metadata.CorrelationId
+                        |> Result.map (fun route ->
+                            let placement = StoragePoolRouting.storagePlacementForObjectKey route.Shard (StorageKeys.contentBlockObjectKey address) None
+                            { confirmation with StoragePlacement = placement })
+                    else
+                        Ok confirmation
+
+                match prepared with
+                | Error error -> return Error error
+                | Ok upload ->
+                    match decideCommand state.State session (UploadSessionCommand.ConfirmBlockUploaded upload) metadata with
+                    | Ok decision when not decision.WasIdempotentReplay ->
+                        let key = ContentBlockMetadataActorKey.Create session.StoragePoolId address
+                        let block = orleansClient.CreateActorProxyWithCorrelationId<IContentBlockMetadataActor>(key, metadata.CorrelationId)
+
+                        match! block.AcquireUploadHold session.RepositoryId session.UploadSessionId metadata with
+                        | Error error -> return Error error
+                        | Ok () ->
+                            let checkExpiry () = this.CheckExpiry(clock.GetCurrentInstant(), metadata.CorrelationId)
+
+                            let! result =
+                                if create then
+                                    materializeValidatedContentBlock upload checkExpiry metadata.CorrelationId
+                                else
+                                    Task.FromResult(Ok upload.StoragePlacement)
+
+                            let verifiedAt = clock.GetCurrentInstant()
+                            let! closed = this.CheckExpiry(verifiedAt, metadata.CorrelationId)
+
+                            if closed then
+                                return Error(graceError metadata.CorrelationId "UploadSession expired before block confirmation completed.")
+                            else
+                                match result, decision.Events with
+                                | Error error, _ -> return Error error
+                                | Ok placement, [ { Event = UploadSessionEventType.BlockUploadConfirmed (id, confirmed) } ] ->
+                                    let verified = { confirmed with StoragePlacement = placement; ConfirmedAt = verifiedAt }
+
+                                    let recorded =
+                                        {
+                                            Event = UploadSessionEventType.BlockUploadConfirmed(id, verified)
+                                            Metadata = { metadata with Timestamp = verifiedAt }
+                                        }
+
+                                    return okDecision session id [ recorded ] false decision.Message
+                                | _ -> return invalidOp "Confirmation requires one BlockUploadConfirmed event."
+                    | result -> return result
+            }
+
+        /// A previously due delivery can reach this turn after expiry replaced its Reminder. Honor retention
+        /// and keep the same staging-delete prerequisite for direct and delivered expiry cleanup.
+        member private this.PrepareDeletion(now, metadata: EventMetadata, delivered) =
+            let correlationId = metadata.CorrelationId
+
+            task {
+                let expired =
+                    uploadSessionDto.LifecycleState = UploadSessionLifecycleState.RetentionPending
+                    && state.State.Exists (fun recorded ->
+                        match recorded.Event with
+                        | UploadSessionEventType.Expired _ -> true
+                        | _ -> false)
+
+                do! this.RetireFinalizedHolds metadata
+
+                if expired
+                   && (uploadSessionDto.CleanupReminderScheduledAt
+                       |> Option.exists (fun due -> now < due)) then
+                    return Error(graceError correlationId "UploadSession expiry cleanup is not due yet.")
+                elif delivered || expired then
+                    match! deleteUploadSessionStagingPayloads uploadSessionDto correlationId with
+                    | Error error -> return Error error
+                    | Ok _ -> return Ok()
+                else
+                    return Ok()
             }
 
         /// Coordinates compact physical state events logic for the UploadSession actor.
@@ -1802,8 +2010,11 @@ module UploadSession =
                 | None -> return Ok()
             }
 
-        /// Coordinates merge prevalidated content block metadata logic for the UploadSession actor.
+        /// Retire only this session's upload intents with the corresponding merge. A reuse-only address
+        /// has no hold to retire. A retry after a concurrent metadata change must use the same operation.
         member private this.MergePrevalidatedContentBlockMetadata
+            (finalizeOperationId: UploadSessionOperationId)
+            (intents: HashSet<ContentBlockAddress>)
             (prevalidatedMerges: (IContentBlockMetadataActor * MergeContentBlockPhysicalRanges) array)
             (metadata: EventMetadata)
             =
@@ -1814,9 +2025,21 @@ module UploadSession =
 
                 while metadataIndex < prevalidatedMerges.Length
                       && metadataError.IsNone do
-                    /// Coordinates metadata actor logic for the UploadSession actor.
                     let metadataActor, merge = prevalidatedMerges[metadataIndex]
-                    let! metadataResult = metadataActor.MergePhysicalRanges merge metadata
+
+                    /// Keep the range contribution and hold retirement in one block state write.
+                    let applyMerge (merge: MergeContentBlockPhysicalRanges) =
+                        if intents.Contains merge.ContentBlockAddress then
+                            metadataActor.MergeAndReleaseUploadHold
+                                merge
+                                uploadSessionDto.RepositoryId
+                                uploadSessionDto.UploadSessionId
+                                finalizeOperationId
+                                metadata
+                        else
+                            metadataActor.MergePhysicalRanges merge metadata
+
+                    let! metadataResult = applyMerge merge
 
                     match metadataResult with
                     | Ok returnValue -> mergedMetadata.Add(returnValue.ReturnValue.Metadata)
@@ -1834,7 +2057,7 @@ module UploadSession =
                                     |> rebaseUploadedMergeOnCurrentMetadata currentMetadata
                                     |> withFinalizeMergePrecondition
 
-                                let! retryResult = metadataActor.MergePhysicalRanges rebasedMerge metadata
+                                let! retryResult = applyMerge rebasedMerge
 
                                 match retryResult with
                                 | Ok returnValue -> mergedMetadata.Add(returnValue.ReturnValue.Metadata)
@@ -1850,6 +2073,117 @@ module UploadSession =
                 | None -> return Ok(mergedMetadata.ToArray())
             }
 
+        /// Recover upload holds from a reactivated session before its intents and confirmations are compacted.
+        /// A replay can prove a merge or repair one interrupted after the session committed.
+        member internal this.RecoverFinalizedUploadHolds(metadata: EventMetadata, ?merged: ContentBlockMetadata array) =
+            task {
+                let session = uploadSessionDto
+                // LastOperationId can already name the cleanup reminder. Only Finalized identifies the original merge.
+                let completion =
+                    state.State
+                    |> Seq.tryPick (fun recorded ->
+                        match recorded.Event with
+                        | UploadSessionEventType.Finalized (operationId, manifest) -> Some(operationId, manifest)
+                        | _ -> None)
+
+                match completion, session.FinalizedManifest with
+                | Some (operationId, manifest), Some retained when retained.ManifestAddress = manifest.ManifestAddress ->
+                    let addresses = manifestBlockAddresses manifest
+
+                    let intents = uploadIntentAddresses session
+
+                    // Only results acknowledged in this turn prove retirement without another grain call.
+                    // On reactivation every intent must be checked against durable block state.
+                    for block in defaultArg merged Array.empty do
+                        intents.Remove block.ContentBlockAddress |> ignore
+
+                    let included, excluded =
+                        intents
+                        |> Seq.toArray
+                        |> Array.partition addresses.Contains
+
+                    /// Route each release back to the block in the session's recorded storage pool.
+                    let block address =
+                        let key = ContentBlockMetadataActorKey.Create session.StoragePoolId address
+                        orleansClient.CreateActorProxyWithCorrelationId<IContentBlockMetadataActor>(key, metadata.CorrelationId)
+
+                    // A failed manifest merge must not strand an unrelated upload.
+                    let mutable result = Ok()
+
+                    for address in excluded do
+                        if Result.isOk result then
+                            let! released = (block address).ReleaseUploadHold session.RepositoryId session.UploadSessionId metadata
+                            result <- released
+
+                    let uploads =
+                        lazy
+                            (createContentBlockMetadataMergeCommandsForFinalizedUploads session.StoragePoolId operationId session manifest
+                             |> Array.choose (function
+                                 | ContentBlockMetadataCommand.MergePhysicalRanges merge -> Some(merge.ContentBlockAddress, merge)
+                                 | _ -> None)
+                             |> dict)
+
+                    for address in included do
+                        if Result.isOk result then
+                            let actor = block address
+                            // A lost reply can leave both events committed. Check before reconstructing a merge.
+                            let! released = actor.ReleaseCompletedUploadHold session.RepositoryId session.UploadSessionId operationId metadata
+
+                            match released with
+                            | Ok () -> ()
+                            | Error missing ->
+                                let! current = actor.Get metadata.CorrelationId
+
+                                // An intent need not have been confirmed. Rebuild a claimed contribution only
+                                // from the retained claim and current authoritative evidence, as on finalize.
+                                let repair =
+                                    match uploads.Value.TryGetValue address, current with
+                                    | (true, merge), _ -> Ok(rebaseUploadedMergeOnCurrentMetadata current merge)
+                                    | (false, _), Some evidence when evidence.ContentBlockAddress = address ->
+                                        match
+                                            createRevalidatedClaimedMetadataMergeCommand
+                                                metadata.CorrelationId
+                                                session.StoragePoolId
+                                                operationId
+                                                session
+                                                manifest
+                                                [| evidence |]
+                                                evidence
+                                            with
+                                        | Ok (Some (ContentBlockMetadataCommand.MergePhysicalRanges merge)) -> Ok merge
+                                        | Error error -> Error error
+                                        | _ -> Error missing
+                                    | _ -> Error missing
+
+                                match repair with
+                                | Error error -> result <- Error error
+                                | Ok merge ->
+                                    let! merged =
+                                        this.MergePrevalidatedContentBlockMetadata
+                                            operationId
+                                            intents
+                                            [|
+                                                actor, withFinalizeMergePrecondition merge
+                                            |]
+                                            metadata
+
+                                    result <- merged |> Result.map ignore
+
+                    return result
+                | _ -> return Error(graceError metadata.CorrelationId "Upload hold recovery requires the retained finalized manifest.")
+            }
+
+        /// Keep the retained evidence available until every guarded release has succeeded.
+        member private this.RetireFinalizedHolds(metadata: EventMetadata, ?merged: ContentBlockMetadata array) =
+            task {
+                if uploadSessionDto.FinalizedManifest.IsSome
+                   && uploadSessionDto.LifecycleState
+                      <> UploadSessionLifecycleState.StateDeleted then
+                    match! this.RecoverFinalizedUploadHolds(metadata, ?merged = merged) with
+                    | Ok () -> ()
+                    | Error error -> invalidOp error.Error
+            }
+
         /// Coordinates merge finalized content block metadata logic for the UploadSession actor.
         member private this.MergeFinalizedContentBlockMetadata decision (finalize: FinalizeManifest) (metadata: EventMetadata) =
             task {
@@ -1862,7 +2196,9 @@ module UploadSession =
 
                     match revalidationResult with
                     | Error error -> return Error error
-                    | Ok () -> return! this.MergePrevalidatedContentBlockMetadata prevalidatedMerges metadata
+                    | Ok () ->
+                        return!
+                            this.MergePrevalidatedContentBlockMetadata finalize.OperationId (uploadIntentAddresses decision.Session) prevalidatedMerges metadata
             }
 
         /// Loads load authoritative finalized manifest metadata data required by the UploadSession actor workflow.
@@ -1914,49 +2250,66 @@ module UploadSession =
                     return Ok(Array.empty)
             }
 
-        /// Adds register finalized manifest in dedupe data to the UploadSession actor workflow or state.
-        member private this.RegisterFinalizedManifestInDedupe
-            decision
-            (finalize: FinalizeManifest)
-            (mergedMetadata: ContentBlockMetadata array)
-            (metadata: EventMetadata)
-            =
+        /// Writes the manifest record that Save and downloads read, then hints each finalized block to the dedupe index.
+        /// The record write is awaited; the hints are one-way, so block-window and posting upkeep runs after Finalize
+        /// returns. Both repeat safely, so a replay repeats them.
+        member private this.RegisterFinalizedManifestInDedupe decision (finalize: FinalizeManifest) (metadata: EventMetadata) =
             task {
                 if not (isNull (box finalize)) then
-                    let dedupeIndexActor = DedupeIndexActor.CreateActorProxy metadata.CorrelationId
+                    do! DedupeIndexActor.registerFinalizedManifest metadata.CorrelationId decision.Session.StoragePoolId decision.Session finalize.Manifest
 
                     do!
-                        dedupeIndexActor.RegisterFinalizedManifest
-                            {
-                                StoragePoolId = decision.Session.StoragePoolId
-                                Session = decision.Session
-                                Manifest = finalize.Manifest
-                                BlockPayloads = finalize.BlockPayloads
-                            }
+                        DedupeIndexActor.hintFinalizedBlocks
                             metadata.CorrelationId
-                        :> Task
-
-                    let metadataToRefresh = if isNull mergedMetadata then Array.empty else mergedMetadata
-
-                    let mutable metadataIndex = 0
-
-                    while metadataIndex < metadataToRefresh.Length do
-                        do! dedupeIndexActor.WriteAfterAuthoritativeMetadata metadataToRefresh[metadataIndex] metadata.CorrelationId :> Task
-                        metadataIndex <- metadataIndex + 1
+                            decision.Session.StoragePoolId
+                            finalize.Manifest.ManifestAddress
+                            finalize.BlockPayloads
             }
 
-        /// Schedules schedule finalize cleanup reminder work for the UploadSession actor.
+        /// Completion switches directly to retention, with no intermediate inactivity write.
         member private this.ScheduleFinalizeCleanupReminder decision (finalize: FinalizeManifest) (metadata: EventMetadata) =
-            task {
-                let reminderState =
-                    createCleanupReminderState decision.Session.UploadSessionId decision.Session.RepositoryId finalize.OperationId metadata.CorrelationId
+            this.ScheduleCleanup(decision.Session, finalize.OperationId, finalizeCleanupDueAt decision.Session, metadata.CorrelationId)
 
-                do!
-                    this.CreateReminderAt
-                        ReminderTypes.PhysicalDeletion
-                        (finalizeCleanupDueAt decision.Session)
-                        (ReminderState.UploadSessionPhysicalDeletion reminderState)
-                        metadata.CorrelationId
+        /// Progress leaves the original wakeup in place. On early delivery move only that still-current
+        /// Reminder to the persisted deadline. A stale delivery must leave its successor alone.
+        member private this.ResumeScheduling(reminder: ReminderDto, now: Instant) =
+            task {
+                let session = uploadSessionDto
+
+                match session.LifecycleState, progress.Deadline with
+                | UploadSessionLifecycleState.NotStarted, _ ->
+                    // Start scheduled a wakeup but its session write never committed.
+                    return true
+                | UploadSessionLifecycleState.Finalized, _ ->
+                    // Finalized committed but scheduling or recording retention was interrupted.
+                    let completion = state.State[state.State.Count - 1]
+                    let operationId = eventOperationId completion
+                    let due = finalizeCleanupDueAt session
+                    let replace = reminder.ReminderTime <> due
+
+                    if replace then
+                        do! this.ScheduleCleanup(session, operationId, due, completion.Metadata.CorrelationId)
+
+                    do! this.ApplyEvents(cleanupEventsDueAt operationId due completion.Metadata)
+                    return replace
+                | UploadSessionLifecycleState.RetentionPending, _ ->
+                    // A queued inactivity delivery cannot consume its replacement during retention.
+                    return
+                        session.CleanupReminderScheduledAt
+                        |> Option.exists (fun due -> now < due && reminder.ReminderTime <> due)
+                | UploadSessionLifecycleState.StateDeleted, _ -> return false
+                | _, Some deadline when
+                    reminder.ReminderTime <= now
+                    && now < deadline
+                    && reminder.ReminderId = cleanupReminderId session.RepositoryId session.UploadSessionId
+                    ->
+                    let! current = getReminderById reminder.ReminderId reminder.CorrelationId
+
+                    if current = Some reminder then
+                        do! createReminder { reminder with ReminderTime = deadline }
+
+                    return true
+                | _ -> return false
             }
 
         /// Validates finalize cleanup reminder before the operation continues.
@@ -2010,20 +2363,43 @@ module UploadSession =
                     | ReminderTypes.PhysicalDeletion, ReminderState.UploadSessionPhysicalDeletion reminderState ->
                         this.correlationId <- reminderState.CorrelationId
 
-                        let metadata = EventMetadata.New reminderState.CorrelationId "system"
-                        let command = UploadSessionCommand.DeletePhysicalState reminderState.OperationId
+                        let now = clock.GetCurrentInstant()
+                        let! replaced = this.CheckExpiry(now, reminderState.CorrelationId)
 
-                        match decideCommand state.State uploadSessionDto command metadata with
-                        | Ok decision ->
-                            match! deleteUploadSessionStagingPayloads uploadSessionDto metadata.CorrelationId with
+                        let! handled = if replaced then Task.FromResult true else this.ResumeScheduling(reminder, now)
+
+                        if handled then
+                            // DeleteIfUnchanged keeps an updated inactivity or retention deadline.
+                            return Ok()
+                        elif now < reminder.ReminderTime then
+                            // The service can select a due id and then fetch its future replacement.
+                            // An error leaves that exact document pending for delivery at its own time.
+                            return Error(graceError reminderState.CorrelationId "UploadSession cleanup is not due yet.")
+                        else
+                            let metadata =
+                                {
+                                    Timestamp = now
+                                    CorrelationId = reminderState.CorrelationId
+                                    Principal = "system"
+                                    ClientType = None
+                                    Properties = Dictionary<string, string>()
+                                }
+
+                            // A captured inactivity delivery may run after the retention deadline.
+                            let operationId = defaultArg uploadSessionDto.CleanupReminderOperationId reminderState.OperationId
+                            let command = UploadSessionCommand.DeletePhysicalState operationId
+
+                            match decideCommand state.State uploadSessionDto command metadata with
+                            | Ok decision ->
+                                match! this.PrepareDeletion(now, metadata, true) with
+                                | Error error -> return Error error
+                                | Ok _ ->
+                                    if not decision.Events.IsEmpty then do! this.ApplyEvents decision.Events
+
+                                    do! this.CompactPhysicalStateEvents()
+                                    this.DeactivateActorOnIdle()
+                                    return Ok()
                             | Error error -> return Error error
-                            | Ok _ ->
-                                if not decision.Events.IsEmpty then do! this.ApplyEvents decision.Events
-
-                                do! this.CompactPhysicalStateEvents()
-                                this.DeactivateActorOnIdle()
-                                return Ok()
-                        | Error error -> return Error error
                     | reminderType, reminderState ->
                         return
                             Error(
@@ -2045,11 +2421,12 @@ module UploadSession =
                         <> UploadSessionId.Empty
                 }
 
-            /// Returns the current UploadSession actor state snapshot.
+            /// Resolve overdue or interrupted expiry before callers use this snapshot to authorize an upload.
             member this.Get correlationId =
                 task {
                     this.correlationId <- correlationId
                     do! ensureLoaded ()
+                    let! _ = this.CheckExpiry(clock.GetCurrentInstant(), correlationId)
                     return uploadSessionDto
                 }
 
@@ -2068,7 +2445,33 @@ module UploadSession =
                     this.correlationId <- metadata.CorrelationId
                     RequestContext.Set(Constants.CurrentCommandProperty, commandName command)
 
-                    match decideCommand state.State uploadSessionDto command metadata with
+                    let now = clock.GetCurrentInstant()
+
+                    match command with
+                    | UploadSessionCommand.Expire _ -> do! this.FinishClosure()
+                    | _ -> do! this.CheckExpiry(now, metadata.CorrelationId) :> Task
+
+                    // The silo stamps progress when it admits the command, even if a queued request has an old clock.
+                    let metadata =
+                        match command with
+                        | UploadSessionCommand.Start _
+                        | UploadSessionCommand.ConfirmBlockUploaded _
+                        | UploadSessionCommand.ClaimReuseRanges _ -> { metadata with Timestamp = now }
+                        | _ -> metadata
+
+                    let! result =
+                        task {
+                            match command with
+                            | UploadSessionCommand.ConfirmBlockUploaded upload -> return! this.ConfirmUpload(upload, metadata)
+                            | _ ->
+                                match decideCommand state.State uploadSessionDto command metadata, command with
+                                | Ok decision, UploadSessionCommand.DeletePhysicalState _ ->
+                                    let! prepared = this.PrepareDeletion(now, metadata, false)
+                                    return prepared |> Result.map (fun () -> decision)
+                                | result, _ -> return result
+                        }
+
+                    match result with
                     | Ok decision ->
                         match command with
                         | UploadSessionCommand.FinalizeManifest finalize ->
@@ -2084,9 +2487,10 @@ module UploadSession =
 
                                     match replayMetadataResult with
                                     | Error error -> return Error error
-                                    | Ok replayMetadata ->
+                                    | Ok merged ->
                                         do! this.EnsureFinalizeCleanupReminder decision finalize metadata
-                                        do! this.RegisterFinalizedManifestInDedupe decision finalize replayMetadata metadata
+                                        do! this.RetireFinalizedHolds(metadata, merged)
+                                        do! this.RegisterFinalizedManifestInDedupe decision finalize metadata
 
                                         let returnValue =
                                             (GraceReturnValue.Create decision metadata.CorrelationId)
@@ -2103,11 +2507,17 @@ module UploadSession =
                                 | Error error -> return Error error
                                 | Ok prevalidatedMerges ->
                                     let! revalidationResult = this.RevalidatePrevalidatedContentBlockMetadata prevalidatedMerges metadata
+                                    // Evidence reads can span the rest of the hour. Use the same instant for
+                                    // the final deadline check and the progress event that would advance it.
+                                    let verifiedAt = clock.GetCurrentInstant()
 
                                     match revalidationResult with
                                     | Error error -> return Error error
+                                    | Ok () when isDueForInactivityExpiry uploadSessionDto progress.Deadline verifiedAt ->
+                                        let! _ = this.CheckExpiry(verifiedAt, metadata.CorrelationId)
+                                        return Error(graceError metadata.CorrelationId "UploadSession expired before manifest verification completed.")
                                     | Ok () ->
-                                        let decision = stampFinalizeAtVerification uploadSessionDto decision (getCurrentInstant ())
+                                        let decision = stampFinalizeAtVerification uploadSessionDto decision verifiedAt
 
                                         /// Coordinates finalization events logic for the UploadSession actor.
                                         let finalizationEvents, retentionEvents = splitFinalizeEvents decision.Events
@@ -2118,13 +2528,18 @@ module UploadSession =
 
                                         if not retentionEvents.IsEmpty then do! this.ApplyEvents retentionEvents
 
-                                        let! metadataMergeResult = this.MergePrevalidatedContentBlockMetadata prevalidatedMerges metadata
+                                        let! metadataMergeResult =
+                                            this.MergePrevalidatedContentBlockMetadata
+                                                finalize.OperationId
+                                                (uploadIntentAddresses decision.Session)
+                                                prevalidatedMerges
+                                                metadata
 
                                         match metadataMergeResult with
                                         | Error error -> return Error error
-                                        | Ok _ ->
-                                            // ContentBlockMetadata.HandleCommand already wrote each merged record to DedupeIndex.
-                                            do! this.RegisterFinalizedManifestInDedupe decision finalize Array.empty metadata
+                                        | Ok merged ->
+                                            do! this.RetireFinalizedHolds(metadata, merged)
+                                            do! this.RegisterFinalizedManifestInDedupe decision finalize metadata
 
                                             let returnValue =
                                                 (GraceReturnValue.Create decision metadata.CorrelationId)
@@ -2135,31 +2550,27 @@ module UploadSession =
 
                                             return Ok returnValue
                         | _ ->
-                            if not decision.Events.IsEmpty then do! this.ApplyEvents decision.Events
+                            if not decision.Events.IsEmpty then
+                                match command with
+                                | UploadSessionCommand.Abandon _
+                                | UploadSessionCommand.Expire _ ->
+                                    // The decision also describes retention. Record that only after the effects succeed.
+                                    do! this.CloseSession(decision.Events.Head, false)
+                                | UploadSessionCommand.Start _ ->
+                                    // Schedule before committing Start. Later progress only advances the session's
+                                    // deadline. An early delivery reads that deadline and reschedules itself.
+                                    do!
+                                        this.ScheduleCleanup(
+                                            decision.Session,
+                                            decision.OperationId,
+                                            metadata.Timestamp.Plus(inactivityWindow),
+                                            metadata.CorrelationId
+                                        )
+
+                                    do! this.ApplyEvents decision.Events
+                                | _ -> do! this.ApplyEvents decision.Events
 
                             match command with
-                            | UploadSessionCommand.Abandon operationId when not decision.WasIdempotentReplay ->
-                                let reminderState =
-                                    createCleanupReminderState decision.Session.UploadSessionId decision.Session.RepositoryId operationId metadata.CorrelationId
-
-                                do!
-                                    (this :> IGraceReminderWithGuidKey)
-                                        .ScheduleReminderAsync
-                                        ReminderTypes.PhysicalDeletion
-                                        DefaultPhysicalDeletionReminderDuration
-                                        (ReminderState.UploadSessionPhysicalDeletion reminderState)
-                                        metadata.CorrelationId
-                            | UploadSessionCommand.Expire operationId when not decision.WasIdempotentReplay ->
-                                let reminderState =
-                                    createCleanupReminderState decision.Session.UploadSessionId decision.Session.RepositoryId operationId metadata.CorrelationId
-
-                                do!
-                                    (this :> IGraceReminderWithGuidKey)
-                                        .ScheduleReminderAsync
-                                        ReminderTypes.PhysicalDeletion
-                                        DefaultPhysicalDeletionReminderDuration
-                                        (ReminderState.UploadSessionPhysicalDeletion reminderState)
-                                        metadata.CorrelationId
                             | UploadSessionCommand.DeletePhysicalState _ ->
                                 do! this.CompactPhysicalStateEvents()
                                 this.DeactivateActorOnIdle()

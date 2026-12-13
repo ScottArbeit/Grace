@@ -12,19 +12,30 @@ open System.Security.Cryptography
 open System.Text
 
 /// Contains dedupe index helpers.
+///
+/// The index is three kinds of small keyed records, each read and written by its own key in its own partition:
+///
+/// - a manifest record, keyed `storagePoolId|repositoryId|manifestAddress`, written before Finalize returns. It is the
+///   authoritative fact that the repository finalized the manifest under each scope it lists, and lists the manifest's
+///   blocks once. Scoped metadata lookup reads it, then the block's ContentBlockMetadata.
+/// - a block-window record, keyed `storagePoolId|contentBlockAddress`, holding the block's chunk addresses and the
+///   discovery windows its current metadata allows.
+/// - a token posting, keyed `storagePoolId|protectedToken`, holding a few references to windows that contain the chunk.
+///
+/// Block-window and posting upkeep runs after Finalize returns and is safe to repeat. Discovery reads postings, then the
+/// block-window records they name, and drops a reference whose window the block-window record no longer has.
 module DedupeIndex =
 
-    /// Represents finalized manifest index source.
-    type FinalizedManifestIndexSource =
-        {
-            StoragePoolId: StoragePoolId
-            Session: UploadSessionDto
-            Manifest: FileManifest
-            BlockPayloads: FinalizeManifestBlockPayload array
-            Metadata: ContentBlockMetadata array
-        }
+    /// The most chunk addresses one block-window record keeps. The SDK writes one chunk per block today; a larger block
+    /// is indexed for discovery over its first chunks only, so the record stays bounded.
+    [<Literal>]
+    let MaxIndexedBlockChunks = 1024
 
-    /// Represents dedupe index record.
+    /// The most window references one token posting keeps. When a posting is full, the oldest reference is dropped.
+    [<Literal>]
+    let MaxPostingReferences = 8
+
+    /// A candidate window ready for discovery ranking: one block's window and its protected chunk tokens.
     type DedupeIndexRecord =
         {
             StoragePoolId: StoragePoolId
@@ -36,40 +47,72 @@ module DedupeIndex =
             ProtectedChunkAddresses: string array
         }
 
-    /// Represents finalized manifest registration.
-    type FinalizedManifestRegistration =
+    /// The authoritative fact that a repository finalized a manifest under each listed scope, and the manifest's blocks.
+    type DedupeManifestRecord =
         {
             StoragePoolId: StoragePoolId
-            Session: UploadSessionDto
-            Manifest: FileManifest
-            BlockPayloads: FinalizeManifestBlockPayload array
-        }
-
-    /// Represents the registered content block contract.
-    type RegisteredContentBlock = { Address: ContentBlockAddress; ChunkAddresses: ChunkAddress array }
-
-    /// Represents runtime finalized manifest registration.
-    type RuntimeFinalizedManifestRegistration =
-        {
-            StoragePoolId: StoragePoolId
-            Session: UploadSessionDto
+            RepositoryId: RepositoryId
+            /// The distinct normalized scopes the manifest was finalized under, in first-finalize order.
+            AuthorizedScopes: RelativePath array
             ManifestAddress: ManifestAddress
-            Blocks: RegisteredContentBlock array
+            /// The manifest's distinct block addresses, in first-use order.
+            ContentBlockAddresses: ContentBlockAddress array
         }
 
-    /// Represents dedupe index state.
-    type DedupeIndexState =
+    /// One discovery window inside a block. `SinceMetadataVersion` is the metadata version at which the window first
+    /// appeared; postings name it, so a window that is retired and later comes back is a new window.
+    type DedupeBlockWindow =
         {
-            Records: DedupeIndexRecord array
-            FinalizedManifests: RuntimeFinalizedManifestRegistration array
-            MetadataRecords: ContentBlockMetadata array
+            OrdinalStart: int
+            OrdinalCount: int
+            SinceMetadataVersion: MetadataVersion
+            /// Whether every token posting for this window has been written.
+            Posted: bool
         }
 
-        /// Represents the normalized empty instance used before persisted state or caller input contributes values.
-        static member Empty = { Records = Array.empty; FinalizedManifests = Array.empty; MetadataRecords = Array.empty }
+    /// A block's chunk addresses and the discovery windows its current metadata allows.
+    type DedupeBlockWindowsState =
+        {
+            StoragePoolId: StoragePoolId
+            ContentBlockAddress: ContentBlockAddress
+            /// A manifest that contains the block, returned with discovery candidates.
+            ManifestAddress: ManifestAddress
+            ChunkAddresses: ChunkAddress array
+            /// The ContentBlockMetadata version the windows were computed from.
+            MetadataVersion: MetadataVersion
+            Windows: DedupeBlockWindow array
+        }
 
-    let private globalGate = obj ()
-    let mutable private globalState = DedupeIndexState.Empty
+        /// The state of a block that no Finalize has indexed yet.
+        static member Empty =
+            {
+                StoragePoolId = String.Empty
+                ContentBlockAddress = String.Empty
+                ManifestAddress = String.Empty
+                ChunkAddresses = Array.empty
+                MetadataVersion = 0L
+                Windows = Array.empty
+            }
+
+    /// A token posting's reference to one block window.
+    type DedupePostingReference =
+        {
+            ContentBlockAddress: ContentBlockAddress
+            OrdinalStart: int
+            OrdinalCount: int
+            /// The window's `SinceMetadataVersion`.
+            MetadataVersion: MetadataVersion
+        }
+
+    /// The window references for one protected chunk token, oldest first.
+    type DedupeTokenPostingState =
+        {
+            References: DedupePostingReference array
+        }
+
+        /// A posting with no references.
+        static member Empty = { References = Array.empty }
+
     let private MinimumIssuedReuseRunLength = 1
 
     /// Builds the bounded, non-authoritative discovery policy returned with dedupe candidate responses.
@@ -101,192 +144,152 @@ module DedupeIndex =
         else
             repositoryDto.StoragePoolId
 
-    /// Hashes a chunk address with the StoragePool id before exposing it in dedupe discovery responses.
-    let private protectChunkAddress (storagePoolId: StoragePoolId) (chunkAddress: ChunkAddress) =
+    /// Hashes a chunk address with the StoragePool id. Discovery responses carry these tokens, never raw chunk addresses,
+    /// and token postings are keyed by them.
+    let protectedChunkToken (storagePoolId: StoragePoolId) (chunkAddress: ChunkAddress) =
         let preimage = $"grace.dedupe-index.v1.protected-window\n{storagePoolId}\n{chunkAddress}"
         let hash = SHA256.HashData(Encoding.UTF8.GetBytes(preimage))
         $"protected-sha256:{Convert.ToHexString(hash).ToLowerInvariant()}"
 
-    /// Builds the unique in-memory key for one dedupe record window and metadata version.
-    let private recordKey (record: DedupeIndexRecord) =
-        $"{record.StoragePoolId}|{record.ManifestAddress}|{record.ContentBlockAddress}|{record.OrdinalStart}|{record.OrdinalCount}|{record.MetadataVersion}"
+    /// Normalizes scope path.
+    let normalizeScopePath (path: RelativePath) =
+        let normalized = (Utilities.normalizeFilePath $"{path}").Trim()
 
-    /// Builds the repository/upload-session key that scopes finalized manifest registrations.
-    let private finalizedSessionScopeKey (session: UploadSessionDto) = $"{session.RepositoryId:N}|{session.UploadSessionId:N}"
-
-    /// Builds the persisted finalized-manifest registration key from pool, session, and manifest address.
-    let private finalizedManifestKey (registration: FinalizedManifestRegistration) =
-        $"{registration.StoragePoolId}|{finalizedSessionScopeKey registration.Session}|{registration.Manifest.ManifestAddress}"
-
-    /// Builds the persisted finalized-manifest registration key from pool, session, and manifest address.
-    let private runtimeFinalizedManifestKey (registration: RuntimeFinalizedManifestRegistration) =
-        $"{registration.StoragePoolId}|{finalizedSessionScopeKey registration.Session}|{registration.ManifestAddress}"
-
-    /// Builds the content-block metadata key from StoragePool id and content block address.
-    let private metadataKey (metadata: ContentBlockMetadata) = $"{metadata.StoragePoolId}|{metadata.ContentBlockAddress}"
-
-    /// Normalizes state.
-    let private normalizeState (state: DedupeIndexState) =
-        if isNull (box state) then
-            DedupeIndexState.Empty
+        if String.IsNullOrWhiteSpace normalized then
+            String.Empty
+        elif normalized = "/" then
+            "/"
         else
-            {
-                Records = if isNull state.Records then Array.empty else state.Records
-                FinalizedManifests =
-                    if isNull state.FinalizedManifests then
-                        Array.empty
-                    else
-                        state.FinalizedManifests
-                MetadataRecords = if isNull state.MetadataRecords then Array.empty else state.MetadataRecords
-            }
+            let withLeadingSlash =
+                if normalized.StartsWith("/", StringComparison.Ordinal) then
+                    normalized
+                else
+                    $"/{normalized}"
 
-    /// Indexes normalized dedupe records by their stable record key for replacement.
-    let private recordsDictionary state =
-        let map = Dictionary<string, DedupeIndexRecord>()
+            withLeadingSlash.TrimEnd('/')
 
-        for record in (normalizeState state).Records do
-            if not (isNull (box record)) then map[recordKey record] <- record
+    /// The key of the manifest record for one repository and manifest.
+    let manifestRecordKey (storagePoolId: StoragePoolId) (repositoryId: RepositoryId) (manifestAddress: ManifestAddress) =
+        $"{storagePoolId}|{repositoryId:N}|{manifestAddress}"
 
-        map
+    /// The key of one block's block-window record.
+    let blockWindowsKey (storagePoolId: StoragePoolId) (contentBlockAddress: ContentBlockAddress) = $"{storagePoolId}|{contentBlockAddress}"
 
-    /// Indexes normalized finalized manifest registrations by their runtime key.
-    let private finalizedManifestDictionary state =
-        let map = Dictionary<string, RuntimeFinalizedManifestRegistration>()
+    /// The key of one protected token's posting.
+    let tokenPostingKey (storagePoolId: StoragePoolId) (protectedToken: string) = $"{storagePoolId}|{protectedToken}"
 
-        for registration in (normalizeState state).FinalizedManifests do
-            if not (isNull (box registration)) then
-                map[runtimeFinalizedManifestKey registration] <- registration
-
-        map
-
-    /// Indexes authoritative content block metadata by StoragePool id and content block address.
-    let private metadataDictionary state =
-        let map = Dictionary<string, ContentBlockMetadata>()
-
-        for metadata in (normalizeState state).MetadataRecords do
-            if
-                not (isNull (box metadata))
-                && not (String.IsNullOrWhiteSpace metadata.ContentBlockAddress)
-            then
-                map[metadataKey metadata] <- metadata
-
-        map
-
-    /// Converts the working dictionaries back into immutable dedupe index state arrays.
-    let private materializeState
-        (records: Dictionary<string, DedupeIndexRecord>)
-        (finalizedManifests: Dictionary<string, RuntimeFinalizedManifestRegistration>)
-        (metadataRecords: Dictionary<string, ContentBlockMetadata>)
-        =
-        {
-            Records = records.Values |> Seq.toArray
-            FinalizedManifests = finalizedManifests.Values |> Seq.toArray
-            MetadataRecords = metadataRecords.Values |> Seq.toArray
-        }
-
-    /// Checks whether a file manifest declares the requested content block address.
-    let private manifestContainsBlock contentBlockAddress (manifest: FileManifest) =
-        not (isNull (box manifest))
-        && not (isNull manifest.Blocks)
-        && manifest.Blocks
-           |> Seq.exists (fun block ->
-               not (isNull (box block))
-               && block.Address = contentBlockAddress)
-
-    /// Indexes supplied content block metadata by content block address.
-    let private metadataByAddress (metadata: ContentBlockMetadata array) =
-        let map = Dictionary<ContentBlockAddress, ContentBlockMetadata>()
-
-        if not (isNull metadata) then
-            for item in metadata do
-                if
-                    not (isNull (box item))
-                    && not (String.IsNullOrWhiteSpace item.ContentBlockAddress)
-                then
-                    map[item.ContentBlockAddress] <- item
-
-        map
-
-    /// Indexes supplied finalize payloads by content block address.
-    let private payloadByAddress (blockPayloads: FinalizeManifestBlockPayload array) =
-        let map = Dictionary<ContentBlockAddress, byte array>()
-
-        if not (isNull blockPayloads) then
-            for payload in blockPayloads do
-                if
-                    not (isNull (box payload))
-                    && not (String.IsNullOrWhiteSpace payload.Address)
-                    && not (isNull payload.Payload)
-                then
-                    map[payload.Address] <- payload.Payload
-
-        map
-
-    /// Checks whether an upload session finalized exactly the manifest being indexed.
-    let private isFinalizedForManifest (source: FinalizedManifestIndexSource) =
-        not (isNull (box source.Session))
-        && not (isNull (box source.Manifest))
-        && source.Session.FinalizedManifestAddress = Some source.Manifest.ManifestAddress
-
-    /// Attempts to decode block.
-    let private tryDecodeBlock payload =
-        match ContentBlockFormat.decode payload with
-        | Ok decodedBlock -> Some decodedBlock
-        | Error _ -> None
-
-    /// Returns non-null manifest blocks only when the manifest contains a complete block list.
-    let private manifestBlocks (manifest: FileManifest) =
-        if isNull (box manifest) || isNull manifest.Blocks then
+    /// Builds the manifest record a finalized upload session proves, or None when the session did not finalize this
+    /// manifest, the manifest lists no blocks, or the session has no scope.
+    let tryCreateManifestRecord (storagePoolId: StoragePoolId) (session: UploadSessionDto) (manifest: FileManifest) =
+        if
+            isNull (box session)
+            || isNull (box manifest)
+            || session.FinalizedManifestAddress
+               <> Some manifest.ManifestAddress
+            || isNull manifest.Blocks
+            || manifest.Blocks.Count = 0
+            || manifest.Blocks
+               |> Seq.exists (fun block ->
+                   isNull (box block)
+                   || String.IsNullOrWhiteSpace block.Address)
+            || String.IsNullOrWhiteSpace(normalizeScopePath session.AuthorizedScope)
+        then
             None
         else
-            let blocks = manifest.Blocks |> Seq.toArray
+            Some
+                {
+                    StoragePoolId = storagePoolId
+                    RepositoryId = session.RepositoryId
+                    AuthorizedScopes =
+                        [|
+                            RelativePath(normalizeScopePath session.AuthorizedScope)
+                        |]
+                    ManifestAddress = manifest.ManifestAddress
+                    ContentBlockAddresses =
+                        manifest.Blocks
+                        |> Seq.map (fun block -> block.Address)
+                        |> Seq.distinct
+                        |> Seq.toArray
+                }
 
-            if blocks.Length = 0
-               || blocks
-                  |> Array.exists (fun block -> isNull (box block)) then
+    /// Merges one Finalize's manifest record into the stored record for the same repository and manifest. Returns None
+    /// when the stored record already lists every registered scope, so a repeat Finalize writes nothing. Otherwise
+    /// returns the stored record with the new scopes appended; its block list is kept as stored, because a manifest's
+    /// address fixes its blocks. A missing or different stored record is replaced by the registration.
+    let mergeManifestRecord (stored: DedupeManifestRecord) (registration: DedupeManifestRecord) =
+        let sameManifest =
+            not (isNull (box stored))
+            && stored.StoragePoolId = registration.StoragePoolId
+            && stored.RepositoryId = registration.RepositoryId
+            && stored.ManifestAddress = registration.ManifestAddress
+            && not (isNull stored.AuthorizedScopes)
+            && not (isNull stored.ContentBlockAddresses)
+
+        if not sameManifest then
+            Some registration
+        else
+            let storedScopes =
+                HashSet<string>(
+                    stored.AuthorizedScopes
+                    |> Seq.map normalizeScopePath,
+                    StringComparer.Ordinal
+                )
+
+            let newScopes =
+                registration.AuthorizedScopes
+                |> Seq.map normalizeScopePath
+                |> Seq.filter (fun scope ->
+                    not (String.IsNullOrWhiteSpace scope)
+                    && storedScopes.Add scope)
+                |> Seq.map RelativePath
+                |> Seq.toArray
+
+            if newScopes.Length = 0 then
                 None
             else
-                Some blocks
+                Some { stored with AuthorizedScopes = Array.append stored.AuthorizedScopes newScopes }
 
-    /// Attempts to create runtime registration.
-    let private tryCreateRuntimeRegistration (registration: FinalizedManifestRegistration) =
-        if isNull (box registration.Session)
-           || isNull (box registration.Manifest)
-           || registration.Session.FinalizedManifestAddress
-              <> Some registration.Manifest.ManifestAddress then
-            None
-        else
-            match manifestBlocks registration.Manifest with
-            | None -> None
-            | Some manifestBlocks ->
-                let payloads = payloadByAddress registration.BlockPayloads
-                let blocks = ResizeArray<RegisteredContentBlock>()
+    /// Checks that a manifest record proves the repository finalized the manifest under exactly the requested scope.
+    let manifestRecordAuthorizesScope
+        (storagePoolId: StoragePoolId)
+        (repositoryId: RepositoryId)
+        (authorizedScope: RelativePath)
+        (manifestAddress: ManifestAddress)
+        (record: DedupeManifestRecord)
+        =
+        let requestedScope = normalizeScopePath authorizedScope
 
-                for block in manifestBlocks do
-                    match payloads.TryGetValue block.Address with
-                    | true, payload ->
-                        match tryDecodeBlock payload with
-                        | Some decodedBlock when decodedBlock.Address = block.Address ->
-                            blocks.Add
-                                {
-                                    Address = block.Address
-                                    ChunkAddresses =
-                                        decodedBlock.Chunks
-                                        |> Array.map (fun chunk -> chunk.Address)
-                                }
-                        | _ -> ()
-                    | _ -> ()
+        not (isNull (box record))
+        && not (String.IsNullOrWhiteSpace requestedScope)
+        && record.StoragePoolId = storagePoolId
+        && record.RepositoryId = repositoryId
+        && record.ManifestAddress = manifestAddress
+        && not (isNull record.AuthorizedScopes)
+        && record.AuthorizedScopes
+           |> Array.exists (fun scope -> String.Equals(normalizeScopePath scope, requestedScope, StringComparison.Ordinal))
+        && not (isNull record.ContentBlockAddresses)
 
-                if blocks.Count <> manifestBlocks.Length then
-                    None
-                else
-                    Some
-                        {
-                            StoragePoolId = registration.StoragePoolId
-                            Session = registration.Session
-                            ManifestAddress = registration.Manifest.ManifestAddress
-                            Blocks = blocks.ToArray()
-                        }
+    /// Checks that a manifest record proves the repository finalized the manifest under exactly the requested scope, and
+    /// that the manifest contains the block.
+    let manifestRecordAuthorizesBlock
+        (storagePoolId: StoragePoolId)
+        (repositoryId: RepositoryId)
+        (authorizedScope: RelativePath)
+        (manifestAddress: ManifestAddress)
+        (contentBlockAddress: ContentBlockAddress)
+        (record: DedupeManifestRecord)
+        =
+        manifestRecordAuthorizesScope storagePoolId repositoryId authorizedScope manifestAddress record
+        && record.ContentBlockAddresses
+           |> Array.contains contentBlockAddress
+
+    /// Returns metadata read for an authorized block only when it is that block's metadata in that pool.
+    let authoritativeMetadataForBlock (storagePoolId: StoragePoolId) (contentBlockAddress: ContentBlockAddress) (metadata: ContentBlockMetadata option) =
+        metadata
+        |> Option.filter (fun metadata ->
+            not (isNull (box metadata))
+            && metadata.StoragePoolId = storagePoolId
+            && metadata.ContentBlockAddress = contentBlockAddress)
 
     /// Computes an ordinal range end with saturation to avoid integer overflow.
     let private rangeEnd (range: ContentBlockMetadataRange) =
@@ -301,53 +304,6 @@ module DedupeIndex =
             MinimumAcceptedReuseRunLength
         else
             Math.Min(MinimumAcceptedReuseRunLength, chunkAddressCount)
-
-    /// Attempts to create record from chunk addresses.
-    let private tryCreateRecordFromChunkAddresses
-        storagePoolId
-        manifestAddress
-        contentBlockAddress
-        (metadata: ContentBlockMetadata)
-        (chunkAddresses: ChunkAddress array)
-        range
-        =
-        let minimumAcceptedOrdinalCount =
-            if isNull chunkAddresses then
-                MinimumAcceptedReuseRunLength
-            else
-                minimumAcceptedOrdinalCountForBlock chunkAddresses.Length
-
-        if metadata.StoragePoolId <> storagePoolId
-           || metadata.ContentBlockAddress
-              <> contentBlockAddress
-           || range.ActiveManifestCount <= 0
-           || range.OrdinalStart < 0
-           || range.OrdinalCount < minimumAcceptedOrdinalCount
-           || isNull chunkAddresses
-           || rangeEnd range > chunkAddresses.Length then
-            None
-        else
-            let ordinalCount = Math.Min(range.OrdinalCount, MaxWindowChunks)
-
-            let protectedChunkAddresses =
-                chunkAddresses
-                |> Array.skip range.OrdinalStart
-                |> Array.truncate ordinalCount
-                |> Array.map (protectChunkAddress storagePoolId)
-
-            if protectedChunkAddresses.Length < minimumAcceptedOrdinalCount then
-                None
-            else
-                Some
-                    {
-                        StoragePoolId = storagePoolId
-                        ManifestAddress = manifestAddress
-                        ContentBlockAddress = contentBlockAddress
-                        OrdinalStart = range.OrdinalStart
-                        OrdinalCount = protectedChunkAddresses.Length
-                        MetadataVersion = metadata.MetadataVersion
-                        ProtectedChunkAddresses = protectedChunkAddresses
-                    }
 
     /// Splits an active metadata range into bounded candidate windows for discovery responses.
     let private splitRangeIntoDedupeWindows minimumAcceptedOrdinalCount (range: ContentBlockMetadataRange) =
@@ -538,297 +494,200 @@ module DedupeIndex =
         |> Seq.distinctBy (fun range -> range.OrdinalStart, range.OrdinalCount, range.PhysicalOffset, range.PhysicalLength)
         |> Seq.toArray
 
-    /// Derives dedupe records from a finalized manifest, decoded block payloads, and authoritative metadata.
-    let recordsAfterFinalize (source: FinalizedManifestIndexSource) =
-        if not (isFinalizedForManifest source) then
+    /// Lists the windows a block's metadata allows: active, contiguous, inside the block's indexed chunks, and at least
+    /// the accepted run length.
+    let private windowRangesForMetadata (state: DedupeBlockWindowsState) (metadata: ContentBlockMetadata) =
+        let chunkCount = state.ChunkAddresses.Length
+        let minimumAcceptedOrdinalCount = minimumAcceptedOrdinalCountForBlock chunkCount
+
+        if isNull (box metadata)
+           || isNull metadata.Ranges
+           || chunkCount = 0
+           || metadata.StoragePoolId <> state.StoragePoolId
+           || metadata.ContentBlockAddress
+              <> state.ContentBlockAddress then
             Array.empty
         else
-            let metadata = metadataByAddress source.Metadata
-            let payloads = payloadByAddress source.BlockPayloads
-            let output = ResizeArray<DedupeIndexRecord>()
+            contiguousActiveRanges chunkCount metadata.Ranges
+            |> Array.filter (fun range ->
+                range.ActiveManifestCount > 0
+                && range.OrdinalStart >= 0
+                && range.OrdinalCount >= minimumAcceptedOrdinalCount
+                && rangeEnd range <= chunkCount)
+            |> Array.map (fun range -> range.OrdinalStart, Math.Min(range.OrdinalCount, MaxWindowChunks))
+            |> Array.distinct
 
-            if not (isNull source.Manifest.Blocks) then
-                for block in source.Manifest.Blocks do
-                    if not (isNull (box block)) then
-                        match metadata.TryGetValue block.Address, payloads.TryGetValue block.Address with
-                        | (true, blockMetadata), (true, payload) ->
-                            match tryDecodeBlock payload with
-                            | Some decodedBlock ->
-                                if
-                                    decodedBlock.Address = block.Address
-                                    && not (isNull blockMetadata.Ranges)
-                                then
-                                    let chunkAddresses =
-                                        decodedBlock.Chunks
-                                        |> Array.map (fun chunk -> chunk.Address)
-
-                                    for range in contiguousActiveRanges chunkAddresses.Length blockMetadata.Ranges do
-                                        match
-                                            tryCreateRecordFromChunkAddresses
-                                                source.StoragePoolId
-                                                source.Manifest.ManifestAddress
-                                                block.Address
-                                                blockMetadata
-                                                chunkAddresses
-                                                range
-                                            with
-                                        | Some record -> output.Add(record)
-                                        | None -> ()
-                            | None -> ()
-                        | _ -> ()
-
-            output.ToArray()
-
-    /// Compares candidate window identity while ignoring metadata version freshness.
-    let private isSameCandidateWindow (left: DedupeIndexRecord) (right: DedupeIndexRecord) =
-        left.StoragePoolId = right.StoragePoolId
-        && left.ManifestAddress = right.ManifestAddress
-        && left.ContentBlockAddress = right.ContentBlockAddress
-        && left.OrdinalStart = right.OrdinalStart
-        && left.OrdinalCount = right.OrdinalCount
-
-    /// Upserts dedupe records while replacing older metadata versions for the same candidate window.
-    let private writeRecords (records: Dictionary<string, DedupeIndexRecord>) (newRecords: DedupeIndexRecord array) =
-        for record in newRecords do
-            let hasNewerRecord =
-                records.Values
-                |> Seq.exists (fun existing ->
-                    isSameCandidateWindow existing record
-                    && existing.MetadataVersion > record.MetadataVersion)
-
-            if not hasNewerRecord then
-                records.Values
-                |> Seq.filter (fun existing ->
-                    isSameCandidateWindow existing record
-                    && existing.MetadataVersion <= record.MetadataVersion)
-                |> Seq.map recordKey
-                |> Seq.toArray
-                |> Array.iter (fun key -> records.Remove key |> ignore)
-
-                records[recordKey record] <- record
-
-    /// Drops stale candidate windows for a content block when newer authoritative metadata arrives.
-    let private removeRecordsForMetadataBlock (records: Dictionary<string, DedupeIndexRecord>) storagePoolId contentBlockAddress metadataVersion =
-        records.Values
-        |> Seq.filter (fun existing ->
-            existing.StoragePoolId = storagePoolId
-            && existing.ContentBlockAddress = contentBlockAddress
-            && existing.MetadataVersion <= metadataVersion)
-        |> Seq.map recordKey
-        |> Seq.toArray
-        |> Array.iter (fun key -> records.Remove key |> ignore)
-
-    /// Rebuilds dedupe records from finalized manifest sources.
-    let rebuild sources =
-        let records = Dictionary<string, DedupeIndexRecord>()
-
-        if not (isNull sources) then
-            sources
-            |> Array.collect recordsAfterFinalize
-            |> writeRecords records
-
-        records.Values |> Seq.toArray
-
-    /// Checks whether a finalized manifest registration contains the metadata content block.
-    let private runtimeRegistrationMatchesMetadata (metadata: ContentBlockMetadata) (registration: RuntimeFinalizedManifestRegistration) =
-        registration.StoragePoolId = metadata.StoragePoolId
-        && (registration.Blocks
-            |> Array.exists (fun block -> block.Address = metadata.ContentBlockAddress))
-
-    /// Writes candidate windows produced by one finalized registration and matching metadata record.
-    let private writeForRegistrationWithMetadata
-        (records: Dictionary<string, DedupeIndexRecord>)
-        (registration: RuntimeFinalizedManifestRegistration)
-        (metadata: ContentBlockMetadata)
+    /// Records a block's chunk addresses the first time a Finalize indexes it. Fails when the addresses are not the
+    /// block's: a block address is derived from its ordered chunk addresses, so the list must reproduce it.
+    let indexBlock
+        (state: DedupeBlockWindowsState)
+        (storagePoolId: StoragePoolId)
+        (contentBlockAddress: ContentBlockAddress)
+        (manifestAddress: ManifestAddress)
+        (chunkAddresses: ChunkAddress array)
         =
-        let output = ResizeArray<DedupeIndexRecord>()
-
-        for block in registration.Blocks do
-            if block.Address = metadata.ContentBlockAddress then
-                let ranges = contiguousActiveRanges block.ChunkAddresses.Length metadata.Ranges
-
-                if ranges.Length > 0 then
-                    for range in ranges do
-                        match
-                            tryCreateRecordFromChunkAddresses
-                                registration.StoragePoolId
-                                registration.ManifestAddress
-                                block.Address
-                                metadata
-                                block.ChunkAddresses
-                                range
-                            with
-                        | Some record -> output.Add(record)
-                        | None -> ()
-
-        let newRecords = output.ToArray()
-        writeRecords records newRecords
-        newRecords
-
-    /// Replaces state records with a normalized set while preserving registrations and metadata.
-    let replaceAllInState state (newRecords: DedupeIndexRecord array) =
-        let records = Dictionary<string, DedupeIndexRecord>()
-        writeRecords records newRecords
-
-        let normalized = normalizeState state
-
-        { normalized with Records = records.Values |> Seq.toArray }
-
-    /// Adds records produced by a finalized manifest into an explicit dedupe index state.
-    let writeAfterFinalizeInState state (source: FinalizedManifestIndexSource) =
-        let normalized = normalizeState state
-        let records = recordsDictionary normalized
-        let finalizedManifests = finalizedManifestDictionary normalized
-        let metadataRecords = metadataDictionary normalized
-        let newRecords = recordsAfterFinalize source
-        writeRecords records newRecords
-
-        materializeState records finalizedManifests metadataRecords, newRecords
-
-    /// Refreshes metadata and recomputes matching candidate windows in an explicit dedupe index state.
-    let writeAfterAuthoritativeMetadataInState state (metadata: ContentBlockMetadata) =
-        let normalized = normalizeState state
-
-        if
-            isNull (box metadata)
-            || String.IsNullOrWhiteSpace metadata.ContentBlockAddress
+        if isNull chunkAddresses || chunkAddresses.Length = 0 then
+            Error "A block to index needs its chunk addresses."
+        elif
+            chunkAddresses
+            |> Array.exists (ContentAddress.isValidAddress >> not)
         then
-            normalized, Array.empty
+            Error "A block to index needs well-formed chunk addresses."
+        elif ContentAddress.computeContentBlockAddress ContentBlockFormat.FormatName chunkAddresses
+             <> contentBlockAddress then
+            Error $"The chunk addresses do not derive ContentBlockAddress {contentBlockAddress}."
+        elif state.ChunkAddresses.Length > 0 then
+            Ok state
         else
-            let records = recordsDictionary normalized
-            let finalizedManifests = finalizedManifestDictionary normalized
-            let metadataRecords = metadataDictionary normalized
-            metadataRecords[metadataKey metadata] <- metadata
-            removeRecordsForMetadataBlock records metadata.StoragePoolId metadata.ContentBlockAddress metadata.MetadataVersion
+            Ok
+                { DedupeBlockWindowsState.Empty with
+                    StoragePoolId = storagePoolId
+                    ContentBlockAddress = contentBlockAddress
+                    ManifestAddress = manifestAddress
+                    ChunkAddresses =
+                        chunkAddresses
+                        |> Array.truncate MaxIndexedBlockChunks
+                }
 
-            let matchingRegistrations =
-                finalizedManifests
-                |> Seq.filter (fun kvp -> runtimeRegistrationMatchesMetadata metadata kvp.Value)
-                |> Seq.toArray
-
-            let newRecords =
-                matchingRegistrations
-                |> Seq.collect (fun kvp -> writeForRegistrationWithMetadata records kvp.Value metadata)
-                |> Seq.toArray
-
-            materializeState records finalizedManifests metadataRecords, newRecords
-
-    /// Stores a finalized manifest registration and computes records for metadata already known in state.
-    let registerFinalizedManifestInState state (registration: FinalizedManifestRegistration) =
-        let normalized = normalizeState state
-
-        match tryCreateRuntimeRegistration registration with
-        | None -> normalized, Array.empty
-        | Some runtimeRegistration ->
-            let records = recordsDictionary normalized
-            let finalizedManifests = finalizedManifestDictionary normalized
-            let metadataRecords = metadataDictionary normalized
-            let key = finalizedManifestKey registration
-            finalizedManifests[key] <- runtimeRegistration
-
-            let newRecords =
-                metadataRecords.Values
-                |> Seq.filter (fun metadata -> runtimeRegistrationMatchesMetadata metadata runtimeRegistration)
-                |> Seq.collect (writeForRegistrationWithMetadata records runtimeRegistration)
-                |> Seq.toArray
-
-            materializeState records finalizedManifests metadataRecords, newRecords
-
-    /// Atomically replaces global dedupe records with the supplied normalized set.
-    let replaceAll (newRecords: DedupeIndexRecord array) = lock globalGate (fun () -> globalState <- replaceAllInState globalState newRecords)
-
-    /// Atomically adds global dedupe records produced by a finalized manifest.
-    let writeAfterFinalize (source: FinalizedManifestIndexSource) =
-        lock globalGate (fun () ->
-            let nextState, newRecords = writeAfterFinalizeInState globalState source
-            globalState <- nextState
-            newRecords)
-
-    /// Atomically refreshes global metadata and candidate windows for the content block.
-    let writeAfterAuthoritativeMetadata (metadata: ContentBlockMetadata) =
-        lock globalGate (fun () ->
-            let nextState, newRecords = writeAfterAuthoritativeMetadataInState globalState metadata
-            globalState <- nextState
-            newRecords)
-
-    /// Atomically records a finalized manifest for later metadata-driven dedupe indexing.
-    let registerFinalizedManifest (registration: FinalizedManifestRegistration) =
-        lock globalGate (fun () ->
-            let nextState, newRecords = registerFinalizedManifestInState globalState registration
-            globalState <- nextState
-            newRecords)
-
-    /// Returns a copy of the current global dedupe records.
-    let snapshot () = lock globalGate (fun () -> Array.copy (normalizeState globalState).Records)
-
-    /// Checks whether a file manifest declares the requested content block address.
-    let finalizedManifestContainsBlock storagePoolId manifestAddress contentBlockAddress (state: DedupeIndexState) =
-        (normalizeState state).FinalizedManifests
-        |> Array.exists (fun registration ->
-            not (isNull (box registration))
-            && registration.StoragePoolId = storagePoolId
-            && registration.ManifestAddress = manifestAddress
-            && not (isNull registration.Blocks)
-            && registration.Blocks
-               |> Array.exists (fun block ->
-                   not (isNull (box block))
-                   && block.Address = contentBlockAddress))
-
-    /// Normalizes scope path.
-    let private normalizeScopePath (path: RelativePath) =
-        let normalized = (Utilities.normalizeFilePath $"{path}").Trim()
-
-        if String.IsNullOrWhiteSpace normalized then
-            String.Empty
-        elif normalized = "/" then
-            "/"
+    /// Recomputes a block's windows from newer authoritative metadata. A window the metadata still allows keeps its
+    /// version and posting state; a new window starts unposted at this metadata version; a retired window is gone. Older
+    /// or equal metadata, or metadata for another block, changes nothing.
+    let applyMetadata (state: DedupeBlockWindowsState) (metadata: ContentBlockMetadata) =
+        if isNull (box metadata)
+           || state.ChunkAddresses.Length = 0
+           || metadata.StoragePoolId <> state.StoragePoolId
+           || metadata.ContentBlockAddress
+              <> state.ContentBlockAddress
+           || metadata.MetadataVersion <= state.MetadataVersion then
+            state
         else
-            let withLeadingSlash =
-                if normalized.StartsWith("/", StringComparison.Ordinal) then
-                    normalized
-                else
-                    $"/{normalized}"
+            let windows =
+                windowRangesForMetadata state metadata
+                |> Array.map (fun (ordinalStart, ordinalCount) ->
+                    match state.Windows
+                          |> Array.tryFind (fun window ->
+                              window.OrdinalStart = ordinalStart
+                              && window.OrdinalCount = ordinalCount)
+                        with
+                    | Some existing -> existing
+                    | None -> { OrdinalStart = ordinalStart; OrdinalCount = ordinalCount; SinceMetadataVersion = metadata.MetadataVersion; Posted = false })
 
-            withLeadingSlash.TrimEnd('/')
+            { state with MetadataVersion = metadata.MetadataVersion; Windows = windows }
 
-    /// Compares normalized authorized scopes before serving scoped finalized metadata.
-    let private finalizedScopeMatchesRequestedScope finalizedScope requestedScope =
-        let finalizedScope = normalizeScopePath finalizedScope
-        let requestedScope = normalizeScopePath requestedScope
+    /// The chunk addresses inside one window.
+    let private windowChunkAddresses (state: DedupeBlockWindowsState) (window: DedupeBlockWindow) =
+        state.ChunkAddresses
+        |> Array.skip window.OrdinalStart
+        |> Array.truncate window.OrdinalCount
 
-        if String.IsNullOrWhiteSpace finalizedScope
-           || String.IsNullOrWhiteSpace requestedScope then
-            false
-        else
-            String.Equals(finalizedScope, requestedScope, StringComparison.Ordinal)
+    /// The posting reference that names a window.
+    let postingReference (state: DedupeBlockWindowsState) (window: DedupeBlockWindow) =
+        {
+            ContentBlockAddress = state.ContentBlockAddress
+            OrdinalStart = window.OrdinalStart
+            OrdinalCount = window.OrdinalCount
+            MetadataVersion = window.SinceMetadataVersion
+        }
 
-    /// Checks whether a file manifest declares the requested content block address.
-    let finalizedScopedManifestContainsBlock storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress (state: DedupeIndexState) =
-        (normalizeState state).FinalizedManifests
-        |> Array.exists (fun registration ->
-            not (isNull (box registration))
-            && registration.StoragePoolId = storagePoolId
-            && registration.ManifestAddress = manifestAddress
-            && not (isNull (box registration.Session))
-            && registration.Session.RepositoryId = repositoryId
-            && finalizedScopeMatchesRequestedScope registration.Session.AuthorizedScope authorizedScope
-            && not (isNull registration.Blocks)
-            && registration.Blocks
-               |> Array.exists (fun block ->
-                   not (isNull (box block))
-                   && block.Address = contentBlockAddress))
+    /// Whether any window still needs its token postings written.
+    let hasPendingPostings (state: DedupeBlockWindowsState) =
+        not (isNull state.Windows)
+        && state.Windows
+           |> Array.exists (fun window -> not window.Posted)
 
-    /// Attempts to find finalized scoped content block metadata.
-    let tryFindFinalizedScopedContentBlockMetadata storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress (state: DedupeIndexState) =
-        if finalizedScopedManifestContainsBlock storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress state
-           |> not then
+    /// The token postings that unposted windows still need, one per distinct token and window.
+    let pendingPostings (state: DedupeBlockWindowsState) =
+        state.Windows
+        |> Array.filter (fun window -> not window.Posted)
+        |> Array.collect (fun window ->
+            let reference = postingReference state window
+
+            windowChunkAddresses state window
+            |> Array.map (protectedChunkToken state.StoragePoolId)
+            |> Array.distinct
+            |> Array.map (fun token -> token, reference))
+
+    /// Marks the windows named by `references` as posted.
+    let markPosted (state: DedupeBlockWindowsState) (references: DedupePostingReference array) =
+        let posted = HashSet<DedupePostingReference>(references)
+
+        { state with
+            Windows =
+                state.Windows
+                |> Array.map (fun window ->
+                    if posted.Contains(postingReference state window) then
+                        { window with Posted = true }
+                    else
+                        window)
+        }
+
+    /// Whether a posting reference still names one of the block's current windows.
+    let isLiveReference (state: DedupeBlockWindowsState) (reference: DedupePostingReference) =
+        not (isNull (box state))
+        && state.ContentBlockAddress = reference.ContentBlockAddress
+        && state.Windows
+           |> Array.exists (fun window -> postingReference state window = reference)
+
+    /// The discovery candidate for one of the block's current windows, at the block's current metadata version.
+    let private candidateRecord (state: DedupeBlockWindowsState) (window: DedupeBlockWindow) =
+        {
+            StoragePoolId = state.StoragePoolId
+            ManifestAddress = state.ManifestAddress
+            ContentBlockAddress = state.ContentBlockAddress
+            OrdinalStart = window.OrdinalStart
+            OrdinalCount = window.OrdinalCount
+            MetadataVersion = state.MetadataVersion
+            ProtectedChunkAddresses =
+                windowChunkAddresses state window
+                |> Array.map (protectedChunkToken state.StoragePoolId)
+        }
+
+    /// The discovery candidates for all of a block's current windows.
+    let candidateRecords (state: DedupeBlockWindowsState) = state.Windows |> Array.map (candidateRecord state)
+
+    /// Adds a window reference to a posting. Returns None when the posting already holds it. A reference to the same
+    /// window at another version replaces the old one; a full posting drops its oldest reference.
+    let addPostingReference (state: DedupeTokenPostingState) (reference: DedupePostingReference) =
+        let references = if isNull state.References then Array.empty else state.References
+
+        if references |> Array.contains reference then
             None
         else
-            (normalizeState state).MetadataRecords
-            |> Array.tryFind (fun metadata ->
-                not (isNull (box metadata))
-                && metadata.StoragePoolId = storagePoolId
-                && metadata.ContentBlockAddress = contentBlockAddress)
+            let others =
+                references
+                |> Array.filter (fun existing ->
+                    not (
+                        existing.ContentBlockAddress = reference.ContentBlockAddress
+                        && existing.OrdinalStart = reference.OrdinalStart
+                        && existing.OrdinalCount = reference.OrdinalCount
+                    ))
+
+            let kept =
+                if others.Length >= MaxPostingReferences then
+                    others
+                    |> Array.skip (others.Length - MaxPostingReferences + 1)
+                else
+                    others
+
+            Some { References = Array.append kept [| reference |] }
+
+    /// Removes stale references from a posting. Returns None when none of them is there.
+    let removePostingReferences (state: DedupeTokenPostingState) (stale: DedupePostingReference array) =
+        let references = if isNull state.References then Array.empty else state.References
+        let staleSet = HashSet<DedupePostingReference>(if isNull stale then Array.empty else stale)
+
+        let kept =
+            references
+            |> Array.filter (staleSet.Contains >> not)
+
+        if kept.Length = references.Length then None else Some { References = kept }
+
+    /// Normalizes discovery key chunks: non-blank, distinct, and at most the request cap.
+    let acceptedKeyChunkAddresses (keyChunkAddresses: ChunkAddress array) =
+        (if isNull keyChunkAddresses then Array.empty else keyChunkAddresses)
+        |> Array.filter (String.IsNullOrWhiteSpace >> not)
+        |> Array.distinct
+        |> Array.truncate MaxDiscoveryKeyChunkAddresses
 
     /// Projects an index record into a discovery candidate with the matching key-chunk count.
     let private candidateFromRecord matchingKeyChunkCount (record: DedupeIndexRecord) =
@@ -847,7 +706,7 @@ module DedupeIndex =
     let private selectedCandidates (storagePoolId: StoragePoolId) (requested: ChunkAddress array) (records: DedupeIndexRecord array) =
         let requestedTokens =
             requested
-            |> Array.map (protectChunkAddress storagePoolId)
+            |> Array.map (protectedChunkToken storagePoolId)
             |> HashSet<string>
 
         let maxCandidateWindows = Math.Min(records |> Array.length, requested.Length * MaxCandidateWindowsPerKeyChunk)
@@ -927,6 +786,52 @@ module DedupeIndex =
                 || candidatesPartial
             Message = message
         }
+
+    /// Assembles discovery from the postings read for the request's tokens and the block-window records they name, as
+    /// (block address, record) pairs. A reference whose window its block-window record no longer has comes back as
+    /// stale, for its posting to drop. A reference is skipped, not stale, when its block's record could not be read or
+    /// reads at an older metadata version than the reference, as a record read as missing does (version 0): a block-window
+    /// record is stored before any posting names its window, so such a read is older than the posting (as Session
+    /// consistency allows on another silo) and cannot prove the window gone.
+    let discoverFromIndex
+        (storagePoolId: StoragePoolId)
+        (keyChunkAddresses: ChunkAddress array)
+        (now: Instant)
+        (postings: (string * DedupePostingReference array) array)
+        (blocks: (ContentBlockAddress * DedupeBlockWindowsState) array)
+        =
+        let blocksByAddress = Dictionary<ContentBlockAddress, DedupeBlockWindowsState>()
+
+        for address, block in (if isNull blocks then Array.empty else blocks) do
+            blocksByAddress[address] <- block
+
+        let records = Dictionary<ContentBlockAddress * int * int, DedupeIndexRecord>()
+        let stale = ResizeArray<string * DedupePostingReference array>()
+
+        for token, references in (if isNull postings then Array.empty else postings) do
+            let staleForToken = ResizeArray<DedupePostingReference>()
+
+            for reference in (if isNull references then Array.empty else references) do
+                match blocksByAddress.TryGetValue reference.ContentBlockAddress with
+                | false, _ -> ()
+                | true, block when
+                    block.StoragePoolId = storagePoolId
+                    && isLiveReference block reference
+                    ->
+                    let key = reference.ContentBlockAddress, reference.OrdinalStart, reference.OrdinalCount
+
+                    if not (records.ContainsKey key) then
+                        let window =
+                            block.Windows
+                            |> Array.find (fun window -> postingReference block window = reference)
+
+                        records[key] <- candidateRecord block window
+                | true, block when block.MetadataVersion < reference.MetadataVersion -> ()
+                | true, _ -> staleForToken.Add reference
+
+            if staleForToken.Count > 0 then stale.Add((token, staleForToken.ToArray()))
+
+        discover storagePoolId keyChunkAddresses now (records.Values |> Seq.toArray), stale.ToArray()
 
     /// Converts reuse range hint.
     let toReuseRangeHint (candidate: ContentBlockDiscoveryCandidate) =

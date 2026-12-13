@@ -22,6 +22,8 @@ module DirectoryVersion =
     /// Represents create parameters.
     type CreateParameters() =
         inherit DirectoryVersionParameters()
+        /// Identifies the destination for permission checks. Content belongs to the Repository.
+        member val public BranchId = String.Empty with get, set
         member val public DirectoryVersion = DirectoryVersion.Default with get, set
 
     /// Represents get parameters.
@@ -51,4 +53,6 @@ module DirectoryVersion =
     /// Represents save directory versions parameters.
     type SaveDirectoryVersionsParameters() =
         inherit DirectoryVersionParameters()
+        /// Identifies the destination for every candidate in this batch.
+        member val public BranchId = String.Empty with get, set
         member val public DirectoryVersions = List<DirectoryVersion>() with get, set

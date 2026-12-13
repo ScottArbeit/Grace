@@ -2210,7 +2210,7 @@ module LibrarySynchronizationWindowsServerTests =
             configuration.RepositoryId <- repositoryId
             let operationsBeforeCapture = Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
             let uploadsBeforeCapture = proxy.ManifestUploadCount
-            do! Grace.CLI.Command.LibrarySynchronization.classifyWatchObservations configuration [| renamed |] CancellationToken.None
+            do! Grace.CLI.Command.LibrarySynchronization.classifyWatchObservations ignore configuration [| renamed |] CancellationToken.None
 
             let scope =
                 Grace.CLI.Command.WorkingDirectoryUpdateCoordination.Scope.create repositoryId copyB
@@ -4791,6 +4791,82 @@ module LibrarySynchronizationWindowsServerTests =
 
         Assert.That(items, Has.Length.EqualTo(1), $"{copy} holds one live item named {name}.")
         items[0]
+
+    /// One run on each copy carries the readable edits. Releasing the lock is the only change before the retry.
+    [<Test>]
+    let ``a locked Library edit waits while other edits reach the second copy`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync "locked-edit"
+            use proxy = createdProxy
+            let sync copy = requireGraceSuccessAsync copy proxy.BaseAddress (syncCommand "run")
+            let path name = Path.Combine(copyA, "Library", name)
+
+            let initial =
+                [|
+                    "a.txt", "first"
+                    "b.txt", "accepted"
+                    "c.txt", "third"
+                |]
+
+            let changed =
+                [|
+                    "a.txt", "one"
+                    "b.txt", "held edit"
+                    "c.txt", "three"
+                |]
+
+            for name, text in initial do
+                File.WriteAllText(path name, text)
+
+            let! _ = sync copyA
+            let! _ = sync copyB
+            do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] initial [||]
+            let accepted = liveItemNamed copyB repositoryId "b.txt"
+
+            for name, text in changed do
+                File.WriteAllText(path name, text)
+
+            do!
+                task {
+                    use held = File.Open(path "b.txt", FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                    let failure = Assert.Throws<IOException>(Action(fun () -> File.ReadAllBytes(path "b.txt") |> ignore))
+                    Assert.That(failure.HResult, Is.EqualTo(0x80070020))
+                    Console.WriteLine($"Exclusive lock refused a second read of Library/b.txt (HRESULT {failure.HResult:X8}).")
+                    let! partial = sync copyA
+                    Assert.That(partial, Does.Contain("Library/b.txt"))
+                    Assert.That(partial, Does.Contain("locked"))
+                    Assert.That(partial, Does.Contain("\"State\": \"catchingUp\""))
+                    let! _ = sync copyB
+
+                    let expected =
+                        [|
+                            "a.txt", "one"
+                            "b.txt", "accepted"
+                            "c.txt", "three"
+                        |]
+
+                    Assert.That(libraryContents copyB, Is.EqualTo<(string * string) array>(expected))
+                    Assert.That(liveItemNamed copyB repositoryId "b.txt", Is.EqualTo(accepted))
+                }
+
+            Assert.That(libraryContents copyA, Is.EqualTo<(string * string) array>(changed))
+            let! retry = sync copyA
+            Assert.That(retry, Does.Not.Contain("locked"))
+            let! _ = sync copyB
+            do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] changed [||]
+
+            for copy in [| copyA; copyB |] do
+                Assert.That((liveItemNamed copy repositoryId "b.txt").ItemId, Is.EqualTo(accepted.ItemId))
+
+                Assert.That(
+                    (Grace.CLI.LibraryLocalState.readHealth (localDb copy) repositoryId)
+                        .LastFailure,
+                    Is.EqualTo(None)
+                )
+        }
 
     /// #1148: the one local create of this kind on a copy whose receipt is a conflict copy of the given item. Its
     /// SourcePath follows the move, so it's found by its receipt, not by the path it was created at.

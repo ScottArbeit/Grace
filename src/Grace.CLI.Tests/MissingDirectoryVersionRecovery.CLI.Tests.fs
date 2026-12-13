@@ -593,7 +593,7 @@ module MissingDirectoryVersionRecoveryTests =
         }
 
     /// Runs an action with a temporary repository configuration, because the watch path reads repository ids from it.
-    let private withTemporaryConfiguration (action: unit -> 'T) =
+    let internal withTemporaryConfiguration (action: unit -> 'T) =
         let root = Path.Combine(Path.GetTempPath(), $"grace-missing-directory-versions-{Guid.NewGuid():N}")
         let previousDirectory = Environment.CurrentDirectory
         let previousConfiguration = if configurationFileExists () then Some(Current()) else None
@@ -605,6 +605,7 @@ module MissingDirectoryVersionRecoveryTests =
             configuration.OwnerId <- Guid.NewGuid()
             configuration.OrganizationId <- Guid.NewGuid()
             configuration.RepositoryId <- Guid.NewGuid()
+            configuration.BranchId <- Guid.NewGuid()
             configuration.RootDirectory <- root
             configuration.StandardizedRootDirectory <- Grace.Shared.Utilities.normalizeFilePath root
             configuration.GraceDirectory <- Path.Combine(root, Constants.GraceConfigDirectory)
@@ -1998,7 +1999,7 @@ module MissingDirectoryVersionSdkTests =
 
     let private correlationId = "missing-directory-version-sdk-tests"
 
-    /// Reads one HTTP request's headers and Content-Length body from a loopback client.
+    /// Reads the SDK's chunked JSON request or a body with an explicit length.
     let private readRequest (stream: NetworkStream) =
         task {
             use buffer = new MemoryStream()
@@ -2026,13 +2027,18 @@ module MissingDirectoryVersionSdkTests =
                             |> Option.defaultValue 0
 
                         complete <-
-                            buffer.Length
-                            >= int64 (headerEnd + 4 + contentLength)
+                            if text.Contains("Transfer-Encoding: chunked", StringComparison.OrdinalIgnoreCase) then
+                                text.EndsWith("\r\n0\r\n\r\n", StringComparison.Ordinal)
+                            else
+                                buffer.Length
+                                >= int64 (headerEnd + 4 + contentLength)
+
+            return Encoding.UTF8.GetString(buffer.ToArray())
         }
 
     /// Answers every request with one status code and body, and runs the action with Grace.SDK pointed at it and no
     /// bearer token.
-    let private withLoopbackResponse (statusCode: int) (reasonPhrase: string) (body: string) (action: unit -> unit) =
+    let private withCapturedRequest observe (statusCode: int) (reasonPhrase: string) (body: string) (action: unit -> unit) =
         use listener = new TcpListener(IPAddress.Loopback, 0)
         use cancellation = new CancellationTokenSource()
         listener.Start()
@@ -2048,7 +2054,8 @@ module MissingDirectoryVersionSdkTests =
 
                         use client = client
                         use stream = client.GetStream()
-                        do! readRequest stream
+                        let! request = readRequest stream
+                        observe request
                         let bodyBytes = Encoding.UTF8.GetBytes(body)
 
                         let headerBytes =
@@ -2080,6 +2087,147 @@ module MissingDirectoryVersionSdkTests =
 
             serverTask.Wait(TimeSpan.FromSeconds(5.0))
             |> ignore
+
+    /// Runs SDK response tests without retaining the request.
+    let private withLoopbackResponse status reason body action = withCapturedRequest ignore status reason body action
+
+    /// Recovery has to use the command's destination even if the local configuration points elsewhere.
+    [<Test>]
+    let ``Recovery sends the assigned Branch on the SDK batch request`` () =
+        let branchId = Guid.NewGuid()
+        let ids = { GraceIds.Default with BranchId = branchId; BranchIdString = string branchId }
+        let recovery = Grace.CLI.Command.Branch.saveRecoveryOperations ids correlationId
+        let mutable request = ""
+
+        withCapturedRequest
+            (fun value -> request <- value)
+            400
+            "Bad Request"
+            (serialize (GraceError.Create "Rejected" correlationId))
+            (fun () ->
+                recovery
+                    .SaveDirectoryVersions(List<_>())
+                    .GetAwaiter()
+                    .GetResult()
+                |> ignore)
+
+        Assert.That(
+            request,
+            Does
+                .Contain(
+                    "/directory/SaveDirectoryVersions"
+                )
+                .IgnoreCase
+        )
+
+        Assert.That(request, Does.Match($"(?i)\"branchId\"\\s*:\\s*\"{branchId}\""))
+
+    /// The parsed command selects the target for every batch, even without a literal Branch id.
+    [<TestCase("maintenance", "update-index", false)>]
+    [<TestCase("branch", "save", true)>]
+    [<TestCase("diff", "sha", false)>]
+    [<TestCase("diff", "commit", true)>]
+    let ``Staging sends the configured or explicitly named Branch`` (command: string) (verb: string) named =
+        MissingDirectoryVersionRecoveryTests.withTemporaryConfiguration (fun () ->
+            let config = Current()
+            let target = if named then Guid.NewGuid() else config.BranchId
+
+            let args =
+                [|
+                    command
+                    verb
+                    "--owner-id"
+                    string config.OwnerId
+                    "--organization-id"
+                    string config.OrganizationId
+                    "--repository-id"
+                    string config.RepositoryId
+                    if named then yield! [| "--branch-name"; "feature-a" |]
+                    if verb = "sha" then
+                        yield!
+                            [|
+                                "--sha256-hash-1"
+                                String.replicate 64 "a"
+                            |]
+                |]
+
+            let parsed = Grace.CLI.GraceCommand.fullRootCommand.Value.Parse(args)
+            Assert.That(parsed.Errors.Count, Is.Zero)
+            let branch = { BranchDto.Default with BranchId = target; BranchName = "feature-a"; RepositoryId = config.RepositoryId }
+            let mutable lookup = ""
+            let mutable ids = GraceIds.Default
+
+            withCapturedRequest
+                (fun value -> lookup <- value)
+                200
+                "OK"
+                (serialize (GraceReturnValue.Create branch correlationId))
+                (fun () ->
+                    ids <-
+                        (getDirectoryWriteIds parsed)
+                            .GetAwaiter()
+                            .GetResult())
+
+            let mutable batch = ""
+
+            withCapturedRequest
+                (fun value -> batch <- value)
+                400
+                "Bad Request"
+                (serialize (GraceError.Create "Rejected" correlationId))
+                (fun () ->
+                    if command = "branch" then
+                        let recovery = Grace.CLI.Command.Branch.saveRecoveryOperations ids correlationId
+
+                        recovery
+                            .SaveDirectoryVersions(List<_>())
+                            .GetAwaiter()
+                            .GetResult()
+                        |> ignore
+                    else
+                        DirectoryVersion
+                            .SaveDirectoryVersions(directoryWriteParameters ids correlationId)
+                            .GetAwaiter()
+                            .GetResult()
+                        |> ignore)
+
+            Assert.That(
+                batch,
+                Does
+                    .Contain(
+                        "/directory/SaveDirectoryVersions"
+                    )
+                    .IgnoreCase
+            )
+
+            Assert.That(batch, Does.Match($"(?i)\"branchId\"\\s*:\\s*\"{target}\""))
+
+            if named then
+                Assert.That(lookup, Does.Contain("feature-a"))
+            else
+                Assert.That(lookup, Is.Empty))
+
+    /// The single-create SDK must preserve the caller's Branch when forwarding a JSON request.
+    [<Test>]
+    let ``Single create forwards the destination Branch through the SDK`` () =
+        let branchId = Guid.NewGuid()
+        let parameters = deserialize<CreateParameters> (serialize {| BranchId = string branchId |})
+        let mutable request = ""
+
+        withCapturedRequest
+            (fun value -> request <- value)
+            400
+            "Bad Request"
+            (serialize (GraceError.Create "Rejected" correlationId))
+            (fun () ->
+                DirectoryVersion
+                    .Create(parameters)
+                    .GetAwaiter()
+                    .GetResult()
+                |> ignore)
+
+        Assert.That(request, Does.Contain("/directory/Create").IgnoreCase)
+        Assert.That(request, Does.Match($"(?i)\"branchId\"\\s*:\\s*\"{branchId}\""))
 
     /// The GraceError body Grace Server writes for a save that names missing DirectoryVersions.
     let private missingAnswer (missingIds: DirectoryVersionId list) =

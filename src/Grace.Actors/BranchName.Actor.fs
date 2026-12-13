@@ -51,3 +51,9 @@ module BranchName =
                 this.correlationId <- correlationId
                 cachedBranchId <- Some branchId
                 Task.CompletedTask
+
+            /// A replacement Branch may already own this name.
+            member this.ClearBranchId branchId correlationId =
+                this.correlationId <- correlationId
+                if cachedBranchId = Some branchId then cachedBranchId <- None
+                Task.CompletedTask

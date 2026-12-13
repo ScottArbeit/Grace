@@ -1602,6 +1602,101 @@ type EndpointAuthorizationTests() =
             Assert.That(allowedResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK))
         }
 
+    /// Stage a nested change and prove the destination independently rejects reuse outside the grant.
+    [<Test; NonParallelizable>]
+    member _.AssignedBranchDirectoryWritesAndReferenceChanges() =
+        task {
+            let repositoryId = repositoryIds[2]
+            let! parent = getDefaultBranchAsync repositoryId
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parent $"Assigned{Guid.NewGuid():N}"
+            do! BranchServerTestHelpers.enableCommitAsync repositoryId branch
+            let target = string branch.BranchId
+            let user = string (Guid.NewGuid())
+            let folder = $"assigned-{user}"
+            let path = folder + "/client"
+            use agent = createClientWithUserId user
+            agent.DefaultRequestHeaders.Add("x-grace-claims", user)
+            use! reader = grantRoleAsync Client "repo" ownerId organizationId repositoryId "" user "RepositoryReader"
+            use! writer = grantRoleAsync Client "branch" ownerId organizationId repositoryId target user "BranchWriter"
+            reader.EnsureSuccessStatusCode() |> ignore
+            writer.EnsureSuccessStatusCode() |> ignore
+            let directory name children = BranchServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId name children
+            let client = directory path []
+            let src = directory folder [ client ]
+            let root = directory "." [ src ]
+
+            let single branchId =
+                let p =
+                    Parameters.DirectoryVersion.CreateParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        BranchId = branchId,
+                        DirectoryVersionId = string client.DirectoryVersionId,
+                        DirectoryVersion = client,
+                        CorrelationId = generateCorrelationId ()
+                    )
+
+                agent.PostAsync("/directory/create", createJsonContent p)
+
+            use! noPath = single target
+            Assert.That(noPath.StatusCode, Is.EqualTo HttpStatusCode.Forbidden)
+
+            let rule =
+                Parameters.Access.UpsertPathPermissionParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    Path = path,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            rule.ClaimPermissions.Add(Parameters.Access.ClaimPermissionParameters(Claim = user, DirectoryPermission = "Modify"))
+            use! granted = Client.PostAsync("/authorize/upsert-path-permission", createJsonContent rule)
+            granted.EnsureSuccessStatusCode() |> ignore
+            use! other = single (string parent.BranchId)
+            Assert.That(other.StatusCode, Is.EqualTo HttpStatusCode.Forbidden)
+            use! saved = single target
+            saved.EnsureSuccessStatusCode() |> ignore
+
+            let batch nodes =
+                let p =
+                    Parameters.DirectoryVersion.SaveDirectoryVersionsParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        BranchId = target,
+                        CorrelationId = generateCorrelationId ()
+                    )
+
+                p.DirectoryVersions.AddRange nodes
+                agent.PostAsync("/directory/saveDirectoryVersions", createJsonContent p)
+
+            let sibling = directory (folder + "/server") []
+            use! mixed = batch [ src; sibling ]
+            Assert.That(mixed.StatusCode, Is.EqualTo HttpStatusCode.Forbidden)
+            use! parents = batch [ root; src ]
+            parents.EnsureSuccessStatusCode() |> ignore
+
+            let commit destination (node: DirectoryVersion) =
+                let p = createBranchCommitParameters destination
+                p.DirectoryVersionId <- node.DirectoryVersionId
+                p.Sha256Hash <- node.Sha256Hash
+                agent.PostAsync("/branch/commit", createJsonContent p)
+
+            use! otherDestination = commit parent root
+            Assert.That(otherDestination.StatusCode, Is.EqualTo HttpStatusCode.Forbidden)
+            use! allowed = commit branch root
+            allowed.EnsureSuccessStatusCode() |> ignore
+            let changed = directory folder [ client; sibling ]
+            let forbidden = directory "." [ changed ]
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ sibling; changed; forbidden ]
+            use! denied = commit branch forbidden
+            Assert.That(denied.StatusCode, Is.EqualTo HttpStatusCode.Forbidden)
+            let! current = BranchServerTestHelpers.getBranchAsync repositoryId target
+            Assert.That(current.LatestReference.DirectoryId, Is.EqualTo root.DirectoryVersionId)
+        }
+
     /// Verifies the branch endpoints require authorization scenario.
     [<Test>]
     member _.BranchEndpointsRequireAuthorization() =

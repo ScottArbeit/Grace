@@ -5198,7 +5198,11 @@ components:
       allOf:
         - $ref: '#/components/schemas/DirectoryParameters'
         - type: object
+          required:
+            - BranchId
           properties:
+            BranchId:
+              $ref: '#/components/schemas/BranchId'
             DirectoryVersion:
               $ref: '#/components/schemas/DirectoryVersion'
     GetParameters:
@@ -5236,7 +5240,11 @@ components:
       allOf:
         - $ref: '#/components/schemas/DirectoryParameters'
         - type: object
+          required:
+            - BranchId
           properties:
+            BranchId:
+              $ref: '#/components/schemas/BranchId'
             DirectoryVersions:
               type: array
               items:

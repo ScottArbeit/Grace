@@ -1417,19 +1417,12 @@ module Branch =
     /// Routes the create reference command from parsed options through validation, the SDK call, and result rendering.
     /// Builds the operations a save uses to recover from DirectoryVersions the server no longer has, scoped to the
     /// command's Grace ids.
-    let private saveRecoveryOperations (graceIds: GraceIds) correlationId : MissingDirectoryVersionRecoveryOperations =
+    let internal saveRecoveryOperations (graceIds: GraceIds) correlationId : MissingDirectoryVersionRecoveryOperations =
         {
             SaveDirectoryVersions =
                 fun directoryVersions ->
                     task {
-                        let saveParameters = SaveDirectoryVersionsParameters()
-                        saveParameters.OwnerId <- graceIds.OwnerIdString
-                        saveParameters.OwnerName <- graceIds.OwnerName
-                        saveParameters.OrganizationId <- graceIds.OrganizationIdString
-                        saveParameters.OrganizationName <- graceIds.OrganizationName
-                        saveParameters.RepositoryId <- graceIds.RepositoryIdString
-                        saveParameters.RepositoryName <- graceIds.RepositoryName
-                        saveParameters.CorrelationId <- correlationId
+                        let saveParameters = directoryWriteParameters graceIds correlationId
                         saveParameters.DirectoryVersions <- directoryVersions
 
                         match! DirectoryVersion.SaveDirectoryVersions saveParameters with
@@ -1567,7 +1560,7 @@ module Branch =
 
                 match (validateIncomingParameters, referenceMessage) with
                 | Ok _, Ok referenceMessage ->
-                    let graceIds = parseResult |> getNormalizedIdsAndNames
+                    let! graceIds = getDirectoryWriteIds parseResult
 
                     let! libraries =
                         getCurrentLibraries
@@ -4325,7 +4318,7 @@ module Branch =
 
                             if currentBranch.SaveEnabled
                                && newDirectoryVersions.Any() then
-                                let saveParameters = SaveDirectoryVersionsParameters()
+                                let saveParameters = SaveDirectoryVersionsParameters(BranchId = string currentBranch.BranchId)
                                 saveParameters.OwnerId <- graceIds.OwnerIdString
                                 saveParameters.OwnerName <- graceIds.OwnerName
                                 saveParameters.OrganizationId <- graceIds.OrganizationIdString
@@ -5751,7 +5744,7 @@ module Branch =
                                         task {
                                             if currentBranch.SaveEnabled
                                                && newDirectoryVersions.Any() then
-                                                let saveParameters = SaveDirectoryVersionsParameters()
+                                                let saveParameters = SaveDirectoryVersionsParameters(BranchId = string currentBranch.BranchId)
                                                 saveParameters.OwnerId <- graceIds.OwnerIdString
                                                 saveParameters.OrganizationId <- graceIds.OrganizationIdString
                                                 saveParameters.RepositoryId <- graceIds.RepositoryIdString

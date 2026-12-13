@@ -393,10 +393,25 @@ module BranchServerTestHelpers =
             Assert.That(response.GetRawResponse().Status, Is.EqualTo(int HttpStatusCode.Created))
         }
 
+    /// Test setup stages reusable content on the Repository's initial Branch.
+    let stagingBranchId repositoryId =
+        task {
+            match Array.tryFindIndex ((=) repositoryId) repositoryIds with
+            | Some index -> return repositoryDefaultBranchIds[index]
+            | None ->
+                let parameters = getBranchParameters repositoryId String.Empty
+                parameters.BranchName <- Constants.InitialBranchName
+                use! response = Client.PostAsync("/branch/get", createJsonContent parameters)
+                do! assertOk response
+                let! result = deserializeContent<GraceReturnValue<Branch.BranchDto>> response
+                return string result.ReturnValue.BranchId
+        }
+
     /// Saves directory version through the branch test routes.
     let private saveDirectoryVersionAsync repositoryId (directoryVersion: Grace.Types.Common.DirectoryVersion) =
         task {
-            let parameters = Parameters.DirectoryVersion.SaveDirectoryVersionsParameters()
+            let! branchId = stagingBranchId repositoryId
+            let parameters = Parameters.DirectoryVersion.SaveDirectoryVersionsParameters(BranchId = branchId)
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
@@ -410,7 +425,8 @@ module BranchServerTestHelpers =
     /// Saves directory versions through the branch test routes.
     let saveDirectoryVersionsAsync repositoryId (directoryVersions: Grace.Types.Common.DirectoryVersion seq) =
         task {
-            let parameters = Parameters.DirectoryVersion.SaveDirectoryVersionsParameters()
+            let! branchId = stagingBranchId repositoryId
+            let parameters = Parameters.DirectoryVersion.SaveDirectoryVersionsParameters(BranchId = branchId)
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
@@ -1340,7 +1356,7 @@ type BranchServer() =
             let repositoryId = repositoryIds[0]
             let neverSavedChild, root = BranchServerTestHelpers.createDotRootWithChildDirectoryVersions repositoryId $"absent-child/{Guid.NewGuid():N}"
 
-            let parameters = Parameters.DirectoryVersion.SaveDirectoryVersionsParameters()
+            let parameters = Parameters.DirectoryVersion.SaveDirectoryVersionsParameters(BranchId = repositoryDefaultBranchIds[0])
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
