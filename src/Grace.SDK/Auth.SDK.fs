@@ -38,6 +38,29 @@ module ResponseErrors =
                 | _ -> return GraceError.Create responseBody correlationId
         }
 
+    /// Builds the error for a 404 from its body. Grace answers a missing or hidden organization, repository or branch
+    /// with a GraceError body, which the caller sees as is. A 404 without one means the server has no such route.
+    let fromNotFoundBody (correlationId: string) (route: string) (responseBody: string) =
+        let graceError =
+            if String.IsNullOrWhiteSpace responseBody then
+                None
+            else
+                try
+                    let error = deserialize<GraceError> responseBody
+
+                    if
+                        isNull (box error)
+                        || String.IsNullOrWhiteSpace error.Error
+                    then
+                        None
+                    else
+                        Some error
+                with
+                | _ -> None
+
+        graceError
+        |> Option.defaultWith (fun () -> GraceError.Create $"Server endpoint {route} not found." correlationId)
+
 /// Manages optional bearer-token injection for SDK HTTP clients and authentication discovery calls.
 module Auth =
 
