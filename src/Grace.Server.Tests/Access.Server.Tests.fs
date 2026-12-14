@@ -1743,7 +1743,25 @@ type EndpointAuthorizationTests() =
             let! main = getDefaultBranchAsync repositoryId
             let! parent = BranchServerTestHelpers.createBranchAsync repositoryId main $"Parent{Guid.NewGuid():N}"
             let path = $"rebase-{Guid.NewGuid():N}"
-            let! saved, _, _ = BranchServerTestHelpers.createAnnotatableReferenceWithContentAsync repositoryId parent $"{path}/note.txt" "synthetic rebase"
+            let payload = Text.Encoding.UTF8.GetBytes("synthetic rebase")
+
+            let file =
+                FileVersion.CreateWithHashes
+                    $"{path}/note.txt"
+                    (BranchServerTestHelpers.sha256Hex payload)
+                    (BranchServerTestHelpers.blake3Hex payload)
+                    String.Empty
+                    false
+                    (int64 payload.Length)
+
+            // Rebase validates immediate children even when both References use the same root DirectoryVersion.
+            let nested = BranchServerTestHelpers.createDirectoryVersionWithFile repositoryId path file
+            let root = BranchServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId Constants.RootDirectoryPath [ nested ]
+            do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId payload file
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ nested; root ]
+            use! save = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId parent root.DirectoryVersionId root.Sha256Hash
+            save.EnsureSuccessStatusCode() |> ignore
+            let! saved = BranchServerTestHelpers.getBranchAsync repositoryId (string parent.BranchId)
             let! promoted = BranchServerTestHelpers.promoteLatestSaveAsync repositoryId saved
             let! child = BranchServerTestHelpers.createBranchAsync repositoryId promoted $"Child{Guid.NewGuid():N}"
 
