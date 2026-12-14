@@ -826,18 +826,18 @@ type DiffOwnershipTests() =
     let correlationId = "diff-ownership"
 
     /// Run the actor without Blob storage or reminder delivery.
-    let run cached foreignId (expectWrite: bool) verify =
+    let run cached foreignId incompleteId (expectedWrites: int) verify =
         let document = StoredGrainDocument<Grace.Types.Diff.DiffDto>(box, unbox, (fun () -> Grace.Types.Diff.DiffDto.Default))
 
         document.Document <-
             cached
             |> Option.map (fun id -> box { Grace.Types.Diff.DiffDto.Default with RepositoryId = id; DirectoryVersionId1 = first; DirectoryVersionId2 = second })
 
-        let mutable attemptedWrite = false
+        let mutable attempts = 0
 
         document.BeforeCommit <-
             fun _ ->
-                attemptedWrite <- true
+                attempts <- attempts + 1
                 failwith "Simulated Diff write failure"
 
         let turns = SimulatedGrainTurns("diff-input", TimeSpan.FromSeconds 30.)
@@ -854,6 +854,7 @@ type DiffOwnershipTests() =
                     root.DirectoryVersionId <- id
                     root.RepositoryId <- if id = foreignId then other else repositoryId
                     root.RelativePath <- RelativePath "/"
+                    if id = incompleteId then root.Directories.Add(Guid.NewGuid())
                     let dto = { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = root }
 
                     let target =
@@ -874,32 +875,43 @@ type DiffOwnershipTests() =
                 ActorTestHarness.attachGrain grain grainId factory ignore
                 do! grain.OnActivateAsync System.Threading.CancellationToken.None
                 do! verify (grain :> Grace.Actors.Interfaces.IDiffActor)
-                Assert.That(attemptedWrite, Is.EqualTo(expectWrite))
+                Assert.That(attempts, Is.EqualTo(expectedWrites))
             }
             :> Task)
 
     /// Either foreign root must stop the comparison before persistence.
     [<TestCase(true); TestCase(false); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.RejectForeignRoot(foreignFirst: bool) =
-        run None (if foreignFirst then first else second) false (fun actor ->
+        run None (if foreignFirst then first else second) Guid.Empty 0 (fun actor ->
             task {
                 let! result = actor.Compute repositoryId correlationId
                 Assert.That(result.IsNone, Is.True)
             })
 
-    /// Matching inputs reach storage, where the simulated write failure must be reported.
-    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.MatchingRootsReachStorage() =
-        run None Guid.Empty true (fun actor ->
+    /// An omitted child must fail the comparison before it can invent additions or deletions.
+    [<TestCase(true); TestCase(false); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RejectIncompleteTree(incompleteFirst: bool) =
+        run None Guid.Empty (if incompleteFirst then first else second) 0 (fun actor ->
             task {
                 let! result = actor.Compute repositoryId correlationId
                 Assert.That(result |> Option.exists Result.isError, Is.True)
             })
 
+    /// A failed write must not turn a retry on the same activation into a cache hit.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RetryAfterWriteFailureReachesStorageAgain() =
+        run None Guid.Empty Guid.Empty 2 (fun actor ->
+            task {
+                let! result = actor.Compute repositoryId correlationId
+                Assert.That(result |> Option.exists Result.isError, Is.True)
+                let! retry = actor.GetDiff repositoryId correlationId
+                Assert.That(retry |> Option.exists Result.isError, Is.True)
+            })
+
     /// A stored Diff may only be reused by its Repository, whether read or populated.
     [<TestCase(true); TestCase(false); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ReuseOnlyMatchingDiff(matches: bool) =
-        run (Some(if matches then repositoryId else other)) Guid.Empty false (fun actor ->
+        run (Some(if matches then repositoryId else other)) Guid.Empty Guid.Empty 0 (fun actor ->
             task {
                 let! result = actor.Compute repositoryId correlationId
                 let! read = actor.GetDiff repositoryId correlationId

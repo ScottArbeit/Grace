@@ -137,12 +137,13 @@ module Diff =
                     graceIndex.TryAdd(directory.RelativePath, directory)
                     |> ignore
 
-                if belongsToRepository then
-                    return
-                        createdAt
-                        |> Option.map (fun timestamp -> graceIndex, timestamp)
-                else
-                    return None
+                match belongsToRepository, createdAt with
+                | true, Some timestamp ->
+                    // Traversal can return a partial tree after a child read fails.
+                    match Grace.Actors.DirectoryVersion.validateRecursiveDirectoryVersionsComplete directoryId directories correlationId with
+                    | Error error -> return invalidOp error.Error
+                    | Ok _ -> return Some(graceIndex, timestamp)
+                | _ -> return None
             }
 
         /// Gets a Stream from object storage for a specific FileVersion, using a generated Uri.
@@ -266,15 +267,6 @@ module Diff =
                                                 return! scanForDifferences graceIndex2 graceIndex1
                                         }
 
-                                    //logToConsole $"In Actor.Populate(); got differences."
-
-                                    diffDto <-
-                                        { diffDto with
-                                            OwnerId = repositoryDto.OwnerId
-                                            OrganizationId = repositoryDto.OrganizationId
-                                            RepositoryId = repositoryDto.RepositoryId
-                                        }
-
                                     /// Gets a Stream for a given RelativePath.
                                     let getFileStream (graceIndex: ServerGraceIndex) (relativePath: RelativePath) (repositoryDto: RepositoryDto) =
                                         task {
@@ -358,10 +350,12 @@ module Diff =
                                                 ))
                                         )
 
-                                    diffDto.FileDiffs.AddRange(fileDiffs.ToArray())
-
-                                    diffDto <-
-                                        { diffDto with
+                                    // A failed write must leave the activation free to retry the computation.
+                                    let computed =
+                                        { DiffDto.Default with
+                                            OwnerId = repositoryDto.OwnerId
+                                            OrganizationId = repositoryDto.OrganizationId
+                                            FileDiffs = List<FileDiff>(fileDiffs)
                                             HasDifferences = differences.Count <> 0
                                             RepositoryId = repositoryDto.RepositoryId
                                             DirectoryVersionId1 = directoryVersionId1
@@ -371,8 +365,9 @@ module Diff =
                                             Differences = differences
                                         }
 
-                                    state.State <- diffDto
+                                    state.State <- computed
                                     do! state.WriteStateAsync()
+                                    diffDto <- computed
 
                                     let (deleteCachedStateReminderState: DeleteCachedStateReminderState) =
                                         { DeleteReason = getDiscriminatedUnionCaseName ReminderTypes.DeleteCachedState; CorrelationId = correlationId }
