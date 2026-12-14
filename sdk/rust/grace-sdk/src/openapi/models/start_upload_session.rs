@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 /// StartUploadSession : Event payload recorded when a manifest upload session starts.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StartUploadSession {
+    #[serde(rename = "BranchId", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<Option<uuid::Uuid>>,
     #[serde(rename = "UploadSessionId")]
     pub upload_session_id: uuid::Uuid,
     #[serde(rename = "OwnerId")]
@@ -46,6 +48,7 @@ impl StartUploadSession {
     /// Event payload recorded when a manifest upload session starts.
     pub fn new(upload_session_id: uuid::Uuid, owner_id: uuid::Uuid, organization_id: uuid::Uuid, repository_id: uuid::Uuid, storage_pool_id: String, authorized_scope: String, file_content_hash: String, expected_size: i64, chunking_suite_id: String, sampling_policy_snapshot: String, operation_id: String) -> StartUploadSession {
         StartUploadSession {
+            branch_id: None,
             upload_session_id,
             owner_id,
             organization_id,

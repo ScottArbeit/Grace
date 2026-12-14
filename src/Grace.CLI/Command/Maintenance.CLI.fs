@@ -452,6 +452,7 @@ module Maintenance =
                                                         task {
                                                             let getUploadMetadataForFilesParameters =
                                                                 GetUploadMetadataForFilesParameters(
+                                                                    BranchId = graceIds.BranchIdString,
                                                                     OwnerId = graceIds.OwnerIdString,
                                                                     OwnerName = graceIds.OwnerName,
                                                                     OrganizationId = graceIds.OrganizationIdString,
@@ -664,6 +665,7 @@ module Maintenance =
                                         task {
                                             let getUploadMetadataForFilesParameters =
                                                 GetUploadMetadataForFilesParameters(
+                                                    BranchId = graceIds.BranchIdString,
                                                     OwnerId = graceIds.OwnerIdString,
                                                     OwnerName = graceIds.OwnerName,
                                                     OrganizationId = graceIds.OrganizationIdString,

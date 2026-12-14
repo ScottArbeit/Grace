@@ -24,6 +24,12 @@ export interface StartUploadSession {
      * @type {string}
      * @memberof StartUploadSession
      */
+    BranchId?: string | null;
+    /**
+     *
+     * @type {string}
+     * @memberof StartUploadSession
+     */
     UploadSessionId: string;
     /**
      *
@@ -115,6 +121,7 @@ export function StartUploadSessionFromJSONTyped(json: any, ignoreDiscriminator: 
     }
     return {
 
+        'BranchId': json['BranchId'] == null ? undefined : json['BranchId'],
         'UploadSessionId': json['UploadSessionId'],
         'OwnerId': json['OwnerId'],
         'OrganizationId': json['OrganizationId'],
@@ -140,6 +147,7 @@ export function StartUploadSessionToJSONTyped(value?: StartUploadSession | null,
 
     return {
 
+        'BranchId': value['BranchId'],
         'UploadSessionId': value['UploadSessionId'],
         'OwnerId': value['OwnerId'],
         'OrganizationId': value['OrganizationId'],

@@ -66,6 +66,7 @@ type UploadSessionActorTests() =
             FileContentHash = "blake3:file"
             ExpectedSize = 1_048_576L
             ChunkingSuiteId = RabinChunking.SuiteName
+            BranchId = None
             SamplingPolicySnapshot = "sparse-key-v1"
             OperationId = operationId
             LibraryPreparation = None

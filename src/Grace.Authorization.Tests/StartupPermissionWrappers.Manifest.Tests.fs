@@ -62,6 +62,12 @@ type StartupPermissionWrapperManifestTests() =
     let startupWrapperSecurity =
         let one operation resourceKind = Authorized(operation, resourceKind)
 
+        let upload =
+            AllOf [ one Operation.PathWrite ResourceKind.Path
+                    AnyOf [ one Operation.PathWrite ResourceKind.Repository
+                            AllOf [ one Operation.RepositoryRead ResourceKind.Repository
+                                    one Operation.BranchWrite ResourceKind.Branch ] ] ]
+
         let anyOf operations resourceKind =
             AnyOf(
                 operations
@@ -137,10 +143,10 @@ type StartupPermissionWrapperManifestTests() =
                      "requireWebhookRuleTest", one Operation.WebhookManage ResourceKind.Repository
                      "requireWebhookDeliveryRead", one Operation.WebhookDeliveryRead ResourceKind.Repository
                      "requireWebhookDeliveryShow", one Operation.WebhookDeliveryRead ResourceKind.Repository
-                     "requirePathWrite", one Operation.PathWrite ResourceKind.Path
-                     "requirePathWriteForUploadUri", one Operation.PathWrite ResourceKind.Path
-                     "requirePathWriteForContentBlockUploadUri", one Operation.PathWrite ResourceKind.Path
-                     "requirePathWriteForUploadSession", one Operation.PathWrite ResourceKind.Path
+                     "requirePathWrite", upload
+                     "requirePathWriteForUploadUri", upload
+                     "requirePathWriteForContentBlockUploadUri", upload
+                     "requirePathWriteForUploadSession", upload
                      "requirePathRead", one Operation.PathRead ResourceKind.Path
                      "requireAnnotatePathRead", one Operation.PathRead ResourceKind.Path
                      "requirePathReadForContentBlockDownloadUri", one Operation.PathRead ResourceKind.Path ]
@@ -288,9 +294,26 @@ type StartupPermissionWrapperManifestTests() =
             "startupWrapperSecurity must list every permission wrapper Startup.Server.fs defines, and no others."
         )
 
+        // Upload wrappers delegate the Repository and Branch checks to the same helper.
+        let uploadChecks =
+            File.ReadAllText(Path.Combine(Path.GetDirectoryName startupPath, "Security", "StorageAuthorizationResources.Server.fs"))
+            |> fun source ->
+                Regex
+                    .Match(
+                        source,
+                        @"(?ms)^    let requireUploadScope\b.*?(?=^    let |\z)"
+                    )
+                    .Value
+
         for name, body in definedWrappers do
+            let checks =
+                if body.Contains("StorageAuthorizationResources.requireUploadScope", StringComparison.Ordinal) then
+                    body + uploadChecks
+                else
+                    body
+
             let namedOperations =
-                operationRegex.Matches(body)
+                operationRegex.Matches(checks)
                 |> Seq.map (fun operation -> operation.Groups["operation"].Value)
                 |> Set.ofSeq
 

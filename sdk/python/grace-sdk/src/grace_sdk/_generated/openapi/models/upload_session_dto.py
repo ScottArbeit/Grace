@@ -20,7 +20,7 @@ import json
 
 from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, field_validator
-from typing import Any, ClassVar, Dict, List
+from typing import Any, ClassVar, Dict, List, Optional
 from typing_extensions import Annotated
 from uuid import UUID
 from grace_sdk._generated.openapi.models.block_upload_intent import BlockUploadIntent
@@ -36,6 +36,7 @@ class UploadSessionDto(BaseModel):
     """
     Server state snapshot for a manifest upload session.
     """ # noqa: E501
+    branch_id: Optional[UUID] = Field(default=None, alias="BranchId")
     var_class: StrictStr = Field(alias="Class")
     upload_session_id: UUID = Field(alias="UploadSessionId")
     owner_id: UUID = Field(alias="OwnerId")
@@ -58,7 +59,7 @@ class UploadSessionDto(BaseModel):
     cleanup_reminder_scheduled_at: datetime = Field(alias="CleanupReminderScheduledAt")
     cleanup_reminder_operation_id: StrictStr = Field(description="Caller-supplied idempotency key for one upload-session operation.", alias="CleanupReminderOperationId")
     last_operation_id: StrictStr = Field(description="Caller-supplied idempotency key for one upload-session operation.", alias="LastOperationId")
-    __properties: ClassVar[List[str]] = ["Class", "UploadSessionId", "OwnerId", "OrganizationId", "RepositoryId", "StoragePoolId", "AuthorizedScope", "FileContentHash", "ExpectedSize", "ChunkingSuiteId", "SamplingPolicySnapshot", "LifecycleState", "StartedAt", "CompletedAt", "FinalizedManifestAddress", "BlockUploadIntents", "ConfirmedBlockUploads", "DedupeDiscovery", "ClaimedReuseRanges", "CleanupReminderScheduledAt", "CleanupReminderOperationId", "LastOperationId"]
+    __properties: ClassVar[List[str]] = ["BranchId", "Class", "UploadSessionId", "OwnerId", "OrganizationId", "RepositoryId", "StoragePoolId", "AuthorizedScope", "FileContentHash", "ExpectedSize", "ChunkingSuiteId", "SamplingPolicySnapshot", "LifecycleState", "StartedAt", "CompletedAt", "FinalizedManifestAddress", "BlockUploadIntents", "ConfirmedBlockUploads", "DedupeDiscovery", "ClaimedReuseRanges", "CleanupReminderScheduledAt", "CleanupReminderOperationId", "LastOperationId"]
 
     @field_validator('var_class')
     def var_class_validate_enum(cls, value):
@@ -150,6 +151,11 @@ class UploadSessionDto(BaseModel):
                 if _item_claimed_reuse_ranges:
                     _items.append(_item_claimed_reuse_ranges.to_dict())
             _dict['ClaimedReuseRanges'] = _items
+        # set to None if branch_id (nullable) is None
+        # and model_fields_set contains the field
+        if self.branch_id is None and "branch_id" in self.model_fields_set:
+            _dict['BranchId'] = None
+
         return _dict
 
     @classmethod
@@ -162,6 +168,7 @@ class UploadSessionDto(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
+            "BranchId": obj.get("BranchId"),
             "Class": obj.get("Class"),
             "UploadSessionId": obj.get("UploadSessionId"),
             "OwnerId": obj.get("OwnerId"),

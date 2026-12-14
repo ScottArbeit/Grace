@@ -373,6 +373,7 @@ type LibraryActorTests() =
             FileContentHash = upload.FileContentHash
             ExpectedSize = upload.ExpectedSize
             ChunkingSuiteId = upload.ChunkingSuiteId
+            BranchId = None
             SamplingPolicySnapshot = upload.SamplingPolicySnapshot
             OperationId = $"Library-prepare:{operation:D}"
             LibraryPreparation = Some { OperationId = operation; PrincipalId = "user:test"; ExpectedSha256 = String.replicate 64 "a" }

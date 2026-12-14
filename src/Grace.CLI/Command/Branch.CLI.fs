@@ -1436,6 +1436,7 @@ module Branch =
                     task {
                         let parameters =
                             Storage.GetUploadMetadataForFilesParameters(
+                                BranchId = graceIds.BranchIdString,
                                 OwnerId = graceIds.OwnerIdString,
                                 OwnerName = graceIds.OwnerName,
                                 OrganizationId = graceIds.OrganizationIdString,
@@ -1655,6 +1656,7 @@ module Branch =
                                             if fileVersionsToUpload.Count() > 0 then
                                                 let getUploadMetadataForFilesParameters =
                                                     Storage.GetUploadMetadataForFilesParameters(
+                                                        BranchId = graceIds.BranchIdString,
                                                         OwnerId = graceIds.OwnerIdString,
                                                         OwnerName = graceIds.OwnerName,
                                                         OrganizationId = graceIds.OrganizationIdString,
@@ -1791,6 +1793,7 @@ module Branch =
 
                         let getUploadMetadataForFilesParameters =
                             Storage.GetUploadMetadataForFilesParameters(
+                                BranchId = graceIds.BranchIdString,
                                 OwnerId = graceIds.OwnerIdString,
                                 OwnerName = graceIds.OwnerName,
                                 OrganizationId = graceIds.OrganizationIdString,
@@ -4278,6 +4281,7 @@ module Branch =
 
                                 let getUploadMetadataForFilesParameters =
                                     Storage.GetUploadMetadataForFilesParameters(
+                                        BranchId = string currentBranch.BranchId,
                                         OwnerId = graceIds.OwnerIdString,
                                         OwnerName = graceIds.OwnerName,
                                         OrganizationId = graceIds.OrganizationIdString,

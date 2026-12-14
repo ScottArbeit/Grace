@@ -687,11 +687,31 @@ module Application =
         let requireWebhookDeliveryShow: HttpHandler =
             AuthorizationMiddleware.requiresPermissionResolved WebhookDelivery.resolveStoredDeliveryForRead<Webhook.ShowWebhookDeliveryParameters>
 
+        /// Only a live Branch belonging to the request's Repository can authorize the upload.
+        let uploadBranchExists context branchId =
+            task {
+                let ids = Services.getGraceIds context
+                let correlationId = Services.getCorrelationId context
+                let actor = Grace.Actors.Extensions.ActorProxy.Branch.CreateActorProxy branchId ids.RepositoryId correlationId
+                let! branch = actor.Get correlationId
+
+                return
+                    branch.BranchId = branchId
+                    && branch.RepositoryId = ids.RepositoryId
+                    && branch.OwnerId = ids.OwnerId
+                    && branch.OrganizationId = ids.OrganizationId
+                    && branch.DeletedAt.IsNone
+            }
+
         /// Handles the Grace Server require path write request.
-        let requirePathWrite: HttpHandler = AuthorizationMiddleware.requiresPermissions Operation.PathWrite uploadPathResourcesFromContext
+        let requirePathWrite: HttpHandler =
+            AuthorizationMiddleware.requiresPermissions Operation.PathWrite uploadPathResourcesFromContext
+            |> StorageAuthorizationResources.requireUploadScope uploadBranchExists
 
         /// Handles the Grace Server require path write for upload uri request.
-        let requirePathWriteForUploadUri: HttpHandler = AuthorizationMiddleware.requiresPermissions Operation.PathWrite uploadUriResourcesFromContext
+        let requirePathWriteForUploadUri: HttpHandler =
+            AuthorizationMiddleware.requiresPermissions Operation.PathWrite uploadUriResourcesFromContext
+            |> StorageAuthorizationResources.requireUploadScope uploadBranchExists
 
         /// Handles the Grace Server require path read request.
         let requirePathRead: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.PathRead downloadPathResourceFromContext
@@ -700,14 +720,18 @@ module Application =
         let requireAnnotatePathRead: HttpHandler = AuthorizationMiddleware.requiresPermissionResolved annotatePathResourceFromContext
 
         /// Handles the Grace Server require path write for content block upload uri request.
-        let requirePathWriteForContentBlockUploadUri: HttpHandler = AuthorizationMiddleware.requiresPermissionResolved contentBlockUploadPathResourceFromContext
+        let requirePathWriteForContentBlockUploadUri: HttpHandler =
+            AuthorizationMiddleware.requiresPermissionResolved contentBlockUploadPathResourceFromContext
+            |> StorageAuthorizationResources.requireUploadScope uploadBranchExists
 
         /// Handles the Grace Server require path read for content block download uri request.
         let requirePathReadForContentBlockDownloadUri: HttpHandler =
             AuthorizationMiddleware.requiresPermissionResolved contentBlockDownloadPathResourceFromContext
 
         /// Handles the Grace Server require path write for upload session request.
-        let requirePathWriteForUploadSession: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.PathWrite uploadSessionPathResourceFromContext
+        let requirePathWriteForUploadSession: HttpHandler =
+            AuthorizationMiddleware.requiresPermission Operation.PathWrite uploadSessionPathResourceFromContext
+            |> StorageAuthorizationResources.requireUploadScope uploadBranchExists
 
         let activeAgentSessionsByAgentKey = ConcurrentDictionary<string, AgentSessionInfo>()
         let activeAgentSessionsBySessionId = ConcurrentDictionary<string, string>()

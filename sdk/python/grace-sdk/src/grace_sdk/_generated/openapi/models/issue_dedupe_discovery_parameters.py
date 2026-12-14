@@ -40,6 +40,7 @@ class IssueDedupeDiscoveryParameters(BaseModel):
     organization_name: Optional[StrictStr] = Field(default=None, alias="OrganizationName")
     repository_id: Optional[StrictStr] = Field(default=None, alias="RepositoryId")
     repository_name: Optional[StrictStr] = Field(default=None, alias="RepositoryName")
+    branch_id: Optional[StrictStr] = Field(default=None, description="Required when relying on BranchWriter. Omit for Repository-wide uploads. Use the same BranchId throughout an UploadSession.", alias="BranchId")
     upload_session_id: Optional[UUID] = Field(default=None, alias="UploadSessionId")
     authorized_scope: Optional[StrictStr] = Field(default=None, alias="AuthorizedScope")
     operation_id: Optional[StrictStr] = Field(default=None, description="Caller-supplied idempotency key for one upload-session operation.", alias="OperationId")
@@ -47,7 +48,7 @@ class IssueDedupeDiscoveryParameters(BaseModel):
     minimum_reuse_run_length: Optional[Annotated[int, Field(strict=True, ge=1)]] = Field(default=None, alias="MinimumReuseRunLength")
     key_chunk_addresses: Optional[Annotated[List[Annotated[str, Field(strict=True)]], Field(max_length=256)]] = Field(default=None, alias="KeyChunkAddresses")
     hints: Optional[Annotated[List[ContentBlockReuseRangeHint], Field(max_length=1024)]] = Field(default=None, alias="Hints")
-    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "UploadSessionId", "AuthorizedScope", "OperationId", "ExpiresAt", "MinimumReuseRunLength", "KeyChunkAddresses", "Hints"]
+    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "BranchId", "UploadSessionId", "AuthorizedScope", "OperationId", "ExpiresAt", "MinimumReuseRunLength", "KeyChunkAddresses", "Hints"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -115,6 +116,7 @@ class IssueDedupeDiscoveryParameters(BaseModel):
             "OrganizationName": obj.get("OrganizationName"),
             "RepositoryId": obj.get("RepositoryId"),
             "RepositoryName": obj.get("RepositoryName"),
+            "BranchId": obj.get("BranchId"),
             "UploadSessionId": obj.get("UploadSessionId"),
             "AuthorizedScope": obj.get("AuthorizedScope"),
             "OperationId": obj.get("OperationId"),

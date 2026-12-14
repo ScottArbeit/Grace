@@ -8970,6 +8970,7 @@ module Watch =
 
             let getUploadMetadataForFilesParameters =
                 GetUploadMetadataForFilesParameters(
+                    BranchId = string (Current().BranchId),
                     OwnerId = $"{Current().OwnerId}",
                     OrganizationId = $"{Current().OrganizationId}",
                     RepositoryId = $"{Current().RepositoryId}",

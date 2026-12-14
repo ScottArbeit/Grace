@@ -124,6 +124,7 @@ type ManifestUploadSdkTests() =
             OrganizationName = "org"
             RepositoryId = Guid.Parse("11111111-1111-1111-1111-111111111111")
             RepositoryName = "repo"
+            BranchId = "44444444-4444-4444-4444-444444444444"
             AuthorizedScope = fileVersion.RelativePath
             FileVersion = fileVersion
             LocalFilePath = tempPath
@@ -260,6 +261,7 @@ type ManifestUploadSdkTests() =
                     {
                         StartSession =
                             fun parameters ->
+                                Assert.That(parameters.BranchId, Is.EqualTo("44444444-4444-4444-4444-444444444444"))
                                 Assert.That(parameters.AuthorizedScope, Is.EqualTo(fileVersion.RelativePath))
                                 calls.Add("start")
                                 sessionIds.Add(parameters.UploadSessionId)
@@ -270,20 +272,24 @@ type ManifestUploadSdkTests() =
                                 ManifestUploadSdkTests.EmptyDiscovery correlationId parameters.KeyChunkAddresses.Length
                         IssueDedupeDiscovery =
                             fun parameters ->
+                                Assert.That(parameters.BranchId, Is.EqualTo("44444444-4444-4444-4444-444444444444"))
                                 calls.Add("issue-discovery")
                                 ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
                         ClaimReuseRanges =
                             fun parameters ->
+                                Assert.That(parameters.BranchId, Is.EqualTo("44444444-4444-4444-4444-444444444444"))
                                 calls.Add("claim")
                                 ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
                         RegisterBlockUpload =
                             fun parameters ->
+                                Assert.That(parameters.BranchId, Is.EqualTo("44444444-4444-4444-4444-444444444444"))
                                 Assert.That(parameters.AuthorizedScope, Is.EqualTo(fileVersion.RelativePath))
                                 calls.Add($"register:{parameters.ContentBlockAddress}")
                                 Assert.That(parameters.ExpectedPayloadLength, Is.GreaterThan(0L))
                                 ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
                         UploadContentBlock =
                             fun parameters payload ->
+                                Assert.That(parameters.BranchId, Is.EqualTo("44444444-4444-4444-4444-444444444444"))
                                 Assert.That(parameters.AuthorizedScope, Is.EqualTo(fileVersion.RelativePath))
                                 Assert.That(parameters.UploadSessionId, Is.EqualTo(sessionIds[0]))
                                 calls.Add($"upload:{parameters.ContentBlockAddress}")
@@ -298,6 +304,7 @@ type ManifestUploadSdkTests() =
                                 Task.FromResult(Ok(GraceReturnValue.Create placement correlationId))
                         ConfirmBlockUploaded =
                             fun parameters ->
+                                Assert.That(parameters.BranchId, Is.EqualTo("44444444-4444-4444-4444-444444444444"))
                                 Assert.That(parameters.AuthorizedScope, Is.EqualTo(fileVersion.RelativePath))
                                 calls.Add($"confirm:{parameters.ContentBlockAddress}")
                                 confirmedBlocks[parameters.ContentBlockAddress] <- parameters.Payload
@@ -305,6 +312,7 @@ type ManifestUploadSdkTests() =
                                 ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
                         FinalizeManifest =
                             fun parameters ->
+                                Assert.That(parameters.BranchId, Is.EqualTo("44444444-4444-4444-4444-444444444444"))
                                 Assert.That(parameters.AuthorizedScope, Is.EqualTo(fileVersion.RelativePath))
                                 calls.Add("finalize")
                                 finalizedManifest <- Some parameters.Manifest
@@ -493,11 +501,13 @@ type ManifestUploadSdkTests() =
             /// Builds whole file upload test data used to exercise CLI manifest Upload behavior.
             let wholeFileUpload (parameters: GetUploadMetadataForFilesParameters) =
                 task {
+                    Assert.That(parameters.BranchId, Is.EqualTo("44444444-4444-4444-4444-444444444444"))
                     wholeFileFallbacks.Add(parameters.FileVersions)
                     return Ok(GraceReturnValue.Create parameters.FileVersions correlationId)
                 }
 
             let parameters = ManifestUploadSdkTests.UploadParameters correlationId [| manifestFile; ineligibleFile |]
+            parameters.BranchId <- "44444444-4444-4444-4444-444444444444"
 
             let! result = Services.uploadFilesToObjectStorageWithClients manifestUpload wholeFileUpload parameters
 
