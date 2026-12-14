@@ -435,6 +435,7 @@ module AspireTestHost =
                 "cosmosdb-emulator"
                 "azurite"
                 "redis"
+                "operations-sql"
             ]
 
         /// The test host that owns a run. A process id means something only in the process-id space it came from, and
@@ -1480,6 +1481,7 @@ module AspireTestHost =
             if not <| String.IsNullOrWhiteSpace bootstrapUserId then
                 Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceAuthzBootstrapSystemAdminUsers, bootstrapUserId)
 
+            Program.HostedOperationsConnection() |> ignore
             let serviceBusConnectionString = requireTestServiceBusConnectionString ()
             let serviceBusTopic = $"grace-test-{Guid.NewGuid():N}"
             let serviceBusSubscription = "grace-server"

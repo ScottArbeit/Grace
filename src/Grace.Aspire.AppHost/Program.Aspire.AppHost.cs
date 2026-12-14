@@ -292,6 +292,20 @@ public partial class Program
         }
     }
 
+    /// <summary>Hosted validation must choose its own SQL target before creating any external resources.</summary>
+    internal static string? HostedOperationsConnection()
+    {
+        if (Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTestOperationsSqlContainer) == "1")
+            return null;
+
+        const string name = "GRACE_TEST_OPERATIONS_SQL_CONNECTION_STRING";
+        var connection = Environment.GetEnvironmentVariable(name);
+        if (string.IsNullOrWhiteSpace(connection))
+            throw new InvalidOperationException($"Set {name} to the SQL Server 2025 test database connection string.");
+
+        return connection;
+    }
+
     /// <summary>Starts the AppHost and returns its exit code. It returns rather than calling Environment.Exit, because
     /// Aspire's test builder runs Main inside the test process, where Environment.Exit would end the test run.</summary>
     private static int Main(string[] args)
@@ -312,7 +326,7 @@ public partial class Program
             IDistributedApplicationBuilder builder = DistributedApplication.CreateBuilder(CreateBuilderOptions(args));
 
             // Run-mode switch:
-            //   - Local (default): Azurite, Cosmos emulator, and Redis with Azure Service Bus
+            //   - Local (default): Azurite, Cosmos emulator, Redis and Operations SQL with Azure Service Bus
             //   - Azure: debug locally, but use real Azure resources (connection strings from config/env/user-secrets)
             var resourceMode =
                 Environment.GetEnvironmentVariable(AspireResourceModeEnvVar)
@@ -527,6 +541,29 @@ public partial class Program
                     // DebugLocal (default): containers/emulators
                     // -------------------------
                     Console.WriteLine("Configuring Grace.Server for DebugLocal with local emulators.");
+                    // Both DebugLocal launchers set GRACE_TESTING. The isolated launcher also supplies a run id.
+                    var hosted = testRunId is not null && isolatedRunId is null;
+                    var connection = hosted
+                        ? HostedOperationsConnection()
+                        : ResolveSetting(configuration, OperationsSqlConnectionStringSettingName)
+                            ?? throw new InvalidOperationException($"Set {OperationsSqlConnectionStringSettingName} for DebugLocal.");
+
+                    if (connection is null)
+                    {
+                        var operations = builder.AddSqlServer("operations-sql")
+                            .WithImageTag("2025-latest")
+                            .WithContainerName($"operations-sql-{testRunId}")
+                            .WithLifetime(ContainerLifetime.Session)
+                            .AddDatabase("operations", "GraceOperations");
+                        graceServer
+                            .WithEnvironment(OperationsSqlConnectionStringSettingName, operations.Resource.ConnectionStringExpression)
+                            .WaitFor(operations);
+                    }
+                    else
+                    {
+                        graceServer.WithEnvironment(OperationsSqlConnectionStringSettingName, connection);
+                    }
+
                     graceServer.WithEnvironment(async context =>
                     {
                         var endpoint = await redisEndpoint.GetValueAsync(context.CancellationToken);

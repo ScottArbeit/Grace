@@ -77,6 +77,20 @@ open System.Security.Claims
 /// Contains Grace Server application behavior and supporting helpers.
 module Application =
 
+    /// Encode the counter clock as Unix seconds and nanoseconds within the second without rounding across UTC days.
+    let internal storageChangeJson (batch: RepositoryStorageMeter.ChangeBatch) =
+        batch
+        |> List.map (fun (id, change) ->
+            {|
+                StoragePoolId = id.StoragePoolId
+                ManifestAddress = id.ManifestAddress
+                Revision = id.Revision
+                LogicalBytesDelta = change.LogicalBytesDelta
+                RecordedAtSeconds = change.RecordedAt.ToUnixTimeSeconds()
+                RecordedAtNanoseconds = change.RecordedAt.InUtc().NanosecondOfSecond
+            |})
+        |> System.Text.Json.JsonSerializer.Serialize
+
     /// Waits until a local Cosmos sentinel write and its cleanup have both completed successfully.
     let internal waitForLocalCosmosWriteReadiness
         maxAttempts
@@ -2343,6 +2357,15 @@ module Application =
                 invalidOp "The library token secret must decode to at least 32 bytes."
 
             services.AddSingleton<byte array>(libraryTokenKey)
+            |> ignore
+
+            let storageChanges =
+                Grace.Operations.Data.OperationsStorageChanges(configuration[getConfigKey Constants.EnvironmentVariables.OperationsSqlConnectionString])
+
+            let recordChanges: RepositoryStorageMeter.RecordChanges =
+                fun ct repositoryId batch -> storageChanges.RecordAsync(repositoryId, storageChangeJson batch, ct) :> Task
+
+            services.AddSingleton<RepositoryStorageMeter.RecordChanges>(recordChanges)
             |> ignore
 
             services.AddSingleton<IRepositoryCounterRecentResult> (fun serviceProvider ->
