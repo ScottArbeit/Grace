@@ -4326,6 +4326,77 @@ type LibraryActorTests() =
             Assert.That(prepared, Is.EqualTo expected, sprintf "PrepareContent returned %A." description)
         }
 
+    /// Lose Prepare after Start, then lose the permanent rejection. Both retries use fresh actors over committed state.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member this.LostPrepareAndLostExpiryReceipt() =
+        let upload = UploadSessionProgressFixture()
+        let mutable replay = false
+
+        let factory =
+            ActorTestHarness.grainFactory (fun kind key ->
+                if kind = typeof<Grace.Actors.Interfaces.IUploadSessionActor> then
+                    if replay then failwith "Receipt replay reopened the upload."
+                    box upload.Actor
+                elif kind = typeof<Grace.Actors.Interfaces.IReminderActor> then
+                    box (upload.Reminders.Reminder(unbox<Guid> key))
+                else
+                    failwith $"Unexpected grain {kind.Name}.")
+
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                let storage = LibraryMemoryTestStorage()
+                storage.Store("Grace.Library.Control.v2", repositoryId.ToString("D"), controlWith longRootCatalog 0L 0 0)
+
+                let start =
+                    { startFor (operationUpload operationId upload.Started) operationId with
+                        OwnerId = Guid.NewGuid()
+                        OrganizationId = Guid.NewGuid()
+                        ChunkingSuiteId = RabinChunking.SuiteName
+                        SamplingPolicySnapshot = "sparse-key-v1"
+                    }
+
+                do! upload.Activate()
+                let first, provider = actorOver storage factory
+                use _first = provider
+                let! lost = first.PrepareContent start "lost-prepare"
+                Assert.That(Result.isOk lost, Is.True)
+                Assert.That(upload.StoredSession.UploadSessionId, Is.EqualTo start.UploadSessionId)
+                let deadline = upload.Started + Duration.FromHours 1
+                upload.AdvanceTo deadline
+                do! upload.Activate()
+                let retry, provider = actorOver storage factory
+                use _retry = provider
+                let! expired = retry.PrepareContent start "retry-prepare"
+                Assert.That(expired, Is.EqualTo(Error RejectionReason.PreparedContentExpired: Result<UploadSessionDto, string>))
+                Assert.That(Grace.Actors.UploadSession.inactivityDeadline upload.StoredEvents, Is.EqualTo(Some deadline))
+
+                Assert.That(
+                    upload.StoredEvents
+                    |> Array.exists (fun e ->
+                        match e.Event with
+                        | UploadSessionEventType.Expired _ -> true
+                        | _ -> false),
+                    Is.True
+                )
+
+                do! upload.Activate()
+                let create = LibraryChangeCommand.CreateFile(operationId, "create-file", longRootParent, "new.txt", start.UploadSessionId)
+                let! submitted = retry.Submit create "user:test" authorization "lost-submit"
+                let receipt = receiptOf submitted
+                Assert.That(receipt.Outcome, Is.EqualTo OutcomeKind.Rejected)
+                Assert.That(receipt.ReasonCode, Is.EqualTo(Some RejectionReason.PreparedContentExpired))
+                Assert.That(this.HasReceipt storage operationId, Is.True)
+
+                let writes = storage.WriteCount
+                replay <- true
+                let restarted, provider = actorOver storage factory
+                use _restarted = provider
+                let! repeated = restarted.Submit create "user:test" authorization "replay"
+                Assert.That(receiptOf repeated, Is.EqualTo receipt)
+                Assert.That(storage.WriteCount, Is.EqualTo writes, "Replay must not rewrite the rejection.")
+            }
+            :> Task)
+
     /// Runs one #1144 story in this process. Only a child process started by `folderRestoreInChild` calls it.
     member this.RunFolderRestore(scenario: string) : Task =
         match scenario with

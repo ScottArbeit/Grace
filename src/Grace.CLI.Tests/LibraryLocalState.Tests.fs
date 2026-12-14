@@ -5,6 +5,9 @@ open Grace.CLI.Command
 open Grace.CLI.LibraryOperation
 open Grace.CLI.LibraryLocalState
 open Grace.Shared.Utilities
+open Grace.Shared.Parameters.Library
+open Grace.Types.Common
+open System.Threading.Tasks
 open Grace.Types.Library
 open Microsoft.Data.Sqlite
 open NUnit.Framework
@@ -4125,6 +4128,84 @@ module LibraryLocalStateTests =
             Change = None
             ReasonCode = Some RejectionReason.PreparedContentExpired
             CurrentLibraryCatalog = None
+        }
+
+    /// Prepare committed before its reply was lost. Even a second lost reply must leave the original request replayable.
+    [<Test>]
+    let ``a lost Prepare before freeze recovers one Save after expiry and a lost receipt`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let root, db = location ()
+            do! initialize db
+            let initial, _ = prepared ()
+            let repo = Guid.Parse "11111111-1111-1111-1111-111111111111"
+            enable db { initial with RepositoryId = repo; Catalog = { initial.Catalog with RepositoryId = repo } }
+            let configuration = Grace.Shared.Client.Configuration.GraceConfiguration()
+            configuration.RepositoryId <- repo
+            configuration.ObjectDirectory <- root
+            configuration.GraceStatusFile <- db
+            let placement = { Parent = { Kind = "root"; LibraryPath = Some "Library"; ItemId = None }; Name = "notes.txt" }
+            let save = { savedNotes 1L sampleBytes (SavedBase.NewFile placement) with OperationId = Guid.Parse "22222222-2222-2222-2222-222222222222" }
+            File.WriteAllBytes(LibraryFilesystem.objectPath configuration save.SourceObject.Value, sampleBytes)
+            insertOperation db repo save
+
+            let read () =
+                readOperations db repo
+                |> Array.find (fun op -> op.OperationId = save.OperationId)
+
+            let mutable replies = 0
+            let mutable requests = []
+
+            /// Only the specific expiry response permits submitting without an upload.
+            let prepare (p: PrepareLibraryContentParameters) =
+                Assert.That(p.OperationId, Is.EqualTo save.OperationId)
+                replies <- replies + 1
+                if replies = 1 then raise (IOException "lost Prepare")
+                let error = GraceError.Create "gone" "test"
+                error.Properties[ "StatusCode" ] <- "Gone"
+                error.Properties[ "ReasonCode" ] <- if replies = 2 then "other" else RejectionReason.PreparedContentExpired
+                Task.FromResult(Error error)
+
+            /// Check the server's known session identity and drop the first receipt.
+            let submit (request: SubmitLibraryChangeParameters) =
+                Assert.That(request.UploadSessionId.Value, Is.EqualTo(Guid.Parse "33cc4a90-bb3f-fc5a-9e8d-150b2e25fb2a"))
+                Assert.That(request.OperationId, Is.EqualTo save.OperationId)
+                requests <- serialize request :: requests
+                if requests.Length = 1 then raise (IOException "lost receipt")
+
+                match Grace.Shared.Validation.Library.toChangeCommand repo request with
+                | LibraryChangeCommand.CreateFile (_, hash, _, _, _) ->
+                    Task.FromResult(Ok(GraceReturnValue.Create { expiredReceipt save with RequestHash = hash } "test"))
+                | _ -> failwith "Expected CreateFile."
+
+            let run () =
+                LibrarySynchronization.submitLocalWith
+                    (fun _ _ _ -> Task.FromResult())
+                    prepare
+                    submit
+                    Grace.SDK.ManifestUpload.serverClient
+                    configuration
+                    (string replies)
+                    (read ())
+                |> fun work -> work.GetAwaiter().GetResult()
+
+            throws<IOException> (run >> ignore)
+            throws<InvalidOperationException> (run >> ignore)
+            Assert.That(read (), Is.EqualTo save)
+            throws<IOException> (run >> ignore)
+            let frozen = (read ()).RequestJson.Value
+            let retired = run ()
+
+            let live =
+                readOperations db repo
+                |> Array.filter (fun op -> not op.Terminal)
+                |> Array.exactlyOne
+
+            Assert.That(requests, Is.EqualTo [ frozen; frozen ])
+            Assert.That(replacementOf retired, Is.EqualTo(Some live.OperationId))
+            Assert.That(live.SourceObject, Is.EqualTo save.SourceObject)
         }
 
     /// Stores a save's progress the way submit does before it hears back: its request frozen and its upload complete.

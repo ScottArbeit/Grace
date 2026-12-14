@@ -19,6 +19,7 @@
         <Compile Include="Extensions\MemoryCache.Extensions.Actor.fs" />
         <Compile Include="Constants.Actor.fs" />
         <Compile Include="Types.Actor.fs" />
+        <Compile Include="..\Grace.Shared\LibraryIdentity.Shared.fs" Link="LibraryIdentity.Shared.fs" />
         <Compile Include="LibraryDecision.Actor.fs" />
         <Compile Include="LibraryTransfer.Actor.fs" />
         <Compile Include="Interfaces.Actor.fs" />
