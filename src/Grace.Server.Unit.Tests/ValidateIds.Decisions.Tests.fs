@@ -42,6 +42,23 @@ type ValidateIdsDecisionsTests() =
     let endpointWithMetadata (metadata: obj array) =
         Endpoint(RequestDelegate(fun _ -> Task.CompletedTask), EndpointMetadataCollection(metadata), "test endpoint")
 
+    /// A POST and a GET on the same path are different routes: each resolves its own body type, whichever ValidateIds
+    /// saw first, and a route with a token in it resolves its own type for every token.
+    [<Test>]
+    member _.BodyTypeCacheResolvesEachRoutesOwnBodyType() =
+        let post = endpointWithMetadata [| typeof<BodyWithAllEntityProperties> |]
+        let get = endpointWithMetadata [||]
+        let cache = ValidateIdsDecisions.BodyTypeCache()
+
+        Assert.That(cache.Resolve("/libraries/content/read", post), Is.EqualTo(Some typeof<BodyWithAllEntityProperties>))
+        Assert.That(cache.Resolve("/libraries/content/read", get), Is.EqualTo(None), "The GET has no body type of its own.")
+        Assert.That(cache.Resolve("/libraries/content/another-token", get), Is.EqualTo(None))
+        Assert.That(cache.Resolve("/libraries/content/read", post), Is.EqualTo(Some typeof<BodyWithAllEntityProperties>))
+
+        let getFirst = ValidateIdsDecisions.BodyTypeCache()
+        Assert.That(getFirst.Resolve("/libraries/content/read", get), Is.EqualTo(None))
+        Assert.That(getFirst.Resolve("/libraries/content/read", post), Is.EqualTo(Some typeof<BodyWithAllEntityProperties>), "The POST has its own body type.")
+
     /// Verifies that ignored Paths Return No Body Type.
     [<Test>]
     member _.IgnoredPathsReturnNoBodyType() =
@@ -260,32 +277,102 @@ type ValidateIdsDecisionsTests() =
             Assert.That(error, Is.EqualTo(Some expected))
         }
 
-    /// Verifies that not Found Error Selection Preserves Id Versus Name Only Errors.
-    [<TestCase(ValidateIdsDecisions.EntityKind.Owner, true)>]
-    [<TestCase(ValidateIdsDecisions.EntityKind.Owner, false)>]
+    /// An Owner that doesn't resolve keeps its precise 400: by Id it names the Id, by name the Owner. Owner names are public.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    member _.UnresolvedOwnerKeepsItsPreciseBadRequest(hasId: bool) =
+        let id = if hasId then Guid.NewGuid().ToString() else ""
+        let correlationId = "corr-unresolved-owner"
+
+        let expected =
+            if hasId then
+                OwnerError.getErrorMessage OwnerError.OwnerIdDoesNotExist
+            else
+                OwnerError.getErrorMessage OwnerError.OwnerDoesNotExist
+
+        match ValidateIdsDecisions.unresolvedEntityRefusal ValidateIdsDecisions.EntityKind.Owner id correlationId with
+        | ValidateIdsDecisions.ValidateIdsRefusal.BadRequest error ->
+            Assert.That(error.Error, Is.EqualTo(expected))
+            Assert.That(error.CorrelationId, Is.EqualTo(correlationId))
+        | ValidateIdsDecisions.ValidateIdsRefusal.NotFound -> Assert.Fail("An unresolved Owner must keep its 400.")
+
+    /// An Organization, Repository or Branch that doesn't resolve gets the not-found answer a hidden one gets, whether it
+    /// was named by Id or by name (#1117).
     [<TestCase(ValidateIdsDecisions.EntityKind.Organization, true)>]
     [<TestCase(ValidateIdsDecisions.EntityKind.Organization, false)>]
     [<TestCase(ValidateIdsDecisions.EntityKind.Repository, true)>]
     [<TestCase(ValidateIdsDecisions.EntityKind.Repository, false)>]
     [<TestCase(ValidateIdsDecisions.EntityKind.Branch, true)>]
     [<TestCase(ValidateIdsDecisions.EntityKind.Branch, false)>]
-    member _.NotFoundErrorSelectionPreservesIdVersusNameOnlyErrors(entityKind: ValidateIdsDecisions.EntityKind, hasId: bool) =
+    member _.UnresolvedOrganizationRepositoryOrBranchIsNotFound(entityKind: ValidateIdsDecisions.EntityKind, hasId: bool) =
         let id = if hasId then Guid.NewGuid().ToString() else ""
-        let result = ValidateIdsDecisions.notFoundErrorMessage entityKind id
+        let refusal = ValidateIdsDecisions.unresolvedEntityRefusal entityKind id "corr-unresolved-entity"
 
-        let expected =
-            match entityKind, hasId with
-            | ValidateIdsDecisions.EntityKind.Owner, true -> OwnerError.getErrorMessage OwnerError.OwnerIdDoesNotExist
-            | ValidateIdsDecisions.EntityKind.Owner, false -> OwnerError.getErrorMessage OwnerError.OwnerDoesNotExist
-            | ValidateIdsDecisions.EntityKind.Organization, true -> OrganizationError.getErrorMessage OrganizationError.OrganizationIdDoesNotExist
-            | ValidateIdsDecisions.EntityKind.Organization, false -> OrganizationError.getErrorMessage OrganizationError.OrganizationDoesNotExist
-            | ValidateIdsDecisions.EntityKind.Repository, true -> RepositoryError.getErrorMessage RepositoryError.RepositoryIdDoesNotExist
-            | ValidateIdsDecisions.EntityKind.Repository, false -> RepositoryError.getErrorMessage RepositoryError.RepositoryDoesNotExist
-            | ValidateIdsDecisions.EntityKind.Branch, true -> BranchError.getErrorMessage BranchError.BranchIdDoesNotExist
-            | ValidateIdsDecisions.EntityKind.Branch, false -> BranchError.getErrorMessage BranchError.BranchDoesNotExist
-            | _ -> failwith "Unexpected test case."
+        Assert.That(refusal, Is.EqualTo(ValidateIdsDecisions.ValidateIdsRefusal.NotFound))
 
-        Assert.That(result, Is.EqualTo(expected))
+    /// A body whose Ids and Names are all well formed has no format error.
+    [<Test>]
+    member _.FirstFormatErrorIsNoneForAWellFormedBody() =
+        task {
+            let body =
+                BodyWithAllEntityProperties(
+                    OwnerName = "owner-name",
+                    OrganizationName = "organization-name",
+                    RepositoryName = "repository-name",
+                    BranchName = "branch-name"
+                )
+
+            let properties = ValidateIdsDecisions.discoverEntityProperties typeof<BodyWithAllEntityProperties>
+            let! error = ValidateIdsDecisions.firstFormatError "/branch/get" properties body
+
+            Assert.That(error, Is.EqualTo(None))
+        }
+
+    /// A malformed name on a later entity is reported from the body alone, before any entity is resolved, so the answer
+    /// can't depend on whether an earlier Repository exists, is hidden, or is missing (#1117).
+    [<TestCase("Organization")>]
+    [<TestCase("Repository")>]
+    [<TestCase("Branch")>]
+    member _.FirstFormatErrorReportsALaterMalformedNameFromTheBodyAlone(malformed: string) =
+        task {
+            let body =
+                BodyWithAllEntityProperties(
+                    OwnerName = "owner-name",
+                    OrganizationName = (if malformed = "Organization" then "not a name!" else "organization-name"),
+                    RepositoryName = (if malformed = "Repository" then "not a name!" else "repository-name"),
+                    BranchName = (if malformed = "Branch" then "not a name!" else "branch-name")
+                )
+
+            let properties = ValidateIdsDecisions.discoverEntityProperties typeof<BodyWithAllEntityProperties>
+            let! error = ValidateIdsDecisions.firstFormatError "/branch/get" properties body
+
+            let expected =
+                match malformed with
+                | "Organization" -> OrganizationError.getErrorMessage OrganizationError.InvalidOrganizationName
+                | "Repository" -> RepositoryError.getErrorMessage RepositoryError.InvalidRepositoryName
+                | "Branch" -> BranchError.getErrorMessage BranchError.InvalidBranchName
+                | _ -> failwith "Unexpected test case."
+
+            Assert.That(error, Is.EqualTo(Some expected))
+        }
+
+    /// With more than one malformed entity, the first in Owner, Organization, Repository, Branch order is reported.
+    [<Test>]
+    member _.FirstFormatErrorReportsTheEarliestEntity() =
+        task {
+            let body =
+                BodyWithAllEntityProperties(
+                    OwnerName = "owner-name",
+                    OrganizationName = "organization-name",
+                    RepositoryId = "not-a-guid",
+                    BranchName = "not a name!"
+                )
+
+            let properties = ValidateIdsDecisions.discoverEntityProperties typeof<BodyWithAllEntityProperties>
+            let! error = ValidateIdsDecisions.firstFormatError "/branch/get" properties body
+
+            Assert.That(error, Is.EqualTo(Some(RepositoryError.getErrorMessage RepositoryError.InvalidRepositoryId)))
+        }
 
     /// Verifies that resolved Ids Populate Expected Grace Ids Fields.
     [<TestCase(ValidateIdsDecisions.EntityKind.Owner)>]

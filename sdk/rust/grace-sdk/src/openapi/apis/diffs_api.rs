@@ -20,6 +20,8 @@ use super::{Error, configuration, ContentType};
 #[serde(untagged)]
 pub enum GetDiffError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -29,6 +31,8 @@ pub enum GetDiffError {
 #[serde(untagged)]
 pub enum GetDiffByBlake3HashError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -38,6 +42,8 @@ pub enum GetDiffByBlake3HashError {
 #[serde(untagged)]
 pub enum GetDiffBySha256HashError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -47,6 +53,8 @@ pub enum GetDiffBySha256HashError {
 #[serde(untagged)]
 pub enum PopulateDiffError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }

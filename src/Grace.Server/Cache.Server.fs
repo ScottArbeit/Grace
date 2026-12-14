@@ -117,23 +117,42 @@ module Cache =
             | None -> false
         | _ -> false
 
-    /// Loads repository and immutable directory facts and rejects cross-repository identities.
-    let private loadArtifact repositoryId directoryVersionId correlationId =
+    /// Reads the Repository record a request names; `None` when no repository has that ID.
+    let private loadRepository repositoryId correlationId =
         task {
             let repositoryProxy = Repository.CreateActorProxy repositoryId correlationId
             let! repository = repositoryProxy.Get correlationId
+            return if repository.RepositoryId = repositoryId then Some repository else None
+        }
+
+    /// Reads a repository's immutable root DirectoryVersion; `None` for another repository's or a child directory.
+    let private loadRootDirectoryVersion repositoryId directoryVersionId correlationId =
+        task {
             let directoryProxy = DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId
             let! directory = directoryProxy.Get correlationId
 
-            if repository.RepositoryId <> repositoryId
-               || directory.DirectoryVersion.RepositoryId
-                  <> repositoryId
+            if directory.DirectoryVersion.RepositoryId
+               <> repositoryId
                || directory.DirectoryVersion.RelativePath
                   <> Constants.RootDirectoryPath
                   && directory.DirectoryVersion.RelativePath <> "/" then
-                return Error "Repository or immutable root directory version was not found."
+                return None
             else
-                return Ok(repository, directoryProxy)
+                return Some directoryProxy
+        }
+
+    /// The answer for a repository or root DirectoryVersion that a permit can't be prepared or redeemed for.
+    let private artifactNotFoundMessage = "Repository or immutable root directory version was not found."
+
+    /// Loads repository and immutable directory facts and rejects cross-repository identities.
+    let private loadArtifact repositoryId directoryVersionId correlationId =
+        task {
+            match! loadRepository repositoryId correlationId with
+            | None -> return Error artifactNotFoundMessage
+            | Some repository ->
+                match! loadRootDirectoryVersion repositoryId directoryVersionId correlationId with
+                | None -> return Error artifactNotFoundMessage
+                | Some directoryProxy -> return Ok(repository, directoryProxy)
         }
 
     /// The repository resource a cache permit is checked against.
@@ -161,6 +180,53 @@ module Cache =
     let private forbidden detail : HttpHandler =
         setStatusCode StatusCodes.Status403Forbidden
         >=> json { Code = "CachePermitRedemptionFailed"; Detail = detail }
+
+    /// Reads what a preparation needs in an order that can't tell a hidden repository from a missing one (#1117): the
+    /// Repository record, then the caller's RepositoryRead, then the root DirectoryVersion. A missing repository and one
+    /// the caller can't read get the same not-found answer, and only a caller who can read the repository learns
+    /// anything about its DirectoryVersions. A successful preparation makes the same reads as before.
+    let private loadPreparation (context: HttpContext) userId repositoryId directoryVersionId =
+        task {
+            let correlationId = getCorrelationId context
+            let notFound: HttpHandler = fun _ context -> EntityNotFound.respond context
+
+            match! loadRepository repositoryId correlationId with
+            | None -> return Error notFound
+            | Some repository ->
+                let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
+
+                let principals =
+                    [
+                        { PrincipalType = PrincipalType.User; PrincipalId = userId }
+                    ]
+
+                // The permit requires the user's own RepositoryRead, as before. Whether a denial is 403 or not-found
+                // follows what the caller can see, including through the caller's groups, as on every route guard.
+                let callerPrincipals =
+                    principals
+                    @ PrincipalMapper.getPrincipals context.User
+                    |> List.distinct
+
+                let! evaluation, visibility =
+                    evaluator.CheckWithCallerVisibilityAsync(principals, Set.empty, Operation.RepositoryRead, repositoryResource repository, callerPrincipals)
+
+                match evaluation with
+                | CouldNotEvaluate ex -> return Error(permissionUnavailable context repository ex)
+                | Decided (Denied reason) ->
+                    match DenialAnswer.decide visibility reason with
+                    | DenialAnswer.Forbidden _ -> return Error(forbidden "Repository access is required.")
+                    | DenialAnswer.NotFound -> return Error notFound
+                | Decided (Allowed _) ->
+                    match! loadRootDirectoryVersion repositoryId directoryVersionId correlationId with
+                    | None ->
+                        let invalidDirectoryVersion: HttpHandler =
+                            fun _ context ->
+                                context
+                                |> result400BadRequest (GraceError.Create artifactNotFoundMessage correlationId)
+
+                        return Error invalidDirectoryVersion
+                    | Some directoryProxy -> return Ok directoryProxy
+        }
 
     /// Returns true only for the explicit Grace integration-test process mode.
     let private isGraceTestingEnabled () =
@@ -238,58 +304,51 @@ module Cache =
                     | Some userId, true, true, Some publicKey ->
                         use _publicKey = publicKey
 
-                        match! loadArtifact repositoryId directoryVersionId (getCorrelationId context) with
-                        | Error message ->
-                            return!
-                                context
-                                |> result400BadRequest (GraceError.Create message (getCorrelationId context))
-                        | Ok (repository, directoryProxy) ->
-                            match! revalidateUserAccess context userId repository with
-                            | CouldNotEvaluate ex -> return! permissionUnavailable context repository ex next context
-                            | Decided (Denied _) -> return! forbidden "Repository access is required." next context
-                            | Decided (Allowed _) ->
-                                let! sourceUri = directoryProxy.GetZipFileUri(getCorrelationId context)
+                        match! loadPreparation context userId repositoryId directoryVersionId with
+                        | Error refusal -> return! refusal next context
+                        | Ok directoryProxy ->
+                            let! sourceUri = directoryProxy.GetZipFileUri(getCorrelationId context)
 
-                                match! readArtifact repositoryId directoryVersionId sourceUri with
-                                | Error message ->
-                                    return!
-                                        context
-                                        |> result400BadRequest (GraceError.Create message (getCorrelationId context))
-                                | Ok artifact ->
-                                    let issuedAt = DateTimeOffset.UtcNow
-                                    let expiresAt = issuedAt.AddSeconds(60.0)
+                            match! readArtifact repositoryId directoryVersionId sourceUri with
+                            | Error message ->
+                                return!
+                                    context
+                                    |> result400BadRequest (GraceError.Create message (getCorrelationId context))
+                            | Ok artifact ->
+                                let issuedAt = DateTimeOffset.UtcNow
+                                let expiresAt = issuedAt.AddSeconds(60.0)
 
-                                    let payload =
-                                        {
-                                            UserId = userId
-                                            PublicKey = parameters.CachePublicKey
-                                            Artifact = artifact
-                                            ExpiresAtUnixSeconds = expiresAt.ToUnixTimeSeconds()
-                                        }
+                                let payload =
+                                    {
+                                        UserId = userId
+                                        PublicKey = parameters.CachePublicKey
+                                        Artifact = artifact
+                                        ExpiresAtUnixSeconds = expiresAt.ToUnixTimeSeconds()
+                                    }
 
-                                    let permit = createPermit payload
+                                let permit = createPermit payload
 
-                                    let issuedGrant =
-                                        CacheArtifactGrantSigning
-                                            .signer()
-                                            .Issue(artifact, issuedAt)
+                                let issuedGrant =
+                                    CacheArtifactGrantSigning
+                                        .signer()
+                                        .Issue(artifact, issuedAt)
 
-                                    let prepared =
-                                        {
-                                            Artifact = artifact
-                                            ArtifactGrant = issuedGrant.Grant.Value
-                                            ArtifactGrantExpiresAt = issuedGrant.ExpiresAt
-                                            Permit = permit
-                                            PermitExpiresAt = expiresAt
-                                            RedemptionBytes =
-                                                permit
-                                                |> Encoding.UTF8.GetBytes
-                                                |> base64UrlEncode
-                                        }
+                                let prepared =
+                                    {
+                                        Artifact = artifact
+                                        ArtifactGrant = issuedGrant.Grant.Value
+                                        ArtifactGrantExpiresAt = issuedGrant.ExpiresAt
+                                        Permit = permit
+                                        PermitExpiresAt = expiresAt
+                                        RedemptionBytes =
+                                            permit
+                                            |> Encoding.UTF8.GetBytes
+                                            |> base64UrlEncode
+                                    }
 
-                                    return!
-                                        context
-                                        |> result200Ok (GraceReturnValue.Create prepared (getCorrelationId context))
+                                return!
+                                    context
+                                    |> result200Ok (GraceReturnValue.Create prepared (getCorrelationId context))
                     | _ ->
                         return!
                             context

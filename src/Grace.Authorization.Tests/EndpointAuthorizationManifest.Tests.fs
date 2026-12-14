@@ -1209,6 +1209,18 @@ type EndpointAuthorizationManifestTests() =
                             |> ignore
 
                             realEvaluator.CheckAsync(principals, claims, operation, resource)
+
+                        member _.CheckForRouteAsync(principals, claims, operation, resource) =
+                            System.Threading.Interlocked.Increment(&evaluations.contents)
+                            |> ignore
+
+                            realEvaluator.CheckForRouteAsync(principals, claims, operation, resource)
+
+                        member _.CheckWithCallerVisibilityAsync(principals, claims, operation, resource, callerPrincipals) =
+                            System.Threading.Interlocked.Increment(&evaluations.contents)
+                            |> ignore
+
+                            realEvaluator.CheckWithCallerVisibilityAsync(principals, claims, operation, resource, callerPrincipals)
                     }
 
                 let context = Microsoft.AspNetCore.Http.DefaultHttpContext()
