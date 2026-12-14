@@ -886,7 +886,14 @@ type PhysicalDeletionAspireTests() =
             let getPath = $"/{kind}/get"
             let correlationId = generateCorrelationId ()
             let! getStatus, _ = postAsAsync secondUser getPath (withCorrelationId (resource.GetParameters id) correlationId) correlationId
-            let expectedStatus = if grantReader then HttpStatusCode.OK else HttpStatusCode.Forbidden
+            // Owner names are public. An Organization stays hidden until the user can read it.
+            let deniedStatus =
+                if kind = "organization" && not grantReader then
+                    HttpStatusCode.NotFound
+                else
+                    HttpStatusCode.Forbidden
+
+            let expectedStatus = if grantReader then HttpStatusCode.OK else deniedStatus
             Assert.That(getStatus, Is.EqualTo expectedStatus, $"{getPath} before delete, grantReader={grantReader}")
 
             do!
@@ -900,7 +907,7 @@ type PhysicalDeletionAspireTests() =
                                 let path = $"/{kind}/{operation}"
                                 let correlationId = generateCorrelationId ()
                                 let! status, _ = postAsAsync secondUser path (withCorrelationId parameters correlationId) correlationId
-                                Assert.That(status, Is.EqualTo HttpStatusCode.Forbidden, path)
+                                Assert.That(status, Is.EqualTo deniedStatus, path)
                                 let! after = readDeletedAtAsync $"after refused {operation}"
                                 Assert.That((after = before), Is.True, $"{path}: DeletedAt changed")
                             }
