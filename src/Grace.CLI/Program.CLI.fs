@@ -1155,6 +1155,15 @@ module GraceCommand =
             Seq.append [ parseResult.CommandResult.Command ] (parseResult.CommandResult.Command.Parents.OfType<Command>())
             |> Seq.exists (fun command -> command.Name.Equals("doctor", StringComparison.OrdinalIgnoreCase))
 
+    /// Checks if the parse selected the root `--version` action, which reports the running build without repository configuration.
+    let isVersionRequest (parseResult: ParseResult) =
+        not (isNull parseResult)
+        && not (isNull parseResult.Action)
+        && parseResult.RootCommandResult.Command.Options
+           |> Seq.exists (fun option ->
+               option :? VersionOption
+               && obj.ReferenceEquals(option.Action, parseResult.Action))
+
     /// Checks if the command is a foreground `grace watch` command.
     let isGraceWatchForeground (parseResult: ParseResult) =
         (parseResult |> isGraceWatch)
@@ -1574,7 +1583,8 @@ module GraceCommand =
 
                         Console.Write(finalHelpText)
                         returnValue <- invokeResult
-                    else if parseResult |> isGraceDoctor then
+                    else if parseResult |> isGraceDoctor
+                            || parseResult |> isVersionRequest then
                         let invokedReturnValue = parseResult.Invoke()
                         returnValue <- invokedReturnValue
                     else if configurationFileExists () then
