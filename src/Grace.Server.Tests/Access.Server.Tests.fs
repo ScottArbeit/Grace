@@ -1867,6 +1867,129 @@ type EndpointAuthorizationTests() =
                 })
             false
 
+    /// Check whole-file upload responses with Branch and Repository grants, without using or printing the returned URLs.
+    [<TestCase("/storage/getUploadMetadataForFiles"); TestCase("/storage/getUploadUri"); NonParallelizable>]
+    member _.WholeFileUploadRequiresBranchAndPathPermissions(route: string) =
+        task {
+            let repositoryId = repositoryIds[2]
+            let! parent = getDefaultBranchAsync repositoryId
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parent $"Assigned{Guid.NewGuid():N}"
+            let assigned = string branch.BranchId
+            let other = string parent.BranchId
+            let user = string (Guid.NewGuid())
+            let contributorId = string (Guid.NewGuid())
+            use agent = createClientWithUserId user
+            use contributor = createClientWithUserId contributorId
+            agent.DefaultRequestHeaders.Add("x-grace-claims", user)
+            contributor.DefaultRequestHeaders.Add("x-grace-claims", contributorId)
+            use! reader = grantRoleAsync Client "repo" ownerId organizationId repositoryId "" user "RepositoryReader"
+            use! writer = grantRoleAsync Client "branch" ownerId organizationId repositoryId assigned user "BranchWriter"
+            use! granted = grantRoleAsync Client "repo" ownerId organizationId repositoryId "" contributorId "RepositoryContributor"
+            reader.EnsureSuccessStatusCode() |> ignore
+            writer.EnsureSuccessStatusCode() |> ignore
+            granted.EnsureSuccessStatusCode() |> ignore
+
+            /// Apply the same explicit denial to both principals below the agent's permitted RelativePath.
+            let setPermission path claims permission =
+                task {
+                    let rule =
+                        Parameters.Access.UpsertPathPermissionParameters(
+                            OwnerId = ownerId,
+                            OrganizationId = organizationId,
+                            RepositoryId = repositoryId,
+                            Path = path,
+                            CorrelationId = generateCorrelationId ()
+                        )
+
+                    for claim in claims do
+                        rule.ClaimPermissions.Add(Parameters.Access.ClaimPermissionParameters(Claim = claim, DirectoryPermission = permission))
+
+                    use! response = Client.PostAsync("/authorize/upsert-path-permission", createJsonContent rule)
+                    response.EnsureSuccessStatusCode() |> ignore
+                }
+
+            let path = $"assigned-{user}/client"
+            let allowed = path + "/test.txt"
+            let denied = path + "/private/test.txt"
+            do! setPermission path [ user ] "Modify"
+            do! setPermission (path + "/private") [ user; contributorId ] "NoAccess"
+
+            /// Omit BranchId on the wire for Repository-wide requests. Keep response bodies out of NUnit diagnostics.
+            let check (label: string) (client: HttpClient) (branchId: string option) relativePath (expected: HttpStatusCode) =
+                task {
+                    let request =
+                        {|
+                            OwnerId = ownerId
+                            OrganizationId = organizationId
+                            RepositoryId = repositoryId
+                            FileVersions =
+                                [|
+                                    AccessStorageTestData.createFileVersion relativePath
+                                |]
+                            CorrelationId = generateCorrelationId ()
+                        |}
+
+                    use content =
+                        match branchId with
+                        | Some id -> createJsonContent {| request with BranchId = id |}
+                        | None -> createJsonContent request
+
+                    use! response = client.PostAsync(route, content)
+                    Assert.That(response.StatusCode, Is.EqualTo expected, label)
+                    let! body = response.Content.ReadAsStringAsync()
+
+                    if expected = HttpStatusCode.Forbidden then
+                        let containsUrl =
+                            body
+                                .Replace("\\/", "/")
+                                .Contains("://", StringComparison.Ordinal)
+
+                        Assert.That(containsUrl, Is.False, label)
+                        Assert.That(response.Headers.Location |> isNull, Is.True, label)
+                    else
+                        let hasUpload =
+                            try
+                                let uri =
+                                    if route = "/storage/getUploadUri" then
+                                        let uploads = deserialize<System.Collections.Generic.Dictionary<string, Uri>> body
+                                        if uploads.Count = 1 then uploads[relativePath] else null
+                                    else
+                                        let metadata =
+                                            (deserialize<GraceReturnValue<Parameters.Storage.UploadMetadata array>> body)
+                                                .ReturnValue
+
+                                        if metadata.Length = 1
+                                           && metadata[0].RelativePath = relativePath then
+                                            metadata[0].BlobUriWithSasToken
+                                        else
+                                            null
+
+                                not (isNull uri)
+                                && uri.IsAbsoluteUri
+                                && (uri.Scheme = "https" || uri.Scheme = "http")
+                            with
+                            | _ -> false
+
+                        Assert.That(hasUpload, Is.True, label)
+                }
+
+            do! check "Agent, assigned Branch" agent (Some assigned) allowed HttpStatusCode.OK
+            do! check "Agent, parent Branch" agent (Some other) allowed HttpStatusCode.Forbidden
+            do! check "Agent, omitted BranchId" agent None allowed HttpStatusCode.Forbidden
+            do! check "Agent, NoAccess" agent (Some assigned) denied HttpStatusCode.Forbidden
+            let writable = $"contributor-{contributorId}/test.txt"
+            do! check "Agent, no Modify" agent (Some assigned) writable HttpStatusCode.Forbidden
+            do! check "Contributor, assigned Branch" contributor (Some assigned) writable HttpStatusCode.OK
+            do! check "Contributor, parent Branch" contributor (Some other) writable HttpStatusCode.OK
+            do! check "Contributor, omitted BranchId" contributor None writable HttpStatusCode.OK
+            do! check "Contributor, NoAccess on Branch" contributor (Some assigned) denied HttpStatusCode.Forbidden
+            do! check "Contributor, NoAccess without BranchId" contributor None denied HttpStatusCode.Forbidden
+
+            for before in [ branch; parent ] do
+                let! after = BranchServerTestHelpers.getBranchAsync repositoryId (string before.BranchId)
+                Assert.That(after.LatestReference.ReferenceId, Is.EqualTo before.LatestReference.ReferenceId)
+        }
+
     /// Stage a nested change and prove the destination independently rejects reuse outside the grant.
     [<Test; NonParallelizable>]
     member _.AssignedBranchDirectoryWritesAndReferenceChanges() =
