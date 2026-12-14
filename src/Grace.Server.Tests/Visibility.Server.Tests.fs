@@ -92,7 +92,7 @@ module private VisibilityBaseline =
         }
 
     /// Use the same status-only check for the public and contributor branches.
-    let createBranchAsync client repositoryId (parent: Branch.BranchDto) name visibility ownership =
+    let createBranchAsync client repositoryId (parent: Branch.BranchDto) name visibility ownership extraPermissions =
         task {
             let branchId = string (Guid.NewGuid())
 
@@ -111,6 +111,7 @@ module private VisibilityBaseline =
                     CorrelationId = generateCorrelationId ()
                 )
 
+            create.InitialPermissions <- Seq.append create.InitialPermissions extraPermissions
             do! postAsync client "/branch/create" create
             return branchId
         }
@@ -955,7 +956,7 @@ module private VisibilityBaseline =
                 |> Seq.exactlyOne
 
             Assert.That((caller = userId), Is.True, "Contributor must use their own client.")
-            let! branchId = createBranchAsync client repositoryId main "ContributorWork" "Private" "ContributorOwned"
+            let! branchId = createBranchAsync client repositoryId main "ContributorWork" "Private" "ContributorOwned" []
             let payload = Guid.NewGuid().ToByteArray()
             Assert.That((payload <> publicBytes), Is.True, "The contributor must Save distinct bytes.")
             let path = "work.bin"
@@ -1278,10 +1279,20 @@ module private VisibilityDelivery =
                     try
                         do! VisibilityBaseline.postAsync reviewer "/webhook/rule/enable" enable
                         let! before = snapshotAsync None [||]
-                        let! branchId = VisibilityBaseline.createBranchAsync contributor repositoryId main "PublicWebhookControl" "Public" "RepositoryOwned"
+
+                        let! branchId =
+                            VisibilityBaseline.createBranchAsync
+                                contributor
+                                repositoryId
+                                main
+                                "PublicWebhookControl"
+                                "Public"
+                                "RepositoryOwned"
+                                [ ReferenceType.Promotion ]
+
                         let! response = getBranchResponseAsync contributor repositoryId branchId
                         let! sibling = VisibilityBaseline.readAsync<Branch.BranchDto> "Public sibling" response
-                        let! sourceId = VisibilityBaseline.createBranchAsync contributor repositoryId sibling "PublicInput" "Public" "RepositoryOwned"
+                        let! sourceId = VisibilityBaseline.createBranchAsync contributor repositoryId sibling "PublicInput" "Public" "RepositoryOwned" []
                         let payload = Guid.NewGuid().ToByteArray()
                         let! save, root = VisibilityBaseline.prepareSaveAsync contributor repositoryId sourceId "control.bin" "Public input" payload
                         do! VisibilityBaseline.postAsync contributor "/branch/save" save
@@ -1391,7 +1402,7 @@ type VisibilityServer() =
     let scenarioAsync finish =
         withSeatsAsync (fun contributor contributorId reviewer reviewerId reader readerId repositoryId main ->
             task {
-                let! siblingId = VisibilityBaseline.createBranchAsync contributor repositoryId main "PublicControl" "Public" "RepositoryOwned"
+                let! siblingId = VisibilityBaseline.createBranchAsync contributor repositoryId main "PublicControl" "Public" "RepositoryOwned" []
 
                 let seats =
                     [|
@@ -1470,10 +1481,10 @@ type VisibilityServer() =
                     Assert.That(current.PublicControl.Queue, Is.EqualTo(previous.PublicControl.Queue), current.Seat)
                     Assert.That(previous.PublicControl.ReferenceIds, Is.Not.Empty, previous.Seat)
                     Assert.That(previous.PublicControl.ReferenceIds, Does.Not.Contain(referenceId), current.Seat)
-                    // History is newest first, so the Save leads and every earlier Reference keeps its order.
+                    // The newest observable window is chronological. Both the initial Reference and the Save fit.
                     Assert.That(
                         current.PublicControl.ReferenceIds,
-                        Is.EqualTo(Array.append [| referenceId |] previous.PublicControl.ReferenceIds),
+                        Is.EqualTo(Array.append previous.PublicControl.ReferenceIds [| referenceId |]),
                         current.Seat
                     )
 
