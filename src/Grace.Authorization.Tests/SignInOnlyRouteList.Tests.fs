@@ -155,21 +155,6 @@ type SignInOnlyRouteListTests() =
             |> List.map (fun name -> route "POST" $"{prefix}/{name}" Authenticated knownGap)
 
         List.concat [
-                      // Issue #1242 covers the remaining ten Branch commands.
-                      gaps
-                          "/branch"
-                          [
-                              "delete"
-                              "enableAssign"
-                              "enableAutoRebase"
-                              "enableCheckpoint"
-                              "enableExternal"
-                              "enablePromotion"
-                              "enableSave"
-                              "enableTag"
-                              "setPromotionMode"
-                              "updateParentBranch"
-                          ]
                       // #1253's table of routes not yet filed.
                       gaps
                           "/repository"
