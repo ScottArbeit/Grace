@@ -489,7 +489,12 @@ type EndpointAuthorizationManifestTests() =
             "POST", "/storage/registerContentBlockUpload"
             "POST", "/storage/startManifestUploadSession"
         ]
-        |> assertRoutesUseSecurity (Authorized(Operation.PathWrite, ResourceKind.Path))
+        |> assertRoutesUseSecurity (
+            AllOf [ Authorized(Operation.PathWrite, ResourceKind.Path)
+                    AnyOf [ Authorized(Operation.PathWrite, ResourceKind.Repository)
+                            AllOf [ Authorized(Operation.RepositoryRead, ResourceKind.Repository)
+                                    Authorized(Operation.BranchWrite, ResourceKind.Branch) ] ] ]
+        )
 
     /// Verifies RepositoryRead for the batch Reference lookup and all Diff routes in the manifest and Startup.
     [<TestCase("/repository/getReferencesByReferenceId", "Repository.GetReferencesByReferenceId")>]

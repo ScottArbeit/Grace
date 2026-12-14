@@ -391,6 +391,7 @@ module Library =
                             FileContentHash = parameters.Blake3Hash
                             ExpectedSize = parameters.Size
                             ChunkingSuiteId = RabinChunking.SuiteName
+                            BranchId = None
                             SamplingPolicySnapshot = JsonSerializer.Serialize(repository.ManifestEligibilityPolicy, Constants.JsonSerializerOptions)
                             OperationId = $"Library-prepare:{parameters.OperationId:D}"
                             LibraryPreparation =

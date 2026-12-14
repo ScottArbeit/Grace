@@ -20,6 +20,8 @@ use super::{Error, configuration, ContentType};
 #[serde(untagged)]
 pub enum CreateDirectoryVersionError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -29,6 +31,8 @@ pub enum CreateDirectoryVersionError {
 #[serde(untagged)]
 pub enum GetDirectoryVersionError {
     Status400(models::MissingDirectoryVersionsError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -38,6 +42,8 @@ pub enum GetDirectoryVersionError {
 #[serde(untagged)]
 pub enum GetDirectoryVersionByBlake3HashError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -47,6 +53,8 @@ pub enum GetDirectoryVersionByBlake3HashError {
 #[serde(untagged)]
 pub enum GetDirectoryVersionBySha256HashError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -56,6 +64,8 @@ pub enum GetDirectoryVersionBySha256HashError {
 #[serde(untagged)]
 pub enum ListDirectoryVersionsByIdError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -65,6 +75,8 @@ pub enum ListDirectoryVersionsByIdError {
 #[serde(untagged)]
 pub enum ListDirectoryVersionsRecursiveError {
     Status400(models::MissingDirectoryVersionsError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -74,6 +86,8 @@ pub enum ListDirectoryVersionsRecursiveError {
 #[serde(untagged)]
 pub enum SaveDirectoryVersionsError {
     Status400(models::MissingDirectoryVersionsError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }

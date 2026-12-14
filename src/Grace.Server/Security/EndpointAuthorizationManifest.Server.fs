@@ -33,6 +33,13 @@ module EndpointAuthorizationManifest =
     /// Keeps an endpoint answering when the repository its request names is deleted.
     let openWhenRepositoryDeleted definition = { definition with OpenWhenRepositoryDeleted = true }
 
+    /// Every upload must pass the path check. Without a BranchId only Repository-wide PathWrite qualifies.
+    let private uploadSecurity =
+        AllOf [ Authorized(PathWrite, Path)
+                AnyOf [ Authorized(PathWrite, Repository)
+                        AllOf [ Authorized(RepositoryRead, Repository)
+                                Authorized(BranchWrite, Branch) ] ] ]
+
     let definitions: EndpointSecurityDefinition list =
         [
             endpoint "GET" "/" AllowAnonymous
@@ -170,7 +177,7 @@ module EndpointAuthorizationManifest =
                          Authorized(BranchWrite, Branch) ])
             endpoint "POST" "/branch/updateParentBranch" Authenticated
             endpoint "GET" "/cache/artifact-grant-validation-key" AllowAnonymous
-            endpoint "POST" "/cache/prepareDirectoryVersionZip" Authenticated
+            endpoint "POST" "/cache/prepareDirectoryVersionZip" (Authorized(RepositoryRead, Repository))
             endpoint "POST" "/cache/redeemDirectoryVersionZipFill" AllowAnonymous
             endpoint
                 "POST"
@@ -243,27 +250,27 @@ module EndpointAuthorizationManifest =
                 "/organization/create"
                 (AnyOf [ Authorized(OwnerAdmin, Owner)
                          Authorized(OwnerWrite, Owner) ])
-            endpoint "POST" "/organization/delete" Authenticated
+            endpoint "POST" "/organization/delete" (Authorized(OrganizationAdmin, Organization))
             endpoint "POST" "/organization/get" (Authorized(OrganizationRead, Organization))
             endpoint "POST" "/organization/listRepositories" Authenticated
             endpoint "POST" "/organization/setDescription" Authenticated
             endpoint "POST" "/organization/setName" (Authorized(OrganizationAdmin, Organization))
             endpoint "POST" "/organization/setSearchVisibility" Authenticated
             endpoint "POST" "/organization/setType" Authenticated
-            endpoint "POST" "/organization/undelete" Authenticated
+            endpoint "POST" "/organization/undelete" (Authorized(OrganizationAdmin, Organization))
             endpoint
                 "POST"
                 "/owner/create"
                 (AnyOf [ Authorized(SystemAdmin, System)
                          Authorized(SystemOperate, System) ])
-            endpoint "POST" "/owner/delete" Authenticated
+            endpoint "POST" "/owner/delete" (Authorized(OwnerAdmin, Owner))
             endpoint "POST" "/owner/get" (Authorized(OwnerRead, Owner))
             endpoint "POST" "/owner/listOrganizations" Authenticated
             endpoint "POST" "/owner/setDescription" Authenticated
             endpoint "POST" "/owner/setName" (Authorized(OwnerAdmin, Owner))
             endpoint "POST" "/owner/setSearchVisibility" Authenticated
             endpoint "POST" "/owner/setType" Authenticated
-            endpoint "POST" "/owner/undelete" Authenticated
+            endpoint "POST" "/owner/undelete" (Authorized(OwnerAdmin, Owner))
             endpoint "POST" "/policy/acknowledge" Authenticated
             endpoint "POST" "/policy/current" Authenticated
             endpoint "POST" "/policy/_seedSnapshot" Authenticated
@@ -287,7 +294,7 @@ module EndpointAuthorizationManifest =
                 "/repository/create"
                 (AnyOf [ Authorized(OrganizationAdmin, Organization)
                          Authorized(OrganizationWrite, Organization) ])
-            endpoint "POST" "/repository/delete" Authenticated
+            endpoint "POST" "/repository/delete" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/exists" Authenticated
             endpoint "POST" "/repository/get" (Authorized(RepositoryRead, Repository))
             |> openWhenRepositoryDeleted
@@ -300,7 +307,7 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/repository/setCheckpointDays" Authenticated
             endpoint "POST" "/repository/setConflictResolutionPolicy" Authenticated
             endpoint "POST" "/repository/setDefaultServerApiVersion" Authenticated
-            endpoint "POST" "/repository/setDescription" Authenticated
+            endpoint "POST" "/repository/setDescription" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/setDiffCacheDays" Authenticated
             endpoint "POST" "/repository/setDirectoryVersionCacheDays" Authenticated
             endpoint "POST" "/repository/setLogicalDeleteDays" Authenticated
@@ -325,17 +332,17 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/review/report/get" Authenticated
             endpoint "POST" "/review/resolve" Authenticated
             endpoint "POST" "/storage/getDownloadUri" (Authorized(PathRead, Path))
-            endpoint "POST" "/storage/claimReuseRanges" (Authorized(PathWrite, Path))
-            endpoint "POST" "/storage/confirmContentBlockUpload" (Authorized(PathWrite, Path))
+            endpoint "POST" "/storage/claimReuseRanges" uploadSecurity
+            endpoint "POST" "/storage/confirmContentBlockUpload" uploadSecurity
             endpoint "POST" "/storage/discoverContentBlocks" (Authorized(RepositoryRead, Repository))
-            endpoint "POST" "/storage/finalizeManifestUpload" (Authorized(PathWrite, Path))
+            endpoint "POST" "/storage/finalizeManifestUpload" uploadSecurity
             endpoint "POST" "/storage/getContentBlockDownloadUri" (Authorized(PathRead, Path))
-            endpoint "POST" "/storage/getContentBlockUploadUri" (Authorized(PathWrite, Path))
-            endpoint "POST" "/storage/getUploadMetadataForFiles" (Authorized(PathWrite, Path))
-            endpoint "POST" "/storage/getUploadUri" (Authorized(PathWrite, Path))
-            endpoint "POST" "/storage/issueDedupeDiscovery" (Authorized(PathWrite, Path))
-            endpoint "POST" "/storage/registerContentBlockUpload" (Authorized(PathWrite, Path))
-            endpoint "POST" "/storage/startManifestUploadSession" (Authorized(PathWrite, Path))
+            endpoint "POST" "/storage/getContentBlockUploadUri" uploadSecurity
+            endpoint "POST" "/storage/getUploadMetadataForFiles" uploadSecurity
+            endpoint "POST" "/storage/getUploadUri" uploadSecurity
+            endpoint "POST" "/storage/issueDedupeDiscovery" uploadSecurity
+            endpoint "POST" "/storage/registerContentBlockUpload" uploadSecurity
+            endpoint "POST" "/storage/startManifestUploadSession" uploadSecurity
             endpoint
                 "POST"
                 "/work/create"

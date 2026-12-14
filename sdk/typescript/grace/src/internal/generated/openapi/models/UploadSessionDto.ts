@@ -57,6 +57,12 @@ import {
 export interface UploadSessionDto {
     /**
      *
+     * @type {string}
+     * @memberof UploadSessionDto
+     */
+    BranchId?: string | null;
+    /**
+     *
      * @type {UploadSessionDtoClassEnum}
      * @memberof UploadSessionDto
      */
@@ -238,6 +244,7 @@ export function UploadSessionDtoFromJSONTyped(json: any, ignoreDiscriminator: bo
     }
     return {
 
+        'BranchId': json['BranchId'] == null ? undefined : json['BranchId'],
         'Class': json['Class'],
         'UploadSessionId': json['UploadSessionId'],
         'OwnerId': json['OwnerId'],
@@ -274,6 +281,7 @@ export function UploadSessionDtoToJSONTyped(value?: UploadSessionDto | null, ign
 
     return {
 
+        'BranchId': value['BranchId'],
         'Class': value['Class'],
         'UploadSessionId': value['UploadSessionId'],
         'OwnerId': value['OwnerId'],

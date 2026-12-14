@@ -107,6 +107,9 @@ type UploadSessionProgressFixture() =
 
     let mutable actor = Unchecked.defaultof<IUploadSessionActor>
 
+    /// The current activation for callers resolving the session through Orleans.
+    member _.Actor = actor
+
     /// Controls failures independently of the current activation.
     member _.Storage = stored
 
@@ -310,6 +313,7 @@ type UploadSessionProgressFixture() =
                             FileContentHash = FileContentHash(ContentAddress.computeBlake3Hex fileBytes)
                             ExpectedSize = int64 fileBytes.Length
                             ChunkingSuiteId = RabinChunking.SuiteName
+                            BranchId = None
                             SamplingPolicySnapshot = "sparse-key-v1"
                             OperationId = "start"
                             LibraryPreparation = None

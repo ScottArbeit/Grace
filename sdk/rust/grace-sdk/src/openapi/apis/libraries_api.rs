@@ -21,6 +21,7 @@ use super::{Error, configuration, ContentType};
 pub enum AddLibraryError {
     Status400(models::GraceError),
     Status403(String),
+    Status404(models::GraceError),
     Status409(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -44,7 +45,7 @@ pub enum ContinueLibraryBootstrapError {
 pub enum DownloadLibraryContentError {
     Status400(models::GraceError),
     Status403(String),
-    Status404(models::GraceError),
+    Status404(String),
     Status410(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -56,6 +57,7 @@ pub enum DownloadLibraryContentError {
 pub enum GetLibraryCatalogError {
     Status400(models::GraceError),
     Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -66,6 +68,7 @@ pub enum GetLibraryCatalogError {
 pub enum GetLibraryChangesError {
     Status400(models::GraceError),
     Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -76,6 +79,7 @@ pub enum GetLibraryChangesError {
 pub enum GetLibraryStatusError {
     Status400(models::GraceError),
     Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -86,6 +90,7 @@ pub enum GetLibraryStatusError {
 pub enum ListLibrariesError {
     Status400(models::GraceError),
     Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -96,6 +101,7 @@ pub enum ListLibrariesError {
 pub enum PrepareLibraryContentError {
     Status400(models::GraceError),
     Status403(String),
+    Status404(models::GraceError),
     Status409(models::GraceError),
     Status410(models::GraceError),
     Status500(models::GraceError),
@@ -119,6 +125,7 @@ pub enum PrepareLibraryContentReadError {
 pub enum RemoveLibraryError {
     Status400(models::GraceError),
     Status403(String),
+    Status404(models::GraceError),
     Status409(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -130,6 +137,7 @@ pub enum RemoveLibraryError {
 pub enum StartLibraryBootstrapError {
     Status400(models::GraceError),
     Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -140,6 +148,7 @@ pub enum StartLibraryBootstrapError {
 pub enum SubmitLibraryChangeError {
     Status400(models::GraceError),
     Status403(String),
+    Status404(models::GraceError),
     Status409(models::GraceError),
     Status410(models::GraceError),
     Status500(models::GraceError),

@@ -494,6 +494,10 @@ module Constants =
         [<Literal>]
         let GraceTestFixedPorts = "GRACE_TEST_FIXED_PORTS"
 
+        /// Selects the Aspire SQL Server container for hosted tests when set to "1".
+        [<Literal>]
+        let GraceTestOperationsSqlContainer = "GRACE_TEST_OPERATIONS_SQL_CONTAINER"
+
         /// Loopback gate port used by hosted tests to synchronize pre-append or cache-redemption races.
         [<Literal>]
         let GraceTestDescriptionClearPreAppendPort = "GRACE_TEST_DESCRIPTION_CLEAR_PRE_APPEND_PORT"
