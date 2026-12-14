@@ -342,7 +342,8 @@ function Stop-OwnedJob([string]$Case, [IntPtr]$Job) {
 # inside $Job when given. The exact environment keys are checked before the shim starts. The shim starts nothing until
 # the go file exists, and the go file is created only after the shim is in the job.
 function Start-Owned {
-    param([string]$Case, [string[]]$Command, [hashtable]$Synthetic = @{}, [IntPtr]$Job = [IntPtr]::Zero)
+    param([string]$Case, [string[]]$Command, [hashtable]$Synthetic = @{}, [IntPtr]$Job = [IntPtr]::Zero,
+        [string]$WorkingDirectory)
 
     $directory = New-CaseDirectory "$Case-shim"
     $commandFile = Join-Path $directory 'command.json'
@@ -352,6 +353,7 @@ function Start-Owned {
     [IO.File]::WriteAllText($commandFile, (ConvertTo-Json -InputObject @($Command) -Compress))
 
     $startInfo = [Diagnostics.ProcessStartInfo]::new($script:pwsh)
+    if ($WorkingDirectory) { $startInfo.WorkingDirectory = $WorkingDirectory }
     foreach ($argument in '-NoProfile', '-NonInteractive', '-File', $script:shim, '-GoFile', $goFile, '-KillFile', $killFile, '-CommandFile', $commandFile, '-StartedFile', $startedFile) {
         $startInfo.ArgumentList.Add($argument)
     }
@@ -750,6 +752,43 @@ if ($script:setupCompleted) {
                 $result = Invoke-Bounded -Case "exit-$code" -Prefix "EXIT$code" -ChildArguments @('-Mode', 'interleaved', '-ExitCode', "$code")
                 Use-Evidence $result
                 Assert-ChildExit $result "EXIT$code" $code
+            }
+        }
+
+        foreach ($stage in 'startup', 'cleanup') {
+            Invoke-Case "isolated validation $stage failure" {
+                # Resolve the documented relative command only inside this case's private directory.
+                $case = "validation-$stage"
+                $directory = New-CaseDirectory $case
+                $scripts = New-Item -ItemType Directory -Path (Join-Path $directory 'scripts')
+                $launcher = Join-Path $scripts.FullName 'start-debuglocal.ps1'
+                @'
+param([switch]$Isolated, [switch]$Validation)
+[Console]::Out.WriteLine('Isolated DebugLocal validation startup failed. PRIVATEOUT')
+[Console]::Out.WriteLine('Isolated DebugLocal validation startup failed.')
+[Console]::Error.WriteLine('PRIVATEERR Isolated DebugLocal validation startup failed.')
+[Console]::Error.WriteLine("Isolated DebugLocal validation startup failed.`e[0m")
+[Console]::Error.WriteLine("Isolated DebugLocal validation start`rup failed.")
+'@ | Set-Content -LiteralPath $launcher
+                $signal = 'Isolated DebugLocal validation startup failed.'
+                if ($stage -eq 'startup') {
+                    Add-Content -LiteralPath $launcher -Value "[Console]::Error.WriteLine('$signal')"
+                }
+                Add-Content -LiteralPath $launcher -Value 'exit 1'
+                $command = @($script:pwsh, '-NoProfile', '-File', $script:wrapper, '--',
+                    $script:pwsh, '-NoProfile', '-File', './scripts/start-debuglocal.ps1', '-Isolated', '-Validation')
+                $run = Start-Owned -Case $case -Command $command -WorkingDirectory $directory
+                $result = Complete-Owned $run $case 30
+                Use-Evidence $result
+                Assert-ChildExit $result $case 1
+                Assert-AllContained "$case.summary" $result.Stdout @(
+                    'Requested profile: isolated DebugLocal validation'
+                    'Resource startup and cleanup are unverified.'
+                    'Held back: 2 stdout line(s), 3 stderr line(s)'
+                )
+                Assert-NoneContained "$case.private" ($result.Stdout + $result.Stderr) @('PRIVATEOUT', 'PRIVATEERR')
+                $expected = if ($stage -eq 'startup') { "[err] $signal" } else { '' }
+                Assert-That "$case.stage" ($result.Stderr.TrimEnd() -ceq $expected -and !$result.Stdout.Contains($signal)) 'incorrect startup failure signal'
             }
         }
 
