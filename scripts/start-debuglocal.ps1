@@ -19,6 +19,7 @@
   with `&` or `pwsh -File` starts no stack and leaves the calling session's location, modules and environment as they
   were.
   -Isolated -Validation starts a fresh stack, checks its endpoint and authentication, then stops its own resources.
+  A fixed stderr line identifies startup failures before those checks pass, even if cleanup also fails.
   After interruption, use -Isolated -Stop -StopValidationRun <run-id> to finish that run's cleanup.
   Use pwsh -File for validation. It issues no PAT and keeps per-run diagnostics for scheduled cleanup.
   -Isolated -Stop stops that stack and keeps its data, and still works on PowerShell 7.6. The AppHost runs without a
@@ -725,6 +726,15 @@ $logRoot = Join-Path $repoRoot ".grace/logs"
 if (!$Validation) { New-Item -ItemType Directory -Path $logRoot -Force | Out-Null }
 
 if ($Isolated) {
+  # Include setup failures before the stack has a lock. Keep the original error and exit behavior.
+  $validationChecksPassed = $false
+  trap {
+    if ($Validation -and !$validationChecksPassed) {
+      [Console]::Error.WriteLine('Isolated DebugLocal validation startup failed.')
+    }
+    break
+  }
+
   Import-Module (Join-Path $scriptDir "DebugLocalIsolation.psm1") -Force
   $validationRunId = if ($Validation) { New-ValidationRunId }
   $isolatedRunId = if ($Validation) { $validationRunId } elseif ($StopValidationRun) { $StopValidationRun } else { Get-IsolatedRunId -RepoRoot $repoRoot }
@@ -1034,6 +1044,7 @@ if ($Isolated) {
     }
 
     if ($Validation) {
+      $validationChecksPassed = $true
       Write-Step "Validation endpoint and authentication checks passed."
       return
     }
