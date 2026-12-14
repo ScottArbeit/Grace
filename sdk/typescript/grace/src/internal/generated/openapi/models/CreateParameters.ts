@@ -83,6 +83,12 @@ export interface CreateParameters {
     DirectoryVersionId?: string;
     /**
      *
+     * @type {string}
+     * @memberof CreateParameters
+     */
+    BranchId: string;
+    /**
+     *
      * @type {DirectoryVersion}
      * @memberof CreateParameters
      */
@@ -93,6 +99,7 @@ export interface CreateParameters {
  * Check if a given object implements the CreateParameters interface.
  */
 export function instanceOfCreateParameters(value: object): value is CreateParameters {
+    if (!('BranchId' in value) || value['BranchId'] === undefined) return false;
     return true;
 }
 
@@ -115,6 +122,7 @@ export function CreateParametersFromJSONTyped(json: any, ignoreDiscriminator: bo
         'RepositoryId': json['RepositoryId'] == null ? undefined : json['RepositoryId'],
         'RepositoryName': json['RepositoryName'] == null ? undefined : json['RepositoryName'],
         'DirectoryVersionId': json['DirectoryVersionId'] == null ? undefined : json['DirectoryVersionId'],
+        'BranchId': json['BranchId'],
         'DirectoryVersion': json['DirectoryVersion'] == null ? undefined : DirectoryVersionFromJSON(json['DirectoryVersion']),
     };
 }
@@ -139,6 +147,7 @@ export function CreateParametersToJSONTyped(value?: CreateParameters | null, ign
         'RepositoryId': value['RepositoryId'],
         'RepositoryName': value['RepositoryName'],
         'DirectoryVersionId': value['DirectoryVersionId'],
+        'BranchId': value['BranchId'],
         'DirectoryVersion': DirectoryVersionToJSON(value['DirectoryVersion']),
     };
 }

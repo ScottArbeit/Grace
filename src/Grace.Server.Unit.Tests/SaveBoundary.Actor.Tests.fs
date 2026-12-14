@@ -1177,3 +1177,184 @@ type SaveBoundaryActorTests() =
         Assert.That(guardedSlice, Does.Contain("| Error graceError ->"))
         Assert.That(guardedSlice, Does.Contain("Skipping recursive directory version cache write"))
         Assert.That(guardedSlice, Does.Contain("| Ok completeSubdirectoryVersionsList ->"))
+
+    /// Builds a child DirectoryVersion state read for the missing-child tests.
+    member private _.ChildDto(childId: DirectoryVersionId, condemned: bool) =
+        let child =
+            Grace.Types.Common.DirectoryVersion.CreateWithHashes
+                childId
+                ownerId
+                organizationId
+                repositoryId
+                (RelativePath $"child-{childId:N}")
+                (Sha256Hash "child-sha256")
+                (Blake3Hash "child-blake3")
+                (List<DirectoryVersionId>())
+                (List<FileVersion>())
+                0L
+
+        { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = child; DeletedAt = if condemned then Some timestamp else None }
+
+    /// Verifies a new DirectoryVersion's child check lists every absent or condemned child in one typed answer, so the
+    /// CLI can rebuild them all before its single retry.
+    [<Test>]
+    member this.ChildValidationListsEveryAbsentAndCondemnedChildAsTypedMissing() =
+        let presentId = Guid.Parse("8c4a5a87-5d1f-4b39-9e7c-3d0c6a1b2f01")
+        let absentId = Guid.Parse("8c4a5a87-5d1f-4b39-9e7c-3d0c6a1b2f02")
+        let condemnedId = Guid.Parse("8c4a5a87-5d1f-4b39-9e7c-3d0c6a1b2f03")
+
+        let parent =
+            Grace.Types.Common.DirectoryVersion.CreateWithHashes
+                directoryVersionId
+                ownerId
+                organizationId
+                repositoryId
+                (RelativePath ".")
+                (Sha256Hash "parent-sha256")
+                (Blake3Hash "parent-blake3")
+                (List<DirectoryVersionId>([ presentId; absentId; condemnedId ]))
+                (List<FileVersion>())
+                0L
+
+        let tryGetChild childId =
+            if childId = presentId then
+                Task.FromResult(Some(this.ChildDto(presentId, false)))
+            elif childId = condemnedId then
+                Task.FromResult(Some(this.ChildDto(condemnedId, true)))
+            else
+                Task.FromResult None
+
+        let result =
+            (DirectoryVersionActor.collectChildDirectoryVersionsForValidation tryGetChild "corr-missing-children" parent)
+                .GetAwaiter()
+                .GetResult()
+
+        match result with
+        | Ok _ -> Assert.Fail("Expected absent and condemned children to fail the save.")
+        | Error error ->
+            Assert.That(error.Error, Does.Contain("references missing child"))
+
+            Assert.That(
+                Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error,
+                Is.EqualTo([| absentId; condemnedId |]),
+                "Every absent or condemned child, and no present child, is listed."
+            )
+
+    /// Verifies the route's answer merges typed missing ids across entries and leaves out ids saved in the same request,
+    /// because those failed for their own reason.
+    [<Test>]
+    member _.SaveDirectoryVersionsAnswerMergesMissingIdsAndExcludesIdsInTheRequest() =
+        let missingA = Guid.Parse("4f0e2b1c-0000-4000-8000-00000000000a")
+        let missingB = Guid.Parse("4f0e2b1c-0000-4000-8000-00000000000b")
+        let requestEntry = Guid.Parse("4f0e2b1c-0000-4000-8000-00000000000c")
+
+        let missingError ids =
+            GraceError.Create "references missing child" "corr-merge"
+            |> Grace.Types.DirectoryVersion.MissingDirectoryVersions.addTo ids
+
+        let results: GraceResult<string> seq =
+            [
+                Ok(GraceReturnValue.Create "created" "corr-merge")
+                Error(missingError [ missingA; requestEntry ])
+                Error(missingError [ missingB; missingA ])
+            ]
+
+        match Grace.Server.DirectoryVersion.combineSaveDirectoryVersionsResults "corr-merge" [ requestEntry ] results with
+        | Ok _ -> Assert.Fail("Expected the save to fail while children are missing.")
+        | Error error ->
+            Assert.That(error.Error, Does.Contain("references missing child"))
+            Assert.That(Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error, Is.EqualTo([| missingA; missingB |]))
+
+    /// Verifies a Reference whose root DirectoryVersion is absent gets the typed missing answer naming that root.
+    [<Test>]
+    member _.ReferenceRootCheckAnswersAbsentRootAsTypedMissing() =
+        let rootId = Guid.Parse("b2d6c1a0-1111-4222-8333-444455556666")
+
+        match
+            ReferenceActor.validateReferenceRootDirectoryVersion
+                "corr-absent-root"
+                repositoryId
+                rootId
+                (Sha256Hash "root-sha256")
+                (Blake3Hash "root-blake3")
+                Grace.Types.DirectoryVersion.DirectoryVersionDto.Default
+            with
+        | Ok () -> Assert.Fail("Expected an absent root to be rejected.")
+        | Error error ->
+            Assert.That(error.Error, Does.Contain("Reference root DirectoryVersion does not exist."))
+            Assert.That(Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error, Is.EqualTo([| rootId |]))
+
+    /// Verifies a Reference never pins a condemned root: it gets the same typed missing answer as an absent one.
+    [<Test>]
+    member _.ReferenceRootCheckAnswersCondemnedRootAsTypedMissing() =
+        let rootId = Guid.Parse("b2d6c1a0-1111-4222-8333-444455557777")
+
+        let root =
+            Grace.Types.Common.DirectoryVersion.CreateWithHashes
+                rootId
+                ownerId
+                organizationId
+                repositoryId
+                (RelativePath ".")
+                (Sha256Hash "root-sha256")
+                (Blake3Hash "root-blake3")
+                (List<DirectoryVersionId>())
+                (List<FileVersion>())
+                0L
+
+        let condemnedRoot = { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = root; DeletedAt = Some timestamp }
+
+        match
+            ReferenceActor.validateReferenceRootDirectoryVersion
+                "corr-condemned-root"
+                repositoryId
+                rootId
+                (Sha256Hash "root-sha256")
+                (Blake3Hash "root-blake3")
+                condemnedRoot
+            with
+        | Ok () -> Assert.Fail("Expected a condemned root to be rejected.")
+        | Error error ->
+            Assert.That(error.Error, Does.Contain("Reference root DirectoryVersion does not exist."))
+            Assert.That(Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error, Is.EqualTo([| rootId |]))
+
+    /// Verifies a recursive read of a DirectoryVersion that does not exist names it as typed missing, so a save that
+    /// reads its reclaimed previous root learns which root is gone.
+    [<Test>]
+    member _.DirectoryQueryNamesTheQueriedDirectoryVersionWhenItDoesNotExist() =
+        let queriedId = Guid.Parse("d1e2f3a4-0000-4000-8000-000000000001")
+
+        let missing =
+            Grace.Server.DirectoryVersion.directoryVersionQueryValidationError
+                "corr-query"
+                (Some Grace.Shared.Validation.Errors.DirectoryVersionError.DirectoryDoesNotExist)
+                [ queriedId ]
+
+        Assert.That(Grace.Types.DirectoryVersion.MissingDirectoryVersions.get missing, Is.EqualTo([| queriedId |]))
+
+        let otherFailure =
+            Grace.Server.DirectoryVersion.directoryVersionQueryValidationError
+                "corr-query"
+                (Some Grace.Shared.Validation.Errors.DirectoryVersionError.InvalidRepositoryId)
+                [ queriedId ]
+
+        Assert.That(Grace.Types.DirectoryVersion.MissingDirectoryVersions.get otherFailure, Is.Empty)
+
+    /// Verifies a single DirectoryVersion read that finds only the default state (a stale existence cache passed
+    /// validation) answers with the typed missing id, while a real record passes through unchanged.
+    [<Test>]
+    member _.DirectoryGetNamesTheQueriedDirectoryVersionWhenTheActorHoldsNoState() =
+        let queriedId = Guid.Parse("d1e2f3a4-0000-4000-8000-000000000002")
+
+        match Grace.Server.DirectoryVersion.directoryVersionGetResult "corr-get" [ queriedId ] Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with
+        | Ok _ -> Assert.Fail("Expected the default DTO to be answered as missing.")
+        | Error error -> Assert.That(Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error, Is.EqualTo([| queriedId |]))
+
+        let present = DirectoryVersion()
+        present.DirectoryVersionId <- queriedId
+
+        let presentDto = { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = present }
+
+        match Grace.Server.DirectoryVersion.directoryVersionGetResult "corr-get" [ queriedId ] presentDto with
+        | Ok returned -> Assert.That(returned.DirectoryVersion.DirectoryVersionId, Is.EqualTo(queriedId))
+        | Error error -> Assert.Fail($"Expected a present DirectoryVersion to pass through, got: {error.Error}")

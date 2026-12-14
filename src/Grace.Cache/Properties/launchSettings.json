@@ -6,7 +6,7 @@
       "environmentVariables": {
         "ASPNETCORE_ENVIRONMENT": "Development"
       },
-      "applicationUrl": "https://localhost:61880;http://localhost:61881"
+      "applicationUrl": "http://localhost:61881"
     }
   }
 }

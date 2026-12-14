@@ -5,6 +5,7 @@ open Grace.Shared.Validation
 open Grace.Shared.Validation.Errors
 open Grace.Shared.Validation.Utilities
 open Microsoft.AspNetCore.Http
+open Microsoft.AspNetCore.Routing
 open System
 open System.Reflection
 
@@ -55,17 +56,40 @@ module ValidateIdsDecisions =
     let badRequestResponse error = { StatusCode = StatusCodes.Status400BadRequest; Error = error }
 
     /// Paths that we want to ignore, because they won't have Ids and Names in the body.
-    let ignoredPaths =
+    let ignoredPaths = [ "/healthz"; "/notifications" ]
+
+    /// Paths whose handlers read their own IDs from the body, with their own selectors and errors, so ValidateIds doesn't
+    /// resolve them. It still blocks a request whose body names a deleted repository by RepositoryId (#1220).
+    let gateOnlyPaths =
         [
-            "/healthz"
-            "/notifications"
             "/approval/request/_seedGenerated"
+            "/admin/directory-version-size/diagnose"
+            "/admin/text-content-size/diagnose"
+            "/admin/artifact-size/diagnose"
+            "/admin/library-content-size/diagnose"
+            "/admin/manifest-contribution/diagnose"
         ]
+
+    /// Determines whether ValidateIds only gates the path, without resolving its IDs.
+    let isGateOnlyPath (path: string) =
+        gateOnlyPaths
+        |> List.exists (fun gateOnlyPath -> path.Equals(gateOnlyPath, StringComparison.InvariantCultureIgnoreCase))
 
     /// Determines whether ignored path.
     let isIgnoredPath (path: string) =
         ignoredPaths
         |> Seq.exists (fun ignoredPath -> path.StartsWith(ignoredPath, StringComparison.InvariantCultureIgnoreCase))
+
+    /// The path the deleted-repository gate decides on: the selected endpoint's route pattern, so every request path that
+    /// routing maps to one endpoint, such as `/repository/get/` and `/repository/get`, gets that endpoint's decision. Falls
+    /// back to the request path when no route endpoint was selected.
+    let endpointPath (endpoint: Endpoint) (requestPath: string) =
+        match endpoint with
+        | :? RouteEndpoint as routeEndpoint when not (String.IsNullOrEmpty routeEndpoint.RoutePattern.RawText) ->
+            let routePath = routeEndpoint.RoutePattern.RawText
+
+            if routePath.StartsWith('/') then routePath else $"/{routePath}"
+        | _ -> requestPath
 
     /// Gets the parameter type for the endpoint from the endpoint metadata created in Startup.Server.fs.
     let tryGetBodyType (path: string) (endpoint: Endpoint) =
@@ -101,6 +125,14 @@ module ValidateIdsDecisions =
 
     /// Implements path equals for the server request pipeline.
     let private pathEquals expectedPath (path: string) = path.Equals(expectedPath, StringComparison.InvariantCultureIgnoreCase)
+
+    /// The properties ValidateIds resolves for a path. A gate-only path keeps only RepositoryId, which the deleted-repository
+    /// gate reads; with no name properties, nothing is resolved.
+    let resolvablePropertiesForPath (path: string) (entityProperties: EntityProperties) =
+        if isGateOnlyPath path then
+            { EntityProperties.Default with RepositoryId = entityProperties.RepositoryId }
+        else
+            entityProperties
 
     /// Implements validation mode for path for the server request pipeline.
     let validationModeForPath entityKind path =
@@ -234,6 +266,36 @@ module ValidateIdsDecisions =
         | EntityKind.Branch, true -> BranchError.getErrorMessage BranchError.BranchIdDoesNotExist
         | EntityKind.Branch, false -> BranchError.getErrorMessage BranchError.BranchDoesNotExist
         | _ -> invalidArg (nameof entityKind) $"Unknown entity kind: {entityKind}."
+
+    /// Determines whether the deleted-repository gate applies to a request: its body has a RepositoryId and the request
+    /// doesn't create the repository. ValidateIds and the route coverage test both use this decision.
+    let deletedRepositoryGateApplies (path: string) (entityProperties: EntityProperties) =
+        entityProperties.RepositoryId |> Option.isSome
+        && not (isIgnoredPath path)
+        && validationModeForPath EntityKind.Repository path = EntityValidationMode.Existing
+
+    /// The repository the gate checks: the one ValidateIds resolved, or else the body's RepositoryId when it is a non-empty
+    /// GUID. None when the body names no repository by ID.
+    let repositoryIdToGate (graceIds: GraceIds) (requestedRepositoryId: string) =
+        if graceIds.HasRepository then
+            Some graceIds.RepositoryId
+        else
+            match Guid.TryParse requestedRepositoryId with
+            | true, repositoryId when repositoryId <> Guid.Empty -> Some repositoryId
+            | _ -> None
+
+    /// The deleted-repository gate (#1220): a request that names a deleted repository answers 400 RepositoryIsDeleted,
+    /// unless its endpoint's manifest entry keeps it open. Returns the error message, or None when the request goes on.
+    /// `repositoryIsDeleted` is called only for an endpoint that isn't open.
+    let deletedRepositoryErrorMessage (method_: string) (path: string) (repositoryIsDeleted: unit -> Threading.Tasks.Task<bool>) =
+        task {
+            if Grace.Server.Security.EndpointAuthorizationManifest.isOpenWhenRepositoryDeleted method_ path then
+                return None
+            else
+                match! repositoryIsDeleted () with
+                | true -> return Some(RepositoryError.getErrorMessage RepositoryError.RepositoryIsDeleted)
+                | false -> return None
+        }
 
     /// Adds entity id to the server request model.
     let withEntityId entityKind (id: string) graceIds =

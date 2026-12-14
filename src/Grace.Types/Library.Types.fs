@@ -419,8 +419,6 @@ module Library =
             AuthorizedScope: string
             [<Id(5u)>]
             StoragePoolId: StoragePoolId
-            [<Id(6u)>]
-            ExpiresAt: Instant
         }
 
     /// Grants one authorized short-lived read of exact accepted immutable bytes.

@@ -2120,6 +2120,16 @@ type IGatedBranchActor =
     inherit Grace.Actors.Interfaces.IBranchActor
     inherit Orleans.IGrainBase
 
+/// Supplies the scope identity used by the permission evaluator.
+type IGatedAccessControlActor =
+    inherit Grace.Actors.Interfaces.IAccessControlActor
+    inherit Orleans.IGrainBase
+
+/// Supplies the Repository identity used to load path rules.
+type IGatedRepositoryPermissionActor =
+    inherit Grace.Actors.Interfaces.IRepositoryPermissionActor
+    inherit Orleans.IGrainBase
+
 /// One page of Cosmos query results.
 type CosmosQueryPage<'T>(items: 'T array) =
     inherit Microsoft.Azure.Cosmos.FeedResponse<'T>()
@@ -3096,7 +3106,7 @@ type ReferenceLibraryAnchorProofTests() =
                     match methodInfo.Name with
                     | "Exists" -> box (Task.FromResult true)
                     | "Get" -> box (Task.FromResult { BranchDto.Default with RepositoryId = repositoryId; BranchId = branchId; SaveEnabled = true })
-                    | "Handle" ->
+                    | "HandleWithDirectoryPermissions" ->
                         sentCommands.Add(arguments[0] :?> BranchCommand)
                         box (Task.FromResult(Ok(GraceReturnValue.Create "saved" "anchor-save-handler"): GraceResult<string>))
                     | name -> failwith $"Unexpected Branch call {name}.")
@@ -3106,9 +3116,40 @@ type ReferenceLibraryAnchorProofTests() =
             let directoryGrainId = GrainId.Create(GrainType.Create("directoryversion"), GrainIdKeyExtensions.CreateGuidKey(directoryVersionId))
             let branchGrainId = GrainId.Create(GrainType.Create("branch"), GrainIdKeyExtensions.CreateGuidKey(branchId))
 
+            let assignment: Grace.Types.Authorization.RoleAssignment =
+                {
+                    Principal = { PrincipalType = Grace.Types.Authorization.PrincipalType.User; PrincipalId = "anchor-writer" }
+                    Scope = Grace.Types.Authorization.Scope.Repository(ownerId, organizationId, repositoryId)
+                    RoleId = "RepositoryContributor"
+                    Source = "test"
+                    SourceDetail = None
+                    CreatedAt = Grace.Shared.Utilities.getCurrentInstant ()
+                }
+
             let factory =
-                ActorTestHarness.grainFactory (fun grainInterface _ ->
-                    if grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryLibraryActor> then
+                ActorTestHarness.grainFactory (fun grainInterface key ->
+                    if grainInterface = typeof<Grace.Actors.Interfaces.IAccessControlActor> then
+                        let actor =
+                            ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IAccessControlActor> (fun _ _ -> box (Task.FromResult [ assignment ]))
+
+                        box (
+                            ActorTestHarness.turnGated<IGatedAccessControlActor>
+                                (SimulatedGrainTurns("access", TimeSpan.FromSeconds 30.0))
+                                (GrainId.Create(GrainType.Create("access"), string key))
+                                actor
+                        )
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryPermissionActor> then
+                        let actor =
+                            ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryPermissionActor> (fun _ _ ->
+                                box (Task.FromResult List.empty<PathPermission>))
+
+                        box (
+                            ActorTestHarness.turnGated<IGatedRepositoryPermissionActor>
+                                (SimulatedGrainTurns("paths", TimeSpan.FromSeconds 30.0))
+                                (GrainId.Create(GrainType.Create("paths"), string key))
+                                actor
+                        )
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryLibraryActor> then
                         box library
                     elif grainInterface = typeof<Grace.Actors.Interfaces.IDirectoryVersionActor> then
                         box (ActorTestHarness.turnGated<IGatedDirectoryVersionActor> directoryTurns directoryGrainId directoryVersion)
@@ -3137,6 +3178,16 @@ type ReferenceLibraryAnchorProofTests() =
             let context = DefaultHttpContext()
             context.RequestServices <- services
             context.Items[ Grace.Shared.Constants.CorrelationId ] <- "anchor-save-handler"
+
+            context.User <-
+                System.Security.Claims.ClaimsPrincipal(
+                    System.Security.Claims.ClaimsIdentity(
+                        [
+                            System.Security.Claims.Claim("grace_user_id", "anchor-writer")
+                        ],
+                        "test"
+                    )
+                )
 
             context.Items[ nameof GraceIds ] <-
                 { GraceIds.Default with

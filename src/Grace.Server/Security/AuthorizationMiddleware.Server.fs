@@ -172,6 +172,53 @@ module AuthorizationMiddleware =
                     | CouldNotEvaluate ex -> return! permissionUnavailable context operation resource ex next context
             }
 
+    /// Checks `operation` on the resource the request names, once `confirmRecordedScope` shows the request's IDs name
+    /// that resource where Grace recorded it. A request whose IDs don't is refused exactly as a role check refuses a
+    /// missing permission, so the answer reveals nothing about where the resource lives. A confirmation that cannot run
+    /// answers a retryable 503, as a permission check that cannot run does.
+    let requiresPermissionOnRecordedScope
+        (operation: Operation)
+        (resourceFromContext: HttpContext -> Task<Resource>)
+        (confirmRecordedScope: HttpContext -> Resource -> Task<bool>)
+        : HttpHandler
+        =
+        fun next context ->
+            task {
+                match PrincipalMapper.tryGetUserId context.User with
+                | None -> return! requiresPermission operation resourceFromContext next context
+                | Some _ ->
+                    let! resource = resourceFromContext context
+
+                    let! confirmation =
+                        task {
+                            try
+                                let! confirmed = confirmRecordedScope context resource
+                                return Ok confirmed
+                            with
+                            | ex -> return Error ex
+                        }
+
+                    match confirmation with
+                    | Ok true -> return! requiresPermission operation (fun _ -> Task.FromResult resource) next context
+                    | Ok false ->
+                        let principalSummary = formatPrincipals (PrincipalMapper.getPrincipals context.User)
+                        logDenied context operation principalSummary (formatResource resource) "The request does not name the resource where Grace recorded it."
+                        return! forbidden (Grace.Shared.Authorization.missingPermissionReason operation) next context
+                    | Error ex -> return! permissionUnavailable context operation resource ex next context
+            }
+
+    /// Confirms that the owner a request names for an organization is the owner Grace recorded for it.
+    /// `getRecordedOwner` reads the organization's record; None means no organization has the ID. Any other resource is
+    /// not confirmed.
+    let organizationRecordedUnderRequestOwner (getRecordedOwner: OrganizationId -> Task<OwnerId option>) (resource: Resource) =
+        task {
+            match resource with
+            | Resource.Organization (ownerId, organizationId) ->
+                let! recordedOwnerId = getRecordedOwner organizationId
+                return recordedOwnerId = Some ownerId
+            | _ -> return false
+        }
+
     /// Handles the Grace Server requires any permission request.
     let requiresAnyPermission (operations: Operation list) (resourceFromContext: HttpContext -> Task<Resource>) : HttpHandler =
         if operations.IsEmpty then

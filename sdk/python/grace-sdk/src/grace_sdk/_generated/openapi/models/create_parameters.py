@@ -39,8 +39,9 @@ class CreateParameters(BaseModel):
     repository_id: Optional[UUID] = Field(default=None, alias="RepositoryId")
     repository_name: Optional[StrictStr] = Field(default=None, alias="RepositoryName")
     directory_version_id: Optional[UUID] = Field(default=None, alias="DirectoryVersionId")
+    branch_id: UUID = Field(alias="BranchId")
     directory_version: Optional[DirectoryVersion] = Field(default=None, alias="DirectoryVersion")
-    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "DirectoryVersionId", "DirectoryVersion"]
+    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "DirectoryVersionId", "BranchId", "DirectoryVersion"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -105,6 +106,7 @@ class CreateParameters(BaseModel):
             "RepositoryId": obj.get("RepositoryId"),
             "RepositoryName": obj.get("RepositoryName"),
             "DirectoryVersionId": obj.get("DirectoryVersionId"),
+            "BranchId": obj.get("BranchId"),
             "DirectoryVersion": DirectoryVersion.from_dict(obj["DirectoryVersion"]) if obj.get("DirectoryVersion") is not None else None
         })
         return _obj

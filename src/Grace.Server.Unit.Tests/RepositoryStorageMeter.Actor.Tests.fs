@@ -129,6 +129,7 @@ type RepositoryStorageMeterTests() =
                         if faults.Remove "persist" then failwith "meter storage unavailable"
                         persisted.Value <- next
                     }
+            Record = fun _ _ -> Task.CompletedTask
             ReportUnreached = fun _ _ -> ()
         }
 
@@ -174,7 +175,145 @@ type RepositoryStorageMeterTests() =
                         largestWrite.Value <- max largestWrite.Value next.AppliedChanges.Length
                         persisted.Value <- next
                     }
+            Record = fun _ _ -> Task.CompletedTask
             ReportUnreached = fun _ _ -> ()
+        }
+
+    /// A removal just before midnight keeps its sign and full counter time in the SQL parameter.
+    [<Test>]
+    member _.``the SQL batch preserves a removal at the UTC day boundary``() =
+        let instant =
+            Instant.FromUtc(2026, 12, 12, 0, 0)
+            - Duration.FromNanoseconds(1L)
+
+        let change = { Revision = 42L; LogicalBytesDelta = -99L; RecordedAt = instant }
+
+        let batch =
+            [
+                Meter.changeId manifestA change, change
+            ]
+
+        use json = System.Text.Json.JsonDocument.Parse(Grace.Server.Application.storageChangeJson batch: string)
+        Assert.That(json.RootElement.GetArrayLength(), Is.EqualTo 1)
+        let row = json.RootElement[0]
+        Assert.That(row.GetProperty("StoragePoolId").GetString(), Is.EqualTo(fst manifestA))
+        Assert.That(row.GetProperty("ManifestAddress").GetString(), Is.EqualTo(snd manifestA))
+        Assert.That(row.GetProperty("Revision").GetInt64(), Is.EqualTo 42L)
+        Assert.That(row.GetProperty("LogicalBytesDelta").GetInt64(), Is.EqualTo -99L)
+        Assert.That(row.GetProperty("RecordedAtSeconds").GetInt64(), Is.EqualTo(instant.ToUnixTimeSeconds()))
+
+        Assert.That(
+            row
+                .GetProperty("RecordedAtNanoseconds")
+                .GetInt32(),
+            Is.EqualTo 999999999
+        )
+
+    /// Missing configuration must leave the original change pending and hinted for a later sweep.
+    [<Test>]
+    member _.``missing Operations SQL cannot advance the meter or release the counter``() =
+        task {
+            let counters = MeterTestCounters(repositoryId)
+            counters.Add manifestA "add" 100L |> ignore
+            let pending = (counters.Get manifestA).PendingMeterChanges
+            let persisted = ref { RepositoryStorageMeterDto.Default with RepositoryId = repositoryId }
+            let hints = HashSet [ manifestA ]
+            let writer = Grace.Operations.Data.OperationsStorageChanges(null)
+
+            let deps =
+                { dependencies counters persisted (HashSet()) with
+                    Record = fun repo batch -> writer.RecordAsync(repo, Grace.Server.Application.storageChangeJson batch, Threading.CancellationToken.None)
+                }
+
+            let retry () = Meter.sweepHinted hints (Meter.sweepWith deps persisted.Value) [ manifestA ]
+
+            for _ in 1..2 do
+                let! error = Assert.ThrowsAsync<InvalidOperationException>(fun () -> retry () :> Task)
+                Assert.That(error.Message, Does.Contain "Operations SQL")
+                Assert.That(hints, Does.Contain manifestA)
+                Assert.That(persisted.Value.RetainedManifestBytes, Is.Zero)
+                Assert.That(persisted.Value.AppliedChanges, Is.Empty)
+                Assert.That((counters.Get manifestA).PendingMeterChanges, Is.EqualTo pending)
+
+            do! quiesce counters persisted
+            Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo 100L)
+            Assert.That(counters.PendingCount, Is.Zero)
+        }
+
+    /// SQL failure, lost acknowledgement and a failed meter write all leave the counter batch replayable.
+    [<TestCase("sql")>]
+    [<TestCase("lost")>]
+    [<TestCase("persist")>]
+    member _.``a sweep retains the batch before saving or releasing it``(failure: string) =
+        task {
+            let counters = MeterTestCounters(repositoryId)
+            let persisted = ref { RepositoryStorageMeterDto.Default with RepositoryId = repositoryId }
+            let otherPool = "other", snd manifestA
+            let targets = [ manifestA; manifestB; otherPool ]
+            let rows = Dictionary<Guid * RepositoryStorageMeterChangeId, RepositoryStorageMeterChange>()
+            let mutable calls = 0
+            let mutable acknowledged = false
+            let faults = HashSet [ failure; "release-before" ]
+            let original = dependencies counters persisted faults
+
+            let deps =
+                { original with
+                    Record =
+                        fun repo batch ->
+                            task {
+                                calls <- calls + 1
+                                Assert.That(repo, Is.EqualTo repositoryId)
+                                Assert.That(batch.Length, Is.EqualTo 4)
+                                if faults.Remove "sql" then raise (TimeoutException())
+
+                                for id, change in batch do
+                                    rows.TryAdd((repo, id), change) |> ignore
+
+                                if faults.Remove "lost" then raise (TimeoutException())
+                                acknowledged <- true
+                            }
+                    Persist =
+                        fun next ->
+                            if not acknowledged then invalidOp "meter saved before acknowledgement"
+                            original.Persist next
+                }
+
+            for target in targets do
+                counters.Add target "add" 100L |> ignore
+
+            counters.Remove manifestA "remove" |> ignore
+
+            let pending =
+                targets
+                |> List.map (fun target -> target, (counters.Get target).PendingMeterChanges)
+
+            let sweep () = Meter.sweepWith deps persisted.Value (manifestA :: targets)
+
+            if failure = "persist" then
+                let! error = Assert.ThrowsAsync<Exception>(fun () -> sweep () :> Task)
+                Assert.That(error.Message, Is.EqualTo "meter storage unavailable")
+            else
+                let! _ = Assert.ThrowsAsync<TimeoutException>(fun () -> sweep () :> Task)
+                ()
+
+            Assert.That(calls, Is.EqualTo 1)
+            Assert.That(rows.Count, Is.EqualTo(if failure = "sql" then 0 else 4))
+            Assert.That(persisted.Value.RetainedManifestBytes, Is.Zero)
+            Assert.That(counters.PendingCount, Is.EqualTo 4)
+            let! _ = sweep ()
+            Assert.That(counters.PendingCount, Is.GreaterThan 0)
+            let! _ = sweep ()
+            Assert.That(calls, Is.EqualTo 2)
+            Assert.That(rows.Count, Is.EqualTo 4)
+
+            for (pool, address), changes in pending do
+                for change in changes do
+                    let key = repositoryId, { StoragePoolId = pool; ManifestAddress = address; Revision = change.Revision }
+                    Assert.That(rows[key], Is.EqualTo change)
+
+            Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo 200L)
+            Assert.That(persisted.Value.AppliedChanges, Is.Empty)
+            Assert.That(counters.PendingCount, Is.Zero)
         }
 
     /// Done-when check: a replayed counter intent plus a meter restart must not double count.

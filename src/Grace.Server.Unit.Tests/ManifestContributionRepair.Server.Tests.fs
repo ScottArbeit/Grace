@@ -1067,3 +1067,196 @@ type ManifestContributionRepairServerTests() =
             Assert.That(repaired.AppliedActions, Is.Empty)
             Assert.That(repaired.Message, Does.Contain("fresh diagnosis"))
         }
+
+    /// A signed diagnosis whose plan adds one exact relationship and reconciles one RepositoryContentCounter, with the
+    /// repair dependencies that record each applied action, the counter, and the diagnosis calls.
+    member private _.CounterRepairScenarioAsync(correlationId: string) =
+        task {
+            let source = directoryVersionDto rootDirectoryVersionId Array.empty true
+            let relationships = HashSet<ExactRelationship>()
+            let counter = ref (logicalCounter 2L 7L)
+
+            let diagnosisDeps =
+                diagnosisDependencies ReferenceDto.Default (Map.ofList [ rootDirectoryVersionId, source ]) relationships (fun () -> counter.Value)
+
+            let selector = DiagnosisSelector.DirectoryVersionId(rootDirectoryVersionId, None)
+            let! signed = diagnose diagnosisDeps selector
+            let attempts = ResizeArray<string>()
+            let diagnosisCalls = ref 0
+
+            let dependencies =
+                {
+                    DiagnoseCurrent =
+                        fun _ _ _ ->
+                            diagnosisCalls.Value <- diagnosisCalls.Value + 1
+                            diagnose diagnosisDeps selector
+                    ApplyAction =
+                        fun _ _ action _ ->
+                            task {
+                                attempts.Add action.Action.Kind
+
+                                match action.Target with
+                                | RepairMutationTarget.Relationship exact -> relationships.Add exact |> ignore
+                                | RepairMutationTarget.Counter (_, rebuiltCount) ->
+                                    let command =
+                                        {
+                                            OperationId =
+                                                RepositoryContentCounterActor.repairOperationId
+                                                    repositoryId
+                                                    storagePoolId
+                                                    manifestAddress
+                                                    counter.Value.Revision
+                                                    rebuiltCount
+                                            RepositoryId = repositoryId
+                                            StoragePoolId = storagePoolId
+                                            ManifestAddress = manifestAddress
+                                            ExpectedRevision = counter.Value.Revision
+                                            RebuiltCount = rebuiltCount
+                                        }
+
+                                    let decision =
+                                        RepositoryContentCounterActor.decideRepairForKey
+                                            None
+                                            counter.Value
+                                            command
+                                            (EventMetadata.New correlationId "GraceSystem")
+                                        |> function
+                                            | Ok value -> value
+                                            | Error error -> invalidOp error.Error
+
+                                    counter.Value <- decision.Counter
+                            }
+                            :> Task
+                }
+
+            return signed, dependencies, attempts, counter, diagnosisCalls
+        }
+
+    /// #1220: a repair, dry run or executed, whose target Repository is deleted is refused with RepositoryIsDeleted before
+    /// it reads or changes anything else: no action runs and the RepositoryContentCounter is unchanged.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    member this.RepairIsRefusedWhileTheTargetRepositoryIsDeleted(execute: bool) =
+        task {
+            let! signed, dependencies, attempts, counter, diagnosisCalls = this.CounterRepairScenarioAsync "corr-deleted-repository"
+            let counterBefore = counter.Value
+            let reads = ResizeArray<RepositoryId>()
+
+            let repositoryIsDeleted repositoryId =
+                reads.Add repositoryId
+                Task.FromResult true
+
+            let! outcome =
+                repairUnlessRepositoryDeletedWith
+                    repositoryIsDeleted
+                    dependencies
+                    "2026-07-28T12:04:00Z"
+                    "corr-deleted-repository"
+                    CancellationToken.None
+                    (readBound 20)
+                    signed
+                    execute
+
+            Assert.That(counter.Value, Is.EqualTo counterBefore, "The RepositoryContentCounter is unchanged.")
+            Assert.That(attempts, Is.Empty, "No repair action ran.")
+
+            match outcome with
+            | Ok report -> Assert.Fail($"The repair ran on a deleted Repository: {report.Outcome}.")
+            | Error error ->
+                Assert.That(
+                    error,
+                    Is.EqualTo(
+                        Grace.Shared.Validation.Errors.RepositoryError.getErrorMessage Grace.Shared.Validation.Errors.RepositoryError.RepositoryIsDeleted
+                    )
+                )
+
+            Assert.That(reads.ToArray(), Is.EqualTo([| repositoryId |] :> obj), "One Repository read, for the target Repository.")
+            Assert.That(diagnosisCalls.Value, Is.EqualTo 0, "Nothing else was read.")
+        }
+
+    /// #1220: a repair whose target Repository is live reads that Repository once and then repairs as before.
+    [<Test>]
+    member this.RepairProceedsWhileTheTargetRepositoryIsLive() =
+        task {
+            let! signed, dependencies, attempts, counter, diagnosisCalls = this.CounterRepairScenarioAsync "corr-live-repository"
+            let counterBefore = counter.Value
+            let reads = ResizeArray<RepositoryId>()
+
+            let repositoryIsDeleted repositoryId =
+                reads.Add repositoryId
+                Task.FromResult false
+
+            let! outcome =
+                repairUnlessRepositoryDeletedWith
+                    repositoryIsDeleted
+                    dependencies
+                    "2026-07-28T12:05:00Z"
+                    "corr-live-repository"
+                    CancellationToken.None
+                    (readBound 20)
+                    signed
+                    true
+
+            match outcome with
+            | Error error -> Assert.Fail($"The repair was refused on a live Repository: {error}")
+            | Ok report -> Assert.That(report.Outcome, Is.EqualTo(RepairOutcome.VerifiedComplete))
+
+            Assert.That(reads.ToArray(), Is.EqualTo([| repositoryId |] :> obj), "One Repository read, for the target Repository.")
+
+            Assert.That(
+                attempts.ToArray(),
+                Is.EqualTo(
+                    [|
+                        "GetOrAddExactRelationship"
+                        "ReconcileRepositoryContentCount"
+                    |]
+                    :> obj
+                )
+            )
+
+            Assert.That(counter.Value, Is.Not.EqualTo counterBefore, "The RepositoryContentCounter was reconciled.")
+            Assert.That(diagnosisCalls.Value, Is.EqualTo 4)
+        }
+
+    /// #1220: the repair guard's Repository read is on the repair route only. The Grace.Server files that ask whether a
+    /// Repository is deleted are the ones that did before the guard, plus the repair module, so ordinary Save and read
+    /// paths make no added Repository read.
+    [<Test>]
+    member _.TheRepairGuardAddsNoRepositoryReadOutsideRepair() =
+        let serverDirectory = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server"))
+
+        /// The Grace.Server files whose source matches a pattern, relative to Grace.Server, sorted.
+        let filesMatching (pattern: string) =
+            Directory.GetFiles(serverDirectory, "*.fs", SearchOption.AllDirectories)
+            |> Array.filter (fun file -> RegularExpressions.Regex.IsMatch(File.ReadAllText file, pattern))
+            |> Array.map (fun file ->
+                Path
+                    .GetRelativePath(serverDirectory, file)
+                    .Replace('\\', '/'))
+            |> Array.sort
+
+        Assert.That(
+            filesMatching @"\brepositoryIsDeleted\b",
+            Is.EqualTo(
+                [|
+                    "ManifestContributionRepair.Server.fs"
+                    "Middleware/ValidateIds.Decisions.fs"
+                    "Middleware/ValidateIds.Middleware.fs"
+                    "Repository.Server.fs"
+                    "Validations.Server.fs"
+                |]
+                :> obj
+            ),
+            "Files that ask whether a Repository is deleted."
+        )
+
+        Assert.That(
+            filesMatching @"\brepairUnlessRepositoryDeletedWith\b",
+            Is.EqualTo(
+                [|
+                    "ManifestContributionRepair.Server.fs"
+                |]
+                :> obj
+            ),
+            "The repair guard runs only on the repair route."
+        )

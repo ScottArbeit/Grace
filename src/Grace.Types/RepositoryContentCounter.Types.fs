@@ -3,6 +3,7 @@ namespace Grace.Types
 open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Types.Common
+open NodaTime
 open Orleans
 open System
 open System.Runtime.Serialization
@@ -62,6 +63,10 @@ module RepositoryContentCounter =
             Revision: int64
             [<Id(1u)>]
             LogicalBytesDelta: int64
+            /// When the counter's own clock recorded the crossing, written in the same snapshot as the count. It is never
+            /// the caller's metadata time or the time the storage meter applies the change.
+            [<Id(2u)>]
+            RecordedAt: Instant
         }
 
     /// Represents repository content counter command.
@@ -225,8 +230,9 @@ module RepositoryContentCounter =
         static member WithPendingMeterChanges (changes: RepositoryStorageMeterChange list) (counter: RepositoryContentCounterDto) =
             { counter with PendingMeterChanges = changes; PendingMeterChangeCount = changes.Length }
 
-        /// Appends the storage meter change for a count that crossed zero at `revision`, using the recorded size.
-        static member WithMeterChangeForCrossing previousCount nextCount revision (counter: RepositoryContentCounterDto) =
+        /// Appends the storage meter change for a count that crossed zero at `revision`, using the recorded size and the
+        /// counter's `recordedAt` clock reading.
+        static member WithMeterChangeForCrossing previousCount nextCount revision (recordedAt: Instant) (counter: RepositoryContentCounterDto) =
             let delta =
                 if previousCount = 0L && nextCount > 0L then counter.LogicalSize
                 elif previousCount > 0L && nextCount = 0L then -counter.LogicalSize
@@ -239,12 +245,13 @@ module RepositoryContentCounter =
                 |> RepositoryContentCounterDto.WithPendingMeterChanges(
                     counter.PendingMeterChanges
                     @ [
-                        { Revision = revision; LogicalBytesDelta = delta }
+                        { Revision = revision; LogicalBytesDelta = delta; RecordedAt = recordedAt }
                     ]
                 )
 
-        /// Creates the DTO shape used to carry partial updates without mutating the persisted aggregate directly.
-        static member UpdateDto counterEvent current =
+        /// Creates the DTO shape used to carry partial updates without mutating the persisted aggregate directly. A zero
+        /// crossing records its storage meter change at `recordedAt`, the counter's own clock reading.
+        static member UpdateDto (recordedAt: Instant) counterEvent current =
             match counterEvent.Event with
             | RepositoryContentCounterEventType.ReferenceAdded (operationId, repositoryId, storagePoolId, manifestAddress, logicalSize) ->
                 let nextCount = current.Count + 1L
@@ -278,7 +285,7 @@ module RepositoryContentCounter =
                                 Revision = current.Revision + 1L
                             }
                 }
-                |> RepositoryContentCounterDto.WithMeterChangeForCrossing current.Count nextCount (current.Revision + 1L)
+                |> RepositoryContentCounterDto.WithMeterChangeForCrossing current.Count nextCount (current.Revision + 1L) recordedAt
             | RepositoryContentCounterEventType.ReferenceRemoved operationId ->
                 let nextReferenceCount = max 0L (current.Count - 1L)
 
@@ -297,7 +304,7 @@ module RepositoryContentCounter =
                     LastCompletedChange = Some removal
                     PendingRemovals = current.PendingRemovals @ [ removal ]
                 }
-                |> RepositoryContentCounterDto.WithMeterChangeForCrossing current.Count nextReferenceCount (current.Revision + 1L)
+                |> RepositoryContentCounterDto.WithMeterChangeForCrossing current.Count nextReferenceCount (current.Revision + 1L) recordedAt
             | RepositoryContentCounterEventType.ReferenceRemovalCompleted operationId ->
                 // Confirmation only prunes the replay entry; the count, revision, and last change stay as they are.
                 { current with

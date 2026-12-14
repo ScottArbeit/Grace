@@ -77,6 +77,20 @@ open System.Security.Claims
 /// Contains Grace Server application behavior and supporting helpers.
 module Application =
 
+    /// Encode the counter clock as Unix seconds and nanoseconds within the second without rounding across UTC days.
+    let internal storageChangeJson (batch: RepositoryStorageMeter.ChangeBatch) =
+        batch
+        |> List.map (fun (id, change) ->
+            {|
+                StoragePoolId = id.StoragePoolId
+                ManifestAddress = id.ManifestAddress
+                Revision = id.Revision
+                LogicalBytesDelta = change.LogicalBytesDelta
+                RecordedAtSeconds = change.RecordedAt.ToUnixTimeSeconds()
+                RecordedAtNanoseconds = change.RecordedAt.InUtc().NanosecondOfSecond
+            |})
+        |> System.Text.Json.JsonSerializer.Serialize
+
     /// Waits until a local Cosmos sentinel write and its cleanup have both completed successfully.
     let internal waitForLocalCosmosWriteReadiness
         maxAttempts
@@ -476,8 +490,14 @@ module Application =
         /// Handles the Grace Server require owner read request.
         let requireOwnerRead: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.OwnerRead ownerResourceFromContext
 
-        /// Handles the Grace Server require organization admin request.
-        let requireOrganizationAdmin: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.OrganizationAdmin organizationResourceFromContext
+        /// Requires OrganizationAdmin on the organization the request names. ValidateIds resolves an organization by its ID without checking its owner, and inherited permissions come from
+        /// the owner the request names, so this wrapper first confirms that owner is the one Grace recorded for the
+        /// organization. That costs one Organization actor read per request.
+        let requireOrganizationAdmin: HttpHandler =
+            AuthorizationMiddleware.requiresPermissionOnRecordedScope Operation.OrganizationAdmin organizationResourceFromContext (fun context resource ->
+                AuthorizationMiddleware.organizationRecordedUnderRequestOwner
+                    (fun organizationId -> Grace.Actors.Services.getRecordedOrganizationOwner organizationId (Services.getCorrelationId context))
+                    resource)
 
         /// Handles the Grace Server require organization write or admin request.
         let requireOrganizationWriteOrAdmin: HttpHandler =
@@ -1465,7 +1485,7 @@ module Application =
                 subRoute
                     "/directory"
                     [
-                        POST [ route "/create" (composeHandlers requireRepositoryWriteOrAdmin DirectoryVersion.Create)
+                        POST [ route "/create" (composeHandlers requireRepositoryRead DirectoryVersion.Create)
                                |> addMetadata typeof<DirectoryVersion.CreateParameters>
 
                                route "/get" DirectoryVersion.Get
@@ -1486,7 +1506,7 @@ module Application =
                                route "/getZipFile" DirectoryVersion.GetZipFile
                                |> addMetadata typeof<DirectoryVersion.GetZipFileParameters>
 
-                               route "/saveDirectoryVersions" (composeHandlers requireRepositoryWriteOrAdmin DirectoryVersion.SaveDirectoryVersions)
+                               route "/saveDirectoryVersions" (composeHandlers requireRepositoryRead DirectoryVersion.SaveDirectoryVersions)
                                |> addMetadata typeof<DirectoryVersion.SaveDirectoryVersionsParameters> ]
                     ]
                 subRoute "/notifications" [ GET [] ]
@@ -1496,7 +1516,7 @@ module Application =
                         POST [ route "/create" (composeHandlers requireOwnerWriteOrAdmin Organization.Create)
                                |> addMetadata typeof<Organization.CreateOrganizationParameters>
 
-                               route "/delete" Organization.Delete
+                               route "/delete" (composeHandlers requireOrganizationAdmin Organization.Delete)
                                |> addMetadata typeof<Organization.DeleteOrganizationParameters>
 
                                route "/get" (composeHandlers requireOrganizationRead Organization.Get)
@@ -1517,7 +1537,7 @@ module Application =
                                route "/setType" Organization.SetType
                                |> addMetadata typeof<Organization.SetOrganizationTypeParameters>
 
-                               route "/undelete" Organization.Undelete
+                               route "/undelete" (composeHandlers requireOrganizationAdmin Organization.Undelete)
                                |> addMetadata typeof<Organization.UndeleteOrganizationParameters> ]
                     ]
                 subRoute
@@ -1526,7 +1546,7 @@ module Application =
                         POST [ route "/create" (composeHandlers requireSystemOperateOrAdmin Owner.Create)
                                |> addMetadata typeof<Owner.CreateOwnerParameters>
 
-                               route "/delete" Owner.Delete
+                               route "/delete" (composeHandlers requireOwnerAdmin Owner.Delete)
                                |> addMetadata typeof<Owner.DeleteOwnerParameters>
 
                                route "/get" (composeHandlers requireOwnerRead Owner.Get)
@@ -1547,7 +1567,7 @@ module Application =
                                route "/setType" Owner.SetType
                                |> addMetadata typeof<Owner.SetOwnerTypeParameters>
 
-                               route "/undelete" Owner.Undelete
+                               route "/undelete" (composeHandlers requireOwnerAdmin Owner.Undelete)
                                |> addMetadata typeof<Owner.UndeleteOwnerParameters> ]
                     ]
                 subRoute
@@ -1981,10 +2001,20 @@ module Application =
                     "/admin"
                     [
                         POST [ route "/directory-version-size/diagnose" (composeHandlers requireSystemAdmin DirectoryVersion.DiagnoseSize)
+                               |> addMetadata typeof<Repository.GetRepositoryParameters>
+
                                route "/text-content-size/diagnose" (composeHandlers requireSystemAdmin WorkItem.DiagnoseTextContentSize)
+                               |> addMetadata typeof<Repository.GetRepositoryParameters>
+
                                route "/artifact-size/diagnose" (composeHandlers requireSystemAdmin Artifact.DiagnoseSize)
+                               |> addMetadata typeof<Repository.GetRepositoryParameters>
+
                                route "/library-content-size/diagnose" (composeHandlers requireSystemAdmin Library.DiagnoseContentSize)
+                               |> addMetadata typeof<Repository.GetRepositoryParameters>
+
                                route "/manifest-contribution/diagnose" (composeHandlers requireSystemAdmin ManifestContributionDiagnosis.Diagnose)
+                               |> addMetadata typeof<ManifestContributionDiagnosis.DiagnoseManifestContributionParameters>
+
                                route "/manifest-contribution/repair" (composeHandlers requireSystemAdmin ManifestContributionRepair.Repair)
 #if DEBUG
                                route "/deleteAllFromCosmosDB" (composeHandlers requireSystemAdmin Storage.DeleteAllFromCosmosDB)
@@ -2333,6 +2363,15 @@ module Application =
                 invalidOp "The library token secret must decode to at least 32 bytes."
 
             services.AddSingleton<byte array>(libraryTokenKey)
+            |> ignore
+
+            let storageChanges =
+                Grace.Operations.Data.OperationsStorageChanges(configuration[getConfigKey Constants.EnvironmentVariables.OperationsSqlConnectionString])
+
+            let recordChanges: RepositoryStorageMeter.RecordChanges =
+                fun ct repositoryId batch -> storageChanges.RecordAsync(repositoryId, storageChangeJson batch, ct) :> Task
+
+            services.AddSingleton<RepositoryStorageMeter.RecordChanges>(recordChanges)
             |> ignore
 
             services.AddSingleton<IRepositoryCounterRecentResult> (fun serviceProvider ->

@@ -167,6 +167,18 @@ module Library =
         context
         |> Services.returnResult statusCode (GraceError.Create message (Services.getCorrelationId context))
 
+    /// #1145: answers a prepare whose operation's upload can't be consumed any more, because its window passed or
+    /// cleanup deleted it, with 410 Gone, as an expired bootstrap page token is. Properties.ReasonCode carries the same
+    /// reason code a submit's receipt does (preparedContentExpired), so a client can tell this expiry from any other 410
+    /// and prepare the content again under a new operation.
+    let private expired context (reasonCode: string) =
+        let graceError = GraceError.Create "The prepared Library content expired. Prepare it again under a new operation." (Services.getCorrelationId context)
+
+        graceError.Properties.Add("ReasonCode", reasonCode)
+
+        context
+        |> Services.returnResult StatusCodes.Status410Gone graceError
+
     /// Answers a write the repository Library actor refused. The actor re-checks LibraryWrite inside its turn; a check
     /// that could not run comes back with the unavailable message and is a retryable 503, not a permission error.
     let internal refusal context (reason: string) =
@@ -366,10 +378,6 @@ module Library =
                     let uploadSessionId = Grace.Actors.LibraryDecision.deterministicGuid ids.RepositoryId parameters.OperationId "upload-session"
                     let! repository = repositoryState context
 
-                    let expiresAt =
-                        SystemClock.Instance.GetCurrentInstant()
-                        + Duration.FromMinutes 15L
-
                     let authorizedScope = $"Library/{uploadSessionId:D}"
 
                     let start =
@@ -386,38 +394,29 @@ module Library =
                             SamplingPolicySnapshot = JsonSerializer.Serialize(repository.ManifestEligibilityPolicy, Constants.JsonSerializerOptions)
                             OperationId = $"Library-prepare:{parameters.OperationId:D}"
                             LibraryPreparation =
-                                Some
-                                    {
-                                        OperationId = parameters.OperationId
-                                        PrincipalId = principalId context
-                                        ExpectedSha256 = parameters.Sha256Hash
-                                        ExpiresAt = expiresAt
-                                    }
+                                Some { OperationId = parameters.OperationId; PrincipalId = principalId context; ExpectedSha256 = parameters.Sha256Hash }
                         }
 
-                    let! upload =
+                    let! prepared =
                         (libraryActor ids.RepositoryId correlationId)
                             .PrepareContent
                             start
                             correlationId
 
-                    let persistedExpiresAt =
-                        upload.LibraryPreparation
-                        |> Option.map (fun preparation -> preparation.ExpiresAt)
-                        |> Option.defaultWith (fun () -> invalidOp "The Library upload preparation did not retain its expiry.")
-
-                    return!
-                        ok
-                            context
-                            {
-                                UploadSessionId = upload.UploadSessionId
-                                Blake3Hash = parameters.Blake3Hash
-                                Sha256Hash = parameters.Sha256Hash
-                                Size = parameters.Size
-                                AuthorizedScope = upload.AuthorizedScope
-                                StoragePoolId = upload.StoragePoolId
-                                ExpiresAt = persistedExpiresAt
-                            }
+                    match prepared with
+                    | Ok upload ->
+                        return!
+                            ok
+                                context
+                                {
+                                    UploadSessionId = upload.UploadSessionId
+                                    Blake3Hash = parameters.Blake3Hash
+                                    Sha256Hash = parameters.Sha256Hash
+                                    Size = parameters.Size
+                                    AuthorizedScope = upload.AuthorizedScope
+                                    StoragePoolId = upload.StoragePoolId
+                                }
+                    | Error reason -> return! expired context reason
             }
 
     /// Submits one validated closed Library command through the repository actor.

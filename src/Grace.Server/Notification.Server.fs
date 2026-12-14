@@ -75,6 +75,15 @@ module Notification =
     /// Builds the SignalR group key reserved for authorized library wake subscribers.
     let internal libraryGroupKey (repositoryId: RepositoryId) = $"library:{repositoryId:N}"
 
+    // Every notification group name starts with the kind of resource it is for, so a repository and a branch that
+    // share an ID never share a group.
+
+    /// Builds the SignalR group key for repository-wide notifications.
+    let internal repositoryGroupKey (repositoryId: RepositoryId) = $"repository:{repositoryId:N}"
+
+    /// Builds the SignalR group key for notifications about the children of a parent branch.
+    let internal parentBranchGroupKey (parentBranchId: BranchId) = $"parent-branch:{parentBranchId:N}"
+
     [<Literal>]
     let private CurrentBranchGroupItemKey = "Grace.Notification.CurrentBranchGroup"
 
@@ -170,6 +179,163 @@ module Notification =
                 return subscriptionPermission evaluation
         }
 
+    /// Checks whether the caller can subscribe to repository-wide notifications for the stored repository identity.
+    let internal canRegisterRepositorySubscription
+        (evaluator: IGracePermissionEvaluator)
+        principal
+        (repositoryId: RepositoryId)
+        (repositoryDto: Repository.RepositoryDto)
+        =
+        task {
+            if
+                obj.ReferenceEquals(evaluator, null)
+                || repositoryDto.RepositoryId <> repositoryId
+            then
+                return Refused
+            else
+                let principals = PrincipalMapper.getPrincipals principal
+                let claims = PrincipalMapper.getEffectiveClaims principal
+                let resource = Resource.Repository(repositoryDto.OwnerId, repositoryDto.OrganizationId, repositoryDto.RepositoryId)
+
+                let! evaluation = evaluator.CheckAsync(principals, claims, Operation.RepositoryRead, resource)
+                return subscriptionPermission evaluation
+        }
+
+    /// Checks whether the caller can subscribe to a parent branch's notifications. `repositoryId` is the repository of
+    /// the connection's authorized current branch; the stored parent branch must belong to it, and read permission is
+    /// checked on the repository named by the stored parent branch.
+    let internal canRegisterParentBranchSubscription
+        (evaluator: IGracePermissionEvaluator)
+        principal
+        (repositoryId: RepositoryId)
+        (parentBranchId: BranchId)
+        (parentBranchDto: Branch.BranchDto)
+        =
+        task {
+            if obj.ReferenceEquals(evaluator, null)
+               || parentBranchDto.RepositoryId <> repositoryId
+               || parentBranchDto.BranchId <> parentBranchId then
+                return Refused
+            else
+                let principals = PrincipalMapper.getPrincipals principal
+                let claims = PrincipalMapper.getEffectiveClaims principal
+                let resource = Resource.Repository(parentBranchDto.OwnerId, parentBranchDto.OrganizationId, parentBranchDto.RepositoryId)
+
+                let! evaluation = evaluator.CheckAsync(principals, claims, Operation.RepositoryRead, resource)
+                return subscriptionPermission evaluation
+        }
+
+    /// The message a client sees when it may not join a repository's notification group.
+    let internal repositorySubscriptionRefusedMessage = "Repository SignalR registration requires repository read permission."
+
+    /// The message a client sees when it may not join a parent branch's notification group.
+    let internal parentBranchSubscriptionRefusedMessage = "Parent-branch SignalR registration requires repository read permission."
+
+    /// Reads the repository and branch of the connection's authorized current-branch registration, if it has one.
+    let internal tryGetCurrentBranchRegistration (items: IDictionary<obj, obj>) =
+        let tryParseId (text: string) =
+            match Guid.TryParseExact(text, "N") with
+            | true, id -> Some id
+            | false, _ -> None
+
+        match items with
+        | null -> None
+        | items ->
+            match items.TryGetValue CurrentBranchGroupItemKey with
+            | true, (:? string as groupKey) ->
+                match groupKey.Split(':') with
+                | [| "current-branch"; repositoryText; branchText |] ->
+                    match tryParseId repositoryText, tryParseId branchText with
+                    | Some repositoryId, Some branchId -> Some(repositoryId, branchId)
+                    | _ -> None
+                | _ -> None
+            | _ -> None
+
+    /// Joins a notification group when the subscription is permitted; otherwise raises the hub refusal. A check that
+    /// could not run raises the same refusal, so a caller cannot tell a stored resource it may not see from a missing one
+    /// by when the evaluator is down; the server log keeps the cause.
+    let private joinPermittedGroup (groups: IGroupManager) connectionId groupName refusedMessage subscription permission =
+        task {
+            match permission with
+            | Permitted -> do! groups.AddToGroupAsync(connectionId, groupName)
+            | Refused ->
+                log.LogWarning(
+                    "{CurrentInstant}: Node: {HostName}; ConnectionId: {ConnectionId} denied SignalR registration for {Subscription}.",
+                    getCurrentInstantExtended (),
+                    getMachineName,
+                    connectionId,
+                    subscription
+                )
+
+                raise (HubException(refusedMessage))
+            | PermissionUnavailable ex ->
+                log.LogWarning(
+                    ex,
+                    "{CurrentInstant}: Node: {HostName}; ConnectionId: {ConnectionId} could not check SignalR registration for {Subscription}.",
+                    getCurrentInstantExtended (),
+                    getMachineName,
+                    connectionId,
+                    subscription
+                )
+
+                raise (HubException(refusedMessage))
+        }
+
+    /// Adds a connection to a repository's notification group after checking repository read on the stored repository.
+    let internal registerRepositorySubscription
+        evaluator
+        principal
+        (groups: IGroupManager)
+        connectionId
+        (repositoryId: RepositoryId)
+        (repositoryDto: Repository.RepositoryDto)
+        =
+        task {
+            let! permission = canRegisterRepositorySubscription evaluator principal repositoryId repositoryDto
+
+            do!
+                joinPermittedGroup
+                    groups
+                    connectionId
+                    (repositoryGroupKey repositoryId)
+                    repositorySubscriptionRefusedMessage
+                    $"RepositoryId {repositoryId}"
+                    permission
+        }
+
+    /// Adds a connection to a parent branch's notification group. `branchId` must be the connection's authorized current
+    /// branch, which gives the repository to load the parent branch from; repository read is then checked on the
+    /// repository the stored parent branch names.
+    let internal registerParentBranchSubscription
+        evaluator
+        principal
+        (groups: IGroupManager)
+        connectionId
+        (items: IDictionary<obj, obj>)
+        (branchId: BranchId)
+        (parentBranchId: BranchId)
+        (loadParentBranch: RepositoryId -> Task<Branch.BranchDto>)
+        =
+        task {
+            let! permission =
+                task {
+                    match tryGetCurrentBranchRegistration items with
+                    | Some (repositoryId, currentBranchId) when currentBranchId = branchId ->
+                        let! parentBranchDto = loadParentBranch repositoryId
+                        return! canRegisterParentBranchSubscription evaluator principal repositoryId parentBranchId parentBranchDto
+                    | _ -> return Refused
+                }
+
+            do!
+                joinPermittedGroup
+                    groups
+                    connectionId
+                    (parentBranchGroupKey parentBranchId)
+                    parentBranchSubscriptionRefusedMessage
+                    $"ParentBranchId {parentBranchId} of BranchId {branchId}"
+                    permission
+        }
+
     /// Defines the contract for igrace client connection.
     type IGraceClientConnection =
         /// Defines the register repository operation for implementers.
@@ -229,7 +395,8 @@ module Notification =
 
             ``base``.OnDisconnectedAsync(ex)
 
-        /// Adds the current SignalR connection to the repository group used for repository-wide notifications.
+        /// Adds the current SignalR connection to the repository group used for repository-wide notifications after
+        /// repository read authorization on the stored repository.
         member this.RegisterRepository(repositoryId: RepositoryId) =
             task {
                 log.LogInformation(
@@ -240,7 +407,32 @@ module Notification =
                     repositoryId
                 )
 
-                do! this.Groups.AddToGroupAsync(this.Context.ConnectionId, $"{repositoryId}")
+                let correlationId = generateCorrelationId ()
+
+                try
+                    let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
+                    let! repositoryDto = repositoryActor.Get correlationId
+
+                    let evaluator =
+                        this
+                            .Context
+                            .GetHttpContext()
+                            .RequestServices.GetRequiredService<IGracePermissionEvaluator>()
+
+                    do! registerRepositorySubscription evaluator this.Context.User this.Groups this.Context.ConnectionId repositoryId repositoryDto
+                with
+                | :? HubException as hubException -> return raise hubException
+                | ex ->
+                    log.LogWarning(
+                        ex,
+                        "{CurrentInstant}: Node: {HostName}; ConnectionId: {ConnectionId} denied repository SignalR registration for RepositoryId: {RepositoryId}.",
+                        getCurrentInstantExtended (),
+                        getMachineName,
+                        this.Context.ConnectionId,
+                        repositoryId
+                    )
+
+                    return raise (HubException(repositorySubscriptionRefusedMessage))
             }
 
         /// Adds the current SignalR connection to the library wake group after repository-scoped read authorization.
@@ -287,7 +479,9 @@ module Notification =
                     return raise (HubException("Library-content SignalR registration requires library read permission."))
             }
 
-        /// Adds the current SignalR connection to the parent-branch group used for branch notifications.
+        /// Adds the current SignalR connection to the parent-branch group used for branch notifications. The connection
+        /// must have registered `branchId` as its current branch; repository read is checked on the stored parent branch's
+        /// repository.
         member this.RegisterParentBranch(branchId: BranchId, parentBranchId: BranchId) =
             task {
                 log.LogInformation(
@@ -298,7 +492,42 @@ module Notification =
                     parentBranchId
                 )
 
-                do! this.Groups.AddToGroupAsync(this.Context.ConnectionId, $"{parentBranchId}")
+                let correlationId = generateCorrelationId ()
+
+                try
+                    let evaluator =
+                        this
+                            .Context
+                            .GetHttpContext()
+                            .RequestServices.GetRequiredService<IGracePermissionEvaluator>()
+
+                    let loadParentBranch repositoryId =
+                        let parentBranchActor = Branch.CreateActorProxy parentBranchId repositoryId correlationId
+                        parentBranchActor.Get correlationId
+
+                    do!
+                        registerParentBranchSubscription
+                            evaluator
+                            this.Context.User
+                            this.Groups
+                            this.Context.ConnectionId
+                            this.Context.Items
+                            branchId
+                            parentBranchId
+                            loadParentBranch
+                with
+                | :? HubException as hubException -> return raise hubException
+                | ex ->
+                    log.LogWarning(
+                        ex,
+                        "{CurrentInstant}: Node: {HostName}; ConnectionId: {ConnectionId} denied parent-branch SignalR registration for ParentBranchId: {ParentBranchId}.",
+                        getCurrentInstantExtended (),
+                        getMachineName,
+                        this.Context.ConnectionId,
+                        parentBranchId
+                    )
+
+                    return raise (HubException(parentBranchSubscriptionRefusedMessage))
             }
 
         /// Authorizes and replaces the current-branch subscription before optionally binding its delivery-only process identity.
@@ -390,7 +619,7 @@ module Notification =
                 do!
                     this
                         .Clients
-                        .Group($"{repositoryId}")
+                        .Group(repositoryGroupKey repositoryId)
                         .NotifyRepository(repositoryId, referenceId)
             }
             :> Task
@@ -411,7 +640,7 @@ module Notification =
                 do!
                     this
                         .Clients
-                        .Group($"{parentBranchId}")
+                        .Group(parentBranchGroupKey parentBranchId)
                         .NotifyOnSave(branchName, parentBranchName, parentBranchId, referenceId)
 
                 ()
@@ -434,7 +663,7 @@ module Notification =
                 do!
                     this
                         .Clients
-                        .Group($"{parentBranchId}")
+                        .Group(parentBranchGroupKey parentBranchId)
                         .NotifyOnCheckpoint(branchName, parentBranchName, parentBranchId, referenceId)
             }
             :> Task
@@ -455,7 +684,7 @@ module Notification =
                 do!
                     this
                         .Clients
-                        .Group($"{parentBranchId}")
+                        .Group(parentBranchGroupKey parentBranchId)
                         .NotifyOnCommit(branchName, parentBranchName, parentBranchId, referenceId)
             }
             :> Task
@@ -478,7 +707,7 @@ module Notification =
                         if envelope.RepositoryId = RepositoryId.Empty then
                             String.Empty
                         else
-                            $"{envelope.RepositoryId}"
+                            repositoryGroupKey envelope.RepositoryId
 
                     if String.IsNullOrWhiteSpace groupKey then
                         do! this.Clients.All.NotifyAutomationEvent(envelope)
@@ -564,7 +793,7 @@ module Notification =
                             if envelope.RepositoryId = RepositoryId.Empty then
                                 String.Empty
                             else
-                                $"{envelope.RepositoryId}"
+                                repositoryGroupKey envelope.RepositoryId
 
                         if String.IsNullOrWhiteSpace groupKey then
                             do! hubContext.Clients.All.NotifyAutomationEvent(envelope)
@@ -927,7 +1156,7 @@ module Notification =
                         if envelope.RepositoryId = RepositoryId.Empty then
                             String.Empty
                         else
-                            $"{envelope.RepositoryId}"
+                            repositoryGroupKey envelope.RepositoryId
 
                     if String.IsNullOrWhiteSpace groupKey then
                         do! hubContext.Clients.All.NotifyAutomationEvent(envelope)
@@ -1315,7 +1544,7 @@ module Notification =
                                     do!
                                         hubContext
                                             .Clients
-                                            .Group($"{branchDto.ParentBranchId}")
+                                            .Group(parentBranchGroupKey branchDto.ParentBranchId)
                                             .NotifyOnCommit(branchDto.BranchName, parentBranchDto.BranchName, parentBranchDto.ParentBranchId, referenceId)
                                 else
                                     log.LogWarning("No SignalR hub context available; cannot notify clients of commit.")
@@ -1358,7 +1587,7 @@ module Notification =
                                     do!
                                         hubContext
                                             .Clients
-                                            .Group($"{branchDto.ParentBranchId}")
+                                            .Group(parentBranchGroupKey branchDto.ParentBranchId)
                                             .NotifyOnCheckpoint(branchDto.BranchName, parentBranchDto.BranchName, parentBranchDto.ParentBranchId, referenceId)
 
                         | ReferenceType.Save ->
@@ -1419,7 +1648,7 @@ module Notification =
                                     do!
                                         hubContext
                                             .Clients
-                                            .Group($"{branchDto.ParentBranchId}")
+                                            .Group(parentBranchGroupKey branchDto.ParentBranchId)
                                             .NotifyOnSave(branchDto.BranchName, parentBranchDto.BranchName, parentBranchDto.ParentBranchId, referenceId)
                                 else
                                     log.LogWarning("No SignalR hub context available; cannot notify clients of save.")
@@ -1431,7 +1660,7 @@ module Notification =
                         do!
                             hubContext
                                 .Clients
-                                .Group($"{repositoryId}")
+                                .Group(repositoryGroupKey repositoryId)
                                 .NotifyRepository(repositoryId, referenceId)
                     | _ -> ()
                 | RepositoryEvent repositoryEvent ->

@@ -34,7 +34,10 @@
       allOf:
         - $ref: '#/DirectoryParameters'
         - type: object
+          required: [BranchId]
           properties:
+            BranchId:
+              $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/BranchId'
             DirectoryVersion:
               $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/DirectoryVersion'
     GetParameters:
@@ -72,7 +75,10 @@
       allOf:
         - $ref: '#/DirectoryParameters'
         - type: object
+          required: [BranchId]
           properties:
+            BranchId:
+              $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/BranchId'
             DirectoryVersions:
               type: array
               items:

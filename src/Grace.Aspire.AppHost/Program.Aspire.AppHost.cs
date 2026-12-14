@@ -118,6 +118,48 @@ public partial class Program
         return "http://127.0.0.1:" + port;
     }
 
+    /// <summary>Chooses the hosted Grace.Cache's database path and managed root. A test run keeps them in its own state
+    /// folder, so it never shares a cache with DebugLocal or another run. DebugLocal uses both configured paths, or with
+    /// neither a Grace/Cache/DebugLocal folder under local application data, which must be an absolute path. That
+    /// folder is apart from a standalone `dotnet run`'s, so both can run at once. One path without the other is refused,
+    /// because the database records which ZIPs the managed root holds.</summary>
+    internal static (string DatabasePath, string ManagedRoot) GetGraceCacheStoragePaths(
+        string? testRunId,
+        string? configuredDatabasePath,
+        string? configuredManagedRoot,
+        string localApplicationData)
+    {
+        if (testRunId is not null)
+        {
+            var runCacheRoot = Path.Combine(GetTestRunStateRoot(testRunId), "cache");
+            return (Path.Combine(runCacheRoot, "cache.db"), Path.Combine(runCacheRoot, "managed"));
+        }
+
+        var hasDatabasePath = !string.IsNullOrWhiteSpace(configuredDatabasePath);
+        var hasManagedRoot = !string.IsNullOrWhiteSpace(configuredManagedRoot);
+
+        if (hasDatabasePath && hasManagedRoot)
+        {
+            return (configuredDatabasePath!, configuredManagedRoot!);
+        }
+
+        if (hasDatabasePath || hasManagedRoot)
+        {
+            throw new InvalidOperationException(
+                "Set both Cache__DatabasePath and Cache__ManagedRoot, or neither: the database and its managed root stay paired.");
+        }
+
+        if (string.IsNullOrWhiteSpace(localApplicationData) || !Path.IsPathFullyQualified(localApplicationData))
+        {
+            throw new InvalidOperationException(
+                "Grace.Cache needs Cache__DatabasePath and Cache__ManagedRoot: the local application data folder is "
+                + "unavailable, so there is no default.");
+        }
+
+        var localRoot = Path.Combine(localApplicationData, "Grace", "Cache", "DebugLocal");
+        return (Path.Combine(localRoot, "cache.db"), Path.Combine(localRoot, "managed"));
+    }
+
     /// <summary>A range of Orleans silo and gateway port pairs: pair i is silo port SiloPortBase + i and gateway port
     /// GatewayPortBase + i.</summary>
     internal sealed record OrleansPortPool(int SiloPortBase, int GatewayPortBase, int PairCount);
@@ -250,6 +292,20 @@ public partial class Program
         }
     }
 
+    /// <summary>Hosted validation must choose its own SQL target before creating any external resources.</summary>
+    internal static string? HostedOperationsConnection()
+    {
+        if (Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTestOperationsSqlContainer) == "1")
+            return null;
+
+        const string name = "GRACE_TEST_OPERATIONS_SQL_CONNECTION_STRING";
+        var connection = Environment.GetEnvironmentVariable(name);
+        if (string.IsNullOrWhiteSpace(connection))
+            throw new InvalidOperationException($"Set {name} to the SQL Server 2025 test database connection string.");
+
+        return connection;
+    }
+
     /// <summary>Starts the AppHost and returns its exit code. It returns rather than calling Environment.Exit, because
     /// Aspire's test builder runs Main inside the test process, where Environment.Exit would end the test run.</summary>
     private static int Main(string[] args)
@@ -270,7 +326,7 @@ public partial class Program
             IDistributedApplicationBuilder builder = DistributedApplication.CreateBuilder(CreateBuilderOptions(args));
 
             // Run-mode switch:
-            //   - Local (default): Azurite, Cosmos emulator, and Redis with Azure Service Bus
+            //   - Local (default): Azurite, Cosmos emulator, Redis and Operations SQL with Azure Service Bus
             //   - Azure: debug locally, but use real Azure resources (connection strings from config/env/user-secrets)
             var resourceMode =
                 Environment.GetEnvironmentVariable(AspireResourceModeEnvVar)
@@ -342,8 +398,8 @@ public partial class Program
                 Directory.CreateDirectory(logDirectory);
 
                 // Hosted test runs don't host Grace.Cache: no test uses it, and the tests that need a cache start their
-                // own on port 0. Without Cache__DatabasePath it would exit at startup, and with it, runs from separate
-                // worktrees would share one cache database. A GRACE_TEST_FIXED_PORTS run keeps it, as before.
+                // own on port 0. A GRACE_TEST_FIXED_PORTS run keeps it, with its storage in the run's own folder, so no
+                // test run shares a cache database with DebugLocal or with another run.
                 IResourceBuilder<Aspire.Hosting.Dotnet.DotnetProjectResource>? graceCache = null;
                 if (testRunId is null || useFixedTestPorts)
                 {
@@ -353,8 +409,13 @@ public partial class Program
                         .WithEnvironment("ASPNETCORE_URLS", cacheUrl)
                         .WithHttpEndpoint(targetPort: cacheTargetPort, name: "http");
                     var forwardedCacheKeys = new List<string>();
-                    AddOptionalEnvironment(graceCache, configuration, "Cache__DatabasePath", forwardedCacheKeys);
-                    AddOptionalEnvironment(graceCache, configuration, "Cache__ManagedRoot", forwardedCacheKeys);
+                    var (cacheDatabasePath, cacheManagedRoot) = GetGraceCacheStoragePaths(
+                        testRunId,
+                        ResolveSetting(configuration, "Cache__DatabasePath"),
+                        ResolveSetting(configuration, "Cache__ManagedRoot"),
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify));
+                    AddOptionalEnvironment(graceCache, "Cache__DatabasePath", cacheDatabasePath, forwardedCacheKeys);
+                    AddOptionalEnvironment(graceCache, "Cache__ManagedRoot", cacheManagedRoot, forwardedCacheKeys);
                     AddOptionalEnvironment(graceCache, configuration, "GRACE_CACHE_MAX_CONCURRENT_FILLS", forwardedCacheKeys);
                     LogForwardedSettings("Grace.Cache local settings", forwardedCacheKeys);
                 }
@@ -396,6 +457,14 @@ public partial class Program
                         .WithEnvironment(EnvironmentVariables.OrleansSiloPort, orleansPorts.SiloPort.ToString(System.Globalization.CultureInfo.InvariantCulture))
                         .WithEnvironment(EnvironmentVariables.OrleansGatewayPort, orleansPorts.GatewayPort.ToString(System.Globalization.CultureInfo.InvariantCulture));
                     Console.WriteLine($"Using Orleans silo port {orleansPorts.SiloPort} and gateway port {orleansPorts.GatewayPort}.");
+                }
+
+                // Hosted tests also need a private request-log directory on a shared machine.
+                if (testRunId is not null && isolatedRunId is null)
+                {
+                    var testTemp = GetIsolatedRunTempDirectory(testRunId);
+                    Directory.CreateDirectory(testTemp);
+                    graceServer.WithEnvironment("TEMP", testTemp).WithEnvironment("TMP", testTemp).WithEnvironment("TMPDIR", testTemp);
                 }
 
                 if (isolatedRunId is not null)
@@ -472,6 +541,29 @@ public partial class Program
                     // DebugLocal (default): containers/emulators
                     // -------------------------
                     Console.WriteLine("Configuring Grace.Server for DebugLocal with local emulators.");
+                    // Both DebugLocal launchers set GRACE_TESTING. The isolated launcher also supplies a run id.
+                    var hosted = testRunId is not null && isolatedRunId is null;
+                    var connection = hosted
+                        ? HostedOperationsConnection()
+                        : ResolveSetting(configuration, OperationsSqlConnectionStringSettingName)
+                            ?? throw new InvalidOperationException($"Set {OperationsSqlConnectionStringSettingName} for DebugLocal.");
+
+                    if (connection is null)
+                    {
+                        var operations = builder.AddSqlServer("operations-sql")
+                            .WithImageTag("2025-latest")
+                            .WithContainerName($"operations-sql-{testRunId}")
+                            .WithLifetime(ContainerLifetime.Session)
+                            .AddDatabase("operations", "GraceOperations");
+                        graceServer
+                            .WithEnvironment(OperationsSqlConnectionStringSettingName, operations.Resource.ConnectionStringExpression)
+                            .WaitFor(operations);
+                    }
+                    else
+                    {
+                        graceServer.WithEnvironment(OperationsSqlConnectionStringSettingName, connection);
+                    }
+
                     graceServer.WithEnvironment(async context =>
                     {
                         var endpoint = await redisEndpoint.GetValueAsync(context.CancellationToken);

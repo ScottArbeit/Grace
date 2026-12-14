@@ -293,6 +293,16 @@ module Organization =
 
             /// Routes a public actor command to the domain operation that validates and persists it.
             member this.Handle (command: OrganizationCommand) metadata =
+                /// Whether the command names the owner it was authorized under, and this organization is recorded under
+                /// a different owner (#1254). A command that names no owner is not checked.
+                let recordedUnderAnotherOwner (metadata: EventMetadata) =
+                    match metadata.Properties.TryGetValue(nameof OwnerId) with
+                    | true, expectedOwnerId ->
+                        match Guid.TryParse(expectedOwnerId) with
+                        | true, ownerId -> ownerId <> organizationDto.OwnerId
+                        | _ -> true
+                    | _ -> false
+
                 /// Checks whether command validation succeeded before emitting the domain event.
                 let isValid (command: OrganizationCommand) (metadata: EventMetadata) =
                     task {
@@ -306,9 +316,10 @@ module Organization =
                                     return Error(GraceError.Create (OrganizationError.getErrorMessage OrganizationIdAlreadyExists) metadata.CorrelationId)
                                 | None -> return Ok command
                             | _ ->
+                                // An organization recorded under another owner answers as if it does not exist.
                                 match organizationDto.UpdatedAt with
-                                | Some _ -> return Ok command
-                                | None -> return Error(GraceError.Create (OrganizationError.getErrorMessage OrganizationIdDoesNotExist) metadata.CorrelationId)
+                                | Some _ when not (recordedUnderAnotherOwner metadata) -> return Ok command
+                                | _ -> return Error(GraceError.Create (OrganizationError.getErrorMessage OrganizationIdDoesNotExist) metadata.CorrelationId)
                     }
 
                 /// Runs Organization command decisions, applies emitted events, and persists the result.

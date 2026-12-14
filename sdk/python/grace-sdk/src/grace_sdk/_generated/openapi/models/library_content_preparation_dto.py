@@ -18,7 +18,6 @@ import pprint
 import re  # noqa: F401
 import json
 
-from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 from typing import Any, ClassVar, Dict, List
 from typing_extensions import Annotated
@@ -37,8 +36,7 @@ class LibraryContentPreparationDto(BaseModel):
     size: Annotated[int, Field(strict=True, ge=1)] = Field(alias="Size")
     authorized_scope: StrictStr = Field(alias="AuthorizedScope")
     storage_pool_id: StrictStr = Field(alias="StoragePoolId")
-    expires_at: datetime = Field(alias="ExpiresAt")
-    __properties: ClassVar[List[str]] = ["UploadSessionId", "Blake3Hash", "Sha256Hash", "Size", "AuthorizedScope", "StoragePoolId", "ExpiresAt"]
+    __properties: ClassVar[List[str]] = ["UploadSessionId", "Blake3Hash", "Sha256Hash", "Size", "AuthorizedScope", "StoragePoolId"]
 
     @field_validator('blake3_hash')
     def blake3_hash_validate_regular_expression(cls, value):
@@ -116,7 +114,6 @@ class LibraryContentPreparationDto(BaseModel):
             "Sha256Hash": obj.get("Sha256Hash"),
             "Size": obj.get("Size"),
             "AuthorizedScope": obj.get("AuthorizedScope"),
-            "StoragePoolId": obj.get("StoragePoolId"),
-            "ExpiresAt": obj.get("ExpiresAt")
+            "StoragePoolId": obj.get("StoragePoolId")
         })
         return _obj

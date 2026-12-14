@@ -95,6 +95,7 @@ module Load =
                         OwnerId = $"{ownerId}",
                         OrganizationId = $"{organizationId}",
                         RepositoryId = warmupId,
+                        Force = true,
                         CorrelationId = generateCorrelationId ()
                     )
                 )
@@ -539,6 +540,7 @@ module Load =
                                             OrganizationId = $"{organizationId}",
                                             RepositoryId = $"{repositoryId}",
                                             DeleteReason = "performance test",
+                                            Force = true,
                                             CorrelationId = generateCorrelationId ()
                                         )
                                     )

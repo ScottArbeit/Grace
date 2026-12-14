@@ -43,7 +43,7 @@ module MemoryCache =
     [<Literal>]
     let orleansContextPrefix = "Orl"
 
-    /// Normalizes an organization or repository name for use in a cache or name-actor key. Storage compares these names
+    /// Normalizes an organization, repository or branch name for use in a cache or name-actor key. Storage compares these names
     ///   ignoring case (STRINGEQUALS with ignoreCase), and Grace names are ASCII, so every spelling that storage treats as
     ///   the same name gets the same key.
     let normalizeNameForKey (name: string) = if isNull name then name else name.ToLowerInvariant()
@@ -54,6 +54,9 @@ module MemoryCache =
     /// The cache key for a repository name within an owner and organization.
     let repositoryNameKey (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryName: string) =
         $"{repositoryNamePrefix}:{ownerId}:{organizationId}:{normalizeNameForKey repositoryName}"
+
+    /// Matches the case-insensitive Branch lookup within one repository.
+    let branchNameKey (repositoryId: string) (branchName: string) = $"{branchNamePrefix}:{normalizeNameForKey repositoryId}-{normalizeNameForKey branchName}"
 
     /// Wraps microsoft records exchanged by actor queries or projections.
     type Microsoft.Extensions.Caching.Memory.IMemoryCache with
@@ -210,24 +213,24 @@ module MemoryCache =
 
         /// Create a new entry in MemoryCache to link a BranchName with a BranchId.
         member this.CreateBranchNameEntry(repositoryId: string, branchName: string, branchId: BranchId) =
-            this.CreateWithDefaultExpirationTime $"{branchNamePrefix}:{repositoryId}-{branchName}" branchId
+            this.CreateWithDefaultExpirationTime (branchNameKey repositoryId branchName) branchId
 
         /// Create a new entry in MemoryCache to link a BranchName with a BranchId.
         member this.CreateBranchNameEntry(repositoryId: RepositoryId, branchName: string, branchId: BranchId) =
-            this.CreateWithDefaultExpirationTime $"{branchNamePrefix}:{repositoryId}-{branchName}" branchId
+            this.CreateWithDefaultExpirationTime (branchNameKey (string repositoryId) branchName) branchId
 
         /// Check if we have an entry in MemoryCache for a BranchName, and return the BranchId if we have it.
-        member this.GetBranchNameEntry(repositoryId: string, branchName: string) = this.GetFromCache<BranchId> $"{branchNamePrefix}:{repositoryId}-{branchName}"
+        member this.GetBranchNameEntry(repositoryId: string, branchName: string) = this.GetFromCache<BranchId>(branchNameKey repositoryId branchName)
 
         /// Check if we have an entry in MemoryCache for a BranchName, and return the BranchId if we have it.
         member this.GetBranchNameEntry(repositoryId: RepositoryId, branchName: string) =
-            this.GetFromCache<BranchId> $"{branchNamePrefix}:{repositoryId}-{branchName}"
+            this.GetFromCache<BranchId>(branchNameKey (string repositoryId) branchName)
 
         /// Remove an entry in MemoryCache for a BranchName.
-        member this.RemoveBranchNameEntry(repositoryId: string, branchName: string) = this.Remove($"{branchNamePrefix}:{repositoryId}-{branchName}")
+        member this.RemoveBranchNameEntry(repositoryId: string, branchName: string) = this.Remove(branchNameKey repositoryId branchName)
 
         /// Remove an entry in MemoryCache for a BranchName.
-        member this.RemoveBranchNameEntry(repositoryId: RepositoryId, branchName: string) = this.Remove($"{branchNamePrefix}:{repositoryId}-{branchName}")
+        member this.RemoveBranchNameEntry(repositoryId: RepositoryId, branchName: string) = this.Remove(branchNameKey (string repositoryId) branchName)
 
 
         /// Create a new entry in MemoryCache to store the current thread count information.
@@ -249,6 +252,38 @@ module MemoryCache =
         member this.GetOrleansContextEntry(grainId: GrainId) =
             this.GetFromCache<Dictionary<string, obj>> $"{orleansContextPrefix}:{grainId}"
             |> Option.bind (fun orleansContext -> Some(orleansContext :> IReadOnlyDictionary<string, obj>))
+
+    /// Orders publishing a Repository's deleted state in this process's cache against forgetting it (#1220). A lookup
+    ///   reads the generation before it asks the Repository actor, and publishes the answer only if no Forget ran since,
+    ///   so an answer read before a committed delete or undelete never reaches the cache after that change cleared it.
+    ///   The check and the write are one step under the lock, as are the bump and the removal, so a reader never sees an
+    ///   earlier answer. This covers this process's cache only: a caller still returns the answer it received, and other
+    ///   processes keep their own entries until they expire.
+    type internal DeletedStateGeneration() =
+        let gate = obj ()
+        let mutable generation = 0L
+
+        /// The current generation, read before asking the Repository actor.
+        member internal _.Read() = lock gate (fun () -> generation)
+
+        /// Bumps the generation and removes the Repository's cached deleted state, as one step.
+        member internal _.Forget(cache: IMemoryCache, repositoryId: RepositoryId) =
+            lock gate (fun () ->
+                generation <- generation + 1L
+                cache.RemoveDeletedRepositoryIdEntry repositoryId)
+
+        /// Caches the Repository's deleted state only if no Forget ran since `observed` was read, as one step. Returns
+        ///   whether it wrote.
+        member internal _.TryPublish(cache: IMemoryCache, repositoryId: RepositoryId, observed: int64, value: string) =
+            lock gate (fun () ->
+                if generation = observed then
+                    cache.CreateDeletedRepositoryIdEntry repositoryId value
+                    true
+                else
+                    false)
+
+    /// This process's generation for Repository deleted-state entries.
+    let internal deletedRepositoryGeneration = DeletedStateGeneration()
 
     /// Lists the organization-name entries, as (owner, name), that an organization event makes stale: the created name,
     ///   which may be cached as missing; the old and new names on a rename; and the current name on a delete.
@@ -398,7 +433,7 @@ module MemoryCache =
                     }
             }
 
-    /// The process-wide gate for organization and repository names.
+    /// The process-wide gate for organization, repository and branch names.
     let nameLookupGate = NameGate()
 
     /// Runs a by-name lookup, from its storage read through publishing what it found, while holding the name's gate.
