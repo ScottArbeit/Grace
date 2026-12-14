@@ -537,7 +537,7 @@ type PhysicalDeletionAspireTests() =
             .Replace(named, "<named>", StringComparison.OrdinalIgnoreCase)
 
     /// Sends `get` for `gone` and then for `missing` (an ID or name no repository has) with the same correlation ID,
-    /// and requires the same status and body for both: the missing-repository answer, which ValidateIds gives as 400.
+    /// and requires the same status and body for both: the missing-repository answer, which ValidateIds gives as 404.
     let assertAnswersLikeMissingAsync (get: string -> string -> Task<HttpStatusCode * string>) (gone: string) (missing: string) (situation: string) =
         task {
             let correlationId = generateCorrelationId ()
@@ -547,7 +547,7 @@ type PhysicalDeletionAspireTests() =
             TestContext.Progress.WriteLine($"#1155 {situation}: erased repository -> {int goneStatus} {goneBody}")
             TestContext.Progress.WriteLine($"#1155 {situation}: missing repository -> {int missingStatus} {missingBody}")
 
-            Assert.That(missingStatus, Is.EqualTo HttpStatusCode.BadRequest, $"{situation}: a missing repository's answer. Body: {missingBody}")
+            Assert.That(missingStatus, Is.EqualTo HttpStatusCode.NotFound, $"{situation}: a missing repository's answer. Body: {missingBody}")
             Assert.That(goneStatus, Is.EqualTo missingStatus, $"{situation}: status. Erased-repository body: {goneBody}")
             Assert.That(normalize gone goneBody, Is.EqualTo(normalize missing missingBody), $"{situation}: body.")
         }
@@ -699,7 +699,7 @@ type PhysicalDeletionAspireTests() =
             writeReceipt
                 "erased-repository-by-id"
                 "repository"
-                "created 200; get 200; deleted 200; reminder erased the record; get answers 400 like a missing ID"
+                "created 200; get 200; deleted 200; reminder erased the record; get answers 404 like a missing ID"
         }
 
     /// Done when (#1155): the same holds for a request that names the repository by name after a by-name lookup has
@@ -727,7 +727,7 @@ type PhysicalDeletionAspireTests() =
             writeReceipt
                 "erased-repository-by-name"
                 "repository"
-                "created 200; get by name 200; deleted 200; reminder erased the record; get by name answers 400 like a missing name"
+                "created 200; get by name 200; deleted 200; reminder erased the record; get by name answers 404 like a missing name"
         }
 
     /// Done when (#1155), partial initialization: reusing an erased repository's ID in another organization fails at the
@@ -759,7 +759,7 @@ type PhysicalDeletionAspireTests() =
             writeReceipt
                 "partial-initialization-reused-repository-id"
                 "repository"
-                "created 200; get 200; deleted 200; reminder erased the record; created again in another organization 400 at the initial branch step with its Created event stored; old organization get answers 400 like a missing ID"
+                "created 200; get 200; deleted 200; reminder erased the record; created again in another organization 400 at the initial branch step with its Created event stored; old organization get answers 404 like a missing ID"
         }
 
     /// Done when (#1155, review): reusing an erased repository's ID under another name in the same organization leaves
@@ -784,7 +784,7 @@ type PhysicalDeletionAspireTests() =
             writeReceipt
                 "reused-id-other-name"
                 "repository"
-                "created 200; get by name 200; deleted 200; reminder erased the record; created again with the ID under another name, its Created event stored; old name answers 400 like a missing name"
+                "created 200; get by name 200; deleted 200; reminder erased the record; created again with the ID under another name, its Created event stored; old name answers 404 like a missing name"
         }
 
     /// Done when (#1155, review), partial initialization: a by-name answer stays inside the organization the caller
@@ -808,7 +808,7 @@ type PhysicalDeletionAspireTests() =
             writeReceipt
                 "partial-initialization-reused-id-name-other-organization"
                 "repository"
-                "created 200; get by name 200; deleted 200; reminder erased the record; created again in another organization with the same ID and name 400 at the initial branch step with its Created event stored; old organization get by name answers 400 like a missing name"
+                "created 200; get by name 200; deleted 200; reminder erased the record; created again in another organization with the same ID and name 400 at the initial branch step with its Created event stored; old organization get by name answers 404 like a missing name"
         }
 
     /// Done when (#1155, review): a renamed repository keeps today's by-name access. Its created name still answers,
@@ -886,7 +886,14 @@ type PhysicalDeletionAspireTests() =
             let getPath = $"/{kind}/get"
             let correlationId = generateCorrelationId ()
             let! getStatus, _ = postAsAsync secondUser getPath (withCorrelationId (resource.GetParameters id) correlationId) correlationId
-            let expectedStatus = if grantReader then HttpStatusCode.OK else HttpStatusCode.Forbidden
+            // Owner names are public. An Organization stays hidden until the user can read it.
+            let deniedStatus =
+                if kind = "organization" && not grantReader then
+                    HttpStatusCode.NotFound
+                else
+                    HttpStatusCode.Forbidden
+
+            let expectedStatus = if grantReader then HttpStatusCode.OK else deniedStatus
             Assert.That(getStatus, Is.EqualTo expectedStatus, $"{getPath} before delete, grantReader={grantReader}")
 
             do!
@@ -900,7 +907,7 @@ type PhysicalDeletionAspireTests() =
                                 let path = $"/{kind}/{operation}"
                                 let correlationId = generateCorrelationId ()
                                 let! status, _ = postAsAsync secondUser path (withCorrelationId parameters correlationId) correlationId
-                                Assert.That(status, Is.EqualTo HttpStatusCode.Forbidden, path)
+                                Assert.That(status, Is.EqualTo deniedStatus, path)
                                 let! after = readDeletedAtAsync $"after refused {operation}"
                                 Assert.That((after = before), Is.True, $"{path}: DeletedAt changed")
                             }

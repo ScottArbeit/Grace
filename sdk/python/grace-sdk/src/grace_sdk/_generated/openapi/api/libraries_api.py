@@ -113,6 +113,7 @@ class LibrariesApi:
             '200': "LibraryCatalogChangeReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '409': "GraceError",
             '500': "GraceError",
         }
@@ -183,6 +184,7 @@ class LibrariesApi:
             '200': "LibraryCatalogChangeReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '409': "GraceError",
             '500': "GraceError",
         }
@@ -253,6 +255,7 @@ class LibrariesApi:
             '200': "LibraryCatalogChangeReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '409': "GraceError",
             '500': "GraceError",
         }
@@ -684,7 +687,7 @@ class LibrariesApi:
             '200': "bytes",
             '400': "GraceError",
             '403': "str",
-            '404': "GraceError",
+            '404': "str",
             '410': "GraceError",
             '500': "GraceError",
         }
@@ -755,7 +758,7 @@ class LibrariesApi:
             '200': "bytes",
             '400': "GraceError",
             '403': "str",
-            '404': "GraceError",
+            '404': "str",
             '410': "GraceError",
             '500': "GraceError",
         }
@@ -826,7 +829,7 @@ class LibrariesApi:
             '200': "bytes",
             '400': "GraceError",
             '403': "str",
-            '404': "GraceError",
+            '404': "str",
             '410': "GraceError",
             '500': "GraceError",
         }
@@ -958,6 +961,7 @@ class LibrariesApi:
             '200': "LibraryCatalogReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1027,6 +1031,7 @@ class LibrariesApi:
             '200': "LibraryCatalogReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1096,6 +1101,7 @@ class LibrariesApi:
             '200': "LibraryCatalogReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1239,6 +1245,7 @@ class LibrariesApi:
             '200': "LibraryChangePageReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1308,6 +1315,7 @@ class LibrariesApi:
             '200': "LibraryChangePageReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1377,6 +1385,7 @@ class LibrariesApi:
             '200': "LibraryChangePageReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1520,6 +1529,7 @@ class LibrariesApi:
             '200': "LibraryStatusReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1589,6 +1599,7 @@ class LibrariesApi:
             '200': "LibraryStatusReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1658,6 +1669,7 @@ class LibrariesApi:
             '200': "LibraryStatusReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1801,6 +1813,7 @@ class LibrariesApi:
             '200': "LibraryCatalogReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1870,6 +1883,7 @@ class LibrariesApi:
             '200': "LibraryCatalogReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1939,6 +1953,7 @@ class LibrariesApi:
             '200': "LibraryCatalogReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -2082,6 +2097,7 @@ class LibrariesApi:
             '200': "LibraryContentPreparationReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '409': "GraceError",
             '410': "GraceError",
             '500': "GraceError",
@@ -2153,6 +2169,7 @@ class LibrariesApi:
             '200': "LibraryContentPreparationReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '409': "GraceError",
             '410': "GraceError",
             '500': "GraceError",
@@ -2224,6 +2241,7 @@ class LibrariesApi:
             '200': "LibraryContentPreparationReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '409': "GraceError",
             '410': "GraceError",
             '500': "GraceError",
@@ -2653,6 +2671,7 @@ class LibrariesApi:
             '200': "LibraryCatalogChangeReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '409': "GraceError",
             '500': "GraceError",
         }
@@ -2723,6 +2742,7 @@ class LibrariesApi:
             '200': "LibraryCatalogChangeReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '409': "GraceError",
             '500': "GraceError",
         }
@@ -2793,6 +2813,7 @@ class LibrariesApi:
             '200': "LibraryCatalogChangeReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '409': "GraceError",
             '500': "GraceError",
         }
@@ -2937,6 +2958,7 @@ class LibrariesApi:
             '200': "LibraryBootstrapPageReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -3006,6 +3028,7 @@ class LibrariesApi:
             '200': "LibraryBootstrapPageReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -3075,6 +3098,7 @@ class LibrariesApi:
             '200': "LibraryBootstrapPageReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -3218,6 +3242,7 @@ class LibrariesApi:
             '200': "LibraryOperationReceiptReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '409': "GraceError",
             '410': "GraceError",
             '500': "GraceError",
@@ -3289,6 +3314,7 @@ class LibrariesApi:
             '200': "LibraryOperationReceiptReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '409': "GraceError",
             '410': "GraceError",
             '500': "GraceError",
@@ -3360,6 +3386,7 @@ class LibrariesApi:
             '200': "LibraryOperationReceiptReturnValue",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '409': "GraceError",
             '410': "GraceError",
             '500': "GraceError",

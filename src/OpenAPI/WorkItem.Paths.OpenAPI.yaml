@@ -17,6 +17,10 @@
         $ref: './WorkItem.Components.OpenAPI.yaml#/ArtifactDeletionResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '403':
+        $ref: './Responses.OpenAPI.yaml#/403'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/work/attachments/undelete':
@@ -37,6 +41,10 @@
         $ref: './WorkItem.Components.OpenAPI.yaml#/StringResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '403':
+        $ref: './Responses.OpenAPI.yaml#/403'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/work/description/set':
@@ -57,6 +65,10 @@
         $ref: './WorkItem.Components.OpenAPI.yaml#/StringResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '403':
+        $ref: './Responses.OpenAPI.yaml#/403'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/work/description/clear':
@@ -77,5 +89,9 @@
         $ref: './WorkItem.Components.OpenAPI.yaml#/StringResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '403':
+        $ref: './Responses.OpenAPI.yaml#/403'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'

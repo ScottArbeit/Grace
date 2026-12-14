@@ -29,6 +29,10 @@
           $ref: './Diff.Components.OpenAPI.yaml#/DiffPopulateResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -54,6 +58,10 @@
           $ref: './Diff.Components.OpenAPI.yaml#/DiffResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -82,6 +90,10 @@
           $ref: './Diff.Components.OpenAPI.yaml#/DiffResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -110,5 +122,9 @@
           $ref: './Diff.Components.OpenAPI.yaml#/DiffResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'

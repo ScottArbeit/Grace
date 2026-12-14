@@ -826,7 +826,7 @@ type AccessControl() =
             use nonAdminClient = createClientWithUserId nonAdminUserId
 
             let! deniedResponse = nonAdminClient.PostAsync("/repository/setDescription", createJsonContent parameters)
-            Assert.That(deniedResponse.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
+            Assert.That(deniedResponse.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
 
             do! grantRoleAsync Client ownerId orgId "" "org" "OrganizationAdmin" nonAdminUserId
 
@@ -1735,7 +1735,7 @@ type EndpointAuthorizationTests() =
             Assert.That(unauthGet.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized))
 
             let! deniedGet = unprivilegedClient.PostAsync("/organization/get", createJsonContent (createOrganizationGetParameters ()))
-            Assert.That(deniedGet.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
+            Assert.That(deniedGet.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
 
             let! allowedGet = readerClient.PostAsync("/organization/get", createJsonContent (createOrganizationGetParameters ()))
             Assert.That(allowedGet.StatusCode, Is.EqualTo(HttpStatusCode.OK))
@@ -1776,7 +1776,7 @@ type EndpointAuthorizationTests() =
             Assert.That(unauthGet.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized))
 
             let! deniedGet = unprivilegedClient.PostAsync("/repository/get", createJsonContent (createRepositoryGetParameters repositoryId))
-            Assert.That(deniedGet.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
+            Assert.That(deniedGet.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
 
             let! allowedGet = readerClient.PostAsync("/repository/get", createJsonContent (createRepositoryGetParameters repositoryId))
             Assert.That(allowedGet.StatusCode, Is.EqualTo(HttpStatusCode.OK))
@@ -1992,7 +1992,7 @@ type EndpointAuthorizationTests() =
             Assert.That(unauthGet.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized))
 
             let! deniedGet = unprivilegedClient.PostAsync("/branch/get", createJsonContent (createBranchGetParameters branch))
-            Assert.That(deniedGet.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
+            Assert.That(deniedGet.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
 
             let! allowedGet = readerClient.PostAsync("/branch/get", createJsonContent (createBranchGetParameters branch))
             Assert.That(allowedGet.StatusCode, Is.EqualTo(HttpStatusCode.OK))
@@ -2001,7 +2001,7 @@ type EndpointAuthorizationTests() =
             Assert.That(unauthAnnotate.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized))
 
             let! deniedAnnotate = unprivilegedClient.PostAsync("/branch/annotate", createJsonContent (createBranchAnnotateParameters branch))
-            Assert.That(deniedAnnotate.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
+            Assert.That(deniedAnnotate.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
 
             let! readerAnnotate = readerClient.PostAsync("/branch/annotate", createJsonContent (createBranchAnnotateParameters branch))
             Assert.That(readerAnnotate.StatusCode, Is.Not.EqualTo(HttpStatusCode.Unauthorized))
@@ -2021,7 +2021,7 @@ type EndpointAuthorizationTests() =
 
             let! deniedCommit = unprivilegedClient.PostAsync("/branch/commit", createJsonContent (createBranchCommitParameters branch))
 
-            Assert.That(deniedCommit.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
+            Assert.That(deniedCommit.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
 
             let! allowedCommit = writerClient.PostAsync("/branch/commit", createJsonContent (createBranchCommitParameters branch))
 
@@ -2053,7 +2053,7 @@ type EndpointAuthorizationTests() =
 
             let! deniedDownload = unprivilegedClient.PostAsync("/storage/getDownloadUri", createJsonContent (createDownloadParameters repositoryId))
 
-            Assert.That(deniedDownload.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
+            Assert.That(deniedDownload.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
 
             let! allowedDownload = readerClient.PostAsync("/storage/getDownloadUri", createJsonContent (createDownloadParameters repositoryId))
 
@@ -2065,7 +2065,7 @@ type EndpointAuthorizationTests() =
 
             let! deniedUpload = unprivilegedClient.PostAsync("/storage/getUploadUri", createJsonContent (createUploadParameters repositoryId))
 
-            Assert.That(deniedUpload.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
+            Assert.That(deniedUpload.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
 
             let! allowedUpload = writerClient.PostAsync("/storage/getUploadUri", createJsonContent (createUploadParameters repositoryId))
 
