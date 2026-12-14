@@ -34,12 +34,14 @@ module Organization =
 
     let log = ApplicationContext.loggerFactory.CreateLogger("Organization.Server")
 
-    /// Coordinates process command with post success processing for Grace Server.
-    let processCommandWithPostSuccess<'T when 'T :> OrganizationParameters>
+    /// Coordinates process command processing for Grace Server. When `bindToRequestOwner` is set, the command carries the
+    /// owner the request was authorized under, and the Organization actor refuses it unless it still records that owner.
+    let private processOrganizationCommand<'T when 'T :> OrganizationParameters>
         (context: HttpContext)
         (validations: Validations<'T>)
         (command: 'T -> ValueTask<OrganizationCommand>)
         (postSuccess: unit -> Task<Result<unit, CreatorScopeAdminGrant.CreatorAdminGrantFailure>>)
+        (bindToRequestOwner: bool)
         =
         task {
             let graceIds = getGraceIds context
@@ -62,7 +64,12 @@ module Organization =
                         let organizationGuid = Guid.Parse(organizationId)
                         let actorProxy = Organization.CreateActorProxy organizationGuid correlationId
 
-                        match! actorProxy.Handle cmd (createMetadata context) with
+                        let metadata = createMetadata context
+
+                        if bindToRequestOwner then
+                            metadata.Properties[ nameof OwnerId ] <- graceIds.OwnerIdString
+
+                        match! actorProxy.Handle cmd metadata with
                         | Ok graceReturnValue ->
                             graceReturnValue
                                 .enhance(parameterDictionary)
@@ -165,13 +172,31 @@ module Organization =
                 return! context |> result500ServerError graceError
         }
 
+    /// Coordinates process command with post success processing for Grace Server.
+    let processCommandWithPostSuccess<'T when 'T :> OrganizationParameters>
+        (context: HttpContext)
+        (validations: Validations<'T>)
+        (command: 'T -> ValueTask<OrganizationCommand>)
+        (postSuccess: unit -> Task<Result<unit, CreatorScopeAdminGrant.CreatorAdminGrantFailure>>)
+        =
+        processOrganizationCommand context validations command postSuccess false
+
     /// Coordinates process command processing for Grace Server.
     let processCommand<'T when 'T :> OrganizationParameters>
         (context: HttpContext)
         (validations: Validations<'T>)
         (command: 'T -> ValueTask<OrganizationCommand>)
         =
-        processCommandWithPostSuccess context validations command (fun () -> Task.FromResult(Ok()))
+        processOrganizationCommand context validations command (fun () -> Task.FromResult(Ok())) false
+
+    /// Processes a command that requires OrganizationAdmin. The Organization actor refuses it unless the organization is
+    /// still recorded under the owner the request was authorized against (#1254).
+    let processCommandBoundToRequestOwner<'T when 'T :> OrganizationParameters>
+        (context: HttpContext)
+        (validations: Validations<'T>)
+        (command: 'T -> ValueTask<OrganizationCommand>)
+        =
+        processOrganizationCommand context validations command (fun () -> Task.FromResult(Ok())) true
 
     /// Runs an Organization query after its validations pass and sends `answer`'s body as the response's only body.
     /// Validation failures answer 400 and exceptions answer 500, each with a GraceError.
@@ -324,7 +349,7 @@ module Organization =
                     |> returnValueTask
 
                 context.Items.Add("Command", nameof SetName)
-                return! processCommand context validations command
+                return! processCommandBoundToRequestOwner context validations command
             }
 
     /// Set the type of an organization (Public, Private).
@@ -440,7 +465,7 @@ module Organization =
                     |> returnValueTask
 
                 context.Items.Add("Command", nameof DeleteLogical)
-                return! processCommand context validations command
+                return! processCommandBoundToRequestOwner context validations command
             }
 
     /// Undelete a previous-deleted organization.
@@ -457,7 +482,7 @@ module Organization =
                 let command (parameters: OrganizationParameters) = Undelete |> returnValueTask
 
                 context.Items.Add("Command", nameof Undelete)
-                return! processCommand context validations command
+                return! processCommandBoundToRequestOwner context validations command
             }
 
     /// Get an organization.
