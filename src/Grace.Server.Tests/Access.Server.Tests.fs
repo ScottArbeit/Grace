@@ -1286,6 +1286,13 @@ type EndpointAuthorizationTests() =
                     granted.EnsureSuccessStatusCode() |> ignore
                 | _ -> ()
 
+                // Each Branch role grants BranchRead. Verify visibility with the same caller before issuing the command.
+                let hidden = role = "NoGrant"
+                let get = BranchServerTestHelpers.getBranchParameters repositoryId branchId
+                use! read = caller.PostAsync("/branch/get", createJsonContent get)
+                let expectedRead = if hidden then HttpStatusCode.NotFound else HttpStatusCode.OK
+                Assert.That(read.StatusCode, Is.EqualTo expectedRead, $"/branch/get as {role} before {route}")
+
                 parameters.CorrelationId <- generateCorrelationId ()
                 use! response = caller.PostAsync(route, createJsonContent (box parameters))
 
@@ -1294,7 +1301,8 @@ type EndpointAuthorizationTests() =
                 else
                     let! after = branchEventCountAsync repositoryId branchId
                     Assert.That(after, Is.EqualTo before, $"{route} as {role} returned {response.StatusCode} and changed the Branch event count")
-                    Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.Forbidden, $"{route} as {role}")
+                    let expectedDenial = if hidden then HttpStatusCode.NotFound else HttpStatusCode.Forbidden
+                    Assert.That(response.StatusCode, Is.EqualTo expectedDenial, $"{route} as {role}")
         }
 
     /// Gets default branch from the running test server.
@@ -1486,6 +1494,226 @@ type EndpointAuthorizationTests() =
 
         parameters.CorrelationId <- generateCorrelationId ()
         parameters
+
+    /// Saves one new file through the public CLI as a fresh principal on a new Branch, then checks the published Save,
+    /// the Branch history the CLI returns to that principal, and the stored bytes without the CLI cache.
+    /// `authorize` grants the principal's access for a RepositoryId, BranchId and principal, and returns the RelativeDirectory it writes.
+    let cliSaveAsPrincipalAsync (authorize: string -> string -> string -> Threading.Tasks.Task<string>) (sendClaim: bool) =
+        task {
+            // A new repository gives the Branch and the empty working tree the same baseline.
+            let repositoryId = string (Guid.NewGuid())
+
+            let create =
+                Parameters.Repository.CreateRepositoryParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    RepositoryName = $"PrincipalSave{Guid.NewGuid():N}",
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            use! created = Client.PostAsync("/repository/create", createJsonContent create)
+            created.EnsureSuccessStatusCode() |> ignore
+            let! result = deserializeContent<GraceReturnValue<string>> created
+
+            let parentId =
+                Common.requireGuidProperty (nameof BranchId) result.Properties[nameof BranchId]
+                |> string
+
+            let! parent = BranchServerTestHelpers.waitForBranchAsync repositoryId parentId
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parent $"Principal{Guid.NewGuid():N}"
+            let target = string branch.BranchId
+
+            let enable =
+                Parameters.Branch.EnableFeatureParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    BranchId = target,
+                    Enabled = true,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            use! enabled = Client.PostAsync("/branch/enableSave", createJsonContent enable)
+            enabled.EnsureSuccessStatusCode() |> ignore
+            let user = string (Guid.NewGuid())
+            let! folder = authorize repositoryId target user
+            let! before = BranchServerTestHelpers.getBranchReferencesAsync repositoryId target
+            let relativePath = folder + "/note.txt"
+            let expected = Text.Encoding.UTF8.GetBytes($"principal save {Guid.NewGuid():N}")
+
+            // Issue the CLI token as the principal; with sendClaim it carries the claim a path rule names.
+            use agent = createClientWithUserId user
+
+            if sendClaim then agent.DefaultRequestHeaders.Add("x-grace-claims", user)
+
+            let request = Parameters.Auth.CreatePersonalAccessTokenParameters(TokenName = $"principal-{user}", CorrelationId = generateCorrelationId ())
+            use! issued = agent.PostAsync("/authenticate/token/create", createJsonContent request)
+            issued.EnsureSuccessStatusCode() |> ignore
+            let! credentials = deserializeContent<GraceReturnValue<Grace.Types.PersonalAccessToken.PersonalAccessTokenCreated>> issued
+
+            let! status, historyOutput =
+                BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
+                    task {
+                        let token = credentials.ReturnValue.Token
+                        Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, token)
+                        Grace.SDK.Auth.setTokenProvider (fun () -> task { return Some token })
+                        let config = Current()
+                        config.OwnerId <- Guid.Parse(ownerId)
+                        config.OrganizationId <- Guid.Parse(organizationId)
+                        config.RepositoryId <- Guid.Parse(repositoryId)
+                        config.BranchId <- branch.BranchId
+                        config.BranchName <- string branch.BranchName
+                        config.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+                        saveConfigFile (Path.Combine(config.RootDirectory, Constants.GraceConfigDirectory, Constants.GraceConfigFileName)) config
+
+                        Assert.That(
+                            Directory.Exists(config.ObjectDirectory)
+                            && not (Seq.isEmpty (Directory.EnumerateFiles(config.ObjectDirectory, "*", SearchOption.AllDirectories))),
+                            Is.False
+                        )
+
+                        let path = Path.Combine(config.RootDirectory, relativePath)
+
+                        Directory.CreateDirectory(Path.GetDirectoryName(path))
+                        |> ignore
+
+                        File.WriteAllBytes(path, expected)
+
+                        let exitCode, _ =
+                            BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "branch"
+                                                                                         "save"
+                                                                                         "--message"
+                                                                                         "principal save"
+                                                                                         "--output"
+                                                                                         "Normal" |]
+
+                        Assert.That(exitCode, Is.Zero)
+                        let! status = Grace.CLI.Services.readGraceStatusFile ()
+
+                        // The same principal reads the Branch history through the public CLI.
+                        let historyExitCode, historyOutput =
+                            BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "branch"
+                                                                                         "get-references"
+                                                                                         "--max-count"
+                                                                                         "10"
+                                                                                         "--output"
+                                                                                         "Json" |]
+
+                        Assert.That(historyExitCode, Is.Zero, historyOutput)
+                        return status, historyOutput
+                    })
+
+            let! after = BranchServerTestHelpers.getBranchReferencesAsync repositoryId target
+
+            let newSaves =
+                after
+                |> Array.filter (fun reference ->
+                    reference.ReferenceType = ReferenceType.Save
+                    && not (
+                        before
+                        |> Array.exists (fun existing -> existing.ReferenceId = reference.ReferenceId)
+                    ))
+
+            Assert.That(newSaves, Has.Length.EqualTo(1))
+            let published = newSaves[0]
+            let! saved = BranchServerTestHelpers.getBranchAsync repositoryId target
+            let save = saved.LatestSave
+            Assert.That(save.ReferenceId, Is.EqualTo(published.ReferenceId))
+            Assert.That(saved.LatestReference.ReferenceId, Is.EqualTo(published.ReferenceId))
+            Assert.That(save.BranchId, Is.EqualTo(branch.BranchId))
+            Assert.That(status.RootDirectoryId, Is.Not.EqualTo(DirectoryVersionId.Empty))
+            Assert.That(save.DirectoryId, Is.EqualTo(status.RootDirectoryId))
+            Assert.That(save.Sha256Hash, Is.EqualTo(status.RootDirectorySha256Hash))
+            Assert.That(save.Blake3Hash, Is.EqualTo(status.RootDirectoryBlake3Hash))
+            let! unchanged = BranchServerTestHelpers.getBranchAsync repositoryId parentId
+            Assert.That(unchanged.LatestReference.ReferenceId, Is.EqualTo(parent.LatestReference.ReferenceId))
+            Assert.That(unchanged.LatestSave.ReferenceId, Is.EqualTo(parent.LatestSave.ReferenceId))
+
+            // The principal's CLI history names this Branch and lists the same References, including the published Save.
+            use history = Text.Json.JsonDocument.Parse(historyOutput)
+
+            let historyBranch, historyReferences =
+                deserialize<BranchDto * Grace.Types.Reference.ReferenceDto array> (
+                    history
+                        .RootElement
+                        .GetProperty("ReturnValue")
+                        .GetRawText()
+                )
+
+            Assert.That(historyBranch.BranchId, Is.EqualTo(branch.BranchId))
+
+            Assert.That(
+                historyReferences
+                |> Array.map (fun reference -> reference.ReferenceId),
+                Is.EquivalentTo(
+                    after
+                    |> Array.map (fun reference -> reference.ReferenceId)
+                )
+            )
+
+            Assert.That(
+                historyReferences
+                |> Array.exists (fun reference ->
+                    reference.ReferenceId = published.ReferenceId
+                    && reference.ReferenceType = ReferenceType.Save
+                    && reference.DirectoryId = status.RootDirectoryId),
+                Is.True
+            )
+
+            // Follow the published Save. A hash lookup could find the staged tree even if the Save points elsewhere.
+            let listContents =
+                Parameters.Branch.ListContentsParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    BranchId = target,
+                    ReferenceId = string published.ReferenceId,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            use! listing = Client.PostAsync("/branch/listContents", createJsonContent listContents)
+            listing.EnsureSuccessStatusCode() |> ignore
+            let! contents = deserializeContent<GraceReturnValue<Grace.Types.DirectoryVersion.DirectoryVersionDto array>> listing
+
+            let root =
+                contents.ReturnValue
+                |> Seq.map (fun dto -> dto.DirectoryVersion)
+                |> Seq.filter (fun directory -> directory.RelativePath = Constants.RootDirectoryPath)
+                |> Seq.exactlyOne
+
+            Assert.That(root.DirectoryVersionId, Is.EqualTo(status.RootDirectoryId))
+            Assert.That(root.Sha256Hash, Is.EqualTo(status.RootDirectorySha256Hash))
+            Assert.That(root.Blake3Hash, Is.EqualTo(status.RootDirectoryBlake3Hash))
+            Assert.That(root.DirectoryVersionId, Is.EqualTo(published.DirectoryId))
+            Assert.That(root.Sha256Hash, Is.EqualTo(published.Sha256Hash))
+            Assert.That(root.Blake3Hash, Is.EqualTo(published.Blake3Hash))
+
+            let file =
+                contents.ReturnValue
+                |> Seq.collect (fun dto -> dto.DirectoryVersion.Files)
+                |> Seq.filter (fun file -> string file.RelativePath = relativePath)
+                |> Seq.exactlyOne
+
+            let download =
+                Parameters.Storage.GetDownloadUriParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    FileVersion = file,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            use! response = agent.PostAsync("/storage/getDownloadUri", createJsonContent download)
+            response.EnsureSuccessStatusCode() |> ignore
+            let! uri = response.Content.ReadAsStringAsync()
+            use blob = new HttpClient()
+            use! compressed = blob.GetStreamAsync(uri)
+            use decoded = new GZipStream(compressed, CompressionMode.Decompress)
+            use actual = new MemoryStream()
+            do! decoded.CopyToAsync(actual)
+            Assert.That(actual.ToArray(), Is.EqualTo(expected))
+        }
 
     /// Verifies the allow anonymous endpoints return success scenario.
     [<Test>]
@@ -1787,195 +2015,169 @@ type EndpointAuthorizationTests() =
             )
         }
 
-    /// Save through the public CLI with only the assigned Branch and path grants, then read the stored text without the CLI cache.
+    /// Save through the public CLI with only the assigned Branch and path grants, read the Branch history as that principal,
+    /// then read the stored text without the CLI cache.
     [<Test; NonParallelizable>]
     member _.AssignedBranchNormalCliSavePublishesDownloadedBytes() =
-        task {
-            // A new repository gives the assigned Branch and the empty working tree the same baseline.
-            let repositoryId = string (Guid.NewGuid())
+        cliSaveAsPrincipalAsync
+            (fun repositoryId target user ->
+                task {
+                    let folder = $"assigned-{user}/client"
+                    use! reader = grantRoleAsync Client "repo" ownerId organizationId repositoryId "" user "RepositoryReader"
+                    use! writer = grantRoleAsync Client "branch" ownerId organizationId repositoryId target user "BranchWriter"
+                    reader.EnsureSuccessStatusCode() |> ignore
+                    writer.EnsureSuccessStatusCode() |> ignore
 
-            let create =
-                Parameters.Repository.CreateRepositoryParameters(
-                    OwnerId = ownerId,
-                    OrganizationId = organizationId,
-                    RepositoryId = repositoryId,
-                    RepositoryName = $"AssignedSave{Guid.NewGuid():N}",
-                    CorrelationId = generateCorrelationId ()
-                )
-
-            use! created = Client.PostAsync("/repository/create", createJsonContent create)
-            created.EnsureSuccessStatusCode() |> ignore
-            let! result = deserializeContent<GraceReturnValue<string>> created
-
-            let parentId =
-                Common.requireGuidProperty (nameof BranchId) result.Properties[nameof BranchId]
-                |> string
-
-            let! parent = BranchServerTestHelpers.waitForBranchAsync repositoryId parentId
-            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parent $"Assigned{Guid.NewGuid():N}"
-            let target = string branch.BranchId
-
-            let enable =
-                Parameters.Branch.EnableFeatureParameters(
-                    OwnerId = ownerId,
-                    OrganizationId = organizationId,
-                    RepositoryId = repositoryId,
-                    BranchId = target,
-                    Enabled = true,
-                    CorrelationId = generateCorrelationId ()
-                )
-
-            use! enabled = Client.PostAsync("/branch/enableSave", createJsonContent enable)
-            enabled.EnsureSuccessStatusCode() |> ignore
-            let user = string (Guid.NewGuid())
-            let folder = $"assigned-{user}/client"
-            use! reader = grantRoleAsync Client "repo" ownerId organizationId repositoryId "" user "RepositoryReader"
-            use! writer = grantRoleAsync Client "branch" ownerId organizationId repositoryId target user "BranchWriter"
-            reader.EnsureSuccessStatusCode() |> ignore
-            writer.EnsureSuccessStatusCode() |> ignore
-
-            let rule =
-                Parameters.Access.UpsertPathPermissionParameters(
-                    OwnerId = ownerId,
-                    OrganizationId = organizationId,
-                    RepositoryId = repositoryId,
-                    Path = folder,
-                    CorrelationId = generateCorrelationId ()
-                )
-
-            rule.ClaimPermissions.Add(Parameters.Access.ClaimPermissionParameters(Claim = user, DirectoryPermission = "Modify"))
-            use! granted = Client.PostAsync("/authorize/upsert-path-permission", createJsonContent rule)
-            granted.EnsureSuccessStatusCode() |> ignore
-            let! before = BranchServerTestHelpers.getBranchReferencesAsync repositoryId target
-            let relativePath = folder + "/note.txt"
-            let expected = Text.Encoding.UTF8.GetBytes($"assigned save {Guid.NewGuid():N}")
-
-            // Issue the CLI token as the assigned user so it carries that user's Modify claim.
-            use agent = createClientWithUserId user
-            agent.DefaultRequestHeaders.Add("x-grace-claims", user)
-            let request = Parameters.Auth.CreatePersonalAccessTokenParameters(TokenName = $"assigned-{user}", CorrelationId = generateCorrelationId ())
-            use! issued = agent.PostAsync("/authenticate/token/create", createJsonContent request)
-            issued.EnsureSuccessStatusCode() |> ignore
-            let! credentials = deserializeContent<GraceReturnValue<Grace.Types.PersonalAccessToken.PersonalAccessTokenCreated>> issued
-
-            let! status =
-                BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
-                    task {
-                        let token = credentials.ReturnValue.Token
-                        Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, token)
-                        Grace.SDK.Auth.setTokenProvider (fun () -> task { return Some token })
-                        let config = Current()
-                        config.OwnerId <- Guid.Parse(ownerId)
-                        config.OrganizationId <- Guid.Parse(organizationId)
-                        config.RepositoryId <- Guid.Parse(repositoryId)
-                        config.BranchId <- branch.BranchId
-                        config.BranchName <- string branch.BranchName
-                        config.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
-                        saveConfigFile (Path.Combine(config.RootDirectory, Constants.GraceConfigDirectory, Constants.GraceConfigFileName)) config
-
-                        Assert.That(
-                            Directory.Exists(config.ObjectDirectory)
-                            && not (Seq.isEmpty (Directory.EnumerateFiles(config.ObjectDirectory, "*", SearchOption.AllDirectories))),
-                            Is.False
+                    let rule =
+                        Parameters.Access.UpsertPathPermissionParameters(
+                            OwnerId = ownerId,
+                            OrganizationId = organizationId,
+                            RepositoryId = repositoryId,
+                            Path = folder,
+                            CorrelationId = generateCorrelationId ()
                         )
 
-                        let path = Path.Combine(config.RootDirectory, relativePath)
+                    rule.ClaimPermissions.Add(Parameters.Access.ClaimPermissionParameters(Claim = user, DirectoryPermission = "Modify"))
+                    use! granted = Client.PostAsync("/authorize/upsert-path-permission", createJsonContent rule)
+                    granted.EnsureSuccessStatusCode() |> ignore
+                    return folder
+                })
+            true
 
-                        Directory.CreateDirectory(Path.GetDirectoryName(path))
-                        |> ignore
+    /// Save through the public CLI as an ordinary RepositoryContributor whose configuration names the BranchId,
+    /// read the Branch history as that principal, then read the stored text without the CLI cache.
+    [<Test; NonParallelizable>]
+    member _.RepositoryContributorNormalCliSavePublishesDownloadedBytes() =
+        cliSaveAsPrincipalAsync
+            (fun repositoryId _ user ->
+                task {
+                    use! contributor = grantRoleAsync Client "repo" ownerId organizationId repositoryId "" user "RepositoryContributor"
+                    contributor.EnsureSuccessStatusCode() |> ignore
+                    return $"contributor-{user}"
+                })
+            false
 
-                        File.WriteAllBytes(path, expected)
+    /// Check whole-file upload responses with Branch and Repository grants, without using or printing the returned URLs.
+    [<TestCase("/storage/getUploadMetadataForFiles"); TestCase("/storage/getUploadUri"); NonParallelizable>]
+    member _.WholeFileUploadRequiresBranchAndPathPermissions(route: string) =
+        task {
+            let repositoryId = repositoryIds[2]
+            let! parent = getDefaultBranchAsync repositoryId
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parent $"Assigned{Guid.NewGuid():N}"
+            let assigned = string branch.BranchId
+            let other = string parent.BranchId
+            let user = string (Guid.NewGuid())
+            let contributorId = string (Guid.NewGuid())
+            use agent = createClientWithUserId user
+            use contributor = createClientWithUserId contributorId
+            agent.DefaultRequestHeaders.Add("x-grace-claims", user)
+            contributor.DefaultRequestHeaders.Add("x-grace-claims", contributorId)
+            use! reader = grantRoleAsync Client "repo" ownerId organizationId repositoryId "" user "RepositoryReader"
+            use! writer = grantRoleAsync Client "branch" ownerId organizationId repositoryId assigned user "BranchWriter"
+            use! granted = grantRoleAsync Client "repo" ownerId organizationId repositoryId "" contributorId "RepositoryContributor"
+            reader.EnsureSuccessStatusCode() |> ignore
+            writer.EnsureSuccessStatusCode() |> ignore
+            granted.EnsureSuccessStatusCode() |> ignore
 
-                        let exitCode, _ =
-                            BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "branch"
-                                                                                         "save"
-                                                                                         "--message"
-                                                                                         "assigned save"
-                                                                                         "--output"
-                                                                                         "Normal" |]
+            /// Apply the same explicit denial to both principals below the agent's permitted RelativePath.
+            let setPermission path claims permission =
+                task {
+                    let rule =
+                        Parameters.Access.UpsertPathPermissionParameters(
+                            OwnerId = ownerId,
+                            OrganizationId = organizationId,
+                            RepositoryId = repositoryId,
+                            Path = path,
+                            CorrelationId = generateCorrelationId ()
+                        )
 
-                        Assert.That(exitCode, Is.Zero)
-                        return! Grace.CLI.Services.readGraceStatusFile ()
-                    })
+                    for claim in claims do
+                        rule.ClaimPermissions.Add(Parameters.Access.ClaimPermissionParameters(Claim = claim, DirectoryPermission = permission))
 
-            let! after = BranchServerTestHelpers.getBranchReferencesAsync repositoryId target
+                    use! response = Client.PostAsync("/authorize/upsert-path-permission", createJsonContent rule)
+                    response.EnsureSuccessStatusCode() |> ignore
+                }
 
-            let newSaves =
-                after
-                |> Array.filter (fun reference ->
-                    reference.ReferenceType = ReferenceType.Save
-                    && not (
-                        before
-                        |> Array.exists (fun existing -> existing.ReferenceId = reference.ReferenceId)
-                    ))
+            let path = $"assigned-{user}/client"
+            let allowed = path + "/test.txt"
+            let denied = path + "/private/test.txt"
+            do! setPermission path [ user ] "Modify"
+            do! setPermission (path + "/private") [ user; contributorId ] "NoAccess"
 
-            Assert.That(newSaves, Has.Length.EqualTo(1))
-            let published = newSaves[0]
-            let! saved = BranchServerTestHelpers.getBranchAsync repositoryId target
-            let save = saved.LatestSave
-            Assert.That(save.ReferenceId, Is.EqualTo(published.ReferenceId))
-            Assert.That(saved.LatestReference.ReferenceId, Is.EqualTo(published.ReferenceId))
-            Assert.That(save.BranchId, Is.EqualTo(branch.BranchId))
-            Assert.That(status.RootDirectoryId, Is.Not.EqualTo(DirectoryVersionId.Empty))
-            Assert.That(save.DirectoryId, Is.EqualTo(status.RootDirectoryId))
-            Assert.That(save.Sha256Hash, Is.EqualTo(status.RootDirectorySha256Hash))
-            Assert.That(save.Blake3Hash, Is.EqualTo(status.RootDirectoryBlake3Hash))
-            let! unchanged = BranchServerTestHelpers.getBranchAsync repositoryId parentId
-            Assert.That(unchanged.LatestReference.ReferenceId, Is.EqualTo(parent.LatestReference.ReferenceId))
-            Assert.That(unchanged.LatestSave.ReferenceId, Is.EqualTo(parent.LatestSave.ReferenceId))
+            /// Omit BranchId on the wire for Repository-wide requests. Keep response bodies out of NUnit diagnostics.
+            let check (label: string) (client: HttpClient) (branchId: string option) relativePath (expected: HttpStatusCode) =
+                task {
+                    let request =
+                        {|
+                            OwnerId = ownerId
+                            OrganizationId = organizationId
+                            RepositoryId = repositoryId
+                            FileVersions =
+                                [|
+                                    AccessStorageTestData.createFileVersion relativePath
+                                |]
+                            CorrelationId = generateCorrelationId ()
+                        |}
 
-            // Follow the published Save. A hash lookup could find the staged tree even if the Save points elsewhere.
-            let listContents =
-                Parameters.Branch.ListContentsParameters(
-                    OwnerId = ownerId,
-                    OrganizationId = organizationId,
-                    RepositoryId = repositoryId,
-                    BranchId = target,
-                    ReferenceId = string published.ReferenceId,
-                    CorrelationId = generateCorrelationId ()
-                )
+                    use content =
+                        match branchId with
+                        | Some id -> createJsonContent {| request with BranchId = id |}
+                        | None -> createJsonContent request
 
-            use! listing = Client.PostAsync("/branch/listContents", createJsonContent listContents)
-            listing.EnsureSuccessStatusCode() |> ignore
-            let! contents = deserializeContent<GraceReturnValue<Grace.Types.DirectoryVersion.DirectoryVersionDto array>> listing
+                    use! response = client.PostAsync(route, content)
+                    Assert.That(response.StatusCode, Is.EqualTo expected, label)
+                    let! body = response.Content.ReadAsStringAsync()
 
-            let root =
-                contents.ReturnValue
-                |> Seq.map (fun dto -> dto.DirectoryVersion)
-                |> Seq.filter (fun directory -> directory.RelativePath = Constants.RootDirectoryPath)
-                |> Seq.exactlyOne
+                    if expected = HttpStatusCode.Forbidden then
+                        let containsUrl =
+                            body
+                                .Replace("\\/", "/")
+                                .Contains("://", StringComparison.Ordinal)
 
-            Assert.That(root.DirectoryVersionId, Is.EqualTo(status.RootDirectoryId))
-            Assert.That(root.Sha256Hash, Is.EqualTo(status.RootDirectorySha256Hash))
-            Assert.That(root.Blake3Hash, Is.EqualTo(status.RootDirectoryBlake3Hash))
-            Assert.That(root.DirectoryVersionId, Is.EqualTo(published.DirectoryId))
-            Assert.That(root.Sha256Hash, Is.EqualTo(published.Sha256Hash))
-            Assert.That(root.Blake3Hash, Is.EqualTo(published.Blake3Hash))
+                        Assert.That(containsUrl, Is.False, label)
+                        Assert.That(response.Headers.Location |> isNull, Is.True, label)
+                    else
+                        let hasUpload =
+                            try
+                                let uri =
+                                    if route = "/storage/getUploadUri" then
+                                        let uploads = deserialize<System.Collections.Generic.Dictionary<string, Uri>> body
+                                        if uploads.Count = 1 then uploads[relativePath] else null
+                                    else
+                                        let metadata =
+                                            (deserialize<GraceReturnValue<Parameters.Storage.UploadMetadata array>> body)
+                                                .ReturnValue
 
-            let file =
-                contents.ReturnValue
-                |> Seq.collect (fun dto -> dto.DirectoryVersion.Files)
-                |> Seq.filter (fun file -> string file.RelativePath = relativePath)
-                |> Seq.exactlyOne
+                                        if metadata.Length = 1
+                                           && metadata[0].RelativePath = relativePath then
+                                            metadata[0].BlobUriWithSasToken
+                                        else
+                                            null
 
-            let download =
-                Parameters.Storage.GetDownloadUriParameters(
-                    OwnerId = ownerId,
-                    OrganizationId = organizationId,
-                    RepositoryId = repositoryId,
-                    FileVersion = file,
-                    CorrelationId = generateCorrelationId ()
-                )
+                                not (isNull uri)
+                                && uri.IsAbsoluteUri
+                                && (uri.Scheme = "https" || uri.Scheme = "http")
+                            with
+                            | _ -> false
 
-            use! response = agent.PostAsync("/storage/getDownloadUri", createJsonContent download)
-            response.EnsureSuccessStatusCode() |> ignore
-            let! uri = response.Content.ReadAsStringAsync()
-            use blob = new HttpClient()
-            use! compressed = blob.GetStreamAsync(uri)
-            use decoded = new GZipStream(compressed, CompressionMode.Decompress)
-            use actual = new MemoryStream()
-            do! decoded.CopyToAsync(actual)
-            Assert.That(actual.ToArray(), Is.EqualTo(expected))
+                        Assert.That(hasUpload, Is.True, label)
+                }
+
+            do! check "Agent, assigned Branch" agent (Some assigned) allowed HttpStatusCode.OK
+            do! check "Agent, parent Branch" agent (Some other) allowed HttpStatusCode.Forbidden
+            do! check "Agent, omitted BranchId" agent None allowed HttpStatusCode.Forbidden
+            do! check "Agent, NoAccess" agent (Some assigned) denied HttpStatusCode.Forbidden
+            let writable = $"contributor-{contributorId}/test.txt"
+            do! check "Agent, no Modify" agent (Some assigned) writable HttpStatusCode.Forbidden
+            do! check "Contributor, assigned Branch" contributor (Some assigned) writable HttpStatusCode.OK
+            do! check "Contributor, parent Branch" contributor (Some other) writable HttpStatusCode.OK
+            do! check "Contributor, omitted BranchId" contributor None writable HttpStatusCode.OK
+            do! check "Contributor, NoAccess on Branch" contributor (Some assigned) denied HttpStatusCode.Forbidden
+            do! check "Contributor, NoAccess without BranchId" contributor None denied HttpStatusCode.Forbidden
+
+            for before in [ branch; parent ] do
+                let! after = BranchServerTestHelpers.getBranchAsync repositoryId (string before.BranchId)
+                Assert.That(after.LatestReference.ReferenceId, Is.EqualTo before.LatestReference.ReferenceId)
         }
 
     /// Stage a nested change and prove the destination independently rejects reuse outside the grant.

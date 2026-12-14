@@ -313,6 +313,7 @@ type UploadSessionProgressFixture() =
                             FileContentHash = FileContentHash(ContentAddress.computeBlake3Hex fileBytes)
                             ExpectedSize = int64 fileBytes.Length
                             ChunkingSuiteId = RabinChunking.SuiteName
+                            BranchId = None
                             SamplingPolicySnapshot = "sparse-key-v1"
                             OperationId = "start"
                             LibraryPreparation = None

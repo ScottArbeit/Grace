@@ -33,6 +33,13 @@ module EndpointAuthorizationManifest =
     /// Keeps an endpoint answering when the repository its request names is deleted.
     let openWhenRepositoryDeleted definition = { definition with OpenWhenRepositoryDeleted = true }
 
+    /// Every upload must pass the path check. Without a BranchId only Repository-wide PathWrite qualifies.
+    let private uploadSecurity =
+        AllOf [ Authorized(PathWrite, Path)
+                AnyOf [ Authorized(PathWrite, Repository)
+                        AllOf [ Authorized(RepositoryRead, Repository)
+                                Authorized(BranchWrite, Branch) ] ] ]
+
     let definitions: EndpointSecurityDefinition list =
         [
             endpoint "GET" "/" AllowAnonymous
@@ -321,17 +328,17 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/review/report/get" Authenticated
             endpoint "POST" "/review/resolve" Authenticated
             endpoint "POST" "/storage/getDownloadUri" (Authorized(PathRead, Path))
-            endpoint "POST" "/storage/claimReuseRanges" (Authorized(PathWrite, Path))
-            endpoint "POST" "/storage/confirmContentBlockUpload" (Authorized(PathWrite, Path))
+            endpoint "POST" "/storage/claimReuseRanges" uploadSecurity
+            endpoint "POST" "/storage/confirmContentBlockUpload" uploadSecurity
             endpoint "POST" "/storage/discoverContentBlocks" (Authorized(RepositoryRead, Repository))
-            endpoint "POST" "/storage/finalizeManifestUpload" (Authorized(PathWrite, Path))
+            endpoint "POST" "/storage/finalizeManifestUpload" uploadSecurity
             endpoint "POST" "/storage/getContentBlockDownloadUri" (Authorized(PathRead, Path))
-            endpoint "POST" "/storage/getContentBlockUploadUri" (Authorized(PathWrite, Path))
-            endpoint "POST" "/storage/getUploadMetadataForFiles" (Authorized(PathWrite, Path))
-            endpoint "POST" "/storage/getUploadUri" (Authorized(PathWrite, Path))
-            endpoint "POST" "/storage/issueDedupeDiscovery" (Authorized(PathWrite, Path))
-            endpoint "POST" "/storage/registerContentBlockUpload" (Authorized(PathWrite, Path))
-            endpoint "POST" "/storage/startManifestUploadSession" (Authorized(PathWrite, Path))
+            endpoint "POST" "/storage/getContentBlockUploadUri" uploadSecurity
+            endpoint "POST" "/storage/getUploadMetadataForFiles" uploadSecurity
+            endpoint "POST" "/storage/getUploadUri" uploadSecurity
+            endpoint "POST" "/storage/issueDedupeDiscovery" uploadSecurity
+            endpoint "POST" "/storage/registerContentBlockUpload" uploadSecurity
+            endpoint "POST" "/storage/startManifestUploadSession" uploadSecurity
             endpoint
                 "POST"
                 "/work/create"

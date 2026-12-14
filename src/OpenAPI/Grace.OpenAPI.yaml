@@ -5865,6 +5865,9 @@ components:
         - $ref: '#/components/schemas/StorageParameters'
       type: object
       properties:
+        BranchId:
+          description: Required when relying on BranchWriter. Omit for Repository-wide uploads. Use the same BranchId throughout an UploadSession.
+          type: string
         FileVersions:
           type: array
           items:
@@ -5875,6 +5878,9 @@ components:
         - $ref: '#/components/schemas/StorageParameters'
       type: object
       properties:
+        BranchId:
+          description: Required when relying on BranchWriter. Omit for Repository-wide uploads. Use the same BranchId throughout an UploadSession.
+          type: string
         FileVersions:
           type: array
           items:
@@ -5893,6 +5899,9 @@ components:
         - $ref: '#/components/schemas/StorageParameters'
       type: object
       properties:
+        BranchId:
+          description: Required when relying on BranchWriter. Omit for Repository-wide uploads. Use the same BranchId throughout an UploadSession.
+          type: string
         UploadSessionId:
           type: string
           format: uuid
@@ -9397,6 +9406,9 @@ components:
         - $ref: '#/components/schemas/StorageParameters'
       type: object
       properties:
+        BranchId:
+          description: Required when relying on BranchWriter. Omit for Repository-wide uploads. Use the same BranchId throughout an UploadSession.
+          type: string
         UploadSessionId:
           type: string
           format: uuid
@@ -9578,6 +9590,11 @@ components:
       description: Server state snapshot for a manifest upload session.
       type: object
       properties:
+        BranchId:
+          type:
+            - string
+            - 'null'
+          format: uuid
         Class:
           type: string
           enum:
@@ -9665,6 +9682,11 @@ components:
       description: Event payload recorded when a manifest upload session starts.
       type: object
       properties:
+        BranchId:
+          type:
+            - string
+            - 'null'
+          format: uuid
         UploadSessionId:
           type: string
           format: uuid

@@ -732,6 +732,7 @@ module Reference =
                                             if newFileVersions.Count() > 0 then
                                                 let getUploadMetadataForFilesParameters =
                                                     GetUploadMetadataForFilesParameters(
+                                                        BranchId = graceIds.BranchIdString,
                                                         OwnerId = graceIds.OwnerIdString,
                                                         OwnerName = graceIds.OwnerName,
                                                         OrganizationId = graceIds.OrganizationIdString,
@@ -863,6 +864,7 @@ module Reference =
 
                         let getUploadMetadataForFilesParameters =
                             GetUploadMetadataForFilesParameters(
+                                BranchId = graceIds.BranchIdString,
                                 OwnerId = graceIds.OwnerIdString,
                                 OwnerName = graceIds.OwnerName,
                                 OrganizationId = graceIds.OrganizationIdString,

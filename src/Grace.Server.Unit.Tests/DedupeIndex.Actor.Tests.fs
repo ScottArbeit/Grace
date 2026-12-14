@@ -564,6 +564,7 @@ type DedupeIndexActorTests() =
                         FileContentHash = file.Manifest.FileContentHash
                         ExpectedSize = file.Bytes.LongLength
                         ChunkingSuiteId = RabinChunking.SuiteName
+                        BranchId = None
                         SamplingPolicySnapshot = "sparse-key-v1"
                         OperationId = "start"
                         LibraryPreparation = None

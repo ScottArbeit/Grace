@@ -847,7 +847,12 @@ type EndpointAuthorizationManifestTests() =
             "POST", "/storage/registerContentBlockUpload"
             "POST", "/storage/startManifestUploadSession"
         ]
-        |> assertRoutesUseSecurity (Authorized(Operation.PathWrite, ResourceKind.Path))
+        |> assertRoutesUseSecurity (
+            AllOf [ Authorized(Operation.PathWrite, ResourceKind.Path)
+                    AnyOf [ Authorized(Operation.PathWrite, ResourceKind.Repository)
+                            AllOf [ Authorized(Operation.RepositoryRead, ResourceKind.Repository)
+                                    Authorized(Operation.BranchWrite, ResourceKind.Branch) ] ] ]
+        )
 
     /// Verifies that scope creation routes require parent write or admin operations.
     [<Test>]

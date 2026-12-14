@@ -33,6 +33,7 @@ module ManifestUpload =
             OrganizationName: OrganizationName
             RepositoryId: RepositoryId
             RepositoryName: RepositoryName
+            BranchId: string
             AuthorizedScope: RelativePath
             FileVersion: FileVersion
             LocalFilePath: string
@@ -75,6 +76,11 @@ module ManifestUpload =
         parameters.RepositoryId <- $"{request.RepositoryId}"
         parameters.RepositoryName <- request.RepositoryName
         parameters.CorrelationId <- request.CorrelationId
+
+        match parameters with
+        | :? UploadParameters as upload -> upload.BranchId <- request.BranchId
+        | _ -> ()
+
         parameters
 
     /// Wraps a manifest upload validation or transfer failure in a correlated Grace error.

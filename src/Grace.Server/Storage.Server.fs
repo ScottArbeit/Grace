@@ -226,6 +226,11 @@ module Storage =
     let internal createEventMetadata (context: HttpContext) correlationId =
         let metadata = { createMetadata context with CorrelationId = correlationId }
         metadata.Properties[ "Path" ] <- $"{context.Request.Path}"
+        let ids = getGraceIds context
+
+        if ids.HasBranch then
+            metadata.Properties[ nameof BranchId ] <- string ids.BranchId
+
         metadata
 
     /// Represents upload session request context used by Grace Server APIs and background services.
@@ -296,24 +301,33 @@ module Storage =
         else
             Ok()
 
-    /// Validates validate upload session scope inputs before server processing continues.
-    let private validateUploadSessionScope requestContext (parameters: UploadSessionStorageParameters) correlationId requireExistingSession =
+    /// The upload middleware has validated any supplied BranchId against the Repository.
+    let private uploadBranch (parameters: UploadParameters) =
+        if String.IsNullOrEmpty parameters.BranchId then
+            None
+        else
+            Some(Guid.Parse parameters.BranchId)
+
+    /// Bind all subsequent operations to the Branch and RelativePath recorded at Start.
+    let private validateUploadSessionScope requestContext (parameters: UploadSessionStorageParameters) correlationId =
         task {
             let! sessionForScope = loadSessionForScope requestContext.UploadSessionActor correlationId
 
             match validateUploadSessionRepositoryId requestContext.RequestRepositoryId sessionForScope correlationId with
             | Error error -> return Error error
             | Ok () when
-                requireExistingSession
-                && (sessionForScope.UploadSessionId = UploadSessionId.Empty
-                    || sessionForScope.LifecycleState = UploadSessionLifecycleState.NotStarted)
+                (sessionForScope.UploadSessionId = UploadSessionId.Empty
+                 || sessionForScope.LifecycleState = UploadSessionLifecycleState.NotStarted)
                 ->
                 return Error(GraceError.Create "UploadSession must be started before this operation." correlationId)
             | Ok () when
-                sessionForScope.UploadSessionId
-                <> UploadSessionId.Empty
-                && sessionForScope.AuthorizedScope
-                   <> parameters.AuthorizedScope
+                sessionForScope.BranchId
+                <> uploadBranch parameters
+                ->
+                return Error(GraceError.Create "UploadSession BranchId must match the original request." correlationId)
+            | Ok () when
+                sessionForScope.AuthorizedScope
+                <> parameters.AuthorizedScope
                 ->
                 return
                     Error(
@@ -433,7 +447,7 @@ module Storage =
 
                     match command with
                     | UploadSessionCommand.Start _ -> return Ok requestContext
-                    | _ -> return! validateUploadSessionScope requestContext parameters correlationId false
+                    | _ -> return! validateUploadSessionScope requestContext parameters correlationId
                 }
 
             match scopeValidation with
@@ -1215,8 +1229,10 @@ module Storage =
                     match validateUploadSessionRepositoryId repositoryId session correlationId with
                     | Error error -> return Error error
                     | Ok () ->
-                        if session.AuthorizedScope
-                           <> parameters.AuthorizedScope then
+                        if session.BranchId <> uploadBranch parameters then
+                            return Error(GraceError.Create "UploadSession BranchId must match the original request." correlationId)
+                        elif session.AuthorizedScope
+                             <> parameters.AuthorizedScope then
                             return
                                 Error(
                                     GraceError.Create
@@ -1640,6 +1656,7 @@ module Storage =
                                                     FileContentHash = parameters.FileContentHash
                                                     ExpectedSize = parameters.ExpectedSize
                                                     ChunkingSuiteId = parameters.ChunkingSuiteId
+                                                    BranchId = uploadBranch parameters
                                                     SamplingPolicySnapshot = parameters.SamplingPolicySnapshot
                                                     OperationId = parameters.OperationId
                                                     LibraryPreparation = None
@@ -1691,7 +1708,7 @@ module Storage =
                             )
                     else
                         let! requestContext = createUploadSessionRequestContext context parameters correlationId
-                        let! scopeValidation = validateUploadSessionScope requestContext parameters correlationId true
+                        let! scopeValidation = validateUploadSessionScope requestContext parameters correlationId
 
                         match scopeValidation with
                         | Error error -> return! context |> result400BadRequest error
@@ -1756,7 +1773,7 @@ module Storage =
                             )
                     else
                         let! requestContext = createUploadSessionRequestContext context parameters correlationId
-                        let! scopeValidation = validateUploadSessionScope requestContext parameters correlationId true
+                        let! scopeValidation = validateUploadSessionScope requestContext parameters correlationId
 
                         match scopeValidation with
                         | Error error -> return! context |> result400BadRequest error
@@ -1877,7 +1894,7 @@ module Storage =
                     | Ok normalizedContentBlockAddress ->
                         parameters.ContentBlockAddress <- normalizedContentBlockAddress
                         let! requestContext = createUploadSessionRequestContext context parameters correlationId
-                        let! scopeValidation = validateUploadSessionScope requestContext parameters correlationId true
+                        let! scopeValidation = validateUploadSessionScope requestContext parameters correlationId
 
                         match scopeValidation with
                         | Error error -> return! context |> result400BadRequest error
@@ -1980,7 +1997,7 @@ module Storage =
                 try
                     let! parameters = context.BindJsonAsync<FinalizeManifestUploadParameters>()
                     let! requestContext = createUploadSessionRequestContext context parameters correlationId
-                    let! scopeValidation = validateUploadSessionScope requestContext parameters correlationId true
+                    let! scopeValidation = validateUploadSessionScope requestContext parameters correlationId
 
                     match scopeValidation with
                     | Error error -> return! context |> result400BadRequest error

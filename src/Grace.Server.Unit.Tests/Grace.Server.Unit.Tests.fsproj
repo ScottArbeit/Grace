@@ -33,7 +33,6 @@
     <Compile Include="General.Server.Unit.Tests.fs" />
     <Compile Include="Slop.Server.Unit.Tests.fs" />
     <Compile Include="MetricsAuthorization.Unit.Tests.fs" />
-    <Compile Include="StorageAuthorizationResources.Unit.Tests.fs" />
     <Compile Include="ValidateIds.Decisions.Tests.fs" />
     <Compile Include="Storage.Server.Tests.fs" />
     <Compile Include="AnnotationMaterialization.Server.Tests.fs" />
@@ -66,6 +65,7 @@
     <Compile Include="MissingDirectoryVersionChecks.Tests.fs" />
     <Compile Include="ContentBlockMetadata.Actor.Tests.fs" />
     <Compile Include="RepositoryContentCounter.Actor.Tests.fs" />
+    <Compile Include="StorageAuthorizationResources.Unit.Tests.fs" />
     <Compile Include="ContentBlockMetadata.Persistence.Actor.Tests.fs" />
     <Compile Include="UploadSession.Restart.Actor.Tests.fs" />
     <Compile Include="DedupeIndexMeasurement.fs" />
