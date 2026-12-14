@@ -115,28 +115,13 @@ module ActorProxy =
             else
                 $"{directoryVersionId2Text}{directoryVersionId1Text}"
 
-        /// Builds a typed actor proxy from the identifiers encoded in a primary key.
-        let CreateActorProxyForPrimaryKey (primaryKey: string) (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryId: RepositoryId) correlationId =
-            let grain = orleansClient.CreateActorProxyWithCorrelationId<IDiffActor>(primaryKey, correlationId)
-            let orleansContext = Dictionary<string, obj>()
-            orleansContext.Add(Constants.ActorNameProperty, ActorName.Diff)
-            orleansContext.Add(nameof OwnerId, ownerId)
-            orleansContext.Add(nameof OrganizationId, organizationId)
-            orleansContext.Add(nameof RepositoryId, repositoryId)
-            memoryCache.CreateOrleansContextEntry(grain.GetGrainId(), orleansContext)
-            grain
+        /// Reminder delivery uses the stored key. Diff requests pass the Repository directly to the grain.
+        let CreateActorProxyForPrimaryKey (primaryKey: string) correlationId =
+            orleansClient.CreateActorProxyWithCorrelationId<IDiffActor>(primaryKey, correlationId)
 
-        /// Creates an ActorProxy for a Diff actor, and adds the correlationId to the server's MemoryCache so
-        ///   it's available in the OnActivateAsync() method.
-        let CreateActorProxy
-            (directoryVersionId1: DirectoryVersionId)
-            (directoryVersionId2: DirectoryVersionId)
-            (ownerId: OwnerId)
-            (organizationId: OrganizationId)
-            (repositoryId: RepositoryId)
-            correlationId
-            =
-            CreateActorProxyForPrimaryKey (GetPrimaryKey directoryVersionId1 directoryVersionId2) ownerId organizationId repositoryId correlationId
+        /// Both orders of the same directory pair share a Diff.
+        let CreateActorProxy directoryVersionId1 directoryVersionId2 correlationId =
+            CreateActorProxyForPrimaryKey (GetPrimaryKey directoryVersionId1 directoryVersionId2) correlationId
 
     /// Groups Orleans actor helpers for directory version keys, proxies, state, or workflow transitions.
     module DirectoryVersion =

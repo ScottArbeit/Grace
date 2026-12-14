@@ -577,8 +577,7 @@ type SaveDirectoryVersionsValidationMessage() =
         }
 
 
-/// #1243: `POST /diff/populate` answers only for DirectoryVersions, and cached Diff state, that belong to the Repository
-/// the request was authorized for. These cover the matching-Repository side of each check.
+/// DirectoryVersion membership validation for POST /diff/populate.
 [<Parallelizable(ParallelScope.All)>]
 type DiffPopulateRepositoryBinding() =
 
@@ -588,22 +587,6 @@ type DiffPopulateRepositoryBinding() =
         directoryVersion.DirectoryVersionId <- directoryVersionId
         directoryVersion.RepositoryId <- repositoryId
         { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = directoryVersion }
-
-    /// Builds a Compute result like the Diff actor's, recording the given Repository.
-    let computeResultFor (repositoryId: Grace.Types.Common.RepositoryId) : Grace.Types.Common.GraceResult<string> =
-        let returnValue = Grace.Types.Common.GraceReturnValue.Create "DiffActor.Compute: already populated." (generateCorrelationId ())
-        returnValue.Properties.Add("RepositoryId", $"{repositoryId}")
-        Ok returnValue
-
-    /// Builds a Compute error like the Diff actor's, carrying the given recorded RepositoryId text.
-    let computeErrorWith (recordedRepositoryId: string) : Grace.Types.Common.GraceResult<string> =
-        let defaults = Grace.Types.Diff.DiffDto.Default
-        let graceError = Grace.Types.Common.GraceError.Create "Exception while creating diff." (generateCorrelationId ())
-        graceError.Properties.Add("OwnerId", $"{defaults.OwnerId}")
-        graceError.Properties.Add("OrganizationId", $"{defaults.OrganizationId}")
-        graceError.Properties.Add("RepositoryId", recordedRepositoryId)
-        graceError.Properties.Add("HasDifferences", $"{defaults.HasDifferences}")
-        Error graceError
 
     /// Verifies that a DirectoryVersion recorded under the authorized Repository is accepted.
     [<Test>]
@@ -618,34 +601,6 @@ type DiffPopulateRepositoryBinding() =
                 (directoryVersionDtoIn repositoryId directoryVersionId)
 
         Assert.That(accepted, Is.True)
-
-    /// Verifies that Diff state recorded for the authorized Repository is answered, not treated as another Repository's.
-    [<Test>]
-    member _.``diff state recorded for the authorized repository is answered``() =
-        let repositoryId = Guid.NewGuid()
-
-        Assert.That(Grace.Server.Diff.isComputedForAnotherRepository repositoryId (computeResultFor repositoryId), Is.False)
-
-
-    /// Verifies that a Compute error recorded for the authorized Repository passes through unchanged.
-    [<Test>]
-    member _.``compute error recorded for the authorized repository passes through``() =
-        let repositoryId = Guid.NewGuid()
-
-        Assert.That(Grace.Server.Diff.isComputedForAnotherRepository repositoryId (computeErrorWith $"{repositoryId}"), Is.False)
-
-    /// Verifies that a Compute error whose recorded Diff metadata is all at its defaults passes through unchanged.
-    [<Test>]
-    member _.``compute error with only default diff metadata passes through``() =
-        let repositoryId = Guid.NewGuid()
-
-        Assert.That(Grace.Server.Diff.isComputedForAnotherRepository repositoryId (computeErrorWith $"{Grace.Types.Common.RepositoryId.Empty}"), Is.False)
-
-        let missing: Grace.Types.Common.GraceResult<string> =
-            Error(Grace.Types.Common.GraceError.Create "Exception while creating diff." (generateCorrelationId ()))
-
-        Assert.That(Grace.Server.Diff.isComputedForAnotherRepository repositoryId missing, Is.False)
-
 
 namespace Grace.Server.Tests
 
@@ -698,26 +653,20 @@ type DiffPopulateComposition() =
             | name -> failwith $"Unexpected DirectoryVersion call {name}.")
 
     /// A Diff grain stub whose Compute answers with the given result for this call's correlation id.
-    let diff (compute: CorrelationId -> GraceResult<string>) (calls: List<string>) =
+    let diff (compute: CorrelationId -> Result<string, GraceError> option) (calls: List<string>) =
         ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDiffActor> (fun methodInfo arguments ->
             calls.Add $"Diff.{methodInfo.Name}"
 
             match methodInfo.Name with
-            | "Compute" -> box (Task.FromResult(compute (unbox<string> arguments[0])))
+            | "Compute" -> box (Task.FromResult(compute (unbox<string> arguments[1])))
             | name -> failwith $"Unexpected Diff call {name}.")
 
     /// The Diff grain's Compute result when it populated the diff for the authorized Repository.
-    let populatedForAuthorizedRepository (callCorrelationId: CorrelationId) : GraceResult<string> =
-        let returnValue = GraceReturnValue.Create "DiffActor.Compute: populated." callCorrelationId
-        returnValue.Properties.Add("OwnerId", $"{ownerId}")
-        returnValue.Properties.Add("OrganizationId", $"{organizationId}")
-        returnValue.Properties.Add("RepositoryId", $"{repositoryId}")
-        returnValue.Properties.Add("HasDifferences", "True")
-        Ok returnValue
+    let populatedForAuthorizedRepository (_: CorrelationId) : Result<string, GraceError> option = Some(Ok "DiffActor.Compute: populated.")
 
     /// Runs POST /diff/populate through the real handler for two DirectoryVersions of the authorized Repository, with
     /// the Diff grain answering Compute as given. Returns the status code, the response body, and the grain calls made.
-    let runPopulate (compute: CorrelationId -> GraceResult<string>) =
+    let runPopulate (compute: CorrelationId -> Result<string, GraceError> option) =
         task {
             let calls = List<string>()
             let turns = SimulatedGrainTurns("diff-populate", TimeSpan.FromSeconds 30.0)
@@ -845,10 +794,7 @@ type DiffPopulateComposition() =
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.PopulateWhoseComputeFailsAnswersServerError() =
         task {
-            let failed (callCorrelationId: CorrelationId) : GraceResult<string> =
-                let graceError = GraceError.Create "Exception while creating diff." callCorrelationId
-                graceError.Properties.Add("RepositoryId", $"{repositoryId}")
-                Error graceError
+            let failed callCorrelationId = Some(Error(GraceError.Create "Exception while creating diff." callCorrelationId))
 
             let! statusCode, body, _ = runPopulate failed
 
@@ -861,3 +807,107 @@ type DiffPopulateComposition() =
                     Assert.That(graceError.Error, Is.EqualTo("Exception while creating diff."), body))
             )
         }
+
+    /// The actor can refuse stale cache state even when both request directories validate.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RefusedDiffAnswersMissingDirectory() =
+        task {
+            let! statusCode, body, _ = runPopulate (fun _ -> None)
+            Assert.That(statusCode, Is.EqualTo(StatusCodes.Status400BadRequest), body)
+        }
+
+/// Exercises the real Diff actor with stored state and directory reads under test control.
+[<NonParallelizable>]
+type DiffOwnershipTests() =
+    let first = Guid.NewGuid()
+    let second = Guid.NewGuid()
+    let repositoryId = Guid.NewGuid()
+    let other = Guid.NewGuid()
+    let correlationId = "diff-ownership"
+
+    /// Run the actor without Blob storage or reminder delivery.
+    let run cached foreignId (expectWrite: bool) verify =
+        let document = StoredGrainDocument<Grace.Types.Diff.DiffDto>(box, unbox, (fun () -> Grace.Types.Diff.DiffDto.Default))
+
+        document.Document <-
+            cached
+            |> Option.map (fun id -> box { Grace.Types.Diff.DiffDto.Default with RepositoryId = id; DirectoryVersionId1 = first; DirectoryVersionId2 = second })
+
+        let mutable attemptedWrite = false
+
+        document.BeforeCommit <-
+            fun _ ->
+                attemptedWrite <- true
+                failwith "Simulated Diff write failure"
+
+        let turns = SimulatedGrainTurns("diff-input", TimeSpan.FromSeconds 30.)
+
+        let factory =
+            ActorTestHarness.grainFactory (fun grainInterface key ->
+                if grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryActor> then
+                    ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryActor> (fun _ _ ->
+                        box (Task.FromResult { Grace.Types.Repository.RepositoryDto.Default with RepositoryId = repositoryId }))
+                    |> box
+                elif grainInterface = typeof<Grace.Actors.Interfaces.IDirectoryVersionActor> then
+                    let id = unbox<Guid> key
+                    let root = DirectoryVersion()
+                    root.DirectoryVersionId <- id
+                    root.RepositoryId <- if id = foreignId then other else repositoryId
+                    root.RelativePath <- RelativePath "/"
+                    let dto = { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = root }
+
+                    let target =
+                        ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDirectoryVersionActor> (fun methodInfo _ ->
+                            match methodInfo.Name with
+                            | "GetRecursiveDirectoryVersions" -> box (Task.FromResult [| dto |])
+                            | name -> failwith $"Unexpected directory call {name}")
+
+                    box (ActorTestHarness.turnGated<IGatedDirectoryVersionActor> turns (GrainId.Create("directoryversion", string id)) target)
+                else
+                    failwith $"Unexpected grain {grainInterface.Name}")
+
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                let grain = Grace.Actors.Diff.DiffActor(document.Activate())
+                let key = Grace.Actors.Extensions.ActorProxy.Diff.GetPrimaryKey first second
+                let grainId = GrainId.Create("diff", key)
+                ActorTestHarness.attachGrain grain grainId factory ignore
+                do! grain.OnActivateAsync System.Threading.CancellationToken.None
+                do! verify (grain :> Grace.Actors.Interfaces.IDiffActor)
+                Assert.That(attemptedWrite, Is.EqualTo(expectWrite))
+            }
+            :> Task)
+
+    /// Either foreign root must stop the comparison before persistence.
+    [<TestCase(true); TestCase(false); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RejectForeignRoot(foreignFirst: bool) =
+        run None (if foreignFirst then first else second) false (fun actor ->
+            task {
+                let! result = actor.Compute repositoryId correlationId
+                Assert.That(result.IsNone, Is.True)
+            })
+
+    /// Matching inputs reach storage, where the simulated write failure must be reported.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.MatchingRootsReachStorage() =
+        run None Guid.Empty true (fun actor ->
+            task {
+                let! result = actor.Compute repositoryId correlationId
+                Assert.That(result |> Option.exists Result.isError, Is.True)
+            })
+
+    /// A stored Diff may only be reused by its Repository, whether read or populated.
+    [<TestCase(true); TestCase(false); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ReuseOnlyMatchingDiff(matches: bool) =
+        run (Some(if matches then repositoryId else other)) Guid.Empty false (fun actor ->
+            task {
+                let! result = actor.Compute repositoryId correlationId
+                let! read = actor.GetDiff repositoryId correlationId
+                Assert.That(result |> Option.exists Result.isOk, Is.EqualTo(matches))
+
+                Assert.That(
+                    read
+                    |> Option.exists (Result.exists (fun dto -> dto.DirectoryVersionId1 = first)),
+                    Is.EqualTo(matches)
+                )
+            })

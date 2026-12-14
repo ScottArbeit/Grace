@@ -169,11 +169,11 @@ module Interfaces =
     type IDiffActor =
         inherit IGraceReminderWithStringKey
 
-        /// Populates the contents of the diff without returning the results.
-        abstract member Compute: correlationId: CorrelationId -> Task<GraceResult<string>>
+        /// Populate only for the Repository owning both inputs. None means the pair is unavailable in this Repository.
+        abstract member Compute: repositoryId: RepositoryId -> correlationId: CorrelationId -> Task<Result<string, GraceError> option>
 
-        /// Gets the results of the diff. If the diff has not already been computed, it will be computed.
-        abstract member GetDiff: correlationId: CorrelationId -> Task<DiffDto>
+        /// Return the same refusal or failure as Compute, or the Repository's Diff.
+        abstract member GetDiff: repositoryId: RepositoryId -> correlationId: CorrelationId -> Task<Result<DiffDto, GraceError> option>
 
     /// Defines the operations for the DirectoryAppearance actor.
     [<Interface>]

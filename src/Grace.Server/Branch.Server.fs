@@ -2958,17 +2958,12 @@ module Branch =
                                     (fun i ct ->
                                         ValueTask(
                                             task {
-                                                let diffActorProxy =
-                                                    Diff.CreateActorProxy
-                                                        sortedRefs[i].DirectoryId
-                                                        sortedRefs[i + 1].DirectoryId
-                                                        branchDto.OwnerId
-                                                        branchDto.OrganizationId
-                                                        branchDto.RepositoryId
-                                                        correlationId
+                                                let diffActorProxy = Diff.CreateActorProxy sortedRefs[i].DirectoryId sortedRefs[i + 1].DirectoryId correlationId
 
-                                                let! diffDto = diffActorProxy.GetDiff correlationId
-                                                diffDtos.Add(diffDto)
+                                                match! diffActorProxy.GetDiff branchDto.RepositoryId correlationId with
+                                                | Some (Ok diffDto) -> diffDtos.Add(diffDto)
+                                                | Some (Error error) -> failwith error.Error
+                                                | None -> failwith "Directory version unavailable in this Repository."
                                             }
                                         ))
                                 )
