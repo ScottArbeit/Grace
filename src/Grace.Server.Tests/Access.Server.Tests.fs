@@ -1224,6 +1224,87 @@ type EndpointAuthorizationTests() =
             return! client.PostAsync("/authorize/grant-role", createJsonContent parameters)
         }
 
+    /// Count the persisted Branch events returned by IBranchActor.GetEvents as the setup user.
+    let branchEventCountAsync repositoryId branchId =
+        task {
+            let parameters = BranchServerTestHelpers.getBranchParameters repositoryId branchId
+            use! response = Client.PostAsync("/branch/getEvents", createJsonContent parameters)
+            response.EnsureSuccessStatusCode() |> ignore
+            let! events = deserializeContent<GraceReturnValue<string array>> response
+            Assert.That(events.ReturnValue, Is.Not.Empty)
+            return events.ReturnValue.Length
+        }
+
+    /// Send the same command with distinct identities and correlation IDs. Every refusal must preserve the Branch event count.
+    let checkBranchCommandAsync (route: string) (parameters: Parameters.Branch.BranchParameters) allowedRole rebasePath =
+        task {
+            let repositoryId = parameters.RepositoryId
+            let branchId = parameters.BranchId
+            let! before = branchEventCountAsync repositoryId branchId
+
+            let roles =
+                if rebasePath |> Option.isSome then
+                    [
+                        "NoGrant"
+                        "BranchReader"
+                        allowedRole
+                    ]
+                else
+                    [
+                        "NoGrant"
+                        "BranchReader"
+                        "BranchWriter"
+                        allowedRole
+                    ]
+
+            for role in roles do
+                let user = string (Guid.NewGuid())
+                use caller = createClientWithUserId user
+
+                if role <> "NoGrant" then
+                    use! grant = grantRoleAsync Client "branch" ownerId organizationId repositoryId branchId user role
+                    grant.EnsureSuccessStatusCode() |> ignore
+
+                // Rebase also checks RepositoryRead and the paths changed by its Reference.
+                match rebasePath with
+                | Some path when role = allowedRole ->
+                    use! reader = grantRoleAsync Client "repo" ownerId organizationId repositoryId "" user "RepositoryReader"
+                    reader.EnsureSuccessStatusCode() |> ignore
+                    caller.DefaultRequestHeaders.Add("x-grace-claims", user)
+
+                    let rule =
+                        Parameters.Access.UpsertPathPermissionParameters(
+                            OwnerId = ownerId,
+                            OrganizationId = organizationId,
+                            RepositoryId = repositoryId,
+                            Path = path,
+                            CorrelationId = generateCorrelationId ()
+                        )
+
+                    rule.ClaimPermissions.Add(Parameters.Access.ClaimPermissionParameters(Claim = user, DirectoryPermission = "Modify"))
+                    use! granted = Client.PostAsync("/authorize/upsert-path-permission", createJsonContent rule)
+                    granted.EnsureSuccessStatusCode() |> ignore
+                | _ -> ()
+
+                // Each Branch role grants BranchRead. Verify visibility with the same caller before issuing the command.
+                let hidden = role = "NoGrant"
+                let get = BranchServerTestHelpers.getBranchParameters repositoryId branchId
+                use! read = caller.PostAsync("/branch/get", createJsonContent get)
+                let expectedRead = if hidden then HttpStatusCode.NotFound else HttpStatusCode.OK
+                Assert.That(read.StatusCode, Is.EqualTo expectedRead, $"/branch/get as {role} before {route}")
+
+                parameters.CorrelationId <- generateCorrelationId ()
+                use! response = caller.PostAsync(route, createJsonContent (box parameters))
+
+                if role = allowedRole then
+                    Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, $"{route} as {role}")
+                else
+                    let! after = branchEventCountAsync repositoryId branchId
+                    Assert.That(after, Is.EqualTo before, $"{route} as {role} returned {response.StatusCode} and changed the Branch event count")
+                    let expectedDenial = if hidden then HttpStatusCode.NotFound else HttpStatusCode.Forbidden
+                    Assert.That(response.StatusCode, Is.EqualTo expectedDenial, $"{route} as {role}")
+        }
+
     /// Gets default branch from the running test server.
     let getDefaultBranchAsync (repositoryId: string) =
         task {
@@ -1823,6 +1904,115 @@ type EndpointAuthorizationTests() =
             let! allowedResponse = writerClient.PostAsync("/work/create", createJsonContent (createWorkItemParameters repositoryId))
 
             Assert.That(allowedResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK))
+        }
+
+    /// Only BranchAdmin may delete a Branch, change its parent or configure its settings.
+    [<TestCase("/branch/delete")>]
+    [<TestCase("/branch/enableAssign")>]
+    [<TestCase("/branch/enableAutoRebase")>]
+    [<TestCase("/branch/enableCheckpoint")>]
+    [<TestCase("/branch/enableExternal")>]
+    [<TestCase("/branch/enablePromotion")>]
+    [<TestCase("/branch/enableSave")>]
+    [<TestCase("/branch/enableTag")>]
+    [<TestCase("/branch/setPromotionMode")>]
+    [<TestCase("/branch/updateParentBranch")>]
+    [<NonParallelizable>]
+    member _.BranchAdministrationRequiresBranchAdmin(route: string) =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! parent = getDefaultBranchAsync repositoryId
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parent $"Admin{Guid.NewGuid():N}"
+
+            let! parameters =
+                task {
+                    match route with
+                    | "/branch/delete" ->
+                        return
+                            Parameters.Branch.DeleteBranchParameters(Force = true, DeleteReason = "Branch permission test")
+                            :> Parameters.Branch.BranchParameters
+                    | "/branch/setPromotionMode" ->
+                        return
+                            Parameters.Branch.SetPromotionModeParameters(PromotionMode = nameof BranchPromotionMode.GroupOnly)
+                            :> Parameters.Branch.BranchParameters
+                    | "/branch/updateParentBranch" ->
+                        let! next = BranchServerTestHelpers.createBranchAsync repositoryId parent $"Parent{Guid.NewGuid():N}"
+                        do! BranchServerTestHelpers.enablePromotionAsync repositoryId next
+                        return Parameters.Branch.UpdateParentBranchParameters(NewParentBranchId = string next.BranchId) :> Parameters.Branch.BranchParameters
+                    | _ ->
+                        let enabled =
+                            match route with
+                            | "/branch/enableAssign" -> branch.AssignEnabled
+                            | "/branch/enableAutoRebase" -> branch.AutoRebaseEnabled
+                            | "/branch/enableCheckpoint" -> branch.CheckpointEnabled
+                            | "/branch/enableExternal" -> branch.ExternalEnabled
+                            | "/branch/enablePromotion" -> branch.PromotionEnabled
+                            | "/branch/enableSave" -> branch.SaveEnabled
+                            | "/branch/enableTag" -> branch.TagEnabled
+                            | _ -> invalidArg (nameof route) route
+
+                        return Parameters.Branch.EnableFeatureParameters(Enabled = not enabled) :> Parameters.Branch.BranchParameters
+                }
+
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organizationId
+            parameters.RepositoryId <- repositoryId
+            parameters.BranchId <- string branch.BranchId
+            do! checkBranchCommandAsync route parameters "BranchAdmin" None
+        }
+
+    /// Both BranchWriter and BranchAdmin can rebase when the Reference path is writable.
+    [<TestCase("BranchWriter")>]
+    [<TestCase("BranchAdmin")>]
+    [<NonParallelizable>]
+    member _.BranchRebaseRequiresBranchWrite(role: string) =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! main = getDefaultBranchAsync repositoryId
+            let! parent = BranchServerTestHelpers.createBranchAsync repositoryId main $"Parent{Guid.NewGuid():N}"
+            let path = $"rebase-{Guid.NewGuid():N}"
+            let payload = Text.Encoding.UTF8.GetBytes("synthetic rebase")
+
+            let file =
+                FileVersion.CreateWithHashes
+                    $"{path}/note.txt"
+                    (BranchServerTestHelpers.sha256Hex payload)
+                    (BranchServerTestHelpers.blake3Hex payload)
+                    String.Empty
+                    false
+                    (int64 payload.Length)
+
+            // Rebase validates immediate children even when both References use the same root DirectoryVersion.
+            let nested = BranchServerTestHelpers.createDirectoryVersionWithFile repositoryId path file
+            let root = BranchServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId Constants.RootDirectoryPath [ nested ]
+            do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId payload file
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ nested; root ]
+            use! save = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId parent root.DirectoryVersionId root.Sha256Hash
+            save.EnsureSuccessStatusCode() |> ignore
+            let! saved = BranchServerTestHelpers.getBranchAsync repositoryId (string parent.BranchId)
+            let! promoted = BranchServerTestHelpers.promoteLatestSaveAsync repositoryId saved
+            let! child = BranchServerTestHelpers.createBranchAsync repositoryId promoted $"Child{Guid.NewGuid():N}"
+
+            let parameters =
+                Parameters.Branch.RebaseParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    BranchId = string child.BranchId,
+                    ReferenceId = Guid.NewGuid(),
+                    BasedOn = promoted.LatestPromotion.ReferenceId
+                )
+
+            do! checkBranchCommandAsync "/branch/rebase" parameters role (Some path)
+            let! references = BranchServerTestHelpers.getBranchReferencesAsync repositoryId parameters.BranchId
+
+            Assert.That(
+                references
+                |> Array.exists (fun reference ->
+                    reference.ReferenceId = parameters.ReferenceId
+                    && reference.ReferenceType = ReferenceType.Rebase),
+                Is.True
+            )
         }
 
     /// Save through the public CLI with only the assigned Branch and path grants, read the Branch history as that principal,

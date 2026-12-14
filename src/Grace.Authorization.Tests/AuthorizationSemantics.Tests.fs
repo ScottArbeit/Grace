@@ -189,6 +189,13 @@ type AuthorizationSemanticsTests() =
 
         Assert.That(repositoryAdmin.AllowedOperations.Contains BranchAdmin, Is.True)
 
+    /// Verifies that every role granting BranchAdmin also grants BranchWrite, so one BranchWrite check admits branch admins.
+    [<Test>]
+    member _.EveryRoleWithBranchAdminAlsoGrantsBranchWrite() =
+        for role in roleCatalog do
+            if role.AllowedOperations.Contains BranchAdmin then
+                Assert.That(role.AllowedOperations.Contains BranchWrite, Is.True, $"Role '{role.RoleId}' grants BranchAdmin without BranchWrite.")
+
     /// Verifies Library roles are repository-scoped and repository write alone does not imply Library write.
     [<Test>]
     member _.LibraryContentRolesHaveIndependentReadAndWriteAuthority() =
