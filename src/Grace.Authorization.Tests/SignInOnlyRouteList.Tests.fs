@@ -170,16 +170,6 @@ type SignInOnlyRouteListTests() =
                               "setPromotionMode"
                               "updateParentBranch"
                           ]
-                      // #1243: four diff routes and the batch reference lookup.
-                      gaps
-                          "/diff"
-                          [
-                              "getDiff"
-                              "getDiffBySha256Hash"
-                              "getDiffByBlake3Hash"
-                              "populate"
-                          ]
-                      gaps "/repository" [ "getReferencesByReferenceId" ]
                       // #1253's table of routes not yet filed.
                       gaps
                           "/repository"
