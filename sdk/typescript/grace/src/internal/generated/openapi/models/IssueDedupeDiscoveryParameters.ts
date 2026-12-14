@@ -76,6 +76,12 @@ export interface IssueDedupeDiscoveryParameters {
      */
     RepositoryName?: string;
     /**
+     * Required when relying on BranchWriter. Omit for Repository-wide uploads. Use the same BranchId throughout an UploadSession.
+     * @type {string}
+     * @memberof IssueDedupeDiscoveryParameters
+     */
+    BranchId?: string;
+    /**
      *
      * @type {string}
      * @memberof IssueDedupeDiscoveryParameters
@@ -144,6 +150,7 @@ export function IssueDedupeDiscoveryParametersFromJSONTyped(json: any, ignoreDis
         'OrganizationName': json['OrganizationName'] == null ? undefined : json['OrganizationName'],
         'RepositoryId': json['RepositoryId'] == null ? undefined : json['RepositoryId'],
         'RepositoryName': json['RepositoryName'] == null ? undefined : json['RepositoryName'],
+        'BranchId': json['BranchId'] == null ? undefined : json['BranchId'],
         'UploadSessionId': json['UploadSessionId'] == null ? undefined : json['UploadSessionId'],
         'AuthorizedScope': json['AuthorizedScope'] == null ? undefined : json['AuthorizedScope'],
         'OperationId': json['OperationId'] == null ? undefined : json['OperationId'],
@@ -173,6 +180,7 @@ export function IssueDedupeDiscoveryParametersToJSONTyped(value?: IssueDedupeDis
         'OrganizationName': value['OrganizationName'],
         'RepositoryId': value['RepositoryId'],
         'RepositoryName': value['RepositoryName'],
+        'BranchId': value['BranchId'],
         'UploadSessionId': value['UploadSessionId'],
         'AuthorizedScope': value['AuthorizedScope'],
         'OperationId': value['OperationId'],

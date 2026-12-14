@@ -2219,6 +2219,7 @@ module Services =
         copy.OwnerName <- source.OwnerName
         copy.OrganizationId <- source.OrganizationId
         copy.OrganizationName <- source.OrganizationName
+        copy.BranchId <- source.BranchId
         copy.RepositoryId <- source.RepositoryId
         copy.RepositoryName <- source.RepositoryName
         copy.CorrelationId <- source.CorrelationId
@@ -2241,6 +2242,7 @@ module Services =
                 OrganizationName = parameters.OrganizationName
                 RepositoryId = storageIdOrCurrent parameters.RepositoryId current.RepositoryId RepositoryId.Parse
                 RepositoryName = parameters.RepositoryName
+                BranchId = parameters.BranchId
                 AuthorizedScope = fileVersion.RelativePath
                 FileVersion = fileVersion
                 LocalFilePath = getLocalObjectCachePathForFileVersion fileVersion
@@ -5190,6 +5192,7 @@ module Services =
 
             let parameters =
                 GetUploadMetadataForFilesParameters(
+                    BranchId = string current.BranchId,
                     OwnerId = $"{current.OwnerId}",
                     OwnerName = current.OwnerName,
                     OrganizationId = $"{current.OrganizationId}",

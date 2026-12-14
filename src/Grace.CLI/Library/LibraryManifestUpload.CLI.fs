@@ -209,6 +209,7 @@ module internal LibraryManifestUpload =
                 OrganizationName = configuration.OrganizationName
                 RepositoryId = configuration.RepositoryId
                 RepositoryName = configuration.RepositoryName
+                BranchId = String.Empty
                 AuthorizedScope = RelativePath prepared.AuthorizedScope
                 FileVersion = fileVersion
                 LocalFilePath = stagedPath

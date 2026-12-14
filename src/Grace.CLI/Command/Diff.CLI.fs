@@ -362,6 +362,7 @@ module Diff =
 
                                         let getUploadMetadataForFilesParameters =
                                             GetUploadMetadataForFilesParameters(
+                                                BranchId = graceIds.BranchIdString,
                                                 OwnerId = graceIds.OwnerIdString,
                                                 OwnerName = graceIds.OwnerName,
                                                 OrganizationId = graceIds.OrganizationIdString,
@@ -689,6 +690,7 @@ module Diff =
 
                                             let getUploadMetadataForFilesParameters =
                                                 GetUploadMetadataForFilesParameters(
+                                                    BranchId = graceIds.BranchIdString,
                                                     OwnerId = graceIds.OwnerIdString,
                                                     OwnerName = graceIds.OwnerName,
                                                     OrganizationId = graceIds.OrganizationIdString,

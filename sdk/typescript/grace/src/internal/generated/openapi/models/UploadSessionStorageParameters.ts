@@ -68,6 +68,12 @@ export interface UploadSessionStorageParameters {
      */
     RepositoryName?: string;
     /**
+     * Required when relying on BranchWriter. Omit for Repository-wide uploads. Use the same BranchId throughout an UploadSession.
+     * @type {string}
+     * @memberof UploadSessionStorageParameters
+     */
+    BranchId?: string;
+    /**
      *
      * @type {string}
      * @memberof UploadSessionStorageParameters
@@ -106,6 +112,7 @@ export function UploadSessionStorageParametersFromJSONTyped(json: any, ignoreDis
         'OrganizationName': json['OrganizationName'] == null ? undefined : json['OrganizationName'],
         'RepositoryId': json['RepositoryId'] == null ? undefined : json['RepositoryId'],
         'RepositoryName': json['RepositoryName'] == null ? undefined : json['RepositoryName'],
+        'BranchId': json['BranchId'] == null ? undefined : json['BranchId'],
         'UploadSessionId': json['UploadSessionId'] == null ? undefined : json['UploadSessionId'],
         'AuthorizedScope': json['AuthorizedScope'] == null ? undefined : json['AuthorizedScope'],
     };
@@ -130,6 +137,7 @@ export function UploadSessionStorageParametersToJSONTyped(value?: UploadSessionS
         'OrganizationName': value['OrganizationName'],
         'RepositoryId': value['RepositoryId'],
         'RepositoryName': value['RepositoryName'],
+        'BranchId': value['BranchId'],
         'UploadSessionId': value['UploadSessionId'],
         'AuthorizedScope': value['AuthorizedScope'],
     };

@@ -133,6 +133,7 @@ type UploadSessionRestartActorTests() =
                 FileContentHash = FileContentHash(ContentAddress.computeBlake3Hex fileBytes)
                 ExpectedSize = int64 fileBytes.Length
                 ChunkingSuiteId = RabinChunking.SuiteName
+                BranchId = None
                 SamplingPolicySnapshot = "sparse-key-v1"
                 OperationId = "start"
                 LibraryPreparation = None
@@ -577,6 +578,35 @@ type UploadSessionRestartActorTests() =
                 )
             })
 
+    /// Rehydrate the Started event and retry its OperationId with a different or omitted Branch.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member this.UploadBranchSurvivesRestart() =
+        let stored = storedEvents ()
+
+        this.WithUploadSession stored false (fun activate ->
+            task {
+                let now = SystemClock.Instance.GetCurrentInstant()
+                let assigned = Guid.NewGuid()
+
+                let command branch =
+                    match start with
+                    | UploadSessionCommand.Start s -> UploadSessionCommand.Start { s with BranchId = branch }
+                    | _ -> failwith "Expected Start"
+
+                let! first = activate ()
+                let! _ = handle first (command (Some assigned)) (metadata "start" now)
+                let! restarted = activate ()
+
+                for branch in [ None; Some(Guid.NewGuid()) ] do
+                    let! retry = restarted.Handle (command branch) (metadata "retry" now)
+                    Assert.That(Result.isError retry, Is.True)
+
+                let! replay = handle restarted (command (Some assigned)) (metadata "retry" now)
+                Assert.That(replay.WasIdempotentReplay, Is.True)
+                Assert.That(replay.Session.BranchId, Is.EqualTo(Some assigned))
+            })
+
     /// A finalize request is not progress until its evidence has been verified. It cannot restart the hour.
     [<Test>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
@@ -965,6 +995,14 @@ type UploadSessionRestartActorTests() =
                         }
 
                     now <- deadline.Minus(Duration.FromSeconds 1L)
+
+                    if scenario = "interrupted" then
+                        parameters.BranchId <- string (Guid.NewGuid())
+                        let! refused = invoke ()
+                        Assert.That(refused, Is.EqualTo 400)
+                        Assert.That(reads, Is.Zero)
+                        Assert.That(puts, Is.Zero)
+                        parameters.BranchId <- String.Empty
 
                     if scenario = "interrupted" then
                         stored.BeforeCommit <- fun _ -> failwith "confirmation not saved"

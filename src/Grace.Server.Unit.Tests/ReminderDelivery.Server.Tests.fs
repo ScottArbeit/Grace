@@ -251,6 +251,7 @@ type ReminderDeliveryFixture() =
                         FileContentHash = FileContentHash(String.replicate 64 "a")
                         ExpectedSize = 1L
                         ChunkingSuiteId = RabinChunking.SuiteName
+                        BranchId = None
                         SamplingPolicySnapshot = "sparse-key-v1"
                         OperationId = "op-start"
                         LibraryPreparation = None

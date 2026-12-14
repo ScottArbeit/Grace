@@ -1,6 +1,11 @@
 namespace Grace.Server.Tests
 
 open Grace.Server.Security
+open Giraffe
+open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.DependencyInjection
+open System.Security.Claims
+open System.Threading.Tasks
 open Grace.Shared
 open Grace.Shared.Parameters
 open Grace.Types.Authorization
@@ -151,3 +156,116 @@ type StorageAuthorizationResourcesTests() =
 
         Assert.That(metadataResources, Is.Empty)
         Assert.That(uploadUriResources, Is.Empty)
+
+    /// Exercise the upload middleware with real role and path evaluation before the URL issuer runs.
+    [<TestCase("assigned", false, "src/a", 200)>]
+    [<TestCase("sibling", false, "src/a", 403)>]
+    [<TestCase("missing", false, "src/a", 403)>]
+    [<TestCase("", false, "src/a", 403)>]
+    [<TestCase("", true, "other/a", 200)>]
+    [<TestCase("assigned", false, "src/private/a", 403)>]
+    [<TestCase("", true, "src/private/a", 403)>]
+    [<TestCase("assigned", false, "other/a", 403)>]
+    [<NonParallelizable; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.UploadScope(selection: string, contributor: bool, path: string, expected: int) =
+        task {
+            let assigned = Guid.NewGuid()
+
+            let branch =
+                match selection with
+                | "assigned" -> string assigned
+                | "" -> ""
+                | _ -> string (Guid.NewGuid())
+
+            let grant scope role =
+                {
+                    Principal = { PrincipalType = PrincipalType.User; PrincipalId = "agent" }
+                    Scope = scope
+                    RoleId = role
+                    Source = "test"
+                    SourceDetail = None
+                    CreatedAt = Utilities.getCurrentInstant ()
+                }
+
+            let grants =
+                [
+                    grant (Scope.Repository(ownerId, organizationId, repositoryId)) (if contributor then "RepositoryContributor" else "RepositoryReader")
+                    grant (Scope.Branch(ownerId, organizationId, repositoryId, assigned)) "BranchWriter"
+                ]
+
+            let rule name permission : PathPermission =
+                {
+                    Path = name
+                    Permissions =
+                        ResizeArray(
+                            [
+                                { Claim = "team"; DirectoryPermission = permission }
+                            ]
+                        )
+                }
+
+            let evaluator =
+                GracePermissionEvaluator(
+                    (fun (scope, _) -> Task.FromResult(grants |> List.filter (fun g -> g.Scope = scope))),
+                    (fun _ ->
+                        Task.FromResult [ rule "src" DirectoryPermission.Modify
+                                          rule "src/private" DirectoryPermission.NoAccess ])
+                )
+
+            use services =
+                ServiceCollection()
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                    .AddSingleton<IGracePermissionEvaluator>(evaluator)
+                    .BuildServiceProvider()
+
+            let ctx = DefaultHttpContext()
+            ctx.RequestServices <- services
+
+            ctx.User <-
+                ClaimsPrincipal(
+                    ClaimsIdentity(
+                        [
+                            Claim(PrincipalMapper.GraceUserIdClaim, "agent")
+                            Claim(PrincipalMapper.GraceClaim, "team")
+                        ],
+                        "test"
+                    )
+                )
+
+            ctx.Items[ Constants.CorrelationId ] <- "upload"
+            ctx.Items[ nameof GraceIds ] <- { GraceIds.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId }
+            ctx.Response.Body <- new IO.MemoryStream()
+            ctx.Request.ContentType <- "application/json"
+            ctx.Request.Body <- new IO.MemoryStream(Text.Json.JsonSerializer.SerializeToUtf8Bytes({| BranchId = branch |}))
+
+            let paths =
+                AuthorizationMiddleware.requiresPermissions Operation.PathWrite (fun _ ->
+                    Task.FromResult [ Resource.Path(ownerId, organizationId, repositoryId, "src/a")
+                                      Resource.Path(ownerId, organizationId, repositoryId, path) ])
+
+            let handler = StorageAuthorizationResources.requireUploadScope (fun _ _ -> Task.FromResult(selection <> "missing")) paths
+            let mutable issued = false
+            let previous = Grace.Server.ApplicationContext.loggerFactory
+
+            try
+                Grace.Server.ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
+
+                let! _ =
+                    handler
+                        (fun c ->
+                            issued <- true
+                            Task.FromResult(Some c))
+                        ctx
+
+                ()
+            finally
+                Grace.Server.ApplicationContext.loggerFactory <- previous
+
+            Assert.That(ctx.Response.StatusCode, Is.EqualTo expected)
+            Assert.That(issued, Is.EqualTo((expected = 200)))
+
+            if issued && branch <> "" then
+                let metadata = Grace.Server.Storage.createEventMetadata ctx "upload"
+                Assert.That(metadata.Properties["BranchId"], Is.EqualTo branch)
+        }
