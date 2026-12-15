@@ -219,7 +219,6 @@ type SignInOnlyRouteListTests() =
                               "getBySha256Hash"
                               "getByBlake3Hash"
                               "getDirectoryVersionsRecursive"
-                              "getZipFile"
                           ]
                       gaps
                           "/promotion-set"

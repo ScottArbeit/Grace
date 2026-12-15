@@ -602,7 +602,7 @@ module DirectoryVersion =
                             $"{parameters.RepositoryId}"
                             parameters.CorrelationId
                             DirectoryVersionError.RepositoryDoesNotExist
-                        DirectoryVersion.directoryIdExists
+                        DirectoryVersion.zipRootExists
                             (Guid.Parse(parameters.DirectoryVersionId))
                             repositoryId
                             parameters.CorrelationId
@@ -610,12 +610,7 @@ module DirectoryVersion =
                     |]
 
                 /// Implements query for the server request pipeline.
-                let query (context: HttpContext) (maxCount: int) (actorProxy: IDirectoryVersionActor) =
-                    task {
-                        let! zipFile = actorProxy.GetZipFileUri(getCorrelationId context)
-                        logToConsole $"In DirectoryVersion.GetZipFile: zipFile: {zipFile}."
-                        return zipFile
-                    }
+                let query (context: HttpContext) (maxCount: int) (actorProxy: IDirectoryVersionActor) = actorProxy.GetZipFileUri(getCorrelationId context)
 
                 let! parameters = context |> parse<GetZipFileParameters>
                 context.Items[ nameof GetZipFileParameters ] <- parameters

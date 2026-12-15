@@ -125,22 +125,6 @@ module Cache =
             return if repository.RepositoryId = repositoryId then Some repository else None
         }
 
-    /// Reads a repository's immutable root DirectoryVersion; `None` for another repository's or a child directory.
-    let private loadRootDirectoryVersion repositoryId directoryVersionId correlationId =
-        task {
-            let directoryProxy = DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId
-            let! directory = directoryProxy.Get correlationId
-
-            if directory.DirectoryVersion.RepositoryId
-               <> repositoryId
-               || directory.DirectoryVersion.RelativePath
-                  <> Constants.RootDirectoryPath
-                  && directory.DirectoryVersion.RelativePath <> "/" then
-                return None
-            else
-                return Some directoryProxy
-        }
-
     /// The answer for a repository or root DirectoryVersion that a permit can't be prepared or redeemed for.
     let private artifactNotFoundMessage = "Repository or immutable root directory version was not found."
 
@@ -150,7 +134,7 @@ module Cache =
             match! loadRepository repositoryId correlationId with
             | None -> return Error artifactNotFoundMessage
             | Some repository ->
-                match! loadRootDirectoryVersion repositoryId directoryVersionId correlationId with
+                match! Validations.DirectoryVersion.loadZipRoot repositoryId directoryVersionId correlationId with
                 | None -> return Error artifactNotFoundMessage
                 | Some directoryProxy -> return Ok(repository, directoryProxy)
         }
@@ -185,7 +169,7 @@ module Cache =
     /// Repository record, then the caller's RepositoryRead, then the root DirectoryVersion. A missing repository and one
     /// the caller can't read get the same not-found answer, and only a caller who can read the repository learns
     /// anything about its DirectoryVersions. A successful preparation makes the same reads as before.
-    let private loadPreparation (context: HttpContext) userId repositoryId directoryVersionId =
+    let private loadPreparation (context: HttpContext) repositoryId directoryVersionId =
         task {
             let correlationId = getCorrelationId context
             let notFound: HttpHandler = fun _ context -> EntityNotFound.respond context
@@ -195,20 +179,9 @@ module Cache =
             | Some repository ->
                 let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
 
-                let principals =
-                    [
-                        { PrincipalType = PrincipalType.User; PrincipalId = userId }
-                    ]
-
-                // The permit requires the user's own RepositoryRead, as before. Whether a denial is 403 or not-found
-                // follows what the caller can see, including through the caller's groups, as on every route guard.
-                let callerPrincipals =
-                    principals
-                    @ PrincipalMapper.getPrincipals context.User
-                    |> List.distinct
-
-                let! evaluation, visibility =
-                    evaluator.CheckWithCallerVisibilityAsync(principals, Set.empty, Operation.RepositoryRead, repositoryResource repository, callerPrincipals)
+                let principals = PrincipalMapper.getPrincipals context.User
+                let claims = PrincipalMapper.getEffectiveClaims context.User
+                let! evaluation, visibility = evaluator.CheckForRouteAsync(principals, claims, Operation.RepositoryRead, repositoryResource repository)
 
                 match evaluation with
                 | CouldNotEvaluate ex -> return Error(permissionUnavailable context repository ex)
@@ -217,7 +190,7 @@ module Cache =
                     | DenialAnswer.Forbidden _ -> return Error(forbidden "Repository access is required.")
                     | DenialAnswer.NotFound -> return Error notFound
                 | Decided (Allowed _) ->
-                    match! loadRootDirectoryVersion repositoryId directoryVersionId correlationId with
+                    match! Validations.DirectoryVersion.loadZipRoot repositoryId directoryVersionId correlationId with
                     | None ->
                         let invalidDirectoryVersion: HttpHandler =
                             fun _ context ->
@@ -304,7 +277,7 @@ module Cache =
                     | Some userId, true, true, Some publicKey ->
                         use _publicKey = publicKey
 
-                        match! loadPreparation context userId repositoryId directoryVersionId with
+                        match! loadPreparation context repositoryId directoryVersionId with
                         | Error refusal -> return! refusal next context
                         | Ok directoryProxy ->
                             let! sourceUri = directoryProxy.GetZipFileUri(getCorrelationId context)

@@ -1527,7 +1527,7 @@ module Application =
                                route "/getDirectoryVersionsRecursive" DirectoryVersion.GetDirectoryVersionsRecursive
                                |> addMetadata typeof<DirectoryVersion.GetParameters>
 
-                               route "/getZipFile" DirectoryVersion.GetZipFile
+                               route "/getZipFile" (composeHandlers requireRepositoryRead DirectoryVersion.GetZipFile)
                                |> addMetadata typeof<DirectoryVersion.GetZipFileParameters>
 
                                route "/saveDirectoryVersions" (composeHandlers requireRepositoryRead DirectoryVersion.SaveDirectoryVersions)
