@@ -688,7 +688,10 @@ module private WorkItemIntegrationHelpers =
                 |> Option.defaultValue String.Empty
 
             parameters.CorrelationId <- correlationId
-            return! client.PostAsync("/work/add-summary", createJsonContent parameters)
+            use request = new HttpRequestMessage(HttpMethod.Post, "/work/add-summary")
+            request.Headers.Add(Constants.CorrelationIdHeaderKey, correlationId)
+            request.Content <- createJsonContent parameters
+            return! client.SendAsync(request)
         }
 
     let addSummaryAsync
@@ -1837,6 +1840,52 @@ type WorkItemNumberAndLinksIntegrationTests() =
 /// Covers work item add summary scenarios.
 [<NonParallelizable>]
 type WorkItemAddSummaryIntegrationTests() =
+    /// A replay must preserve both payloads and links, even when only the prompt changes or the length stays equal.
+    [<Test>]
+    member _.AddSummaryRejectsChangedBytesAndPreservesOriginalArtifacts() =
+        task {
+            let! repositoryId = WorkItemIntegrationHelpers.createRepositoryAsync "wi-summary-retry"
+            let! workItemId = WorkItemIntegrationHelpers.createWorkItemAsync repositoryId "summary retry"
+            let correlationId = generateCorrelationId ()
+            let! first = WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemId "abcde" (Some "prompt") None correlationId
+            let! before = WorkItemIntegrationHelpers.getWorkItemDtoAsync Client repositoryId workItemId
+
+            for summary, prompt in
+                [
+                    "123456789", "prompt"
+                    "ABCDE", "prompt"
+                    "abcde", "PROMPT"
+                ] do
+                use! response = WorkItemIntegrationHelpers.addSummaryResponseAsync Client repositoryId workItemId summary (Some prompt) None None correlationId
+                Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
+
+            for id, expected in
+                [
+                    first.SummaryArtifactId, "abcde"
+                    first.PromptArtifactId, "prompt"
+                ] do
+                let! uri = WorkItemIntegrationHelpers.getArtifactDownloadUriAsync Client repositoryId (Guid.Parse id)
+                let! stored = (BlobClient uri).DownloadContentAsync()
+                Assert.That(stored.Value.Content.ToArray(), Is.EqualTo(Encoding.UTF8.GetBytes expected))
+
+            let! retry = WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemId "abcde" (Some "prompt") None correlationId
+            Assert.That(retry.SummaryArtifactId, Is.EqualTo(first.SummaryArtifactId))
+            Assert.That(retry.PromptArtifactId, Is.EqualTo(first.PromptArtifactId))
+            let! after = WorkItemIntegrationHelpers.getWorkItemDtoAsync Client repositoryId workItemId
+
+            Assert.That(
+                after.ArtifactIds,
+                Is.EquivalentTo(
+                    [
+                        Guid.Parse first.SummaryArtifactId
+                        Guid.Parse first.PromptArtifactId
+                    ]
+                )
+            )
+
+            Assert.That(after.UpdatedAt, Is.EqualTo(before.UpdatedAt))
+        }
+
 
     /// Verifies the add summary with guid creates summary link and download URI scenario.
     [<Test>]
