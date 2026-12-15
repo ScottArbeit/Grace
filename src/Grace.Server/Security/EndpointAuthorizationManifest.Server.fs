@@ -314,7 +314,11 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/repository/setVisibility" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/undelete" Authenticated
             |> openWhenRepositoryDeleted
-            endpoint "GET" "/usage/storage" (Authorized(OwnerAdmin, Owner))
+            endpoint
+                "GET"
+                "/usage/storage"
+                (AnyOf [ Authorized(OwnerAdmin, Owner)
+                         Authorized(RepositoryAdmin, Repository) ])
             endpoint "POST" "/review/checkpoint" Authenticated
             endpoint "POST" "/review/candidate/attestations" Authenticated
             endpoint "POST" "/review/candidate/cancel" Authenticated

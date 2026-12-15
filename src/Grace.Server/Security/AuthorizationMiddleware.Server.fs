@@ -326,12 +326,33 @@ module AuthorizationMiddleware =
                     | None, None -> return! next context
             }
 
+    /// Only a definite denial permits the alternative. If both checks deny, preserve the first resource's
+    /// visibility and reason. Report an unavailable check against the resource that failed.
+    let internal checkResolved
+        (token: CancellationToken)
+        (check: Operation * Resource -> Task<PermissionEvaluation * EntityVisibility>)
+        (permission, alternative)
+        =
+        task {
+            let! first = (check permission).WaitAsync(token)
+
+            match first, alternative with
+            | (Decided (Denied _), _), Some fallback ->
+                token.ThrowIfCancellationRequested()
+                let! second = (check fallback).WaitAsync(token)
+
+                match second with
+                | Decided (Denied _), _ -> return permission, first
+                | _ -> return fallback, second
+            | _ -> return permission, first
+        }
+
     /// Checks the permission a route resolves from its request, giving up at `deadline`. A route with a time budget
     /// passes its deadline so the permission check and its reads share one budget; a check the deadline cuts short is
     /// a retryable 503, not a decision.
     let requiresPermissionResolvedWithin
         (deadline: HttpContext -> CancellationToken)
-        (resolve: HttpContext -> Task<Result<Operation * Resource, GraceError>>)
+        (resolve: HttpContext -> Task<Result<(Operation * Resource) * (Operation * Resource) option, GraceError>>)
         : HttpHandler
         =
         fun next context ->
@@ -349,7 +370,7 @@ module AuthorizationMiddleware =
 
                     match resolved with
                     | Error error -> return! context |> result400BadRequest error
-                    | Ok (operation, resource) ->
+                    | Ok permissions ->
                         let principals = PrincipalMapper.getPrincipals context.User
                         let principalSummary = formatPrincipals principals
                         let claims = PrincipalMapper.getEffectiveClaims context.User
@@ -359,10 +380,9 @@ module AuthorizationMiddleware =
                         let! decision =
                             task {
                                 try
-                                    let! decision =
-                                        evaluator
-                                            .CheckForRouteAsync(principals, claims, operation, resource)
-                                            .WaitAsync(token)
+                                    let check (operation, resource) = evaluator.CheckForRouteAsync(principals, claims, operation, resource)
+
+                                    let! decision = checkResolved token check permissions
 
                                     return Some decision
                                 with
@@ -376,16 +396,22 @@ module AuthorizationMiddleware =
                                     (GraceError.Create "Permission could not be checked in time. Retry the request." (getCorrelationId context))
                                     next
                                     context
-                        | Some (Decided (Allowed _), _) -> return! next context
-                        | Some (Decided (Denied reason), visibility) ->
+                        | Some (_, (Decided (Allowed _), _)) -> return! next context
+                        | Some ((operation, resource), (Decided (Denied reason), visibility)) ->
                             logDenied context operation principalSummary (formatResource resource) reason
                             return! answerDenial visibility reason next context
-                        | Some (CouldNotEvaluate ex, _) -> return! permissionUnavailable context operation resource ex next context
+                        | Some ((operation, resource), (CouldNotEvaluate ex, _)) -> return! permissionUnavailable context operation resource ex next context
             }
 
     /// Handles the Grace Server requires permission resolved request.
     let requiresPermissionResolved (resolve: HttpContext -> Task<Result<Operation * Resource, GraceError>>) : HttpHandler =
-        requiresPermissionResolvedWithin (fun _ -> CancellationToken.None) resolve
+        requiresPermissionResolvedWithin
+            (fun _ -> CancellationToken.None)
+            (fun context ->
+                task {
+                    let! resolved = resolve context
+                    return Result.map (fun permission -> permission, None) resolved
+                })
 
     /// Handles the Grace Server requires permission resolved optional request.
     let requiresPermissionResolvedOptional (resolve: HttpContext -> Task<Result<(Operation * Resource) option, GraceError>>) : HttpHandler =

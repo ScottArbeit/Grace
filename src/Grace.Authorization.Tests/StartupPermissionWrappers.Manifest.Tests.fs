@@ -54,7 +54,11 @@ type StartupPermissionWrapperManifestTests() =
             "POST", "/authorize/remove-path-permission", "Access.RemovePathPermission", Authorized(Operation.RepositoryAdmin, ResourceKind.Repository)
             "POST", "/authorize/list-path-permissions", "Access.ListPathPermissions", Authorized(Operation.RepositoryAdmin, ResourceKind.Repository)
             "POST", "/cache/prepareDirectoryVersionZip", "Cache.PrepareDirectoryVersionZip", Authorized(Operation.RepositoryRead, ResourceKind.Repository)
-            "GET", "/usage/storage", "StorageUsage.GetStorage", Authorized(Operation.OwnerAdmin, ResourceKind.Owner)
+            "GET",
+            "/usage/storage",
+            "StorageUsage.GetStorage",
+            AnyOf [ Authorized(Operation.OwnerAdmin, ResourceKind.Owner)
+                    Authorized(Operation.RepositoryAdmin, ResourceKind.Repository) ]
             "GET", "/metrics", "MetricsAuthorization", Authorized(Operation.SystemAdmin, ResourceKind.System)
         ]
 
