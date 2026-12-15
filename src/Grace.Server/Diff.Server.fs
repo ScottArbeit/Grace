@@ -73,55 +73,40 @@ module Diff =
     //            return! context |> result500ServerError (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context))
     //    }
 
-    /// Coordinates process query processing for Grace Server.
-    let processQuery<'T, 'U when 'T :> DiffParameters>
-        (context: HttpContext)
-        (parameters: 'T)
-        (validations: Validations<'T>)
-        (query: QueryResult<IDiffActor, 'U>)
-        =
+    /// Answers a diff request that failed validation: 400 with the error message and the two DirectoryVersionIds.
+    let private diffBadRequest<'T when 'T :> DiffParameters> (context: HttpContext) (parameters: 'T) (message: string) =
+        let graceError = GraceError.Create message (getCorrelationId context)
+
+        graceError.Properties.Add("Path", context.Request.Path.Value)
+        graceError.Properties.Add($"DirectoryVersionId1", $"{parameters.DirectoryVersionId1}")
+        graceError.Properties.Add($"DirectoryVersionId2", $"{parameters.DirectoryVersionId2}")
+        context |> result400BadRequest graceError
+
+    /// Read a Diff only when its Repository matches the authorized request.
+    let processQuery<'T when 'T :> DiffParameters> (context: HttpContext) (parameters: 'T) (validations: Validations<'T>) =
         task {
             let correlationId = getCorrelationId context
             let graceIds = getGraceIds context
 
             try
                 use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
-                //let! parameters = context |> parse<'T>
                 let validationResults = validations parameters
                 let! validationsPassed = validationResults |> allPass
 
                 if validationsPassed then
-                    let actorProxy =
-                        Diff.CreateActorProxy
-                            parameters.DirectoryVersionId1
-                            parameters.DirectoryVersionId2
-                            graceIds.OwnerId
-                            graceIds.OrganizationId
-                            graceIds.RepositoryId
-                            correlationId
+                    let actorProxy = Diff.CreateActorProxy parameters.DirectoryVersionId1 parameters.DirectoryVersionId2 correlationId
 
-                    //// Need to figure this whole part out next.
-                    //// Then add SDK implementation of GetDiff.
-                    //// Then add CLI command to get diff.
-                    //// Then test diffs end-to-end.
-                    //// Then format the CLI output properly.
-                    //| Some diff ->
-                    //| None ->
-
-                    let! queryResult = query context 1 actorProxy
-                    let returnValue = GraceReturnValue.Create queryResult (getCorrelationId context)
-                    returnValue.Properties.Add($"DirectoryVersionId1", $"{parameters.DirectoryVersionId1}")
-                    returnValue.Properties.Add($"DirectoryVersionId2", $"{parameters.DirectoryVersionId2}")
-                    return! context |> result200Ok returnValue
+                    match! actorProxy.GetDiff graceIds.RepositoryId correlationId with
+                    | None -> return! diffBadRequest context parameters (getErrorMessage DiffError.DirectoryDoesNotExist)
+                    | Some (Error error) -> return! context |> result500ServerError error
+                    | Some (Ok diff) ->
+                        let returnValue = GraceReturnValue.Create diff correlationId
+                        returnValue.Properties.Add($"DirectoryVersionId1", $"{parameters.DirectoryVersionId1}")
+                        returnValue.Properties.Add($"DirectoryVersionId2", $"{parameters.DirectoryVersionId2}")
+                        return! context |> result200Ok returnValue
                 else
                     let! error = validationResults |> getFirstError
-
-                    let graceError = GraceError.Create (getErrorOptionMessage error) (getCorrelationId context)
-
-                    graceError.Properties.Add("Path", context.Request.Path.Value)
-                    graceError.Properties.Add($"DirectoryVersionId1", $"{parameters.DirectoryVersionId1}")
-                    graceError.Properties.Add($"DirectoryVersionId2", $"{parameters.DirectoryVersionId2}")
-                    return! context |> result400BadRequest graceError
+                    return! diffBadRequest context parameters (getErrorOptionMessage error)
             with
             | ex ->
                 return!
@@ -137,32 +122,44 @@ module Diff =
                     let graceIds = getGraceIds context
                     let repositoryId = Guid.Parse(graceIds.RepositoryIdString)
 
+                    // Both DirectoryVersions must belong to the Repository the request was authorized for (#1243).
                     /// Implements validations for the server request pipeline.
                     let validations (parameters: PopulateParameters) =
                         [|
                             Guid.isNotEmpty parameters.DirectoryVersionId1 DiffError.InvalidDirectoryVersionId
                             Guid.isNotEmpty parameters.DirectoryVersionId2 DiffError.InvalidDirectoryVersionId
-                            DirectoryVersion.directoryIdExists
+                            DirectoryVersion.directoryIdExistsInRepository
                                 parameters.DirectoryVersionId1
                                 repositoryId
                                 parameters.CorrelationId
                                 DiffError.DirectoryDoesNotExist
-                            DirectoryVersion.directoryIdExists
+                            DirectoryVersion.directoryIdExistsInRepository
                                 parameters.DirectoryVersionId2
                                 repositoryId
                                 parameters.CorrelationId
                                 DiffError.DirectoryDoesNotExist
                         |]
 
-                    /// Implements query for the server request pipeline.
-                    let query (context: HttpContext) _ (actorProxy: IDiffActor) =
-                        task {
-                            let! populated = actorProxy.Compute(getCorrelationId context)
-                            return populated
-                        }
-
                     let! parameters = context |> parse<PopulateParameters>
-                    return! processQuery context parameters validations query
+                    let validationResults = validations parameters
+                    let! validationsPassed = validationResults |> allPass
+
+                    if validationsPassed then
+                        let correlationId = getCorrelationId context
+
+                        let actorProxy = Diff.CreateActorProxy parameters.DirectoryVersionId1 parameters.DirectoryVersionId2 correlationId
+
+                        match! actorProxy.Compute repositoryId correlationId with
+                        | None -> return! diffBadRequest context parameters (getErrorMessage DiffError.DirectoryDoesNotExist)
+                        | Some (Error error) -> return! context |> result500ServerError error
+                        | Some (Ok message) ->
+                            let returnValue = GraceReturnValue.Create message correlationId
+                            returnValue.Properties.Add($"DirectoryVersionId1", $"{parameters.DirectoryVersionId1}")
+                            returnValue.Properties.Add($"DirectoryVersionId2", $"{parameters.DirectoryVersionId2}")
+                            return! context |> result200Ok returnValue
+                    else
+                        let! error = validationResults |> getFirstError
+                        return! diffBadRequest context parameters (getErrorOptionMessage error)
                 with
                 | ex ->
                     return!
@@ -195,18 +192,9 @@ module Diff =
                                 DiffError.DirectoryDoesNotExist
                         |]
 
-                    /// Implements query for the server request pipeline.
-                    let query (context: HttpContext) _ (actorProxy: IDiffActor) =
-                        task {
-                            logToConsole $"About to call DiffActor.GetDiff()."
-                            let! diff = actorProxy.GetDiff(getCorrelationId context)
-                            logToConsole $"After calling DiffActor.GetDiff()."
-                            return diff
-                        }
-
                     let! parameters = context |> parse<GetDiffParameters>
 
-                    return! processQuery context parameters validations query
+                    return! processQuery context parameters validations
                 with
                 | ex ->
                     return!
@@ -236,13 +224,6 @@ module Diff =
                             String.isValidSha256HashPrefix parameters.Sha256Hash2 DiffError.InvalidSha256Hash
                         |]
 
-                    /// Implements query for the server request pipeline.
-                    let query (context: HttpContext) _ (actorProxy: IDiffActor) =
-                        task {
-                            let! diff = actorProxy.GetDiff(getCorrelationId context)
-                            return diff
-                        }
-
                     let! parameters = context |> parse<GetDiffBySha256HashParameters>
                     let validationResults = validations parameters
                     let! validationsPassed = validationResults |> allPass
@@ -259,7 +240,7 @@ module Diff =
                         | UniqueMatch directoryVersion1, UniqueMatch directoryVersion2 ->
                             parameters.DirectoryVersionId1 <- directoryVersion1.DirectoryVersionId
                             parameters.DirectoryVersionId2 <- directoryVersion2.DirectoryVersionId
-                            return! processQuery context parameters validations query
+                            return! processQuery context parameters validations
                         | NoMatches, _ ->
                             return!
                                 context
@@ -313,13 +294,6 @@ module Diff =
                             String.isValidBlake3HashPrefix parameters.Blake3Hash2 DiffError.InvalidBlake3Hash
                         |]
 
-                    /// Implements query for the server request pipeline.
-                    let query (context: HttpContext) _ (actorProxy: IDiffActor) =
-                        task {
-                            let! diff = actorProxy.GetDiff(getCorrelationId context)
-                            return diff
-                        }
-
                     let! parameters = context |> parse<GetDiffByBlake3HashParameters>
                     let validationResults = validations parameters
                     let! validationsPassed = validationResults |> allPass
@@ -336,7 +310,7 @@ module Diff =
                         | UniqueMatch directoryVersion1, UniqueMatch directoryVersion2 ->
                             parameters.DirectoryVersionId1 <- directoryVersion1.DirectoryVersionId
                             parameters.DirectoryVersionId2 <- directoryVersion2.DirectoryVersionId
-                            return! processQuery context parameters validations query
+                            return! processQuery context parameters validations
                         | NoMatches, _ ->
                             return!
                                 context

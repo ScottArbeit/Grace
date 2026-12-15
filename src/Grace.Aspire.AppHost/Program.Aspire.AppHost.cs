@@ -605,7 +605,10 @@ public partial class Program
                     var azuriteBlobEndpoint = azurite.GetEndpoint("blob");
                     var azuriteQueueEndpoint = azurite.GetEndpoint("queue");
                     var azuriteTableEndpoint = azurite.GetEndpoint("table");
-                    var azuriteBlobHostAndPort = azuriteBlobEndpoint.Property(EndpointProperty.HostAndPort);
+                    // On dynamic ports the Blob SDK needs an IP address to keep the Azurite account and container in the path.
+                    var azuriteBlobHostAndPort = hosted && !useFixedTestPorts
+                        ? ReferenceExpression.Create($"127.0.0.1:{azuriteBlobEndpoint.Property(EndpointProperty.Port)}")
+                        : ReferenceExpression.Create($"{azuriteBlobEndpoint.Property(EndpointProperty.HostAndPort)}");
                     var azuriteQueueHostAndPort = azuriteQueueEndpoint.Property(EndpointProperty.HostAndPort);
                     var azuriteTableHostAndPort = azuriteTableEndpoint.Property(EndpointProperty.HostAndPort);
 
