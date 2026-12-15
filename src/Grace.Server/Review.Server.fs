@@ -6,6 +6,7 @@ open Grace.Actors.Extensions.ActorProxy
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Server.ApplicationContext
+open Grace.Server.Security
 open Grace.Server.Services
 open Grace.Shared
 open Grace.Shared.Extensions
@@ -1634,19 +1635,13 @@ module Review =
                         String.isNotEmpty parameters.PolicySnapshotId ReviewError.InvalidPolicySnapshotId
                     |]
 
-                /// Implements command for the server request pipeline.
+                /// Credit the mapped Grace user even when the authenticated identity has no display name.
                 let command (parameters: ReviewCheckpointParameters) =
                     let promotionSetId = Guid.Parse(parameters.PromotionSetId)
 
-                    let principal =
-                        if
-                            isNull context.User
-                            || isNull context.User.Identity
-                            || String.IsNullOrEmpty(context.User.Identity.Name)
-                        then
-                            Constants.GraceSystemUser
-                        else
-                            context.User.Identity.Name
+                    let reviewer =
+                        PrincipalMapper.tryGetUserId context.User
+                        |> Option.defaultValue Constants.GraceSystemUser
 
                     let checkpoint =
                         {
@@ -1654,7 +1649,7 @@ module Review =
                             PromotionSetId = Option.Some promotionSetId
                             ReviewedUpToReferenceId = Guid.Parse(parameters.ReviewedUpToReferenceId)
                             PolicySnapshotId = PolicySnapshotId parameters.PolicySnapshotId
-                            Reviewer = UserId principal
+                            Reviewer = UserId reviewer
                             Timestamp = getCurrentInstant ()
                         }
 
