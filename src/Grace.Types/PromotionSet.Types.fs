@@ -84,8 +84,9 @@ module PromotionSet =
     [<GenerateSerializer>]
     type ConflictResolutionDecision = { FilePath: string; Accepted: bool; OverrideContentArtifactId: ArtifactId option }
 
+    // PromotionPointer, PromotionSetStep and PromotionSetDto use Grace's Orleans JSON fallback.
+    // Without field IDs the generated Orleans codecs and copiers omit every record field.
     /// Represents the promotion pointer contract.
-    [<GenerateSerializer>]
     type PromotionPointer = { BranchId: BranchId; ReferenceId: ReferenceId; DirectoryVersionId: DirectoryVersionId }
 
     /// Represents promotion set approval policy snapshot.
@@ -118,7 +119,6 @@ module PromotionSet =
             }
 
     /// Represents promotion set step.
-    [<GenerateSerializer>]
     type PromotionSetStep =
         {
             StepId: PromotionSetStepId
@@ -133,7 +133,6 @@ module PromotionSet =
         }
 
     /// Represents promotion set dto.
-    [<GenerateSerializer>]
     type PromotionSetDto =
         {
             Class: string
