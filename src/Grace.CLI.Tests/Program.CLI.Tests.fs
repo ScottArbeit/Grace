@@ -1348,6 +1348,69 @@ module HelpDoesNotReadConfigTests =
             Directory.Exists(Path.Combine(root, ".grace"))
             |> should equal false)
 
+    /// Runs `grace --version` and asserts that it reports the running build without touching repository configuration.
+    let private assertVersionReportsRunningBuild (configurationFile: string option) =
+        let configurationBefore = configurationFile |> Option.map File.ReadAllBytes
+
+        let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "--version" |]
+
+        exitCode |> should equal 0
+        standardError |> should equal String.Empty
+
+        standardOut.Trim()
+        |> should equal (BuildInfo.current().InformationalVersion)
+
+        match configurationFile, configurationBefore with
+        | Some path, Some before -> File.ReadAllBytes(path) |> should equal before
+        | _ -> ()
+
+    /// Verifies that `grace --version` reports the running build outside a Repository.
+    [<Test>]
+    let ``version reports running build without graceconfig`` () =
+        withTempDir (fun root ->
+            assertVersionReportsRunningBuild None
+
+            Directory.Exists(Path.Combine(root, ".grace"))
+            |> should equal false)
+
+    /// Verifies that `grace --version` reports the running build in a configured Repository.
+    [<Test>]
+    let ``version reports running build with valid graceconfig`` () =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+            assertVersionReportsRunningBuild (Some(Path.Combine(root, ".grace", "graceconfig.json"))))
+
+    /// Verifies that `grace --version` reports the running build beside a malformed graceconfig.json.
+    [<Test>]
+    let ``version reports running build with malformed graceconfig`` () =
+        withTempDir (fun root ->
+            writeInvalidConfig root
+            assertVersionReportsRunningBuild (Some(Path.Combine(root, ".grace", "graceconfig.json"))))
+
+    /// Verifies that root help still advertises `--version`.
+    [<Test>]
+    let ``root help advertises version option`` () =
+        withTempDir (fun _ ->
+            let exitCode, standardOut, _ = runWithCapturedStdoutAndStderr [| "--help" |]
+
+            exitCode |> should equal 0
+            standardOut |> should contain "--version")
+
+    /// Verifies that a command needing repository configuration still reports missing graceconfig.json.
+    [<Test>]
+    let ``command needing graceconfig still reports missing configuration`` () =
+        withTempDir (fun root ->
+            let exitCode, standardOut, _ =
+                runWithCapturedStdoutAndStderr [| "agent"
+                                                  "work"
+                                                  "status" |]
+
+            exitCode |> should equal -1
+            standardOut |> should contain "graceconfig.json"
+
+            Directory.Exists(Path.Combine(root, ".grace"))
+            |> should equal false)
+
     /// Verifies that root output json is honored for nested commands before config errors.
     [<Test>]
     let ``root output json is honored for nested commands before config errors`` () =
