@@ -325,7 +325,7 @@ type ServiceBusEventingIntegrationTests() =
                 AspireTestHost.waitForGraceEventAsync
                     state
                     (TimeSpan.FromSeconds(15.0))
-                    $"duplicate PromotionSet Applied echo for dedupe key {dedupeKey}"
+                    "duplicate PromotionSet Applied echo"
                     (EventingIntegrationHelpers.promotionSetAppliedEventMatches duplicateMetadata.CorrelationId terminalReferenceId)
 
             do! EventingIntegrationHelpers.assertDeliveryCountRemainsAsync rule 1 (TimeSpan.FromSeconds(5.0))
@@ -353,7 +353,7 @@ type ServiceBusEventingIntegrationTests() =
                 AspireTestHost.waitForGraceEventAsync
                     state
                     (TimeSpan.FromSeconds(45.0))
-                    $"quick-scan ValidationResultEvent for ReferenceId {referenceId}"
+                    "quick-scan ValidationResultEvent"
                     (EventingIntegrationHelpers.validationResultMatches
                         correlationId
                         "quick-scan"
@@ -388,7 +388,7 @@ type ServiceBusEventingIntegrationTests() =
                 AspireTestHost.waitForGraceEventAsync
                     state
                     (TimeSpan.FromSeconds(45.0))
-                    $"quick-scan ValidationResultEvent for supported ReferenceId {supportedReferenceId}"
+                    "quick-scan ValidationResultEvent for the supported Reference"
                     (EventingIntegrationHelpers.validationResultMatches
                         supportedCorrelationId
                         "quick-scan"
@@ -410,7 +410,7 @@ type ServiceBusEventingIntegrationTests() =
                 AspireTestHost.waitForGraceEventAsync
                     state
                     (TimeSpan.FromSeconds(15.0))
-                    "unsupported save ReferenceEvent echo on the Service Bus test subscription"
+                    "unsupported save ReferenceEvent echo"
                     (EventingIntegrationHelpers.referenceEventMatches unsupportedCorrelationId)
 
             let! unsupportedQuickScan =

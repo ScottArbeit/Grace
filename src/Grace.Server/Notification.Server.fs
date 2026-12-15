@@ -1765,7 +1765,10 @@ module Notification =
 
                 match EventingPublisher.tryCreateEnvelope graceEvent with
                 | Some envelope ->
-                    do! emitAutomationEvent hubContext envelope
+                    // The terminal Reference supplies Watch's PromotionSetApplied payload. Keep Applied for webhook dispatch and validation.
+                    match graceEvent with
+                    | PromotionSetEvent { Event = PromotionSet.PromotionSetEventType.Applied _ } -> ()
+                    | _ -> do! emitAutomationEvent hubContext envelope
 
                     let configuration = serviceProvider.GetRequiredService<IConfiguration>()
                     let hostEnvironment = serviceProvider.GetService<IHostEnvironment>()

@@ -1873,17 +1873,7 @@ module private StorageManifestUploadHelpers =
             let! uploadUriResponse = Client.PostAsync("/storage/getContentBlockUploadUri", createJsonContent uploadUriParameters)
             let! uploadUriBody = uploadUriResponse.Content.ReadAsStringAsync()
 
-            let! uploadUriDiagnostics =
-                task {
-                    if uploadUriResponse.StatusCode = HttpStatusCode.OK then
-                        return uploadUriBody
-                    else
-                        let! resourceLogs = AspireTestHost.getGraceServerLogsAsync HostState.Value
-                        let! fileLog = AspireTestHost.getGraceServerFileLogAsync HostState.Value
-                        return $"{uploadUriBody}{Environment.NewLine}{String.Join(Environment.NewLine, resourceLogs)}{Environment.NewLine}{fileLog}"
-                }
-
-            Assert.That(uploadUriResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), uploadUriDiagnostics)
+            Assert.That(uploadUriResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), "POST /storage/getContentBlockUploadUri")
 
             let uploadUri = Uri uploadUriBody
             let! uploadETag = uploadContentBlockWithSas block.Payload uploadUri
@@ -4132,17 +4122,7 @@ module LibraryRestartScenarios =
             use! prepareResponse = Client.PostAsync("/libraries/content/prepare", createJsonContent prepare)
             let! prepareBody = prepareResponse.Content.ReadAsStringAsync()
 
-            let! prepareDiagnostics =
-                task {
-                    if prepareResponse.StatusCode = HttpStatusCode.OK then
-                        return prepareBody
-                    else
-                        let! resourceLogs = AspireTestHost.getGraceServerLogsAsync HostState.Value
-                        let! fileLog = AspireTestHost.getGraceServerFileLogAsync HostState.Value
-                        return $"{prepareBody}{Environment.NewLine}{String.Join(Environment.NewLine, resourceLogs)}{Environment.NewLine}{fileLog}"
-                }
-
-            Assert.That(prepareResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), prepareDiagnostics)
+            Assert.That(prepareResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), "POST /libraries/content/prepare")
 
             let prepared =
                 (deserialize<GraceReturnValue<LibraryContentPreparationDto>> prepareBody)
@@ -4204,17 +4184,7 @@ module LibraryRestartScenarios =
                     use! response = Client.PostAsync("/libraries/changes/submit", createJsonContent parameters)
                     let! body = response.Content.ReadAsStringAsync()
 
-                    let! diagnostics =
-                        task {
-                            if response.StatusCode = HttpStatusCode.OK then
-                                return body
-                            else
-                                let! resourceLogs = AspireTestHost.getGraceServerLogsAsync HostState.Value
-                                let! fileLog = AspireTestHost.getGraceServerFileLogAsync HostState.Value
-                                return $"{body}{Environment.NewLine}{String.Join(Environment.NewLine, resourceLogs)}{Environment.NewLine}{fileLog}"
-                        }
-
-                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), diagnostics)
+                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), "POST /libraries/changes/submit")
 
                     return
                         (deserialize<GraceReturnValue<LibraryOperationReceiptDto>> body)
@@ -4783,17 +4753,7 @@ module LibraryRestartScenarios =
                     use! bootstrapResponse = Client.PostAsync("/libraries/bootstrap/start", createJsonContent bootstrap)
                     let! bootstrapBody = bootstrapResponse.Content.ReadAsStringAsync()
 
-                    let! bootstrapDiagnostics =
-                        task {
-                            if bootstrapResponse.StatusCode = HttpStatusCode.OK then
-                                return bootstrapBody
-                            else
-                                let! resourceLogs = AspireTestHost.getGraceServerLogsAsync HostState.Value
-                                let! fileLog = AspireTestHost.getGraceServerFileLogAsync HostState.Value
-                                return $"{bootstrapBody}{Environment.NewLine}{String.Join(Environment.NewLine, resourceLogs)}{Environment.NewLine}{fileLog}"
-                        }
-
-                    Assert.That(bootstrapResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), bootstrapDiagnostics)
+                    Assert.That(bootstrapResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), "POST /libraries/bootstrap/start")
 
                     let bootstrapPage =
                         (deserialize<GraceReturnValue<LibraryBootstrapPageDto>> bootstrapBody)
@@ -5115,17 +5075,7 @@ module LibraryRestartScenarios =
                     use! response = Client.PostAsync("/libraries/changes/submit", createJsonContent parameters)
                     let! body = response.Content.ReadAsStringAsync()
 
-                    let! diagnostics =
-                        task {
-                            if response.StatusCode = HttpStatusCode.OK then
-                                return body
-                            else
-                                let! resourceLogs = AspireTestHost.getGraceServerLogsAsync HostState.Value
-                                let! fileLog = AspireTestHost.getGraceServerFileLogAsync HostState.Value
-                                return $"{body}{Environment.NewLine}{String.Join(Environment.NewLine, resourceLogs)}{Environment.NewLine}{fileLog}"
-                        }
-
-                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), diagnostics)
+                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), "POST /libraries/changes/submit")
 
                     return
                         (deserialize<GraceReturnValue<LibraryOperationReceiptDto>> body)
