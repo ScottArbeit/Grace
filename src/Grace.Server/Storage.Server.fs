@@ -45,8 +45,6 @@ module StorageParameterContracts = Grace.Shared.Parameters.Storage
 /// Contains Grace Server storage behavior and supporting helpers.
 module Storage =
 
-    let log = ApplicationContext.loggerFactory.CreateLogger("Storage.Server")
-
     /// Normalizes normalize whole file content reference data for stable server comparisons.
     let private normalizeWholeFileContentReference (fileVersion: FileVersion) =
         if isNull (box fileVersion.ContentReference) then
@@ -2091,6 +2089,9 @@ module Storage =
                         let blobName = getWholeFileContentObjectKey fileVersion
                         let! uploadUri = getUriWithWriteSharedAccessSignature repositoryDto blobName correlationId
                         uris.Add(fileVersion.RelativePath, uploadUri)
+
+                    // Program installs the logger factory after Startup constructs the routes.
+                    let log = ApplicationContext.loggerFactory.CreateLogger("Storage.Server")
 
                     if log.IsEnabled(LogLevel.Debug) then
                         let sb = stringBuilderPool.Get()
