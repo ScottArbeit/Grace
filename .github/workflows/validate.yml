@@ -231,6 +231,7 @@ jobs:
         run: pwsh ./scripts/validate.ps1 -Full -SkipFormat -SkipBuild -Configuration Release -ReportHostedTestNames
       - &upload-reader
         name: Keep the public reader baseline for one day
+        continue-on-error: true
         if: env.GRACE_EXPORT_READER_BASELINE == 'true' && steps.tests.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
