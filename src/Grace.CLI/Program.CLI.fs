@@ -1513,7 +1513,11 @@ module GraceCommand =
 
                             for i in 0 .. rootCommand.Options.Count - 1 do
                                 match rootCommand.Options[i] with
-                                | :? HelpOption as defaultHelpOption -> defaultHelpOption.Action <- FeedbackSection(defaultHelpOption.Action :?> HelpAction)
+                                | :? HelpOption as defaultHelpOption ->
+                                    // The root command can be reused in one process; wrap the default help action only once.
+                                    match defaultHelpOption.Action with
+                                    | :? HelpAction as defaultHelpAction -> defaultHelpOption.Action <- FeedbackSection(defaultHelpAction)
+                                    | _ -> ()
                                 | _ -> ()
 
                         //helpAction.Builder.CustomizeLayout(fun layoutContext ->
