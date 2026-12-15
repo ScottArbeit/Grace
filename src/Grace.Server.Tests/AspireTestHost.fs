@@ -1149,16 +1149,17 @@ module AspireTestHost =
 
             connection
 
-    /// Creates both subscriptions before Grace.Server starts and can publish its first test event.
-    let private createTestServiceBusTopicAsync (connection: string) (topic: string) (subscription: string) =
+    /// Arm cleanup only after confirmed creation, before either subscription can fail.
+    let internal createTestServiceBusTopicAsync (admin: ServiceBusAdministrationClient) (topic: string) (subscription: string) (acquired: unit -> unit) =
         task {
             let timer = Stopwatch.StartNew()
             use timeout = new CancellationTokenSource(TimeSpan.FromMinutes(1.0))
-            let admin = ServiceBusAdministrationClient(connection)
             let lifetime = TimeSpan.FromHours(1.0)
             let options = CreateTopicOptions(topic, AutoDeleteOnIdle = lifetime, DefaultMessageTimeToLive = lifetime)
             let! _ = admin.CreateTopicAsync(options, timeout.Token)
+            acquired ()
 
+            /// Both subscriptions must exist before Grace.Server publishes its first event.
             let createSubscription name =
                 let options = CreateSubscriptionOptions(topic, name, LockDuration = TimeSpan.FromMinutes(1.0), DefaultMessageTimeToLive = lifetime)
 
@@ -1460,8 +1461,11 @@ module AspireTestHost =
             let serviceBusConnectionString = requireTestServiceBusConnectionString ()
             let serviceBusTopic = $"grace-test-{Guid.NewGuid():N}"
             let serviceBusSubscription = "grace-server"
-            topicToCleanup <- Some(serviceBusConnectionString, serviceBusTopic)
-            do! createTestServiceBusTopicAsync serviceBusConnectionString serviceBusTopic serviceBusSubscription
+            let admin = ServiceBusAdministrationClient(serviceBusConnectionString)
+
+            do!
+                createTestServiceBusTopicAsync admin serviceBusTopic serviceBusSubscription (fun () ->
+                    topicToCleanup <- Some(serviceBusConnectionString, serviceBusTopic))
 
             // Never sweep other runs at startup. The coordinator expires finished results separately.
             logProgress "building Aspire AppHost."

@@ -2,6 +2,7 @@ namespace Grace.Server.TestDiagnostics
 
 open Aspire.Hosting.ApplicationModel
 open Aspire.Hosting.Testing
+open Azure.Messaging.ServiceBus.Administration
 open Grace.Server.Tests
 open Grace.Shared
 open Microsoft.Extensions.Configuration
@@ -75,6 +76,62 @@ module OrleansPortExpectations =
 /// Covers aspire test host diagnostics scenarios.
 [<TestFixture>]
 type AspireTestHostDiagnosticsTests() =
+
+    /// Only confirmed creates permit deletion, even when subscription setup interrupts startup.
+    [<TestCase("conflict", "create")>]
+    [<TestCase("timeout", "create")>]
+    [<TestCase("subscription", "create|own|grace-server|grace-server-tests|delete")>]
+    [<TestCase("success", "create|own|grace-server|grace-server-tests|dispose|delete")>]
+    member _.TopicCleanupRequiresConfirmedCreation(scenario: string, expected: string) =
+        task {
+            let calls = ResizeArray<string>()
+
+            let failure =
+                if scenario = "timeout" then
+                    TimeoutException() :> exn
+                else
+                    InvalidOperationException(scenario) :> exn
+
+            let admin =
+                { new ServiceBusAdministrationClient() with
+                    override _.CreateTopicAsync(_: CreateTopicOptions, _: Threading.CancellationToken) =
+                        calls.Add("create")
+
+                        match scenario with
+                        | "conflict"
+                        | "timeout" -> Task.FromException<Azure.Response<TopicProperties>>(failure)
+                        | _ -> Task.FromResult<Azure.Response<TopicProperties>>(null)
+
+                    override _.CreateSubscriptionAsync(options: CreateSubscriptionOptions, _: Threading.CancellationToken) =
+                        calls.Add(options.SubscriptionName)
+
+                        if scenario = "subscription"
+                           && options.SubscriptionName = "grace-server-tests" then
+                            Task.FromException<Azure.Response<SubscriptionProperties>>(failure)
+                        else
+                            Task.FromResult<Azure.Response<SubscriptionProperties>>(null)
+                }
+
+            let mutable cleanup = fun () -> Task.FromResult(())
+
+            /// Register deletion at the same boundary as fixture startup.
+            let acquired () =
+                calls.Add("own")
+                cleanup <- fun () -> task { calls.Add("delete") }
+
+            let mutable error = None
+
+            try
+                do! AspireTestHost.createTestServiceBusTopicAsync admin "offline" "grace-server" acquired
+            with
+            | ex -> error <- Some ex
+
+            /// Only a completed startup has a running host to dispose.
+            let dispose () = task { if error.IsNone then calls.Add("dispose") }
+            do! AspireTestHost.FixtureLifecycle.cleanupAsync dispose cleanup
+            Assert.That(String.Join("|", calls), Is.EqualTo(expected))
+            if scenario <> "success" then Assert.That(error.Value, Is.SameAs(failure))
+        }
 
     /// Recovers the server after offline preparation fails and retains the preparation error for reporting after readiness.
     [<Test>]
