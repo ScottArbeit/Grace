@@ -11,7 +11,8 @@ open System.Threading.Tasks
 type Usage() =
 
     /// Reads the retained logical bytes Grace keeps for one repository, by content class, with the coverage stated.
-    /// Calls `GET /usage/storage` and needs OwnerAdmin on the owner. Takes explicit owner, organization, and repository
+    /// Calls `GET /usage/storage` with OwnerAdmin or effective RepositoryAdmin, including inherited OrganizationAdmin.
+    /// Takes explicit owner, organization, and repository
     /// GUIDs; name selectors are rejected here rather than ignored, because the server does not resolve names.
     static member GetStorage(parameters: GetRepositoryParameters) : Task<GraceResult<RepositoryStorageUsage>> =
         task {

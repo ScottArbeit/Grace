@@ -18,9 +18,8 @@ open System.Threading.Tasks
 
 /// Answers `GET /usage/storage`: the retained logical bytes Grace keeps for one repository, by content class.
 ///
-/// Authorization runs on the explicit OwnerId before anything is read, so a caller without OwnerAdmin gets the same 403
-/// whether the repository exists or not. An OwnerAdmin gets 404 for a repository that is missing or belongs to another
-/// owner or organization. Permission is checked again after the reads, and a failed or timed-out read is a 503.
+/// Check administration on the supplied IDs before lookup and again before returning a reading or a 404.
+/// A denied caller gets the same 403 for existing and missing Repositories. Failed or timed-out reads return 503.
 module StorageUsage =
 
     /// The answer the read produced, before it is written to the response.
@@ -50,15 +49,20 @@ module StorageUsage =
         | false, Some ownerId, Some organizationId, Some repositoryId -> Ok { OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId }
         | _ -> Error "OwnerId, OrganizationId, and RepositoryId must each be a non-empty GUID."
 
-    /// Resolves the permission from the explicit OwnerId alone, before any read.
+    /// OrganizationAdmin includes RepositoryAdmin on each Repository in that Organization.
+    let private permissions (scope: UsageScope) =
+        (Operation.OwnerAdmin, Resource.Owner scope.OwnerId),
+        Some(Operation.RepositoryAdmin, Resource.Repository(scope.OwnerId, scope.OrganizationId, scope.RepositoryId))
+
+    /// Resolve both permissions from explicit IDs without a Repository lookup.
     let private resolve (context: HttpContext) =
         parseScope context.Request.Query
-        |> Result.map (fun scope -> Operation.OwnerAdmin, Resource.Owner scope.OwnerId)
+        |> Result.map permissions
         |> Result.mapError (fun message -> GraceError.Create message (Grace.Server.Services.getCorrelationId context))
         |> Task.FromResult
 
     /// Reads the repository and its meter, re-checking permission after the reads so a revoked caller sees nothing.
-    /// Any failure, including a re-check that could not run, is a retryable 503 reported to `reportFailure`. The first check already confirmed OwnerAdmin, so a 503 reveals nothing a 403 would hide.
+    /// Any failure, including a re-check that could not run, is a retryable 503 reported to `reportFailure`.
     let internal readWith
         (reportFailure: exn -> unit)
         (check: unit -> Task<PermissionEvaluation>)
@@ -141,14 +145,16 @@ module StorageUsage =
                             | Ok scope ->
                                 let evaluator = context.GetService<IGracePermissionEvaluator>()
 
-                                /// Reloads assignments for the same caller and owner.
+                                /// Reload assignments for the same caller and scope, using the entry rule again.
                                 let check () =
-                                    evaluator.CheckAsync(
-                                        PrincipalMapper.getPrincipals context.User,
-                                        PrincipalMapper.getEffectiveClaims context.User,
-                                        Operation.OwnerAdmin,
-                                        Resource.Owner scope.OwnerId
-                                    )
+                                    task {
+                                        let principals = PrincipalMapper.getPrincipals context.User
+                                        let claims = PrincipalMapper.getEffectiveClaims context.User
+                                        let evaluate (operation, resource) = evaluator.CheckForRouteAsync(principals, claims, operation, resource)
+
+                                        let! _, (decision, _) = AuthorizationMiddleware.checkResolved deadline.Token evaluate (permissions scope)
+                                        return decision
+                                    }
 
                                 /// Logs why a read answered 503, so a repository whose reads keep failing can be diagnosed.
                                 let reportFailure (ex: exn) =
