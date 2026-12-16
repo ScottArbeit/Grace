@@ -890,6 +890,24 @@ type CacheServerIntegrationTests() =
             do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId payload file
             do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ child; root ]
 
+            // Direct ZIP reads require a visible Reference to the root.
+            use! initial = BranchServerTestHelpers.getBranchByNameResponseAsync Client repositoryId Constants.InitialBranchName
+            initial.EnsureSuccessStatusCode() |> ignore
+            let! branch = deserializeContent<GraceReturnValue<Grace.Types.Branch.BranchDto>> initial
+
+            let! zipBranchId =
+                BranchServerTestHelpers.createBranchWithVisibilityAsync
+                    Client
+                    repositoryId
+                    branch.ReturnValue
+                    $"Zip{Guid.NewGuid():N}"
+                    "Public"
+                    "RepositoryOwned"
+
+            let! zipBranch = BranchServerTestHelpers.waitForBranchAsync repositoryId zipBranchId
+            use! saved = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId zipBranch root.DirectoryVersionId root.Sha256Hash
+            saved.EnsureSuccessStatusCode() |> ignore
+
             let readerId = string (Guid.NewGuid())
             let groupId = string (Guid.NewGuid())
             do! changeReaderRole true readerId repositoryId

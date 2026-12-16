@@ -4190,7 +4190,7 @@ type StorageManifestUploadSessionRoutes() =
             // from the scope and repository, not from a missing record.
             let ownScopeParameters = Parameters.Storage.GetContentBlockDownloadUriParameters()
             setStorageParameters ownScopeParameters repositoryId correlationId
-            ownScopeParameters.AuthorizedScope <- pathB
+            applyContentBlockDownloadProof ownScopeParameters visibleReferenceId visibleFileVersion
             ownScopeParameters.ContentBlockAddress <- block.Address
             ownScopeParameters.StoragePoolId <- manifest.StoragePoolId
             ownScopeParameters.ManifestAddress <- manifest.ManifestAddress
@@ -4201,7 +4201,7 @@ type StorageManifestUploadSessionRoutes() =
 
             let otherRepositoryParameters = Parameters.Storage.GetContentBlockDownloadUriParameters()
             setStorageParameters otherRepositoryParameters repositoryIds[1] correlationId
-            otherRepositoryParameters.AuthorizedScope <- pathB
+            applyContentBlockDownloadProof otherRepositoryParameters visibleReferenceId visibleFileVersion
             otherRepositoryParameters.ContentBlockAddress <- block.Address
             otherRepositoryParameters.StoragePoolId <- manifest.StoragePoolId
             otherRepositoryParameters.ManifestAddress <- manifest.ManifestAddress
@@ -4209,7 +4209,7 @@ type StorageManifestUploadSessionRoutes() =
             let! otherRepositoryResponse = Client.PostAsync("/storage/getContentBlockDownloadUri", createJsonContent otherRepositoryParameters)
             let! otherRepositoryBody = otherRepositoryResponse.Content.ReadAsStringAsync()
             Assert.That(otherRepositoryResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), otherRepositoryBody)
-            Assert.That(otherRepositoryBody, Does.Contain("authorized scope"))
+            Assert.That(otherRepositoryBody, Does.Contain("not found in an observable reference"))
             Assert.That(otherRepositoryBody, Does.Not.Contain("cas/content/"))
 
             writeReceipt
