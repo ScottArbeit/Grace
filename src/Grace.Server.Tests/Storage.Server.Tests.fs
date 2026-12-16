@@ -98,9 +98,22 @@ module internal LibraryActorSnapshots =
     /// Reads snapshots for one actor state name from the shared actor container.
     let read<'T> (state: TestHostState) grainType = readFrom<'T> state state.CosmosContainerName grainType
 
+    /// Counts observations across scans without retaining documents or exception details.
+    type RewriteObservations() =
+        member val Scans = 0 with get, set
+        member val Pages = 0 with get, set
+        member val Typed = 0 with get, set
+        member val Matches = 0 with get, set
+        member val JsonErrors = 0 with get, set
+        member val Conflicts = 0 with get, set
+
+        override this.ToString() =
+            $"scans={this.Scans} pages={this.Pages} typed={this.Typed} matches={this.Matches} jsonErrors={this.JsonErrors} conflicts412={this.Conflicts}"
+
     /// Replaces the first matching persisted state with an exact transformed value and returns both snapshots.
-    let tryRewriteFrom<'T> (state: TestHostState) containerName grainType (matches: 'T -> bool) (rewrite: 'T -> 'T) =
+    let tryRewriteFrom<'T> (state: TestHostState) (counts: RewriteObservations) containerName grainType (matches: 'T -> bool) (rewrite: 'T -> 'T) =
         task {
+            counts.Scans <- counts.Scans + 1
             use client = AspireTestHost.createCosmosClient state
             let container = client.GetContainer(state.CosmosDatabaseName, containerName)
             use iterator = container.GetItemQueryIterator<Dictionary<string, JsonElement>>(QueryDefinition("SELECT * FROM c"))
@@ -108,6 +121,8 @@ module internal LibraryActorSnapshots =
 
             while iterator.HasMoreResults && result.IsNone do
                 let! page = iterator.ReadNextAsync()
+
+                counts.Pages <- counts.Pages + 1
 
                 for document in page do
                     if result.IsNone then
@@ -118,10 +133,13 @@ module internal LibraryActorSnapshots =
                                 .GetString()
                                 .Equals(grainType, StringComparison.Ordinal)
                             ->
+                            counts.Typed <- counts.Typed + 1
+
                             try
                                 let current = JsonSerializer.Deserialize<'T>(storedState.GetRawText(), Constants.JsonSerializerOptions)
 
                                 if matches current then
+                                    counts.Matches <- counts.Matches + 1
                                     let replacement = rewrite current
                                     let writable = writableDocument document
                                     writable["State"] <- JsonSerializer.SerializeToElement(replacement, Constants.JsonSerializerOptions)
@@ -132,22 +150,23 @@ module internal LibraryActorSnapshots =
                                         let! _ = container.ReplaceItemAsync(writable, id, partitionKey document, options)
                                         result <- Some(current, replacement)
                                     with
-                                    | :? CosmosException as error when error.StatusCode = HttpStatusCode.PreconditionFailed -> ()
+                                    | :? CosmosException as error when error.StatusCode = HttpStatusCode.PreconditionFailed ->
+                                        counts.Conflicts <- counts.Conflicts + 1
                             with
-                            | :? JsonException -> ()
+                            | :? JsonException -> counts.JsonErrors <- counts.JsonErrors + 1
                         | _ -> ()
 
             return result
         }
 
     /// Waits for an exact persisted state and changes only that document through optimistic concurrency.
-    let rewriteFrom<'T> state containerName grainType matches rewrite description =
+    let rewriteObserved<'T> state counts containerName grainType matches rewrite description =
         task {
             let timeoutAt = DateTime.UtcNow.AddSeconds(20.0)
             let mutable result = None
 
             while result.IsNone && DateTime.UtcNow < timeoutAt do
-                let! candidate = tryRewriteFrom<'T> state containerName grainType matches rewrite
+                let! candidate = tryRewriteFrom<'T> state counts containerName grainType matches rewrite
                 result <- candidate
 
                 if result.IsNone then do! System.Threading.Tasks.Task.Delay 10
@@ -156,6 +175,10 @@ module internal LibraryActorSnapshots =
                 result
                 |> Option.defaultWith (fun () -> invalidOp $"Timed out while waiting to rewrite {description}.")
         }
+
+    /// Rewrites a snapshot when the caller needs only the before and after values.
+    let rewriteFrom<'T> state containerName grainType matches rewrite description =
+        rewriteObserved<'T> state (RewriteObservations()) containerName grainType matches rewrite description
 
     /// Deletes and returns one exact persisted document so a visibility-gap test can restore it unchanged.
     let takeFrom<'T> (state: TestHostState) containerName grainType (matches: 'T -> bool) description =
@@ -5164,9 +5187,12 @@ module LibraryRestartScenarios =
 
                 match scenario with
                 | PendingRecovery ->
+                    let counts = LibraryActorSnapshots.RewriteObservations()
+
                     let pendingBump =
-                        LibraryActorSnapshots.rewriteFrom<LibraryControlDocument>
+                        LibraryActorSnapshots.rewriteObserved<LibraryControlDocument>
                             state
+                            counts
                             "grace-library-control"
                             "Grace.Library.Control.v2"
                             (fun control ->
@@ -5177,11 +5203,47 @@ module LibraryRestartScenarios =
                             id
                             $"Library control pending operation {updateYOperationId:D}"
 
-                    let interruptedSubmit = Client.PostAsync("/libraries/changes/submit", createJsonContent updateY)
-                    let! _ = pendingBump
-                    use! interruptedResponse = interruptedSubmit
-                    let! interruptedBody = interruptedResponse.Content.ReadAsStringAsync()
-                    Assert.That(interruptedResponse.StatusCode, Is.EqualTo(HttpStatusCode.InternalServerError), interruptedBody)
+                    // Dispose and report the terminal response even when the rewrite fails first.
+                    let interruptedSubmit =
+                        task {
+                            let! outcome =
+                                task {
+                                    try
+                                        use! response = Client.PostAsync("/libraries/changes/submit", createJsonContent updateY)
+                                        return Ok response.StatusCode
+                                    with
+                                    | error -> return Error(error.GetType().Name)
+                                }
+
+                            let summary =
+                                match outcome with
+                                | Ok status -> $"HTTP {int status}"
+                                | Error failure -> failure
+
+                            TestContext.Progress.WriteLine($"Library pending operation {updateYOperationId:D} submit={summary}")
+                            return outcome, summary
+                        }
+
+                    try
+                        let! _ = pendingBump
+                        TestContext.Progress.WriteLine($"Library pending operation {updateYOperationId:D} rewritten {counts}")
+                    with
+                    | error ->
+                        // Include the observation in the setup error without waiting past the rewrite deadline.
+                        let submit =
+                            if interruptedSubmit.IsCompletedSuccessfully then
+                                snd interruptedSubmit.Result
+                            else
+                                "in flight"
+
+                        raise (InvalidOperationException($"Library pending operation {updateYOperationId:D} rewrite failed. submit={submit} {counts}", error))
+
+                    let! outcome, _ = interruptedSubmit
+
+                    match outcome with
+                    | Ok status -> Assert.That(status, Is.EqualTo(HttpStatusCode.InternalServerError))
+                    | Error failure -> invalidOp $"Library submit failed with {failure}."
+
                     // The failed HTTP response has completed; no Library call may recover this repository before restart.
 
                     let! capturedControls = LibraryActorSnapshots.readFrom<LibraryControlDocument> state "grace-library-control" "Grace.Library.Control.v2"
