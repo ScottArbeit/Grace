@@ -594,11 +594,39 @@ module DirectoryVersion =
         RepositoryContentCounterOperationId
             $"directory-version:{relationship.DirectoryVersionId:N}:{relationship.StoragePoolId}:{relationship.ManifestAddress}:remove"
 
-    /// Caps the physical-deletion incoming probe at the first relationship that blocks deletion.
+    /// Caps each incoming page at one relationship for both retention and deletion.
     let private oneIncomingRelationshipBound =
         match ExactRelationshipReadBound.create 1 with
         | Ok bound -> bound
         | Error error -> invalidOp error
+
+    /// Stop on the first relationship. Empty pages prove absence only when the partition is exhausted.
+    let readIncomingRelationship (store: IExactRelationshipStore) repositoryId directoryVersionId (cancellationToken: CancellationToken) =
+        task {
+            let partition = ExactRelationshipPartition.IncomingDirectoryVersion(repositoryId, directoryVersionId)
+            let tokens = HashSet<string>(StringComparer.Ordinal)
+            let mutable token = None
+            let mutable reading = true
+            let mutable relationships = Array.empty
+
+            while reading do
+                cancellationToken.ThrowIfCancellationRequested()
+                let! page = store.EnumerateAsync(partition, oneIncomingRelationshipBound, token, cancellationToken)
+                relationships <- page.Relationships
+
+                match page.ContinuationToken with
+                | Some next when relationships.Length = 0 ->
+                    if
+                        String.IsNullOrWhiteSpace next
+                        || not (tokens.Add next)
+                    then
+                        invalidOp "Incoming relationship enumeration returned a blank or repeated continuation token."
+
+                    token <- Some next
+                | _ -> reading <- false
+
+            return relationships
+        }
 
     /// Builds the shared repository, storage-pool, and manifest actor key.
     let private manifestAccountingPrimaryKey (repositoryId: RepositoryId) (storagePoolId: StoragePoolId) (manifestAddress: ManifestAddress) =
@@ -853,23 +881,11 @@ module DirectoryVersion =
                     | Error graceError -> invalidOp graceError.Error
             }
 
-        /// Runs the one-shot incoming check and restart-safe outgoing convergence for physical deletion.
+        /// Runs the bounded incoming check and restart-safe outgoing convergence for physical deletion.
         member private this.ConvergePhysicalDeletion(metadata: EventMetadata, cancellationToken: CancellationToken) =
             let dependencies =
                 {
-                    EnumerateIncoming =
-                        fun repositoryId directoryVersionId cancellationToken ->
-                            task {
-                                let! page =
-                                    exactRelationships.EnumerateAsync(
-                                        ExactRelationshipPartition.IncomingDirectoryVersion(repositoryId, directoryVersionId),
-                                        oneIncomingRelationshipBound,
-                                        None,
-                                        cancellationToken
-                                    )
-
-                                return page.Relationships
-                            }
+                    EnumerateIncoming = readIncomingRelationship exactRelationships
                     Verify = fun relationship cancellationToken -> exactRelationships.VerifyAsync(relationship, cancellationToken)
                     EnsureAbsent = fun relationship cancellationToken -> exactRelationships.EnsureAbsentAsync(relationship, cancellationToken)
                     ReleaseManifest =

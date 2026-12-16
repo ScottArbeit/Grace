@@ -209,12 +209,6 @@ module ManifestContributionAccounting =
         | VisitChild of parentDirectoryVersionId: DirectoryVersionId * childDirectoryVersionId: DirectoryVersionId
         | ConvergeParentChild of parentDirectoryVersionId: DirectoryVersionId * childDirectoryVersionId: DirectoryVersionId
 
-    /// Caps the retained-child probe at the first exact incoming relationship.
-    let private oneIncomingRelationshipBound =
-        match ExactRelationshipReadBound.create 1 with
-        | Ok bound -> bound
-        | Error error -> invalidOp error
-
     /// Confirms the Reference actor still retains the same root named by this delivery.
     let private isCurrentLiveReference
         (dependencies: ManifestContributionAccountingDependencies)
@@ -368,14 +362,13 @@ module ManifestContributionAccounting =
                                 | ExactRelationshipPresence.Present -> ()
                                 | ExactRelationshipPresence.Absent ->
                                     let! incoming =
-                                        dependencies.ExactRelationships.EnumerateAsync(
-                                            ExactRelationshipPartition.IncomingDirectoryVersion(currentReference.RepositoryId, childDirectoryVersionId),
-                                            oneIncomingRelationshipBound,
-                                            None,
+                                        Grace.Actors.DirectoryVersion.readIncomingRelationship
+                                            dependencies.ExactRelationships
+                                            currentReference.RepositoryId
+                                            childDirectoryVersionId
                                             cancellationToken
-                                        )
 
-                                    if incoming.Relationships.Length > 0 then
+                                    if incoming.Length > 0 then
                                         let! latestReferenceStillLive =
                                             isCurrentLiveReference
                                                 dependencies
