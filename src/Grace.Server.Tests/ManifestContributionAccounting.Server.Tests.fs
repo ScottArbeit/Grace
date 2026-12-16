@@ -536,12 +536,12 @@ type ManifestCounterCapacityAspireTests() =
             let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
 
             let query =
-                QueryDefinition("SELECT * FROM c WHERE c.GrainType = @grainType AND c.State.ManifestAddress = @manifestAddress")
+                QueryDefinition("SELECT * FROM c WHERE c.PartitionKey = @scope AND c.PartitionKey2 = @grainType AND c.State.ManifestAddress = @manifestAddress")
+                    .WithParameter("@scope", $"{repositoryId:N}")
                     .WithParameter("@grainType", "RepoContentCounter")
                     .WithParameter("@manifestAddress", manifestAddress)
 
-            let options = QueryRequestOptions(PartitionKey = Nullable(PartitionKey $"{repositoryId:N}"))
-            use iterator = container.GetItemQueryStreamIterator(query, requestOptions = options)
+            use iterator = container.GetItemQueryStreamIterator(query)
             let sizes = ResizeArray<int * int>()
 
             while iterator.HasMoreResults do

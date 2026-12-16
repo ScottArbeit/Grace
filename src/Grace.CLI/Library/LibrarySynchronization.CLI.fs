@@ -156,28 +156,37 @@ module internal LibrarySynchronization =
         | _ -> None
 
     /// Resolves current item paths through materialized parent/name identity rather than duplicated descendant paths.
-    let rec private parentPath (items: LibraryItemDto array) (parent: LibraryParentDto) =
+    let rec private parentPathWith (findLive: Guid -> LibraryItemDto) (parent: LibraryParentDto) =
         match parent.Kind, parent.LibraryPath, parent.ItemId with
         | "root", Some path, None -> path
         | "item", None, Some id ->
-            let item =
-                items
-                |> Array.find (fun item -> item.ItemId = id && item.Tombstone.IsNone)
+            let item = findLive id
 
             let ns =
                 item.Namespace
                 |> Option.defaultWith (fun () -> invalidOp "Materialized Library parent has no namespace.")
 
-            parentPath items ns.Parent + "/" + ns.Name
+            parentPathWith findLive ns.Parent + "/" + ns.Name
         | _ -> invalidOp "Library parent does not identify a configured root or materialized directory."
 
+    /// Finds the first live materialized item with this identity.
+    let private findLiveItem (items: LibraryItemDto array) id =
+        items
+        |> Array.find (fun item -> item.ItemId = id && item.Tombstone.IsNone)
+
+    /// Resolves a parent from the materialized snapshot.
+    let private parentPath items = parentPathWith (findLiveItem items)
+
     /// Resolves a live item's current parent/name path.
-    let private itemPath items (item: LibraryItemDto) =
+    let private itemPathWith findLive (item: LibraryItemDto) =
         let ns =
             item.Namespace
             |> Option.defaultWith (fun () -> invalidOp "Library item has no live namespace.")
 
-        parentPath items ns.Parent + "/" + ns.Name
+        parentPathWith findLive ns.Parent + "/" + ns.Name
+
+    /// Resolves an item from the materialized snapshot.
+    let private itemPath items = itemPathWith (findLiveItem items)
 
     /// Resolves a parent's current path, or None when a folder on the way isn't live on this copy.
     let rec private tryParentPath (items: LibraryItemDto array) (parent: LibraryParentDto) =
@@ -1032,12 +1041,36 @@ module internal LibrarySynchronization =
                         None)
                 |> Option.defaultValue item)
 
-        /// Resolves only filesystem observation placement, leaving the materialized edit-base record untouched.
-        let observedPath (item: LibraryItemDto) =
-            itemPath
-                pathItems
-                (pathItems
-                 |> Array.find (fun current -> current.ItemId = item.ItemId))
+        let liveById = Collections.Generic.Dictionary<Guid, LibraryItemDto>()
+
+        for item in pathItems do
+            if item.Tombstone.IsNone then liveById.TryAdd(item.ItemId, item) |> ignore
+
+        /// Extend each index only as far as the original search would go. A later item may have a
+        /// missing parent. Use observed placements for paths but return the original edit bases.
+        let indexPaths includeItem =
+            let byPath = Collections.Generic.Dictionary<string, LibraryItemDto>(StringComparer.OrdinalIgnoreCase)
+            let mutable next = 0
+
+            /// Keep the first matching item even when several names compare equal on Windows.
+            let rec lookup path =
+                match byPath.TryGetValue(path) with
+                | true, item -> Some item
+                | _ when next = items.Length -> None
+                | _ ->
+                    let item = items[next]
+
+                    if item.Tombstone.IsNone && includeItem item then
+                        let observed = itemPathWith (fun id -> liveById[id]) liveById[item.ItemId]
+                        byPath.TryAdd(observed, item) |> ignore
+
+                    next <- next + 1
+                    lookup path
+
+            lookup
+
+        let directoryAt = indexPaths (fun item -> item.ItemKind = ItemKind.Directory)
+        let itemAt = indexPaths (fun _ -> true)
 
         // #1144: where each deleted folder kept for a save inside it sits now, so it isn't captured as a new folder.
         let keptFolders = Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -1166,20 +1199,13 @@ module internal LibrarySynchronization =
                     elif pathsEqual parentRelative libraryRoot then
                         Some { Kind = "root"; LibraryPath = Some libraryRoot; ItemId = None }
                     else
-                        items
-                        |> Array.tryFind (fun item ->
-                            item.ItemKind = ItemKind.Directory
-                            && item.Tombstone.IsNone
-                            && pathsEqual (observedPath item) parentRelative)
+                        directoryAt parentRelative
                         |> Option.map (fun item -> { Kind = "item"; LibraryPath = None; ItemId = Some item.ItemId })
 
                 /// A locked file has no observation, so it must never enter the directory or saved-file logic as None.
                 let captureEntry (parent: LibraryParentDto) =
                     let prior =
-                        items
-                        |> Array.tryFind (fun item ->
-                            item.Tombstone.IsNone
-                            && pathsEqual (observedPath item) relative)
+                        itemAt relative
                         |> Option.orElseWith (fun () ->
                             let prepared =
                                 operations

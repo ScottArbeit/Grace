@@ -817,7 +817,18 @@ module internal PhysicalDeletionRestartScenarios =
             let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
 
             try
-                let! _ = bounded (container.ReadItemAsync<JsonElement>(key.ItemId, PartitionKey key.PartitionKey))
+                let! _ =
+                    bounded (
+                        container.ReadItemAsync<JsonElement>(
+                            key.ItemId,
+                            PartitionKeyBuilder()
+                                .Add(key.PartitionKey)
+                                .Add("ExactRelationship")
+                                .Add(key.ItemId)
+                                .Build()
+                        )
+                    )
+
                 return true
             with
             | :? CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound -> return false
@@ -852,11 +863,11 @@ module internal PhysicalDeletionRestartScenarios =
             let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
 
             let query =
-                QueryDefinition("SELECT * FROM c WHERE c.GrainType = @grainType")
+                QueryDefinition("SELECT * FROM c WHERE c.PartitionKey = @scope AND c.PartitionKey2 = @grainType")
+                    .WithParameter("@scope", string repositoryId)
                     .WithParameter("@grainType", Grace.Actors.Constants.StateName.DirectoryVersion)
 
-            let options = QueryRequestOptions(PartitionKey = Nullable(PartitionKey(string repositoryId)))
-            use iterator = container.GetItemQueryIterator<JsonElement>(query, requestOptions = options)
+            use iterator = container.GetItemQueryIterator<JsonElement>(query)
 
             let names =
                 [
@@ -1446,6 +1457,283 @@ module internal PhysicalDeletionRestartScenarios =
                 }
         }
 
+/// Exercises continuation and eligibility independently of emulator page boundaries.
+type MigratedLookupTests() =
+    /// A continuation can precede a hit or run out without returning any rows.
+    [<Test>]
+    member _.TopOneReadsThroughEmptyPages() =
+        task {
+            for pages, expected in
+                [
+                    [ []; [ "match" ]; [ "unused" ] ], Some "match"
+                    [ []; [] ], None
+                ] do
+                let pending = Collections.Generic.Queue<string list>(pages)
+
+                let! actual =
+                    Grace.Actors.Services.firstQueryRow
+                        (fun () -> pending.Count > 0)
+                        (fun () -> System.Threading.Tasks.Task.FromResult(pending.Dequeue() :> seq<string>))
+
+                Assert.That(actual, Is.EqualTo(expected))
+                Assert.That(pages.Length - pending.Count, Is.EqualTo(2))
+        }
+
+    /// A failed continuation must never return even a previously populated accumulator.
+    [<TestCase(0)>]
+    [<TestCase(1)>]
+    member _.IncompleteValidationReadFails(successfulPages: int) =
+        task {
+            let mutable reads = 0
+
+            /// Supply a finite sequence ending in a timeout.
+            let read () =
+                reads <- reads + 1
+
+                if reads > successfulPages then
+                    System.Threading.Tasks.Task.FromException<int list>(TimeoutException())
+                else
+                    System.Threading.Tasks.Task.FromResult([ 1 ])
+
+            try
+                let! _ = Grace.Actors.Services.foldValidationPages (fun () -> reads <= successfulPages) read List.append []
+                Assert.Fail("A partial read returned successfully.")
+            with
+            | :? TimeoutException -> Assert.That(reads, Is.EqualTo(successfulPages + 1))
+        }
+
+    /// Empty continuations and successful empty exhaustion are ordinary results.
+    [<Test>]
+    member _.EmptyValidationPagesComplete() =
+        task {
+            let pages = Collections.Generic.Queue<int list>([ []; [] ])
+
+            let! rows =
+                Grace.Actors.Services.foldValidationPages
+                    (fun () -> pages.Count > 0)
+                    (fun () -> System.Threading.Tasks.Task.FromResult(pages.Dequeue()))
+                    List.append
+                    []
+
+            Assert.That(rows, Is.Empty)
+            Assert.That(pages.Count, Is.Zero)
+        }
+
+    /// Deleted and unrelated sets consume no space. Matching ties are deterministic.
+    [<Test>]
+    member _.EligibleValidationSetsSurvivePageBoundaries() =
+        let first, second = Guid.Parse("00000000-0000-0000-0000-000000000001"), Guid.Parse("00000000-0000-0000-0000-000000000002")
+        let branch = Guid.NewGuid()
+        let live = { Validation.ValidationSetDto.Default with ValidationSetId = first; TargetBranchId = branch }
+        let select = Grace.Actors.Services.collectValidationSets (fun dto -> dto.TargetBranchId = branch)
+        let unrelated = { live with TargetBranchId = Guid.NewGuid(); CreatedAt = SystemClock.Instance.GetCurrentInstant() }
+
+        let previous =
+            select
+                []
+                ({ live with DeletedAt = Some unrelated.CreatedAt }
+                 :: List.replicate 500 unrelated)
+
+        Assert.That(previous, Is.Empty)
+
+        let actual =
+            select
+                (select
+                    previous
+                    [
+                        { live with ValidationSetId = second }
+                    ])
+                [ live ]
+
+        Assert.That(
+            actual
+            |> Grace.Actors.Services.orderValidationSets
+            |> List.map (fun dto -> dto.ValidationSetId),
+            Is.EqualTo([ first; second ])
+        )
+
+        let matches =
+            [
+                for _ in 1..501 -> { live with ValidationSetId = Guid.NewGuid() }
+            ]
+
+        Assert.That(select [] matches |> List.length, Is.EqualTo(501))
+
+    /// A populated projection must belong to the requested grain and query scope.
+    [<Test>]
+    member _.ValidationPageRejectsUnusableOrMismatchedState() =
+        task {
+            let repository, id, promotion = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+
+            let page =
+                [
+                    Grace.Actors.Services.ActorIdValue(id = string id)
+                ]
+
+            /// Exercise the same page boundary as the actor-backed readers.
+            let reject matches row =
+                task {
+                    try
+                        let! _ = Grace.Actors.Services.loadValidationPage matches (fun _ -> System.Threading.Tasks.Task.FromResult(Some row)) page
+                        Assert.Fail("Invalid state reached aggregation.")
+                    with
+                    | :? InvalidOperationException -> ()
+                }
+
+            let setMatches = Grace.Actors.Services.matchesValidationSet repository
+            let resultMatches = Grace.Actors.Services.matchesValidationResult repository promotion 1
+            do! reject setMatches Validation.ValidationSetDto.Default
+            do! reject resultMatches Validation.ValidationResultDto.Default
+            let live = { Validation.ValidationSetDto.Default with RepositoryId = repository; ValidationSetId = id; TargetBranchId = Guid.NewGuid() }
+
+            let result =
+                { Validation.ValidationResultDto.Default with
+                    RepositoryId = repository
+                    ValidationResultId = id
+                    PromotionSetId = Some promotion
+                    StepsComputationAttempt = Some 1
+                    ValidationName = "build"
+                    ValidationVersion = "1"
+                }
+
+            do! reject setMatches { live with ValidationSetId = Guid.NewGuid() }
+            do! reject setMatches { live with RepositoryId = Guid.NewGuid() }
+            do! reject setMatches { live with TargetBranchId = Guid.Empty }
+            do! reject resultMatches { result with ValidationResultId = Guid.NewGuid() }
+            do! reject resultMatches { result with RepositoryId = Guid.NewGuid() }
+            do! reject resultMatches { result with PromotionSetId = Some(Guid.NewGuid()) }
+            do! reject resultMatches { result with StepsComputationAttempt = Some 2 }
+        }
+
+    /// A complete result page retains entries already accepted by the write contract.
+    [<TestCase(" ", "1")>]
+    [<TestCase("build", " ")>]
+    member _.ValidationPagePreservesAcceptedResultNamesAndVersions(name: string, version: string) =
+        task {
+            let repository, id, promotion = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+
+            let row =
+                { Validation.ValidationResultDto.Default with
+                    RepositoryId = repository
+                    ValidationResultId = id
+                    PromotionSetId = Some promotion
+                    StepsComputationAttempt = Some 1
+                    ValidationName = name
+                    ValidationVersion = version
+                }
+
+            let matches = Grace.Actors.Services.matchesValidationResult repository promotion 1
+            let load _ = System.Threading.Tasks.Task.FromResult(Some row)
+
+            let page =
+                [
+                    Grace.Actors.Services.ActorIdValue(id = string id)
+                ]
+
+            let! actual = Grace.Actors.Services.loadValidationPage matches load page
+            Assert.That(actual, Is.EqualTo([ row ]))
+        }
+
+    /// Each projected id is loaded once. Repeated requirements take one slot across pages.
+    [<Test>]
+    member _.ValidationReadsScaleWithProjectedIds() =
+        task {
+            let repository = Guid.NewGuid()
+            let branch = Guid.NewGuid()
+
+            let requirement: Validation.Validation =
+                { Name = "build"; Version = "1"; RequiredForApply = true; ExecutionMode = Validation.ValidationExecutionMode.Synchronous }
+
+            let ids = [ for _ in 1..501 -> Guid.NewGuid() ]
+            let pages = Collections.Generic.Queue<_>(ids |> List.chunkBySize 100)
+            let calls = Collections.Concurrent.ConcurrentBag<Guid>()
+
+            /// Resolve a synthetic live set without accessing a store.
+            let load id =
+                calls.Add id
+
+                System.Threading.Tasks.Task.FromResult(
+                    Some
+                        { Validation.ValidationSetDto.Default with
+                            RepositoryId = repository
+                            ValidationSetId = id
+                            TargetBranchId = branch
+                            Validations = [ requirement ]
+                        }
+                )
+
+            /// Supply one projection page per read.
+            let read () =
+                let page =
+                    pages.Dequeue()
+                    |> List.map (fun id -> Grace.Actors.Services.ActorIdValue(id = string id))
+
+                Grace.Actors.Services.loadValidationPage (Grace.Actors.Services.matchesValidationSet repository) load page
+
+            let mutable reads = 0
+
+            let! requirements =
+                Grace.Actors.Services.foldValidationPages
+                    (fun () -> pages.Count > 0)
+                    (fun () ->
+                        reads <- reads + 1
+                        read ())
+                    (Grace.Actors.Services.collectRequirements branch)
+                    []
+
+            Assert.That(reads, Is.EqualTo(6))
+            Assert.That(calls.ToArray(), Is.EquivalentTo(ids))
+            Assert.That(requirements |> List.map (fun (_, _, v) -> v), Is.EqualTo([ requirement ]))
+        }
+
+    /// Only a pass on the requested attempt discharges a requirement, even across many later results.
+    [<Test>]
+    member _.AnyMatchingPassSurvivesLaterResults() =
+        let promotion = Guid.NewGuid()
+        let template = Validation.ValidationResultDto.Default
+
+        let required: Validation.Validation =
+            { Name = "Build"; Version = "V1"; ExecutionMode = Validation.ValidationExecutionMode.Synchronous; RequiredForApply = true }
+
+        let passing =
+            { template with
+                PromotionSetId = Some promotion
+                StepsComputationAttempt = Some 2
+                ValidationName = "build"
+                ValidationVersion = "v1"
+                Output = { template.Output with Status = Validation.ValidationStatus.Pass }
+            }
+
+        let check = Grace.Actors.Services.remainingValidations promotion 2
+
+        let others =
+            [
+                { passing with StepsComputationAttempt = Some 1 }
+                { passing with PromotionSetId = Some(Guid.NewGuid()) }
+                { passing with ValidationVersion = "v2" }
+                { passing with Output = { passing.Output with Status = Validation.ValidationStatus.Fail } }
+            ]
+
+        let additional = { required with Name = "Package" }
+        let pending = check [ required; additional ] others
+        Assert.That(pending, Is.EqualTo([ required; additional ]))
+        let later = List.replicate 100 { passing with ValidationName = "lint"; CreatedAt = SystemClock.Instance.GetCurrentInstant() }
+
+        let actual =
+            [ 1..50 ]
+            |> List.fold (fun state _ -> check state later) (check pending [ passing ])
+
+        Assert.That(actual, Is.EqualTo([ additional ]))
+
+        Assert.That(
+            check
+                actual
+                [
+                    { passing with ValidationName = "Package" }
+                ],
+            Is.Empty
+        )
+
 /// Owns durable actor state carried across the shared Grace.Server restart fixture.
 module internal RestartDurabilityScenario =
 
@@ -1510,6 +1798,11 @@ module internal RestartDurabilityScenario =
             let! repositoryAfterRestart = RestartDurabilityHelpers.getRepositoryAsync context.RepositoryId
             Assert.That(repositoryAfterRestart.RepositoryId, Is.EqualTo(context.RepositoryBeforeRestart.RepositoryId))
 
+            // Resolve by number before any id lookup can warm the restarted server.
+            let! byNumber = RestartDurabilityHelpers.getWorkItemAsync context.RepositoryId (string context.FirstWorkItem.WorkItemNumber)
+            TestContext.Out.WriteLine($"WorkItem {byNumber.WorkItemNumber} resolved to {byNumber.WorkItemId}")
+            Assert.That(byNumber.WorkItemId, Is.EqualTo(context.FirstWorkItem.WorkItemId))
+
             let! firstWorkItemAfterRestart = RestartDurabilityHelpers.getWorkItemAsync context.RepositoryId context.FirstWorkItemId
 
             Assert.That(firstWorkItemAfterRestart.WorkItemId, Is.EqualTo(context.FirstWorkItem.WorkItemId))
@@ -1539,11 +1832,96 @@ module internal RestartDurabilityScenario =
             Assert.That(reminderAfterRestart.ReminderTime, Is.EqualTo(context.ReminderFireAt))
         }
 
+/// Verifies the exact documents reached by a public Save after the server has restarted.
+module private SavedPoints =
+    open Microsoft.Azure.Cosmos
+    open System.Text.Json
+
+    /// Creates a Branch and saves a nested file through the public routes.
+    let prepareAsync () =
+        task {
+            let! repo = RestartDurabilityHelpers.createRepositoryAsync "restart-points"
+            let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repo
+            let! branch, file, reference = BranchServerTestHelpers.createAnnotatableReferenceAsync repo (Seq.head branches)
+            return repo, branch.BranchId, branch.LatestSave.DirectoryId, reference, file.RelativePath
+        }
+
+    /// Check each component independently, keeping the actual Orleans document id fixed.
+    let verifyAsync (repo: string, branch: Guid, directory: Guid, reference: Guid, path: RelativePath) =
+        task {
+            let! result = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repo directory
+
+            Assert.That(
+                result.DirectoryVersion.Files
+                |> Seq.map (fun file -> file.RelativePath),
+                Does.Contain(path)
+            )
+
+            let! references = BranchServerTestHelpers.getBranchReferencesAsync repo (string branch)
+
+            Assert.That(
+                (references
+                 |> Array.find (fun r -> r.ReferenceId = reference))
+                    .DirectoryId,
+                Is.EqualTo(directory)
+            )
+
+            let! state = AspireTestHost.startAsync testUserId
+            use client = AspireTestHost.createCosmosClient state
+            let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
+
+            for kind, grain in
+                [
+                    Grace.Actors.Constants.StateName.DirectoryVersion, directory
+                    Grace.Actors.Constants.StateName.Reference, reference
+                ] do
+                let key = $"{grain:N}"
+
+                let query =
+                    QueryDefinition("SELECT * FROM c WHERE c.PartitionKey = @repo AND c.PartitionKey2 = @kind AND c.PartitionKey3 = @key")
+                        .WithParameter("@repo", repo)
+                        .WithParameter("@kind", kind)
+                        .WithParameter("@key", key)
+
+                use iterator = container.GetItemQueryIterator<JsonElement>(query)
+                let rows = ResizeArray<JsonElement>()
+
+                while iterator.HasMoreResults do
+                    let! page = iterator.ReadNextAsync()
+                    rows.AddRange(page)
+                    TestContext.Out.WriteLine($"query {kind} count={page.Count} RU={page.RequestCharge}")
+
+                Assert.That(rows.Count, Is.EqualTo(1))
+                let id = rows[ 0 ].GetProperty("id").GetString()
+                Assert.That(rows[ 0 ].GetProperty("GrainType").GetString(), Is.EqualTo(kind))
+                Assert.That(id, Is.Not.EqualTo(key))
+
+                for scope, name, value, expected in
+                    [
+                        repo, kind, key, HttpStatusCode.OK
+                        repositoryIds[0], kind, key, HttpStatusCode.NotFound
+                        repo, "wrong", key, HttpStatusCode.NotFound
+                        repo, kind, "wrong", HttpStatusCode.NotFound
+                    ] do
+                    let point =
+                        PartitionKeyBuilder()
+                            .Add(scope)
+                            .Add(name)
+                            .Add(value)
+                            .Build()
+
+                    use! read = container.ReadItemStreamAsync(id, point)
+                    let bytes = if read.IsSuccessStatusCode then read.Content.Length else 0L
+                    TestContext.Out.WriteLine($"id={id} point={point} status={read.StatusCode} RU={read.Headers.RequestCharge} bytes={bytes}")
+                    Assert.That(read.StatusCode, Is.EqualTo(expected))
+        }
+
 /// Exercises ordinary restart expectations around one deliberate Grace.Server stop/start window.
 [<TestFixture>]
 [<NonParallelizable>]
 [<FixtureLifeCycle(LifeCycle.SingleInstance)>]
 type SharedGraceServerRestartScenarios() =
+    let mutable savedPoints = None
     let mutable agentSessionContext: AgentSessionRestartScenario.Context option = None
     let mutable approvalContext: ApprovalRestartScenario.Context option = None
     let mutable webhookContext: WebhookRestartScenario.Context option = None
@@ -1572,6 +1950,9 @@ type SharedGraceServerRestartScenarios() =
                 Assert.That(beforeRestartHealth.StatusCode, Is.EqualTo(HttpStatusCode.OK), beforeRestartHealthBody)
             with
             | ex -> return raise (InvalidOperationException("Shared Grace.Server restart server-health preparation failed.", ex))
+
+            let! points = SavedPoints.prepareAsync ()
+            savedPoints <- Some points
 
             let! preparedAgentSession = AgentSessionRestartScenario.prepareAsync ()
             agentSessionContext <- Some preparedAgentSession
@@ -1636,6 +2017,10 @@ type SharedGraceServerRestartScenarios() =
 
             restartEvidence <- Some observedRestart
         }
+
+    /// Reads the saved file and Reference and verifies full point routing against the retained store.
+    [<Test>]
+    member _.SavedPointsSurviveRestart() = SavedPoints.verifyAsync (requireContext "Saved points" savedPoints)
 
     /// Verifies fresh restart transitions, HTTP readiness, and `/healthz` after the shared restart.
     [<Test>]

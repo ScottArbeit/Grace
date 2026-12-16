@@ -31,11 +31,21 @@ module ManifestContributionAccounting =
         member val id = String.Empty with get, set
         member val PartitionKey = String.Empty with get, set
 
+    /// Addresses one edge within its canonical relationship partition.
+    let private relationshipKey (scope: string) (id: string) =
+        PartitionKeyBuilder()
+            .Add(scope)
+            .Add("ExactRelationship")
+            .Add(id)
+            .Build()
+
     /// Creates the exact JSON property names required by the shared Cosmos container.
     let internal createExactRelationshipWriteDocument itemId partitionKey =
         let document = Dictionary<string, obj>()
         document["id"] <- itemId
         document["PartitionKey"] <- partitionKey
+        document["PartitionKey2"] <- "ExactRelationship"
+        document["PartitionKey3"] <- itemId
         document
 
     /// Implements conflict-safe exact relationship operations in the existing Grace Cosmos container.
@@ -54,7 +64,7 @@ module ManifestContributionAccounting =
                     let document = createExactRelationshipWriteDocument key.ItemId key.PartitionKey
 
                     try
-                        let! _ = container.CreateItemAsync(document, PartitionKey key.PartitionKey, cancellationToken = cancellationToken)
+                        let! _ = container.CreateItemAsync(document, relationshipKey key.PartitionKey key.ItemId, cancellationToken = cancellationToken)
 
                         ManifestContributionTelemetry.recordRelationship ManifestContributionRelationshipOperation.EnsurePresent relationship "changed"
 
@@ -77,7 +87,7 @@ module ManifestContributionAccounting =
                         let! _ =
                             container.DeleteItemAsync<ExactRelationshipDocument>(
                                 key.ItemId,
-                                PartitionKey key.PartitionKey,
+                                relationshipKey key.PartitionKey key.ItemId,
                                 cancellationToken = cancellationToken
                             )
 
@@ -100,11 +110,13 @@ module ManifestContributionAccounting =
 
                     let maximumCount = ExactRelationshipReadBound.value bound
 
-                    let requestOptions = QueryRequestOptions(PartitionKey = Nullable(PartitionKey partitionKey), MaxItemCount = Nullable maximumCount)
+                    let requestOptions = QueryRequestOptions(MaxItemCount = Nullable maximumCount)
 
                     use iterator =
                         container.GetItemQueryIterator<ExactRelationshipDocument>(
-                            QueryDefinition("SELECT c.id, c.PartitionKey FROM c"),
+                            QueryDefinition("SELECT c.id, c.PartitionKey FROM c WHERE c.PartitionKey = @scope AND c.PartitionKey2 = @type")
+                                .WithParameter("@scope", partitionKey)
+                                .WithParameter("@type", "ExactRelationship"),
                             continuationToken |> Option.toObj,
                             requestOptions
                         )
@@ -139,7 +151,11 @@ module ManifestContributionAccounting =
 
                     try
                         let! _ =
-                            container.ReadItemAsync<ExactRelationshipDocument>(key.ItemId, PartitionKey key.PartitionKey, cancellationToken = cancellationToken)
+                            container.ReadItemAsync<ExactRelationshipDocument>(
+                                key.ItemId,
+                                relationshipKey key.PartitionKey key.ItemId,
+                                cancellationToken = cancellationToken
+                            )
 
                         ManifestContributionTelemetry.recordRelationship ManifestContributionRelationshipOperation.Verify relationship "present"
 

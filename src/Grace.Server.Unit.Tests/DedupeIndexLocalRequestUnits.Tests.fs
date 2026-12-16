@@ -187,6 +187,8 @@ module DedupeIndexLocalRequestUnits =
         document["id"] <- JsonValue.Create $"{grainType}__{key}"
         document["GrainType"] <- JsonValue.Create grainType
         document["PartitionKey"] <- JsonValue.Create key
+        document["PartitionKey2"] <- JsonValue.Create grainType
+        document["PartitionKey3"] <- JsonValue.Create key
         document.ToJsonString()
 
     /// ContentBlockMetadata for a one-chunk block: its range is active once a saved manifest holds it.
@@ -301,13 +303,13 @@ module DedupeIndexLocalRequestUnits =
 
                 let windows =
                     {
-                        GrainType = "dedupeblockwindows"
+                        GrainType = Grace.Actors.Constants.StateName.DedupeBlockWindows
                         Key = key
                         Writes =
                             [|
-                                grainDocument "dedupeblockwindows" key finalized
-                                grainDocument "dedupeblockwindows" key opened
-                                grainDocument "dedupeblockwindows" key posted
+                                grainDocument Grace.Actors.Constants.StateName.DedupeBlockWindows key finalized
+                                grainDocument Grace.Actors.Constants.StateName.DedupeBlockWindows key opened
+                                grainDocument Grace.Actors.Constants.StateName.DedupeBlockWindows key posted
                             |]
                     }
 
@@ -322,11 +324,11 @@ module DedupeIndexLocalRequestUnits =
                             | None -> failwith "The synthetic posting reference was not added."
 
                         {
-                            GrainType = "dedupetokenposting"
+                            GrainType = Grace.Actors.Constants.StateName.DedupeTokenPosting
                             Key = postingKey
                             Writes =
                                 [|
-                                    grainDocument "dedupetokenposting" postingKey state
+                                    grainDocument Grace.Actors.Constants.StateName.DedupeTokenPosting postingKey state
                                 |]
                         })
 
@@ -335,11 +337,11 @@ module DedupeIndexLocalRequestUnits =
         {
             Manifest =
                 {
-                    GrainType = "dedupemanifest"
+                    GrainType = Grace.Actors.Constants.StateName.DedupeManifest
                     Key = manifestKey
                     Writes =
                         [|
-                            grainDocument "dedupemanifest" manifestKey manifestRecord
+                            grainDocument Grace.Actors.Constants.StateName.DedupeManifest manifestKey manifestRecord
                         |]
                 }
             BlockWindows = windowsAndPostings |> Array.map fst
@@ -726,7 +728,7 @@ type DedupeIndexLocalRequestUnitsTests() =
     /// create and one replace); fresh keys and successful operations with no retries; metadata versions 1 and 2 stand
     /// in for the real ones; each document's grain type and id follow the in-process harness's names, and its id is a
     /// scratch GUID when sent, so its bytes can differ from what grain storage writes; the container is a new one with
-    /// the default indexing policy and partition key path /PartitionKey.
+    /// the default indexing policy and primary three-level partition key.
     [<Test; Explicit("Measurement: run only by selecting MeasureDedupeIndexRequestUnitsOnLocalEmulator.")>]
     member _.MeasureDedupeIndexRequestUnitsOnLocalEmulator() =
         task {
@@ -766,14 +768,35 @@ type DedupeIndexLocalRequestUnitsTests() =
 
                 try
                     let! database = client.CreateDatabaseAsync(databaseId)
-                    let! created = database.Database.CreateContainerAsync(ContainerProperties("dedupe-index", "/PartitionKey"))
+
+                    let! created =
+                        database.Database.CreateContainerAsync(
+                            ContainerProperties(
+                                "dedupe-index",
+                                [|
+                                    "/PartitionKey"
+                                    "/PartitionKey2"
+                                    "/PartitionKey3"
+                                |]
+                            )
+                        )
+
                     let container = created.Container
 
-                    let create (key: string) (document: string) =
+                    /// Build the complete point key independently of the scratch document id.
+                    let point (record: DedupeIndexLocalRequestUnits.SyntheticRecord) =
+                        PartitionKeyBuilder()
+                            .Add(record.Key)
+                            .Add(record.GrainType)
+                            .Add(record.Key)
+                            .Build()
+
+                    let create (key: PartitionKey) (document: string) =
                         let id = DedupeIndexLocalRequestUnits.scratchId ()
+
                         DedupeIndexLocalRequestUnits.sendAs id document (Measurement.DedupeIndexMeasurement.createScratchChargeAsync container key id)
 
-                    let replace (key: string) (before: string) (after: string) =
+                    let replace (key: PartitionKey) (before: string) (after: string) =
                         let id = DedupeIndexLocalRequestUnits.scratchId ()
                         let beforePayload = DedupeIndexLocalRequestUnits.withId id before
 
@@ -782,11 +805,12 @@ type DedupeIndexLocalRequestUnitsTests() =
                             after
                             (Measurement.DedupeIndexMeasurement.replaceScratchChargeAsync container key id beforePayload)
 
-                    let read (key: string) (document: string) =
+                    let read (key: PartitionKey) (document: string) =
                         let id = DedupeIndexLocalRequestUnits.scratchId ()
+
                         DedupeIndexLocalRequestUnits.sendAs id document (Measurement.DedupeIndexMeasurement.pointReadScratchChargeAsync container key id)
 
-                    let missing (key: string) =
+                    let missing (key: PartitionKey) =
                         task {
                             let id = DedupeIndexLocalRequestUnits.scratchId ()
                             let! charge = Measurement.DedupeIndexMeasurement.missingPointReadChargeAsync container key id
@@ -806,16 +830,16 @@ type DedupeIndexLocalRequestUnitsTests() =
                         }
 
                     let manifest = records.Manifest
-                    let! manifestRead = each [| manifest |] (fun record -> missing record.Key)
-                    let! manifestCreate = each [| manifest |] (fun record -> create record.Key record.Writes[0])
-                    let! windowRead = each records.BlockWindows (fun record -> missing record.Key)
-                    let! windowCreate = each records.BlockWindows (fun record -> create record.Key record.Writes[0])
-                    let! windowOpen = each records.BlockWindows (fun record -> replace record.Key record.Writes[0] record.Writes[1])
-                    let! windowPosted = each records.BlockWindows (fun record -> replace record.Key record.Writes[1] record.Writes[2])
-                    let! postingRead = each records.Postings (fun record -> missing record.Key)
-                    let! postingCreate = each records.Postings (fun record -> create record.Key record.Writes[0])
-                    let! discoveryPostings = each records.Postings (fun record -> read record.Key record.Writes[0])
-                    let! discoveryWindows = each records.BlockWindows (fun record -> read record.Key record.Writes[2])
+                    let! manifestRead = each [| manifest |] (fun record -> missing (point record))
+                    let! manifestCreate = each [| manifest |] (fun record -> create (point record) record.Writes[0])
+                    let! windowRead = each records.BlockWindows (fun record -> missing (point record))
+                    let! windowCreate = each records.BlockWindows (fun record -> create (point record) record.Writes[0])
+                    let! windowOpen = each records.BlockWindows (fun record -> replace (point record) record.Writes[0] record.Writes[1])
+                    let! windowPosted = each records.BlockWindows (fun record -> replace (point record) record.Writes[1] record.Writes[2])
+                    let! postingRead = each records.Postings (fun record -> missing (point record))
+                    let! postingCreate = each records.Postings (fun record -> create (point record) record.Writes[0])
+                    let! discoveryPostings = each records.Postings (fun record -> read (point record) record.Writes[0])
+                    let! discoveryWindows = each records.BlockWindows (fun record -> read (point record) record.Writes[2])
                     let row = DedupeIndexLocalRequestUnits.tableRow
 
                     let total (groups: DedupeIndexLocalRequestUnits.Sample array list) =

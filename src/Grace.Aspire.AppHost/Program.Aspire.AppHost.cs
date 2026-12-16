@@ -21,6 +21,9 @@ using static Shared::Grace.Shared.Constants;
 
 public partial class Program
 {
+    /// <summary>Scope, persisted state type and grain key for the primary store.</summary>
+    internal static readonly string[] PrimaryPaths = ["/PartitionKey", "/PartitionKey2", "/PartitionKey3"];
+
     /// <summary>Defines the fixed Library Cosmos containers and their ordered hierarchical partition-key paths.</summary>
     internal static readonly IReadOnlyDictionary<string, string[]> LibraryContainers =
         new Dictionary<string, string[]>(StringComparer.Ordinal)
@@ -643,7 +646,7 @@ public partial class Program
 #pragma warning restore ASPIRECOSMOSDB001
 
                     var cosmosDatabase = cosmos.AddCosmosDatabase(cosmosDatabaseName);
-                    _ = cosmosDatabase.AddContainer(cosmosDbContainerName, "/PartitionKey");
+                    _ = cosmosDatabase.AddContainer(cosmosDbContainerName, PrimaryPaths);
 
                     foreach (var libraryContainer in LibraryContainers)
                     {
@@ -806,7 +809,7 @@ public partial class Program
 
                 var cosmos = builder.AddAzureCosmosDB("cosmos");
                 var cosmosDatabase = cosmos.AddCosmosDatabase(configuration[getConfigKey(EnvironmentVariables.AzureCosmosDBDatabaseName)] ?? "grace-dev");
-                _ = cosmosDatabase.AddContainer(configuration[getConfigKey(EnvironmentVariables.AzureCosmosDBContainerName)] ?? "grace-events", "/PartitionKey");
+                _ = cosmosDatabase.AddContainer(configuration[getConfigKey(EnvironmentVariables.AzureCosmosDBContainerName)] ?? "grace-events", PrimaryPaths);
 
                 foreach (var libraryContainer in LibraryContainers)
                 {

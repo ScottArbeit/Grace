@@ -252,12 +252,12 @@ module RepositoryStorageMeter =
 
                 let query =
                     QueryDefinition(
-                        "SELECT c.State.StoragePoolId, c.State.ManifestAddress FROM c WHERE c.GrainType = @grainType AND c.PartitionKey = @partitionKey AND c.State.PendingMeterChangeCount > 0"
+                        "SELECT c.State.StoragePoolId, c.State.ManifestAddress FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey AND c.State.PendingMeterChangeCount > 0"
                     )
                         .WithParameter("@grainType", StateName.RepositoryContentCounter)
                         .WithParameter("@partitionKey", partitionKey)
 
-                let options = QueryRequestOptions(PartitionKey = Nullable(PartitionKey partitionKey), MaxItemCount = Nullable SweepBatchLimit)
+                let options = QueryRequestOptions(MaxItemCount = Nullable SweepBatchLimit)
                 use iterator = container.GetItemQueryIterator<JsonElement>(query, requestOptions = options)
                 let targets = List<CounterTarget>()
 

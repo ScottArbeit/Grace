@@ -1000,6 +1000,85 @@ type CacheServerIntegrationTests() =
                         )
         }
 
+    /// Reads the fixture payload through a new Cache with one reader assignment.
+    [<TestCase("User")>]
+    [<TestCase("Group")>]
+    member _.RepositoryReaderCanFillColdCache(principalType: string) =
+        task {
+            let repositoryId = repositoryIds[0]
+            let payload = Encoding.UTF8.GetBytes($"zip-{Guid.NewGuid():N}")
+
+            let file =
+                FileVersion.CreateWithHashes
+                    (RelativePath "src/sample.txt")
+                    (BranchServerTestHelpers.sha256Hex payload)
+                    (BranchServerTestHelpers.blake3Hex payload)
+                    String.Empty
+                    false
+                    (int64 payload.Length)
+
+            let child = BranchServerTestHelpers.createDirectoryVersionWithFile repositoryId (RelativePath "src") file
+            let directoryVersion = BranchServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId Constants.RootDirectoryPath [ child ]
+            do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId payload file
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ child; directoryVersion ]
+
+            let callerId = string (Guid.NewGuid())
+            let principalId = if principalType = "Group" then string (Guid.NewGuid()) else callerId
+            do! changePrincipalReaderRole principalType true principalId repositoryId
+            let root = Path.Combine(Path.GetTempPath(), "grace-cache-server-tests", Guid.NewGuid().ToString("N"))
+            Directory.CreateDirectory(root) |> ignore
+            use cache = startCache root
+            use cacheClient = new HttpClient()
+            use caller = createCallerClient callerId
+
+            try
+                if principalType = "Group" then
+                    caller.DefaultRequestHeaders.Add("x-grace-groups", principalId)
+
+                do! useRecordedCacheAddress root cache cacheClient
+                do! waitForCache cacheClient
+                let artifactPath = $"/repositories/{repositoryId}/directory-version-zips/{directoryVersion.DirectoryVersionId}"
+                let! publicKey = cacheClient.GetFromJsonAsync<P256PublicJwk>("/fill-public-key", Constants.JsonSerializerOptions)
+
+                let getArtifact grant =
+                    task {
+                        use request = new HttpRequestMessage(HttpMethod.Get, artifactPath)
+                        request.Headers.Authorization <- Headers.AuthenticationHeaderValue("Bearer", grant)
+                        return! cacheClient.SendAsync(request)
+                    }
+
+                let parameters = PrepareDirectoryVersionZipParameters()
+                parameters.RepositoryId <- repositoryId
+                parameters.DirectoryVersionId <- string directoryVersion.DirectoryVersionId
+                parameters.CachePublicKey <- publicKey
+                use! response = caller.PostAsync("/cache/prepareDirectoryVersionZip", createJsonContent parameters)
+                Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK))
+                let! result = deserializeContent<GraceReturnValue<DirectoryVersionZipPreparation>> response
+                let prepared = result.ReturnValue
+                Assert.That(prepared.Artifact.Route, Is.EqualTo(artifactPath))
+                use! miss = getArtifact prepared.ArtifactGrant
+                Assert.That(miss.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+                use! fill = cacheClient.PostAsJsonAsync(artifactPath + "/fill", {| Permit = prepared.Permit |}, Constants.JsonSerializerOptions)
+                Assert.That(fill.StatusCode, Is.EqualTo(HttpStatusCode.NoContent))
+                use! hit = getArtifact prepared.ArtifactGrant
+                Assert.That(hit.StatusCode, Is.EqualTo(HttpStatusCode.OK))
+                Assert.That(hit.Content.Headers.ContentType.MediaType, Is.EqualTo("application/zip"))
+                let! bytes = hit.Content.ReadAsByteArrayAsync()
+                Assert.That(BranchServerTestHelpers.blake3Hex bytes, Is.EqualTo(prepared.Artifact.Blake3Hash))
+                use stream = new MemoryStream(bytes)
+                use zip = new System.IO.Compression.ZipArchive(stream)
+                use entry = zip.GetEntry("src/sample.txt").Open()
+                use content = new MemoryStream()
+                use gzip = new System.IO.Compression.GZipStream(entry, System.IO.Compression.CompressionMode.Decompress)
+                do! gzip.CopyToAsync(content)
+                Assert.That(content.ToArray(), Is.EqualTo(payload))
+                TestContext.Out.WriteLine($"{principalType} prepare 200 miss 404 fill 204 hit 200 ZIP {bytes.Length} bytes digest and payload match")
+            finally
+                if not cache.HasExited then cache.Kill(true)
+                cache.WaitForExit()
+                Directory.Delete(root, true)
+        }
+
     /// Proves stale preparation cannot issue a source, then runs one truthful miss-to-hit through both HTTP services.
     [<Test>]
     member _.``stale access fails before source and fresh permit fills through Cache``() =

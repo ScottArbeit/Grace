@@ -396,9 +396,25 @@ type ReferenceServer() =
                         }
 
                     let document =
-                        {| id = $"{referenceId}"; PartitionKey = partitionKey; GrainType = Grace.Actors.Constants.StateName.Reference; State = [| created |] |}
+                        {|
+                            id = $"{referenceId}"
+                            PartitionKey = partitionKey
+                            PartitionKey2 = Grace.Actors.Constants.StateName.Reference
+                            PartitionKey3 = $"{referenceId:N}"
+                            GrainType = Grace.Actors.Constants.StateName.Reference
+                            State = [| created |]
+                        |}
 
-                    let! _ = container.CreateItemAsync(document, PartitionKey(partitionKey))
+                    let! _ =
+                        container.CreateItemAsync(
+                            document,
+                            PartitionKeyBuilder()
+                                .Add(partitionKey)
+                                .Add(document.PartitionKey2)
+                                .Add(document.PartitionKey3)
+                                .Build()
+                        )
+
                     return referenceId
                 }
 

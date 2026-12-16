@@ -91,9 +91,11 @@ resource container 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/container
         ]
       }
       partitionKey: {
-        kind: 'Hash'
+        kind: 'MultiHash'
         paths: [
           '/PartitionKey'
+          '/PartitionKey2'
+          '/PartitionKey3'
         ]
         version: 2
       }

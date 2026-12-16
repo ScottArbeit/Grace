@@ -178,7 +178,9 @@ type RepositoryScopeAspireTests() =
             let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
 
             let query =
-                QueryDefinition("SELECT VALUE c.PartitionKey FROM c WHERE c.GrainType = @grainType AND c.State[0].Event.created.repositoryId = @repositoryId")
+                QueryDefinition(
+                    "SELECT VALUE c.PartitionKey FROM c WHERE c.PartitionKey2 = @grainType AND c.State[0].Event.created.repositoryId = @repositoryId"
+                )
                     .WithParameter("@grainType", StateName.Repository)
                     .WithParameter("@repositoryId", repositoryId)
 
