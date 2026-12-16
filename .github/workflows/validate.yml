@@ -138,6 +138,8 @@ jobs:
       GraceBuildNumber: ${{ github.run_number }}
       GraceSourceRevisionId: ${{ github.sha }}
       RUN_HOSTED_TESTS: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+      # Temporary timing probe for the Doctor root lookup on PR 1395.
+      GraceDoctorProbe: ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 1395 && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v6
       - &setup-dotnet
