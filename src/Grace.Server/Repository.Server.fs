@@ -864,13 +864,16 @@ module Repository =
                             let graceIds = context.Items[nameof GraceIds] :?> GraceIds
                             let includeDeleted = context.Items["IncludeDeleted"] :?> bool
 
-                            return!
-                                getBranches graceIds.OwnerId graceIds.OrganizationId graceIds.RepositoryId maxCount includeDeleted (getCorrelationId context)
+                            // Preserve the existing candidate set. The service orders by UpdatedAt only after hydration.
+                            let! branches =
+                                getBranches graceIds.OwnerId graceIds.OrganizationId graceIds.RepositoryId 1000 includeDeleted (getCorrelationId context)
+
+                            return Array.truncate maxCount branches
                         }
 
                     let! parameters = context |> parse<GetBranchesParameters>
                     context.Items.Add("IncludeDeleted", parameters.IncludeDeleted)
-                    let! result = processQuery context parameters validations 1000 query
+                    let! result = processQuery context parameters validations parameters.MaxCount query
 
                     let duration_ms = getDurationRightAligned_ms startTime
 
