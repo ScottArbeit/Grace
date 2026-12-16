@@ -67,6 +67,20 @@ module Program =
     [<InternalsVisibleTo("Grace.Server.Unit.Tests")>]
     do ()
 
+    /// Grace's scalar stores use custom key providers and require their existing /PartitionKey layout.
+    let internal validateScalarCosmosPartitionKey containerName (paths: IReadOnlyList<string>) =
+        if
+            isNull paths || paths.Count <> 1
+            || not (String.Equals(paths[0], "/PartitionKey", StringComparison.Ordinal))
+        then
+            let actual = if isNull paths then "unavailable" else String.Join(", ", paths)
+
+            raise (
+                OrleansConfigurationException(
+                    $"Cosmos container '{containerName}' requires the single partition-key path /PartitionKey. Actual paths: {actual}."
+                )
+            )
+
     /// Represents file logger used by Grace Server APIs and background services.
     type FileLogger(name: string, minLevel: LogLevel, writer: StreamWriter, scopeProvider: unit -> IExternalScopeProvider) =
         let emptyScope =
@@ -292,10 +306,15 @@ module Program =
                 poll 0
             | _ -> ()
 
-        /// Waits for the configured local Cosmos container to answer the same read Orleans performs during provider initialization.
-        let waitForCosmosReady (client: CosmosClient) databaseName containerName =
-            match AzureEnvironment.debugEnvironment with
-            | Some value when value.Equals("Local", StringComparison.OrdinalIgnoreCase) ->
+        /// Waits for local provisioning and checks the layout of Grace's scalar stores before Orleans accesses them.
+        let waitForCosmosReady (client: CosmosClient) databaseName containerName partitionKeyLevelCount =
+            let local =
+                AzureEnvironment.debugEnvironment
+                |> Option.exists (fun value -> value.Equals("Local", StringComparison.OrdinalIgnoreCase))
+
+            let scalar = partitionKeyLevelCount = 1
+
+            if local || scalar then
                 let sw = Stopwatch.StartNew()
                 let timeout = TimeSpan.FromSeconds(60.0)
                 let delay = TimeSpan.FromSeconds(1.0)
@@ -303,25 +322,27 @@ module Program =
                 /// Repeats the container probe while the local emulator finishes starting its query extension.
                 let rec poll attempt =
                     try
-                        client
-                            .GetContainer(databaseName, containerName)
-                            .ReadContainerAsync()
-                            .GetAwaiter()
-                            .GetResult()
-                        |> ignore
+                        let response =
+                            client
+                                .GetContainer(databaseName, containerName)
+                                .ReadContainerAsync()
+                                .GetAwaiter()
+                                .GetResult()
 
                         logToConsole $"Cosmos DB container '{containerName}' ready after {attempt} attempt(s)."
+                        response.Resource
                     with
+                    | _ when local && sw.Elapsed < timeout ->
+                        Thread.Sleep(delay)
+                        poll (attempt + 1)
                     | ex ->
-                        if sw.Elapsed >= timeout then
-                            logToConsole $"Cosmos DB endpoint was not ready after {timeout.TotalSeconds} seconds: {ex.Message}"
-                            reraise ()
-                        else
-                            Thread.Sleep(delay)
-                            poll (attempt + 1)
+                        logToConsole $"Cosmos DB container '{containerName}' was not ready after {sw.Elapsed.TotalSeconds:F1} seconds: {ex.Message}"
+                        reraise ()
 
-                poll 0
-            | _ -> ()
+                let metadata = poll 0
+
+                if scalar then
+                    validateScalarCosmosPartitionKey containerName metadata.PartitionKeyPaths
 
         let logDirectory =
             let directoryValue = Environment.GetEnvironmentVariable EnvironmentVariables.GraceLogDirectory
@@ -352,7 +373,7 @@ module Program =
 
             options.ConfigureCosmosClient (fun (serviceProvider: IServiceProvider) ->
                 let client = serviceProvider.GetRequiredService<CosmosClient>()
-                waitForCosmosReady client options.DatabaseName options.ContainerName
+                waitForCosmosReady client options.DatabaseName options.ContainerName partitionKeyLevelCount
                 ValueTask.FromResult(client))
 
         /// Registers one parameterized document-id provider without creating a type per partition depth.
@@ -471,7 +492,7 @@ module Program =
 
                                         new CosmosClient(azureCosmosDBConnectionString, cosmosClientOptions)
 
-                                waitForCosmosReady cosmosClient options.DatabaseName options.ContainerName
+                                waitForCosmosReady cosmosClient options.DatabaseName options.ContainerName options.PartitionKeyLevelCount
                                 ValueTask.FromResult(cosmosClient))),
                         typeof<GracePartitionKeyProvider>
                     )
