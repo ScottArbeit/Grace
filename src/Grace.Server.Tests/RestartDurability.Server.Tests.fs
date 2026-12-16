@@ -1605,6 +1605,35 @@ type MigratedLookupTests() =
             do! reject resultMatches { result with StepsComputationAttempt = Some 2 }
         }
 
+    /// A complete result page retains entries already accepted by the write contract.
+    [<TestCase(" ", "1")>]
+    [<TestCase("build", " ")>]
+    member _.ValidationPagePreservesAcceptedResultNamesAndVersions(name: string, version: string) =
+        task {
+            let repository, id, promotion = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+
+            let row =
+                { Validation.ValidationResultDto.Default with
+                    RepositoryId = repository
+                    ValidationResultId = id
+                    PromotionSetId = Some promotion
+                    StepsComputationAttempt = Some 1
+                    ValidationName = name
+                    ValidationVersion = version
+                }
+
+            let matches = Grace.Actors.Services.matchesValidationResult repository promotion 1
+            let load _ = System.Threading.Tasks.Task.FromResult(Some row)
+
+            let page =
+                [
+                    Grace.Actors.Services.ActorIdValue(id = string id)
+                ]
+
+            let! actual = Grace.Actors.Services.loadValidationPage matches load page
+            Assert.That(actual, Is.EqualTo([ row ]))
+        }
+
     /// Each projected id is loaded once. Repeated requirements take one slot across pages.
     [<Test>]
     member _.ValidationReadsScaleWithProjectedIds() =

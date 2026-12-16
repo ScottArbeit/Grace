@@ -4980,8 +4980,8 @@ module Services =
         && dto.RepositoryId = repositoryId
         && dto.PromotionSetId = Some promotionSetId
         && dto.StepsComputationAttempt = Some attempt
-        && not (String.IsNullOrWhiteSpace dto.ValidationName)
-        && not (String.IsNullOrWhiteSpace dto.ValidationVersion)
+        && not (String.IsNullOrEmpty dto.ValidationName)
+        && not (String.IsNullOrEmpty dto.ValidationVersion)
         && not (isNull (box dto.Output))
         && not (isNull (box dto.Output.Status))
 
