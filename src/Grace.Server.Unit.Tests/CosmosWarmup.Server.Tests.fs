@@ -10,6 +10,28 @@ open System.Threading.Tasks
 [<Parallelizable(ParallelScope.All)>]
 type CosmosWarmupServerTests() =
 
+    /// Keeps the scalar Grace stores compatible with the existing partition definition.
+    [<Test>]
+    member _.ScalarCosmosStoreAcceptsTheConfiguredPath() = Grace.Server.Program.validateScalarCosmosPartitionKey "grace-events" [| "/PartitionKey" |]
+
+    /// Both scalar stores reject a mismatched definition before performing grain operations.
+    [<TestCase("grace-events", "/GrainType")>]
+    [<TestCase("grace-library-control", "/partitionkey")>]
+    member _.ScalarCosmosStoreRejectsAnUnexpectedPath(containerName: string, actualPath: string) =
+        let error =
+            Assert.Throws<Orleans.Runtime.OrleansConfigurationException> (fun () ->
+                Grace.Server.Program.validateScalarCosmosPartitionKey containerName [| actualPath |])
+
+        Assert.That(error.Message, Does.Contain(containerName))
+        Assert.That(error.Message, Does.Contain("/PartitionKey"))
+
+    /// Declaring the right first path alone does not make a hierarchical container a scalar store.
+    [<Test>]
+    member _.ScalarCosmosStoreRejectsMultiplePaths() =
+        Assert.Throws<Orleans.Runtime.OrleansConfigurationException> (fun () ->
+            Grace.Server.Program.validateScalarCosmosPartitionKey "grace-events" [| "/PartitionKey"; "/PartitionKey2" |])
+        |> ignore
+
     /// Verifies failed sentinel cleanup prevents readiness until that same sentinel is removed.
     [<Test>]
     member _.CleanupFailurePreventsReadiness() =
