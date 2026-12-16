@@ -256,6 +256,8 @@ type ManifestContributionAccountingServerTests() =
         Assert.That(document.Keys, Does.Not.Contain("Id"))
         Assert.That(document["id"], Is.EqualTo("relationship-id"))
         Assert.That(document["PartitionKey"], Is.EqualTo("relationship-partition"))
+        Assert.That(document["PartitionKey2"], Is.EqualTo("ExactRelationship"))
+        Assert.That(document["PartitionKey3"], Is.EqualTo("relationship-id"))
 
     /// Verifies duplicate subscriber delivery converges through the same exact identities for every ReferenceType.
     [<Test>]

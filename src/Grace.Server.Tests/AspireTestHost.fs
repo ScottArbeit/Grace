@@ -1333,7 +1333,7 @@ module AspireTestHost =
 
                             let requiredContainers =
                                 seq {
-                                    yield containerName, [| "/PartitionKey" |]
+                                    yield containerName, Program.PrimaryPaths
 
                                     yield!
                                         Program.LibraryContainers
@@ -2591,7 +2591,16 @@ module AspireTestHost =
 
             while not found && DateTime.UtcNow < timeoutAt do
                 try
-                    let! _ = container.ReadItemAsync<JsonElement>(key.ItemId, PartitionKey key.PartitionKey, cancellationToken = CancellationToken.None)
+                    let! _ =
+                        container.ReadItemAsync<JsonElement>(
+                            key.ItemId,
+                            PartitionKeyBuilder()
+                                .Add(key.PartitionKey)
+                                .Add("ExactRelationship")
+                                .Add(key.ItemId)
+                                .Build(),
+                            cancellationToken = CancellationToken.None
+                        )
 
                     found <- true
                 with

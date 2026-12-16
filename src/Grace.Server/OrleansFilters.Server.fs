@@ -107,6 +107,35 @@ module Orleans =
                     }
                 )
 
+    /// Keeps the Orleans document id independent of the scope, persisted type and complete grain key.
+    type GraceDocumentIdProvider(options: Microsoft.Extensions.Options.IOptions<Orleans.Configuration.ClusterOptions>, scopes: Cosmos.IPartitionKeyProvider) =
+        let ids = Cosmos.DefaultDocumentIdProvider(options)
+
+        interface Cosmos.IDocumentIdProvider with
+            member _.GetDocumentIdentifiers(grainType, grainId) =
+                ValueTask<struct (string * string)>(
+                    task {
+                        let! scope = scopes.GetPartitionKey(grainType, grainId)
+                        return struct (ids.GetId(grainType, grainId), scope)
+                    }
+                )
+
+            member _.GetDocumentKey(grainType, grainId) =
+                ValueTask<Cosmos.CosmosDocumentKey>(
+                    task {
+                        let! scope = scopes.GetPartitionKey(grainType, grainId)
+
+                        let values =
+                            [|
+                                scope
+                                grainType
+                                grainId.Key.ToString()
+                            |]
+
+                        return Cosmos.CosmosDocumentKey(ids.GetId(grainType, grainId), values)
+                    }
+                )
+
     /// Centralizes pre‑ and post‑invoke behavior for all grains.
     type CorrelationLoggingFilter() =
         let log = loggerFactory.CreateLogger("OrleansFilters.Server")

@@ -171,10 +171,19 @@ module Application =
 
                     let container = cosmosClient.GetContainer(databaseName, containerName)
                     let sentinelId = $"grace-write-readiness-{Guid.NewGuid():N}"
-                    let sentinelPartitionKey = sentinelId
+
+                    let sentinelPartitionKey =
+                        PartitionKeyBuilder()
+                            .Add(sentinelId)
+                            .Add("Readiness")
+                            .Add(sentinelId)
+                            .Build()
+
                     let sentinel = Dictionary<string, obj>()
                     sentinel["id"] <- sentinelId
-                    sentinel["PartitionKey"] <- sentinelPartitionKey
+                    sentinel["PartitionKey"] <- sentinelId
+                    sentinel["PartitionKey2"] <- "Readiness"
+                    sentinel["PartitionKey3"] <- sentinelId
                     sentinel["kind"] <- "grace-cosmos-write-readiness"
 
                     /// Confirms the configured local Cosmos container accepts a durable item write.
@@ -182,7 +191,7 @@ module Application =
                         task {
                             let! _ = cosmosClient.ReadAccountAsync()
 
-                            let! _ = container.UpsertItemAsync(sentinel, PartitionKey sentinelPartitionKey, cancellationToken = probeCt)
+                            let! _ = container.UpsertItemAsync(sentinel, sentinelPartitionKey, cancellationToken = probeCt)
 
                             return ()
                         }
@@ -192,12 +201,7 @@ module Application =
                     let deleteSentinel probeCt =
                         task {
                             try
-                                let! _ =
-                                    container.DeleteItemAsync<Dictionary<string, obj>>(
-                                        sentinelId,
-                                        PartitionKey sentinelPartitionKey,
-                                        cancellationToken = probeCt
-                                    )
+                                let! _ = container.DeleteItemAsync<Dictionary<string, obj>>(sentinelId, sentinelPartitionKey, cancellationToken = probeCt)
 
                                 return ()
                             with

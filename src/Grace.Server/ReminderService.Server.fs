@@ -105,7 +105,7 @@ module ReminderService =
                             """
                             SELECT TOP @maxCount c.id as Id, c.State.Reminder.ReminderId AS ReminderId, c.State.Reminder.CorrelationId AS CorrelationId
                             FROM c
-                            WHERE c.GrainType = @grainType
+                            WHERE c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                                 AND c.State.Reminder.ReminderTime < GetCurrentDateTime()
                                 ORDER BY c._ts ASC

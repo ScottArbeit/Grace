@@ -589,7 +589,7 @@ module internal BaselineRuntime =
             let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
 
             let query =
-                QueryDefinition("SELECT * FROM c WHERE c.GrainType = @grainType")
+                QueryDefinition("SELECT * FROM c WHERE c.PartitionKey2 = @grainType")
                     .WithParameter("@grainType", grainType)
 
             use iterator = container.GetItemQueryIterator<Dictionary<string, obj>>(query)
@@ -628,7 +628,16 @@ module internal BaselineRuntime =
             let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
 
             try
-                let! _ = container.ReadItemAsync<JsonElement>(key.ItemId, PartitionKey key.PartitionKey)
+                let! _ =
+                    container.ReadItemAsync<JsonElement>(
+                        key.ItemId,
+                        PartitionKeyBuilder()
+                            .Add(key.PartitionKey)
+                            .Add("ExactRelationship")
+                            .Add(key.ItemId)
+                            .Build()
+                    )
+
                 return true
             with
             | :? CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound -> return false
@@ -643,9 +652,15 @@ module internal BaselineRuntime =
 
             use client = AspireTestHost.createCosmosClient state
             let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
-            let options = QueryRequestOptions(PartitionKey = Nullable(PartitionKey partitionKey), MaxItemCount = Nullable 100)
+            let options = QueryRequestOptions(MaxItemCount = Nullable 100)
 
-            use iterator = container.GetItemQueryIterator<JsonElement>(QueryDefinition("SELECT c.id, c.PartitionKey FROM c"), requestOptions = options)
+            use iterator =
+                container.GetItemQueryIterator<JsonElement>(
+                    QueryDefinition("SELECT c.id, c.PartitionKey FROM c WHERE c.PartitionKey = @scope AND c.PartitionKey2 = @type")
+                        .WithParameter("@scope", partitionKey)
+                        .WithParameter("@type", "ExactRelationship"),
+                    requestOptions = options
+                )
 
             let relationships = ResizeArray<ExactRelationship>()
 

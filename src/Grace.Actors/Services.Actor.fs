@@ -1029,7 +1029,7 @@ module Services =
                             FROM c
                             WHERE (STRINGEQUALS(c.State[0].Event.created.ownerName, @ownerName, true)
                                 OR STRINGEQUALS(c.State[0].Event.setName.ownerName, @ownerName, true))
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             """
                         )
@@ -1228,7 +1228,7 @@ module Services =
                                 FROM c
                                 WHERE STRINGEQUALS(c.State[0].Event.created.organizationName, @organizationName, true)
                                     AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
-                                    AND c.GrainType = @grainType
+                                    AND c.PartitionKey2 = @grainType
                                     AND c.PartitionKey = @partitionKey
                                 """
                         )
@@ -1400,7 +1400,7 @@ module Services =
                                 WHERE STRINGEQUALS(c.State[0].Event.created.repositoryName, @repositoryName, true)
                                     AND STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
                                     AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
-                                    AND c.GrainType = @grainType
+                                    AND c.PartitionKey2 = @grainType
                                """
                         )
                             .WithParameter("@repositoryName", repositoryName)
@@ -1571,7 +1571,7 @@ module Services =
                                     WHERE STRINGEQUALS(c.State[0].Event.created.branchName, @branchName, true)
                                         AND STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
                                         AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
-                                        AND c.GrainType = @grainType
+                                        AND c.PartitionKey2 = @grainType
                                         AND c.PartitionKey = @partitionKey
                                     """
                                 )
@@ -1655,7 +1655,7 @@ module Services =
                                 SELECT TOP @maxCount c.State
                                 FROM c
                                 WHERE STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
-                                    AND c.GrainType = @grainType
+                                    AND c.PartitionKey2 = @grainType
                                     AND c.PartitionKey = @partitionKey
                                     {includeDeletedEntitiesClause includeDeleted}
                                 """
@@ -1730,7 +1730,7 @@ module Services =
                             WHERE (STRINGEQUALS(c.State[0].Event.created.organizationName, @organizationName, true)
                                 OR STRINGEQUALS(c.State[0].Event.setName.organizationName, @organizationName, true))
                                 AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             """
                         )
@@ -1821,7 +1821,7 @@ module Services =
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
                                 AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                             """
                         )
                             .WithParameter("@organizationId", organizationId)
@@ -1878,7 +1878,7 @@ module Services =
                                 WHERE STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
                                     AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
                                     {includeDeletedEntitiesClause includeDeleted}
-                                    AND c.GrainType = @grainType
+                                    AND c.PartitionKey2 = @grainType
                                 """
                             )
                                 .WithParameter("@ownerId", ownerId)
@@ -2137,11 +2137,11 @@ module Services =
     let internal readDirectoryVersionSizeFromContainer (container: Container) validateManifest (scope: UsageScope) correlationId cancellationToken =
         task {
             let query =
-                QueryDefinition("SELECT c.State FROM c WHERE c.GrainType = @grainType AND c.PartitionKey = @partitionKey")
+                QueryDefinition("SELECT c.State FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey")
                     .WithParameter("@grainType", Grace.Actors.Constants.StateName.DirectoryVersion)
                     .WithParameter("@partitionKey", string scope.RepositoryId)
 
-            let options = QueryRequestOptions(PartitionKey = PartitionKey(string scope.RepositoryId), MaxItemCount = 256)
+            let options = QueryRequestOptions(MaxItemCount = 256)
             use iterator = container.GetItemQueryIterator<JsonElement>(query, requestOptions = options)
 
             return!
@@ -2358,11 +2358,11 @@ module Services =
     let internal readTextContentSizeFromContainer (container: Container) (scope: UsageScope) cancellationToken =
         task {
             let query =
-                QueryDefinition("SELECT c.State FROM c WHERE c.GrainType = @grainType AND c.PartitionKey = @partitionKey")
+                QueryDefinition("SELECT c.State FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey")
                     .WithParameter("@grainType", Grace.Actors.Constants.StateName.WorkItem)
                     .WithParameter("@partitionKey", string scope.RepositoryId)
 
-            let options = QueryRequestOptions(PartitionKey = PartitionKey(string scope.RepositoryId), MaxItemCount = 256)
+            let options = QueryRequestOptions(MaxItemCount = 256)
             use iterator = container.GetItemQueryIterator<JsonElement>(query, requestOptions = options)
 
             return!
@@ -2552,11 +2552,11 @@ module Services =
     let internal readArtifactSizeFromContainer (container: Container) (scope: UsageScope) cancellationToken =
         task {
             let query =
-                QueryDefinition("SELECT c.State FROM c WHERE c.GrainType = @grainType AND c.PartitionKey = @partitionKey")
+                QueryDefinition("SELECT c.State FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey")
                     .WithParameter("@grainType", Grace.Actors.Constants.StateName.Artifact)
                     .WithParameter("@partitionKey", string scope.RepositoryId)
 
-            let options = QueryRequestOptions(PartitionKey = PartitionKey(string scope.RepositoryId), MaxItemCount = 256)
+            let options = QueryRequestOptions(MaxItemCount = 256)
             use iterator = container.GetItemQueryIterator<JsonElement>(query, requestOptions = options)
 
             return!
@@ -2612,7 +2612,7 @@ module Services =
                                     STRINGEQUALS(c.State[0].Event.created.RelativePath, @rootRelativePath, true)
                                     OR STRINGEQUALS(c.State[0].Event.created.RelativePath, @slashRootRelativePath, true)
                                 )
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Event.created.CreatedAt DESC
                             """
@@ -2925,7 +2925,7 @@ module Services =
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                 AND STARTSWITH(c.State[0].Event.created.Sha256Hash, @sha256Hash, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Metadata.Timestamp DESC
                             """
@@ -2943,7 +2943,7 @@ module Services =
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                 AND STARTSWITH(c.State[0].Event.created.Sha256Hash, @sha256Hash, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                                 AND STARTSWITH(c.State[0].Metadata.Timestamp, @boundarySecond, false)
                             """
@@ -3018,7 +3018,7 @@ module Services =
                             SELECT TOP @maxCount c.State
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Metadata.Timestamp DESC
                             """
@@ -3034,7 +3034,7 @@ module Services =
                             SELECT c.State
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                                 AND STARTSWITH(c.State[0].Metadata.Timestamp, @boundarySecond, false)
                             """
@@ -3074,10 +3074,8 @@ module Services =
         /// Stores the Orleans grain partition key used to colocate persisted actor state.
         member val PartitionKey = String.Empty with get, set
 
-    /// Wraps partition key identifier records exchanged by actor queries or projections.
-    type PartitionKeyIdentifier() =
-        /// Stores the Orleans grain partition key used to colocate persisted actor state.
-        member val PartitionKey = String.Empty with get, set
+        member val PartitionKey2 = String.Empty with get, set
+        member val PartitionKey3 = String.Empty with get, set
 
     /// Deletes all documents from CosmosDb.
     ///
@@ -3099,7 +3097,7 @@ module Services =
                 logToConsole
                     $"cosmosContainer.Id: {cosmosContainer.Id}; cosmosContainer.Database.Id: {cosmosContainer.Database.Id}; cosmosContainer.Database.Client.Endpoint: {cosmosContainer.Database.Client.Endpoint}."
 
-                let iterator = cosmosContainer.GetItemQueryIterator<PartitionKeyIdentifier>(queryDefinition, requestOptions = deleteQueryRequestOptions)
+                let iterator = cosmosContainer.GetItemQueryIterator<DocumentIdentifier>(queryDefinition, requestOptions = deleteQueryRequestOptions)
 
                 while iterator.HasMoreResults do
                     let batchStartTime = getCurrentInstant ()
@@ -3115,20 +3113,29 @@ module Services =
                                 ValueTask(
                                     task {
                                         use! deleteResponse =
-                                            cosmosContainer.DeleteAllItemsByPartitionKeyStreamAsync(PartitionKey(document.PartitionKey), itemRequestOptions)
+                                            cosmosContainer.DeleteItemStreamAsync(
+                                                document.id,
+                                                PartitionKeyBuilder()
+                                                    .Add(document.PartitionKey)
+                                                    .Add(document.PartitionKey2)
+                                                    .Add(document.PartitionKey3)
+                                                    .Build(),
+                                                itemRequestOptions,
+                                                ct
+                                            )
 
                                         if deleteResponse.IsSuccessStatusCode then
                                             log.LogInformation(
-                                                "Succeeded to delete PartitionKey {PartitionKey}. StatusCode: {statusCode}.",
-                                                document.PartitionKey,
+                                                "Succeeded to delete document {DocumentId}. StatusCode: {statusCode}.",
+                                                document.id,
                                                 deleteResponse.StatusCode
                                             )
                                         else
-                                            failed.Add(document.PartitionKey)
+                                            lock failed (fun () -> failed.Add(document.id))
 
                                             log.LogError(
-                                                "Failed to delete PartitionKey {PartitionKey}. StatusCode: {statusCode}; Error: {ErrorMessage}.",
-                                                document.PartitionKey,
+                                                "Failed to delete document {DocumentId}. StatusCode: {statusCode}; Error: {ErrorMessage}.",
+                                                document.id,
                                                 deleteResponse.StatusCode,
                                                 deleteResponse.ErrorMessage
                                             )
@@ -3162,7 +3169,7 @@ module Services =
     let deleteAllFromCosmosDb () =
         task {
 #if DEBUG
-            let queryDefinition = QueryDefinition("""SELECT DISTINCT c.PartitionKey FROM c ORDER BY c.PartitionKey""")
+            let queryDefinition = QueryDefinition("""SELECT c.id, c.PartitionKey, c.PartitionKey2, c.PartitionKey3 FROM c""")
             return! deleteAllFromCosmosDBThatMatch queryDefinition
 #else
             return List<string>([ "Not implemented" ])
@@ -3175,7 +3182,12 @@ module Services =
     let deleteAllRemindersFromCosmosDb () =
         task {
 #if DEBUG
-            let queryDefinition = QueryDefinition("""SELECT c.id, c.PartitionKey FROM c WHERE c.GrainType = "Rmd" ORDER BY c.PartitionKey""")
+            let queryDefinition =
+                QueryDefinition(
+                    """SELECT c.id, c.PartitionKey, c.PartitionKey2, c.PartitionKey3 FROM c WHERE c.PartitionKey = @type AND c.PartitionKey2 = @type"""
+                )
+                    .WithParameter("@type", StateName.Reminder)
+
             return! deleteAllFromCosmosDBThatMatch queryDefinition
 #else
             return List<string>([ "Not implemented" ])
@@ -3214,7 +3226,7 @@ module Services =
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                 AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Metadata.Timestamp DESC
                             """
@@ -3232,7 +3244,7 @@ module Services =
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                 AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                                 AND STARTSWITH(c.State[0].Metadata.Timestamp, @boundarySecond, false)
                             """
@@ -3303,7 +3315,7 @@ module Services =
                             SELECT c.State
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Metadata.Timestamp DESC
                             """
@@ -3362,7 +3374,7 @@ module Services =
                                                     FROM c
                                                     WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                                         AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true)
-                                                        AND c.GrainType = @grainType
+                                                        AND c.PartitionKey2 = @grainType
                                                         AND c.PartitionKey = @partitionKey
                                                     ORDER BY c.State[0].Metadata.Timestamp DESC
                                                     """
@@ -3459,7 +3471,7 @@ module Services =
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                 AND ({typeFilter})
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Metadata.Timestamp DESC
                             """
@@ -3525,7 +3537,7 @@ module Services =
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                 AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Metadata.Timestamp DESC
                             """
@@ -3583,7 +3595,7 @@ module Services =
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                 AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Metadata.Timestamp DESC
                             """
@@ -3650,7 +3662,7 @@ module Services =
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                 AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Metadata.Timestamp DESC
                             """
@@ -3660,7 +3672,7 @@ module Services =
                             .WithParameter("@grainType", StateName.Reference)
                             .WithParameter("@partitionKey", repositoryId)
 
-                    let requestOptions = QueryRequestOptions(PartitionKey = PartitionKey(string repositoryId), MaxItemCount = promotionPageSize)
+                    let requestOptions = QueryRequestOptions(MaxItemCount = promotionPageSize)
 #if DEBUG
                     requestOptions.PopulateIndexMetrics <- true
 #endif
@@ -3702,7 +3714,7 @@ module Services =
     /// Gets the latest rebase from a branch.
     let getLatestRebase = getLatestReferenceByType ReferenceType.Rebase
 
-    /// Runs one single-partition Reference query and projects every matching Reference's stored events with `project`,
+    /// Runs one Repository-scoped Reference query and projects every matching Reference's stored events with `project`,
     /// deleted References included, so the caller decides what a deletion means.
     let private queryReferences
         (project: ReferenceEvent array -> Task<'T>)
@@ -3757,7 +3769,7 @@ module Services =
             return references.ToArray()
         }
 
-    /// Runs one single-partition Reference query and projects every matching Reference, deleted ones included, so the
+    /// Runs one Repository-scoped Reference query and projects every matching Reference, deleted ones included, so the
     /// caller decides what a deletion means.
     let private queryReferenceDtos (queryDefinition: QueryDefinition) (timingName: string) (correlationId: CorrelationId) =
         queryReferences projectReferenceEvents queryDefinition timingName correlationId
@@ -3803,7 +3815,7 @@ module Services =
                 WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                     AND ({typeFilter})
                     AND c.State[0].Metadata.Timestamp >= @createdAtOrAfter
-                    AND c.GrainType = @grainType
+                    AND c.PartitionKey2 = @grainType
                     AND c.PartitionKey = @partitionKey
                 """
             )
@@ -3836,7 +3848,7 @@ module Services =
                 FROM c
                 WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                     AND STRINGEQUALS(c.State[0].Event.created.DirectoryId, @directoryVersionId, true)
-                    AND c.GrainType = @grainType
+                    AND c.PartitionKey2 = @grainType
                     AND c.PartitionKey = @partitionKey
                 """
             )
@@ -3884,7 +3896,7 @@ module Services =
                             AND STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
                             AND LENGTH(c.State[0].Event.created.branchName) > 0
                             {includeDeletedEntitiesClause false}
-                            AND c.GrainType = @grainType
+                            AND c.PartitionKey2 = @grainType
                             AND c.PartitionKey = @partitionKey
                         """
                     )
@@ -3930,7 +3942,7 @@ module Services =
                                     AND STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
                                     AND LENGTH(c.State[0].Event.created.branchName) > 0
                                     {includeDeletedEntitiesClause includeDeleted}
-                                    AND c.GrainType = @grainType
+                                    AND c.PartitionKey2 = @grainType
                                     AND c.PartitionKey = @partitionKey
                                 """
                             )
@@ -4006,7 +4018,7 @@ module Services =
                             SELECT TOP @maxCount c.State
                             FROM c
                             WHERE STARTSWITH(c.State[0].Event.created.{hashFieldName}, @hashPrefix, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Event.created.CreatedAt DESC
                             """
@@ -4118,7 +4130,7 @@ module Services =
                             FROM c
                             WHERE STARTSWITH(c.State[0].Event.created.{nameof DirectoryVersion.Default.Blake3Hash}, @blake3Hash, true)
                                 AND STARTSWITH(c.State[0].Event.created.{nameof DirectoryVersion.Default.Sha256Hash}, @sha256Hash, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Event.created.CreatedAt DESC
                             """
@@ -4227,7 +4239,7 @@ module Services =
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.RelativePath, @relativePath, true)
                                 AND c.State[0].Event.created.HashesValidated = true
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Event.created.CreatedAt DESC
                             """
@@ -4303,7 +4315,7 @@ module Services =
                                     STRINGEQUALS(c.State[0].Event.created.RelativePath, @rootRelativePath, true)
                                     OR STRINGEQUALS(c.State[0].Event.created.RelativePath, @slashRootRelativePath, true)
                                 )
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Event.created.CreatedAt DESC
                             """
@@ -4429,7 +4441,7 @@ module Services =
                                     STRINGEQUALS(c.State[0].Event.created.RelativePath, @rootRelativePath, true)
                                     OR STRINGEQUALS(c.State[0].Event.created.RelativePath, @slashRootRelativePath, true)
                                 )
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Event.created.CreatedAt DESC
                             """
@@ -4548,7 +4560,7 @@ module Services =
             | _ -> return resolution
         }
 
-    /// Opens the one Reference query `preferUniqueLiveReferenceTarget` runs: References in the Repository's partition that
+    /// Opens the one Reference query `preferUniqueLiveReferenceTarget` runs: References under the Repository prefix that
     /// point to one of the candidates, or that carry the candidates' full hash pair.
     let private openLiveReferenceTargetQuery (repositoryId: RepositoryId) correlationId (candidates: DirectoryVersion array) =
         match actorStateStorageProvider with
@@ -4560,7 +4572,7 @@ module Services =
                     """
                     SELECT c.State
                     FROM c
-                    WHERE c.GrainType = @grainType
+                    WHERE c.PartitionKey2 = @grainType
                         AND c.PartitionKey = @partitionKey
                         AND (
                             (STRINGEQUALS(c.State[0].Event.created.Sha256Hash, @sha256Hash, true)
@@ -4658,7 +4670,7 @@ module Services =
                             SELECT c.State
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.DirectoryVersionId, @directoryVersionId, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             """
                         )
@@ -4710,7 +4722,7 @@ module Services =
                         queryText.Append(
                             @"SELECT TOP @maxCount c.State
                               FROM c
-                              WHERE c.GrainType = @grainType
+                              WHERE c.PartitionKey2 = @grainType
                                   AND c.PartitionKey = @partitionKey
                                   AND c.State[0].Event.created.ReferenceId IN ("
                         )
@@ -4806,7 +4818,7 @@ module Services =
                             SELECT TOP @maxCount c.State[0].Event.created.branchId
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.branchId, @branchId, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                                 {includeDeletedEntitiesClause includeDeleted}
                             """
@@ -4858,7 +4870,7 @@ module Services =
                             SELECT TOP @maxCount c.State[0].Event.created.branchId
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.parentBranchId, @parentBranchId, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                                 {includeDeletedEntitiesClause includeDeleted}
                             """
@@ -4918,7 +4930,7 @@ module Services =
                             """
                             SELECT TOP @maxCount c.id
                             FROM c
-                            WHERE c.GrainType = @grainType
+                            WHERE c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             """
                         )
@@ -4993,7 +5005,7 @@ module Services =
                             """
                             SELECT TOP @maxCount c.id
                             FROM c
-                            WHERE c.GrainType = @grainType
+                            WHERE c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             """
                         )
@@ -5064,7 +5076,7 @@ module Services =
                             """
                             SELECT TOP 1 c.id
                             FROM c
-                            WHERE c.GrainType = @grainType
+                            WHERE c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                                 AND c.State[0].Event.created.workItemNumber = @workItemNumber
                             """
@@ -5144,7 +5156,7 @@ module Services =
                             WHERE STRINGEQUALS(c.State.Reminder.OwnerId, @ownerId, true)
                                 AND STRINGEQUALS(c.State.Reminder.OrganizationId, @organizationId, true)
                                 AND STRINGEQUALS(c.State.Reminder.RepositoryId, @repositoryId, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             """
                         )

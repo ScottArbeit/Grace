@@ -1360,8 +1360,8 @@ module private StorageManifestUploadHelpers =
 
             use iterator =
                 container.GetItemQueryIterator<JsonElement>(
-                    QueryDefinition("SELECT * FROM c"),
-                    requestOptions = QueryRequestOptions(PartitionKey = PartitionKey partitionKey)
+                    QueryDefinition("SELECT * FROM c WHERE c.PartitionKey = @scope")
+                        .WithParameter("@scope", partitionKey)
                 )
 
             let sizes = ResizeArray<int>()
@@ -3472,12 +3472,28 @@ type StorageManifestUploadSessionRoutes() =
             use client = AspireTestHost.createCosmosClient state
             let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
 
+            /// Dedupe records use the complete grain key for both the scope and final component.
+            let point (key: string) =
+                let kind =
+                    if key = manifestKey then
+                        Grace.Actors.Constants.StateName.DedupeManifest
+                    elif Array.contains key blockWindowKeys then
+                        Grace.Actors.Constants.StateName.DedupeBlockWindows
+                    else
+                        Grace.Actors.Constants.StateName.DedupeTokenPosting
+
+                PartitionKeyBuilder()
+                    .Add(key)
+                    .Add(kind)
+                    .Add(key)
+                    .Build()
+
             let itemIdAsync (partitionKey: string) =
                 task {
                     use iterator =
                         container.GetItemQueryIterator<string>(
-                            QueryDefinition("SELECT VALUE c.id FROM c"),
-                            requestOptions = QueryRequestOptions(PartitionKey = PartitionKey partitionKey)
+                            QueryDefinition("SELECT VALUE c.id FROM c WHERE c.PartitionKey = @scope")
+                                .WithParameter("@scope", partitionKey)
                         )
 
                     let ids = ResizeArray<string>()
@@ -3494,7 +3510,7 @@ type StorageManifestUploadSessionRoutes() =
             let readChargeAsync (partitionKey: string) =
                 task {
                     let! id = itemIdAsync partitionKey
-                    use! response = container.ReadItemStreamAsync(id, PartitionKey partitionKey)
+                    use! response = container.ReadItemStreamAsync(id, point partitionKey)
                     Assert.That(response.IsSuccessStatusCode, Is.True, $"Point read of {partitionKey} returned {response.StatusCode}.")
                     use reader = new StreamReader(response.Content)
                     let! json = reader.ReadToEndAsync()
@@ -3510,7 +3526,7 @@ type StorageManifestUploadSessionRoutes() =
             let missingChargeAsync (partitionKey: string) =
                 task {
                     let missingId = $"activation-miss-{Guid.NewGuid():N}"
-                    let! charge = Measurement.DedupeIndexMeasurement.missingPointReadChargeAsync container partitionKey missingId
+                    let! charge = Measurement.DedupeIndexMeasurement.missingPointReadChargeAsync container (point partitionKey) missingId
                     return charge, 0L, (null: Nodes.JsonNode)
                 }
 
@@ -3518,7 +3534,7 @@ type StorageManifestUploadSessionRoutes() =
             let storedItemAsync (partitionKey: string) =
                 task {
                     let! id = itemIdAsync partitionKey
-                    use! stored = container.ReadItemStreamAsync(id, PartitionKey partitionKey)
+                    use! stored = container.ReadItemStreamAsync(id, point partitionKey)
                     Assert.That(stored.IsSuccessStatusCode, Is.True, $"Point read of {partitionKey} returned {stored.StatusCode}.")
                     let item = Nodes.JsonNode.Parse(stored.Content).AsObject()
 
@@ -3551,7 +3567,7 @@ type StorageManifestUploadSessionRoutes() =
                     let! id, item = storedItemAsync partitionKey
                     let scratchId = $"{id}-request-units-{Guid.NewGuid():N}"
                     let copy, payload, payloadBytes = scratchCopy shape partitionKey item scratchId
-                    let! charge = Measurement.DedupeIndexMeasurement.createScratchChargeAsync container partitionKey scratchId payload
+                    let! charge = Measurement.DedupeIndexMeasurement.createScratchChargeAsync container (point partitionKey) scratchId payload
                     return charge, payloadBytes, (copy :> Nodes.JsonNode)
                 }
 
@@ -3573,7 +3589,8 @@ type StorageManifestUploadSessionRoutes() =
                     let afterCopy, afterPayload, afterPayloadBytes = scratchCopy after partitionKey item scratchId
                     beforeBytes.Add beforePayloadBytes
 
-                    let! charge = Measurement.DedupeIndexMeasurement.replaceScratchChargeAsync container partitionKey scratchId beforePayload afterPayload
+                    let! charge =
+                        Measurement.DedupeIndexMeasurement.replaceScratchChargeAsync container (point partitionKey) scratchId beforePayload afterPayload
 
                     return charge, afterPayloadBytes, (afterCopy :> Nodes.JsonNode)
                 }

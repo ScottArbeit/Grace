@@ -130,7 +130,14 @@ type ArtifactSizeDiagnosisHttpTests() =
             Assert.That(createdResult.DistinctArtifactCount, Is.EqualTo 2L)
             use cosmos = AspireTestHost.createCosmosClient HostState.Value
             let container = cosmos.GetContainer(HostState.Value.CosmosDatabaseName, HostState.Value.CosmosContainerName)
-            let partition = PartitionKey(string repository)
+
+            /// Addresses both seeded and real Artifact documents.
+            let point (kind: string) (key: string) =
+                PartitionKeyBuilder()
+                    .Add(string repository)
+                    .Add(kind)
+                    .Add(key)
+                    .Build()
 
             /// Reads all scoped stored documents, retaining exact snapshots and ETags to detect diagnostic writes.
             let stored () =
@@ -139,8 +146,7 @@ type ArtifactSizeDiagnosisHttpTests() =
                         QueryDefinition("SELECT * FROM c WHERE c.PartitionKey=@repo")
                             .WithParameter("@repo", string repository)
 
-                    use iterator =
-                        container.GetItemQueryIterator<JsonElement>(query, requestOptions = QueryRequestOptions(PartitionKey = partition, MaxItemCount = 256))
+                    use iterator = container.GetItemQueryIterator<JsonElement>(query, requestOptions = QueryRequestOptions(MaxItemCount = 256))
 
                     let documents = ResizeArray<JsonElement>()
                     let mutable pages = 0
@@ -186,8 +192,8 @@ type ArtifactSizeDiagnosisHttpTests() =
             let seed grain events =
                 task {
                     let id = string (Guid.NewGuid())
-                    let document = {| id = id; PartitionKey = string repository; GrainType = grain; State = events |}
-                    let! _ = container.CreateItemAsync(document, partition)
+                    let document = {| id = id; PartitionKey = string repository; PartitionKey2 = grain; PartitionKey3 = id; GrainType = grain; State = events |}
+                    let! _ = container.CreateItemAsync(document, point grain id)
                     inserted.Add id
                     return id
                 }
@@ -272,7 +278,7 @@ type ArtifactSizeDiagnosisHttpTests() =
             TestContext.AddTestAttachment(output, "Exact hosted positive and zero Artifact declaration envelope for Windows operator replay.")
 
             let! malformedId = seed "Artifact" realEvents
-            let! original = container.ReadItemAsync<JsonElement>(malformedId, partition)
+            let! original = container.ReadItemAsync<JsonElement>(malformedId, point "Artifact" malformedId)
 
             for kind in
                 [
@@ -311,14 +317,14 @@ type ArtifactSizeDiagnosisHttpTests() =
                     changed[field] <- JsonValue.Create(string (Guid.NewGuid()))
                     node[ "State" ].AsArray().Add changed
 
-                let! _ = container.UpsertItemAsync<JsonNode>(node, partition)
+                let! _ = container.UpsertItemAsync<JsonNode>(node, point "Artifact" malformedId)
                 do! rejected parameters
 
             let! all, _ = stored ()
 
             for doc in all do
                 if doc.GetProperty("GrainType").GetString() = "Artifact" then
-                    let! _ = container.DeleteItemAsync<obj>(doc.GetProperty("id").GetString(), partition)
+                    let! _ = container.DeleteItemAsync<obj>(doc.GetProperty("id").GetString(), point "Artifact" (doc.GetProperty("PartitionKey3").GetString()))
                     ()
 
             let! cleared, _ = diagnose parameters

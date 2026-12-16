@@ -817,7 +817,18 @@ module internal PhysicalDeletionRestartScenarios =
             let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
 
             try
-                let! _ = bounded (container.ReadItemAsync<JsonElement>(key.ItemId, PartitionKey key.PartitionKey))
+                let! _ =
+                    bounded (
+                        container.ReadItemAsync<JsonElement>(
+                            key.ItemId,
+                            PartitionKeyBuilder()
+                                .Add(key.PartitionKey)
+                                .Add("ExactRelationship")
+                                .Add(key.ItemId)
+                                .Build()
+                        )
+                    )
+
                 return true
             with
             | :? CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound -> return false
@@ -852,11 +863,11 @@ module internal PhysicalDeletionRestartScenarios =
             let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
 
             let query =
-                QueryDefinition("SELECT * FROM c WHERE c.GrainType = @grainType")
+                QueryDefinition("SELECT * FROM c WHERE c.PartitionKey = @scope AND c.PartitionKey2 = @grainType")
+                    .WithParameter("@scope", string repositoryId)
                     .WithParameter("@grainType", Grace.Actors.Constants.StateName.DirectoryVersion)
 
-            let options = QueryRequestOptions(PartitionKey = Nullable(PartitionKey(string repositoryId)))
-            use iterator = container.GetItemQueryIterator<JsonElement>(query, requestOptions = options)
+            use iterator = container.GetItemQueryIterator<JsonElement>(query)
 
             let names =
                 [
@@ -1539,11 +1550,96 @@ module internal RestartDurabilityScenario =
             Assert.That(reminderAfterRestart.ReminderTime, Is.EqualTo(context.ReminderFireAt))
         }
 
+/// Verifies the exact documents reached by a public Save after the server has restarted.
+module private SavedPoints =
+    open Microsoft.Azure.Cosmos
+    open System.Text.Json
+
+    /// Creates a Branch and saves a nested file through the public routes.
+    let prepareAsync () =
+        task {
+            let! repo = RestartDurabilityHelpers.createRepositoryAsync "restart-points"
+            let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repo
+            let! branch, file, reference = BranchServerTestHelpers.createAnnotatableReferenceAsync repo (Seq.head branches)
+            return repo, branch.BranchId, branch.LatestSave.DirectoryId, reference, file.RelativePath
+        }
+
+    /// Check each component independently, keeping the actual Orleans document id fixed.
+    let verifyAsync (repo: string, branch: Guid, directory: Guid, reference: Guid, path: RelativePath) =
+        task {
+            let! result = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repo directory
+
+            Assert.That(
+                result.DirectoryVersion.Files
+                |> Seq.map (fun file -> file.RelativePath),
+                Does.Contain(path)
+            )
+
+            let! references = BranchServerTestHelpers.getBranchReferencesAsync repo (string branch)
+
+            Assert.That(
+                (references
+                 |> Array.find (fun r -> r.ReferenceId = reference))
+                    .DirectoryId,
+                Is.EqualTo(directory)
+            )
+
+            let! state = AspireTestHost.startAsync testUserId
+            use client = AspireTestHost.createCosmosClient state
+            let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
+
+            for kind, grain in
+                [
+                    Grace.Actors.Constants.StateName.DirectoryVersion, directory
+                    Grace.Actors.Constants.StateName.Reference, reference
+                ] do
+                let key = $"{grain:N}"
+
+                let query =
+                    QueryDefinition("SELECT * FROM c WHERE c.PartitionKey = @repo AND c.PartitionKey2 = @kind AND c.PartitionKey3 = @key")
+                        .WithParameter("@repo", repo)
+                        .WithParameter("@kind", kind)
+                        .WithParameter("@key", key)
+
+                use iterator = container.GetItemQueryIterator<JsonElement>(query)
+                let rows = ResizeArray<JsonElement>()
+
+                while iterator.HasMoreResults do
+                    let! page = iterator.ReadNextAsync()
+                    rows.AddRange(page)
+                    TestContext.Out.WriteLine($"query {kind} count={page.Count} RU={page.RequestCharge}")
+
+                Assert.That(rows.Count, Is.EqualTo(1))
+                let id = rows[ 0 ].GetProperty("id").GetString()
+                Assert.That(rows[ 0 ].GetProperty("GrainType").GetString(), Is.EqualTo(kind))
+                Assert.That(id, Is.Not.EqualTo(key))
+
+                for scope, name, value, expected in
+                    [
+                        repo, kind, key, HttpStatusCode.OK
+                        repositoryIds[0], kind, key, HttpStatusCode.NotFound
+                        repo, "wrong", key, HttpStatusCode.NotFound
+                        repo, kind, "wrong", HttpStatusCode.NotFound
+                    ] do
+                    let point =
+                        PartitionKeyBuilder()
+                            .Add(scope)
+                            .Add(name)
+                            .Add(value)
+                            .Build()
+
+                    use! read = container.ReadItemStreamAsync(id, point)
+                    let bytes = if read.IsSuccessStatusCode then read.Content.Length else 0L
+                    TestContext.Out.WriteLine($"id={id} point={point} status={read.StatusCode} RU={read.Headers.RequestCharge} bytes={bytes}")
+                    Assert.That(read.StatusCode, Is.EqualTo(expected))
+        }
+
 /// Exercises ordinary restart expectations around one deliberate Grace.Server stop/start window.
 [<TestFixture>]
 [<NonParallelizable>]
 [<FixtureLifeCycle(LifeCycle.SingleInstance)>]
 type SharedGraceServerRestartScenarios() =
+    let mutable savedPoints = None
     let mutable agentSessionContext: AgentSessionRestartScenario.Context option = None
     let mutable approvalContext: ApprovalRestartScenario.Context option = None
     let mutable webhookContext: WebhookRestartScenario.Context option = None
@@ -1572,6 +1668,9 @@ type SharedGraceServerRestartScenarios() =
                 Assert.That(beforeRestartHealth.StatusCode, Is.EqualTo(HttpStatusCode.OK), beforeRestartHealthBody)
             with
             | ex -> return raise (InvalidOperationException("Shared Grace.Server restart server-health preparation failed.", ex))
+
+            let! points = SavedPoints.prepareAsync ()
+            savedPoints <- Some points
 
             let! preparedAgentSession = AgentSessionRestartScenario.prepareAsync ()
             agentSessionContext <- Some preparedAgentSession
@@ -1636,6 +1735,10 @@ type SharedGraceServerRestartScenarios() =
 
             restartEvidence <- Some observedRestart
         }
+
+    /// Reads the saved file and Reference and verifies full point routing against the retained store.
+    [<Test>]
+    member _.SavedPointsSurviveRestart() = SavedPoints.verifyAsync (requireContext "Saved points" savedPoints)
 
     /// Verifies fresh restart transitions, HTTP readiness, and `/healthz` after the shared restart.
     [<Test>]

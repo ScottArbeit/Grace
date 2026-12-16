@@ -119,7 +119,7 @@ module private WorkItemIntegrationHelpers =
 
             let query =
                 QueryDefinition(
-                    "SELECT VALUE COUNT(1) FROM c WHERE c.GrainType = @grainType AND c.PartitionKey = @partitionKey AND CONTAINS(c.id, @artifactId, true) AND ARRAY_LENGTH(c.State) > 0"
+                    "SELECT VALUE COUNT(1) FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey AND CONTAINS(c.id, @artifactId, true) AND ARRAY_LENGTH(c.State) > 0"
                 )
                     .WithParameter("@grainType", "Artifact")
                     .WithParameter("@partitionKey", Guid.Parse repositoryId)
@@ -143,7 +143,9 @@ module private WorkItemIntegrationHelpers =
             let container = client.GetContainer(hostState.CosmosDatabaseName, hostState.CosmosContainerName)
 
             let query =
-                QueryDefinition("SELECT c.State FROM c WHERE c.GrainType = @grainType AND c.PartitionKey = @partitionKey AND CONTAINS(c.id, @workItemId, true)")
+                QueryDefinition(
+                    "SELECT c.State FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey AND CONTAINS(c.id, @workItemId, true)"
+                )
                     .WithParameter("@grainType", "WorkItem")
                     .WithParameter("@partitionKey", Guid.Parse repositoryId)
                     .WithParameter("@workItemId", workItemId.ToString("N"))
