@@ -1479,63 +1479,177 @@ type MigratedLookupTests() =
                 Assert.That(pages.Length - pending.Count, Is.EqualTo(2))
         }
 
-    /// A full page of deleted sets cannot displace a later live set. Ties use the grain id.
+    /// A failed continuation must never return even a previously populated accumulator.
+    [<TestCase(0)>]
+    [<TestCase(1)>]
+    member _.IncompleteValidationReadFails(successfulPages: int) =
+        task {
+            let mutable reads = 0
+
+            /// Supply a finite sequence ending in a timeout.
+            let read () =
+                reads <- reads + 1
+
+                if reads > successfulPages then
+                    System.Threading.Tasks.Task.FromException<int list>(TimeoutException())
+                else
+                    System.Threading.Tasks.Task.FromResult([ 1 ])
+
+            try
+                let! _ = Grace.Actors.Services.foldValidationPages (fun () -> reads <= successfulPages) read List.append []
+                Assert.Fail("A partial read returned successfully.")
+            with
+            | :? TimeoutException -> Assert.That(reads, Is.EqualTo(successfulPages + 1))
+        }
+
+    /// Empty continuations and successful empty exhaustion are ordinary results.
+    [<Test>]
+    member _.EmptyValidationPagesComplete() =
+        task {
+            let pages = Collections.Generic.Queue<int list>([ []; [] ])
+
+            let! rows =
+                Grace.Actors.Services.foldValidationPages
+                    (fun () -> pages.Count > 0)
+                    (fun () -> System.Threading.Tasks.Task.FromResult(pages.Dequeue()))
+                    List.append
+                    []
+
+            Assert.That(rows, Is.Empty)
+            Assert.That(pages.Count, Is.Zero)
+        }
+
+    /// Deleted and unrelated sets consume no space. Matching ties are deterministic.
     [<Test>]
     member _.EligibleValidationSetsSurvivePageBoundaries() =
         let first, second = Guid.Parse("00000000-0000-0000-0000-000000000001"), Guid.Parse("00000000-0000-0000-0000-000000000002")
-        /// Construct an eligible set at the same timestamp as its peers.
-        let live id = { Validation.ValidationSetDto.Default with ValidationSetId = id }
+        let branch = Guid.NewGuid()
+        let live = { Validation.ValidationSetDto.Default with ValidationSetId = first; TargetBranchId = branch }
+        let select = Grace.Actors.Services.collectValidationSets (fun dto -> dto.TargetBranchId = branch)
+        let unrelated = { live with TargetBranchId = Guid.NewGuid(); CreatedAt = SystemClock.Instance.GetCurrentInstant() }
 
-        let deleted =
-            [
-                for _ in 1..500 -> { live (Guid.NewGuid()) with DeletedAt = Some(SystemClock.Instance.GetCurrentInstant()) }
-            ]
+        let previous =
+            select
+                []
+                ({ live with DeletedAt = Some unrelated.CreatedAt }
+                 :: List.replicate 500 unrelated)
 
-        let select = Grace.Actors.Services.newestValidationSets 1 false
-        let previous = select deleted
         Assert.That(previous, Is.Empty)
 
         let actual =
-            select (
-                select (previous @ [ live second ])
-                @ [ live first ]
-            )
+            select
+                (select
+                    previous
+                    [
+                        { live with ValidationSetId = second }
+                    ])
+                [ live ]
 
         Assert.That(
             actual
+            |> Grace.Actors.Services.orderValidationSets
             |> List.map (fun dto -> dto.ValidationSetId),
-            Is.EqualTo([ first ])
+            Is.EqualTo([ first; second ])
         )
 
-    /// Unrelated results cannot consume the limit before a passing result for this attempt.
+        let matches =
+            [
+                for _ in 1..501 -> { live with ValidationSetId = Guid.NewGuid() }
+            ]
+
+        Assert.That(select [] matches |> List.length, Is.EqualTo(501))
+
+    /// Each projected id is loaded once. Repeated requirements take one slot across pages.
     [<Test>]
-    member _.OnlyCurrentAttemptConsumesValidationLimit() =
+    member _.ValidationReadsScaleWithProjectedIds() =
+        task {
+            let branch = Guid.NewGuid()
+
+            let requirement: Validation.Validation =
+                { Name = "build"; Version = "1"; RequiredForApply = true; ExecutionMode = Validation.ValidationExecutionMode.Synchronous }
+
+            let ids = [ for _ in 1..501 -> Guid.NewGuid() ]
+            let pages = Collections.Generic.Queue<_>(ids |> List.chunkBySize 100)
+            let calls = Collections.Concurrent.ConcurrentBag<Guid>()
+
+            /// Resolve a synthetic live set without accessing a store.
+            let load id =
+                calls.Add id
+
+                System.Threading.Tasks.Task.FromResult(
+                    Some { Validation.ValidationSetDto.Default with ValidationSetId = id; TargetBranchId = branch; Validations = [ requirement ] }
+                )
+
+            /// Supply one projection page per read.
+            let read () =
+                let page =
+                    pages.Dequeue()
+                    |> List.map (fun id -> Grace.Actors.Services.ActorIdValue(id = string id))
+
+                Grace.Actors.Services.loadValidationPage load page
+
+            let mutable reads = 0
+
+            let! requirements =
+                Grace.Actors.Services.foldValidationPages
+                    (fun () -> pages.Count > 0)
+                    (fun () ->
+                        reads <- reads + 1
+                        read ())
+                    (Grace.Actors.Services.collectRequirements branch)
+                    []
+
+            Assert.That(reads, Is.EqualTo(6))
+            Assert.That(calls.ToArray(), Is.EquivalentTo(ids))
+            Assert.That(requirements |> List.map (fun (_, _, v) -> v), Is.EqualTo([ requirement ]))
+        }
+
+    /// Only a pass on the requested attempt discharges a requirement, even across many later results.
+    [<Test>]
+    member _.AnyMatchingPassSurvivesLaterResults() =
         let promotion = Guid.NewGuid()
         let template = Validation.ValidationResultDto.Default
+
+        let required: Validation.Validation =
+            { Name = "Build"; Version = "V1"; ExecutionMode = Validation.ValidationExecutionMode.Synchronous; RequiredForApply = true }
 
         let passing =
             { template with
                 PromotionSetId = Some promotion
                 StepsComputationAttempt = Some 2
-                ValidationResultId = Guid.NewGuid()
+                ValidationName = "build"
+                ValidationVersion = "v1"
                 Output = { template.Output with Status = Validation.ValidationStatus.Pass }
             }
 
-        let rows =
-            seq {
-                for _ in 1..5000 do
-                    yield { passing with StepsComputationAttempt = Some 1; ValidationResultId = Guid.NewGuid() }
+        let check = Grace.Actors.Services.remainingValidations promotion 2
 
-                yield { passing with PromotionSetId = Some(Guid.NewGuid()); ValidationResultId = Guid.NewGuid() }
-                yield passing
-            }
+        let others =
+            [
+                { passing with StepsComputationAttempt = Some 1 }
+                { passing with PromotionSetId = Some(Guid.NewGuid()) }
+                { passing with ValidationVersion = "v2" }
+                { passing with Output = { passing.Output with Status = Validation.ValidationStatus.Fail } }
+            ]
 
-        let actual = Grace.Actors.Services.newestValidationResults promotion 2 1 rows
+        let additional = { required with Name = "Package" }
+        let pending = check [ required; additional ] others
+        Assert.That(pending, Is.EqualTo([ required; additional ]))
+        let later = List.replicate 100 { passing with ValidationName = "lint"; CreatedAt = SystemClock.Instance.GetCurrentInstant() }
+
+        let actual =
+            [ 1..50 ]
+            |> List.fold (fun state _ -> check state later) (check pending [ passing ])
+
+        Assert.That(actual, Is.EqualTo([ additional ]))
 
         Assert.That(
-            actual
-            |> List.map (fun dto -> dto.ValidationResultId),
-            Is.EqualTo([ passing.ValidationResultId ])
+            check
+                actual
+                [
+                    { passing with ValidationName = "Package" }
+                ],
+            Is.Empty
         )
 
 /// Owns durable actor state carried across the shared Grace.Server restart fixture.

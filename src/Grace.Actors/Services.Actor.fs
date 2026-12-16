@@ -4954,110 +4954,139 @@ module Services =
             .WithParameter("@promotionSetId", promotionSetId)
             .WithParameter("@attempt", attempt)
 
-    /// Keep only the best eligible rows between pages, independent of actor completion order.
-    let private readValidations (query: QueryDefinition) (load: Guid -> Task<'T option>) newest logFailure =
+    /// Return accumulated validation state only after every continuation succeeds.
+    let internal foldValidationPages hasMore (read: unit -> Task<'Row list>) fold initial =
         task {
-            let mutable best = []
+            let mutable state = initial
 
-            if actorStateStorageProvider = AzureCosmosDb then
-                use iterator = cosmosContainer.GetItemQueryIterator<ActorIdValue>(query, requestOptions = QueryRequestOptions(MaxItemCount = 100))
-                let mutable reading = true
+            while hasMore () do
+                let! rows = read ()
+                state <- fold state rows
 
-                while reading && iterator.HasMoreResults do
-                    let! ids =
-                        task {
-                            try
-                                let! page = iterator.ReadNextAsync()
-
-                                return
-                                    page.Resource
-                                    |> Seq.choose grainGuid
-                                    |> Seq.toArray
-                            with
-                            | ex ->
-                                logFailure ex
-                                reading <- false
-                                return [||]
-                        }
-
-                    let rows = ConcurrentBag<'T>()
-
-                    do!
-                        Parallel.ForEachAsync(
-                            ids,
-                            fun id _ ->
-                                ValueTask(
-                                    task {
-                                        let! row = load id
-                                        Option.iter rows.Add row
-                                    }
-                                )
-                        )
-
-                    best <- newest (Seq.append best rows)
-
-            return best
+            return state
         }
 
-    /// Prefer the smaller GUID when creation timestamps tie.
-    let internal newestValidationSets maxCount includeDeleted (rows: seq<ValidationSetDto>) =
-        rows
-        |> Seq.filter (fun dto -> includeDeleted || dto.DeletedAt.IsNone)
-        |> Seq.sortWith (fun a b ->
-            let time = compare b.CreatedAt a.CreatedAt
-            if time <> 0 then time else compare a.ValidationSetId b.ValidationSetId)
-        |> Seq.truncate maxCount
-        |> Seq.toList
+    /// Resolve one bounded page and reject missing actor state.
+    let internal loadValidationPage (load: Guid -> Task<'T option>) (page: seq<ActorIdValue>) =
+        task {
+            let rows = ConcurrentBag<'T>()
 
-    /// Gets validation sets for a repository.
-    let getValidationSets (repositoryId: RepositoryId) (maxCount: int) includeDeleted correlationId =
+            do!
+                Parallel.ForEachAsync(
+                    page,
+                    fun value _ ->
+                        ValueTask(
+                            task {
+                                let id =
+                                    grainGuid value
+                                    |> Option.defaultWith (fun () -> invalidOp "Invalid validation grain id.")
+
+                                let! row = load id
+
+                                rows.Add(
+                                    row
+                                    |> Option.defaultWith (fun () -> invalidOp $"Missing validation state for {id}.")
+                                )
+                            }
+                        )
+                )
+
+            return List.ofSeq rows
+        }
+
+    /// A projected id must resolve before its page can contribute to a complete read.
+    let private readValidations (query: QueryDefinition) (load: Guid -> Task<'T option>) fold initial =
+        task {
+            if actorStateStorageProvider <> AzureCosmosDb then
+                invalidOp "Validation storage is unavailable."
+
+            use iterator = cosmosContainer.GetItemQueryIterator<ActorIdValue>(query, requestOptions = QueryRequestOptions(MaxItemCount = 100))
+
+            /// Resolve one bounded page, propagating both query and actor failures.
+            let read () =
+                task {
+                    let! page = iterator.ReadNextAsync()
+                    return! loadValidationPage load page.Resource
+                }
+
+            return! foldValidationPages (fun () -> iterator.HasMoreResults) read fold initial
+        }
+
+    /// Retain only matching live sets until successful exhaustion permits notification dispatch.
+    let internal collectValidationSets eligible previous (rows: ValidationSetDto list) =
+        (rows
+         |> List.filter (fun dto -> dto.DeletedAt.IsNone && eligible dto))
+        @ previous
+
+    /// Keep one representative per required name and version, preserving newest-first precedence.
+    let internal collectRequirements branch previous (rows: ValidationSetDto list) =
+        let current =
+            rows
+            |> List.filter (fun dto ->
+                dto.DeletedAt.IsNone
+                && dto.TargetBranchId = branch)
+            |> List.collect (fun dto ->
+                dto.Validations
+                |> List.filter (fun v -> v.RequiredForApply)
+                |> List.map (fun v -> dto.CreatedAt, dto.ValidationSetId, v))
+
+        (current @ previous)
+        |> List.sortWith (fun (a, idA, _) (b, idB, _) ->
+            let time = compare b a
+            if time <> 0 then time else compare idA idB)
+        |> List.distinctBy (fun (_, _, v) -> $"{v.Name.Trim().ToLowerInvariant()}::{v.Version.Trim().ToLowerInvariant()}")
+
+    /// Share one Repository scan between the two caller-specific folds.
+    let private foldValidationSets (repositoryId: RepositoryId) fold correlationId =
+        /// Read the current state, including any deletion.
         let load id =
             (ValidationSet.CreateActorProxy id repositoryId correlationId)
                 .Get correlationId
 
-        let logFailure (ex: exn) =
-            log.LogError(ex, "Error in getValidationSets. CorrelationId: {correlationId}; RepositoryId: {repositoryId}.", correlationId, repositoryId)
+        readValidations (validationSetQuery repositoryId) load fold []
 
-        readValidations (validationSetQuery repositoryId) load (newestValidationSets maxCount includeDeleted) logFailure
-
-    /// Recheck the actor's attempt before limiting the ordered results.
-    let internal newestValidationResults promotionSetId attempt maxCount (rows: seq<ValidationResultDto>) =
+    /// Order matching notifications independently of page or actor completion order.
+    let internal orderValidationSets (rows: ValidationSetDto list) =
         rows
-        |> Seq.filter (fun dto ->
-            dto.PromotionSetId = Some promotionSetId
-            && dto.StepsComputationAttempt = Some attempt)
-        |> Seq.sortWith (fun a b ->
+        |> List.sortWith (fun a b ->
             let time = compare b.CreatedAt a.CreatedAt
-            if time <> 0 then time else compare a.ValidationResultId b.ValidationResultId)
-        |> Seq.truncate maxCount
-        |> Seq.toList
+            if time <> 0 then time else compare a.ValidationSetId b.ValidationSetId)
 
-    /// Gets validation results for a PromotionSet and computation attempt.
-    let getValidationResultsForPromotionSetAttempt
-        (repositoryId: RepositoryId)
-        (promotionSetId: PromotionSetId)
-        (stepsComputationAttempt: int)
-        (maxCount: int)
-        correlationId
-        =
+    /// Resolve all matching notifications before dispatch begins.
+    let getValidationSets repositoryId eligible correlationId =
+        task {
+            let! matches = foldValidationSets repositoryId (collectValidationSets eligible) correlationId
+            return orderValidationSets matches
+        }
+
+    /// Resolve only the distinct requirements for this Branch.
+    let internal getRequiredValidations repositoryId branch correlationId =
+        task {
+            let! requirements = foldValidationSets repositoryId (collectRequirements branch) correlationId
+            return requirements |> List.map (fun (_, _, v) -> v)
+        }
+
+    /// A matching pass on any page discharges the requirement for the rest of this read.
+    let internal remainingValidations promotionSetId attempt (pending: Validation list) (rows: ValidationResultDto list) =
+        pending
+        |> List.filter (fun validation ->
+            rows
+            |> List.exists (fun result ->
+                result.PromotionSetId = Some promotionSetId
+                && result.StepsComputationAttempt = Some attempt
+                && result.Output.Status = ValidationStatus.Pass
+                && String.Equals(result.ValidationName, validation.Name, StringComparison.OrdinalIgnoreCase)
+                && String.Equals(result.ValidationVersion, validation.Version, StringComparison.OrdinalIgnoreCase))
+            |> not)
+
+    /// Keep only outstanding requirements, independent of the number or order of results.
+    let getMissingValidations repositoryId promotionSetId attempt required correlationId =
+        /// Load the immutable result for the projected grain.
         let load id =
             (ValidationResult.CreateActorProxy id repositoryId correlationId)
                 .Get correlationId
 
-        let logFailure (ex: exn) =
-            log.LogError(
-                ex,
-                "Error in getValidationResultsForPromotionSetAttempt. CorrelationId: {correlationId}; RepositoryId: {repositoryId}; PromotionSetId: {promotionSetId}.",
-                correlationId,
-                repositoryId,
-                promotionSetId
-            )
-
-        readValidations
-            (validationResultQuery repositoryId promotionSetId stepsComputationAttempt)
-            load
-            (newestValidationResults promotionSetId stepsComputationAttempt maxCount)
-            logFailure
+        readValidations (validationResultQuery repositoryId promotionSetId attempt) load (remainingValidations promotionSetId attempt) required
 
     /// Returns work item id by number data from Services storage or actor state.
     let getWorkItemIdByNumber (repositoryId: RepositoryId) (workItemNumber: WorkItemNumber) (correlationId: CorrelationId) =

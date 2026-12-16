@@ -1259,26 +1259,18 @@ module Notification =
                 match context with
                 | None -> ()
                 | Some (repositoryId, branchId, branchName, promotionSetId, stepsComputationAttempt) ->
-                    let! validationSets = getValidationSets repositoryId 500 false correlationId
+                    /// Select rules matching both the event and the Branch before retaining a set.
+                    let eligible (validationSet: ValidationSetDto) =
+                        validationSet.Rules
+                        |> List.exists (fun rule ->
+                            rule.EventTypes
+                            |> List.contains sourceEnvelope.EventType
+                            && matchesBranchGlob branchName rule.BranchNameGlob)
 
-                    let matchingValidationSets =
-                        validationSets
-                        |> List.filter (fun validationSet ->
-                            validationSet.Rules
-                            |> List.exists (fun rule ->
-                                rule.EventTypes
-                                |> List.contains sourceEnvelope.EventType
-                                && matchesBranchGlob branchName rule.BranchNameGlob))
+                    let! matchingValidationSets = getValidationSets repositoryId eligible correlationId
 
-                    let mutable index = 0
-
-                    while index < matchingValidationSets.Length do
-                        let validationSet = matchingValidationSets[index]
-                        let mutable validationIndex = 0
-
-                        while validationIndex < validationSet.Validations.Length do
-                            let validation = validationSet.Validations[validationIndex]
-
+                    for validationSet in matchingValidationSets do
+                        for validation in validationSet.Validations do
                             match validation.ExecutionMode with
                             | ValidationExecutionMode.AsyncCallback ->
                                 let payload =
@@ -1345,9 +1337,6 @@ module Notification =
                                         graceError
                                     )
 
-                            validationIndex <- validationIndex + 1
-
-                        index <- index + 1
             }
 
         let hubContext = lazy (serviceProvider.GetService<IHubContext<NotificationHub, IGraceClientConnection>>())
