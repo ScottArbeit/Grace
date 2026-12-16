@@ -99,7 +99,17 @@ type DirectoryVersionSizeDiagnosisHttpTests() =
                 )
 
             let manifest = { manifest with ManifestAddress = ContentAddress.computeManifestAddressForManifest manifest }
-            let inserted = ResizeArray<string * Guid>()
+            let inserted = ResizeArray<string * PartitionKey>()
+
+            /// Addresses the seeded state by its repository, type and synthetic grain key.
+            let point (scope: Guid) (kind: string) (id: string) =
+                PartitionKeyBuilder()
+                    .Add(string scope)
+                    .Add(kind)
+                    .Add(id)
+                    .Build()
+
+            let localPoint = point repositoryId Grace.Actors.Constants.StateName.DirectoryVersion
 
             /// Writes actual Grace event documents only into this test's repository partitions.
             let persist partition grain size includeExtras =
@@ -134,9 +144,10 @@ type DirectoryVersionSizeDiagnosisHttpTests() =
                             { Event = LogicalDeleted "retained"; Metadata = metadata }
                         |]
 
-                    let document = {| id = string directory.DirectoryVersionId; PartitionKey = string partition; GrainType = grain; State = events |}
-                    let! _ = container.CreateItemAsync(document, PartitionKey(string partition))
-                    inserted.Add(document.id, partition)
+                    let id = string directory.DirectoryVersionId
+                    let document = {| id = id; PartitionKey = string partition; PartitionKey2 = grain; PartitionKey3 = id; GrainType = grain; State = events |}
+                    let! _ = container.CreateItemAsync(document, point partition grain id)
+                    inserted.Add(document.id, point partition grain id)
                     return document.id
                 }
 
@@ -161,13 +172,13 @@ type DirectoryVersionSizeDiagnosisHttpTests() =
             Assert.That(conflict.StatusCode, Is.EqualTo HttpStatusCode.BadRequest, conflictBody)
             Assert.That(conflictBody, Does.Not.Contain("DeclaredLogicalBytes"))
             Assert.That((deserialize<GraceError> conflictBody).Error, Does.Contain("disagree"))
-            let! _ = container.DeleteItemAsync<obj>(conflictId, PartitionKey(string repositoryId))
+            let! _ = container.DeleteItemAsync<obj>(conflictId, localPoint conflictId)
 
-            inserted.Remove(conflictId, repositoryId)
+            inserted.Remove(conflictId, localPoint conflictId)
             |> ignore
 
             let! incompleteId = persist repositoryId Grace.Actors.Constants.StateName.DirectoryVersion 0L false
-            let! original = container.ReadItemAsync<JsonElement>(incompleteId, PartitionKey(string repositoryId))
+            let! original = container.ReadItemAsync<JsonElement>(incompleteId, localPoint incompleteId)
             let originalJson = original.Resource.GetRawText()
             let mutable missingIndex = 0
 
@@ -193,7 +204,7 @@ type DirectoryVersionSizeDiagnosisHttpTests() =
                     let file = files[0]
                     file["Size"] <- if field = "null Size" then null else JsonValue.Create("invalid")
 
-                let! _ = container.UpsertItemAsync<JsonNode>(document, PartitionKey(string repositoryId))
+                let! _ = container.UpsertItemAsync<JsonNode>(document, localPoint incompleteId)
                 use! incomplete = Client.PostAsync(route, createJsonContent parameters)
                 let! incompleteBody = incomplete.Content.ReadAsStringAsync()
                 Assert.That(incomplete.StatusCode, Is.EqualTo HttpStatusCode.BadRequest, incompleteBody)
@@ -205,7 +216,7 @@ type DirectoryVersionSizeDiagnosisHttpTests() =
 
             while index < inserted.Count do
                 let id, partition = inserted[index]
-                let! _ = container.DeleteItemAsync<obj>(id, PartitionKey(string partition))
+                let! _ = container.DeleteItemAsync<obj>(id, partition)
                 index <- index + 1
 
             let! removed = diagnose parameters
@@ -225,6 +236,6 @@ type DirectoryVersionSizeDiagnosisHttpTests() =
             let responsePath = IO.Path.Combine(TestContext.CurrentContext.WorkDirectory, "directory-version-size-zero-response.json")
             IO.File.WriteAllText(responsePath, zeroJson)
             TestContext.AddTestAttachment(responsePath, "Actual admin zero response for the PowerShell operator contract check.")
-            let! _ = container.DeleteItemAsync<obj>(zeroId, PartitionKey(string repositoryId))
+            let! _ = container.DeleteItemAsync<obj>(zeroId, localPoint zeroId)
             return ()
         }

@@ -630,8 +630,6 @@ module Reference =
 
                 let referenceId = getOrCreateReferenceId parseResult
 
-                let graceIds = parseResult |> getNormalizedIdsAndNames
-
                 let validateIncomingParameters =
                     parseResult
                     |> CommonValidations
@@ -639,6 +637,7 @@ module Reference =
 
                 match validateIncomingParameters with
                 | Ok _ ->
+                    let! graceIds = getDirectoryWriteIds parseResult
                     //let sha256Bytes = SHA256.HashData(Encoding.ASCII.GetBytes(rnd.NextInt64().ToString("x8")))
                     //let sha256Hash = Seq.fold (fun (sb: StringBuilder) currentByte ->
                     //    sb.Append(sprintf $"{currentByte:X2}")) (StringBuilder(sha256Bytes.Length)) sha256Bytes
@@ -733,6 +732,7 @@ module Reference =
                                             if newFileVersions.Count() > 0 then
                                                 let getUploadMetadataForFilesParameters =
                                                     GetUploadMetadataForFilesParameters(
+                                                        BranchId = graceIds.BranchIdString,
                                                         OwnerId = graceIds.OwnerIdString,
                                                         OwnerName = graceIds.OwnerName,
                                                         OrganizationId = graceIds.OrganizationIdString,
@@ -759,14 +759,7 @@ module Reference =
                                             let mutable lastDirectoryVersionUpload = newGraceStatus.LastSuccessfulDirectoryVersionUpload
 
                                             if newDirectoryVersions.Count > 0 then
-                                                let saveParameters = SaveDirectoryVersionsParameters()
-                                                saveParameters.OwnerId <- graceIds.OwnerIdString
-                                                saveParameters.OwnerName <- graceIds.OwnerName
-                                                saveParameters.OrganizationId <- graceIds.OrganizationIdString
-                                                saveParameters.OrganizationName <- graceIds.OrganizationName
-                                                saveParameters.RepositoryId <- graceIds.RepositoryIdString
-                                                saveParameters.RepositoryName <- graceIds.RepositoryName
-                                                saveParameters.CorrelationId <- graceIds.CorrelationId
+                                                let saveParameters = directoryWriteParameters graceIds graceIds.CorrelationId
                                                 saveParameters.DirectoryVersionId <- $"{newGraceStatus.RootDirectoryId}"
 
                                                 let! savedDirectoryVersionsResult =
@@ -871,6 +864,7 @@ module Reference =
 
                         let getUploadMetadataForFilesParameters =
                             GetUploadMetadataForFilesParameters(
+                                BranchId = graceIds.BranchIdString,
                                 OwnerId = graceIds.OwnerIdString,
                                 OwnerName = graceIds.OwnerName,
                                 OrganizationId = graceIds.OrganizationIdString,
@@ -891,14 +885,7 @@ module Reference =
                             | Ok returnValue -> returnValue.ReturnValue
                             | Error error -> raise (InvalidOperationException($"Error uploading files to object storage: {error.Error}"))
 
-                        let saveParameters = SaveDirectoryVersionsParameters()
-                        saveParameters.OwnerId <- graceIds.OwnerIdString
-                        saveParameters.OwnerName <- graceIds.OwnerName
-                        saveParameters.OrganizationId <- graceIds.OrganizationIdString
-                        saveParameters.OrganizationName <- graceIds.OrganizationName
-                        saveParameters.RepositoryId <- graceIds.RepositoryIdString
-                        saveParameters.RepositoryName <- graceIds.RepositoryName
-                        saveParameters.CorrelationId <- graceIds.CorrelationId
+                        let saveParameters = directoryWriteParameters graceIds graceIds.CorrelationId
 
                         let! savedDirectoryVersionsResult = getSavedDirectoryVersionsForRootDirectory previousGraceStatus.RootDirectoryId graceIds.CorrelationId
 

@@ -600,12 +600,12 @@ type ApprovalApiIntegrationTests() =
             let spoofedShow = ApprovalTestHelpers.showPolicyParameters repositoryId allowedBranchId (storedPolicy.ApprovalPolicyId.ToString())
 
             let! showResponse = limitedClient.PostAsync("/approval/policy/show", createJsonContent spoofedShow)
-            Assert.That(showResponse.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
+            Assert.That(showResponse.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
 
             let spoofedUpdate = ApprovalTestHelpers.updatePolicyParameters repositoryId allowedBranchId (storedPolicy.ApprovalPolicyId.ToString())
 
             let! updateResponse = limitedClient.PostAsync("/approval/policy/update", createJsonContent spoofedUpdate)
-            Assert.That(updateResponse.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
+            Assert.That(updateResponse.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
         }
 
     /// Verifies the policy update rejects scope change even for stored scope manager scenario.
@@ -883,7 +883,7 @@ type ApprovalApiIntegrationTests() =
             let! response = client.PostAsync("/approval/request/approve", createJsonContent parameters)
             let! responseText = response.Content.ReadAsStringAsync()
 
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden), responseText)
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.NotFound), responseText)
         }
 
     /// Verifies the duplicate response is idempotent after terminal decision scenario.

@@ -88,7 +88,7 @@ module AspireTestHost =
     let lostStorageAcknowledgementRepositoryId = Guid.Parse("0e6c2b7a-4f1d-4c39-8a5e-2d7b9f3c1a84")
 
     /// The one repository where the hosted server finds the first finished Library upload it checks past its window, so
-    /// a test can prove an expired save is prepared again and syncs without waiting 15 minutes (#1145).
+    /// a test can prove an expired save is prepared again and syncs without waiting an hour (#1276).
     let libraryUploadExpiredRepositoryId = Guid.Parse("7d3a9e21-5c4b-4f86-b0d2-9e1f6a3c8b57")
 
     /// The one repository where the hosted server finds the second finished Library upload it checks past its window, so
@@ -435,6 +435,7 @@ module AspireTestHost =
                 "cosmosdb-emulator"
                 "azurite"
                 "redis"
+                "operations-sql"
             ]
 
         /// The test host that owns a run. A process id means something only in the process-id space it came from, and
@@ -1310,7 +1311,7 @@ module AspireTestHost =
 
                             let requiredContainers =
                                 seq {
-                                    yield containerName, [| "/PartitionKey" |]
+                                    yield containerName, Program.PrimaryPaths
 
                                     yield!
                                         Program.LibraryContainers
@@ -1458,6 +1459,7 @@ module AspireTestHost =
             if not <| String.IsNullOrWhiteSpace bootstrapUserId then
                 Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceAuthzBootstrapSystemAdminUsers, bootstrapUserId)
 
+            Program.HostedOperationsConnection() |> ignore
             let serviceBusConnectionString = requireTestServiceBusConnectionString ()
             let serviceBusTopic = $"grace-test-{Guid.NewGuid():N}"
             let serviceBusSubscription = "grace-server"
@@ -2448,8 +2450,23 @@ module AspireTestHost =
 
         state.App.GetEndpoint(redisResourceName, endpointName)
 
-    /// Returns every line of the newest Grace.Server file log, read while the server may still be writing it.
-    let readGraceServerFileLogLinesAsync (state: TestHostState) =
+    /// Returns the latest Grace.Server file-log tail for focused Aspire failure diagnostics.
+    let getGraceServerFileLogAsync (state: TestHostState) =
+        task {
+            let! env = getEnvironmentVariablesAsync state.App graceServerResourceName
+
+            let configuredDirectory =
+                env
+                |> Map.tryFind Constants.EnvironmentVariables.GraceLogDirectory
+
+            return
+                configuredDirectory
+                |> Option.bind FixtureDiagnostics.tryGetLatestLogTail
+                |> Option.defaultValue "No Grace.Server log file captured."
+        }
+
+    /// Locate the newest server log without retaining a sorted list of files.
+    let tryGetGraceServerLogPathAsync (state: TestHostState) =
         task {
             let! env = getEnvironmentVariablesAsync state.App graceServerResourceName
 
@@ -2457,17 +2474,27 @@ module AspireTestHost =
                   |> Map.tryFind Constants.EnvironmentVariables.GraceLogDirectory
                 with
             | Some directory when Directory.Exists directory ->
-                match Directory.EnumerateFiles(directory, "*.log")
-                      |> Seq.sortByDescending File.GetLastWriteTimeUtc
-                      |> Seq.tryHead
-                    with
-                | Some path ->
-                    use stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite ||| FileShare.Delete)
-                    use reader = new StreamReader(stream)
-                    let! text = reader.ReadToEndAsync()
-                    return text.Split('\n') |> Array.toList
-                | None -> return []
-            | _ -> return []
+                let files = DirectoryInfo(directory).EnumerateFiles("*.log")
+                let latest = System.Linq.Enumerable.MaxBy(files, (fun file -> file.LastWriteTimeUtc))
+
+                return
+                    Option.ofObj latest
+                    |> Option.map (fun file -> file.FullName)
+            | _ -> return None
+        }
+
+    /// Returns every line of the newest Grace.Server file log, read while the server may still be writing it.
+    let readGraceServerFileLogLinesAsync (state: TestHostState) =
+        task {
+            let! path = tryGetGraceServerLogPathAsync state
+
+            match path with
+            | Some path ->
+                use stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite ||| FileShare.Delete)
+                use reader = new StreamReader(stream)
+                let! text = reader.ReadToEndAsync()
+                return text.Split('\n') |> Array.toList
+            | None -> return []
         }
 
     /// Peeks active and dead-letter messages on the Grace.Server subscription for subscriber diagnostics.
@@ -2510,7 +2537,16 @@ module AspireTestHost =
 
             while not found && DateTime.UtcNow < timeoutAt do
                 try
-                    let! _ = container.ReadItemAsync<JsonElement>(key.ItemId, PartitionKey key.PartitionKey, cancellationToken = CancellationToken.None)
+                    let! _ =
+                        container.ReadItemAsync<JsonElement>(
+                            key.ItemId,
+                            PartitionKeyBuilder()
+                                .Add(key.PartitionKey)
+                                .Add("ExactRelationship")
+                                .Add(key.ItemId)
+                                .Build(),
+                            cancellationToken = CancellationToken.None
+                        )
 
                     found <- true
                 with

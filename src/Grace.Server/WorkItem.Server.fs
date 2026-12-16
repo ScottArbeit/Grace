@@ -715,7 +715,7 @@ module WorkItem =
             gate.Reader.Dispose()
             gate.Client.Dispose()
 
-    /// Implements upload artifact content for the server request pipeline.
+    /// Create the payload once. A caller or the SDK can retry after the first write lost its acknowledgement.
     let private uploadArtifactContent repositoryDto (blobPath: string) (contentBytes: byte array) (correlationId: CorrelationId) =
         task {
             try
@@ -728,14 +728,24 @@ module WorkItem =
                     return Error(GraceError.Create $"Artifact container '{containerClient.Name}' does not exist for blob path '{blobPath}'." correlationId)
                 else
                     let blobClient = containerClient.GetBlobClient(blobPath)
-                    let! _ = blobClient.UploadAsync(stream, overwrite = true)
-                    return Ok()
+
+                    try
+                        let! _ = blobClient.UploadAsync(stream, overwrite = false)
+                        return Ok()
+                    with
+                    | :? Azure.RequestFailedException as ex when
+                        ex.ErrorCode = "BlobAlreadyExists"
+                        || ex.ErrorCode = "ConditionNotMet"
+                        ->
+                        let! existing = blobClient.DownloadContentAsync()
+
+                        let storedBytes = existing.Value.Content.ToMemory()
+
+                        if storedBytes.Span.SequenceEqual(contentBytes) then
+                            return Ok()
+                        else
+                            return Error(GraceError.Create "Stored Artifact content differs from the submitted bytes. Use a new correlation ID." correlationId)
             with
-            | :? Azure.RequestFailedException as requestEx when
-                isGraceTestingEnabled ()
-                && String.Equals(requestEx.ErrorCode, "ContainerNotFound", StringComparison.OrdinalIgnoreCase)
-                ->
-                return Ok()
             | ex -> return Error(GraceError.Create $"Failed to upload artifact content: {ex.Message}" correlationId)
         }
 
@@ -882,7 +892,7 @@ module WorkItem =
                 return Error(GraceError.Create (WorkItemError.getErrorMessage WorkItemError.WorkItemDoesNotExist) correlationId)
         }
 
-    /// Uploads generated work-item content as a deterministic artifact and links its metadata to the work item.
+    /// Reject conflicting summary or prompt bytes before uploading to a recovered Artifact or returning its ID for linking.
     let private createArtifactFromContent
         repositoryDto
         (graceIds: GraceIds)
@@ -922,9 +932,13 @@ module WorkItem =
                     match! artifactActorProxy.Handle (ArtifactCommand.Create(ArtifactCreated.FromMetadata artifactMetadata)) metadata with
                     | Ok _ -> return Ok artifactMetadata
                     | Error graceError when isRecoverableArtifactCreateError graceError ->
-                        match! artifactActorProxy.Get metadata.CorrelationId with
-                        | Some existingMetadata -> return Ok existingMetadata
-                        | None -> return Error graceError
+                        // The event snapshot preserves the stored type name across the actor call, including Prompt.
+                        let! events = artifactActorProxy.GetEvents metadata.CorrelationId
+
+                        if events.Count = 0 then
+                            return Error graceError
+                        else
+                            return Ok(events[ events.Count - 1 ].ToMetadata())
                     | Error graceError -> return Error graceError
                 }
 
@@ -939,8 +953,20 @@ module WorkItem =
                                 $"Artifact '{artifactId}' already exists with type '{getDiscriminatedUnionCaseName persistedArtifactMetadata.ArtifactType}', expected '{getDiscriminatedUnionCaseName artifactType}'."
                                 metadata.CorrelationId
                         )
+                elif persistedArtifactMetadata.ArtifactId <> artifactId
+                     || persistedArtifactMetadata.RepositoryId
+                        <> artifactMetadata.RepositoryId
+                     || persistedArtifactMetadata.WorkItemId
+                        <> artifactMetadata.WorkItemId
+                     || persistedArtifactMetadata.BlobPath <> blobPath
+                     || persistedArtifactMetadata.IsDeleted
+                     || persistedArtifactMetadata.Size
+                        <> artifactMetadata.Size
+                     || persistedArtifactMetadata.Sha256
+                        <> artifactMetadata.Sha256 then
+                    return Error(GraceError.Create $"Artifact '{artifactId}' does not match this submission. Use a new correlation ID." metadata.CorrelationId)
                 else
-                    match! uploadArtifactContent repositoryDto persistedArtifactMetadata.BlobPath contentBytes metadata.CorrelationId with
+                    match! uploadArtifactContent repositoryDto blobPath contentBytes metadata.CorrelationId with
                     | Error graceError -> return Error graceError
                     | Ok _ -> return Ok artifactId
         }

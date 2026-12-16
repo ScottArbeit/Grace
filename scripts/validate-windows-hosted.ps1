@@ -98,10 +98,12 @@ if ($LASTEXITCODE -ne 0) {
     throw "Commit $commitSha is not available locally after fetching; the pull request head may have moved. Run again."
 }
 
-$stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+$stamp = (Get-Date -Format "yyyyMMdd-HHmmss") + '-' + [guid]::NewGuid().ToString('N')
+$createdWorktree = $false
+$resultLease = $null
 $workRoot = Join-Path ([System.IO.Path]::GetTempPath()) "grace-windows-hosted"
 $worktree = Join-Path $workRoot ("{0}-{1}" -f $commitSha.Substring(0, 12), $stamp)
-$resultsDirectory = Join-Path $workRoot "results"
+$resultsDirectory = Join-Path $workRoot "results/$stamp"
 $trxName = "{0}-{1}.trx" -f $commitSha.Substring(0, 12), $stamp
 $trxPath = Join-Path $resultsDirectory $trxName
 $finalStatusPosted = $false
@@ -112,6 +114,10 @@ Set-CommitStatus $repository $commitSha "pending" "Building and running the Wind
 
 try {
     Invoke-Native "git worktree add" { git -C $repoRoot worktree add --quiet --detach $worktree $commitSha }
+    $createdWorktree = $true
+    New-Item -ItemType Directory -Path $resultsDirectory -ErrorAction Stop | Out-Null
+    # Keep the results in use even if a long build writes nothing for a day.
+    $resultLease = [IO.File]::Open((Join-Path $resultsDirectory '.active'),'CreateNew','Write','None')
     $project = Join-Path $worktree "src/Grace.Server.Tests/Grace.Server.Tests.fsproj"
 
     Write-Host ""
@@ -164,22 +170,20 @@ try {
 
     throw
 } finally {
-    if ($KeepWorktree) {
+    if ($null -ne $resultLease) {
+        $resultLease.Dispose()
+        [IO.Directory]::SetLastWriteTimeUtc($resultsDirectory,[DateTime]::UtcNow)
+    }
+    if ($createdWorktree -and $KeepWorktree) {
         Write-Host "Kept worktree: $worktree"
-    } elseif (Test-Path -LiteralPath $worktree) {
-        # Orleans code generation writes paths longer than 260 characters under obj.
-        & git -C $repoRoot -c core.longpaths=true worktree remove --force $worktree 2>$null
-
-        # Grace.Server and the test host can hold files for a few seconds after dotnet test returns.
-        for ($attempt = 1; $attempt -le 10 -and (Test-Path -LiteralPath $worktree); $attempt++) {
-            Start-Sleep -Seconds 3
-            Remove-Item -LiteralPath $worktree -Recurse -Force -ErrorAction SilentlyContinue
+    } elseif ($createdWorktree) {
+        # Only Git should remove the checkout we successfully registered. Never prune other registrations.
+        for ($attempt = 1; $attempt -le 10; $attempt++) {
+            & git -C $repoRoot -c core.longpaths=true worktree remove --force $worktree 2>$null
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($attempt -lt 10) { Start-Sleep -Seconds 3 }
         }
-
-        & git -C $repoRoot worktree prune
-        if (Test-Path -LiteralPath $worktree) {
-            Write-Warning "Could not remove $worktree; delete it, then run 'git worktree prune'."
-        }
+        if ($LASTEXITCODE -ne 0) { Write-Warning "Git could not remove the validation worktree: $worktree" }
     }
 
     # Reached only when the run was stopped (Ctrl+C) before any final status was posted.

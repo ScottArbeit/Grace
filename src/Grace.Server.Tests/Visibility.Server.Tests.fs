@@ -541,6 +541,7 @@ module private VisibilityBaseline =
 
             let directories =
                 Parameters.DirectoryVersion.SaveDirectoryVersionsParameters(
+                    BranchId = branchId,
                     OwnerId = ownerId,
                     OrganizationId = organizationId,
                     RepositoryId = repositoryId,

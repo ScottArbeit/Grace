@@ -19,7 +19,7 @@ import re  # noqa: F401
 import json
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, field_validator
-from typing import Any, ClassVar, Dict, List
+from typing import Any, ClassVar, Dict, List, Optional
 from typing_extensions import Annotated
 from uuid import UUID
 from typing import Optional, Set
@@ -30,6 +30,7 @@ class StartUploadSession(BaseModel):
     """
     Event payload recorded when a manifest upload session starts.
     """ # noqa: E501
+    branch_id: Optional[UUID] = Field(default=None, alias="BranchId")
     upload_session_id: UUID = Field(alias="UploadSessionId")
     owner_id: UUID = Field(alias="OwnerId")
     organization_id: UUID = Field(alias="OrganizationId")
@@ -41,7 +42,7 @@ class StartUploadSession(BaseModel):
     chunking_suite_id: StrictStr = Field(description="Versioned chunking suite identifier.", alias="ChunkingSuiteId")
     sampling_policy_snapshot: StrictStr = Field(alias="SamplingPolicySnapshot")
     operation_id: StrictStr = Field(description="Caller-supplied idempotency key for one upload-session operation.", alias="OperationId")
-    __properties: ClassVar[List[str]] = ["UploadSessionId", "OwnerId", "OrganizationId", "RepositoryId", "StoragePoolId", "AuthorizedScope", "FileContentHash", "ExpectedSize", "ChunkingSuiteId", "SamplingPolicySnapshot", "OperationId"]
+    __properties: ClassVar[List[str]] = ["BranchId", "UploadSessionId", "OwnerId", "OrganizationId", "RepositoryId", "StoragePoolId", "AuthorizedScope", "FileContentHash", "ExpectedSize", "ChunkingSuiteId", "SamplingPolicySnapshot", "OperationId"]
 
     @field_validator('file_content_hash')
     def file_content_hash_validate_regular_expression(cls, value):
@@ -92,6 +93,11 @@ class StartUploadSession(BaseModel):
             exclude=excluded_fields,
             exclude_none=True,
         )
+        # set to None if branch_id (nullable) is None
+        # and model_fields_set contains the field
+        if self.branch_id is None and "branch_id" in self.model_fields_set:
+            _dict['BranchId'] = None
+
         return _dict
 
     @classmethod
@@ -104,6 +110,7 @@ class StartUploadSession(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
+            "BranchId": obj.get("BranchId"),
             "UploadSessionId": obj.get("UploadSessionId"),
             "OwnerId": obj.get("OwnerId"),
             "OrganizationId": obj.get("OrganizationId"),

@@ -76,6 +76,12 @@ export interface GetUploadMetadataForFilesParameters {
      */
     RepositoryName?: string;
     /**
+     * Required when relying on BranchWriter. Omit for Repository-wide uploads. Use the same BranchId throughout an UploadSession.
+     * @type {string}
+     * @memberof GetUploadMetadataForFilesParameters
+     */
+    BranchId?: string;
+    /**
      *
      * @type {Array<FileVersion>}
      * @memberof GetUploadMetadataForFilesParameters
@@ -108,6 +114,7 @@ export function GetUploadMetadataForFilesParametersFromJSONTyped(json: any, igno
         'OrganizationName': json['OrganizationName'] == null ? undefined : json['OrganizationName'],
         'RepositoryId': json['RepositoryId'] == null ? undefined : json['RepositoryId'],
         'RepositoryName': json['RepositoryName'] == null ? undefined : json['RepositoryName'],
+        'BranchId': json['BranchId'] == null ? undefined : json['BranchId'],
         'FileVersions': json['FileVersions'] == null ? undefined : ((json['FileVersions'] as Array<any>).map(FileVersionFromJSON)),
     };
 }
@@ -131,6 +138,7 @@ export function GetUploadMetadataForFilesParametersToJSONTyped(value?: GetUpload
         'OrganizationName': value['OrganizationName'],
         'RepositoryId': value['RepositoryId'],
         'RepositoryName': value['RepositoryName'],
+        'BranchId': value['BranchId'],
         'FileVersions': value['FileVersions'] == null ? undefined : ((value['FileVersions'] as Array<any>).map(FileVersionToJSON)),
     };
 }

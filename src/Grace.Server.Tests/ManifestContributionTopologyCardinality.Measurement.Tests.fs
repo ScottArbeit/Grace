@@ -208,7 +208,7 @@ module private TopologyCardinalityRuntime =
         writer.Append(MeasurementSample.Create(runId, scenarioId, sampleId, name, value, labels))
 
     /// Creates one topology's roots while persisting each distinct DirectoryVersion exactly once.
-    let createRootsAsync state ownerId organizationId repositoryId kind rootFileIndex blockAddress manifest bytes =
+    let createRootsAsync state ownerId organizationId repositoryId defaultBranchId kind rootFileIndex blockAddress manifest bytes =
         task {
             match kind with
             | TopologyKind.HotManifest ->
@@ -218,7 +218,7 @@ module private TopologyCardinalityRuntime =
                 while index < SelectedTopologyCount do
                     let root = BaselineRuntime.createRoot ownerId organizationId repositoryId rootFileIndex manifest bytes
 
-                    do! BaselineRuntime.saveRootAsync state ownerId organizationId repositoryId root
+                    do! BaselineRuntime.saveRootAsync state ownerId organizationId repositoryId defaultBranchId root
                     roots.Add root
                     index <- index + 1
 
@@ -226,7 +226,7 @@ module private TopologyCardinalityRuntime =
             | TopologyKind.HighlySharedDirectoryVersion ->
                 let root = BaselineRuntime.createRoot ownerId organizationId repositoryId rootFileIndex manifest bytes
 
-                do! BaselineRuntime.saveRootAsync state ownerId organizationId repositoryId root
+                do! BaselineRuntime.saveRootAsync state ownerId organizationId repositoryId defaultBranchId root
                 return Array.replicate SelectedTopologyCount root
         }
 
@@ -347,7 +347,7 @@ module private TopologyCardinalityRuntime =
 
                     let! blockAddress, manifest, bytes = BaselineRuntime.createManifestAssetAsync state ownerId organizationId repositoryId manifestAssetIndex
 
-                    let! roots = createRootsAsync state ownerId organizationId repositoryId kind manifestAssetIndex blockAddress manifest bytes
+                    let! roots = createRootsAsync state ownerId organizationId repositoryId defaultBranchId kind manifestAssetIndex blockAddress manifest bytes
 
                     let! setupBaseline = BaselineRuntime.scrapeMetricsAsync state
                     let assets = ResizeArray<BaselineAsset>()

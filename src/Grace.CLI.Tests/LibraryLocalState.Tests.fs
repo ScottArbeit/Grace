@@ -5,6 +5,9 @@ open Grace.CLI.Command
 open Grace.CLI.LibraryOperation
 open Grace.CLI.LibraryLocalState
 open Grace.Shared.Utilities
+open Grace.Shared.Parameters.Library
+open Grace.Types.Common
+open System.Threading.Tasks
 open Grace.Types.Library
 open Microsoft.Data.Sqlite
 open NUnit.Framework
@@ -225,6 +228,129 @@ module LibraryLocalStateTests =
             return configuration, (readRepository db initial.RepositoryId).Value, first.Accepted.Value.Item
         }
 
+    /// An exclusive lock leaves the accepted item alone while the same scan saves a later file.
+    [<Test>]
+    let ``capture retries a locked edit without losing other saves`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, state, item = renameCopy ()
+            let library = Path.Combine(configuration.RootDirectory, "Library")
+            let path = Path.Combine(library, "item.bin")
+            let edit = [| 4uy; 5uy |]
+            File.WriteAllBytes(path, edit)
+            File.WriteAllText(Path.Combine(library, "another.bin"), "other save")
+
+            let pending () =
+                readOperations configuration.GraceStatusFile state.RepositoryId
+                |> Array.filter (fun operation -> not operation.Terminal)
+
+            do
+                use held = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                let failure = Assert.Throws<IOException>(Action(fun () -> File.ReadAllBytes(path) |> ignore))
+                Assert.That(failure.HResult, Is.EqualTo(0x80070020))
+                let result = LibrarySynchronization.captureSavedAfter (LibrarySynchronization.composeNamesWith ignore) ignore configuration
+                Assert.That(result.LeftForNextCapture, Is.True)
+                Assert.That(pending () |> Array.map (fun op -> op.SourcePath), Is.EqualTo<string array>([| "Library/another.bin" |]))
+
+            Assert.That(File.ReadAllBytes(path), Is.EqualTo<byte array>(edit))
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.False)
+            let saves = pending ()
+            Assert.That(saves.Length, Is.EqualTo(2))
+
+            let recovered =
+                saves
+                |> Array.find (fun op -> op.SourcePath = "Library/item.bin")
+
+            Assert.That(recovered.MaterializedBase, Is.EqualTo(Some item))
+            Assert.That(File.ReadAllBytes(LibraryFilesystem.objectPath configuration recovered.SourceObject.Value), Is.EqualTo<byte array>(edit))
+        }
+
+    /// A byte-range lock after identification permits the open but stops a later read during staging.
+    [<Test>]
+    let ``a lock during the source copy leaves no partial object and permits retry`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let relative = "Library/item.bin"
+            let path = Path.Combine(configuration.RootDirectory, relative)
+            let bytes = Array.init 196609 (fun index -> byte (index % 251))
+            File.WriteAllBytes(path, bytes)
+            let identity = LibraryFilesystem.stableIdentity path
+
+            do
+                use held = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read)
+                held.Lock(131072L, 1L)
+                use probe = File.OpenRead(path)
+                Assert.That(probe.ReadByte(), Is.EqualTo(0))
+                probe.Position <- 131072L
+                let failure = Assert.Throws<IOException>(Action(fun () -> probe.ReadByte() |> ignore))
+                Assert.That(failure.HResult, Is.EqualTo(0x80070021))
+
+                try
+                    LibraryFilesystem.captureObject configuration relative identity
+                    |> ignore
+
+                    Assert.Fail("The locked source was published.")
+                with
+                | LibraryFilesystem.CaptureSourceLocked -> ()
+
+                Assert.That(Directory.GetFiles(configuration.ObjectDirectory, "*", SearchOption.AllDirectories), Is.Empty)
+
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+
+            let operation =
+                readOperations configuration.GraceStatusFile configuration.RepositoryId
+                |> Array.filter (fun op -> not op.Terminal)
+                |> Array.exactlyOne
+
+            Assert.That(File.ReadAllBytes(LibraryFilesystem.objectPath configuration operation.SourceObject.Value), Is.EqualTo<byte array>(bytes))
+        }
+
+    /// The same byte-range violation on the destination is a storage error, never a deferred working file.
+    [<Test>]
+    let ``a locked staging write still fails the copy`` () =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows filesystem contract.")
+
+        let root, _ = location ()
+        let path = Path.Combine(root, "staging.tmp")
+        use held = File.Open(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite)
+        held.Lock(0L, 1L)
+        use destination = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, 1)
+        use source = new MemoryStream(sampleBytes)
+        let failure = Assert.Throws<IOException>(Action(fun () -> LibraryFilesystem.copyCaptureSource source destination))
+        Assert.That(failure.HResult, Is.EqualTo(0x80070021))
+        Assert.That(destination.Length, Is.Zero)
+
+    /// A sharing violation while verifying an existing object must still fail capture.
+    [<Test>]
+    let ``capture propagates a locked saved object`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let relative = "Library/item.bin"
+            let path = Path.Combine(configuration.RootDirectory, relative)
+            File.WriteAllText(path, "changed")
+            let saved = LibraryFilesystem.captureObject configuration relative (LibraryFilesystem.stableIdentity path)
+            use held = File.Open(LibraryFilesystem.objectPath configuration saved, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+
+            let failure =
+                Assert.Throws<IOException>(
+                    Action (fun () ->
+                        LibrarySynchronization.captureSaved configuration
+                        |> ignore)
+                )
+
+            Assert.That(failure.HResult, Is.EqualTo(0x80070020))
+        }
+
     /// Checks persisted pause against real saved/terminal rows, capture, classification and stale completion callers.
     [<Test>]
     let ``pause preserves progress and exact work while stale callers cannot complete`` () =
@@ -244,6 +370,7 @@ module LibraryLocalStateTests =
 
             do!
                 LibrarySynchronization.classifyWatchObservations
+                    ignore
                     configuration
                     [|
                         Path.Combine(configuration.RootDirectory, "Library", "item.bin")
@@ -437,7 +564,7 @@ module LibraryLocalStateTests =
                     File.Copy(source, destination)
                 }
 
-            do! LibrarySynchronization.classifyWatchObservations configuration [| destination |] Threading.CancellationToken.None
+            do! LibrarySynchronization.classifyWatchObservations ignore configuration [| destination |] Threading.CancellationToken.None
             Assert.That(LibrarySynchronization.captureSaved configuration, Is.False)
 
             Assert.That(
@@ -1367,7 +1494,7 @@ module LibraryLocalStateTests =
                     let fingerprint = Some $"{content.Blake3Hash}:{content.Sha256Hash}:{content.Size}"
 
                     if OperatingSystem.IsWindows() then
-                        do! LibrarySynchronization.classifyWatchObservations configuration [| target |] Threading.CancellationToken.None
+                        do! LibrarySynchronization.classifyWatchObservations ignore configuration [| target |] Threading.CancellationToken.None
 
                         Assert.That(
                             (readOperations db initial.RepositoryId
@@ -1431,7 +1558,7 @@ module LibraryLocalStateTests =
                         not operation.Terminal
                         && operation.OperationId <> dependent.OperationId)
 
-                Assert.That(File.ReadAllBytes(LibraryFilesystem.objectPath configuration captured.SourceObject.Value), Is.EqualTo<byte>(laterBytes))
+                Assert.That(File.ReadAllBytes(LibraryFilesystem.objectPath configuration captured.SourceObject.Value), Is.EqualTo<byte array>(laterBytes))
                 Assert.That(captured.MaterializedBase, Is.EqualTo(Some last.Accepted.Value.Item))
                 Assert.That(captured.RequestJson.IsNone, Is.True)
 
@@ -4001,6 +4128,84 @@ module LibraryLocalStateTests =
             Change = None
             ReasonCode = Some RejectionReason.PreparedContentExpired
             CurrentLibraryCatalog = None
+        }
+
+    /// Prepare committed before its reply was lost. Even a second lost reply must leave the original request replayable.
+    [<Test>]
+    let ``a lost Prepare before freeze recovers one Save after expiry and a lost receipt`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let root, db = location ()
+            do! initialize db
+            let initial, _ = prepared ()
+            let repo = Guid.Parse "11111111-1111-1111-1111-111111111111"
+            enable db { initial with RepositoryId = repo; Catalog = { initial.Catalog with RepositoryId = repo } }
+            let configuration = Grace.Shared.Client.Configuration.GraceConfiguration()
+            configuration.RepositoryId <- repo
+            configuration.ObjectDirectory <- root
+            configuration.GraceStatusFile <- db
+            let placement = { Parent = { Kind = "root"; LibraryPath = Some "Library"; ItemId = None }; Name = "notes.txt" }
+            let save = { savedNotes 1L sampleBytes (SavedBase.NewFile placement) with OperationId = Guid.Parse "22222222-2222-2222-2222-222222222222" }
+            File.WriteAllBytes(LibraryFilesystem.objectPath configuration save.SourceObject.Value, sampleBytes)
+            insertOperation db repo save
+
+            let read () =
+                readOperations db repo
+                |> Array.find (fun op -> op.OperationId = save.OperationId)
+
+            let mutable replies = 0
+            let mutable requests = []
+
+            /// Only the specific expiry response permits submitting without an upload.
+            let prepare (p: PrepareLibraryContentParameters) =
+                Assert.That(p.OperationId, Is.EqualTo save.OperationId)
+                replies <- replies + 1
+                if replies = 1 then raise (IOException "lost Prepare")
+                let error = GraceError.Create "gone" "test"
+                error.Properties[ "StatusCode" ] <- "Gone"
+                error.Properties[ "ReasonCode" ] <- if replies = 2 then "other" else RejectionReason.PreparedContentExpired
+                Task.FromResult(Error error)
+
+            /// Check the server's known session identity and drop the first receipt.
+            let submit (request: SubmitLibraryChangeParameters) =
+                Assert.That(request.UploadSessionId.Value, Is.EqualTo(Guid.Parse "33cc4a90-bb3f-fc5a-9e8d-150b2e25fb2a"))
+                Assert.That(request.OperationId, Is.EqualTo save.OperationId)
+                requests <- serialize request :: requests
+                if requests.Length = 1 then raise (IOException "lost receipt")
+
+                match Grace.Shared.Validation.Library.toChangeCommand repo request with
+                | LibraryChangeCommand.CreateFile (_, hash, _, _, _) ->
+                    Task.FromResult(Ok(GraceReturnValue.Create { expiredReceipt save with RequestHash = hash } "test"))
+                | _ -> failwith "Expected CreateFile."
+
+            let run () =
+                LibrarySynchronization.submitLocalWith
+                    (fun _ _ _ -> Task.FromResult())
+                    prepare
+                    submit
+                    Grace.SDK.ManifestUpload.serverClient
+                    configuration
+                    (string replies)
+                    (read ())
+                |> fun work -> work.GetAwaiter().GetResult()
+
+            throws<IOException> (run >> ignore)
+            throws<InvalidOperationException> (run >> ignore)
+            Assert.That(read (), Is.EqualTo save)
+            throws<IOException> (run >> ignore)
+            let frozen = (read ()).RequestJson.Value
+            let retired = run ()
+
+            let live =
+                readOperations db repo
+                |> Array.filter (fun op -> not op.Terminal)
+                |> Array.exactlyOne
+
+            Assert.That(requests, Is.EqualTo [ frozen; frozen ])
+            Assert.That(replacementOf retired, Is.EqualTo(Some live.OperationId))
+            Assert.That(live.SourceObject, Is.EqualTo save.SourceObject)
         }
 
     /// Stores a save's progress the way submit does before it hears back: its request frozen and its upload complete.

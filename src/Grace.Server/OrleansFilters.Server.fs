@@ -58,7 +58,10 @@ module Orleans =
                             | StateName.Diff -> repositoryId ()
                             | StateName.DirectoryAppearance -> repositoryId ()
                             | StateName.DirectoryVersion -> repositoryId ()
-                            | StateName.DedupeIndex -> StateName.DedupeIndex
+                            // Each dedupe index record is its own partition, so every read and write is a point operation.
+                            | StateName.DedupeManifest -> grainId.Key.ToString()
+                            | StateName.DedupeBlockWindows -> grainId.Key.ToString()
+                            | StateName.DedupeTokenPosting -> grainId.Key.ToString()
                             | StateName.FileAppearance -> repositoryId ()
                             | StateName.NamedSection -> repositoryId ()
                             | StateName.Organization -> StateName.Organization
@@ -101,6 +104,35 @@ module Orleans =
                         //    $"****GracePartitionKeyProvider: correlationId: {correlationid}; grainType: {grainType}; grainId: {grainId}; partitionKey: {partitionKey}."
 
                         return partitionKey
+                    }
+                )
+
+    /// Keeps the Orleans document id independent of the scope, persisted type and complete grain key.
+    type GraceDocumentIdProvider(options: Microsoft.Extensions.Options.IOptions<Orleans.Configuration.ClusterOptions>, scopes: Cosmos.IPartitionKeyProvider) =
+        let ids = Cosmos.DefaultDocumentIdProvider(options)
+
+        interface Cosmos.IDocumentIdProvider with
+            member _.GetDocumentIdentifiers(grainType, grainId) =
+                ValueTask<struct (string * string)>(
+                    task {
+                        let! scope = scopes.GetPartitionKey(grainType, grainId)
+                        return struct (ids.GetId(grainType, grainId), scope)
+                    }
+                )
+
+            member _.GetDocumentKey(grainType, grainId) =
+                ValueTask<Cosmos.CosmosDocumentKey>(
+                    task {
+                        let! scope = scopes.GetPartitionKey(grainType, grainId)
+
+                        let values =
+                            [|
+                                scope
+                                grainType
+                                grainId.Key.ToString()
+                            |]
+
+                        return Cosmos.CosmosDocumentKey(ids.GetId(grainType, grainId), values)
                     }
                 )
 

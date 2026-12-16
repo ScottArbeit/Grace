@@ -109,6 +109,13 @@ module PromotionSet =
                 VisibilityAuthorization.canObservePromotionSet caller (fun _ -> VisibilityResourceAudience.None) (promotionSetVisibilityResource promotionSet)
         }
 
+    /// An active grain can answer by PromotionSetId without reading the requested Repository partition.
+    let private canObserveRequestedPromotionSet context repositoryId (promotionSet: PromotionSetDto) =
+        if promotionSet.RepositoryId <> repositoryId then
+            Task.FromResult false
+        else
+            canObservePromotionSet context promotionSet
+
     /// Builds the stable route-equivalent missing DTO for unused and hidden private PromotionSet ids.
     let internal missingPromotionSetDtoForRoute () = PromotionSetDto.Default
 
@@ -348,7 +355,7 @@ module PromotionSet =
                             if promotionSet.PromotionSetId = PromotionSetId.Empty then
                                 return false
                             else
-                                return! canObservePromotionSet context promotionSet
+                                return! canObserveRequestedPromotionSet context graceIds.RepositoryId promotionSet
                         }
                     else
                         Task.FromResult true
@@ -452,7 +459,7 @@ module PromotionSet =
                     context
                     |> result200Ok (hiddenPromotionSetReturnValue correlationId)
             else
-                let! isObservable = canObservePromotionSet context promotionSet
+                let! isObservable = canObserveRequestedPromotionSet context graceIds.RepositoryId promotionSet
 
                 if not isObservable then
                     return!
@@ -486,7 +493,7 @@ module PromotionSet =
                 if promotionSet.PromotionSetId = PromotionSetId.Empty then
                     Task.FromResult false
                 else
-                    canObservePromotionSet context promotionSet
+                    canObserveRequestedPromotionSet context graceIds.RepositoryId promotionSet
 
             let! events =
                 if isObservable then
@@ -579,7 +586,7 @@ module PromotionSet =
                         if existingPromotionSet.PromotionSetId = PromotionSetId.Empty then
                             return! processCommand context parameters validations promotionSetId false command
                         else
-                            let! isObservable = canObservePromotionSet context existingPromotionSet
+                            let! isObservable = canObserveRequestedPromotionSet context graceIds.RepositoryId existingPromotionSet
 
                             if isObservable then
                                 return! processCommand context parameters validations promotionSetId false command
@@ -789,7 +796,7 @@ module PromotionSet =
                             if currentPromotionSet.PromotionSetId = PromotionSetId.Empty then
                                 Task.FromResult false
                             else
-                                canObservePromotionSet context currentPromotionSet
+                                canObserveRequestedPromotionSet context graceIds.RepositoryId currentPromotionSet
 
                         match tryGetConflictResolutionPrecheckError isObservable currentPromotionSet parameters.StepsComputationAttempt correlationId with
                         | Option.Some graceError -> return! context |> result400BadRequest graceError

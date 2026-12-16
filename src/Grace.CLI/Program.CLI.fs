@@ -1155,6 +1155,15 @@ module GraceCommand =
             Seq.append [ parseResult.CommandResult.Command ] (parseResult.CommandResult.Command.Parents.OfType<Command>())
             |> Seq.exists (fun command -> command.Name.Equals("doctor", StringComparison.OrdinalIgnoreCase))
 
+    /// Checks if the parse selected the root `--version` action, which reports the running build without repository configuration.
+    let isVersionRequest (parseResult: ParseResult) =
+        not (isNull parseResult)
+        && not (isNull parseResult.Action)
+        && parseResult.RootCommandResult.Command.Options
+           |> Seq.exists (fun option ->
+               option :? VersionOption
+               && obj.ReferenceEquals(option.Action, parseResult.Action))
+
     /// Checks if the command is a foreground `grace watch` command.
     let isGraceWatchForeground (parseResult: ParseResult) =
         (parseResult |> isGraceWatch)
@@ -1504,7 +1513,11 @@ module GraceCommand =
 
                             for i in 0 .. rootCommand.Options.Count - 1 do
                                 match rootCommand.Options[i] with
-                                | :? HelpOption as defaultHelpOption -> defaultHelpOption.Action <- FeedbackSection(defaultHelpOption.Action :?> HelpAction)
+                                | :? HelpOption as defaultHelpOption ->
+                                    // The root command can be reused in one process; wrap the default help action only once.
+                                    match defaultHelpOption.Action with
+                                    | :? HelpAction as defaultHelpAction -> defaultHelpOption.Action <- FeedbackSection(defaultHelpAction)
+                                    | _ -> ()
                                 | _ -> ()
 
                         //helpAction.Builder.CustomizeLayout(fun layoutContext ->
@@ -1574,7 +1587,8 @@ module GraceCommand =
 
                         Console.Write(finalHelpText)
                         returnValue <- invokeResult
-                    else if parseResult |> isGraceDoctor then
+                    else if parseResult |> isGraceDoctor
+                            || parseResult |> isVersionRequest then
                         let invokedReturnValue = parseResult.Invoke()
                         returnValue <- invokedReturnValue
                     else if configurationFileExists () then

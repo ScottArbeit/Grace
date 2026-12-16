@@ -39,12 +39,13 @@ class FinalizeManifestUploadParameters(BaseModel):
     organization_name: Optional[StrictStr] = Field(default=None, alias="OrganizationName")
     repository_id: Optional[StrictStr] = Field(default=None, alias="RepositoryId")
     repository_name: Optional[StrictStr] = Field(default=None, alias="RepositoryName")
+    branch_id: Optional[StrictStr] = Field(default=None, description="Required when relying on BranchWriter. Omit for Repository-wide uploads. Use the same BranchId throughout an UploadSession.", alias="BranchId")
     upload_session_id: Optional[UUID] = Field(default=None, alias="UploadSessionId")
     authorized_scope: Optional[StrictStr] = Field(default=None, alias="AuthorizedScope")
     operation_id: Optional[StrictStr] = Field(default=None, description="Caller-supplied idempotency key for one upload-session operation.", alias="OperationId")
     manifest: Optional[FileManifest] = Field(default=None, alias="Manifest")
     block_payloads: Optional[List[FinalizeManifestBlockPayload]] = Field(default=None, alias="BlockPayloads")
-    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "UploadSessionId", "AuthorizedScope", "OperationId", "Manifest", "BlockPayloads"]
+    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "BranchId", "UploadSessionId", "AuthorizedScope", "OperationId", "Manifest", "BlockPayloads"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -115,6 +116,7 @@ class FinalizeManifestUploadParameters(BaseModel):
             "OrganizationName": obj.get("OrganizationName"),
             "RepositoryId": obj.get("RepositoryId"),
             "RepositoryName": obj.get("RepositoryName"),
+            "BranchId": obj.get("BranchId"),
             "UploadSessionId": obj.get("UploadSessionId"),
             "AuthorizedScope": obj.get("AuthorizedScope"),
             "OperationId": obj.get("OperationId"),

@@ -10,14 +10,10 @@ open NUnit.Framework
 open System
 open System.Net
 open System.Net.Http
-open System.Text.Json
 open System.Threading.Tasks
 
 /// Groups shared helpers for validation result integration helpers.
 module private ValidationResultIntegrationHelpers =
-    /// Captures recorded validation result values used by the test suite.
-    type RecordedValidationResult = { OutputKind: JsonValueKind; PropertiesRaw: string }
-
     /// Builds record parameters for route calls.
     let recordParameters repositoryId validationResultId validationSetId promotionSetId promotionSetStepId stepsComputationAttempt artifactIds =
         let parameters = RecordValidationResultParameters()
@@ -44,43 +40,6 @@ module private ValidationResultIntegrationHelpers =
         request.Content <- createJsonContent parameters
         Client.SendAsync(request)
 
-    /// Tries to resolve get property without failing the caller.
-    let private tryGetProperty (name: string) (element: JsonElement) =
-        let mutable property = Unchecked.defaultof<JsonElement>
-
-        if element.TryGetProperty(name, &property) then
-            property
-        elif element.TryGetProperty($"{Char.ToLowerInvariant(name[0])}{name.Substring(1)}", &property) then
-            property
-        else
-            Assert.Fail($"Expected JSON property '{name}' in {element.GetRawText()}.")
-            Unchecked.defaultof<JsonElement>
-
-    /// Parses recorded validation result from response content.
-    let parseRecordedValidationResult (body: string) =
-        use document = JsonDocument.Parse(body)
-
-        let envelopeReturnValue =
-            document.RootElement
-            |> tryGetProperty "ReturnValue"
-
-        let returnValue =
-            if envelopeReturnValue.ValueKind = JsonValueKind.Object then
-                envelopeReturnValue
-            elif envelopeReturnValue.ValueKind = JsonValueKind.Null then
-                Assert.Fail($"Route returned null returnValue. Body: {body}")
-                Unchecked.defaultof<JsonElement>
-            else
-                document.RootElement
-
-        let output = returnValue |> tryGetProperty "Output"
-
-        let properties =
-            document.RootElement
-            |> tryGetProperty "Properties"
-
-        { OutputKind = output.ValueKind; PropertiesRaw = properties.GetRawText() }
-
     /// Defines record body behavior for the surrounding tests used by the server integration validation Result Integration scenario.
     let recordBodyAsync correlationId parameters =
         task {
@@ -103,9 +62,9 @@ module private ValidationResultIntegrationHelpers =
 [<NonParallelizable>]
 type ValidationResultRouteIntegrationTests() =
 
-    /// Verifies the validation result record pins current null output drift and rejects duplicate correlation replay scenario.
+    /// Checks the persisted output and replay behavior through the actor.
     [<Test>]
-    member _.ValidationResultRecordPinsCurrentNullOutputDriftAndRejectsDuplicateCorrelationReplay() =
+    member _.ValidationResultRecordPreservesOutputAndRejectsDuplicateCorrelationReplay() =
         task {
             let repositoryId = repositoryIds[0]
             let validationResultId = Guid.NewGuid().ToString()
@@ -130,12 +89,42 @@ type ValidationResultRouteIntegrationTests() =
                     |]
 
             let! recorded = ValidationResultIntegrationHelpers.recordBodyAsync correlationId parameters
-            let parsed = ValidationResultIntegrationHelpers.parseRecordedValidationResult recorded
+            let query = Grace.Actors.Services.validationResultQuery (Guid.Parse repositoryId) (Guid.Parse promotionSetId) 1
+            do! ValidationQueryChecks.requireGrainAsync query (Guid.Parse validationResultId)
+            let parsed = deserialize<GraceReturnValue<ValidationResultDto>> recorded
 
-            Assert.That(parsed.OutputKind, Is.EqualTo(JsonValueKind.Null), "Current hosted response does not expose persisted ValidationOutput.")
-            Assert.That(parsed.PropertiesRaw, Does.Contain(validationResultId))
-            Assert.That(parsed.PropertiesRaw, Does.Contain(firstArtifactId.ToString()))
-            Assert.That(parsed.PropertiesRaw, Does.Contain(secondArtifactId.ToString()))
+            /// Both initial and repeated records carry the artifact metadata.
+            let checkProperties (response: GraceReturnValue<ValidationResultDto>) =
+                let properties = serialize response.Properties
+                Assert.That(properties, Does.Contain(validationResultId))
+                Assert.That(properties, Does.Contain(firstArtifactId.ToString()))
+                Assert.That(properties, Does.Contain(secondArtifactId.ToString()))
+
+            checkProperties parsed
+            let result = parsed.ReturnValue
+            let matches = Grace.Actors.Services.matchesValidationResult (Guid.Parse repositoryId) (Guid.Parse promotionSetId) 1
+            Assert.That(matches (Guid.Parse validationResultId) result, Is.True)
+            Assert.That(result.ValidationResultId, Is.EqualTo(Guid.Parse validationResultId))
+            Assert.That(result.RepositoryId, Is.EqualTo(Guid.Parse repositoryId))
+            Assert.That(result.ValidationSetId, Is.EqualTo(Some(Guid.Parse validationSetId)))
+            Assert.That(result.PromotionSetId, Is.EqualTo(Some(Guid.Parse promotionSetId)))
+            Assert.That(result.PromotionSetStepId, Is.EqualTo(Some(Guid.Parse promotionSetStepId)))
+            Assert.That(result.StepsComputationAttempt, Is.EqualTo(Some 1))
+            Assert.That(result.ValidationName, Is.EqualTo(parameters.ValidationName))
+            Assert.That(result.ValidationVersion, Is.EqualTo(parameters.ValidationVersion))
+            Assert.That(result.Output.Status, Is.EqualTo(ValidationStatus.Pass))
+            Assert.That(result.Output.Summary, Is.EqualTo(parameters.Summary))
+            Assert.That(result.Output.ArtifactIds, Is.EqualTo([ firstArtifactId; secondArtifactId ]))
+
+            let required: Validation =
+                {
+                    Name = parameters.ValidationName
+                    Version = parameters.ValidationVersion
+                    ExecutionMode = ValidationExecutionMode.Synchronous
+                    RequiredForApply = true
+                }
+
+            Assert.That(Grace.Actors.Services.remainingValidations (Guid.Parse promotionSetId) 1 [ required ] [ result ], Is.Empty)
 
             do!
                 ValidationResultIntegrationHelpers.recordBadRequestContainsAsync
@@ -145,17 +134,9 @@ type ValidationResultRouteIntegrationTests() =
 
             let newCorrelationId = generateCorrelationId ()
             let! replayedWithNewCorrelation = ValidationResultIntegrationHelpers.recordBodyAsync newCorrelationId parameters
-            let parsedReplay = ValidationResultIntegrationHelpers.parseRecordedValidationResult replayedWithNewCorrelation
-
-            Assert.That(
-                parsedReplay.OutputKind,
-                Is.EqualTo(JsonValueKind.Null),
-                "Current hosted replay response still does not expose persisted ValidationOutput."
-            )
-
-            Assert.That(parsedReplay.PropertiesRaw, Does.Contain(validationResultId))
-            Assert.That(parsedReplay.PropertiesRaw, Does.Contain(firstArtifactId.ToString()))
-            Assert.That(parsedReplay.PropertiesRaw, Does.Contain(secondArtifactId.ToString()))
+            let parsedReplay = deserialize<GraceReturnValue<ValidationResultDto>> replayedWithNewCorrelation
+            checkProperties parsedReplay
+            Assert.That(parsedReplay.ReturnValue, Is.EqualTo(result))
 
             parameters.ValidationVersion <- "conflicting-version"
 
@@ -164,4 +145,27 @@ type ValidationResultRouteIntegrationTests() =
                     (generateCorrelationId ())
                     parameters
                     "ValidationResult identity already stores different data."
+
+            let secondId = Guid.NewGuid().ToString()
+            let second = ValidationResultIntegrationHelpers.recordParameters repositoryId secondId validationSetId promotionSetId promotionSetStepId 2 [||]
+            second.Status <- "Skipped"
+            let! body = ValidationResultIntegrationHelpers.recordBodyAsync (generateCorrelationId ()) second
+
+            let skipped =
+                (deserialize<GraceReturnValue<ValidationResultDto>> body)
+                    .ReturnValue
+
+            Assert.That(skipped.Output.Status, Is.EqualTo(ValidationStatus.Skipped))
+            let! host = AspireTestHost.startAsync testUserId
+
+            do!
+                AspireTestHost.OrleansClient.withClientAsync host (fun client ->
+                    task {
+                        let actor = client.GetGrain<Grace.Actors.Interfaces.IValidationResultActor>(Guid.Parse secondId)
+                        let! current = actor.Get(generateCorrelationId ())
+                        Assert.That(current, Is.EqualTo(Some skipped))
+                    }
+                    :> Task)
+
+            Assert.That(Grace.Actors.Services.remainingValidations (Guid.Parse promotionSetId) 2 [ required ] [ skipped ], Is.EqualTo([ required ]))
         }

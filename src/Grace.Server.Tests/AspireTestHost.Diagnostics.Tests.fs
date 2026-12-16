@@ -451,6 +451,15 @@ type TestRunIsolationTests() =
     /// with `read`.
     let readAppHostModelWithArgsAsync (args: string array) (environment: (string * string) list) (read: IDistributedApplicationTestingBuilder -> 'T) =
         task {
+            // Model-only tests never need a developer's database or credentials.
+            let environment =
+                [
+                    Constants.EnvironmentVariables.OperationsSqlConnectionString, "Server=dev.invalid;Database=dev"
+                    "GRACE_TEST_OPERATIONS_SQL_CONNECTION_STRING", "Server=test.invalid;Database=tests"
+                    "GRACE_TEST_OPERATIONS_SQL_CONTAINER", null
+                ]
+                @ environment
+
             // The isolated AppHost clears both names in this process, even if the caller did not set them for the model.
             let originals =
                 [
@@ -1002,6 +1011,77 @@ type TestRunIsolationTests() =
 
                 Assert.That(current.ProcessId, Is.EqualTo(Environment.ProcessId)))
         )
+
+    /// DebugLocal also sets GRACE_TESTING. Only a hosted run selects the test setting.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    member _.LocalServerUsesThisRunsOperationsDatabase(hosted: bool) =
+        task {
+            let key = Constants.EnvironmentVariables.OperationsSqlConnectionString
+
+            let environment =
+                [
+                    "GRACE_TESTING", "1"
+                    "GRACE_TEST_RUN_ID", (if hosted then liveRunId else null)
+                    "GRACE_TEST_FIXED_PORTS", (if hosted then null else "1")
+                    "ASPIRE_RESOURCE_MODE", "Local"
+                    "GRACE_TEST_OPERATIONS_SQL_CONTAINER", (if hosted then null else "1")
+                ]
+
+            let! settings = graceServerLaunchEnvironmentAsync environment [ key ]
+
+            let expected =
+                if hosted then
+                    "Server=test.invalid;Database=tests"
+                else
+                    "Server=dev.invalid;Database=dev"
+
+            Assert.That((settings[key] = Some expected), Is.True, "Wrong Operations SQL target")
+            let! names, _ = containerNamesAndHostPortsAsync [||] environment
+
+            Assert.That(
+                names
+                |> List.exists (fun name -> name.StartsWith("operations-sql")),
+                Is.False
+            )
+        }
+
+    /// Missing test configuration must never send hosted writes to the developer's database.
+    [<Test>]
+    member _.HostedSqlNeverFallsBackToDebugLocal() =
+        task {
+            let environment =
+                [
+                    "GRACE_TESTING", "1"
+                    "GRACE_TEST_RUN_ID", liveRunId
+                    "ASPIRE_RESOURCE_MODE", "Local"
+                    "GRACE_TEST_OPERATIONS_SQL_CONNECTION_STRING", null
+                ]
+
+            let! failure =
+                task {
+                    try
+                        do! readAppHostModelAsync environment (fun _ -> ())
+                        return None
+                    with
+                    | ex -> return Some ex
+                }
+
+            Assert.That(failure.IsSome, Is.True, "Hosted startup accepted a missing test SQL setting")
+
+            // The hosted harness checks the same setting before it can create a Service Bus topic.
+            let original = Environment.GetEnvironmentVariable("GRACE_TEST_OPERATIONS_SQL_CONNECTION_STRING")
+            let mode = Environment.GetEnvironmentVariable("GRACE_TEST_OPERATIONS_SQL_CONTAINER")
+
+            try
+                Environment.SetEnvironmentVariable("GRACE_TEST_OPERATIONS_SQL_CONNECTION_STRING", null)
+                Environment.SetEnvironmentVariable("GRACE_TEST_OPERATIONS_SQL_CONTAINER", null)
+                let error = Assert.Throws<InvalidOperationException>(fun () -> Program.HostedOperationsConnection() |> ignore)
+                Assert.That(error.Message, Does.Contain("GRACE_TEST_OPERATIONS_SQL_CONNECTION_STRING"))
+            finally
+                Environment.SetEnvironmentVariable("GRACE_TEST_OPERATIONS_SQL_CONNECTION_STRING", original)
+                Environment.SetEnvironmentVariable("GRACE_TEST_OPERATIONS_SQL_CONTAINER", mode)
+        }
 
     /// A test run lets Aspire choose every emulator's host port, so it can't collide with another run or DebugLocal.
     [<Test>]
@@ -1765,6 +1845,7 @@ type TestRunIsolationTests() =
                 orleansPortSettings
                 @ serviceBusSettings
                   @ [
+                      Constants.EnvironmentVariables.OperationsSqlConnectionString
                       Constants.EnvironmentVariables.OrleansClusterId
                       Constants.EnvironmentVariables.OrleansServiceId
                       Constants.EnvironmentVariables.GraceListenAddressFile
@@ -1789,6 +1870,11 @@ type TestRunIsolationTests() =
 
                 Assert.Multiple(
                     Action (fun () ->
+                        Assert.That(
+                            (setting Constants.EnvironmentVariables.OperationsSqlConnectionString launchA = Some "Server=dev.invalid;Database=dev"),
+                            Is.True
+                        )
+
                         Assert.That(planA.RunId, Is.Not.EqualTo planB.RunId)
                         Assert.That(planA.Marker, Is.EqualTo(Program.IsolatedRunArgumentPrefix + planA.RunId))
                         Assert.That(namesA, Is.EquivalentTo planA.ContainerNames, "A stop removes the containers the AppHost creates.")

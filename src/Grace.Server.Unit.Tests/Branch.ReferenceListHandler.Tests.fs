@@ -303,6 +303,7 @@ type FixedBranchActor(branchDto: Branch.BranchDto, grainContext: IGrainContext) 
         member _.GetLatestPromotion _ = notUsed ()
         member _.GetParentBranch _ = notUsed ()
         member _.Handle _ _ = notUsed ()
+        member _.HandleWithDirectoryPermissions _ _ _ = notUsed ()
         member _.IsDeleted _ = notUsed ()
         member _.MarkForRecompute _ = notUsed ()
         member _.ReceiveReminderAsync _ = notUsed ()
@@ -486,6 +487,9 @@ module BranchReferenceListHandlerChild =
 
             let evaluator =
                 { new IGracePermissionEvaluator with
+                    member _.CheckForRouteAsync(_, _, _, _) = failwith "Unexpected route check in direct handler."
+                    member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Unexpected caller visibility check in direct handler."
+
                     member _.CheckAsync(_, _, _, _) =
                         let check = Interlocked.Increment(&checks.contents)
 
@@ -750,9 +754,10 @@ type BranchReferenceListHandlerTests() =
         // Each reader's full WHERE clause, normalized for whitespace.
         let expectedWhere =
             match typeFilter with
-            | None -> "WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true) AND c.GrainType = @grainType AND c.PartitionKey = @partitionKey"
+            | None ->
+                "WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true) AND c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey"
             | Some _ ->
-                "WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true) AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true) AND c.GrainType = @grainType AND c.PartitionKey = @partitionKey"
+                "WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true) AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true) AND c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey"
 
         // The exact parameter sets, by name and value.
         let scopeParameters =

@@ -189,6 +189,9 @@ type DirectoryVersionObservableRootScanTests() =
     /// A permission evaluator that counts its checks and answers each operation as the scenario says.
     let countingEvaluator (decide: Operation -> PermissionEvaluation) (checks: int ref) =
         { new IGracePermissionEvaluator with
+            member _.CheckForRouteAsync(_, _, _, _) = failwith "Unexpected route check in direct handler."
+            member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Unexpected caller visibility check in direct handler."
+
             member _.CheckAsync(_, _, operation, _) =
                 Interlocked.Increment(&checks.contents) |> ignore
                 Task.FromResult(decide operation)

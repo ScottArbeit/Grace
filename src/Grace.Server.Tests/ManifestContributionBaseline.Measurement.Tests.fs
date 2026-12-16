@@ -516,9 +516,9 @@ module internal BaselineRuntime =
             file.Size
 
     /// Persists one root before any branch-created setup delivery begins.
-    let saveRootAsync state ownerId organizationId repositoryId root =
+    let saveRootAsync state ownerId organizationId repositoryId branchId root =
         task {
-            let parameters = Parameters.DirectoryVersion.SaveDirectoryVersionsParameters()
+            let parameters = Parameters.DirectoryVersion.SaveDirectoryVersionsParameters(BranchId = string branchId)
             parameters.OwnerId <- string ownerId
             parameters.OrganizationId <- string organizationId
             parameters.RepositoryId <- string repositoryId
@@ -589,7 +589,7 @@ module internal BaselineRuntime =
             let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
 
             let query =
-                QueryDefinition("SELECT * FROM c WHERE c.GrainType = @grainType")
+                QueryDefinition("SELECT * FROM c WHERE c.PartitionKey2 = @grainType")
                     .WithParameter("@grainType", grainType)
 
             use iterator = container.GetItemQueryIterator<Dictionary<string, obj>>(query)
@@ -628,7 +628,16 @@ module internal BaselineRuntime =
             let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
 
             try
-                let! _ = container.ReadItemAsync<JsonElement>(key.ItemId, PartitionKey key.PartitionKey)
+                let! _ =
+                    container.ReadItemAsync<JsonElement>(
+                        key.ItemId,
+                        PartitionKeyBuilder()
+                            .Add(key.PartitionKey)
+                            .Add("ExactRelationship")
+                            .Add(key.ItemId)
+                            .Build()
+                    )
+
                 return true
             with
             | :? CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound -> return false
@@ -643,9 +652,15 @@ module internal BaselineRuntime =
 
             use client = AspireTestHost.createCosmosClient state
             let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
-            let options = QueryRequestOptions(PartitionKey = Nullable(PartitionKey partitionKey), MaxItemCount = Nullable 100)
+            let options = QueryRequestOptions(MaxItemCount = Nullable 100)
 
-            use iterator = container.GetItemQueryIterator<JsonElement>(QueryDefinition("SELECT c.id, c.PartitionKey FROM c"), requestOptions = options)
+            use iterator =
+                container.GetItemQueryIterator<JsonElement>(
+                    QueryDefinition("SELECT c.id, c.PartitionKey FROM c WHERE c.PartitionKey = @scope AND c.PartitionKey2 = @type")
+                        .WithParameter("@scope", partitionKey)
+                        .WithParameter("@type", "ExactRelationship"),
+                    requestOptions = options
+                )
 
             let relationships = ResizeArray<ExactRelationship>()
 
@@ -957,7 +972,7 @@ type ManifestContributionBaselineMeasurementTests() =
                     let! blockAddress, manifest, bytes = BaselineRuntime.createManifestAssetAsync state ownerId organizationId repositoryId assetIndex
 
                     let root = BaselineRuntime.createRoot ownerId organizationId repositoryId assetIndex manifest bytes
-                    do! BaselineRuntime.saveRootAsync state ownerId organizationId repositoryId root
+                    do! BaselineRuntime.saveRootAsync state ownerId organizationId repositoryId defaultBranchId root
                     assetsWithoutBranches.Add(blockAddress, manifest, root)
                     assetIndex <- assetIndex + 1
 

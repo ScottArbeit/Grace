@@ -11,7 +11,8 @@ open System.Runtime.Serialization
 module Automation =
 
     /// Represents automation event type.
-    [<KnownType("GetKnownTypes"); GenerateSerializer>]
+    /// Use Grace's JSON codec because the generated Orleans copier loses the event case in validation rules.
+    [<KnownType("GetKnownTypes")>]
     type AutomationEventType =
         | PromotionSetCreated
         | PromotionSetUpdated
