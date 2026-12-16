@@ -1193,6 +1193,9 @@ module DirectoryVersion =
                         // Check if the subdirectory versions have already been generated and cached.
                         let cachedSubdirectoryVersions =
                             task {
+#if DOCTOR_PROBE
+                                use cacheClock = DoctorProbe.measure correlationId 4
+#endif
                                 if not forceRegenerate
                                    && directoryVersionBlobClient.Exists() then
                                     use! blobStream = directoryVersionBlobClient.OpenReadAsync()
@@ -1380,6 +1383,9 @@ module DirectoryVersion =
                                     conditionsSummary
                                 )
 
+#if DOCTOR_PROBE
+                                use writeClock = DoctorProbe.measure correlationId 5
+#endif
                                 use! blobStream = directoryVersionBlobClient.OpenWriteAsync(overwrite = true, options = blockBlobOpenWriteOptions)
                                 do! MessagePackSerializer.SerializeAsync(blobStream, completeSubdirectoryVersionsList, messagePackSerializerOptions)
                                 do! blobStream.DisposeAsync()
