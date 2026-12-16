@@ -221,7 +221,7 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/directory/getBySha256Hash" Authenticated
             endpoint "POST" "/directory/getByBlake3Hash" Authenticated
             endpoint "POST" "/directory/getDirectoryVersionsRecursive" Authenticated
-            endpoint "POST" "/directory/getZipFile" Authenticated
+            endpoint "POST" "/directory/getZipFile" (Authorized(RepositoryRead, Repository))
             endpoint
                 "POST"
                 "/directory/saveDirectoryVersions"

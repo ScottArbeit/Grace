@@ -266,7 +266,7 @@ type CacheServerIntegrationTests() =
         client
 
     /// Grants or revokes the repository reader role through the running Server authorization boundary.
-    let changeReaderRole grant userId repositoryId =
+    let changePrincipalReaderRole principalType grant userId repositoryId =
         task {
             let! response =
                 if grant then
@@ -274,7 +274,7 @@ type CacheServerIntegrationTests() =
                     parameters.OwnerId <- ownerId
                     parameters.OrganizationId <- organizationId
                     parameters.RepositoryId <- repositoryId
-                    parameters.PrincipalType <- "User"
+                    parameters.PrincipalType <- principalType
                     parameters.PrincipalId <- userId
                     parameters.ScopeKind <- "repo"
                     parameters.RoleId <- "RepositoryReader"
@@ -286,7 +286,7 @@ type CacheServerIntegrationTests() =
                     parameters.OwnerId <- ownerId
                     parameters.OrganizationId <- organizationId
                     parameters.RepositoryId <- repositoryId
-                    parameters.PrincipalType <- "User"
+                    parameters.PrincipalType <- principalType
                     parameters.PrincipalId <- userId
                     parameters.ScopeKind <- "repo"
                     parameters.RoleId <- "RepositoryReader"
@@ -295,6 +295,9 @@ type CacheServerIntegrationTests() =
 
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), response.Content.ReadAsStringAsync().Result)
         }
+
+    /// Changes the individual reader assignment used by permit tests.
+    let changeReaderRole = changePrincipalReaderRole "User"
 
     /// Names the file where a disposable Cache process records the address it bound.
     let cacheAddressFile root = Path.Combine(root, "cache.address")
@@ -849,6 +852,152 @@ type CacheServerIntegrationTests() =
                     Assert.That(envelope.ReturnValue.PublicJwk.Kty, Is.EqualTo("EC"))
                     Assert.That(envelope.ReturnValue.PublicJwk.Crv, Is.EqualTo("P-256")))
             )
+        }
+
+    /// Exercises both ZIP entry points against one populated public Repository, without bootstrap privileges.
+    [<Test>]
+    member _.ZipRepositoryRead() =
+        task {
+            let repositoryId = string (Guid.NewGuid())
+            let create = Parameters.Repository.CreateRepositoryParameters()
+            create.OwnerId <- ownerId
+            create.OrganizationId <- organizationId
+            create.RepositoryId <- repositoryId
+            create.RepositoryName <- $"Zip{Guid.NewGuid():N}"
+            use! created = Client.PostAsync("/repository/create", createJsonContent create)
+            created.EnsureSuccessStatusCode() |> ignore
+            let visibility = Parameters.Repository.SetRepositoryVisibilityParameters()
+            visibility.OwnerId <- ownerId
+            visibility.OrganizationId <- organizationId
+            visibility.RepositoryId <- repositoryId
+            visibility.Visibility <- "Public"
+            use! visible = Client.PostAsync("/repository/setVisibility", createJsonContent visibility)
+            visible.EnsureSuccessStatusCode() |> ignore
+
+            let payload = Encoding.UTF8.GetBytes($"zip-{Guid.NewGuid():N}")
+
+            let file =
+                FileVersion.CreateWithHashes
+                    (RelativePath "src/sample.txt")
+                    (BranchServerTestHelpers.sha256Hex payload)
+                    (BranchServerTestHelpers.blake3Hex payload)
+                    String.Empty
+                    false
+                    (int64 payload.Length)
+
+            let child = BranchServerTestHelpers.createDirectoryVersionWithFile repositoryId (RelativePath "src") file
+            let root = BranchServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId Constants.RootDirectoryPath [ child ]
+            do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId payload file
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ child; root ]
+
+            let readerId = string (Guid.NewGuid())
+            let groupId = string (Guid.NewGuid())
+            do! changeReaderRole true readerId repositoryId
+            do! changeReaderRole true readerId repositoryIds[1]
+            do! changePrincipalReaderRole "Group" true groupId repositoryId
+            use reader = createCallerClient readerId
+            let memberId = string (Guid.NewGuid())
+            use memberClient = createCallerClient memberId
+            memberClient.DefaultRequestHeaders.Add("x-grace-groups", groupId)
+            use denied = createCallerClient memberId
+            let key = createPublicJwk ()
+
+            /// Keep credentials out of assertion diagnostics even when an unexpected success occurs.
+            let probe (caller: HttpClient) repo directoryId prepare =
+                task {
+                    use! response =
+                        if prepare then
+                            let parameters = PrepareDirectoryVersionZipParameters()
+                            parameters.RepositoryId <- repo
+                            parameters.DirectoryVersionId <- string directoryId
+                            parameters.CachePublicKey <- key
+                            caller.PostAsync("/cache/prepareDirectoryVersionZip", createJsonContent parameters)
+                        else
+                            let parameters = Parameters.DirectoryVersion.GetZipFileParameters()
+                            parameters.OwnerId <- ownerId
+                            parameters.OrganizationId <- organizationId
+                            parameters.RepositoryId <- repo
+                            parameters.DirectoryVersionId <- string directoryId
+                            caller.PostAsync("/directory/getZipFile", createJsonContent parameters)
+
+                    let! body = response.Content.ReadAsStringAsync()
+                    return response.StatusCode, body
+                }
+
+            use _checks = Assert.EnterMultipleScope()
+
+            for prepare in [ false; true ] do
+                let route = if prepare then "prepare" else "Direct"
+                let! directReader = probe reader repositoryId root.DirectoryVersionId prepare
+                let! groupReader = probe memberClient repositoryId root.DirectoryVersionId prepare
+                let! hidden = probe denied repositoryId root.DirectoryVersionId prepare
+                let! missing = probe denied (string (Guid.NewGuid())) root.DirectoryVersionId prepare
+                let! unknownRoot = probe denied repositoryId (Guid.NewGuid()) prepare
+                let! wrongRepository = probe reader repositoryIds[1] root.DirectoryVersionId prepare
+                let! nonRoot = probe reader repositoryId child.DirectoryVersionId prepare
+
+
+                for label, (status, body) in
+                    [
+                        "reader", directReader
+                        "group", groupReader
+                    ] do
+                    Assert.That(status, Is.EqualTo(HttpStatusCode.OK), $"{route} {label}")
+
+                    if status = HttpStatusCode.OK then
+                        if prepare then
+                            let value =
+                                (deserialize<GraceReturnValue<DirectoryVersionZipPreparation>> body)
+                                    .ReturnValue
+
+                            Assert.That(value.Artifact.RepositoryId, Is.EqualTo(repositoryId))
+                            Assert.That(value.Artifact.DirectoryVersionId, Is.EqualTo(string root.DirectoryVersionId))
+
+                            Assert.That(
+                                String.IsNullOrEmpty value.ArtifactGrant
+                                || String.IsNullOrEmpty value.Permit,
+                                Is.False
+                            )
+                        else
+                            let uri =
+                                (deserialize<GraceReturnValue<Uri>> body)
+                                    .ReturnValue
+
+                            Assert.That(
+                                uri.IsAbsoluteUri
+                                && uri.AbsolutePath.Contains(string root.DirectoryVersionId),
+                                Is.True
+                            )
+
+                for label, (status, body), expected in
+                    [
+                        "hidden", hidden, HttpStatusCode.NotFound
+                        "missing", missing, HttpStatusCode.NotFound
+                        "unknown root", unknownRoot, HttpStatusCode.NotFound
+                        "wrong repository", wrongRepository, HttpStatusCode.BadRequest
+                        "child", nonRoot, HttpStatusCode.BadRequest
+                    ] do
+                    Assert.That(status, Is.EqualTo(expected), $"{route} {label}")
+
+                    for marker in
+                        [
+                            "returnValue"
+                            "artifactGrant"
+                            "permit"
+                            "sourceUri"
+                            "sig="
+                        ] do
+                        Assert.That(body.Contains(marker, StringComparison.OrdinalIgnoreCase), Is.False, $"{route} {label} {marker}")
+
+                    if status = HttpStatusCode.NotFound then
+                        let error = deserialize<GraceError> body
+
+                        Assert.That(
+                            error.Error = Grace.Server.Security.EntityNotFound.Message
+                            && error.Properties.Count = 0,
+                            Is.True,
+                            $"{route} {label}"
+                        )
         }
 
     /// Proves stale preparation cannot issue a source, then runs one truthful miss-to-hit through both HTTP services.

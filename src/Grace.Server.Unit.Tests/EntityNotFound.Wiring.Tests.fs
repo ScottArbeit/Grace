@@ -230,17 +230,21 @@ type EntityNotFoundWiringTests() =
             [
                 "loadRepository repositoryId"
                 "| None -> return Error notFound"
-                "PrincipalMapper.getPrincipals context.User"
-                "CheckWithCallerVisibilityAsync"
-                "DenialAnswer.decide visibility"
+                "let principals = PrincipalMapper.getPrincipals context.User"
+                "let claims = PrincipalMapper.getEffectiveClaims context.User"
+                "CheckForRouteAsync(principals, claims, Operation.RepositoryRead, repositoryResource repository)"
+                "CouldNotEvaluate ex -> return Error(permissionUnavailable context repository ex)"
+                "DenialAnswer.decide visibility reason"
+                "DenialAnswer.Forbidden _ -> return Error(forbidden"
                 "DenialAnswer.NotFound -> return Error notFound"
-                "loadRootDirectoryVersion repositoryId"
+                "Decided (Allowed _) ->"
+                "Validations.DirectoryVersion.loadZipRoot repositoryId directoryVersionId"
             ]
 
         Assert.That(preparation, Does.Contain "EntityNotFound.respond")
 
         let handler = declaration source "    let PrepareDirectoryVersionZip"
-        Assert.That(handler, Does.Contain "loadPreparation context userId repositoryId directoryVersionId")
+        Assert.That(handler, Does.Contain "loadPreparation context repositoryId directoryVersionId")
         Assert.That(handler, Does.Not.Contain "loadArtifact", "Preparation must not read the DirectoryVersion before the permission check.")
         Assert.That(handler, Does.Not.Contain "Decided (Denied", "Preparation decides a denial only through DenialAnswer.decide.")
 
