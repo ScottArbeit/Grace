@@ -1203,6 +1203,28 @@ module Services =
                 return None
         }
 
+    /// Cosmos can return an empty page with a continuation even for TOP 1.
+    let internal firstQueryRow hasMore (readPage: unit -> Task<seq<'T>>) =
+        task {
+            let mutable found = None
+
+            while found.IsNone && hasMore () do
+                let! page = readPage ()
+                found <- Seq.tryHead page
+
+            return found
+        }
+
+    /// Stop after the first row or the final empty page.
+    let private firstStoredRow (iterator: FeedIterator<'T>) =
+        firstQueryRow
+            (fun () -> iterator.HasMoreResults)
+            (fun () ->
+                task {
+                    let! page = iterator.ReadNextAsync()
+                    return page.Resource
+                })
+
     /// Looks up an organization name under an owner, past the MemoryCache: in its OrganizationName actor, then in storage,
     ///   and publishes what it finds. Callers hold the name's gate; see resolveOrganizationId.
     let private lookupOrganizationIdByName (ownerId: OwnerId) (organizationName: string) (correlationId: CorrelationId) =
@@ -1237,17 +1259,14 @@ module Services =
                             .WithParameter("@grainType", StateName.Organization)
                             .WithParameter("@partitionKey", StateName.Organization)
 
-                    let iterator = DefaultRetryPolicy.Execute(fun () -> cosmosContainer.GetItemQueryIterator<OrganizationIdRecord>(queryDefinition))
+                    use iterator = DefaultRetryPolicy.Execute(fun () -> cosmosContainer.GetItemQueryIterator<OrganizationIdRecord>(queryDefinition))
 
-                    if iterator.HasMoreResults then
-                        let! currentResultSet = iterator.ReadNextAsync()
+                    let! row = firstStoredRow iterator
 
-                        let organizationId =
-                            currentResultSet
-                                .FirstOrDefault(
-                                    { organizationId = String.Empty }
-                                )
-                                .organizationId
+                    match row with
+                    | None -> return None
+                    | Some value ->
+                        let organizationId = value.organizationId
 
                         if String.IsNullOrEmpty(organizationId) then
                             // We didn't find the OrganizationId. The miss isn't cached; see resolveOrganizationId.
@@ -1260,8 +1279,6 @@ module Services =
 
                             do! organizationNameActorProxy.SetOrganizationId organizationGuid correlationId
                             return Some organizationId
-                    else
-                        return None
                 | MongoDB -> return None
         }
 
@@ -1581,18 +1598,15 @@ module Services =
                                     .WithParameter("@grainType", StateName.Branch)
                                     .WithParameter("@partitionKey", repositoryId)
 
-                            let iterator = DefaultRetryPolicy.Execute(fun () -> cosmosContainer.GetItemQueryIterator<BranchIdRecord>(queryDefinition))
+                            use iterator = DefaultRetryPolicy.Execute(fun () -> cosmosContainer.GetItemQueryIterator<BranchIdRecord>(queryDefinition))
                             //logToConsole $"QueryDefinition in resolveBranchId:{Environment.NewLine}{printQueryDefinition queryDefinition}"
 
-                            if iterator.HasMoreResults then
-                                let! currentResultSet = iterator.ReadNextAsync()
+                            let! row = firstStoredRow iterator
 
-                                let branchId =
-                                    currentResultSet
-                                        .FirstOrDefault(
-                                            { branchId = String.Empty }
-                                        )
-                                        .branchId
+                            match row with
+                            | None -> return None
+                            | Some value ->
+                                let branchId = value.branchId
 
                                 if String.IsNullOrEmpty(branchId) then
                                     // We didn't find the BranchId.
@@ -1609,8 +1623,6 @@ module Services =
                                     do! branchNameActorProxy.SetBranchId branchGuid correlationId
                                     //logToConsole $"BranchName actor was not active. BranchName: {branchName}; BranchId: {branchGuid}."
                                     return Some branchGuid
-                            else
-                                return None
                         | MongoDB -> return None
         }
 
@@ -4915,74 +4927,110 @@ module Services =
                     .ToArray()
         }
 
+    /// The Orleans document id includes a prefix. The third key contains the grain GUID.
+    let private grainGuid (value: ActorIdValue) =
+        match Guid.TryParse value.id with
+        | true, id when id <> Guid.Empty -> Some id
+        | _ -> None
+
+    /// Deletion and updates are folded by the actor, so no SQL TOP can precede that fold.
+    let internal validationSetQuery (repositoryId: RepositoryId) =
+        QueryDefinition("SELECT c.PartitionKey3 AS id FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey")
+            .WithParameter("@grainType", StateName.ValidationSet)
+            .WithParameter("@partitionKey", repositoryId)
+
+    /// Recorded is a single-case union serialized directly as the immutable result.
+    let internal validationResultQuery (repositoryId: RepositoryId) (promotionSetId: PromotionSetId) (attempt: int) =
+        QueryDefinition(
+            """
+            SELECT c.PartitionKey3 AS id FROM c
+            WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey
+                AND c.State[0].Event.PromotionSetId = @promotionSetId
+                AND c.State[0].Event.StepsComputationAttempt = @attempt
+            """
+        )
+            .WithParameter("@grainType", StateName.ValidationResult)
+            .WithParameter("@partitionKey", repositoryId)
+            .WithParameter("@promotionSetId", promotionSetId)
+            .WithParameter("@attempt", attempt)
+
+    /// Keep only the best eligible rows between pages, independent of actor completion order.
+    let private readValidations (query: QueryDefinition) (load: Guid -> Task<'T option>) newest logFailure =
+        task {
+            let mutable best = []
+
+            if actorStateStorageProvider = AzureCosmosDb then
+                use iterator = cosmosContainer.GetItemQueryIterator<ActorIdValue>(query, requestOptions = QueryRequestOptions(MaxItemCount = 100))
+                let mutable reading = true
+
+                while reading && iterator.HasMoreResults do
+                    let! ids =
+                        task {
+                            try
+                                let! page = iterator.ReadNextAsync()
+
+                                return
+                                    page.Resource
+                                    |> Seq.choose grainGuid
+                                    |> Seq.toArray
+                            with
+                            | ex ->
+                                logFailure ex
+                                reading <- false
+                                return [||]
+                        }
+
+                    let rows = ConcurrentBag<'T>()
+
+                    do!
+                        Parallel.ForEachAsync(
+                            ids,
+                            fun id _ ->
+                                ValueTask(
+                                    task {
+                                        let! row = load id
+                                        Option.iter rows.Add row
+                                    }
+                                )
+                        )
+
+                    best <- newest (Seq.append best rows)
+
+            return best
+        }
+
+    /// Prefer the smaller GUID when creation timestamps tie.
+    let internal newestValidationSets maxCount includeDeleted (rows: seq<ValidationSetDto>) =
+        rows
+        |> Seq.filter (fun dto -> includeDeleted || dto.DeletedAt.IsNone)
+        |> Seq.sortWith (fun a b ->
+            let time = compare b.CreatedAt a.CreatedAt
+            if time <> 0 then time else compare a.ValidationSetId b.ValidationSetId)
+        |> Seq.truncate maxCount
+        |> Seq.toList
+
     /// Gets validation sets for a repository.
     let getValidationSets (repositoryId: RepositoryId) (maxCount: int) includeDeleted correlationId =
-        task {
-            let validationSets = ConcurrentBag<ValidationSetDto>()
-            let validationSetIds = List<ValidationSetId>()
+        let load id =
+            (ValidationSet.CreateActorProxy id repositoryId correlationId)
+                .Get correlationId
 
-            match actorStateStorageProvider with
-            | Unknown -> ()
-            | AzureCosmosDb ->
-                try
-                    let queryDefinition =
-                        QueryDefinition(
-                            """
-                            SELECT TOP @maxCount c.id
-                            FROM c
-                            WHERE c.PartitionKey2 = @grainType
-                                AND c.PartitionKey = @partitionKey
-                            """
-                        )
-                            .WithParameter("@maxCount", maxCount)
-                            .WithParameter("@grainType", StateName.ValidationSet)
-                            .WithParameter("@partitionKey", repositoryId)
+        let logFailure (ex: exn) =
+            log.LogError(ex, "Error in getValidationSets. CorrelationId: {correlationId}; RepositoryId: {repositoryId}.", correlationId, repositoryId)
 
-                    let iterator = cosmosContainer.GetItemQueryIterator<ActorIdValue>(queryDefinition, requestOptions = queryRequestOptions)
+        readValidations (validationSetQuery repositoryId) load (newestValidationSets maxCount includeDeleted) logFailure
 
-                    while iterator.HasMoreResults do
-                        let! results = iterator.ReadNextAsync()
-
-                        results.Resource
-                        |> Seq.iter (fun value ->
-                            let mutable parsed = Guid.Empty
-
-                            if String.IsNullOrWhiteSpace value.id |> not
-                               && Guid.TryParse(value.id, &parsed)
-                               && parsed <> Guid.Empty then
-                                validationSetIds.Add(parsed))
-                with
-                | ex ->
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Error in getValidationSets. CorrelationId: {correlationId}; RepositoryId: {repositoryId}.",
-                        getCurrentInstantExtended (),
-                        correlationId,
-                        repositoryId
-                    )
-            | MongoDB -> ()
-
-            do!
-                Parallel.ForEachAsync(
-                    validationSetIds,
-                    (fun validationSetId ct ->
-                        ValueTask(
-                            task {
-                                let actorProxy = ValidationSet.CreateActorProxy validationSetId repositoryId correlationId
-                                let! validationSet = actorProxy.Get correlationId
-
-                                match validationSet with
-                                | Some dto when includeDeleted || dto.DeletedAt.IsNone -> validationSets.Add(dto)
-                                | _ -> ()
-                            }
-                        ))
-                )
-
-            return
-                validationSets
-                |> Seq.sortByDescending (fun dto -> dto.CreatedAt)
-                |> Seq.toList
-        }
+    /// Recheck the actor's attempt before limiting the ordered results.
+    let internal newestValidationResults promotionSetId attempt maxCount (rows: seq<ValidationResultDto>) =
+        rows
+        |> Seq.filter (fun dto ->
+            dto.PromotionSetId = Some promotionSetId
+            && dto.StepsComputationAttempt = Some attempt)
+        |> Seq.sortWith (fun a b ->
+            let time = compare b.CreatedAt a.CreatedAt
+            if time <> 0 then time else compare a.ValidationResultId b.ValidationResultId)
+        |> Seq.truncate maxCount
+        |> Seq.toList
 
     /// Gets validation results for a PromotionSet and computation attempt.
     let getValidationResultsForPromotionSetAttempt
@@ -4992,77 +5040,24 @@ module Services =
         (maxCount: int)
         correlationId
         =
-        task {
-            let validationResults = ConcurrentBag<ValidationResultDto>()
-            let validationResultIds = List<ValidationResultId>()
+        let load id =
+            (ValidationResult.CreateActorProxy id repositoryId correlationId)
+                .Get correlationId
 
-            match actorStateStorageProvider with
-            | Unknown -> ()
-            | AzureCosmosDb ->
-                try
-                    let queryDefinition =
-                        QueryDefinition(
-                            """
-                            SELECT TOP @maxCount c.id
-                            FROM c
-                            WHERE c.PartitionKey2 = @grainType
-                                AND c.PartitionKey = @partitionKey
-                            """
-                        )
-                            .WithParameter("@maxCount", maxCount)
-                            .WithParameter("@grainType", StateName.ValidationResult)
-                            .WithParameter("@partitionKey", repositoryId)
+        let logFailure (ex: exn) =
+            log.LogError(
+                ex,
+                "Error in getValidationResultsForPromotionSetAttempt. CorrelationId: {correlationId}; RepositoryId: {repositoryId}; PromotionSetId: {promotionSetId}.",
+                correlationId,
+                repositoryId,
+                promotionSetId
+            )
 
-                    let iterator = cosmosContainer.GetItemQueryIterator<ActorIdValue>(queryDefinition, requestOptions = queryRequestOptions)
-
-                    while iterator.HasMoreResults do
-                        let! results = iterator.ReadNextAsync()
-
-                        results.Resource
-                        |> Seq.iter (fun value ->
-                            let mutable parsed = Guid.Empty
-
-                            if String.IsNullOrWhiteSpace value.id |> not
-                               && Guid.TryParse(value.id, &parsed)
-                               && parsed <> Guid.Empty then
-                                validationResultIds.Add(parsed))
-                with
-                | ex ->
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Error in getValidationResultsForPromotionSetAttempt. CorrelationId: {correlationId}; RepositoryId: {repositoryId}; PromotionSetId: {promotionSetId}.",
-                        getCurrentInstantExtended (),
-                        correlationId,
-                        repositoryId,
-                        promotionSetId
-                    )
-            | MongoDB -> ()
-
-            do!
-                Parallel.ForEachAsync(
-                    validationResultIds,
-                    (fun validationResultId ct ->
-                        ValueTask(
-                            task {
-                                let actorProxy = ValidationResult.CreateActorProxy validationResultId repositoryId correlationId
-                                let! validationResult = actorProxy.Get correlationId
-
-                                match validationResult with
-                                | Some dto when
-                                    dto.PromotionSetId = Some promotionSetId
-                                    && dto.StepsComputationAttempt = Some stepsComputationAttempt
-                                    ->
-                                    validationResults.Add(dto)
-                                | _ -> ()
-                            }
-                        ))
-                )
-
-            return
-                validationResults
-                |> Seq.sortByDescending (fun dto -> dto.CreatedAt)
-                |> Seq.toList
-        }
+        readValidations
+            (validationResultQuery repositoryId promotionSetId stepsComputationAttempt)
+            load
+            (newestValidationResults promotionSetId stepsComputationAttempt maxCount)
+            logFailure
 
     /// Returns work item id by number data from Services storage or actor state.
     let getWorkItemIdByNumber (repositoryId: RepositoryId) (workItemNumber: WorkItemNumber) (correlationId: CorrelationId) =
@@ -5074,7 +5069,7 @@ module Services =
                     let queryDefinition =
                         QueryDefinition(
                             """
-                            SELECT TOP 1 c.id
+                            SELECT TOP 1 c.PartitionKey3 AS id
                             FROM c
                             WHERE c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
@@ -5085,31 +5080,9 @@ module Services =
                             .WithParameter("@partitionKey", $"{repositoryId}")
                             .WithParameter("@workItemNumber", workItemNumber)
 
-                    let iterator = cosmosContainer.GetItemQueryIterator<ActorIdValue>(queryDefinition, requestOptions = queryRequestOptions)
-
-                    if iterator.HasMoreResults then
-                        let! results = iterator.ReadNextAsync()
-
-                        let actorId =
-                            results.Resource
-                            |> Seq.tryHead
-                            |> Option.map (fun value -> value.id)
-                            |> Option.defaultValue String.Empty
-
-                        if String.IsNullOrWhiteSpace(actorId) then
-                            return None
-                        else
-                            let mutable workItemId = Guid.Empty
-
-                            if
-                                Guid.TryParse(actorId, &workItemId)
-                                && workItemId <> Guid.Empty
-                            then
-                                return Some workItemId
-                            else
-                                return None
-                    else
-                        return None
+                    use iterator = cosmosContainer.GetItemQueryIterator<ActorIdValue>(queryDefinition, requestOptions = queryRequestOptions)
+                    let! row = firstStoredRow iterator
+                    return Option.bind grainGuid row
                 with
                 | ex ->
                     log.LogError(

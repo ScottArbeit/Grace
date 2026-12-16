@@ -1457,6 +1457,87 @@ module internal PhysicalDeletionRestartScenarios =
                 }
         }
 
+/// Exercises continuation and eligibility independently of emulator page boundaries.
+type MigratedLookupTests() =
+    /// A continuation can precede a hit or run out without returning any rows.
+    [<Test>]
+    member _.TopOneReadsThroughEmptyPages() =
+        task {
+            for pages, expected in
+                [
+                    [ []; [ "match" ]; [ "unused" ] ], Some "match"
+                    [ []; [] ], None
+                ] do
+                let pending = Collections.Generic.Queue<string list>(pages)
+
+                let! actual =
+                    Grace.Actors.Services.firstQueryRow
+                        (fun () -> pending.Count > 0)
+                        (fun () -> System.Threading.Tasks.Task.FromResult(pending.Dequeue() :> seq<string>))
+
+                Assert.That(actual, Is.EqualTo(expected))
+                Assert.That(pages.Length - pending.Count, Is.EqualTo(2))
+        }
+
+    /// A full page of deleted sets cannot displace a later live set. Ties use the grain id.
+    [<Test>]
+    member _.EligibleValidationSetsSurvivePageBoundaries() =
+        let first, second = Guid.Parse("00000000-0000-0000-0000-000000000001"), Guid.Parse("00000000-0000-0000-0000-000000000002")
+        /// Construct an eligible set at the same timestamp as its peers.
+        let live id = { Validation.ValidationSetDto.Default with ValidationSetId = id }
+
+        let deleted =
+            [
+                for _ in 1..500 -> { live (Guid.NewGuid()) with DeletedAt = Some(SystemClock.Instance.GetCurrentInstant()) }
+            ]
+
+        let select = Grace.Actors.Services.newestValidationSets 1 false
+        let previous = select deleted
+        Assert.That(previous, Is.Empty)
+
+        let actual =
+            select (
+                select (previous @ [ live second ])
+                @ [ live first ]
+            )
+
+        Assert.That(
+            actual
+            |> List.map (fun dto -> dto.ValidationSetId),
+            Is.EqualTo([ first ])
+        )
+
+    /// Unrelated results cannot consume the limit before a passing result for this attempt.
+    [<Test>]
+    member _.OnlyCurrentAttemptConsumesValidationLimit() =
+        let promotion = Guid.NewGuid()
+        let template = Validation.ValidationResultDto.Default
+
+        let passing =
+            { template with
+                PromotionSetId = Some promotion
+                StepsComputationAttempt = Some 2
+                ValidationResultId = Guid.NewGuid()
+                Output = { template.Output with Status = Validation.ValidationStatus.Pass }
+            }
+
+        let rows =
+            seq {
+                for _ in 1..5000 do
+                    yield { passing with StepsComputationAttempt = Some 1; ValidationResultId = Guid.NewGuid() }
+
+                yield { passing with PromotionSetId = Some(Guid.NewGuid()); ValidationResultId = Guid.NewGuid() }
+                yield passing
+            }
+
+        let actual = Grace.Actors.Services.newestValidationResults promotion 2 1 rows
+
+        Assert.That(
+            actual
+            |> List.map (fun dto -> dto.ValidationResultId),
+            Is.EqualTo([ passing.ValidationResultId ])
+        )
+
 /// Owns durable actor state carried across the shared Grace.Server restart fixture.
 module internal RestartDurabilityScenario =
 
@@ -1520,6 +1601,11 @@ module internal RestartDurabilityScenario =
 
             let! repositoryAfterRestart = RestartDurabilityHelpers.getRepositoryAsync context.RepositoryId
             Assert.That(repositoryAfterRestart.RepositoryId, Is.EqualTo(context.RepositoryBeforeRestart.RepositoryId))
+
+            // Resolve by number before any id lookup can warm the restarted server.
+            let! byNumber = RestartDurabilityHelpers.getWorkItemAsync context.RepositoryId (string context.FirstWorkItem.WorkItemNumber)
+            TestContext.Out.WriteLine($"WorkItem {byNumber.WorkItemNumber} resolved to {byNumber.WorkItemId}")
+            Assert.That(byNumber.WorkItemId, Is.EqualTo(context.FirstWorkItem.WorkItemId))
 
             let! firstWorkItemAfterRestart = RestartDurabilityHelpers.getWorkItemAsync context.RepositoryId context.FirstWorkItemId
 

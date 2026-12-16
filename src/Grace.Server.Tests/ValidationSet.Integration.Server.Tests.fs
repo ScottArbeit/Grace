@@ -14,6 +14,29 @@ open System.Net.Http
 open System.Text.Json
 open System.Threading.Tasks
 
+/// Checks the production projection against state written through the public routes.
+module internal ValidationQueryChecks =
+    /// Record page counts and require the persisted grain key.
+    let requireGrainAsync (query: Microsoft.Azure.Cosmos.QueryDefinition) (expected: Guid) =
+        task {
+            let! host = AspireTestHost.startAsync testUserId
+            use client = AspireTestHost.createCosmosClient host
+            let container = client.GetContainer(host.CosmosDatabaseName, host.CosmosContainerName)
+            use iterator = container.GetItemQueryIterator<Grace.Actors.Services.ActorIdValue>(query)
+            let ids = ResizeArray<Guid>()
+
+            while iterator.HasMoreResults do
+                let! page = iterator.ReadNextAsync()
+
+                for row in page do
+                    ids.Add(Guid.Parse row.id)
+                    TestContext.Out.WriteLine($"Returned grain {row.id}")
+
+                TestContext.Out.WriteLine($"Validation page count={page.Count} RU={page.RequestCharge}")
+
+            Assert.That(ids, Does.Contain(expected))
+        }
+
 /// Groups shared helpers for validation set integration helpers.
 module private ValidationSetIntegrationHelpers =
     /// Captures validation set route snapshot values used by the test suite.
@@ -211,6 +234,9 @@ type ValidationSetRouteIntegrationTests() =
                     (ValidationSetIntegrationHelpers.createParameters repositoryId validationSetId targetBranchId "hosted-proof")
 
             Assert.That(createBody, Does.Contain("Validation set command succeeded."))
+
+            let query = Grace.Actors.Services.validationSetQuery (Guid.Parse repositoryId)
+            do! ValidationQueryChecks.requireGrainAsync query (Guid.Parse validationSetId)
 
             let! createdBody = ValidationSetIntegrationHelpers.getAsync repositoryId validationSetId
             let created = ValidationSetIntegrationHelpers.parseValidationSetSnapshot createdBody
