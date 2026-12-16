@@ -5203,42 +5203,36 @@ module LibraryRestartScenarios =
                             id
                             $"Library control pending operation {updateYOperationId:D}"
 
-                    // Dispose and report the terminal response even when the rewrite fails first.
+                    use submitCancellation = new Threading.CancellationTokenSource()
+                    use submitContent = createJsonContent updateY
+
                     let interruptedSubmit =
                         task {
-                            let! outcome =
-                                task {
-                                    try
-                                        use! response = Client.PostAsync("/libraries/changes/submit", createJsonContent updateY)
-                                        return Ok response.StatusCode
-                                    with
-                                    | error -> return Error(error.GetType().Name)
-                                }
-
-                            let summary =
-                                match outcome with
-                                | Ok status -> $"HTTP {int status}"
-                                | Error failure -> failure
-
-                            TestContext.Progress.WriteLine($"Library pending operation {updateYOperationId:D} submit={summary}")
-                            return outcome, summary
+                            try
+                                use! response = Client.PostAsync("/libraries/changes/submit", submitContent, submitCancellation.Token)
+                                return Ok response.StatusCode
+                            with
+                            | error -> return Error(error.GetType().Name)
                         }
+
+                    let submitSummary outcome =
+                        match outcome with
+                        | Ok status -> $"HTTP {int status}"
+                        | Error failure -> failure
 
                     try
                         let! _ = pendingBump
                         TestContext.Progress.WriteLine($"Library pending operation {updateYOperationId:D} rewritten {counts}")
                     with
                     | error ->
-                        // Include the observation in the setup error without waiting past the rewrite deadline.
-                        let submit =
-                            if interruptedSubmit.IsCompletedSuccessfully then
-                                snd interruptedSubmit.Result
-                            else
-                                "in flight"
-
+                        // Stop waiting for the response and observe the client task before fixture teardown.
+                        submitCancellation.Cancel()
+                        let! outcome = interruptedSubmit
+                        let submit = submitSummary outcome
                         raise (InvalidOperationException($"Library pending operation {updateYOperationId:D} rewrite failed. submit={submit} {counts}", error))
 
-                    let! outcome, _ = interruptedSubmit
+                    let! outcome = interruptedSubmit
+                    TestContext.Progress.WriteLine($"Library pending operation {updateYOperationId:D} submit={submitSummary outcome}")
 
                     match outcome with
                     | Ok status -> Assert.That(status, Is.EqualTo(HttpStatusCode.InternalServerError))
