@@ -185,14 +185,8 @@ module internal LibraryFilesystem =
     let private streamIdentity (stream: Stream) =
         stream.Position <- 0L
 
-        let sha =
-            Grace.Shared.Services.computeSha256ForFile stream ""
-            |> fun value -> value.GetAwaiter().GetResult()
-
-        stream.Position <- 0L
-
-        let blake =
-            Grace.Shared.Services.computeBlake3ForFile stream
+        let sha, blake =
+            Grace.Shared.Services.computeHashesForFile stream ""
             |> fun value -> value.GetAwaiter().GetResult()
 
         { Size = stream.Length; Sha256Hash = string sha; Blake3Hash = string blake }
