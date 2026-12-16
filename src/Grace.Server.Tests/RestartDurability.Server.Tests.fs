@@ -1559,10 +1559,57 @@ type MigratedLookupTests() =
 
         Assert.That(select [] matches |> List.length, Is.EqualTo(501))
 
+    /// A populated projection must belong to the requested grain and query scope.
+    [<Test>]
+    member _.ValidationPageRejectsUnusableOrMismatchedState() =
+        task {
+            let repository, id, promotion = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+
+            let page =
+                [
+                    Grace.Actors.Services.ActorIdValue(id = string id)
+                ]
+
+            /// Exercise the same page boundary as the actor-backed readers.
+            let reject matches row =
+                task {
+                    try
+                        let! _ = Grace.Actors.Services.loadValidationPage matches (fun _ -> System.Threading.Tasks.Task.FromResult(Some row)) page
+                        Assert.Fail("Invalid state reached aggregation.")
+                    with
+                    | :? InvalidOperationException -> ()
+                }
+
+            let setMatches = Grace.Actors.Services.matchesValidationSet repository
+            let resultMatches = Grace.Actors.Services.matchesValidationResult repository promotion 1
+            do! reject setMatches Validation.ValidationSetDto.Default
+            do! reject resultMatches Validation.ValidationResultDto.Default
+            let live = { Validation.ValidationSetDto.Default with RepositoryId = repository; ValidationSetId = id; TargetBranchId = Guid.NewGuid() }
+
+            let result =
+                { Validation.ValidationResultDto.Default with
+                    RepositoryId = repository
+                    ValidationResultId = id
+                    PromotionSetId = Some promotion
+                    StepsComputationAttempt = Some 1
+                    ValidationName = "build"
+                    ValidationVersion = "1"
+                }
+
+            do! reject setMatches { live with ValidationSetId = Guid.NewGuid() }
+            do! reject setMatches { live with RepositoryId = Guid.NewGuid() }
+            do! reject setMatches { live with TargetBranchId = Guid.Empty }
+            do! reject resultMatches { result with ValidationResultId = Guid.NewGuid() }
+            do! reject resultMatches { result with RepositoryId = Guid.NewGuid() }
+            do! reject resultMatches { result with PromotionSetId = Some(Guid.NewGuid()) }
+            do! reject resultMatches { result with StepsComputationAttempt = Some 2 }
+        }
+
     /// Each projected id is loaded once. Repeated requirements take one slot across pages.
     [<Test>]
     member _.ValidationReadsScaleWithProjectedIds() =
         task {
+            let repository = Guid.NewGuid()
             let branch = Guid.NewGuid()
 
             let requirement: Validation.Validation =
@@ -1577,7 +1624,13 @@ type MigratedLookupTests() =
                 calls.Add id
 
                 System.Threading.Tasks.Task.FromResult(
-                    Some { Validation.ValidationSetDto.Default with ValidationSetId = id; TargetBranchId = branch; Validations = [ requirement ] }
+                    Some
+                        { Validation.ValidationSetDto.Default with
+                            RepositoryId = repository
+                            ValidationSetId = id
+                            TargetBranchId = branch
+                            Validations = [ requirement ]
+                        }
                 )
 
             /// Supply one projection page per read.
@@ -1586,7 +1639,7 @@ type MigratedLookupTests() =
                     pages.Dequeue()
                     |> List.map (fun id -> Grace.Actors.Services.ActorIdValue(id = string id))
 
-                Grace.Actors.Services.loadValidationPage load page
+                Grace.Actors.Services.loadValidationPage (Grace.Actors.Services.matchesValidationSet repository) load page
 
             let mutable reads = 0
 

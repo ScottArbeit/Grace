@@ -4966,8 +4966,27 @@ module Services =
             return state
         }
 
-    /// Resolve one bounded page and reject missing actor state.
-    let internal loadValidationPage (load: Guid -> Task<'T option>) (page: seq<ActorIdValue>) =
+    /// Check the projected key and the fields used by both set consumers before filtering.
+    let internal matchesValidationSet repositoryId id (dto: ValidationSetDto) =
+        dto.ValidationSetId = id
+        && dto.RepositoryId = repositoryId
+        && dto.TargetBranchId <> Guid.Empty
+        && not (isNull (box dto.Rules))
+        && not (isNull (box dto.Validations))
+
+    /// The immutable result must agree with the scope selected by the query.
+    let internal matchesValidationResult repositoryId promotionSetId attempt id (dto: ValidationResultDto) =
+        dto.ValidationResultId = id
+        && dto.RepositoryId = repositoryId
+        && dto.PromotionSetId = Some promotionSetId
+        && dto.StepsComputationAttempt = Some attempt
+        && not (String.IsNullOrWhiteSpace dto.ValidationName)
+        && not (String.IsNullOrWhiteSpace dto.ValidationVersion)
+        && not (isNull (box dto.Output))
+        && not (isNull (box dto.Output.Status))
+
+    /// Resolve one bounded page and reject missing or mismatched actor state.
+    let internal loadValidationPage matches (load: Guid -> Task<'T option>) (page: seq<ActorIdValue>) =
         task {
             let rows = ConcurrentBag<'T>()
 
@@ -4983,10 +5002,10 @@ module Services =
 
                                 let! row = load id
 
-                                rows.Add(
-                                    row
-                                    |> Option.defaultWith (fun () -> invalidOp $"Missing validation state for {id}.")
-                                )
+                                match row with
+                                | Some dto when not (isNull (box dto)) && matches id dto -> rows.Add dto
+                                | Some _ -> invalidOp $"Invalid validation state for {id}."
+                                | None -> invalidOp $"Missing validation state for {id}."
                             }
                         )
                 )
@@ -4995,7 +5014,7 @@ module Services =
         }
 
     /// A projected id must resolve before its page can contribute to a complete read.
-    let private readValidations (query: QueryDefinition) (load: Guid -> Task<'T option>) fold initial =
+    let private readValidations (query: QueryDefinition) matches (load: Guid -> Task<'T option>) fold initial =
         task {
             if actorStateStorageProvider <> AzureCosmosDb then
                 invalidOp "Validation storage is unavailable."
@@ -5006,7 +5025,7 @@ module Services =
             let read () =
                 task {
                     let! page = iterator.ReadNextAsync()
-                    return! loadValidationPage load page.Resource
+                    return! loadValidationPage matches load page.Resource
                 }
 
             return! foldValidationPages (fun () -> iterator.HasMoreResults) read fold initial
@@ -5043,7 +5062,7 @@ module Services =
             (ValidationSet.CreateActorProxy id repositoryId correlationId)
                 .Get correlationId
 
-        readValidations (validationSetQuery repositoryId) load fold []
+        readValidations (validationSetQuery repositoryId) (matchesValidationSet repositoryId) load fold []
 
     /// Order matching notifications independently of page or actor completion order.
     let internal orderValidationSets (rows: ValidationSetDto list) =
@@ -5086,7 +5105,12 @@ module Services =
             (ValidationResult.CreateActorProxy id repositoryId correlationId)
                 .Get correlationId
 
-        readValidations (validationResultQuery repositoryId promotionSetId attempt) load (remainingValidations promotionSetId attempt) required
+        readValidations
+            (validationResultQuery repositoryId promotionSetId attempt)
+            (matchesValidationResult repositoryId promotionSetId attempt)
+            load
+            (remainingValidations promotionSetId attempt)
+            required
 
     /// Returns work item id by number data from Services storage or actor state.
     let getWorkItemIdByNumber (repositoryId: RepositoryId) (workItemNumber: WorkItemNumber) (correlationId: CorrelationId) =
