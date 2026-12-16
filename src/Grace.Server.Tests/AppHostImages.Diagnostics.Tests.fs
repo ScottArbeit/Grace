@@ -4,6 +4,7 @@ open Aspire.Hosting.ApplicationModel
 open Aspire.Hosting.Testing
 open Grace.Server
 open Grace.Server.Tests
+open Microsoft.Data.SqlClient
 open Microsoft.Extensions.DependencyInjection
 open NUnit.Framework
 open StackExchange.Redis
@@ -116,6 +117,7 @@ type AppHostImageTests() =
 
             let hostedTestRunProfile =
                 [
+                    "GRACE_TEST_OPERATIONS_SQL_CONTAINER", "1"
                     "GRACE_TESTING", "1"
                     "GRACE_TEST_RUN_ID", runId
                     "GRACE_TEST_FIXED_PORTS", null
@@ -194,7 +196,153 @@ type AppHostImageTests() =
                 )
             )
 
+            Assert.That(images |> Map.tryFind "operations-sql", Is.EqualTo(Some "mcr.microsoft.com/mssql/server:2025-latest"))
             Assert.That(validatePrePulledImages (), Is.EquivalentTo(images |> Map.values |> Set.ofSeq))
+        }
+
+/// Exercises Grace.Server's SQL target without starting the other Aspire resources.
+[<TestFixture; NonParallelizable>]
+type AppHostOperationsTests() =
+    /// Resubmitting a committed batch on a fresh writer must leave one copy per repository.
+    [<Test>]
+    member _.RetriedSweepUsesOnlyTheRunsOperationsDatabase() =
+        task {
+            let runId = $"sql-{Guid.NewGuid():N}"
+
+            let profile =
+                [
+                    "GRACE_TESTING", "1"
+                    "GRACE_TEST_RUN_ID", runId
+                    "GRACE_TEST_FIXED_PORTS", null
+                    "ASPIRE_RESOURCE_MODE", "Local"
+                ]
+
+            let originals =
+                profile
+                |> List.map (fun (name, _) -> name, Environment.GetEnvironmentVariable name)
+
+            try
+                profile
+                |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
+
+                use! builder = DistributedApplicationTestingBuilder.CreateAsync<Projects.Grace_Aspire_AppHost>()
+
+                let server =
+                    builder.Resources
+                    |> Seq.find (fun r -> r.Name = "grace-server")
+
+                use timeout = new CancellationTokenSource(TimeSpan.FromMinutes 4.0)
+                let ct = timeout.Token
+                let variables = System.Collections.Generic.Dictionary<string, obj>()
+                let context = EnvironmentCallbackContext(builder.ExecutionContext, server, variables, ct)
+
+                for callback in server.Annotations.OfType<EnvironmentCallbackAnnotation>() do
+                    callback.Callback.Invoke(context) |> ignore
+
+                let key = Grace.Shared.Constants.EnvironmentVariables.OperationsSqlConnectionString
+                Assert.That(variables.ContainsKey key, Is.True, "Missing Operations SQL on Grace.Server")
+                let container = Environment.GetEnvironmentVariable("GRACE_TEST_OPERATIONS_SQL_CONTAINER") = "1"
+
+                for resource in builder.Resources do
+                    if resource.Name <> "operations-sql"
+                       && resource.Name <> "operations" then
+                        resource.Annotations.Add(ExplicitStartupAnnotation())
+
+                use! app = builder.BuildAsync()
+
+                let! actual =
+                    task {
+                        if container then
+                            do! app.StartAsync(ct)
+                            let notifications = app.Services.GetRequiredService<ResourceNotificationService>()
+                            let! _ = notifications.WaitForResourceHealthyAsync("operations", ct)
+                            let! expected = app.GetConnectionStringAsync("operations", ct)
+
+                            let! value =
+                                (variables[key] :?> IValueProvider)
+                                    .GetValueAsync(ct)
+
+                            Assert.That(
+                                (not (String.IsNullOrWhiteSpace expected)
+                                 && value = expected),
+                                Is.True,
+                                "Wrong CI database"
+                            )
+
+                            return value
+                        else
+                            let value = variables[key] :?> string
+                            let expected = Environment.GetEnvironmentVariable("GRACE_TEST_OPERATIONS_SQL_CONNECTION_STRING")
+
+                            Assert.That(
+                                (not (String.IsNullOrWhiteSpace expected)
+                                 && value = expected),
+                                Is.True,
+                                "Wrong test database"
+                            )
+
+                            return value
+                    }
+
+                // CI starts with an empty database. Give both writers the same preprovisioned schema as Workstation.
+                if container then
+                    do!
+                        Grace
+                            .Operations
+                            .Data
+                            .OperationsUsageSchema(actual)
+                            .EnsureCreatedAsync ct
+
+                let repo = Guid.NewGuid()
+
+                let change: Grace.Types.RepositoryContentCounter.RepositoryStorageMeterChange =
+                    { Revision = 1L; LogicalBytesDelta = 123L; RecordedAt = NodaTime.Instant.FromUtc(2026, 12, 12, 0, 0) }
+
+                let batch = Application.storageChangeJson [ Grace.Actors.RepositoryStorageMeter.changeId ("pool", "manifest") change, change ]
+
+                /// Start a fresh writer for each attempt so no call depends on an earlier in-memory acknowledgement.
+                let write repositoryId =
+                    let writer = Grace.Operations.Data.OperationsStorageChanges(actual)
+                    writer.RecordAsync(repositoryId, batch, ct)
+
+                let other = Guid.NewGuid()
+                use sql = new SqlConnection(actual)
+                do! sql.OpenAsync ct
+                use command = sql.CreateCommand()
+                command.Parameters.Add("@first", System.Data.SqlDbType.UniqueIdentifier).Value <- repo
+                command.Parameters.Add("@second", System.Data.SqlDbType.UniqueIdentifier).Value <- other
+                let scope = " FROM ops.RepositoryStorageChange WHERE RepositoryId IN (@first, @second)"
+
+                try
+                    // Independent servers can start together. Both can retry after losing an acknowledgement.
+                    let! _ = System.Threading.Tasks.Task.WhenAll([| write repo; write other |])
+                    do! write repo
+                    do! write other
+
+                    command.CommandText <-
+                        "SELECT COUNT(DISTINCT RepositoryId), COUNT(*), SUM(LogicalBytesDelta)"
+                        + scope
+
+                    use! reader = command.ExecuteReaderAsync ct
+                    let! found = reader.ReadAsync ct
+                    Assert.That(found, Is.True)
+                    Assert.That((reader.GetInt32 0, reader.GetInt32 1, reader.GetInt64 2), Is.EqualTo((2, 2, 246L)))
+                finally
+                    command.CommandText <-
+                        "IF OBJECT_ID(N'ops.RepositoryStorageChange', N'U') IS NOT NULL DELETE"
+                        + scope
+
+                    command.ExecuteNonQuery() |> ignore
+            finally
+                originals
+                |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
+
+                [
+                    Program.GetTestRunStateRoot runId
+                    Program.GetTestRunLogDirectory runId
+                ]
+                |> List.filter Directory.Exists
+                |> List.iter (fun folder -> Directory.Delete(folder, true))
         }
 
 /// Starts the AppHost's own `redis` resource through Aspire, alone, under the hosted test profile, so the image Aspire
@@ -241,6 +389,8 @@ type AppHostRedisResourceTests() =
 
             let hostedTestRunProfile =
                 [
+                    "GRACE_TEST_OPERATIONS_SQL_CONNECTION_STRING", "Server=unused.invalid;Database=unused"
+                    "GRACE_TEST_OPERATIONS_SQL_CONTAINER", null
                     "GRACE_TESTING", "1"
                     "GRACE_TEST_RUN_ID", runId
                     "GRACE_TEST_FIXED_PORTS", null

@@ -432,13 +432,7 @@ module Reminder =
                             let directoryVersionKey = reminderDto.ActorId.Split("/")[1]
                             Diff.ParsePrimaryKey directoryVersionKey |> ignore
 
-                            let diffActorProxy =
-                                Diff.CreateActorProxyForPrimaryKey
-                                    directoryVersionKey
-                                    reminderDto.OwnerId
-                                    reminderDto.OrganizationId
-                                    reminderDto.RepositoryId
-                                    correlationId
+                            let diffActorProxy = Diff.CreateActorProxyForPrimaryKey directoryVersionKey correlationId
 
                             return! diffActorProxy.ReceiveReminderAsync reminderDto
                         | _ -> return Ok()

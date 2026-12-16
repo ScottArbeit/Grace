@@ -34,6 +34,9 @@ pub struct ConfirmContentBlockUploadParameters {
     pub repository_id: Option<String>,
     #[serde(rename = "RepositoryName", skip_serializing_if = "Option::is_none")]
     pub repository_name: Option<String>,
+    /// Required when relying on BranchWriter. Omit for Repository-wide uploads. Use the same BranchId throughout an UploadSession.
+    #[serde(rename = "BranchId", skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
     #[serde(rename = "UploadSessionId", skip_serializing_if = "Option::is_none")]
     pub upload_session_id: Option<uuid::Uuid>,
     #[serde(rename = "AuthorizedScope", skip_serializing_if = "Option::is_none")]
@@ -62,6 +65,7 @@ impl ConfirmContentBlockUploadParameters {
             organization_name: None,
             repository_id: None,
             repository_name: None,
+            branch_id: None,
             upload_session_id: None,
             authorized_scope: None,
             operation_id: None,

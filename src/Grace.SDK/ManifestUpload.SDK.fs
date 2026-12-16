@@ -33,6 +33,7 @@ module ManifestUpload =
             OrganizationName: OrganizationName
             RepositoryId: RepositoryId
             RepositoryName: RepositoryName
+            BranchId: string
             AuthorizedScope: RelativePath
             FileVersion: FileVersion
             LocalFilePath: string
@@ -75,6 +76,11 @@ module ManifestUpload =
         parameters.RepositoryId <- $"{request.RepositoryId}"
         parameters.RepositoryName <- request.RepositoryName
         parameters.CorrelationId <- request.CorrelationId
+
+        match parameters with
+        | :? UploadParameters as upload -> upload.BranchId <- request.BranchId
+        | _ -> ()
+
         parameters
 
     /// Wraps a manifest upload validation or transfer failure in a correlated Grace error.
@@ -309,8 +315,9 @@ module ManifestUpload =
                         match! client.StartSession(buildStartParameters request uploadSessionId plan) with
                         | Error error -> return Error error
                         | Ok startResult ->
-                            let manifest = { manifest with StoragePoolId = startResult.ReturnValue.Session.StoragePoolId }
-                            let claimedBlockAddresses = HashSet<ContentBlockAddress>()
+                            let started = startResult.ReturnValue.Session
+                            let manifest = { manifest with StoragePoolId = started.StoragePoolId }
+                            let coveredBlockAddresses = HashSet<ContentBlockAddress>()
 
                             let discoveryParameters = buildDiscoveryParameters request plan
 
@@ -338,18 +345,19 @@ module ManifestUpload =
                                         let claimParameters = buildClaimReuseRangesParameters request uploadSessionId 0 issueParameters.OperationId reuseHints
 
                                         match! client.ClaimReuseRanges claimParameters with
-                                        | Ok claimResult -> addFullyClaimedBlockAddresses plan claimedBlockAddresses claimResult.ReturnValue.Session
+                                        | Ok claimResult -> addFullyClaimedBlockAddresses plan coveredBlockAddresses claimResult.ReturnValue.Session
                                         | Error _ -> ()
                                     | Error _ -> ()
                             | _ -> ()
 
                             let errors = ResizeArray<GraceError>()
+                            let mutable confirmations = Array.empty<ConfirmedBlockUpload>
                             let mutable registerIndex = 0
 
                             while registerIndex < plan.Blocks.Length do
                                 let logicalBlockPlan = plan.Blocks[registerIndex]
 
-                                if claimedBlockAddresses.Contains logicalBlockPlan.Address then
+                                if coveredBlockAddresses.Contains logicalBlockPlan.Address then
                                     ()
                                 else
                                     match encodedBlocksByAddress.TryGetValue logicalBlockPlan.Address with
@@ -373,9 +381,29 @@ module ManifestUpload =
                                                 )
                                             with
                                         | Error error -> errors.Add error
-                                        | Ok _ -> ()
+                                        | Ok registered ->
+                                            // Library supplies the prepared session at Start, distinct from this attempt's generated ID.
+                                            let session = registered.ReturnValue.Session
+
+                                            if
+                                                not (isNull (box session))
+                                                && session.UploadSessionId = started.UploadSessionId
+                                                && session.RepositoryId = started.RepositoryId
+                                                && session.StoragePoolId = started.StoragePoolId
+                                                && session.AuthorizedScope = started.AuthorizedScope
+                                                && not (isNull session.ConfirmedBlockUploads)
+                                            then
+                                                confirmations <- session.ConfirmedBlockUploads
 
                                 registerIndex <- registerIndex + 1
+
+                            // Registration returns a full snapshot. Keep every logical intent, then skip confirmed payloads once per address.
+                            for block in confirmations do
+                                match encodedBlocksByAddress.TryGetValue block.ContentBlockAddress with
+                                | true, encoded when encoded.Payload.LongLength = block.PayloadLength ->
+                                    coveredBlockAddresses.Add block.ContentBlockAddress
+                                    |> ignore
+                                | _ -> ()
 
                             let mutable index = 0
                             let mutable uploadedBlockCount = 0
@@ -383,7 +411,7 @@ module ManifestUpload =
                             while index < encodedBlocks.Count do
                                 let encodedBlock = encodedBlocks[index]
 
-                                if claimedBlockAddresses.Contains encodedBlock.Address then
+                                if coveredBlockAddresses.Contains encodedBlock.Address then
                                     ()
                                 else
                                     match!

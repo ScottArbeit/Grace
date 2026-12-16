@@ -77,6 +77,20 @@ open System.Security.Claims
 /// Contains Grace Server application behavior and supporting helpers.
 module Application =
 
+    /// Encode the counter clock as Unix seconds and nanoseconds within the second without rounding across UTC days.
+    let internal storageChangeJson (batch: RepositoryStorageMeter.ChangeBatch) =
+        batch
+        |> List.map (fun (id, change) ->
+            {|
+                StoragePoolId = id.StoragePoolId
+                ManifestAddress = id.ManifestAddress
+                Revision = id.Revision
+                LogicalBytesDelta = change.LogicalBytesDelta
+                RecordedAtSeconds = change.RecordedAt.ToUnixTimeSeconds()
+                RecordedAtNanoseconds = change.RecordedAt.InUtc().NanosecondOfSecond
+            |})
+        |> System.Text.Json.JsonSerializer.Serialize
+
     /// Waits until a local Cosmos sentinel write and its cleanup have both completed successfully.
     let internal waitForLocalCosmosWriteReadiness
         maxAttempts
@@ -476,8 +490,14 @@ module Application =
         /// Handles the Grace Server require owner read request.
         let requireOwnerRead: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.OwnerRead ownerResourceFromContext
 
-        /// Handles the Grace Server require organization admin request.
-        let requireOrganizationAdmin: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.OrganizationAdmin organizationResourceFromContext
+        /// Requires OrganizationAdmin on the organization the request names. ValidateIds resolves an organization by its ID without checking its owner, and inherited permissions come from
+        /// the owner the request names, so this wrapper first confirms that owner is the one Grace recorded for the
+        /// organization. That costs one Organization actor read per request.
+        let requireOrganizationAdmin: HttpHandler =
+            AuthorizationMiddleware.requiresPermissionOnRecordedScope Operation.OrganizationAdmin organizationResourceFromContext (fun context resource ->
+                AuthorizationMiddleware.organizationRecordedUnderRequestOwner
+                    (fun organizationId -> Grace.Actors.Services.getRecordedOrganizationOwner organizationId (Services.getCorrelationId context))
+                    resource)
 
         /// Handles the Grace Server require organization write or admin request.
         let requireOrganizationWriteOrAdmin: HttpHandler =
@@ -667,11 +687,31 @@ module Application =
         let requireWebhookDeliveryShow: HttpHandler =
             AuthorizationMiddleware.requiresPermissionResolved WebhookDelivery.resolveStoredDeliveryForRead<Webhook.ShowWebhookDeliveryParameters>
 
+        /// Only a live Branch belonging to the request's Repository can authorize the upload.
+        let uploadBranchExists context branchId =
+            task {
+                let ids = Services.getGraceIds context
+                let correlationId = Services.getCorrelationId context
+                let actor = Grace.Actors.Extensions.ActorProxy.Branch.CreateActorProxy branchId ids.RepositoryId correlationId
+                let! branch = actor.Get correlationId
+
+                return
+                    branch.BranchId = branchId
+                    && branch.RepositoryId = ids.RepositoryId
+                    && branch.OwnerId = ids.OwnerId
+                    && branch.OrganizationId = ids.OrganizationId
+                    && branch.DeletedAt.IsNone
+            }
+
         /// Handles the Grace Server require path write request.
-        let requirePathWrite: HttpHandler = AuthorizationMiddleware.requiresPermissions Operation.PathWrite uploadPathResourcesFromContext
+        let requirePathWrite: HttpHandler =
+            AuthorizationMiddleware.requiresPermissions Operation.PathWrite uploadPathResourcesFromContext
+            |> StorageAuthorizationResources.requireUploadScope uploadBranchExists
 
         /// Handles the Grace Server require path write for upload uri request.
-        let requirePathWriteForUploadUri: HttpHandler = AuthorizationMiddleware.requiresPermissions Operation.PathWrite uploadUriResourcesFromContext
+        let requirePathWriteForUploadUri: HttpHandler =
+            AuthorizationMiddleware.requiresPermissions Operation.PathWrite uploadUriResourcesFromContext
+            |> StorageAuthorizationResources.requireUploadScope uploadBranchExists
 
         /// Handles the Grace Server require path read request.
         let requirePathRead: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.PathRead downloadPathResourceFromContext
@@ -680,14 +720,18 @@ module Application =
         let requireAnnotatePathRead: HttpHandler = AuthorizationMiddleware.requiresPermissionResolved annotatePathResourceFromContext
 
         /// Handles the Grace Server require path write for content block upload uri request.
-        let requirePathWriteForContentBlockUploadUri: HttpHandler = AuthorizationMiddleware.requiresPermissionResolved contentBlockUploadPathResourceFromContext
+        let requirePathWriteForContentBlockUploadUri: HttpHandler =
+            AuthorizationMiddleware.requiresPermissionResolved contentBlockUploadPathResourceFromContext
+            |> StorageAuthorizationResources.requireUploadScope uploadBranchExists
 
         /// Handles the Grace Server require path read for content block download uri request.
         let requirePathReadForContentBlockDownloadUri: HttpHandler =
             AuthorizationMiddleware.requiresPermissionResolved contentBlockDownloadPathResourceFromContext
 
         /// Handles the Grace Server require path write for upload session request.
-        let requirePathWriteForUploadSession: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.PathWrite uploadSessionPathResourceFromContext
+        let requirePathWriteForUploadSession: HttpHandler =
+            AuthorizationMiddleware.requiresPermission Operation.PathWrite uploadSessionPathResourceFromContext
+            |> StorageAuthorizationResources.requireUploadScope uploadBranchExists
 
         let activeAgentSessionsByAgentKey = ConcurrentDictionary<string, AgentSessionInfo>()
         let activeAgentSessionsBySessionId = ConcurrentDictionary<string, string>()
@@ -1336,34 +1380,34 @@ module Application =
                                route "/createExternal" (composeHandlers requireBranchWriteOrAdmin Branch.CreateExternal)
                                |> addMetadata typeof<Branch.CreateReferenceParameters>
 
-                               route "/delete" Branch.Delete
+                               route "/delete" (composeHandlers requireBranchAdmin Branch.Delete)
                                |> addMetadata typeof<Branch.DeleteBranchParameters>
 
-                               route "/enableAssign" Branch.EnableAssign
+                               route "/enableAssign" (composeHandlers requireBranchAdmin Branch.EnableAssign)
                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
-                               route "/enableAutoRebase" Branch.EnableAutoRebase
+                               route "/enableAutoRebase" (composeHandlers requireBranchAdmin Branch.EnableAutoRebase)
                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
-                               route "/enableCheckpoint" Branch.EnableCheckpoint
+                               route "/enableCheckpoint" (composeHandlers requireBranchAdmin Branch.EnableCheckpoint)
                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
                                route "/enableCommit" (composeHandlers requireBranchAdmin Branch.EnableCommit)
                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
-                               route "/enableExternal" Branch.EnableExternal
+                               route "/enableExternal" (composeHandlers requireBranchAdmin Branch.EnableExternal)
                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
-                               route "/enablePromotion" Branch.EnablePromotion
+                               route "/enablePromotion" (composeHandlers requireBranchAdmin Branch.EnablePromotion)
                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
-                               route "/enableSave" Branch.EnableSave
+                               route "/enableSave" (composeHandlers requireBranchAdmin Branch.EnableSave)
                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
-                               route "/enableTag" Branch.EnableTag
+                               route "/enableTag" (composeHandlers requireBranchAdmin Branch.EnableTag)
                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
-                               route "/setPromotionMode" Branch.SetPromotionMode
+                               route "/setPromotionMode" (composeHandlers requireBranchAdmin Branch.SetPromotionMode)
                                |> addMetadata typeof<Branch.SetPromotionModeParameters>
 
                                route "/get" (composeHandlers requireBranchRead Branch.Get)
@@ -1423,7 +1467,7 @@ module Application =
                                route "/promote" (composeHandlers requireBranchWriteOrAdmin Branch.Promote)
                                |> addMetadata typeof<Branch.CreateReferenceParameters>
 
-                               route "/rebase" (composeHandlers requireBranchWriteOrAdmin Branch.Rebase)
+                               route "/rebase" (composeHandlers requireBranchWrite Branch.Rebase)
                                |> addMetadata typeof<Branch.RebaseParameters>
 
                                route "/save" (composeHandlers requireBranchWriteOrAdmin Branch.Save)
@@ -1432,22 +1476,22 @@ module Application =
                                route "/tag" (composeHandlers requireBranchWriteOrAdmin Branch.Tag)
                                |> addMetadata typeof<Branch.CreateReferenceParameters>
 
-                               route "/updateParentBranch" Branch.UpdateParentBranch
+                               route "/updateParentBranch" (composeHandlers requireBranchAdmin Branch.UpdateParentBranch)
                                |> addMetadata typeof<Branch.UpdateParentBranchParameters> ]
                     ]
                 subRoute
                     "/diff"
                     [
-                        POST [ route "/getDiff" Diff.GetDiff
+                        POST [ route "/getDiff" (composeHandlers requireRepositoryRead Diff.GetDiff)
                                |> addMetadata typeof<Diff.GetDiffParameters>
 
-                               route "/getDiffBySha256Hash" Diff.GetDiffBySha256Hash
+                               route "/getDiffBySha256Hash" (composeHandlers requireRepositoryRead Diff.GetDiffBySha256Hash)
                                |> addMetadata typeof<Diff.GetDiffBySha256HashParameters>
 
-                               route "/getDiffByBlake3Hash" Diff.GetDiffByBlake3Hash
+                               route "/getDiffByBlake3Hash" (composeHandlers requireRepositoryRead Diff.GetDiffByBlake3Hash)
                                |> addMetadata typeof<Diff.GetDiffByBlake3HashParameters>
 
-                               route "/populate" Diff.Populate
+                               route "/populate" (composeHandlers requireRepositoryRead Diff.Populate)
                                |> addMetadata typeof<Diff.PopulateParameters> ]
                     ]
                 subRoute
@@ -1496,7 +1540,7 @@ module Application =
                         POST [ route "/create" (composeHandlers requireOwnerWriteOrAdmin Organization.Create)
                                |> addMetadata typeof<Organization.CreateOrganizationParameters>
 
-                               route "/delete" Organization.Delete
+                               route "/delete" (composeHandlers requireOrganizationAdmin Organization.Delete)
                                |> addMetadata typeof<Organization.DeleteOrganizationParameters>
 
                                route "/get" (composeHandlers requireOrganizationRead Organization.Get)
@@ -1517,7 +1561,7 @@ module Application =
                                route "/setType" Organization.SetType
                                |> addMetadata typeof<Organization.SetOrganizationTypeParameters>
 
-                               route "/undelete" Organization.Undelete
+                               route "/undelete" (composeHandlers requireOrganizationAdmin Organization.Undelete)
                                |> addMetadata typeof<Organization.UndeleteOrganizationParameters> ]
                     ]
                 subRoute
@@ -1526,7 +1570,7 @@ module Application =
                         POST [ route "/create" (composeHandlers requireSystemOperateOrAdmin Owner.Create)
                                |> addMetadata typeof<Owner.CreateOwnerParameters>
 
-                               route "/delete" Owner.Delete
+                               route "/delete" (composeHandlers requireOwnerAdmin Owner.Delete)
                                |> addMetadata typeof<Owner.DeleteOwnerParameters>
 
                                route "/get" (composeHandlers requireOwnerRead Owner.Get)
@@ -1547,7 +1591,7 @@ module Application =
                                route "/setType" Owner.SetType
                                |> addMetadata typeof<Owner.SetOwnerTypeParameters>
 
-                               route "/undelete" Owner.Undelete
+                               route "/undelete" (composeHandlers requireOwnerAdmin Owner.Undelete)
                                |> addMetadata typeof<Owner.UndeleteOwnerParameters> ]
                     ]
                 subRoute
@@ -1813,7 +1857,7 @@ module Application =
                                route "/getBranchesByBranchId" Repository.GetBranchesByBranchId
                                |> addMetadata typeof<Repository.GetBranchesByBranchIdParameters>
 
-                               route "/getReferencesByReferenceId" Repository.GetReferencesByReferenceId
+                               route "/getReferencesByReferenceId" (composeHandlers requireRepositoryRead Repository.GetReferencesByReferenceId)
                                |> addMetadata typeof<Repository.GetReferencesByReferenceIdParameters>
 
                                route "/isEmpty" Repository.IsEmpty
@@ -2343,6 +2387,15 @@ module Application =
                 invalidOp "The library token secret must decode to at least 32 bytes."
 
             services.AddSingleton<byte array>(libraryTokenKey)
+            |> ignore
+
+            let storageChanges =
+                Grace.Operations.Data.OperationsStorageChanges(configuration[getConfigKey Constants.EnvironmentVariables.OperationsSqlConnectionString])
+
+            let recordChanges: RepositoryStorageMeter.RecordChanges =
+                fun ct repositoryId batch -> storageChanges.RecordAsync(repositoryId, storageChangeJson batch, ct) :> Task
+
+            services.AddSingleton<RepositoryStorageMeter.RecordChanges>(recordChanges)
             |> ignore
 
             services.AddSingleton<IRepositoryCounterRecentResult> (fun serviceProvider ->

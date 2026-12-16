@@ -1383,6 +1383,14 @@ module UploadSession =
             Error(graceError metadata.CorrelationId "UploadSession command requires a non-empty operation id.")
         elif
             match command with
+            | UploadSessionCommand.Start start when session.UploadSessionId <> UploadSessionId.Empty ->
+                start.BranchId <> session.BranchId
+                || start.AuthorizedScope <> session.AuthorizedScope
+            | _ -> false
+        then
+            Error(graceError metadata.CorrelationId "UploadSession BranchId and AuthorizedScope must match the original request.")
+        elif
+            match command with
             | UploadSessionCommand.ConfirmBlockUploaded _ -> hasAppliedBlockUploadConfirmedOperationId events operationId
             | UploadSessionCommand.DeletePhysicalState _ ->
                 // An earlier upload intent can have the ID derived for cleanup. Only a recorded deletion permits replay.

@@ -48,13 +48,18 @@ module Storage =
         member val public RepositoryId = String.Empty with get, set
         member val public RepositoryName: RepositoryName = String.Empty with get, set
 
+    /// Uploads relying on BranchWriter identify the assigned Branch.
+    type UploadParameters() =
+        inherit StorageParameters()
+        member val BranchId = String.Empty with get, set
+
     /// Parameters used by the /diff/populate endpoint.
     type DeleteAllParameters() =
         inherit StorageParameters()
 
     /// Parameters used by the /diff/get endpoint.
     type GetUploadUriParameters() =
-        inherit StorageParameters()
+        inherit UploadParameters()
         member val public FileVersions = Array.empty<FileVersion> with get, set
 
     /// Represents get download uri parameters.
@@ -64,7 +69,7 @@ module Storage =
 
     /// Represents get content block upload uri parameters.
     type GetContentBlockUploadUriParameters() =
-        inherit StorageParameters()
+        inherit UploadParameters()
         member val public UploadSessionId: UploadSessionId = Guid.Empty with get, set
         member val public ContentBlockAddress: ContentBlockAddress = String.Empty with get, set
         member val public AuthorizedScope: RelativePath = String.Empty with get, set
@@ -87,7 +92,7 @@ module Storage =
 
     /// Represents upload session storage parameters.
     type UploadSessionStorageParameters() =
-        inherit StorageParameters()
+        inherit UploadParameters()
         member val public UploadSessionId: UploadSessionId = Guid.Empty with get, set
         member val public AuthorizedScope: RelativePath = String.Empty with get, set
 
@@ -196,5 +201,5 @@ module Storage =
 
     /// Represents get upload metadata for files parameters.
     type GetUploadMetadataForFilesParameters() =
-        inherit StorageParameters()
+        inherit UploadParameters()
         member val public FileVersions = Array.empty<FileVersion> with get, set

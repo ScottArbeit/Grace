@@ -2083,7 +2083,6 @@ module MissingDirectoryVersionSdkTests =
             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalServerUri)
             Auth.clearTokenProvider ()
             cancellation.Cancel()
-            listener.Stop()
 
             serverTask.Wait(TimeSpan.FromSeconds(5.0))
             |> ignore

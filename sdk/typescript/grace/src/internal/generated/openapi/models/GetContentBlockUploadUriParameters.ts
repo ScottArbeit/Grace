@@ -68,6 +68,12 @@ export interface GetContentBlockUploadUriParameters {
      */
     RepositoryName?: string;
     /**
+     * Required when relying on BranchWriter. Omit for Repository-wide uploads. Use the same BranchId throughout an UploadSession.
+     * @type {string}
+     * @memberof GetContentBlockUploadUriParameters
+     */
+    BranchId?: string;
+    /**
      *
      * @type {string}
      * @memberof GetContentBlockUploadUriParameters
@@ -112,6 +118,7 @@ export function GetContentBlockUploadUriParametersFromJSONTyped(json: any, ignor
         'OrganizationName': json['OrganizationName'] == null ? undefined : json['OrganizationName'],
         'RepositoryId': json['RepositoryId'] == null ? undefined : json['RepositoryId'],
         'RepositoryName': json['RepositoryName'] == null ? undefined : json['RepositoryName'],
+        'BranchId': json['BranchId'] == null ? undefined : json['BranchId'],
         'UploadSessionId': json['UploadSessionId'] == null ? undefined : json['UploadSessionId'],
         'ContentBlockAddress': json['ContentBlockAddress'] == null ? undefined : json['ContentBlockAddress'],
         'AuthorizedScope': json['AuthorizedScope'] == null ? undefined : json['AuthorizedScope'],
@@ -137,6 +144,7 @@ export function GetContentBlockUploadUriParametersToJSONTyped(value?: GetContent
         'OrganizationName': value['OrganizationName'],
         'RepositoryId': value['RepositoryId'],
         'RepositoryName': value['RepositoryName'],
+        'BranchId': value['BranchId'],
         'UploadSessionId': value['UploadSessionId'],
         'ContentBlockAddress': value['ContentBlockAddress'],
         'AuthorizedScope': value['AuthorizedScope'],

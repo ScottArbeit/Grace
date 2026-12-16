@@ -15,6 +15,7 @@
 
   <ItemGroup>
     <Compile Include="..\Grace.Server.Unit.Tests\ServiceBusReceiveBudget.fs" Link="ServiceBusReceiveBudget.fs" />
+    <Compile Include="..\Grace.Server.Unit.Tests\ApplyFailure.fs" Link="ApplyFailure.fs" />
     <Compile Include="AspireTestHost.fs" />
     <Compile Include="..\Grace.Server.Unit.Tests\ManifestContributionMeasurement.fs" Link="ManifestContributionMeasurement.fs" />
     <Compile Include="..\Grace.Server.Unit.Tests\ManifestContributionDeadLetterMeasurement.fs" Link="ManifestContributionDeadLetterMeasurement.fs" />
@@ -49,6 +50,7 @@
     <Compile Include="Diff.Server.Tests.fs" />
     <Compile Include="Reminder.Server.Tests.fs" />
     <Compile Include="Reference.Server.Tests.fs" />
+    <Compile Include="RepositoryRead.Server.Tests.fs" />
     <Compile Include="NotificationHub.Tests.fs" />
     <Compile Include="AgentSession.Server.Tests.fs" />
     <Compile Include="WorkItem.Integration.Server.Tests.fs" />

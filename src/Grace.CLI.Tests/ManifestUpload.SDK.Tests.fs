@@ -124,6 +124,7 @@ type ManifestUploadSdkTests() =
             OrganizationName = "org"
             RepositoryId = Guid.Parse("11111111-1111-1111-1111-111111111111")
             RepositoryName = "repo"
+            BranchId = "44444444-4444-4444-4444-444444444444"
             AuthorizedScope = fileVersion.RelativePath
             FileVersion = fileVersion
             LocalFilePath = tempPath
@@ -260,6 +261,7 @@ type ManifestUploadSdkTests() =
                     {
                         StartSession =
                             fun parameters ->
+                                Assert.That(parameters.BranchId, Is.EqualTo("44444444-4444-4444-4444-444444444444"))
                                 Assert.That(parameters.AuthorizedScope, Is.EqualTo(fileVersion.RelativePath))
                                 calls.Add("start")
                                 sessionIds.Add(parameters.UploadSessionId)
@@ -270,20 +272,24 @@ type ManifestUploadSdkTests() =
                                 ManifestUploadSdkTests.EmptyDiscovery correlationId parameters.KeyChunkAddresses.Length
                         IssueDedupeDiscovery =
                             fun parameters ->
+                                Assert.That(parameters.BranchId, Is.EqualTo("44444444-4444-4444-4444-444444444444"))
                                 calls.Add("issue-discovery")
                                 ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
                         ClaimReuseRanges =
                             fun parameters ->
+                                Assert.That(parameters.BranchId, Is.EqualTo("44444444-4444-4444-4444-444444444444"))
                                 calls.Add("claim")
                                 ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
                         RegisterBlockUpload =
                             fun parameters ->
+                                Assert.That(parameters.BranchId, Is.EqualTo("44444444-4444-4444-4444-444444444444"))
                                 Assert.That(parameters.AuthorizedScope, Is.EqualTo(fileVersion.RelativePath))
                                 calls.Add($"register:{parameters.ContentBlockAddress}")
                                 Assert.That(parameters.ExpectedPayloadLength, Is.GreaterThan(0L))
                                 ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
                         UploadContentBlock =
                             fun parameters payload ->
+                                Assert.That(parameters.BranchId, Is.EqualTo("44444444-4444-4444-4444-444444444444"))
                                 Assert.That(parameters.AuthorizedScope, Is.EqualTo(fileVersion.RelativePath))
                                 Assert.That(parameters.UploadSessionId, Is.EqualTo(sessionIds[0]))
                                 calls.Add($"upload:{parameters.ContentBlockAddress}")
@@ -298,6 +304,7 @@ type ManifestUploadSdkTests() =
                                 Task.FromResult(Ok(GraceReturnValue.Create placement correlationId))
                         ConfirmBlockUploaded =
                             fun parameters ->
+                                Assert.That(parameters.BranchId, Is.EqualTo("44444444-4444-4444-4444-444444444444"))
                                 Assert.That(parameters.AuthorizedScope, Is.EqualTo(fileVersion.RelativePath))
                                 calls.Add($"confirm:{parameters.ContentBlockAddress}")
                                 confirmedBlocks[parameters.ContentBlockAddress] <- parameters.Payload
@@ -305,6 +312,7 @@ type ManifestUploadSdkTests() =
                                 ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
                         FinalizeManifest =
                             fun parameters ->
+                                Assert.That(parameters.BranchId, Is.EqualTo("44444444-4444-4444-4444-444444444444"))
                                 Assert.That(parameters.AuthorizedScope, Is.EqualTo(fileVersion.RelativePath))
                                 calls.Add("finalize")
                                 finalizedManifest <- Some parameters.Manifest
@@ -493,11 +501,13 @@ type ManifestUploadSdkTests() =
             /// Builds whole file upload test data used to exercise CLI manifest Upload behavior.
             let wholeFileUpload (parameters: GetUploadMetadataForFilesParameters) =
                 task {
+                    Assert.That(parameters.BranchId, Is.EqualTo("44444444-4444-4444-4444-444444444444"))
                     wholeFileFallbacks.Add(parameters.FileVersions)
                     return Ok(GraceReturnValue.Create parameters.FileVersions correlationId)
                 }
 
             let parameters = ManifestUploadSdkTests.UploadParameters correlationId [| manifestFile; ineligibleFile |]
+            parameters.BranchId <- "44444444-4444-4444-4444-444444444444"
 
             let! result = Services.uploadFilesToObjectStorageWithClients manifestUpload wholeFileUpload parameters
 
@@ -1320,6 +1330,111 @@ type ManifestUploadSdkTests() =
                 if File.Exists(tempPath) then File.Delete(tempPath)
         }
 
+    /// A Library retry learns about confirmed A from registration, even though Start only supplies the prepared session.
+    [<TestCase(true, true)>]
+    [<TestCase(false, true)>]
+    [<TestCase(true, false)>]
+    member _.ManifestUploadRetriesOnlyMissingPayloads(sameSession: bool, matchingLength: bool) =
+        task {
+            let bytes = Array.zeroCreate<byte> (RabinChunking.MaximumChunkSize + 4096)
+            bytes[bytes.Length - 1] <- 1uy
+            let path = Path.Combine(Path.GetTempPath(), $"grace-retry-{Guid.NewGuid():N}.bin")
+            let correlationId = "retry"
+
+            try
+                File.WriteAllBytes(path, bytes)
+
+                let file =
+                    FileVersion.CreateWithHashes
+                        "retry.bin"
+                        (ManifestUploadSdkTests.ComputeSha256Hash bytes)
+                        (Blake3Hash(ContentAddress.computeBlake3Hex bytes))
+                        String.Empty
+                        true
+                        bytes.LongLength
+
+                let request = ManifestUploadSdkTests.CreateRequest path file correlationId
+
+                let prepared =
+                    { UploadSessionDto.Default with
+                        UploadSessionId = Guid.NewGuid()
+                        RepositoryId = request.RepositoryId
+                        AuthorizedScope = request.AuthorizedScope
+                        StoragePoolId = StoragePoolId "prepared"
+                    }
+
+                let registrationId = if sameSession then prepared.UploadSessionId else Guid.NewGuid()
+                let registered = ResizeArray<ContentBlockAddress>()
+                let sent = ResizeArray<ContentBlockAddress>()
+                let confirmed = ResizeArray<ContentBlockAddress>()
+                let mutable prior = None
+
+                /// Return the prepared identity instead of the SDK's new attempt ID.
+                let decision session operationId =
+                    let result = { Session = session; OperationId = operationId; Events = []; WasIdempotentReplay = false; Message = "accepted" }
+                    Task.FromResult(Ok(GraceReturnValue.Create result correlationId))
+
+                let client: ManifestUpload.ManifestUploadClient =
+                    {
+                        StartSession = fun p -> decision prepared p.OperationId
+                        DiscoverContentBlocks = fun p -> ManifestUploadSdkTests.EmptyDiscovery correlationId p.KeyChunkAddresses.Length
+                        IssueDedupeDiscovery = fun _ -> failwith "No candidates."
+                        ClaimReuseRanges = fun _ -> failwith "No candidates."
+                        RegisterBlockUpload =
+                            fun p ->
+                                registered.Add p.ContentBlockAddress
+
+                                if prior.IsNone then
+                                    prior <-
+                                        Some
+                                            {
+                                                ContentBlockAddress = p.ContentBlockAddress
+                                                PayloadLength = if matchingLength then p.ExpectedPayloadLength else p.ExpectedPayloadLength + 1L
+                                                StoragePlacement = ManifestUploadSdkTests.Placement p.ContentBlockAddress None
+                                                Ranges = Array.empty
+                                                ConfirmedAt = NodaTime.Instant.FromUnixTimeSeconds 1L
+                                            }
+
+                                decision { prepared with UploadSessionId = registrationId; ConfirmedBlockUploads = Option.toArray prior } p.OperationId
+                        UploadContentBlock =
+                            fun p _ ->
+                                sent.Add p.ContentBlockAddress
+                                Task.FromResult(Ok(GraceReturnValue.Create (ManifestUploadSdkTests.Placement p.ContentBlockAddress None) correlationId))
+                        ConfirmBlockUploaded =
+                            fun p ->
+                                confirmed.Add p.ContentBlockAddress
+                                decision prepared p.OperationId
+                        FinalizeManifest =
+                            fun p ->
+                                Assert.That(
+                                    p.Manifest.Blocks
+                                    |> Seq.map (fun block -> block.Address),
+                                    Is.EqualTo(registered)
+                                )
+
+                                decision prepared p.OperationId
+                    }
+
+                let! result = ManifestUpload.uploadFileWithClient client request
+
+                match result with
+                | Error error -> Assert.Fail(error.Error)
+                | Ok response ->
+                    Assert.That(registered, Has.Count.EqualTo(2))
+
+                    let expected =
+                        if sameSession && matchingLength then
+                            [| registered[1] |]
+                        else
+                            registered.ToArray()
+
+                    Assert.That(sent, Is.EqualTo(expected), "Only matching confirmation in the prepared session permits skipping A.")
+                    Assert.That(confirmed, Is.EqualTo(expected))
+                    Assert.That(response.ReturnValue.UploadedBlockCount, Is.EqualTo(expected.Length))
+            finally
+                if File.Exists path then File.Delete path
+        }
+
     /// Verifies that manifest upload registers every duplicate block occurrence but uploads payload once.
     [<Test>]
     member _.ManifestUploadRegistersEveryDuplicateBlockOccurrenceButUploadsPayloadOnce() =
@@ -1585,4 +1700,107 @@ type ManifestUploadSdkTests() =
                 | Error error -> Assert.That(error.Error, Does.Contain("Watch confidence lost before file-content upload."))
             finally
                 if File.Exists(tempPath) then File.Delete(tempPath)
+        }
+
+    /// A dropped completion reply must lead back to the same manifest without sending the file twice.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    member _.LibraryRetriesLostCompletion(verified: bool) =
+        task {
+            let configuration = Grace.Shared.Client.Configuration.GraceConfiguration()
+            configuration.OwnerId <- Guid.NewGuid()
+            configuration.OrganizationId <- Guid.NewGuid()
+            configuration.RepositoryId <- Guid.NewGuid()
+            let operationId = Guid.NewGuid()
+            let sessionId = Guid.NewGuid()
+            let bytes = Array.create 64000 7uy
+            let path = Path.GetTempFileName()
+
+            let prepared: Grace.Types.Library.LibraryContentPreparationDto =
+                {
+                    UploadSessionId = sessionId
+                    AuthorizedScope = $"Library/{sessionId:D}"
+                    StoragePoolId = "prepared"
+                    Size = bytes.LongLength
+                    Sha256Hash = ManifestUploadSdkTests.ComputeSha256Hash bytes
+                    Blake3Hash = ContentAddress.computeBlake3Hex bytes
+                }
+
+            let mutable session =
+                { UploadSessionDto.Default with
+                    UploadSessionId = sessionId
+                    OwnerId = configuration.OwnerId
+                    OrganizationId = configuration.OrganizationId
+                    RepositoryId = configuration.RepositoryId
+                    StoragePoolId = prepared.StoragePoolId
+                    AuthorizedScope = prepared.AuthorizedScope
+                    FileContentHash = prepared.Blake3Hash
+                    ExpectedSize = prepared.Size
+                    ChunkingSuiteId = RabinChunking.SuiteName
+                    LibraryPreparation = Some { OperationId = operationId; PrincipalId = "writer"; ExpectedSha256 = prepared.Sha256Hash }
+                }
+
+            /// Return the current durable snapshot for this operation.
+            let reply id replay =
+                let result = { Session = session; OperationId = id; Events = []; WasIdempotentReplay = replay; Message = "ok" }
+                Task.FromResult(Ok(GraceReturnValue.Create result "retry"))
+
+            let mutable transfers = 0
+            let mutable completions = []
+
+            let client: ManifestUpload.ManifestUploadClient =
+                {
+                    StartSession =
+                        fun p ->
+                            Assert.That(p.OperationId, Is.EqualTo($"Library-prepare:{operationId:D}"))
+                            Assert.That(p.UploadSessionId, Is.EqualTo(sessionId))
+                            reply p.OperationId true
+                    DiscoverContentBlocks = fun p -> ManifestUploadSdkTests.EmptyDiscovery "retry" p.KeyChunkAddresses.Length
+                    IssueDedupeDiscovery = fun _ -> failwith "No candidates."
+                    ClaimReuseRanges = fun _ -> failwith "No candidates."
+                    RegisterBlockUpload = fun p -> reply p.OperationId false
+                    UploadContentBlock =
+                        fun p _ ->
+                            transfers <- transfers + 1
+                            Task.FromResult(Ok(GraceReturnValue.Create (ManifestUploadSdkTests.Placement p.ContentBlockAddress None) "retry"))
+                    ConfirmBlockUploaded = fun p -> reply p.OperationId false
+                    FinalizeManifest =
+                        fun p ->
+                            completions <- (p.OperationId, p.Manifest) :: completions
+
+                            if session.FinalizedManifest.IsNone then
+                                session <-
+                                    { session with
+                                        LifecycleState = UploadSessionLifecycleState.RetentionPending
+                                        CompletedAt = Some(NodaTime.Instant.FromUnixTimeSeconds 10L)
+                                        FinalizedManifest = Some p.Manifest
+                                        FinalizedManifestAddress = Some p.Manifest.ManifestAddress
+                                    }
+
+                                Task.FromResult(Error(GraceError.Create "lost reply" "retry"))
+                            else
+                                reply p.OperationId verified
+                }
+
+            /// Model the caller keeping its frozen request after a failed attempt.
+            let attempt retry =
+                task {
+                    try
+                        do! Grace.CLI.Command.LibraryManifestUpload.uploadPrepared client retry configuration operationId prepared "retry.bin" path "retry"
+                        return None
+                    with
+                    | :? InvalidOperationException as error -> return Some error.Message
+                }
+
+            try
+                File.WriteAllBytes(path, bytes)
+                let! first = attempt false
+                Assert.That(first, Is.EqualTo(Some "lost reply"))
+                let! second = attempt true
+                Assert.That(transfers, Is.EqualTo(1))
+                Assert.That(completions, Has.Length.EqualTo(2))
+                Assert.That(completions.Head = completions[1], Is.True)
+                Assert.That(second.IsNone, Is.EqualTo(verified))
+            finally
+                File.Delete path
         }

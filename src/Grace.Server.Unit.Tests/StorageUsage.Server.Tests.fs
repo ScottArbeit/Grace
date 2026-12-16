@@ -29,13 +29,14 @@ type StorageUsageReadTests() =
     let query = $"?OwnerId={ownerId}&OrganizationId={organizationId}&RepositoryId={repositoryId}"
 
     /// Runs one request. `role` is the caller's only assignment; `repository` is what the repository lookup finds.
-    let invoke authenticated (role: string) (queryText: string) (repository: string) (scenario: string) =
+    let invokeWithCounts authenticated (role: string) (queryText: string) (repository: string) (scenario: string) =
         task {
             // ASP.NET Core sets the current activity in a hosted request; the shared result helpers expect one.
             use activity = new System.Diagnostics.Activity("storage-usage-test")
             activity.Start() |> ignore
             let mutable revoked = false
             let mutable reads = 0
+            let mutable loads = 0
             let context = DefaultHttpContext()
             context.Request.QueryString <- QueryString queryText
             context.Response.Body <- new MemoryStream()
@@ -55,6 +56,16 @@ type StorageUsageReadTests() =
             /// and a failing loader throws on every check or only on the re-check after the reads.
             let assignments (scope, _) =
                 task {
+                    loads <- loads + 1
+
+                    match scope with
+                    | Scope.Repository _ when
+                        scenario = "fallback-fails"
+                        || (scenario = "fallback-recheck-fails" && reads > 0)
+                        ->
+                        raise (TimeoutException "private assignment lookup detail")
+                    | _ -> ()
+
                     if scenario = "slow-first-check" then do! Task.Delay 2000
 
                     match scenario with
@@ -66,6 +77,7 @@ type StorageUsageReadTests() =
                         match role with
                         | "SystemAdmin"
                         | "SystemOperator" -> Scope.System
+                        | "OrganizationAdmin" -> Scope.Organization(ownerId, organizationId)
                         | "RepositoryAdmin" -> Scope.Repository(ownerId, organizationId, repositoryId)
                         | "OtherOwnerAdmin" -> Scope.Owner(Guid.NewGuid())
                         | _ -> Scope.Owner ownerId
@@ -100,6 +112,7 @@ type StorageUsageReadTests() =
             let lookup _ _ (_: CancellationToken) =
                 task {
                     reads <- reads + 1
+                    if scenario = "revoke-during-lookup" then revoked <- true
 
                     return
                         match repository with
@@ -127,7 +140,14 @@ type StorageUsageReadTests() =
             context.Response.Body.Position <- 0L
             use reader = new StreamReader(context.Response.Body)
             let! body = reader.ReadToEndAsync()
-            return context.Response.StatusCode, body, reads
+            return context.Response.StatusCode, body, reads, loads
+        }
+
+    /// Runs a request when only the response and data reads matter.
+    let invoke authenticated role queryText repository scenario =
+        task {
+            let! status, body, reads, _ = invokeWithCounts authenticated role queryText repository scenario
+            return status, body, reads
         }
 
     /// Reads the error text so two responses can be compared without their correlation ids.
@@ -164,17 +184,16 @@ type StorageUsageReadTests() =
         ApplicationContext.loggerFactory <- originalLogger
         Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.DebugEnvironment, originalEnvironment)
 
-    /// Done-when check: without OwnerAdmin, a hidden repository and a missing one get the same answer, and nothing is read.
+    /// Without applicable administration, existing and missing Repositories get the same answer before lookup.
     [<TestCase("None")>]
     [<TestCase("OwnerReader")>]
-    [<TestCase("RepositoryAdmin")>]
+    [<TestCase("SystemReader")>]
     [<TestCase("OtherOwnerAdmin")>]
-    member _.``a caller without OwnerAdmin cannot tell a hidden repository from a missing one``(role: string) =
+    member _.``a caller without administration gets the same answer for hidden and missing Repositories``(role: string) =
         task {
             let! hiddenStatus, hiddenBody, hiddenReads = invoke true role query "exists" "success"
             let! missingStatus, missingBody, missingReads = invoke true role query "missing" "success"
 
-            // Authorization runs on the explicit OwnerId before anything is read.
             Assert.That(hiddenReads, Is.Zero, "A hidden repository was read before authorization.")
             Assert.That(missingReads, Is.Zero, "A missing repository was looked up before authorization.")
             Assert.That(hiddenStatus, Is.EqualTo 403)
@@ -183,16 +202,21 @@ type StorageUsageReadTests() =
             Assert.That(hiddenBody, Does.Not.Contain "2765")
         }
 
-    /// OwnerAdmin and the system roles read the answer: manifest-backed bytes counted, the rest not counted yet.
-    [<TestCase("OwnerAdmin")>]
-    [<TestCase("SystemAdmin")>]
-    [<TestCase("SystemOperator")>]
-    member _.``owner admins and system roles read manifest bytes with partial coverage``(role: string) =
+    /// Direct and inherited administrators get the same partial reading, with two fresh decisions.
+    [<TestCase("OwnerAdmin", 4)>]
+    [<TestCase("SystemAdmin", 4)>]
+    [<TestCase("SystemOperator", 4)>]
+    [<TestCase("OrganizationAdmin", 12)>]
+    [<TestCase("RepositoryAdmin", 12)>]
+    member _.``administrators read manifest bytes with partial coverage``(role: string, expectedLoads: int) =
         task {
-            let! status, body, _ = invoke true role query "exists" "success"
+            let! status, body, reads, loads = invokeWithCounts true role query "exists" "success"
             Assert.That(status, Is.EqualTo 200, body)
+            Assert.That(reads, Is.EqualTo 2)
+            Assert.That(loads, Is.EqualTo expectedLoads)
             use document = JsonDocument.Parse body
             let usage = document.RootElement.GetProperty("ReturnValue")
+            Assert.That(usage.GetProperty("MeasuredAt").GetString(), Is.Not.Empty)
             Assert.That(usage.GetProperty("Coverage").GetString(), Is.EqualTo "partial")
 
             Assert.That(
@@ -230,6 +254,52 @@ type StorageUsageReadTests() =
                              "workItemText", false
                              "artifactPayloads", false ]
             )
+        }
+
+    /// Administration extends to the supplied scope only.
+    [<TestCase("RepositoryAdmin", "RepositoryId")>]
+    [<TestCase("OrganizationAdmin", "OrganizationId")>]
+    [<TestCase("OrganizationAdmin", "OwnerId")>]
+    member _.``an assignment outside the requested scope stops before lookup``(role: string, field: string) =
+        task {
+            let id =
+                match field with
+                | "RepositoryId" -> repositoryId
+                | "OrganizationId" -> organizationId
+                | _ -> ownerId
+
+            let other = query.Replace(string id, string (Guid.NewGuid()))
+            let! status, body, reads, loads = invokeWithCounts true role other "exists" "success"
+            Assert.That(status, Is.EqualTo 403, body)
+            Assert.That(reads, Is.Zero)
+            Assert.That(loads, Is.EqualTo 6)
+        }
+
+    /// Missing and mismatched results still require a fresh decision before the 404.
+    [<TestCase("missing", "success", 404, 1, 12)>]
+    [<TestCase("other-organization", "success", 404, 1, 12)>]
+    [<TestCase("other-owner", "success", 404, 1, 12)>]
+    [<TestCase("missing", "revoke-during-lookup", 403, 1, 12)>]
+    [<TestCase("exists", "revoke-during-read", 403, 2, 12)>]
+    [<TestCase("exists", "loader-fails", 503, 0, 2)>]
+    [<TestCase("exists", "loader-fails-second-check", 503, 2, 8)>]
+    [<TestCase("exists", "fallback-fails", 503, 0, 6)>]
+    [<TestCase("exists", "fallback-recheck-fails", 503, 2, 12)>]
+    member _.``Repository administration preserves failure responses and read limits``
+        (
+            repository: string,
+            scenario: string,
+            expected: int,
+            expectedReads: int,
+            expectedLoads: int
+        ) =
+        task {
+            let! status, body, reads, loads = invokeWithCounts true "RepositoryAdmin" query repository scenario
+            Assert.That(status, Is.EqualTo expected, body)
+            Assert.That(reads, Is.EqualTo expectedReads)
+            Assert.That(loads, Is.EqualTo expectedLoads)
+            Assert.That(body, Does.Not.Contain "private")
+            Assert.That(body, Does.Not.Contain "2765")
         }
 
     /// An OwnerAdmin sees the same 404 for a missing repository and one recorded under another owner or organization.

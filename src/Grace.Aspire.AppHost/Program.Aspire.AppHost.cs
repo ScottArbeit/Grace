@@ -292,6 +292,20 @@ public partial class Program
         }
     }
 
+    /// <summary>Hosted validation must choose its own SQL target before creating any external resources.</summary>
+    internal static string? HostedOperationsConnection()
+    {
+        if (Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTestOperationsSqlContainer) == "1")
+            return null;
+
+        const string name = "GRACE_TEST_OPERATIONS_SQL_CONNECTION_STRING";
+        var connection = Environment.GetEnvironmentVariable(name);
+        if (string.IsNullOrWhiteSpace(connection))
+            throw new InvalidOperationException($"Set {name} to the SQL Server 2025 test database connection string.");
+
+        return connection;
+    }
+
     /// <summary>Starts the AppHost and returns its exit code. It returns rather than calling Environment.Exit, because
     /// Aspire's test builder runs Main inside the test process, where Environment.Exit would end the test run.</summary>
     private static int Main(string[] args)
@@ -312,7 +326,7 @@ public partial class Program
             IDistributedApplicationBuilder builder = DistributedApplication.CreateBuilder(CreateBuilderOptions(args));
 
             // Run-mode switch:
-            //   - Local (default): Azurite, Cosmos emulator, and Redis with Azure Service Bus
+            //   - Local (default): Azurite, Cosmos emulator, Redis and Operations SQL with Azure Service Bus
             //   - Azure: debug locally, but use real Azure resources (connection strings from config/env/user-secrets)
             var resourceMode =
                 Environment.GetEnvironmentVariable(AspireResourceModeEnvVar)
@@ -445,6 +459,14 @@ public partial class Program
                     Console.WriteLine($"Using Orleans silo port {orleansPorts.SiloPort} and gateway port {orleansPorts.GatewayPort}.");
                 }
 
+                // Hosted tests also need a private request-log directory on a shared machine.
+                if (testRunId is not null && isolatedRunId is null)
+                {
+                    var testTemp = GetIsolatedRunTempDirectory(testRunId);
+                    Directory.CreateDirectory(testTemp);
+                    graceServer.WithEnvironment("TEMP", testTemp).WithEnvironment("TMP", testTemp).WithEnvironment("TMPDIR", testTemp);
+                }
+
                 if (isolatedRunId is not null)
                 {
                     // An isolated stack shares no telemetry sink with another stack: no dashboard collects its traces,
@@ -519,6 +541,29 @@ public partial class Program
                     // DebugLocal (default): containers/emulators
                     // -------------------------
                     Console.WriteLine("Configuring Grace.Server for DebugLocal with local emulators.");
+                    // Both DebugLocal launchers set GRACE_TESTING. The isolated launcher also supplies a run id.
+                    var hosted = testRunId is not null && isolatedRunId is null;
+                    var connection = hosted
+                        ? HostedOperationsConnection()
+                        : ResolveSetting(configuration, OperationsSqlConnectionStringSettingName)
+                            ?? throw new InvalidOperationException($"Set {OperationsSqlConnectionStringSettingName} for DebugLocal.");
+
+                    if (connection is null)
+                    {
+                        var operations = builder.AddSqlServer("operations-sql")
+                            .WithImageTag("2025-latest")
+                            .WithContainerName($"operations-sql-{testRunId}")
+                            .WithLifetime(ContainerLifetime.Session)
+                            .AddDatabase("operations", "GraceOperations");
+                        graceServer
+                            .WithEnvironment(OperationsSqlConnectionStringSettingName, operations.Resource.ConnectionStringExpression)
+                            .WaitFor(operations);
+                    }
+                    else
+                    {
+                        graceServer.WithEnvironment(OperationsSqlConnectionStringSettingName, connection);
+                    }
+
                     graceServer.WithEnvironment(async context =>
                     {
                         var endpoint = await redisEndpoint.GetValueAsync(context.CancellationToken);
@@ -560,7 +605,10 @@ public partial class Program
                     var azuriteBlobEndpoint = azurite.GetEndpoint("blob");
                     var azuriteQueueEndpoint = azurite.GetEndpoint("queue");
                     var azuriteTableEndpoint = azurite.GetEndpoint("table");
-                    var azuriteBlobHostAndPort = azuriteBlobEndpoint.Property(EndpointProperty.HostAndPort);
+                    // On dynamic ports the Blob SDK needs an IP address to keep the Azurite account and container in the path.
+                    var azuriteBlobHostAndPort = hosted && !useFixedTestPorts
+                        ? ReferenceExpression.Create($"127.0.0.1:{azuriteBlobEndpoint.Property(EndpointProperty.Port)}")
+                        : ReferenceExpression.Create($"{azuriteBlobEndpoint.Property(EndpointProperty.HostAndPort)}");
                     var azuriteQueueHostAndPort = azuriteQueueEndpoint.Property(EndpointProperty.HostAndPort);
                     var azuriteTableHostAndPort = azuriteTableEndpoint.Property(EndpointProperty.HostAndPort);
 

@@ -14,6 +14,7 @@ environment variable's value.
 - For the DebugLocal example below, the requested profile, expected resources, and optional cache. These fixed
   names describe the request only. The runner cannot verify resource startup or cleanup.
 - One fixed status line for each child line on the allow-list:
+  - isolated DebugLocal validation: the launcher's startup failure message on stderr;
   - startup: the Grace pub-sub provider and authentication mode, that a Cosmos DB database and container are in use,
     listening addresses on a loopback or any-address host (scheme, host, and port), and "Application started.";
   - build: "Build succeeded." or "Build FAILED.", warning and error counts, and each compiler error's code when its
@@ -42,6 +43,9 @@ arguments, so arguments such as -p:Name=Value, empty arguments, and arguments wi
 
 .EXAMPLE
 pwsh -NoProfile -File ./scripts/run-bounded.ps1 -TimeoutSeconds 3600 -- dotnet test src/Grace.Server.Tests/Grace.Server.Tests.fsproj -c Release --no-build
+
+.EXAMPLE
+pwsh -NoProfile -File ./scripts/run-bounded.ps1 -TimeoutSeconds 600 -GraceSeconds 30 -- pwsh -NoProfile -File ./scripts/start-debuglocal.ps1 -Isolated -Validation
 
 .EXAMPLE
 pwsh -NoProfile -File ./scripts/run-bounded.ps1 -TimeoutSeconds 600 -GraceSeconds 30 -- dotnet run --project src/Grace.Aspire.AppHost --launch-profile DebugLocal
@@ -77,6 +81,16 @@ function Write-StdErr([string]$Text) { [Console]::Error.WriteLine($Text) }
 
 # Recognize only the documented argument order. Extra options or application arguments can change the request.
 function Write-RequestedProfile([string]$Program, [string[]]$Command) {
+    if ($Program -eq 'pwsh.exe' -and $Command.Count -eq 6 -and
+        $Command[1] -ceq '-NoProfile' -and $Command[2] -ceq '-File' -and
+        $Command[3].Replace('\','/') -ceq './scripts/start-debuglocal.ps1' -and
+        $Command[4] -ceq '-Isolated' -and $Command[5] -ceq '-Validation') {
+        $script:isolatedValidation = $true
+        Write-StdOut 'Requested profile: isolated DebugLocal validation'
+        Write-StdOut 'Expected resources: grace-server, redis, azurite, cosmos'
+        Write-StdOut 'Resource startup and cleanup are unverified.'
+        return
+    }
     if ($Program -ne 'dotnet.exe' -or $Command.Count -ne 6 -or
         -not $Command[1].Equals('run') -or -not $Command[2].Equals('--project') -or
         -not $Command[4].Equals('--launch-profile') -or -not $Command[5].Equals('DebugLocal')) { return }
@@ -300,6 +314,7 @@ using System.Threading;
 public sealed class GraceBoundedLine
 {
     public bool IsError;
+    public bool HasEmbeddedReturn;
     public string Text; // null marks the end of the stream
     public long Length; // the line's full length; Text keeps at most the first maxCapture characters
 }
@@ -323,6 +338,7 @@ public static class GraceBoundedPump
             var buffer = new char[8192];
             var current = new StringBuilder();
             long length = 0;
+            bool pendingReturn = false, embeddedReturn = false;
             try
             {
                 int count;
@@ -333,19 +349,24 @@ public static class GraceBoundedPump
                         char c = buffer[i];
                         if (c == '\n')
                         {
-                            lines.Add(new GraceBoundedLine { IsError = isError, Text = current.ToString(), Length = length });
+                            lines.Add(new GraceBoundedLine { IsError = isError, Text = current.ToString(), Length = length, HasEmbeddedReturn = embeddedReturn });
+                            pendingReturn = embeddedReturn = false;
                             current.Clear();
                             length = 0;
                         }
-                        else if (c != '\r')
+                        else
                         {
+                            // Ignore CR as before, but only CRLF can terminate an exact launcher message.
+                            embeddedReturn |= pendingReturn;
+                            pendingReturn = c == '\r';
+                            if (pendingReturn) continue;
                             length++;
                             if (current.Length < maxCapture) current.Append(c);
                         }
                     }
                 }
 
-                if (length > 0) lines.Add(new GraceBoundedLine { IsError = isError, Text = current.ToString(), Length = length });
+                if (length > 0) lines.Add(new GraceBoundedLine { IsError = isError, Text = current.ToString(), Length = length, HasEmbeddedReturn = embeddedReturn || pendingReturn });
             }
             catch (IOException) { }
             catch (ObjectDisposedException) { }
@@ -545,6 +566,8 @@ $streamState = @{
 $allowedPrinted = 0
 $allowedDropped = 0
 $longLines = 0
+$isolatedValidation = $false
+$startupFailure = 'Isolated DebugLocal validation startup failed.'
 
 # Prints an allowed line's fixed-field projection on the stream it came from, or counts the line as held back.
 function Write-ChildLine($Item) {
@@ -556,7 +579,11 @@ function Write-ChildLine($Item) {
 
     if ($Item.Length -gt $MaxLineLength) { $script:longLines++ }
     $clean = $Item.Text -replace '\x1B\[[0-9;?]*[ -/]*[@-~]', '' -replace '[\x00-\x08\x0B-\x1F\x7F]', ''
-    $printed = Get-StatusLine $clean
+    $printed = if ($isolatedValidation -and $Item.IsError -and !$Item.HasEmbeddedReturn -and $Item.Text.Equals($startupFailure)) {
+        $startupFailure
+    } else {
+        Get-StatusLine $clean
+    }
 
     if ($null -eq $printed) {
         $state.HeldBack++
