@@ -628,9 +628,10 @@ type BranchReferenceListHandlerTests() =
         // Each reader's full WHERE clause, normalized for whitespace.
         let expectedWhere =
             match typeFilter with
-            | None -> "WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true) AND c.GrainType = @grainType AND c.PartitionKey = @partitionKey"
+            | None ->
+                "WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true) AND c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey"
             | Some _ ->
-                "WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true) AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true) AND c.GrainType = @grainType AND c.PartitionKey = @partitionKey"
+                "WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true) AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true) AND c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey"
 
         // The exact parameter sets, by name and value.
         let scopeParameters =

@@ -394,7 +394,7 @@ type PhysicalDeletionAspireTests() =
     /// Counts the events in each stored record of the resource. A cleared record has no events, so it isn't listed.
     let eventCountsAsync (state: TestHostState) (resource: DeletableResource) (id: string) =
         QueryDefinition(
-            $"SELECT VALUE ARRAY_LENGTH(c.State) FROM c WHERE c.GrainType = @grainType AND c.State[0].Event.created.{resource.CreatedIdField} = @id"
+            $"SELECT VALUE ARRAY_LENGTH(c.State) FROM c WHERE c.PartitionKey2 = @grainType AND c.State[0].Event.created.{resource.CreatedIdField} = @id"
         )
             .WithParameter("@grainType", resource.StateName)
             .WithParameter("@id", id)
@@ -405,7 +405,7 @@ type PhysicalDeletionAspireTests() =
         task {
             let! reminderIds =
                 QueryDefinition(
-                    "SELECT VALUE c.State.Reminder.ReminderId FROM c WHERE c.GrainType = @grainType AND c.State.Reminder.ActorName = @actorName AND c.State.Reminder.CorrelationId = @correlationId"
+                    "SELECT VALUE c.State.Reminder.ReminderId FROM c WHERE c.PartitionKey2 = @grainType AND c.State.Reminder.ActorName = @actorName AND c.State.Reminder.CorrelationId = @correlationId"
                 )
                     .WithParameter("@grainType", StateName.Reminder)
                     .WithParameter("@actorName", resource.ActorName)
@@ -591,7 +591,7 @@ type PhysicalDeletionAspireTests() =
     /// name. Reads storage directly, so it doesn't depend on what `POST /repository/get` answers.
     let createdRecordEventCountsAsync (state: TestHostState) (organization: string) (repositoryId: string) (repositoryName: string) =
         QueryDefinition(
-            "SELECT VALUE ARRAY_LENGTH(c.State) FROM c WHERE c.GrainType = @grainType AND c.State[0].Event.created.repositoryId = @repositoryId AND LOWER(c.State[0].Event.created.ownerId) = @ownerId AND LOWER(c.State[0].Event.created.organizationId) = @organizationId AND c.State[0].Event.created.repositoryName = @repositoryName"
+            "SELECT VALUE ARRAY_LENGTH(c.State) FROM c WHERE c.PartitionKey2 = @grainType AND c.State[0].Event.created.repositoryId = @repositoryId AND LOWER(c.State[0].Event.created.ownerId) = @ownerId AND LOWER(c.State[0].Event.created.organizationId) = @organizationId AND c.State[0].Event.created.repositoryName = @repositoryName"
         )
             .WithParameter("@grainType", repository.StateName)
             .WithParameter("@repositoryId", repositoryId)
@@ -1053,7 +1053,7 @@ type PhysicalDeletionAspireTests() =
 
     /// Counts the events in each stored record of a branch or Reference, found by the ID its Created event holds.
     member private _.StoredEventCountsAsync (state: TestHostState) (stateName: string) (createdIdField: string) (id: Guid) =
-        QueryDefinition($"SELECT VALUE ARRAY_LENGTH(c.State) FROM c WHERE c.GrainType = @grainType AND c.State[0].Event.created.{createdIdField} = @id")
+        QueryDefinition($"SELECT VALUE ARRAY_LENGTH(c.State) FROM c WHERE c.PartitionKey2 = @grainType AND c.State[0].Event.created.{createdIdField} = @id")
             .WithParameter("@grainType", stateName)
             .WithParameter("@id", $"{id}")
         |> fun query -> (queryAsync state query: Task<int list>)

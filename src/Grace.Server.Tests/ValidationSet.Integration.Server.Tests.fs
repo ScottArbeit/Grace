@@ -11,23 +11,33 @@ open NUnit.Framework
 open System
 open System.Net
 open System.Net.Http
-open System.Text.Json
 open System.Threading.Tasks
+
+/// Checks the production projection against state written through the public routes.
+module internal ValidationQueryChecks =
+    /// Record page counts and require the persisted grain key.
+    let requireGrainAsync (query: Microsoft.Azure.Cosmos.QueryDefinition) (expected: Guid) =
+        task {
+            let! host = AspireTestHost.startAsync testUserId
+            use client = AspireTestHost.createCosmosClient host
+            let container = client.GetContainer(host.CosmosDatabaseName, host.CosmosContainerName)
+            use iterator = container.GetItemQueryIterator<Grace.Actors.Services.ActorIdValue>(query)
+            let ids = ResizeArray<Guid>()
+
+            while iterator.HasMoreResults do
+                let! page = iterator.ReadNextAsync()
+
+                for row in page do
+                    ids.Add(Guid.Parse row.id)
+                    TestContext.Out.WriteLine($"Returned grain {row.id}")
+
+                TestContext.Out.WriteLine($"Validation page count={page.Count} RU={page.RequestCharge}")
+
+            Assert.That(ids, Does.Contain(expected))
+        }
 
 /// Groups shared helpers for validation set integration helpers.
 module private ValidationSetIntegrationHelpers =
-    /// Captures validation set route snapshot values used by the test suite.
-    type ValidationSetRouteSnapshot =
-        {
-            ValidationSetId: Guid
-            TargetBranchId: Guid
-            RulesKind: JsonValueKind
-            ValidationsKind: JsonValueKind
-            DeletedAtKind: JsonValueKind
-            DeleteReason: string
-            PropertiesRaw: string
-        }
-
     /// Defines scoped behavior for the surrounding tests used by the server integration validation Set Integration scenario.
     let private scoped<'T when 'T :> ValidationParameters> (parameters: 'T) repositoryId : 'T =
         parameters.OwnerId <- ownerId
@@ -36,54 +46,6 @@ module private ValidationSetIntegrationHelpers =
         parameters.CorrelationId <- generateCorrelationId ()
         parameters
 
-    /// Requires property and fails the test when missing.
-    let private requireProperty (name: string) (element: JsonElement) =
-        let mutable property = Unchecked.defaultof<JsonElement>
-
-        if element.TryGetProperty(name, &property) then
-            property
-        elif element.TryGetProperty($"{Char.ToLowerInvariant(name[0])}{name.Substring(1)}", &property) then
-            property
-        else
-            Assert.Fail($"Expected JSON property '{name}' in {element.GetRawText()}.")
-            Unchecked.defaultof<JsonElement>
-
-    /// Parses validation set snapshot from response content.
-    let parseValidationSetSnapshot (body: string) =
-        use document = JsonDocument.Parse(body)
-
-        let returnValue =
-            document.RootElement
-            |> requireProperty "ReturnValue"
-
-        let properties =
-            document.RootElement
-            |> requireProperty "Properties"
-
-        {
-            ValidationSetId =
-                Guid.Parse(
-                    (returnValue |> requireProperty "ValidationSetId")
-                        .GetString()
-                )
-            TargetBranchId =
-                Guid.Parse(
-                    (returnValue |> requireProperty "TargetBranchId")
-                        .GetString()
-                )
-            RulesKind = (returnValue |> requireProperty "Rules").ValueKind
-            ValidationsKind =
-                (returnValue |> requireProperty "Validations")
-                    .ValueKind
-            DeletedAtKind =
-                (returnValue |> requireProperty "DeletedAt")
-                    .ValueKind
-            DeleteReason =
-                (returnValue |> requireProperty "DeleteReason")
-                    .GetString()
-            PropertiesRaw = properties.GetRawText()
-        }
-
     /// Posts Async to the running test server.
     let postAsync (route: string) (content: HttpContent) =
         let request = new HttpRequestMessage(HttpMethod.Post, route)
@@ -91,41 +53,12 @@ module private ValidationSetIntegrationHelpers =
         request.Content <- content
         Client.SendAsync(request)
 
-    /// Posts ok return to the running test server.
-    let postOkReturnAsync<'T, 'P> route (parameters: 'P) =
-        task {
-            let! response = postAsync route (createJsonContent parameters)
-            let! body = response.Content.ReadAsStringAsync()
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
-            use document = JsonDocument.Parse(body)
-            let mutable returnValue = Unchecked.defaultof<JsonElement>
-
-            if (document.RootElement.TryGetProperty("ReturnValue", &returnValue)
-                || document.RootElement.TryGetProperty("returnValue", &returnValue))
-               && returnValue.ValueKind = JsonValueKind.Object then
-                return
-                    deserialize<GraceReturnValue<'T>> body
-                    |> fun value -> value.ReturnValue
-            else
-                return deserialize<'T> body
-        }
-
     /// Posts ok body to the running test server.
     let postOkBodyAsync route parameters =
         task {
             let! response = postAsync route (createJsonContent parameters)
             let! body = response.Content.ReadAsStringAsync()
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
-            return body
-        }
-
-    /// Posts status body to the running test server.
-    let postStatusBodyAsync route parameters (expectedStatus: HttpStatusCode) expectedText =
-        task {
-            let! response = postAsync route (createJsonContent parameters)
-            let! body = response.Content.ReadAsStringAsync()
-            Assert.That(response.StatusCode, Is.EqualTo(expectedStatus), body)
-            Assert.That(body, Does.Contain(expectedText))
             return body
         }
 
@@ -179,9 +112,14 @@ module private ValidationSetIntegrationHelpers =
 
     /// Gets Async from the running test server.
     let getAsync repositoryId validationSetId =
-        let parameters = scoped (GetValidationSetParameters()) repositoryId
-        parameters.ValidationSetId <- validationSetId
-        postOkBodyAsync "/validation-set/get" parameters
+        task {
+            let parameters = scoped (GetValidationSetParameters()) repositoryId
+            parameters.ValidationSetId <- validationSetId
+            let! body = postOkBodyAsync "/validation-set/get" parameters
+            let response = deserialize<GraceReturnValue<ValidationSetDto>> body
+            Assert.That(serialize response.Properties, Does.Contain(validationSetId))
+            return response.ReturnValue
+        }
 
     /// Defines delete behavior for the surrounding tests used by the server integration validation Set Integration scenario.
     let deleteAsync repositoryId validationSetId =
@@ -197,53 +135,64 @@ module private ValidationSetIntegrationHelpers =
 [<NonParallelizable>]
 type ValidationSetRouteIntegrationTests() =
 
-    /// Verifies the validation set crud pins current rule projection drift and delete state scenario.
+    /// Checks that actor reads preserve rules, requirements and logical deletion.
     [<Test>]
-    member _.ValidationSetCrudPinsCurrentRuleProjectionDriftAndDeleteState() =
+    member _.ValidationSetPreservesRulesRequirementsAndDeleteState() =
         task {
             let repositoryId = repositoryIds[0]
             let targetBranchId = repositoryDefaultBranchIds[0]
             let validationSetId = Guid.NewGuid().ToString()
 
-            let! createBody =
-                ValidationSetIntegrationHelpers.postOkBodyAsync
-                    "/validation-set/create"
-                    (ValidationSetIntegrationHelpers.createParameters repositoryId validationSetId targetBranchId "hosted-proof")
+            let expected = ValidationSetIntegrationHelpers.createParameters repositoryId validationSetId targetBranchId "hosted-proof"
+            let! createBody = ValidationSetIntegrationHelpers.postOkBodyAsync "/validation-set/create" expected
 
             Assert.That(createBody, Does.Contain("Validation set command succeeded."))
 
-            let! createdBody = ValidationSetIntegrationHelpers.getAsync repositoryId validationSetId
-            let created = ValidationSetIntegrationHelpers.parseValidationSetSnapshot createdBody
+            let query = Grace.Actors.Services.validationSetQuery (Guid.Parse repositoryId)
+            do! ValidationQueryChecks.requireGrainAsync query (Guid.Parse validationSetId)
 
-            Assert.That(created.ValidationSetId, Is.EqualTo(Guid.Empty), "Current hosted ReturnValue uses the default ValidationSetId.")
-            Assert.That(created.TargetBranchId, Is.EqualTo(Guid.Empty), "Current hosted ReturnValue uses the default TargetBranchId.")
-            Assert.That(created.PropertiesRaw, Does.Contain(validationSetId))
-            Assert.That(created.RulesKind, Is.EqualTo(JsonValueKind.Null), "Current hosted projection drops created Rules.")
-            Assert.That(created.ValidationsKind, Is.EqualTo(JsonValueKind.Null), "Current hosted projection drops created Validations.")
-            Assert.That(created.DeletedAtKind, Is.EqualTo(JsonValueKind.Null))
-            Assert.That(created.DeleteReason, Is.Null)
+            let! created = ValidationSetIntegrationHelpers.getAsync repositoryId validationSetId
+            Assert.That(Grace.Actors.Services.matchesValidationSet (Guid.Parse repositoryId) (Guid.Parse validationSetId) created, Is.True)
+            Assert.That(created.ValidationSetId, Is.EqualTo(Guid.Parse validationSetId))
+            Assert.That(created.RepositoryId, Is.EqualTo(Guid.Parse repositoryId))
+            Assert.That(created.TargetBranchId, Is.EqualTo(Guid.Parse targetBranchId))
+            Assert.That(created.Rules, Is.EqualTo(expected.Rules))
+            Assert.That(created.Validations, Is.EqualTo(expected.Validations))
+            Assert.That(created.DeletedAt.IsNone, Is.True)
+            Assert.That(created.DeleteReason, Is.Empty)
 
-            let! updateBody =
-                ValidationSetIntegrationHelpers.postStatusBodyAsync
-                    "/validation-set/update"
-                    (ValidationSetIntegrationHelpers.updateParameters repositoryId validationSetId targetBranchId "hosted-proof-updated")
-                    HttpStatusCode.InternalServerError
-                    "ValidateIdsMiddleware"
+            let requirements = Grace.Actors.Services.collectRequirements (Guid.Parse targetBranchId) [] [ created ]
+            Assert.That(requirements |> List.map (fun (_, _, v) -> v), Is.EqualTo(expected.Validations))
+            let notifications = Grace.Actors.Services.collectValidationSets (fun dto -> dto.Rules = expected.Rules) [] [ created ]
+            Assert.That(notifications, Is.EqualTo([ created ]))
 
-            Assert.That(updateBody, Does.Contain("ValidateIdsMiddleware"))
+            let update = ValidationSetIntegrationHelpers.updateParameters repositoryId validationSetId targetBranchId "hosted-proof-updated"
+            let! _ = ValidationSetIntegrationHelpers.postOkBodyAsync "/validation-set/update" update
+            let! updated = ValidationSetIntegrationHelpers.getAsync repositoryId validationSetId
+            Assert.That(updated.Rules, Is.EqualTo(update.Rules))
+            Assert.That(updated.Validations, Is.EqualTo(update.Validations))
+
+            // Cross the Orleans wire as well as the route's in-silo copy boundary.
+            let! host = AspireTestHost.startAsync testUserId
+
+            do!
+                AspireTestHost.OrleansClient.withClientAsync host (fun client ->
+                    task {
+                        let actor = client.GetGrain<Grace.Actors.Interfaces.IValidationSetActor>(Guid.Parse validationSetId)
+                        let! current = actor.Get(generateCorrelationId ())
+                        Assert.That(current, Is.EqualTo(Some updated))
+                    }
+                    :> Task)
 
             let! deleteBody = ValidationSetIntegrationHelpers.deleteAsync repositoryId validationSetId
             Assert.That(deleteBody, Does.Contain("Validation set command succeeded."))
             Assert.That(deleteBody, Does.Contain(validationSetId))
 
-            let! deletedBody = ValidationSetIntegrationHelpers.getAsync repositoryId validationSetId
-            let deleted = ValidationSetIntegrationHelpers.parseValidationSetSnapshot deletedBody
-
+            let! deleted = ValidationSetIntegrationHelpers.getAsync repositoryId validationSetId
             Assert.That(deleted.ValidationSetId, Is.EqualTo(created.ValidationSetId))
             Assert.That(deleted.TargetBranchId, Is.EqualTo(created.TargetBranchId))
-            Assert.That(deleted.PropertiesRaw, Does.Contain(validationSetId))
-            Assert.That(deleted.RulesKind, Is.EqualTo(JsonValueKind.Null), "Current hosted projection still drops Rules after delete.")
-            Assert.That(deleted.ValidationsKind, Is.EqualTo(JsonValueKind.Null), "Current hosted projection still drops Validations after delete.")
-            Assert.That(deleted.DeletedAtKind, Is.EqualTo(JsonValueKind.Null), "Current hosted get does not expose delete state.")
-            Assert.That(deleted.DeleteReason, Is.Null, "Current hosted get does not expose delete reason.")
+            Assert.That(deleted.Rules, Is.EqualTo(update.Rules))
+            Assert.That(deleted.Validations, Is.EqualTo(update.Validations))
+            Assert.That(deleted.DeletedAt.IsSome, Is.True)
+            Assert.That(deleted.DeleteReason, Is.EqualTo("validation-set hosted proof cleanup"))
         }

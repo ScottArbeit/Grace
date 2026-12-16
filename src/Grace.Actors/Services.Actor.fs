@@ -1029,7 +1029,7 @@ module Services =
                             FROM c
                             WHERE (STRINGEQUALS(c.State[0].Event.created.ownerName, @ownerName, true)
                                 OR STRINGEQUALS(c.State[0].Event.setName.ownerName, @ownerName, true))
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             """
                         )
@@ -1203,6 +1203,28 @@ module Services =
                 return None
         }
 
+    /// Cosmos can return an empty page with a continuation even for TOP 1.
+    let internal firstQueryRow hasMore (readPage: unit -> Task<seq<'T>>) =
+        task {
+            let mutable found = None
+
+            while found.IsNone && hasMore () do
+                let! page = readPage ()
+                found <- Seq.tryHead page
+
+            return found
+        }
+
+    /// Stop after the first row or the final empty page.
+    let private firstStoredRow (iterator: FeedIterator<'T>) =
+        firstQueryRow
+            (fun () -> iterator.HasMoreResults)
+            (fun () ->
+                task {
+                    let! page = iterator.ReadNextAsync()
+                    return page.Resource
+                })
+
     /// Looks up an organization name under an owner, past the MemoryCache: in its OrganizationName actor, then in storage,
     ///   and publishes what it finds. Callers hold the name's gate; see resolveOrganizationId.
     let private lookupOrganizationIdByName (ownerId: OwnerId) (organizationName: string) (correlationId: CorrelationId) =
@@ -1228,7 +1250,7 @@ module Services =
                                 FROM c
                                 WHERE STRINGEQUALS(c.State[0].Event.created.organizationName, @organizationName, true)
                                     AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
-                                    AND c.GrainType = @grainType
+                                    AND c.PartitionKey2 = @grainType
                                     AND c.PartitionKey = @partitionKey
                                 """
                         )
@@ -1237,17 +1259,14 @@ module Services =
                             .WithParameter("@grainType", StateName.Organization)
                             .WithParameter("@partitionKey", StateName.Organization)
 
-                    let iterator = DefaultRetryPolicy.Execute(fun () -> cosmosContainer.GetItemQueryIterator<OrganizationIdRecord>(queryDefinition))
+                    use iterator = DefaultRetryPolicy.Execute(fun () -> cosmosContainer.GetItemQueryIterator<OrganizationIdRecord>(queryDefinition))
 
-                    if iterator.HasMoreResults then
-                        let! currentResultSet = iterator.ReadNextAsync()
+                    let! row = firstStoredRow iterator
 
-                        let organizationId =
-                            currentResultSet
-                                .FirstOrDefault(
-                                    { organizationId = String.Empty }
-                                )
-                                .organizationId
+                    match row with
+                    | None -> return None
+                    | Some value ->
+                        let organizationId = value.organizationId
 
                         if String.IsNullOrEmpty(organizationId) then
                             // We didn't find the OrganizationId. The miss isn't cached; see resolveOrganizationId.
@@ -1260,8 +1279,6 @@ module Services =
 
                             do! organizationNameActorProxy.SetOrganizationId organizationGuid correlationId
                             return Some organizationId
-                    else
-                        return None
                 | MongoDB -> return None
         }
 
@@ -1400,7 +1417,7 @@ module Services =
                                 WHERE STRINGEQUALS(c.State[0].Event.created.repositoryName, @repositoryName, true)
                                     AND STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
                                     AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
-                                    AND c.GrainType = @grainType
+                                    AND c.PartitionKey2 = @grainType
                                """
                         )
                             .WithParameter("@repositoryName", repositoryName)
@@ -1571,7 +1588,7 @@ module Services =
                                     WHERE STRINGEQUALS(c.State[0].Event.created.branchName, @branchName, true)
                                         AND STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
                                         AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
-                                        AND c.GrainType = @grainType
+                                        AND c.PartitionKey2 = @grainType
                                         AND c.PartitionKey = @partitionKey
                                     """
                                 )
@@ -1581,18 +1598,15 @@ module Services =
                                     .WithParameter("@grainType", StateName.Branch)
                                     .WithParameter("@partitionKey", repositoryId)
 
-                            let iterator = DefaultRetryPolicy.Execute(fun () -> cosmosContainer.GetItemQueryIterator<BranchIdRecord>(queryDefinition))
+                            use iterator = DefaultRetryPolicy.Execute(fun () -> cosmosContainer.GetItemQueryIterator<BranchIdRecord>(queryDefinition))
                             //logToConsole $"QueryDefinition in resolveBranchId:{Environment.NewLine}{printQueryDefinition queryDefinition}"
 
-                            if iterator.HasMoreResults then
-                                let! currentResultSet = iterator.ReadNextAsync()
+                            let! row = firstStoredRow iterator
 
-                                let branchId =
-                                    currentResultSet
-                                        .FirstOrDefault(
-                                            { branchId = String.Empty }
-                                        )
-                                        .branchId
+                            match row with
+                            | None -> return None
+                            | Some value ->
+                                let branchId = value.branchId
 
                                 if String.IsNullOrEmpty(branchId) then
                                     // We didn't find the BranchId.
@@ -1609,8 +1623,6 @@ module Services =
                                     do! branchNameActorProxy.SetBranchId branchGuid correlationId
                                     //logToConsole $"BranchName actor was not active. BranchName: {branchName}; BranchId: {branchGuid}."
                                     return Some branchGuid
-                            else
-                                return None
                         | MongoDB -> return None
         }
 
@@ -1655,7 +1667,7 @@ module Services =
                                 SELECT TOP @maxCount c.State
                                 FROM c
                                 WHERE STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
-                                    AND c.GrainType = @grainType
+                                    AND c.PartitionKey2 = @grainType
                                     AND c.PartitionKey = @partitionKey
                                     {includeDeletedEntitiesClause includeDeleted}
                                 """
@@ -1730,7 +1742,7 @@ module Services =
                             WHERE (STRINGEQUALS(c.State[0].Event.created.organizationName, @organizationName, true)
                                 OR STRINGEQUALS(c.State[0].Event.setName.organizationName, @organizationName, true))
                                 AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             """
                         )
@@ -1821,7 +1833,7 @@ module Services =
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
                                 AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                             """
                         )
                             .WithParameter("@organizationId", organizationId)
@@ -1878,7 +1890,7 @@ module Services =
                                 WHERE STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
                                     AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
                                     {includeDeletedEntitiesClause includeDeleted}
-                                    AND c.GrainType = @grainType
+                                    AND c.PartitionKey2 = @grainType
                                 """
                             )
                                 .WithParameter("@ownerId", ownerId)
@@ -2137,11 +2149,11 @@ module Services =
     let internal readDirectoryVersionSizeFromContainer (container: Container) validateManifest (scope: UsageScope) correlationId cancellationToken =
         task {
             let query =
-                QueryDefinition("SELECT c.State FROM c WHERE c.GrainType = @grainType AND c.PartitionKey = @partitionKey")
+                QueryDefinition("SELECT c.State FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey")
                     .WithParameter("@grainType", Grace.Actors.Constants.StateName.DirectoryVersion)
                     .WithParameter("@partitionKey", string scope.RepositoryId)
 
-            let options = QueryRequestOptions(PartitionKey = PartitionKey(string scope.RepositoryId), MaxItemCount = 256)
+            let options = QueryRequestOptions(MaxItemCount = 256)
             use iterator = container.GetItemQueryIterator<JsonElement>(query, requestOptions = options)
 
             return!
@@ -2358,11 +2370,11 @@ module Services =
     let internal readTextContentSizeFromContainer (container: Container) (scope: UsageScope) cancellationToken =
         task {
             let query =
-                QueryDefinition("SELECT c.State FROM c WHERE c.GrainType = @grainType AND c.PartitionKey = @partitionKey")
+                QueryDefinition("SELECT c.State FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey")
                     .WithParameter("@grainType", Grace.Actors.Constants.StateName.WorkItem)
                     .WithParameter("@partitionKey", string scope.RepositoryId)
 
-            let options = QueryRequestOptions(PartitionKey = PartitionKey(string scope.RepositoryId), MaxItemCount = 256)
+            let options = QueryRequestOptions(MaxItemCount = 256)
             use iterator = container.GetItemQueryIterator<JsonElement>(query, requestOptions = options)
 
             return!
@@ -2552,11 +2564,11 @@ module Services =
     let internal readArtifactSizeFromContainer (container: Container) (scope: UsageScope) cancellationToken =
         task {
             let query =
-                QueryDefinition("SELECT c.State FROM c WHERE c.GrainType = @grainType AND c.PartitionKey = @partitionKey")
+                QueryDefinition("SELECT c.State FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey")
                     .WithParameter("@grainType", Grace.Actors.Constants.StateName.Artifact)
                     .WithParameter("@partitionKey", string scope.RepositoryId)
 
-            let options = QueryRequestOptions(PartitionKey = PartitionKey(string scope.RepositoryId), MaxItemCount = 256)
+            let options = QueryRequestOptions(MaxItemCount = 256)
             use iterator = container.GetItemQueryIterator<JsonElement>(query, requestOptions = options)
 
             return!
@@ -2612,7 +2624,7 @@ module Services =
                                     STRINGEQUALS(c.State[0].Event.created.RelativePath, @rootRelativePath, true)
                                     OR STRINGEQUALS(c.State[0].Event.created.RelativePath, @slashRootRelativePath, true)
                                 )
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Event.created.CreatedAt DESC
                             """
@@ -2925,7 +2937,7 @@ module Services =
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                 AND STARTSWITH(c.State[0].Event.created.Sha256Hash, @sha256Hash, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Metadata.Timestamp DESC
                             """
@@ -2943,7 +2955,7 @@ module Services =
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                 AND STARTSWITH(c.State[0].Event.created.Sha256Hash, @sha256Hash, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                                 AND STARTSWITH(c.State[0].Metadata.Timestamp, @boundarySecond, false)
                             """
@@ -3018,7 +3030,7 @@ module Services =
                             SELECT TOP @maxCount c.State
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Metadata.Timestamp DESC
                             """
@@ -3034,7 +3046,7 @@ module Services =
                             SELECT c.State
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                                 AND STARTSWITH(c.State[0].Metadata.Timestamp, @boundarySecond, false)
                             """
@@ -3074,10 +3086,8 @@ module Services =
         /// Stores the Orleans grain partition key used to colocate persisted actor state.
         member val PartitionKey = String.Empty with get, set
 
-    /// Wraps partition key identifier records exchanged by actor queries or projections.
-    type PartitionKeyIdentifier() =
-        /// Stores the Orleans grain partition key used to colocate persisted actor state.
-        member val PartitionKey = String.Empty with get, set
+        member val PartitionKey2 = String.Empty with get, set
+        member val PartitionKey3 = String.Empty with get, set
 
     /// Deletes all documents from CosmosDb.
     ///
@@ -3099,7 +3109,7 @@ module Services =
                 logToConsole
                     $"cosmosContainer.Id: {cosmosContainer.Id}; cosmosContainer.Database.Id: {cosmosContainer.Database.Id}; cosmosContainer.Database.Client.Endpoint: {cosmosContainer.Database.Client.Endpoint}."
 
-                let iterator = cosmosContainer.GetItemQueryIterator<PartitionKeyIdentifier>(queryDefinition, requestOptions = deleteQueryRequestOptions)
+                let iterator = cosmosContainer.GetItemQueryIterator<DocumentIdentifier>(queryDefinition, requestOptions = deleteQueryRequestOptions)
 
                 while iterator.HasMoreResults do
                     let batchStartTime = getCurrentInstant ()
@@ -3115,20 +3125,29 @@ module Services =
                                 ValueTask(
                                     task {
                                         use! deleteResponse =
-                                            cosmosContainer.DeleteAllItemsByPartitionKeyStreamAsync(PartitionKey(document.PartitionKey), itemRequestOptions)
+                                            cosmosContainer.DeleteItemStreamAsync(
+                                                document.id,
+                                                PartitionKeyBuilder()
+                                                    .Add(document.PartitionKey)
+                                                    .Add(document.PartitionKey2)
+                                                    .Add(document.PartitionKey3)
+                                                    .Build(),
+                                                itemRequestOptions,
+                                                ct
+                                            )
 
                                         if deleteResponse.IsSuccessStatusCode then
                                             log.LogInformation(
-                                                "Succeeded to delete PartitionKey {PartitionKey}. StatusCode: {statusCode}.",
-                                                document.PartitionKey,
+                                                "Succeeded to delete document {DocumentId}. StatusCode: {statusCode}.",
+                                                document.id,
                                                 deleteResponse.StatusCode
                                             )
                                         else
-                                            failed.Add(document.PartitionKey)
+                                            lock failed (fun () -> failed.Add(document.id))
 
                                             log.LogError(
-                                                "Failed to delete PartitionKey {PartitionKey}. StatusCode: {statusCode}; Error: {ErrorMessage}.",
-                                                document.PartitionKey,
+                                                "Failed to delete document {DocumentId}. StatusCode: {statusCode}; Error: {ErrorMessage}.",
+                                                document.id,
                                                 deleteResponse.StatusCode,
                                                 deleteResponse.ErrorMessage
                                             )
@@ -3162,7 +3181,7 @@ module Services =
     let deleteAllFromCosmosDb () =
         task {
 #if DEBUG
-            let queryDefinition = QueryDefinition("""SELECT DISTINCT c.PartitionKey FROM c ORDER BY c.PartitionKey""")
+            let queryDefinition = QueryDefinition("""SELECT c.id, c.PartitionKey, c.PartitionKey2, c.PartitionKey3 FROM c""")
             return! deleteAllFromCosmosDBThatMatch queryDefinition
 #else
             return List<string>([ "Not implemented" ])
@@ -3175,7 +3194,12 @@ module Services =
     let deleteAllRemindersFromCosmosDb () =
         task {
 #if DEBUG
-            let queryDefinition = QueryDefinition("""SELECT c.id, c.PartitionKey FROM c WHERE c.GrainType = "Rmd" ORDER BY c.PartitionKey""")
+            let queryDefinition =
+                QueryDefinition(
+                    """SELECT c.id, c.PartitionKey, c.PartitionKey2, c.PartitionKey3 FROM c WHERE c.PartitionKey = @type AND c.PartitionKey2 = @type"""
+                )
+                    .WithParameter("@type", StateName.Reminder)
+
             return! deleteAllFromCosmosDBThatMatch queryDefinition
 #else
             return List<string>([ "Not implemented" ])
@@ -3214,7 +3238,7 @@ module Services =
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                 AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Metadata.Timestamp DESC
                             """
@@ -3232,7 +3256,7 @@ module Services =
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                 AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                                 AND STARTSWITH(c.State[0].Metadata.Timestamp, @boundarySecond, false)
                             """
@@ -3303,7 +3327,7 @@ module Services =
                             SELECT c.State
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Metadata.Timestamp DESC
                             """
@@ -3362,7 +3386,7 @@ module Services =
                                                     FROM c
                                                     WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                                         AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true)
-                                                        AND c.GrainType = @grainType
+                                                        AND c.PartitionKey2 = @grainType
                                                         AND c.PartitionKey = @partitionKey
                                                     ORDER BY c.State[0].Metadata.Timestamp DESC
                                                     """
@@ -3459,7 +3483,7 @@ module Services =
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                 AND ({typeFilter})
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Metadata.Timestamp DESC
                             """
@@ -3525,7 +3549,7 @@ module Services =
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                 AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Metadata.Timestamp DESC
                             """
@@ -3583,7 +3607,7 @@ module Services =
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                 AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Metadata.Timestamp DESC
                             """
@@ -3650,7 +3674,7 @@ module Services =
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                 AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Metadata.Timestamp DESC
                             """
@@ -3660,7 +3684,7 @@ module Services =
                             .WithParameter("@grainType", StateName.Reference)
                             .WithParameter("@partitionKey", repositoryId)
 
-                    let requestOptions = QueryRequestOptions(PartitionKey = PartitionKey(string repositoryId), MaxItemCount = promotionPageSize)
+                    let requestOptions = QueryRequestOptions(MaxItemCount = promotionPageSize)
 #if DEBUG
                     requestOptions.PopulateIndexMetrics <- true
 #endif
@@ -3702,7 +3726,7 @@ module Services =
     /// Gets the latest rebase from a branch.
     let getLatestRebase = getLatestReferenceByType ReferenceType.Rebase
 
-    /// Runs one single-partition Reference query and projects every matching Reference's stored events with `project`,
+    /// Runs one Repository-scoped Reference query and projects every matching Reference's stored events with `project`,
     /// deleted References included, so the caller decides what a deletion means.
     let private queryReferences
         (project: ReferenceEvent array -> Task<'T>)
@@ -3757,7 +3781,7 @@ module Services =
             return references.ToArray()
         }
 
-    /// Runs one single-partition Reference query and projects every matching Reference, deleted ones included, so the
+    /// Runs one Repository-scoped Reference query and projects every matching Reference, deleted ones included, so the
     /// caller decides what a deletion means.
     let private queryReferenceDtos (queryDefinition: QueryDefinition) (timingName: string) (correlationId: CorrelationId) =
         queryReferences projectReferenceEvents queryDefinition timingName correlationId
@@ -3803,7 +3827,7 @@ module Services =
                 WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                     AND ({typeFilter})
                     AND c.State[0].Metadata.Timestamp >= @createdAtOrAfter
-                    AND c.GrainType = @grainType
+                    AND c.PartitionKey2 = @grainType
                     AND c.PartitionKey = @partitionKey
                 """
             )
@@ -3836,7 +3860,7 @@ module Services =
                 FROM c
                 WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                     AND STRINGEQUALS(c.State[0].Event.created.DirectoryId, @directoryVersionId, true)
-                    AND c.GrainType = @grainType
+                    AND c.PartitionKey2 = @grainType
                     AND c.PartitionKey = @partitionKey
                 """
             )
@@ -3884,7 +3908,7 @@ module Services =
                             AND STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
                             AND LENGTH(c.State[0].Event.created.branchName) > 0
                             {includeDeletedEntitiesClause false}
-                            AND c.GrainType = @grainType
+                            AND c.PartitionKey2 = @grainType
                             AND c.PartitionKey = @partitionKey
                         """
                     )
@@ -3930,7 +3954,7 @@ module Services =
                                     AND STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
                                     AND LENGTH(c.State[0].Event.created.branchName) > 0
                                     {includeDeletedEntitiesClause includeDeleted}
-                                    AND c.GrainType = @grainType
+                                    AND c.PartitionKey2 = @grainType
                                     AND c.PartitionKey = @partitionKey
                                 """
                             )
@@ -4006,7 +4030,7 @@ module Services =
                             SELECT TOP @maxCount c.State
                             FROM c
                             WHERE STARTSWITH(c.State[0].Event.created.{hashFieldName}, @hashPrefix, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Event.created.CreatedAt DESC
                             """
@@ -4118,7 +4142,7 @@ module Services =
                             FROM c
                             WHERE STARTSWITH(c.State[0].Event.created.{nameof DirectoryVersion.Default.Blake3Hash}, @blake3Hash, true)
                                 AND STARTSWITH(c.State[0].Event.created.{nameof DirectoryVersion.Default.Sha256Hash}, @sha256Hash, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Event.created.CreatedAt DESC
                             """
@@ -4227,7 +4251,7 @@ module Services =
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.RelativePath, @relativePath, true)
                                 AND c.State[0].Event.created.HashesValidated = true
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Event.created.CreatedAt DESC
                             """
@@ -4303,7 +4327,7 @@ module Services =
                                     STRINGEQUALS(c.State[0].Event.created.RelativePath, @rootRelativePath, true)
                                     OR STRINGEQUALS(c.State[0].Event.created.RelativePath, @slashRootRelativePath, true)
                                 )
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Event.created.CreatedAt DESC
                             """
@@ -4429,7 +4453,7 @@ module Services =
                                     STRINGEQUALS(c.State[0].Event.created.RelativePath, @rootRelativePath, true)
                                     OR STRINGEQUALS(c.State[0].Event.created.RelativePath, @slashRootRelativePath, true)
                                 )
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Event.created.CreatedAt DESC
                             """
@@ -4548,7 +4572,7 @@ module Services =
             | _ -> return resolution
         }
 
-    /// Opens the one Reference query `preferUniqueLiveReferenceTarget` runs: References in the Repository's partition that
+    /// Opens the one Reference query `preferUniqueLiveReferenceTarget` runs: References under the Repository prefix that
     /// point to one of the candidates, or that carry the candidates' full hash pair.
     let private openLiveReferenceTargetQuery (repositoryId: RepositoryId) correlationId (candidates: DirectoryVersion array) =
         match actorStateStorageProvider with
@@ -4560,7 +4584,7 @@ module Services =
                     """
                     SELECT c.State
                     FROM c
-                    WHERE c.GrainType = @grainType
+                    WHERE c.PartitionKey2 = @grainType
                         AND c.PartitionKey = @partitionKey
                         AND (
                             (STRINGEQUALS(c.State[0].Event.created.Sha256Hash, @sha256Hash, true)
@@ -4658,7 +4682,7 @@ module Services =
                             SELECT c.State
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.DirectoryVersionId, @directoryVersionId, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             """
                         )
@@ -4710,7 +4734,7 @@ module Services =
                         queryText.Append(
                             @"SELECT TOP @maxCount c.State
                               FROM c
-                              WHERE c.GrainType = @grainType
+                              WHERE c.PartitionKey2 = @grainType
                                   AND c.PartitionKey = @partitionKey
                                   AND c.State[0].Event.created.ReferenceId IN ("
                         )
@@ -4806,7 +4830,7 @@ module Services =
                             SELECT TOP @maxCount c.State[0].Event.created.branchId
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.branchId, @branchId, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                                 {includeDeletedEntitiesClause includeDeleted}
                             """
@@ -4858,7 +4882,7 @@ module Services =
                             SELECT TOP @maxCount c.State[0].Event.created.branchId
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.parentBranchId, @parentBranchId, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                                 {includeDeletedEntitiesClause includeDeleted}
                             """
@@ -4903,154 +4927,190 @@ module Services =
                     .ToArray()
         }
 
-    /// Gets validation sets for a repository.
-    let getValidationSets (repositoryId: RepositoryId) (maxCount: int) includeDeleted correlationId =
+    /// The Orleans document id includes a prefix. The third key contains the grain GUID.
+    let private grainGuid (value: ActorIdValue) =
+        match Guid.TryParse value.id with
+        | true, id when id <> Guid.Empty -> Some id
+        | _ -> None
+
+    /// Deletion and updates are folded by the actor, so no SQL TOP can precede that fold.
+    let internal validationSetQuery (repositoryId: RepositoryId) =
+        QueryDefinition("SELECT c.PartitionKey3 AS id FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey")
+            .WithParameter("@grainType", StateName.ValidationSet)
+            .WithParameter("@partitionKey", repositoryId)
+
+    /// Recorded is a single-case union serialized directly as the immutable result.
+    let internal validationResultQuery (repositoryId: RepositoryId) (promotionSetId: PromotionSetId) (attempt: int) =
+        QueryDefinition(
+            """
+            SELECT c.PartitionKey3 AS id FROM c
+            WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey
+                AND c.State[0].Event.PromotionSetId = @promotionSetId
+                AND c.State[0].Event.StepsComputationAttempt = @attempt
+            """
+        )
+            .WithParameter("@grainType", StateName.ValidationResult)
+            .WithParameter("@partitionKey", repositoryId)
+            .WithParameter("@promotionSetId", promotionSetId)
+            .WithParameter("@attempt", attempt)
+
+    /// Return accumulated validation state only after every continuation succeeds.
+    let internal foldValidationPages hasMore (read: unit -> Task<'Row list>) fold initial =
         task {
-            let validationSets = ConcurrentBag<ValidationSetDto>()
-            let validationSetIds = List<ValidationSetId>()
+            let mutable state = initial
 
-            match actorStateStorageProvider with
-            | Unknown -> ()
-            | AzureCosmosDb ->
-                try
-                    let queryDefinition =
-                        QueryDefinition(
-                            """
-                            SELECT TOP @maxCount c.id
-                            FROM c
-                            WHERE c.GrainType = @grainType
-                                AND c.PartitionKey = @partitionKey
-                            """
-                        )
-                            .WithParameter("@maxCount", maxCount)
-                            .WithParameter("@grainType", StateName.ValidationSet)
-                            .WithParameter("@partitionKey", repositoryId)
+            while hasMore () do
+                let! rows = read ()
+                state <- fold state rows
 
-                    let iterator = cosmosContainer.GetItemQueryIterator<ActorIdValue>(queryDefinition, requestOptions = queryRequestOptions)
+            return state
+        }
 
-                    while iterator.HasMoreResults do
-                        let! results = iterator.ReadNextAsync()
+    /// Check the projected key and the fields used by both set consumers before filtering.
+    let internal matchesValidationSet repositoryId id (dto: ValidationSetDto) =
+        dto.ValidationSetId = id
+        && dto.RepositoryId = repositoryId
+        && dto.TargetBranchId <> Guid.Empty
+        && not (isNull (box dto.Rules))
+        && not (isNull (box dto.Validations))
 
-                        results.Resource
-                        |> Seq.iter (fun value ->
-                            let mutable parsed = Guid.Empty
+    /// The immutable result must agree with the scope selected by the query.
+    let internal matchesValidationResult repositoryId promotionSetId attempt id (dto: ValidationResultDto) =
+        dto.ValidationResultId = id
+        && dto.RepositoryId = repositoryId
+        && dto.PromotionSetId = Some promotionSetId
+        && dto.StepsComputationAttempt = Some attempt
+        && not (String.IsNullOrEmpty dto.ValidationName)
+        && not (String.IsNullOrEmpty dto.ValidationVersion)
+        && not (isNull (box dto.Output))
+        && not (isNull (box dto.Output.Status))
 
-                            if String.IsNullOrWhiteSpace value.id |> not
-                               && Guid.TryParse(value.id, &parsed)
-                               && parsed <> Guid.Empty then
-                                validationSetIds.Add(parsed))
-                with
-                | ex ->
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Error in getValidationSets. CorrelationId: {correlationId}; RepositoryId: {repositoryId}.",
-                        getCurrentInstantExtended (),
-                        correlationId,
-                        repositoryId
-                    )
-            | MongoDB -> ()
+    /// Resolve one bounded page and reject missing or mismatched actor state.
+    let internal loadValidationPage matches (load: Guid -> Task<'T option>) (page: seq<ActorIdValue>) =
+        task {
+            let rows = ConcurrentBag<'T>()
 
             do!
                 Parallel.ForEachAsync(
-                    validationSetIds,
-                    (fun validationSetId ct ->
+                    page,
+                    fun value _ ->
                         ValueTask(
                             task {
-                                let actorProxy = ValidationSet.CreateActorProxy validationSetId repositoryId correlationId
-                                let! validationSet = actorProxy.Get correlationId
+                                let id =
+                                    grainGuid value
+                                    |> Option.defaultWith (fun () -> invalidOp "Invalid validation grain id.")
 
-                                match validationSet with
-                                | Some dto when includeDeleted || dto.DeletedAt.IsNone -> validationSets.Add(dto)
-                                | _ -> ()
+                                let! row = load id
+
+                                match row with
+                                | Some dto when not (isNull (box dto)) && matches id dto -> rows.Add dto
+                                | Some _ -> invalidOp $"Invalid validation state for {id}."
+                                | None -> invalidOp $"Missing validation state for {id}."
                             }
-                        ))
-                )
-
-            return
-                validationSets
-                |> Seq.sortByDescending (fun dto -> dto.CreatedAt)
-                |> Seq.toList
-        }
-
-    /// Gets validation results for a PromotionSet and computation attempt.
-    let getValidationResultsForPromotionSetAttempt
-        (repositoryId: RepositoryId)
-        (promotionSetId: PromotionSetId)
-        (stepsComputationAttempt: int)
-        (maxCount: int)
-        correlationId
-        =
-        task {
-            let validationResults = ConcurrentBag<ValidationResultDto>()
-            let validationResultIds = List<ValidationResultId>()
-
-            match actorStateStorageProvider with
-            | Unknown -> ()
-            | AzureCosmosDb ->
-                try
-                    let queryDefinition =
-                        QueryDefinition(
-                            """
-                            SELECT TOP @maxCount c.id
-                            FROM c
-                            WHERE c.GrainType = @grainType
-                                AND c.PartitionKey = @partitionKey
-                            """
                         )
-                            .WithParameter("@maxCount", maxCount)
-                            .WithParameter("@grainType", StateName.ValidationResult)
-                            .WithParameter("@partitionKey", repositoryId)
-
-                    let iterator = cosmosContainer.GetItemQueryIterator<ActorIdValue>(queryDefinition, requestOptions = queryRequestOptions)
-
-                    while iterator.HasMoreResults do
-                        let! results = iterator.ReadNextAsync()
-
-                        results.Resource
-                        |> Seq.iter (fun value ->
-                            let mutable parsed = Guid.Empty
-
-                            if String.IsNullOrWhiteSpace value.id |> not
-                               && Guid.TryParse(value.id, &parsed)
-                               && parsed <> Guid.Empty then
-                                validationResultIds.Add(parsed))
-                with
-                | ex ->
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Error in getValidationResultsForPromotionSetAttempt. CorrelationId: {correlationId}; RepositoryId: {repositoryId}; PromotionSetId: {promotionSetId}.",
-                        getCurrentInstantExtended (),
-                        correlationId,
-                        repositoryId,
-                        promotionSetId
-                    )
-            | MongoDB -> ()
-
-            do!
-                Parallel.ForEachAsync(
-                    validationResultIds,
-                    (fun validationResultId ct ->
-                        ValueTask(
-                            task {
-                                let actorProxy = ValidationResult.CreateActorProxy validationResultId repositoryId correlationId
-                                let! validationResult = actorProxy.Get correlationId
-
-                                match validationResult with
-                                | Some dto when
-                                    dto.PromotionSetId = Some promotionSetId
-                                    && dto.StepsComputationAttempt = Some stepsComputationAttempt
-                                    ->
-                                    validationResults.Add(dto)
-                                | _ -> ()
-                            }
-                        ))
                 )
 
-            return
-                validationResults
-                |> Seq.sortByDescending (fun dto -> dto.CreatedAt)
-                |> Seq.toList
+            return List.ofSeq rows
         }
+
+    /// A projected id must resolve before its page can contribute to a complete read.
+    let private readValidations (query: QueryDefinition) matches (load: Guid -> Task<'T option>) fold initial =
+        task {
+            if actorStateStorageProvider <> AzureCosmosDb then
+                invalidOp "Validation storage is unavailable."
+
+            use iterator = cosmosContainer.GetItemQueryIterator<ActorIdValue>(query, requestOptions = QueryRequestOptions(MaxItemCount = 100))
+
+            /// Resolve one bounded page, propagating both query and actor failures.
+            let read () =
+                task {
+                    let! page = iterator.ReadNextAsync()
+                    return! loadValidationPage matches load page.Resource
+                }
+
+            return! foldValidationPages (fun () -> iterator.HasMoreResults) read fold initial
+        }
+
+    /// Retain only matching live sets until successful exhaustion permits notification dispatch.
+    let internal collectValidationSets eligible previous (rows: ValidationSetDto list) =
+        (rows
+         |> List.filter (fun dto -> dto.DeletedAt.IsNone && eligible dto))
+        @ previous
+
+    /// Keep one representative per required name and version, preserving newest-first precedence.
+    let internal collectRequirements branch previous (rows: ValidationSetDto list) =
+        let current =
+            rows
+            |> List.filter (fun dto ->
+                dto.DeletedAt.IsNone
+                && dto.TargetBranchId = branch)
+            |> List.collect (fun dto ->
+                dto.Validations
+                |> List.filter (fun v -> v.RequiredForApply)
+                |> List.map (fun v -> dto.CreatedAt, dto.ValidationSetId, v))
+
+        (current @ previous)
+        |> List.sortWith (fun (a, idA, _) (b, idB, _) ->
+            let time = compare b a
+            if time <> 0 then time else compare idA idB)
+        |> List.distinctBy (fun (_, _, v) -> $"{v.Name.Trim().ToLowerInvariant()}::{v.Version.Trim().ToLowerInvariant()}")
+
+    /// Share one Repository scan between the two caller-specific folds.
+    let private foldValidationSets (repositoryId: RepositoryId) fold correlationId =
+        /// Read the current state, including any deletion.
+        let load id =
+            (ValidationSet.CreateActorProxy id repositoryId correlationId)
+                .Get correlationId
+
+        readValidations (validationSetQuery repositoryId) (matchesValidationSet repositoryId) load fold []
+
+    /// Order matching notifications independently of page or actor completion order.
+    let internal orderValidationSets (rows: ValidationSetDto list) =
+        rows
+        |> List.sortWith (fun a b ->
+            let time = compare b.CreatedAt a.CreatedAt
+            if time <> 0 then time else compare a.ValidationSetId b.ValidationSetId)
+
+    /// Resolve all matching notifications before dispatch begins.
+    let getValidationSets repositoryId eligible correlationId =
+        task {
+            let! matches = foldValidationSets repositoryId (collectValidationSets eligible) correlationId
+            return orderValidationSets matches
+        }
+
+    /// Resolve only the distinct requirements for this Branch.
+    let internal getRequiredValidations repositoryId branch correlationId =
+        task {
+            let! requirements = foldValidationSets repositoryId (collectRequirements branch) correlationId
+            return requirements |> List.map (fun (_, _, v) -> v)
+        }
+
+    /// A matching pass on any page discharges the requirement for the rest of this read.
+    let internal remainingValidations promotionSetId attempt (pending: Validation list) (rows: ValidationResultDto list) =
+        pending
+        |> List.filter (fun validation ->
+            rows
+            |> List.exists (fun result ->
+                result.PromotionSetId = Some promotionSetId
+                && result.StepsComputationAttempt = Some attempt
+                && result.Output.Status = ValidationStatus.Pass
+                && String.Equals(result.ValidationName, validation.Name, StringComparison.OrdinalIgnoreCase)
+                && String.Equals(result.ValidationVersion, validation.Version, StringComparison.OrdinalIgnoreCase))
+            |> not)
+
+    /// Keep only outstanding requirements, independent of the number or order of results.
+    let getMissingValidations repositoryId promotionSetId attempt required correlationId =
+        /// Load the immutable result for the projected grain.
+        let load id =
+            (ValidationResult.CreateActorProxy id repositoryId correlationId)
+                .Get correlationId
+
+        readValidations
+            (validationResultQuery repositoryId promotionSetId attempt)
+            (matchesValidationResult repositoryId promotionSetId attempt)
+            load
+            (remainingValidations promotionSetId attempt)
+            required
 
     /// Returns work item id by number data from Services storage or actor state.
     let getWorkItemIdByNumber (repositoryId: RepositoryId) (workItemNumber: WorkItemNumber) (correlationId: CorrelationId) =
@@ -5062,9 +5122,9 @@ module Services =
                     let queryDefinition =
                         QueryDefinition(
                             """
-                            SELECT TOP 1 c.id
+                            SELECT TOP 1 c.PartitionKey3 AS id
                             FROM c
-                            WHERE c.GrainType = @grainType
+                            WHERE c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                                 AND c.State[0].Event.created.workItemNumber = @workItemNumber
                             """
@@ -5073,31 +5133,9 @@ module Services =
                             .WithParameter("@partitionKey", $"{repositoryId}")
                             .WithParameter("@workItemNumber", workItemNumber)
 
-                    let iterator = cosmosContainer.GetItemQueryIterator<ActorIdValue>(queryDefinition, requestOptions = queryRequestOptions)
-
-                    if iterator.HasMoreResults then
-                        let! results = iterator.ReadNextAsync()
-
-                        let actorId =
-                            results.Resource
-                            |> Seq.tryHead
-                            |> Option.map (fun value -> value.id)
-                            |> Option.defaultValue String.Empty
-
-                        if String.IsNullOrWhiteSpace(actorId) then
-                            return None
-                        else
-                            let mutable workItemId = Guid.Empty
-
-                            if
-                                Guid.TryParse(actorId, &workItemId)
-                                && workItemId <> Guid.Empty
-                            then
-                                return Some workItemId
-                            else
-                                return None
-                    else
-                        return None
+                    use iterator = cosmosContainer.GetItemQueryIterator<ActorIdValue>(queryDefinition, requestOptions = queryRequestOptions)
+                    let! row = firstStoredRow iterator
+                    return Option.bind grainGuid row
                 with
                 | ex ->
                     log.LogError(
@@ -5144,7 +5182,7 @@ module Services =
                             WHERE STRINGEQUALS(c.State.Reminder.OwnerId, @ownerId, true)
                                 AND STRINGEQUALS(c.State.Reminder.OrganizationId, @organizationId, true)
                                 AND STRINGEQUALS(c.State.Reminder.RepositoryId, @repositoryId, true)
-                                AND c.GrainType = @grainType
+                                AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             """
                         )

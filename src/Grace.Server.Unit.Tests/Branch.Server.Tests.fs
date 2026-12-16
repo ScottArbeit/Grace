@@ -4557,7 +4557,7 @@ type FreshRepositoryDefaultConnectTests() =
 
     /// The explicit Promotion selector through the real route, over stored rows: the initial Promotion, then 500 steps of
     /// a PromotionSet that failed before writing a terminal. The route opens one Promotion query, newest first, in
-    /// 100-row pages from the repository's partition, with no TOP; it reads all six pages to reach the initial Promotion
+    /// 100-row pages from the Repository and Reference prefix, with no TOP; it reads all six pages to reach the initial Promotion
     /// and offers it, without reading the Branch.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ExplicitPromotionRoutePagesOneBoundedPartitionQuery() =
@@ -4603,11 +4603,13 @@ type FreshRepositoryDefaultConnectTests() =
 
             Assert.That(container.Received[0].QueryText, Does.Not.Match(@"\bTOP\b"), "The paged Promotion query never caps its rows.")
 
-            Assert.That(
-                container.ReceivedOptions[0].PartitionKey,
-                Is.EqualTo(Nullable(Microsoft.Azure.Cosmos.PartitionKey(string repositoryId))),
-                "The paged Promotion query reads one partition."
-            )
+            let parameters =
+                container.Received[ 0 ].GetQueryParameters()
+                |> Seq.map (fun struct (name, value) -> name, string value)
+                |> Map.ofSeq
+
+            Assert.That(parameters["@partitionKey"], Is.EqualTo(string repositoryId))
+            Assert.That(parameters["@grainType"], Is.EqualTo(Grace.Actors.Constants.StateName.Reference))
         }
 
     /// A reactivated main branch whose Promotion query found nothing folds to a projection Branch.Get refuses to return.

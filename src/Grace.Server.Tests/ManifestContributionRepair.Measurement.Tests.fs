@@ -114,7 +114,16 @@ module private RepairRuntime =
 
             use client = AspireTestHost.createCosmosClient state
             let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
-            let! response = container.DeleteItemAsync<JsonElement>(key.ItemId, PartitionKey key.PartitionKey)
+
+            let! response =
+                container.DeleteItemAsync<JsonElement>(
+                    key.ItemId,
+                    PartitionKeyBuilder()
+                        .Add(key.PartitionKey)
+                        .Add("ExactRelationship")
+                        .Add(key.ItemId)
+                        .Build()
+                )
 
             if response.StatusCode <> HttpStatusCode.NoContent then
                 invalidOp $"Reference-root deletion returned {response.StatusCode}."
