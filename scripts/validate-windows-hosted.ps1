@@ -144,8 +144,14 @@ try {
             --logger "trx;LogFileName=$trxName" --results-directory $resultsDirectory | Out-Host
         $testExit = $LASTEXITCODE
     } finally {
-        # A null original removes the variable, so a value that was absent stays absent.
-        foreach ($name in $tempVariables) { [Environment]::SetEnvironmentVariable($name, $originalTemp[$name]) }
+        # Remove a variable that was absent: PowerShell passes $null to a .NET string as "", which would set it empty.
+        foreach ($name in $tempVariables) {
+            if ($null -eq $originalTemp[$name]) {
+                Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $originalTemp[$name])
+            }
+        }
     }
 
     if (-not (Test-Path -LiteralPath $trxPath)) {
