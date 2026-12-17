@@ -288,8 +288,9 @@ module Reference =
         planManifestSaveBoundaryForDirectoryVersions repositoryId referenceId [ directoryVersion ] correlationId
 
     /// Completes Reference physical deletion in order: remove its `ReferenceRoot` edge, run `afterRootRemoval` (which
-    /// hands a logically deleted Reference's root to reclaim), then clear its state. Because the clear is last, a retry
-    /// after a crash anywhere before it repeats the hand-off. The DirectoryVersion's own reclaim releases manifests.
+    /// hands a logically deleted Reference's root, or an expired Save's or Checkpoint's, to reclaim), then clear its
+    /// state. Because the clear is last, a retry after a crash anywhere before it repeats the hand-off. The
+    /// DirectoryVersion's own reclaim releases manifests.
     let internal completeReferencePhysicalDeletion (removeReferenceRoot: unit -> Task) (afterRootRemoval: unit -> Task) (clearReferenceState: unit -> Task) =
         task {
             do! removeReferenceRoot ()
@@ -687,9 +688,16 @@ module Reference =
                                     })
                                 (fun () ->
                                     task {
-                                        // A logically deleted Reference (the branch cascade) hands its root to reclaim.
-                                        // Save and Checkpoint expiry has no DeletedAt and leaves the tree.
-                                        if referenceDto.DeletedAt.IsSome then
+                                        // A logically deleted Reference (the branch cascade) and an expired Save or
+                                        // Checkpoint hand their root to reclaim. A redelivery that finds no stored
+                                        // Reference hands off nothing: the delivery that cleared it already did.
+                                        let handsRootToReclaim =
+                                            referenceDto.DeletedAt.IsSome
+                                            || (referenceDto.ReferenceId <> ReferenceId.Empty
+                                                && (referenceDto.ReferenceType = ReferenceType.Save
+                                                    || referenceDto.ReferenceType = ReferenceType.Checkpoint))
+
+                                        if handsRootToReclaim then
                                             do!
                                                 DirectoryVersion.scheduleReclaimAsync
                                                     (DirectoryVersion.rootReclaimReminderId

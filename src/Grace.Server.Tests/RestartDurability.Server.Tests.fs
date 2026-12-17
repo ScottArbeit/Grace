@@ -1045,10 +1045,34 @@ module internal PhysicalDeletionRestartScenarios =
                             let! counterBeforePass = getCounterAsync ()
                             require (counterBeforePass.Count = 1L) $"The save should leave one holder; the counter has {counterBeforePass.Count}."
 
+                            // The root's reclaim reminder, under the id the Save's expiry hands off to, due a day out so
+                            // only this test delivers it before the restart. The expiry's hand-off keeps a reminder
+                            // already stored under that id, so the scenario runs the DirectoryVersion's pass itself.
+                            let reminderId = Grace.Actors.DirectoryVersion.rootReclaimReminderId repositoryGuid referenceId root.DirectoryVersionId
+                            let correlationId = generateCorrelationId ()
+
+                            let reminder =
+                                ReminderDto.CreateWithId
+                                    reminderId
+                                    Grace.Actors.Constants.ActorName.DirectoryVersion
+                                    $"directoryversion/{root.DirectoryVersionId:N}"
+                                    (Guid.Parse ownerId)
+                                    (Guid.Parse organizationId)
+                                    repositoryGuid
+                                    ReminderTypes.PhysicalDeletion
+                                    farFuture
+                                    (ReminderState.DirectoryVersionPhysicalDeletion(
+                                        { DeleteReason = "restart-physical-deletion"; CorrelationId = correlationId }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
+                                    ))
+                                    correlationId
+
+                            let reminderActor = client.GetGrain<IReminderActor>(reminderId)
+                            do! boundedAction (reminderActor.Create reminder correlationId)
+
                             // The Save's automatic expiry, fired now, deletes the Reference and its reference-root edge, so
-                            // nothing points at the root any more. Expiry leaves the tree, so no reclaim is scheduled and the
-                            // scenario runs the DirectoryVersion's pass itself. A physical-deletion reminder under any other
-                            // id comes only from a logical delete, and the Reference keeps itself when that delete isn't stored.
+                            // nothing points at the root any more, and hands the root to reclaim. A physical-deletion
+                            // reminder under any other id comes only from a logical delete, and the Reference keeps itself
+                            // when that delete isn't stored.
                             let referenceReminderId = Grace.Actors.Reference.automaticPhysicalDeletionReminderId repositoryGuid referenceId
                             let referenceCorrelationId = generateCorrelationId ()
 
@@ -1117,29 +1141,14 @@ module internal PhysicalDeletionRestartScenarios =
                                         return Some stagedRecord
                                     }
 
-                            // The DirectoryVersion's physical-deletion reminder, as its logical delete schedules it, due a
-                            // day out so only this test delivers it before the restart.
-                            let reminderId = Guid.NewGuid()
-                            let correlationId = generateCorrelationId ()
-
-                            let reminder =
-                                ReminderDto.CreateWithId
-                                    reminderId
-                                    Grace.Actors.Constants.ActorName.DirectoryVersion
-                                    $"directoryversion/{root.DirectoryVersionId:N}"
-                                    (Guid.Parse ownerId)
-                                    (Guid.Parse organizationId)
-                                    repositoryGuid
-                                    ReminderTypes.PhysicalDeletion
-                                    farFuture
-                                    (ReminderState.DirectoryVersionPhysicalDeletion(
-                                        { DeleteReason = "restart-physical-deletion"; CorrelationId = correlationId }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
-                                    ))
-                                    correlationId
-
-                            let reminderActor = client.GetGrain<IReminderActor>(reminderId)
-                            do! boundedAction (reminderActor.Create reminder correlationId)
                             let! asCreated = bounded (reminderActor.Get correlationId)
+
+                            require
+                                (asCreated.ReminderId = reminderId
+                                 && asCreated.CorrelationId = correlationId
+                                 && asCreated.ReminderTime > getCurrentInstant ())
+                                $"The expiry's hand-off replaced the root's reclaim reminder: {serialize asCreated}."
+
                             let boundary = ReminderReplyLossBoundary(reminderActor)
 
                             let! outcome =

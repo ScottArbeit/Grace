@@ -2010,22 +2010,25 @@ type ManifestContributionAccountingServerTests() =
                     })
         }
 
-    /// #1158: Reference physical deletion hands its root to reclaim only for a logically deleted Reference, the branch
-    /// cascade. Save and Checkpoint expiry, with no `DeletedAt`, deletes only the Reference and leaves its tree. The
-    /// hand-off comes after the root edge is gone and before the Reference's state is cleared, under a stable id. A
-    /// Save's expiry that fires after its branch was deleted does nothing: the deletion's own reminder, due when the
-    /// repository's logical-delete period ends, deletes the Reference and hands off its root. That holds when the
-    /// delete's write committed but its reply was lost, and the expiry reaches the same activation before any reload,
-    /// including when that activation's next read reaches a replica that hasn't seen the delete. A deletion reminder whose
-    /// logical delete never reached storage does nothing: the Reference is retained.
+    /// #1158, #1160: Reference physical deletion hands its root to reclaim for a logically deleted Reference, the branch
+    /// cascade, and for an expired Save or Checkpoint. The hand-off comes after the root edge is gone and before the
+    /// Reference's state is cleared, under a stable id. An expiry redelivered after the state was cleared hands off
+    /// nothing more: the first delivery already did. A Save's expiry that fires after its branch was deleted does
+    /// nothing: the deletion's own reminder, due when the repository's logical-delete period ends, deletes the Reference
+    /// and hands off its root. That holds when the delete's write committed but its reply was lost, and the expiry
+    /// reaches the same activation before any reload, including when that activation's next read reaches a replica that
+    /// hasn't seen the delete. A deletion reminder whose logical delete never reached storage does nothing: the Reference
+    /// is retained.
     [<TestCase("save-expiry")>]
+    [<TestCase("checkpoint-expiry")>]
+    [<TestCase("save-expiry-redelivered-after-clear")>]
     [<TestCase("branch-cascade")>]
     [<TestCase("save-expiry-after-branch-delete")>]
     [<TestCase("save-expiry-after-a-lost-delete-reply")>]
     [<TestCase("save-expiry-after-a-lost-delete-reply-and-a-stale-read")>]
     [<TestCase("deletion-reminder-after-an-uncommitted-delete")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.ReferencePhysicalDeletionHandsItsRootToReclaimOnlyWhenLogicallyDeleted(case: string) =
+    member _.ReferencePhysicalDeletionHandsItsRootToReclaim(case: string) =
         task {
             let correlationId = $"reference-hand-off-{case}"
             let metadata = EventMetadata.New correlationId "unit-test"
@@ -2033,7 +2036,13 @@ type ManifestContributionAccountingServerTests() =
             let rootEdge =
                 ExactRelationship.ReferenceRoot { RepositoryId = repositoryId; RootDirectoryVersionId = currentDirectoryVersionId; ReferenceId = referenceId }
 
-            let present = HashSet<ExactRelationship>([ rootEdge ])
+            // The first delivery removed the root edge and cleared the Reference before its reply was lost.
+            let present =
+                if case = "save-expiry-redelivered-after-clear" then
+                    HashSet<ExactRelationship>()
+                else
+                    HashSet<ExactRelationship>([ rootEdge ])
+
             let exactRelationships = inMemoryExactStore present
 
             let created: ReferenceEvent =
@@ -2048,7 +2057,10 @@ type ManifestContributionAccountingServerTests() =
                             currentDirectoryVersionId,
                             Sha256Hash "sha-current",
                             Blake3Hash "b3-current",
-                            ReferenceType.Save,
+                            (if case = "checkpoint-expiry" then
+                                 ReferenceType.Checkpoint
+                             else
+                                 ReferenceType.Save),
                             ReferenceText "hand-off",
                             [],
                             System.Text.Json.Serialization.Skippable.Skip
@@ -2059,9 +2071,11 @@ type ManifestContributionAccountingServerTests() =
             let events =
                 match case with
                 | "save-expiry"
+                | "checkpoint-expiry"
                 | "save-expiry-after-a-lost-delete-reply"
                 | "save-expiry-after-a-lost-delete-reply-and-a-stale-read"
                 | "deletion-reminder-after-an-uncommitted-delete" -> [ created ]
+                | "save-expiry-redelivered-after-clear" -> []
                 | _ ->
                     [
                         created
@@ -2260,14 +2274,14 @@ type ManifestContributionAccountingServerTests() =
                 Assert.That(storedReference.Document.IsSome, Is.True, "The Reference stays stored until its own deletion reminder.")
                 Assert.That(scheduled, Is.Empty, "Nothing is handed to reclaim early.")
                 Assert.That(effects, Is.Empty)
-            | "save-expiry" ->
-                Assert.That(present, Is.Empty, "Expiry removes the Reference's root edge.")
-                Assert.That(storedReference.Document.IsNone, Is.True, "Expiry clears the Reference's state.")
-                Assert.That(scheduled, Is.Empty, "Expiry leaves the tree: nothing is handed to reclaim.")
+            | "save-expiry-redelivered-after-clear" ->
+                Assert.That(present, Is.Empty, "The root edge stays gone.")
+                Assert.That(storedReference.Document.IsNone, Is.True, "Nothing is stored for the Reference.")
+                Assert.That(scheduled, Is.Empty, "A Reference with no stored state hands nothing to reclaim.")
                 Assert.That(effects, Is.EqualTo<string array>([| "mark-branch" |]))
             | _ ->
-                Assert.That(present, Is.Empty, "The cascade removes the Reference's root edge.")
-                Assert.That(storedReference.Document.IsNone, Is.True, "The cascade clears the Reference's state.")
+                Assert.That(present, Is.Empty, "Physical deletion removes the Reference's root edge.")
+                Assert.That(storedReference.Document.IsNone, Is.True, "Physical deletion clears the Reference's state.")
 
                 Assert.That(
                     effects,
