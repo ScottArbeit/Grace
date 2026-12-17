@@ -67,6 +67,20 @@ module Program =
     [<InternalsVisibleTo("Grace.Server.Unit.Tests")>]
     do ()
 
+    /// Library Control requires exactly one /PartitionKey path.
+    let internal validateScalarCosmosPartitionKey containerName (paths: IReadOnlyList<string>) =
+        if
+            isNull paths || paths.Count <> 1
+            || not (String.Equals(paths[0], "/PartitionKey", StringComparison.Ordinal))
+        then
+            let actual = if isNull paths then "unavailable" else String.Join(", ", paths)
+
+            raise (
+                OrleansConfigurationException(
+                    $"Cosmos container '{containerName}' requires the single partition-key path /PartitionKey. Actual paths: {actual}."
+                )
+            )
+
     /// Represents file logger used by Grace Server APIs and background services.
     type FileLogger(name: string, minLevel: LogLevel, writer: StreamWriter, scopeProvider: unit -> IExternalScopeProvider) =
         let emptyScope =
@@ -292,13 +306,13 @@ module Program =
                 poll 0
             | _ -> ()
 
-        /// Waits for local provisioning and checks the primary layout before Orleans can write state.
-        let waitForCosmosReady (client: CosmosClient) databaseName containerName primary =
+        /// Waits for local provisioning and checks the primary and Library Control layouts before Orleans can write state.
+        let waitForCosmosReady (client: CosmosClient) databaseName containerName primary scalar =
             let local =
                 AzureEnvironment.debugEnvironment
                 |> Option.exists (fun value -> value.Equals("Local", StringComparison.OrdinalIgnoreCase))
 
-            if local || primary then
+            if local || primary || scalar then
                 let sw = Stopwatch.StartNew()
                 let timeout = TimeSpan.FromSeconds(60.0)
                 let delay = TimeSpan.FromSeconds(1.0)
@@ -315,28 +329,31 @@ module Program =
 
                         response.EnsureSuccessStatusCode() |> ignore
 
-                        if primary then
+                        if primary || scalar then
                             use metadata = JsonDocument.Parse(response.Content)
                             let key = metadata.RootElement.GetProperty("partitionKey")
 
                             let paths =
                                 key.GetProperty("paths").EnumerateArray()
                                 |> Seq.map (fun path -> path.GetString())
-                                |> Seq.toList
+                                |> Seq.toArray
 
-                            if paths
-                               <> [
-                                   "/PartitionKey"
-                                   "/PartitionKey2"
-                                   "/PartitionKey3"
-                               ]
-                               || key.GetProperty("kind").GetString() <> "MultiHash"
-                               || key.GetProperty("version").GetInt32() <> 2 then
+                            if scalar then
+                                validateScalarCosmosPartitionKey containerName paths
+                            elif paths
+                                 <> [|
+                                     "/PartitionKey"
+                                     "/PartitionKey2"
+                                     "/PartitionKey3"
+                                 |]
+                                 || key.GetProperty("kind").GetString() <> "MultiHash"
+                                 || key.GetProperty("version").GetInt32() <> 2 then
                                 invalidOp
                                     $"Cosmos container {containerName} requires MultiHash v2 on /PartitionKey, /PartitionKey2, /PartitionKey3 in order. Select a fresh container."
 
                         logToConsole $"Cosmos DB container '{containerName}' ready after {attempt} attempt(s)."
                     with
+                    | :? OrleansConfigurationException
                     | :? InvalidOperationException -> reraise ()
                     | ex ->
                         if not local || sw.Elapsed >= timeout then
@@ -377,7 +394,7 @@ module Program =
 
             options.ConfigureCosmosClient (fun (serviceProvider: IServiceProvider) ->
                 let client = serviceProvider.GetRequiredService<CosmosClient>()
-                waitForCosmosReady client options.DatabaseName options.ContainerName false
+                waitForCosmosReady client options.DatabaseName options.ContainerName false (partitionKeyLevelCount = 1)
                 ValueTask.FromResult(client))
 
         /// Registers one parameterized document-id provider without creating a type per partition depth.
@@ -500,7 +517,7 @@ module Program =
 
                                         new CosmosClient(azureCosmosDBConnectionString, cosmosClientOptions)
 
-                                waitForCosmosReady cosmosClient options.DatabaseName options.ContainerName true
+                                waitForCosmosReady cosmosClient options.DatabaseName options.ContainerName true false
                                 ValueTask.FromResult(cosmosClient)))
                     )
                     .AddCosmosGrainStorage(
