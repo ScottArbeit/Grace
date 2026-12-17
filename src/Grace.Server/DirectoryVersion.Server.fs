@@ -173,28 +173,12 @@ module DirectoryVersion =
         (correlationId: CorrelationId)
         =
         task {
-#if DOCTOR_PROBE
-            use branchClock = Grace.Actors.DoctorProbe.measure correlationId 0
-#endif
             let! branches = getBranches ownerId organizationId repositoryId Int32.MaxValue false correlationId
-#if DOCTOR_PROBE
-            branchClock.Dispose()
-#endif
             let visibleReferences = List<ReferenceDto>()
 
             for branchDto in branches do
-#if DOCTOR_PROBE
-                use referenceClock = Grace.Actors.DoctorProbe.measure correlationId 1
-#endif
                 let! branchReferences = getReferences repositoryId branchDto.BranchId Int32.MaxValue correlationId
-#if DOCTOR_PROBE
-                referenceClock.Dispose()
-                use visibilityClock = Grace.Actors.DoctorProbe.measure correlationId 2
-#endif
                 let! observableReferences = getObservableLiveReferencesInBranch context branchDto branchReferences
-#if DOCTOR_PROBE
-                visibilityClock.Dispose()
-#endif
                 visibleReferences.AddRange(observableReferences)
 
             return visibleReferences :> seq<ReferenceDto>
@@ -237,9 +221,6 @@ module DirectoryVersion =
             let loadRecursiveDirectoryVersions rootDirectoryId =
                 task {
                     let directoryVersionActorProxy = DirectoryVersion.CreateActorProxy rootDirectoryId repositoryId correlationId
-#if DOCTOR_PROBE
-                    use rootClock = Grace.Actors.DoctorProbe.measure correlationId 3
-#endif
                     let! recursiveDirectories = directoryVersionActorProxy.GetRecursiveDirectoryVersions false correlationId
                     return recursiveDirectories :> seq<DirectoryVersionDto>
                 }
@@ -329,9 +310,7 @@ module DirectoryVersion =
         =
         task {
             let! directoryVersions = getObservableDirectoryVersions context ownerId organizationId repositoryId correlationId
-#if DOCTOR_PROBE
-            use hashClock = Grace.Actors.DoctorProbe.measure correlationId 6
-#endif
+
             return
                 directoryVersions
                 |> resolveVisibleHashPrefix $"{sha256Hash}" (fun directoryVersion -> $"{directoryVersion.Sha256Hash}")
@@ -782,13 +761,6 @@ module DirectoryVersion =
             task {
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
-#if DOCTOR_PROBE
-                use handlerClock = Grace.Actors.DoctorProbe.beginRequest correlationId
-                if correlationId.StartsWith("doctor1387", StringComparison.Ordinal) then
-                    context.Response.OnCompleted(fun () ->
-                        Grace.Actors.DoctorProbe.completed correlationId
-                        Task.CompletedTask)
-#endif
 
                 try
                     let! parameters = context |> parse<GetBySha256HashParameters>

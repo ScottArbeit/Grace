@@ -1,7 +1,4 @@
 <Project>
-    <PropertyGroup Condition="'$(GraceDoctorProbe)' == 'true' and '$(MSBuildProjectExtension)' == '.fsproj'">
-        <DefineConstants>$(DefineConstants);DOCTOR_PROBE</DefineConstants>
-    </PropertyGroup>
     <PropertyGroup>
         <GraceVersionPrefix Condition="'$(GraceVersionPrefix)' == ''">0.2.0</GraceVersionPrefix>
         <GraceBuildKind Condition="'$(GraceBuildKind)' == '' and '$(GITHUB_RUN_NUMBER)' != ''">ci</GraceBuildKind>

@@ -3928,24 +3928,9 @@ type BranchServer() =
                             | Error error when error.Error.Contains("HttpClient.Timeout", StringComparison.Ordinal) -> "timeout"
                             | Error _ -> "error"
 
-#if DOCTOR_PROBE
-                        lookup.CorrelationId <- Grace.Actors.DoctorProbe.newId ()
-                        // Aspire gives the server a run-specific TEMP independent of the test process.
-                        let probeRoot =
-                            HostState
-                            |> Option.bind (fun state -> state.RunId)
-                            |> Option.map Program.GetIsolatedRunTempDirectory
-                            |> Option.defaultWith Path.GetTempPath
-
-                        use armed = Grace.Actors.DoctorProbe.arm probeRoot lookup.CorrelationId
-                        let probeStart = Diagnostics.Stopwatch.GetTimestamp()
-#endif
                         let lookupStopwatch = Diagnostics.Stopwatch.StartNew()
                         let! lookupResult = Grace.SDK.DirectoryVersion.GetBySha256Hash lookup
                         lookupStopwatch.Stop()
-#if DOCTOR_PROBE
-                        let probeEnd = Diagnostics.Stopwatch.GetTimestamp()
-#endif
                         emitTiming "sha256-lookup" lookupStopwatch.ElapsedMilliseconds 1 $" outcome={lookupOutcome lookupResult}"
 
                         // Counts the inputs the server's observable-root scan walks: branches, then each branch's live references.
@@ -4012,10 +3997,6 @@ type BranchServer() =
                         let! repeatLookupResult = Grace.SDK.DirectoryVersion.GetBySha256Hash repeatLookup
                         repeatStopwatch.Stop()
                         emitTiming "sha256-lookup-repeat" repeatStopwatch.ElapsedMilliseconds 1 $" outcome={lookupOutcome repeatLookupResult}"
-#if DOCTOR_PROBE
-                        let summary = Grace.Actors.DoctorProbe.report probeRoot lookup.CorrelationId probeStart probeEnd
-                        emitTiming "original-server" lookupStopwatch.ElapsedMilliseconds 1 $" correlation={lookup.CorrelationId} {summary}"
-#endif
 
                         match lookupResult with
                         | Ok value ->
