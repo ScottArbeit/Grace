@@ -237,98 +237,12 @@ type PhysicalDeletionAspireTests() =
         | "repository" -> repository
         | other -> failwith $"Unknown resource kind {other}."
 
-    /// Holds the host's reminder-service lock while `work` runs, so its ReminderService delivers no Reminder until the
-    /// test has delivered its own (#1220). The service runs only while it holds this lock, and retries each second.
-    /// One client acquires, runs `work` and releases; once an acquire has been sent, release runs whatever happens, and
-    /// a failure of `work` wins over a failed release. Release is holder-checked, so it changes nothing unless this
-    /// holder holds the lock.
-    let withReminderServicePausedAsync (state: TestHostState) (work: unit -> Task) =
-        AspireTestHost.OrleansClient.withClientAsync state (fun client ->
-            task {
-                let reminderLock = client.GetGrain<IGlobalLockActor>(LockName.ReminderLock)
-                let holder = $"physical-deletion-test-{Guid.NewGuid():N}"
-                let acquireSent = ref false
-                let acquired = ref false
-                let failure = ref None
-
-                try
-                    let giveUpAt = DateTime.UtcNow.AddMinutes(2.0)
-
-                    while not acquired.Value && DateTime.UtcNow < giveUpAt do
-                        acquireSent.Value <- true
-                        let! locked = reminderLock.AcquireLock(holder)
-                        acquired.Value <- locked
-
-                        if not locked then do! Task.Delay(TimeSpan.FromSeconds(1.0))
-
-                    Assert.That(acquired.Value, Is.True, "The reminder service's lock was not acquired.")
-                    do! work ()
-                with
-                | ex -> failure.Value <- Some ex
-
-                // The finally: release on the same client, before withClientAsync stops and disposes it. The lock has no
-                // expiry, so release tries up to 3 times, 1 s apart, within 30 s in all. `releaseFailure` holds a fixed
-                // name for the last failure: an exception's type name, or "Error" for a confirmed holder's Error answer.
-                let releaseFailure = ref None
-
-                if acquireSent.Value then
-                    let releaseDeadline = DateTime.UtcNow.AddSeconds(30.0)
-                    let timeLeft () = max TimeSpan.Zero (releaseDeadline - DateTime.UtcNow)
-                    let attempts = ref 0
-                    let finished = ref false
-                    let faulted = ref false
-
-                    while not finished.Value
-                          && attempts.Value < 3
-                          && timeLeft () > TimeSpan.Zero do
-                        attempts.Value <- attempts.Value + 1
-
-                        try
-                            let! released =
-                                reminderLock
-                                    .ReleaseLock(holder)
-                                    .WaitAsync(timeLeft ())
-
-                            finished.Value <- true
-
-                            match released with
-                            | Ok () -> releaseFailure.Value <- None
-                            // An Error means this holder doesn't hold the lock (GlobalLock.Actor.fs:57-69). That's harmless
-                            // unless this holder's acquire confirmed and no earlier attempt may have released it.
-                            | Error _ when acquired.Value && not faulted.Value -> releaseFailure.Value <- Some "Error"
-                            | Error _ -> releaseFailure.Value <- None
-                        with
-                        | ex ->
-                            faulted.Value <- true
-                            releaseFailure.Value <- Some(ex.GetType().Name)
-
-                        if not finished.Value && attempts.Value < 3 then
-                            do! Task.Delay(min (TimeSpan.FromSeconds(1.0)) (timeLeft ()))
-
-                let releaseMessage = "The reminder service's lock was not released; later tests may see delayed Reminder processing."
-
-                match failure.Value, releaseFailure.Value with
-                | Some ex, releaseError ->
-                    if releaseError.IsSome then
-                        TestContext.Progress.WriteLine(releaseMessage)
-                        TestContext.Progress.Flush()
-
-                    System
-                        .Runtime
-                        .ExceptionServices
-                        .ExceptionDispatchInfo
-                        .Capture(ex)
-                        .Throw()
-                | None, Some failureName -> Assert.Fail($"{releaseMessage} ({failureName})")
-                | None, None -> ()
-            })
-
     /// Runs `work`, which deletes a resource and delivers that delete's Reminder itself. For a repository, it first sets
     /// no recovery period, and holds the reminder service's lock throughout, so the delivered Reminder is past its
     /// recorded deadline and the host's ReminderService can't deliver it first (#1220). Other resources run `work` as is.
     let deliverOwnReminderAsync (state: TestHostState) (resource: DeletableResource) (id: string) (work: unit -> Task) =
         if resource.Kind = repository.Kind then
-            withReminderServicePausedAsync state (fun () ->
+            HostedGrainProbes.withReminderServicePausedAsync state (fun () ->
                 task {
                     do! setNoRecoveryPeriodAsync id
                     do! work ()
