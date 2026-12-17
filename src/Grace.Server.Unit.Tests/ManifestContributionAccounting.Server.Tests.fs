@@ -1594,6 +1594,62 @@ type ManifestContributionAccountingServerTests() =
             Assert.That(present.Contains manifestEdge, Is.True)
         }
 
+    /// #1158: a root that retained References still hold is kept when the Cosmos store reads their edges. The store
+    /// gets each query row as the Cosmos SDK hands it over: the projected document, deserialized with Grace's Cosmos
+    /// serializer options. Byte accounting can't see this, since the lost root carries no manifest of its own.
+    [<Test>]
+    member _.ReclaimKeepsARootWhoseRetainedEdgesComeFromTheCosmosStore() =
+        task {
+            let dto = currentDirectoryVersionDto ()
+            let secondReferenceId = Guid.Parse("88888888-7290-4000-8000-888888888888")
+
+            let retainedEdges =
+                [| referenceId; secondReferenceId |]
+                |> Array.map (fun holder ->
+                    ExactRelationship.ReferenceRoot { RepositoryId = repositoryId; RootDirectoryVersionId = currentDirectoryVersionId; ReferenceId = holder })
+
+            // The query projects `c.id, c.PartitionKey` from each stored edge.
+            let queryRow relationship =
+                match ExactRelationshipKey.create relationship with
+                | Ok key ->
+                    Text.Json.JsonSerializer.Deserialize<ExactRelationshipDocument>(
+                        sprintf """{"id":"%s","PartitionKey":"%s"}""" key.ItemId key.PartitionKey,
+                        Constants.JsonSerializerOptions
+                    )
+                    |> box
+                | Error error -> invalidOp error
+
+            let container =
+                RecordingCosmosContainer (fun _ ->
+                    [
+                        Ok(retainedEdges |> Array.map queryRow)
+                    ])
+
+            let store = CosmosExactRelationshipStore(container) :> IExactRelationshipStore
+            let calls = ResizeArray<string>()
+            let recording, condemn, scheduleChild = recordingReclaim (HashSet<ExactRelationship>()) Array.empty calls
+
+            let dependencies =
+                { recording with
+                    EnumerateIncoming =
+                        fun repository directoryVersion cancellationToken ->
+                            calls.Add "check-incoming"
+                            DirectoryVersionActor.readIncomingRelationship store repository directoryVersion cancellationToken
+                }
+
+            let! disposition =
+                DirectoryVersionActor.reclaimWith
+                    dependencies
+                    condemn
+                    scheduleChild
+                    dto
+                    (EventMetadata.New "reclaim-cosmos-rows" "unit-test")
+                    CancellationToken.None
+
+            Assert.That(disposition, Is.EqualTo(DirectoryVersionActor.PhysicalDeletionDisposition.BlockedByIncomingRelationship))
+            Assert.That(calls, Is.EqualTo<string array>([| "check-incoming" |]), "A held root is never condemned or released.")
+        }
+
     /// #1158: an unreachable DirectoryVersion is condemned before anything is released, and each child edge is removed
     /// before that child gets its reclaim reminder. A retry of a condemned DirectoryVersion skips the incoming check,
     /// so a late edge can't strand a half-released tree, and doesn't condemn it again.

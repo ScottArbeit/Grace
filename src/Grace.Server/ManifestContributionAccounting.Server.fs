@@ -26,10 +26,11 @@ open System.Threading.Tasks
 /// Coordinates durable background manifest contribution accounting from persisted Reference events.
 module ManifestContributionAccounting =
 
-    /// Stores the provider-neutral exact relationship key in the existing Cosmos container.
-    type internal ExactRelationshipDocument() =
-        member val id = String.Empty with get, set
-        member val PartitionKey = String.Empty with get, set
+    /// Stores the provider-neutral exact relationship key in the existing Cosmos container. The Cosmos serializer
+    /// fills only public properties, and F# makes an internal type's members internal, so this type stays public.
+    type ExactRelationshipDocument() =
+        member val public id = String.Empty with get, set
+        member val public PartitionKey = String.Empty with get, set
 
     /// Addresses one edge within its canonical relationship partition.
     let private relationshipKey (scope: string) (id: string) =
