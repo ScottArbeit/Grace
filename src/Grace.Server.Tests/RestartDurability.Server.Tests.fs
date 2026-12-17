@@ -707,6 +707,137 @@ module internal PendingRemovalRestartScenario =
                     })
         }
 
+/// Reads what the hosted silo stored, straight from the emulator's Cosmos container, and calls its grains through a real
+/// Orleans client. Shared by the physical-deletion restart scenarios and #1160's expiry checks.
+module HostedGrainProbes =
+    open Grace.Types.ManifestContributionAccounting
+    open Microsoft.Azure.Cosmos
+    open Orleans
+    open System.Text.Json
+    open System.Threading.Tasks
+
+    /// Bounds one read or call, so no single step can hang a test.
+    let bounded (work: Task<'T>) = work.WaitAsync(TimeSpan.FromSeconds(30.0))
+
+    /// Bounds one call that returns no value.
+    let boundedAction (work: Task) = work.WaitAsync(TimeSpan.FromSeconds(30.0))
+
+    /// Runs `useClient` with a real Orleans client connected to the hosted silo, and returns its result.
+    let withClusterClientAsync (state: TestHostState) (useClient: IClusterClient -> Task<'T>) =
+        task {
+            let result = ref Unchecked.defaultof<'T>
+
+            do!
+                AspireTestHost.OrleansClient.withClientAsync state (fun client ->
+                    task {
+                        let! value = useClient client
+                        result.Value <- value
+                    }
+                    :> Task)
+
+            return result.Value
+        }
+
+    /// Reads whether one exact relationship is stored, from the emulator's Cosmos container.
+    let relationshipPresentAsync (state: TestHostState) relationship =
+        task {
+            let key =
+                match ExactRelationshipKey.create relationship with
+                | Ok key -> key
+                | Error error -> invalidOp error
+
+            use client = AspireTestHost.createCosmosClient state
+            let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
+
+            try
+                let! _ =
+                    bounded (
+                        container.ReadItemAsync<JsonElement>(
+                            key.ItemId,
+                            PartitionKeyBuilder()
+                                .Add(key.PartitionKey)
+                                .Add("ExactRelationship")
+                                .Add(key.ItemId)
+                                .Build()
+                        )
+                    )
+
+                return true
+            with
+            | :? CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound -> return false
+        }
+
+    /// Waits up to `timeout` for one exact relationship to be present or absent, and reports whether it got there.
+    let waitForRelationshipAsync state relationship (expectedPresent: bool) (timeout: TimeSpan) =
+        task {
+            let deadline = DateTime.UtcNow + timeout
+            let! first = relationshipPresentAsync state relationship
+            let mutable present = first
+
+            while present <> expectedPresent
+                  && DateTime.UtcNow < deadline do
+                do! Task.Delay(TimeSpan.FromMilliseconds(250.0))
+                let! next = relationshipPresentAsync state relationship
+                present <- next
+
+            return present = expectedPresent
+        }
+
+    /// What Cosmos holds for one DirectoryVersion grain: its stored events, or no events (cleared or never written).
+    type StoredRecord =
+        | Events of count: int
+        | NoEvents of documents: int
+
+    /// Reports whether a stored DirectoryVersion record holds no events.
+    let isCleared record =
+        match record with
+        | NoEvents _ -> true
+        | Events _ -> false
+
+    /// Reads one DirectoryVersion grain's persisted record from its repository's partition, where DirectoryVersion state
+    /// is stored, and counts its events. A cleared record holds a null or absent `State`; any other shape than an event
+    /// array fails the read, so a layout this query doesn't understand can't pass for a cleared record.
+    let readDirectoryVersionRecordAsync (state: TestHostState) (repositoryId: RepositoryId) (directoryVersionId: DirectoryVersionId) =
+        task {
+            use client = AspireTestHost.createCosmosClient state
+            let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
+
+            let query =
+                QueryDefinition("SELECT * FROM c WHERE c.PartitionKey = @scope AND c.PartitionKey2 = @grainType")
+                    .WithParameter("@scope", string repositoryId)
+                    .WithParameter("@grainType", Grace.Actors.Constants.StateName.DirectoryVersion)
+
+            use iterator = container.GetItemQueryIterator<JsonElement>(query)
+
+            let names =
+                [
+                    $"{directoryVersionId:N}"
+                    $"{directoryVersionId:D}"
+                ]
+
+            let counts = ResizeArray<int>()
+
+            while iterator.HasMoreResults do
+                let! page = bounded (iterator.ReadNextAsync())
+
+                page
+                |> Seq.filter (fun document ->
+                    let id = document.GetProperty("id").GetString()
+
+                    names
+                    |> List.exists (fun name -> id.Contains(name, StringComparison.OrdinalIgnoreCase)))
+                |> Seq.map (fun document ->
+                    match document.TryGetProperty "State" with
+                    | true, stored when stored.ValueKind = JsonValueKind.Array -> stored.GetArrayLength()
+                    | true, stored when stored.ValueKind = JsonValueKind.Null -> 0
+                    | false, _ -> 0
+                    | true, stored -> invalidOp $"DirectoryVersion {directoryVersionId}'s stored record has a {stored.ValueKind} State, not an event array.")
+                |> counts.AddRange
+
+            let events = Seq.sum counts
+            return if events > 0 then Events events else NoEvents counts.Count
+        }
+
 /// #1157 physical deletion delivered through the production Reminder grain, interrupted before the shared restart and
 /// retried after it by Grace.Server's own reminder service. Each scenario saves a root DirectoryVersion holding one
 /// manifest, removes its reference root through the Reference's own physical-deletion reminder, and schedules the
@@ -729,6 +860,7 @@ module internal PhysicalDeletionRestartScenarios =
     open Orleans
     open System.Text.Json
     open System.Threading.Tasks
+    open HostedGrainProbes
 
     /// How the first physical-deletion pass is interrupted before the shared restart.
     type Interruption =
@@ -768,12 +900,6 @@ module internal PhysicalDeletionRestartScenarios =
         | Kept of GraceError
         | ReplyLost
 
-    /// Bounds one read or call, so no single step can hang the scenario.
-    let private bounded (work: Task<'T>) = work.WaitAsync(TimeSpan.FromSeconds(30.0))
-
-    /// Bounds one call that returns no value.
-    let private boundedAction (work: Task) = work.WaitAsync(TimeSpan.FromSeconds(30.0))
-
     /// Delivers one reminder the way `ReminderService` does.
     let private deliverAsync (reminder: IReminderActor) (correlationId: CorrelationId) =
         task {
@@ -787,113 +913,6 @@ module internal PhysicalDeletionRestartScenarios =
                 | Error error -> return Kept error
             with
             | ReminderReplyLost _ -> return ReplyLost
-        }
-
-    /// Runs `useClient` with a real Orleans client connected to the hosted silo, and returns its result.
-    let private withClusterClientAsync (state: TestHostState) (useClient: IClusterClient -> Task<'T>) =
-        task {
-            let result = ref Unchecked.defaultof<'T>
-
-            do!
-                AspireTestHost.OrleansClient.withClientAsync state (fun client ->
-                    task {
-                        let! value = useClient client
-                        result.Value <- value
-                    }
-                    :> Task)
-
-            return result.Value
-        }
-
-    /// Reads whether one exact relationship is stored, from the emulator's Cosmos container.
-    let private relationshipPresentAsync (state: TestHostState) relationship =
-        task {
-            let key =
-                match ExactRelationshipKey.create relationship with
-                | Ok key -> key
-                | Error error -> invalidOp error
-
-            use client = AspireTestHost.createCosmosClient state
-            let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
-
-            try
-                let! _ =
-                    bounded (
-                        container.ReadItemAsync<JsonElement>(
-                            key.ItemId,
-                            PartitionKeyBuilder()
-                                .Add(key.PartitionKey)
-                                .Add("ExactRelationship")
-                                .Add(key.ItemId)
-                                .Build()
-                        )
-                    )
-
-                return true
-            with
-            | :? CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound -> return false
-        }
-
-    /// Waits up to `timeout` for one exact relationship to be present or absent, and reports whether it got there.
-    let private waitForRelationshipAsync state relationship (expectedPresent: bool) (timeout: TimeSpan) =
-        task {
-            let deadline = DateTime.UtcNow + timeout
-            let! first = relationshipPresentAsync state relationship
-            let mutable present = first
-
-            while present <> expectedPresent
-                  && DateTime.UtcNow < deadline do
-                do! Task.Delay(TimeSpan.FromMilliseconds(250.0))
-                let! next = relationshipPresentAsync state relationship
-                present <- next
-
-            return present = expectedPresent
-        }
-
-    /// What Cosmos holds for one DirectoryVersion grain: its stored events, or no events (cleared or never written).
-    type StoredRecord =
-        | Events of count: int
-        | NoEvents of documents: int
-
-    /// Reads one DirectoryVersion grain's persisted record from its repository's partition, where DirectoryVersion state
-    /// is stored, and counts its events.
-    let private readDirectoryVersionRecordAsync (state: TestHostState) (repositoryId: RepositoryId) (directoryVersionId: DirectoryVersionId) =
-        task {
-            use client = AspireTestHost.createCosmosClient state
-            let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
-
-            let query =
-                QueryDefinition("SELECT * FROM c WHERE c.PartitionKey = @scope AND c.PartitionKey2 = @grainType")
-                    .WithParameter("@scope", string repositoryId)
-                    .WithParameter("@grainType", Grace.Actors.Constants.StateName.DirectoryVersion)
-
-            use iterator = container.GetItemQueryIterator<JsonElement>(query)
-
-            let names =
-                [
-                    $"{directoryVersionId:N}"
-                    $"{directoryVersionId:D}"
-                ]
-
-            let counts = ResizeArray<int>()
-
-            while iterator.HasMoreResults do
-                let! page = bounded (iterator.ReadNextAsync())
-
-                page
-                |> Seq.filter (fun document ->
-                    let id = document.GetProperty("id").GetString()
-
-                    names
-                    |> List.exists (fun name -> id.Contains(name, StringComparison.OrdinalIgnoreCase)))
-                |> Seq.map (fun document ->
-                    match document.TryGetProperty "State" with
-                    | true, stored when stored.ValueKind = JsonValueKind.Array -> stored.GetArrayLength()
-                    | _ -> 0)
-                |> counts.AddRange
-
-            let events = Seq.sum counts
-            return if events > 0 then Events events else NoEvents counts.Count
         }
 
     /// Fails preparation with a plain exception, so the shared restart fixture keeps running and the scenario's own
@@ -1281,12 +1300,6 @@ module internal PhysicalDeletionRestartScenarios =
             Is.EqualTo(prepared.CounterBeforePass.Revision + 1L),
             $"{description}: the workflow carries the revision of the 1-to-0 crossing."
         )
-
-    /// Reports whether a stored DirectoryVersion record holds no events.
-    let private isCleared record =
-        match record with
-        | NoEvents _ -> true
-        | Events _ -> false
 
     /// Checks the interrupted pass, waits for Grace.Server's reminder service to retry it after the restart, and checks
     /// that the manifest was released exactly once, the intervening add kept, and the DirectoryVersion's record cleared.
