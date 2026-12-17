@@ -1585,7 +1585,7 @@ module Branch =
                                                                     metadata.Properties[ nameof (RepositoryId) ] <- $"{branchDto.RepositoryId}"
 
                                                                     metadata.Properties[ "RepositoryLogicalDeleteDays" ] <-
-                                                                        logicalDeleteDays.ToString("F", CultureInfo.InvariantCulture)
+                                                                        logicalDeleteDays.ToString("R", CultureInfo.InvariantCulture)
 
                                                                     match!
                                                                         referenceActorProxy.Handle

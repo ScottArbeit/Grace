@@ -5191,6 +5191,7 @@ type BranchDeleteReferenceCascadeTests() =
     /// fresh activation of its branch, and each grain a delete calls is a fresh activation over its own document.
     /// Returns each delete's answer and the reminders scheduled.
     let runDeletes
+        (days: string)
         (branches: (BranchId * StoredGrainDocument<List<BranchEvent>>) list)
         (references: (ReferenceDto * StoredGrainDocument<List<ReferenceEvent>>) list)
         (deletes: (BranchId * BranchCommand * CorrelationId) list)
@@ -5291,7 +5292,7 @@ type BranchDeleteReferenceCascadeTests() =
                             for branchId, command, correlationId in deletes do
                                 let grain = activateBranch branchId
                                 let metadata = EventMetadata.New correlationId "user:test"
-                                metadata.Properties[ "RepositoryLogicalDeleteDays" ] <- "1.00"
+                                metadata.Properties[ "RepositoryLogicalDeleteDays" ] <- days
 
                                 let! answered =
                                     (grain :> Grace.Actors.Interfaces.IBranchActor)
@@ -5342,6 +5343,55 @@ type BranchDeleteReferenceCascadeTests() =
                     failing.Value <- false
                     raise (IOException "The storage write failed.")
 
+    /// The Reference must serve the configured period, even when two decimal places would make it zero.
+    [<TestCase("0.001", 0.001f);
+      TestCase("0.0049", 0.0049f);
+      TestCase("1.234", 1.234f);
+      TestCase("1.236", 1.236f);
+      TestCase("1E-05", 0.00001f);
+      TestCase("1.00", 1.0f);
+      TestCase("0", 0.0f);
+      Category(ActorTestHarness.InProcessGrains);
+      Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.BranchDeleteSchedulesReferenceAfterConfiguredRetention(days: string, expectedDays: single) =
+        task {
+            let reference = save featureBranchId 1L
+
+            let branch =
+                BranchDeleteCascadeStorage.storedDocument<BranchEvent>
+                    [
+                        branchCreated featureBranchId "feature" mainBranchId
+                    ]
+
+            let delete = BranchCommand.DeleteLogical(false, "test retention", false, None)
+            let started = Grace.Shared.Utilities.getCurrentInstant ()
+
+            let! answers, reminders =
+                runDeletes
+                    days
+                    [ featureBranchId, branch ]
+                    [
+                        reference, referenceDocument reference
+                    ]
+                    [
+                        featureBranchId, delete, "branch-retention"
+                    ]
+
+            Assert.That(Result.isOk answers[0], Is.True, describe answers[0])
+
+            let scheduled =
+                reminders
+                |> Array.filter (fun reminder ->
+                    match reminder.State with
+                    | Grace.Types.Reminder.ReminderState.ReferencePhysicalDeletion _ -> true
+                    | _ -> false)
+                |> Array.exactlyOne
+
+            // The actor reads the clock for the due time just before stamping CreatedAt.
+            let delay = Duration.FromDays(float expectedDays)
+            Assert.That(scheduled.ReminderTime, Is.InRange(started.Plus(delay), scheduled.CreatedAt.Plus(delay)))
+        }
+
     /// A branch delete fails while one of its Reference deletes fails, and records nothing. The caller retries the same
     /// request, with the same CorrelationId, as the SDK does. The Reference deleted by the first attempt is already
     /// deleted, so the retry leaves it alone, deletes the other, and completes the branch delete.
@@ -5364,6 +5414,7 @@ type BranchDeleteReferenceCascadeTests() =
 
             let! answers, reminders =
                 runDeletes
+                    "1.00"
                     [ featureBranchId, featureDocument ]
                     [
                         failing, failingDocument
@@ -5429,6 +5480,7 @@ type BranchDeleteReferenceCascadeTests() =
 
             let! answers, reminders =
                 runDeletes
+                    "1.00"
                     [
                         featureBranchId, featureDocument
                         childBranchId, childDocument
