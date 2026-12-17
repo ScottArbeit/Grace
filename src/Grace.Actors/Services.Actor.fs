@@ -3974,6 +3974,37 @@ module Services =
             return branches.Values.ToArray()
         }
 
+    /// Folds a Branch's persisted events as BranchActor activation does, without the latest-Reference rebuild that
+    /// BranchActor.Get may run first. Ids, creator, Visibility, and Ownership come only from Created, so they match Get;
+    /// the latest-Reference slots and UpdatedAt can lag Get and must not be read.
+    let internal foldPersistedBranchEvents (branchEvents: BranchEvent seq) =
+        branchEvents
+        |> Seq.fold (fun branchDto branchEvent -> branchDto |> BranchDto.UpdateDto branchEvent) BranchDto.Default
+
+    /// Reads each Branch's persisted events through BranchActor.GetEvents and folds them, skipping a Branch with none.
+    let private getPersistedBranchDtos (repositoryId: RepositoryId) (branchIds: IEnumerable<BranchId>) correlationId =
+        task {
+            let branches = ConcurrentDictionary<BranchId, BranchDto>()
+
+            do!
+                Parallel.ForEachAsync(
+                    branchIds,
+                    (fun branchId ct ->
+                        ValueTask(
+                            task {
+                                let actorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
+                                let! branchEvents = actorProxy.GetEvents correlationId
+                                let branchDto = foldPersistedBranchEvents branchEvents
+
+                                if branchDto.BranchId <> BranchId.Empty then
+                                    branches[branchDto.BranchId] <- branchDto
+                            }
+                        ))
+                )
+
+            return branches.Values.ToArray()
+        }
+
     /// Reports whether a repository has a branch that isn't deleted, reading at most one document from the repository's
     /// partition. Unlike getBranches, a failed read raises instead of answering "none", so a caller that permits something
     /// only when there's no live branch fails closed (#1220).
@@ -4013,8 +4044,8 @@ module Services =
                 return invalidOp $"Can't check repository {repositoryId} for live branches with actor state storage provider {storageProvider}."
         }
 
-    /// Gets a list of branches for a given repository.
-    let getBranches (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryId: RepositoryId) (maxCount: int) includeDeleted correlationId =
+    /// Gets the ids of a repository's branches.
+    let private getBranchIds (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryId: RepositoryId) (maxCount: int) includeDeleted correlationId =
         task {
             let branchIds = List<BranchId>()
 
@@ -4081,12 +4112,34 @@ module Services =
                     stringBuilderPool.Return(requestCharge)
             | MongoDB -> ()
 
+            return branchIds
+        }
+
+    /// Gets a list of branches for a given repository.
+    let getBranches (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryId: RepositoryId) (maxCount: int) includeDeleted correlationId =
+        task {
+            let! branchIds = getBranchIds ownerId organizationId repositoryId maxCount includeDeleted correlationId
             let! branches = getPublicBranchDtos repositoryId branchIds correlationId
 
             return
                 branches
                     .OrderBy(fun branchDto -> branchDto.UpdatedAt)
                     .ToArray()
+        }
+
+    /// Gets a repository's branches folded from their persisted events, for callers that read only creation facts
+    /// (ids, creator, Visibility, Ownership). It skips the latest-Reference rebuild a cold BranchActor.Get may run.
+    let getBranchesFromPersistedEvents
+        (ownerId: OwnerId)
+        (organizationId: OrganizationId)
+        (repositoryId: RepositoryId)
+        (maxCount: int)
+        includeDeleted
+        correlationId
+        =
+        task {
+            let! branchIds = getBranchIds ownerId organizationId repositoryId maxCount includeDeleted correlationId
+            return! getPersistedBranchDtos repositoryId branchIds correlationId
         }
 
     let private getDirectoryVersionResolutionByHashPrefix

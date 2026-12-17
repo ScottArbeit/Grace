@@ -451,3 +451,85 @@ type DirectoryVersionObservableRootScanTests() =
             Assert.That(reachableIds, Is.Unique)
             Assert.That(Set.ofList reachableIds, Is.EqualTo(Set.ofArray (Array.append roots [| sharedChild |])))
         }
+
+    /// Verifies the SHA and BLAKE3 scans can fold a Branch's persisted events instead of asking BranchActor.Get, which
+    /// may first rebuild the latest-Reference projection: for every branch shape and evaluator answer, the folded Branch
+    /// keeps exactly the references the rebuilt Branch keeps.
+    [<Test>]
+    member _.``persisted branch events decide the scan exactly as the rebuilt branch projection``() =
+        task {
+            for fixture in branches () do
+                let basedOn =
+                    { reference fixture 90 ResourceVisibility.Public ResourceOwnership.RepositoryOwned None false (Guid.NewGuid()) with
+                        Sha256Hash = Sha256Hash "based-on-sha256"
+                        Blake3Hash = Blake3Hash "based-on-blake3"
+                        ReferenceType = ReferenceType.Promotion
+                    }
+
+                let save =
+                    { reference fixture 91 ResourceVisibility.Public ResourceOwnership.RepositoryOwned None false (Guid.NewGuid()) with
+                        Sha256Hash = Sha256Hash "save-sha256"
+                        Blake3Hash = Blake3Hash "save-blake3"
+                        ReferenceType = ReferenceType.Save
+                        UpdatedAt = Some(Instant.FromUnixTimeSeconds 91L)
+                    }
+
+                let branchEvent eventType =
+                    let metadata = EventMetadata.New "persisted-branch-events" Grace.Shared.Constants.GraceSystemUser
+                    metadata.Properties[ "basedOnReferenceDto" ] <- Grace.Shared.Utilities.serialize basedOn
+                    ({ Event = eventType; Metadata = metadata }: BranchEvent)
+
+                let persistedEvents =
+                    [
+                        branchEvent (
+                            BranchEventType.Created(
+                                fixture.BranchId,
+                                BranchName $"persisted-{fixture.BranchId:N}",
+                                Grace.Shared.Constants.DefaultParentBranchId,
+                                basedOn.ReferenceId,
+                                fixture.OwnerId,
+                                fixture.OrganizationId,
+                                fixture.RepositoryId,
+                                [ ReferenceType.Save ],
+                                fixture.Visibility,
+                                fixture.Ownership,
+                                fixture.UserId
+                            )
+                        )
+                        branchEvent (BranchEventType.EnabledCommit true)
+                        branchEvent (BranchEventType.NameSet(BranchName $"renamed-{fixture.BranchId:N}"))
+                    ]
+
+                let persisted = Grace.Actors.Services.foldPersistedBranchEvents persistedEvents
+                let queried = Dictionary<ReferenceType, ReferenceDto>()
+                queried[ReferenceType.Save] <- save
+
+                let! rebuilt =
+                    Grace.Actors.Branch.projectLatestReferences persisted persisted [| ReferenceType.Save |] queried None (fun _ ->
+                        Task.FromResult ReferenceDto.Default)
+
+                // The rebuild must change the projection, or the comparison below would prove nothing.
+                Assert.That(persisted.ShouldRecomputeLatestReferences, Is.True)
+                Assert.That(rebuilt.LatestSave.ReferenceId, Is.EqualTo save.ReferenceId)
+                Assert.That(persisted.LatestSave.ReferenceId, Is.Not.EqualTo save.ReferenceId)
+
+                for (scenario, decide) in decisionScenarios do
+                    let references = referencesFor fixture
+                    let! expected = DirectoryVersion.getObservableLiveReferencesInBranch (createContext (countingEvaluator decide (ref 0))) rebuilt references
+                    let! actual = DirectoryVersion.getObservableLiveReferencesInBranch (createContext (countingEvaluator decide (ref 0))) persisted references
+
+                    let! fromFixture =
+                        DirectoryVersion.getObservableLiveReferencesInBranch (createContext (countingEvaluator decide (ref 0))) fixture references
+
+                    Assert.That(idsOf actual, Is.EqualTo(idsOf expected), $"{scenario}; branch {fixture.BranchId}")
+                    Assert.That(idsOf actual, Is.EqualTo(idsOf fromFixture), $"{scenario}; branch {fixture.BranchId}")
+        }
+
+    /// Verifies a Branch with no persisted events folds to no Branch, so the scan skips it instead of deciding a default.
+    [<Test>]
+    member _.``no persisted branch events fold to no branch``() =
+        Assert.That(
+            (Grace.Actors.Services.foldPersistedBranchEvents Seq.empty)
+                .BranchId,
+            Is.EqualTo BranchId.Empty
+        )

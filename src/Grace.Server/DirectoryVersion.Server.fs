@@ -164,7 +164,9 @@ module DirectoryVersion =
                             VisibilityAuthorization.canObserveBranchReference caller (fun _ -> branchAudience) (referenceVisibilityResource referenceDto))
         }
 
-    /// Gets references in the repository that the caller can observe at response time.
+    /// Gets references in the repository that the caller can observe at response time. The scan reads only the
+    /// Branch creation facts the visibility check uses, so it folds persisted Branch events instead of asking for the
+    /// latest-Reference projection; References come from getReferences and permissions from this request.
     let private getObservableReferences
         (context: HttpContext)
         (ownerId: OwnerId)
@@ -173,7 +175,7 @@ module DirectoryVersion =
         (correlationId: CorrelationId)
         =
         task {
-            let! branches = getBranches ownerId organizationId repositoryId Int32.MaxValue false correlationId
+            let! branches = getBranchesFromPersistedEvents ownerId organizationId repositoryId Int32.MaxValue false correlationId
             let visibleReferences = List<ReferenceDto>()
 
             for branchDto in branches do
