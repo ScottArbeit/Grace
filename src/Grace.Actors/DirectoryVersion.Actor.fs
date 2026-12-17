@@ -668,6 +668,86 @@ module DirectoryVersion =
 
         manifestEvidence, childEvidence
 
+    /// Releases each manifest and removes each outgoing edge from current exact evidence, then verifies they are all
+    /// gone. `afterChildEdgeRemoved` runs once a `ParentChild` edge is absent, so a retry repeats it.
+    let private releaseOutgoingWith
+        (dependencies: PhysicalDeletionDependencies)
+        (afterChildEdgeRemoved: ParentChildRelationship -> Task)
+        (directoryVersionDto: DirectoryVersionDto)
+        (metadata: EventMetadata)
+        (cancellationToken: CancellationToken)
+        =
+        task {
+            let manifestEvidence, childEvidence = outgoingPhysicalDeletionEvidence directoryVersionDto metadata.CorrelationId
+            let mutable manifestIndex = 0
+            let mutable counterAtCapacity = false
+
+            while manifestIndex < manifestEvidence.Length
+                  && not counterAtCapacity do
+                cancellationToken.ThrowIfCancellationRequested()
+                let relationship, manifest = manifestEvidence[manifestIndex]
+
+                let manifestRelationship =
+                    match relationship with
+                    | ExactRelationship.DirectoryVersionManifest manifestRelationship -> manifestRelationship
+                    | _ -> invalidOp "DirectoryVersion physical deletion expected manifest evidence."
+
+                match! dependencies.Verify relationship cancellationToken with
+                | ExactRelationshipPresence.Absent ->
+                    // An earlier attempt may have released and removed the edge, then lost the confirmation.
+                    do! dependencies.ConfirmManifestRelease manifestRelationship metadata cancellationToken
+                | ExactRelationshipPresence.Present ->
+                    match! dependencies.ReleaseManifest manifestRelationship manifest metadata cancellationToken with
+                    | CounterAtCapacity -> counterAtCapacity <- true
+                    | Released ->
+                        let! _ = dependencies.EnsureAbsent relationship cancellationToken
+                        do! dependencies.ConfirmManifestRelease manifestRelationship metadata cancellationToken
+
+                manifestIndex <- manifestIndex + 1
+
+            if counterAtCapacity then
+                return WaitingForManifestCounterCapacity
+            else
+                let mutable childIndex = 0
+
+                while childIndex < childEvidence.Length do
+                    cancellationToken.ThrowIfCancellationRequested()
+                    let childEdge = childEvidence[childIndex]
+                    let! _ = dependencies.EnsureAbsent childEdge cancellationToken
+
+                    match childEdge with
+                    | ExactRelationship.ParentChild parentChild -> do! afterChildEdgeRemoved parentChild
+                    | _ -> invalidOp "DirectoryVersion physical deletion expected child evidence."
+
+                    childIndex <- childIndex + 1
+
+                let finalManifestEvidence, finalChildEvidence = outgoingPhysicalDeletionEvidence directoryVersionDto metadata.CorrelationId
+                let mutable allAbsent = true
+                let mutable finalManifestIndex = 0
+
+                while finalManifestIndex < finalManifestEvidence.Length
+                      && allAbsent do
+                    let relationship, _ = finalManifestEvidence[finalManifestIndex]
+
+                    match! dependencies.Verify relationship cancellationToken with
+                    | ExactRelationshipPresence.Absent -> ()
+                    | ExactRelationshipPresence.Present -> allAbsent <- false
+
+                    finalManifestIndex <- finalManifestIndex + 1
+
+                let mutable finalChildIndex = 0
+
+                while finalChildIndex < finalChildEvidence.Length
+                      && allAbsent do
+                    match! dependencies.Verify finalChildEvidence[finalChildIndex] cancellationToken with
+                    | ExactRelationshipPresence.Absent -> ()
+                    | ExactRelationshipPresence.Present -> allAbsent <- false
+
+                    finalChildIndex <- finalChildIndex + 1
+
+                return if allAbsent then ReadyToClear else OutgoingRelationshipStillPresent
+        }
+
     /// Converges physical deletion from current exact evidence without recording deletion progress.
     let convergePhysicalDeletionWith
         (dependencies: PhysicalDeletionDependencies)
@@ -683,69 +763,91 @@ module DirectoryVersion =
             if incoming.Length > 0 then
                 return BlockedByIncomingRelationship
             else
-                let manifestEvidence, childEvidence = outgoingPhysicalDeletionEvidence directoryVersionDto metadata.CorrelationId
-                let mutable manifestIndex = 0
-                let mutable counterAtCapacity = false
-
-                while manifestIndex < manifestEvidence.Length
-                      && not counterAtCapacity do
-                    cancellationToken.ThrowIfCancellationRequested()
-                    let relationship, manifest = manifestEvidence[manifestIndex]
-
-                    let manifestRelationship =
-                        match relationship with
-                        | ExactRelationship.DirectoryVersionManifest manifestRelationship -> manifestRelationship
-                        | _ -> invalidOp "DirectoryVersion physical deletion expected manifest evidence."
-
-                    match! dependencies.Verify relationship cancellationToken with
-                    | ExactRelationshipPresence.Absent ->
-                        // An earlier attempt may have released and removed the edge, then lost the confirmation.
-                        do! dependencies.ConfirmManifestRelease manifestRelationship metadata cancellationToken
-                    | ExactRelationshipPresence.Present ->
-                        match! dependencies.ReleaseManifest manifestRelationship manifest metadata cancellationToken with
-                        | CounterAtCapacity -> counterAtCapacity <- true
-                        | Released ->
-                            let! _ = dependencies.EnsureAbsent relationship cancellationToken
-                            do! dependencies.ConfirmManifestRelease manifestRelationship metadata cancellationToken
-
-                    manifestIndex <- manifestIndex + 1
-
-                if counterAtCapacity then
-                    return WaitingForManifestCounterCapacity
-                else
-                    let mutable childIndex = 0
-
-                    while childIndex < childEvidence.Length do
-                        cancellationToken.ThrowIfCancellationRequested()
-                        let! _ = dependencies.EnsureAbsent childEvidence[childIndex] cancellationToken
-                        childIndex <- childIndex + 1
-
-                    let finalManifestEvidence, finalChildEvidence = outgoingPhysicalDeletionEvidence directoryVersionDto metadata.CorrelationId
-                    let mutable allAbsent = true
-                    let mutable finalManifestIndex = 0
-
-                    while finalManifestIndex < finalManifestEvidence.Length
-                          && allAbsent do
-                        let relationship, _ = finalManifestEvidence[finalManifestIndex]
-
-                        match! dependencies.Verify relationship cancellationToken with
-                        | ExactRelationshipPresence.Absent -> ()
-                        | ExactRelationshipPresence.Present -> allAbsent <- false
-
-                        finalManifestIndex <- finalManifestIndex + 1
-
-                    let mutable finalChildIndex = 0
-
-                    while finalChildIndex < finalChildEvidence.Length
-                          && allAbsent do
-                        match! dependencies.Verify finalChildEvidence[finalChildIndex] cancellationToken with
-                        | ExactRelationshipPresence.Absent -> ()
-                        | ExactRelationshipPresence.Present -> allAbsent <- false
-
-                        finalChildIndex <- finalChildIndex + 1
-
-                    return if allAbsent then ReadyToClear else OutgoingRelationshipStillPresent
+                return! releaseOutgoingWith dependencies (fun _ -> Task.CompletedTask) directoryVersionDto metadata cancellationToken
         }
+
+    /// Reclaims a DirectoryVersion with no recorded incoming relationships. Background accounting can still be
+    /// recording a new Reference or parent when this check runs. Once `condemn` commits, retries skip the check
+    /// and subsequent Reference and Save validation rejects the directory.
+    /// Reclaim then releases each manifest, removes each child edge and calls
+    /// `scheduleChildReclaim` for that child, and verifies every outgoing edge is gone. Still reachable, it answers
+    /// `BlockedByIncomingRelationship` and changes nothing.
+    let reclaimWith
+        (dependencies: PhysicalDeletionDependencies)
+        (condemn: unit -> Task)
+        (scheduleChildReclaim: ParentChildRelationship -> Task)
+        (directoryVersionDto: DirectoryVersionDto)
+        (metadata: EventMetadata)
+        cancellationToken
+        =
+        task {
+            let directoryVersion = directoryVersionDto.DirectoryVersion
+            let condemned = directoryVersionDto.DeletedAt.IsSome
+
+            let! incoming =
+                if condemned then
+                    Task.FromResult Array.empty
+                else
+                    dependencies.EnumerateIncoming directoryVersion.RepositoryId directoryVersion.DirectoryVersionId cancellationToken
+
+            if incoming.Length > 0 then
+                return BlockedByIncomingRelationship
+            else
+                if not condemned then do! condemn ()
+                return! releaseOutgoingWith dependencies scheduleChildReclaim directoryVersionDto metadata cancellationToken
+        }
+
+    /// Derives a stable reminder id from a seed, so scheduling the same reclaim twice addresses one reminder.
+    let private deterministicReminderId (seed: string) =
+        let hash = SHA256.HashData(Encoding.UTF8.GetBytes(seed))
+        let guidBytes = hash[0..15]
+        guidBytes[7] <- (guidBytes[7] &&& 0x0Fuy) ||| 0x50uy
+        guidBytes[8] <- (guidBytes[8] &&& 0x3Fuy) ||| 0x80uy
+        ReminderId(guidBytes)
+
+    /// The reminder id for reclaiming a deleted Reference's root: one per Reference and root.
+    let rootReclaimReminderId (repositoryId: RepositoryId) (referenceId: ReferenceId) (rootDirectoryVersionId: DirectoryVersionId) =
+        deterministicReminderId $"grace.directory-version-reclaim.root.v1|{repositoryId:N}|{referenceId:N}|{rootDirectoryVersionId:N}"
+
+    /// The reminder id for reclaiming a child once its parent's edge is gone: one per parent and child.
+    let childReclaimReminderId (relationship: ParentChildRelationship) =
+        deterministicReminderId
+            $"grace.directory-version-reclaim.child.v1|{relationship.RepositoryId:N}|{relationship.ParentDirectoryVersionId:N}|{relationship.ChildDirectoryVersionId:N}"
+
+    /// Schedules a DirectoryVersion's physical-deletion reminder, due now, under a stable id. A reminder already
+    /// stored under that id is kept, so a retried hand-off schedules nothing new.
+    let scheduleReclaimAsync
+        (reminderId: ReminderId)
+        (directoryVersionId: DirectoryVersionId)
+        (ownerId: OwnerId)
+        (organizationId: OrganizationId)
+        (repositoryId: RepositoryId)
+        (deleteReason: DeleteReason)
+        (correlationId: CorrelationId)
+        =
+        task {
+            let directoryVersionGrainId =
+                (DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId)
+                    .GetGrainId()
+
+            let reminder =
+                ReminderDto.CreateWithId
+                    reminderId
+                    ActorName.DirectoryVersion
+                    $"{directoryVersionGrainId}"
+                    ownerId
+                    organizationId
+                    repositoryId
+                    ReminderTypes.PhysicalDeletion
+                    (getCurrentInstant ())
+                    (ReminderState.DirectoryVersionPhysicalDeletion { DeleteReason = deleteReason; CorrelationId = correlationId })
+                    correlationId
+
+            let reminderActor = Reminder.CreateActorProxy reminderId correlationId
+            let! _ = reminderActor.GetOrAdd reminder correlationId
+            ()
+        }
+        :> Task
 
     /// Implements the Orleans grain for directory version actor.
     type DirectoryVersionActor
@@ -761,6 +863,10 @@ module DirectoryVersion =
 
         let mutable directoryVersionDto = DirectoryVersionDto.Default
         let mutable currentCommand = String.Empty
+
+        /// What this activation knows about storage after its last state write. A failed write leaves it `Unknown`
+        /// until a later turn resolves it.
+        let mutable stateWrite = StateWriteOutcome.Known
 
         /// Gets the name of the blob file that holds the cached recursive directory version list.
         let getRecursiveDirectoryVersionsCacheFileName (directoryVersionId: DirectoryVersionId) = $"{directoryVersionId}.msgpack"
@@ -881,20 +987,51 @@ module DirectoryVersion =
                     | Error graceError -> invalidOp graceError.Error
             }
 
-        /// Runs the bounded incoming check and restart-safe outgoing convergence for physical deletion.
-        member private this.ConvergePhysicalDeletion(metadata: EventMetadata, cancellationToken: CancellationToken) =
-            let dependencies =
-                {
-                    EnumerateIncoming = readIncomingRelationship exactRelationships
-                    Verify = fun relationship cancellationToken -> exactRelationships.VerifyAsync(relationship, cancellationToken)
-                    EnsureAbsent = fun relationship cancellationToken -> exactRelationships.EnsureAbsentAsync(relationship, cancellationToken)
-                    ReleaseManifest =
-                        fun relationship manifest metadata cancellationToken ->
-                            this.ReleaseManifestContribution(relationship, manifest, metadata, cancellationToken)
-                    ConfirmManifestRelease = fun relationship metadata _ -> this.ConfirmManifestRelease(relationship, metadata)
-                }
+        /// Supplies the exact relationship store and manifest counter to physical deletion.
+        member private this.PhysicalDeletionDependencies() : PhysicalDeletionDependencies =
+            {
+                EnumerateIncoming = readIncomingRelationship exactRelationships
+                Verify = fun relationship cancellationToken -> exactRelationships.VerifyAsync(relationship, cancellationToken)
+                EnsureAbsent = fun relationship cancellationToken -> exactRelationships.EnsureAbsentAsync(relationship, cancellationToken)
+                ReleaseManifest =
+                    fun relationship manifest metadata cancellationToken ->
+                        this.ReleaseManifestContribution(relationship, manifest, metadata, cancellationToken)
+                ConfirmManifestRelease = fun relationship metadata _ -> this.ConfirmManifestRelease(relationship, metadata)
+            }
 
-            convergePhysicalDeletionWith dependencies directoryVersionDto metadata cancellationToken
+        /// Runs the paginated incoming check and restart-safe outgoing convergence for physical deletion.
+        member private this.ConvergePhysicalDeletion(metadata: EventMetadata, cancellationToken: CancellationToken) =
+            convergePhysicalDeletionWith (this.PhysicalDeletionDependencies()) directoryVersionDto metadata cancellationToken
+
+        /// Reclaims this DirectoryVersion if no retained Reference reaches it. Condemning persists `LogicalDeleted`, and
+        /// each removed child edge hands that child its own reclaim reminder.
+        member private this.Reclaim(metadata: EventMetadata, cancellationToken: CancellationToken) =
+            let directoryVersion = directoryVersionDto.DirectoryVersion
+
+            let condemn () =
+                task {
+                    let condemned: DirectoryVersionEvent =
+                        { Event = DirectoryVersionEventType.LogicalDeleted "Reclaimed: no retained Reference reaches it."; Metadata = metadata }
+
+                    // A failed write leaves this activation's state unresolved, so its next turn reads storage before
+                    // it releases anything or returns a snapshot for Reference or Save validation.
+                    match! this.ApplyEvent condemned with
+                    | Ok _ -> ()
+                    | Error graceError -> invalidOp graceError.Error
+                }
+                :> Task
+
+            let scheduleChildReclaim (relationship: ParentChildRelationship) =
+                scheduleReclaimAsync
+                    (childReclaimReminderId relationship)
+                    relationship.ChildDirectoryVersionId
+                    directoryVersion.OwnerId
+                    directoryVersion.OrganizationId
+                    relationship.RepositoryId
+                    $"Parent DirectoryVersion {relationship.ParentDirectoryVersionId} was reclaimed."
+                    metadata.CorrelationId
+
+            reclaimWith (this.PhysicalDeletionDependencies()) condemn scheduleChildReclaim directoryVersionDto metadata cancellationToken
 
         /// Converts a retained physical-deletion disposition into a retryable actor error.
         member private this.PhysicalDeletionError(disposition, correlationId) =
@@ -949,6 +1086,7 @@ module DirectoryVersion =
             member this.ReceiveReminderAsync(reminder: ReminderDto) : Task<Result<unit, GraceError>> =
                 task {
                     this.correlationId <- reminder.CorrelationId
+                    do! this.EnsureStateResolvedAsync()
 
                     match reminder.ReminderType, reminder.State with
                     | ReminderTypes.DeleteCachedState, ReminderState.DirectoryVersionDeleteCachedState reminderState ->
@@ -1048,7 +1186,30 @@ module DirectoryVersion =
 
                             return Ok()
                         else
-                            match! this.ConvergePhysicalDeletion(metadata, CancellationToken.None) with
+                            match! this.Reclaim(metadata, CancellationToken.None) with
+                            | BlockedByIncomingRelationship ->
+                                // A retained Reference still reaches this DirectoryVersion, so this reminder is done.
+                                // Whichever deletion makes it unreachable schedules the next one.
+                                log.LogInformation(
+                                    "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; Kept directory version that a retained Reference still reaches; RepositoryId: {RepositoryId}; DirectoryVersionId: {DirectoryVersionId}.",
+                                    getCurrentInstantExtended (),
+                                    getMachineName,
+                                    reminderState.CorrelationId,
+                                    directoryVersionDto.DirectoryVersion.RepositoryId,
+                                    directoryVersionDto.DirectoryVersion.DirectoryVersionId
+                                )
+
+                                return Ok()
+                            | ReadyToClear when stateWrite <> StateWriteOutcome.Known ->
+                                // Storage holds the condemn, but no read has returned it yet. Clearing under an
+                                // out-of-date ETag would fail, so this waits for a later pass.
+                                return
+                                    Error(
+                                        (GraceError.Create
+                                            "DirectoryVersion state is still being confirmed after a failed write; retry."
+                                            reminderState.CorrelationId)
+                                            .enhance ("IsRetryable", "true")
+                                    )
                             | ReadyToClear ->
                                 do! state.ClearStateAsync()
 
@@ -1082,13 +1243,40 @@ module DirectoryVersion =
                             )
                 }
 
+        /// Resolves a state write whose outcome is unknown before this activation acts on its state, admits a new
+        /// reference, or answers a read of it. Storage then holds this activation's state, including the failed write,
+        /// so a condemn whose write failed is durable before anything is released. Until storage answers, this throws.
+        member private this.EnsureStateResolvedAsync() : Task =
+            task {
+                if stateWrite <> StateWriteOutcome.Known then
+                    let! knowledge =
+                        StateWriteOutcome.resolveAsync state stateWrite (fun (left: DirectoryVersionEvent) right ->
+                            StateWriteOutcome.sameMetadata left.Metadata right.Metadata)
+
+                    stateWrite <- knowledge
+
+                    directoryVersionDto <-
+                        state.State
+                        |> Seq.fold
+                            (fun directoryVersionDto directoryVersionEvent ->
+                                directoryVersionDto
+                                |> DirectoryVersionDto.UpdateDto directoryVersionEvent)
+                            DirectoryVersionDto.Default
+            }
+
         /// Applies one persisted DirectoryVersion event to this activation's in-memory state.
         member private this.ApplyEvent directoryVersionEvent =
             task {
                 try
+                    // A write waits until storage is known to hold this activation's state and its ETag is current.
+                    if stateWrite <> StateWriteOutcome.Known then
+                        invalidOp "DirectoryVersion state is still being confirmed after a failed write; retry."
+
                     // Add the event to the list of events, and save it to actor state.
                     state.State.Add(directoryVersionEvent)
+                    stateWrite <- StateWriteOutcome.Unknown
                     do! state.WriteStateAsync()
+                    stateWrite <- StateWriteOutcome.Known
 
                     // Update the Dto with the event.
                     directoryVersionDto <-
@@ -1138,9 +1326,13 @@ module DirectoryVersion =
             member this.Exists correlationId =
                 this.correlationId <- correlationId
 
-                (directoryVersionDto.DirectoryVersion.DirectoryVersionId
-                 <> DirectoryVersion.Default.DirectoryVersionId)
-                |> returnTask
+                task {
+                    do! this.EnsureStateResolvedAsync()
+
+                    return
+                        directoryVersionDto.DirectoryVersion.DirectoryVersionId
+                        <> DirectoryVersion.Default.DirectoryVersionId
+                }
 
             /// Removes or invalidates delete data from the DirectoryVersion actor state.
             member this.Delete correlationId =
@@ -1152,7 +1344,11 @@ module DirectoryVersion =
             /// Returns the current DirectoryVersion actor state snapshot.
             member this.Get correlationId =
                 this.correlationId <- correlationId
-                directoryVersionDto |> returnTask
+
+                task {
+                    do! this.EnsureStateResolvedAsync()
+                    return directoryVersionDto
+                }
 
             /// Returns the creation timestamp recorded for this directory version.
             member this.GetCreatedAt correlationId =
@@ -1735,6 +1931,10 @@ module DirectoryVersion =
                                 let directoryVersion = directoryVersionDto.DirectoryVersion
                                 let directoryVersionEvent: DirectoryVersionEvent = { Event = PhysicalDeleted; Metadata = metadata }
                                 do! publishGraceEvent (GraceEvent.DirectoryVersionEvent directoryVersionEvent) metadata
+
+                                if stateWrite <> StateWriteOutcome.Known then
+                                    invalidOp "DirectoryVersion state is still being confirmed after a failed write; retry."
+
                                 do! state.ClearStateAsync()
                                 directoryVersionDto <- DirectoryVersionDto.Default
                                 this.DeactivateActorOnIdle()
@@ -1759,6 +1959,7 @@ module DirectoryVersion =
                     try
                         this.correlationId <- metadata.CorrelationId
                         currentCommand <- getDiscriminatedUnionCaseName command
+                        do! this.EnsureStateResolvedAsync()
 
                         let normalizedCommand =
                             match command with
