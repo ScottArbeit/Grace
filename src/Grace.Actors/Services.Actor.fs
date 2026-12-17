@@ -3981,7 +3981,17 @@ module Services =
         branchEvents
         |> Seq.fold (fun branchDto branchEvent -> branchDto |> BranchDto.UpdateDto branchEvent) BranchDto.Default
 
-    /// Reads each Branch's persisted events through BranchActor.GetEvents and folds them, skipping a Branch with none.
+    /// Folds a listed Branch's persisted events, raising when they give it no identity, as BranchActor.Get raises on a
+    /// Branch with no state instead of returning it.
+    let internal foldListedBranchEvents (branchId: BranchId) (branchEvents: BranchEvent seq) =
+        let branchDto = foldPersistedBranchEvents branchEvents
+
+        if branchDto.BranchId = BranchId.Empty then
+            raise (InvalidOperationException $"Branch '{branchId}' was listed but has no persisted events.")
+
+        branchDto
+
+    /// Reads each Branch's persisted events through BranchActor.GetEvents and folds them.
     let private getPersistedBranchDtos (repositoryId: RepositoryId) (branchIds: IEnumerable<BranchId>) correlationId =
         task {
             let branches = ConcurrentDictionary<BranchId, BranchDto>()
@@ -3994,10 +4004,8 @@ module Services =
                             task {
                                 let actorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
                                 let! branchEvents = actorProxy.GetEvents correlationId
-                                let branchDto = foldPersistedBranchEvents branchEvents
-
-                                if branchDto.BranchId <> BranchId.Empty then
-                                    branches[branchDto.BranchId] <- branchDto
+                                let branchDto = foldListedBranchEvents branchId branchEvents
+                                branches[branchDto.BranchId] <- branchDto
                             }
                         ))
                 )

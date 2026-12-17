@@ -500,7 +500,7 @@ type DirectoryVersionObservableRootScanTests() =
                         branchEvent (BranchEventType.NameSet(BranchName $"renamed-{fixture.BranchId:N}"))
                     ]
 
-                let persisted = Grace.Actors.Services.foldPersistedBranchEvents persistedEvents
+                let persisted = Grace.Actors.Services.foldListedBranchEvents fixture.BranchId persistedEvents
                 let queried = Dictionary<ReferenceType, ReferenceDto>()
                 queried[ReferenceType.Save] <- save
 
@@ -525,11 +525,15 @@ type DirectoryVersionObservableRootScanTests() =
                     Assert.That(idsOf actual, Is.EqualTo(idsOf fromFixture), $"{scenario}; branch {fixture.BranchId}")
         }
 
-    /// Verifies a Branch with no persisted events folds to no Branch, so the scan skips it instead of deciding a default.
+    /// Verifies a listed Branch with no persisted events fails the scan, as BranchActor.Get fails on a Branch with no state,
+    /// instead of being skipped or decided as a default Branch.
     [<Test>]
-    member _.``no persisted branch events fold to no branch``() =
-        Assert.That(
-            (Grace.Actors.Services.foldPersistedBranchEvents Seq.empty)
-                .BranchId,
-            Is.EqualTo BranchId.Empty
-        )
+    member _.``listed branch with no persisted events fails the scan``() =
+        let branchId = Guid.NewGuid()
+
+        let failure =
+            Assert.Throws<InvalidOperationException> (fun () ->
+                Grace.Actors.Services.foldListedBranchEvents branchId Seq.empty
+                |> ignore)
+
+        Assert.That(failure.Message, Does.Contain($"{branchId}"))
