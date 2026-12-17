@@ -29,6 +29,8 @@ open System.Threading.Tasks
 module ExpiredReferenceReclaimHelpers =
     open HostedGrainProbes
 
+    /// Delivers test reminders under the same host lock used by the physical-deletion fixture.
+    let withPausedReminderServiceAsync state work = withReminderServicePausedAsync state (fun () -> withClusterClientAsync state work :> Task)
     /// How long a save's background accounting may take to store its expiry.
     let private accountingDeadline = TimeSpan.FromSeconds 60.0
 
@@ -107,7 +109,7 @@ module ExpiredReferenceReclaimHelpers =
     let requireStoredAsync (state: TestHostState) (repositoryId: RepositoryId) (directoryVersionIds: DirectoryVersionId seq) =
         task {
             for directoryVersionId in directoryVersionIds do
-                let! record = readDirectoryVersionRecordAsync state repositoryId directoryVersionId
+                let! record = readDirectoryVersionRecordAsync true state repositoryId directoryVersionId
                 Assert.That(isCleared record, Is.False, $"DirectoryVersion {directoryVersionId} has stored events before expiry: {record}.")
         }
 
@@ -170,32 +172,20 @@ module ExpiredReferenceReclaimHelpers =
                 | Error error, _ -> Assert.Fail $"The {label}'s expiry answered {error.Error}."
         }
 
-    /// Whether the test found a hand-off's reclaim reminder stored, or found it already delivered.
-    type ReclaimObservation =
-        | DeliveredByTest
-        | DeliveredBeforeTestRead
-
-    /// Delivers the reclaim reminder a hand-off stored for `directoryVersionId` under `reminderId`, requires the reminder
-    /// deleted, then requires the DirectoryVersion's state cleared (`expectReclaimed`) or kept because a retained
-    /// Reference still reaches it. Call it only after the hand-off's own delivery answered Ok: a hand-off stores its
-    /// reclaim before that answer, so a reminder absent here was delivered by the reminder service, which deletes it only
-    /// after its own Ok.
-    ///
-    /// A hand-off stores its reclaim due now. A retryable answer defers it `CounterCapacityRetryDelay`; the test then
-    /// waits for the stored due time before delivering again, as the next service pass would, and fails on any other
-    /// error. Each call is bounded by the time left, so the whole delivery ends within `reclaimDeadline` plus one read.
+    /// With the reminder service paused, requires and delivers the scheduled reminder and verifies the stored outcome.
     let deliverReclaimAsync
         (state: TestHostState)
         (client: IClusterClient)
         (reminderId: ReminderId)
         (repositoryId: RepositoryId)
         (directoryVersionId: DirectoryVersionId)
-        (expectReclaimed: bool)
+        (expectCleared: bool)
         (message: string)
         =
         task {
             let deadline = DateTime.UtcNow + reclaimDeadline
             let! first = tryGetReminderAsync client reminderId
+            Assert.That(first.IsSome, Is.True, $"{message} The reclaim hand-off did not store its reminder.")
             let mutable stored = first
             let answers = ResizeArray<Result<unit, GraceError>>()
 
@@ -231,10 +221,11 @@ module ExpiredReferenceReclaimHelpers =
                     answers.Add answer
 
                     match answer, after with
-                    | _, None -> ()
+                    | Error error, _ when not (isRetryable error) -> Assert.Fail $"{message} The reclaim answered a non-retryable error: {error.Error}"
+                    | Error _, Some deferred when deferred.ReminderTime <= reminder.ReminderTime ->
+                        Assert.Fail $"{message} A retryable failure did not advance the stored reminder time."
                     | Ok (), Some _ -> do! Task.Delay 250
-                    | Error error, Some _ when isRetryable error -> ()
-                    | Error error, Some _ -> Assert.Fail $"{message} The reclaim answered a non-retryable error: {error.Error}"
+                    | _ -> ()
 
                     stored <- after
 
@@ -244,9 +235,8 @@ module ExpiredReferenceReclaimHelpers =
                 $"{message} The reclaim reminder is still stored after {reclaimDeadline}; its answers were {List.ofSeq answers}."
             )
 
-            let! record = readDirectoryVersionRecordAsync state repositoryId directoryVersionId
-            Assert.That(isCleared record, Is.EqualTo expectReclaimed, $"{message} Stored record: {record}.")
-            return if first.IsSome then DeliveredByTest else DeliveredBeforeTestRead
+            let! record = readDirectoryVersionRecordAsync true state repositoryId directoryVersionId
+            Assert.That(isCleared record, Is.EqualTo expectCleared, $"{message} Stored record: {record}.")
         }
 
     /// The parent-child relationships under `rootId` in local status, parents first, the order reclaim walks them.
@@ -775,7 +765,7 @@ type StorageUsageAspireTests() =
             let assertRecords (expected: (Grace.Types.Common.DirectoryVersion * bool) list) =
                 task {
                     for directory, expectedCleared in expected do
-                        let! record = HostedGrainProbes.readDirectoryVersionRecordAsync state repositoryGuid directory.DirectoryVersionId
+                        let! record = HostedGrainProbes.readDirectoryVersionRecordAsync true state repositoryGuid directory.DirectoryVersionId
 
                         Assert.That(
                             HostedGrainProbes.isCleared record,
@@ -785,7 +775,7 @@ type StorageUsageAspireTests() =
                 }
 
             do!
-                HostedGrainProbes.withClusterClientAsync state (fun client ->
+                ExpiredReferenceReclaimHelpers.withPausedReminderServiceAsync state (fun client ->
                     task {
                         do!
                             ExpiredReferenceReclaimHelpers.expireReferenceAsync
@@ -821,7 +811,7 @@ type StorageUsageAspireTests() =
                                 true
                                 "The directory only the expired Save reached is reclaimed."
 
-                        let! sharedObservation =
+                        do!
                             ExpiredReferenceReclaimHelpers.deliverReclaimAsync
                                 state
                                 client
@@ -829,9 +819,7 @@ type StorageUsageAspireTests() =
                                 repositoryGuid
                                 shared.DirectoryVersionId
                                 false
-                                "The directory the Checkpoint still reaches is kept."
-
-                        TestContext.Progress.WriteLine($"#1160: the kept shared directory's reclaim was {sharedObservation}.")
+                                "The shared child is scheduled for reclaim and retained because the Checkpoint still reaches it."
 
                         do!
                             assertPresence [ saveRootToSaveOnly, false, "Reclaiming the Save's root removes its edge to the directory only it reached."
@@ -842,7 +830,8 @@ type StorageUsageAspireTests() =
                                              checkpointEdge, true, "The Checkpoint's own manifest is untouched by the Save's expiry." ]
 
                         do!
-                            assertRecords [ checkpointRoot, false
+                            assertRecords [ shared, false
+                                            checkpointRoot, false
                                             checkpointOnly, false ]
 
                         return ()
@@ -855,7 +844,7 @@ type StorageUsageAspireTests() =
                     "The reading falls by the bytes only the expired Save held, and keeps what it shares with the Checkpoint."
 
             do!
-                HostedGrainProbes.withClusterClientAsync state (fun client ->
+                ExpiredReferenceReclaimHelpers.withPausedReminderServiceAsync state (fun client ->
                     task {
                         do!
                             ExpiredReferenceReclaimHelpers.expireReferenceAsync
@@ -937,7 +926,7 @@ type ExpiredSaveCliRecoveryServerTests() =
                 Assert.That(idleRootResponse.StatusCode, Is.EqualTo HttpStatusCode.OK, "The server has the idle root before the Save expires.")
 
                 do!
-                    HostedGrainProbes.withClusterClientAsync state (fun client ->
+                    ExpiredReferenceReclaimHelpers.withPausedReminderServiceAsync state (fun client ->
                         task {
                             do!
                                 ExpiredReferenceReclaimHelpers.expireReferenceAsync

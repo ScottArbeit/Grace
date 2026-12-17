@@ -783,6 +783,92 @@ module HostedGrainProbes =
             return present = expectedPresent
         }
 
+    /// Holds the host's reminder-service lock while `work` runs, so its ReminderService delivers no Reminder until the
+    /// test has delivered its own (#1220). The service runs only while it holds this lock, and retries each second.
+    /// One client acquires, runs `work` and releases; once an acquire has been sent, release runs whatever happens, and
+    /// a failure of `work` wins over a failed release. Release is holder-checked, so it changes nothing unless this
+    /// holder holds the lock.
+    let withReminderServicePausedAsync (state: TestHostState) (work: unit -> Task) =
+        AspireTestHost.OrleansClient.withClientAsync state (fun client ->
+            task {
+                let reminderLock = client.GetGrain<Grace.Actors.Interfaces.IGlobalLockActor>(Grace.Actors.Constants.LockName.ReminderLock)
+                let holder = $"physical-deletion-test-{Guid.NewGuid():N}"
+                let acquireSent = ref false
+                let acquired = ref false
+                let failure = ref None
+
+                try
+                    let giveUpAt = DateTime.UtcNow.AddMinutes(2.0)
+
+                    while not acquired.Value && DateTime.UtcNow < giveUpAt do
+                        acquireSent.Value <- true
+                        let! locked = reminderLock.AcquireLock(holder)
+                        acquired.Value <- locked
+
+                        if not locked then do! Task.Delay(TimeSpan.FromSeconds(1.0))
+
+                    Assert.That(acquired.Value, Is.True, "The reminder service's lock was not acquired.")
+                    do! work ()
+                with
+                | ex -> failure.Value <- Some ex
+
+                // The finally: release on the same client, before withClientAsync stops and disposes it. The lock has no
+                // expiry, so release tries up to 3 times, 1 s apart, within 30 s in all. `releaseFailure` holds a fixed
+                // name for the last failure: an exception's type name, or "Error" for a confirmed holder's Error answer.
+                let releaseFailure = ref None
+
+                if acquireSent.Value then
+                    let releaseDeadline = DateTime.UtcNow.AddSeconds(30.0)
+                    let timeLeft () = max TimeSpan.Zero (releaseDeadline - DateTime.UtcNow)
+                    let attempts = ref 0
+                    let finished = ref false
+                    let faulted = ref false
+
+                    while not finished.Value
+                          && attempts.Value < 3
+                          && timeLeft () > TimeSpan.Zero do
+                        attempts.Value <- attempts.Value + 1
+
+                        try
+                            let! released =
+                                reminderLock
+                                    .ReleaseLock(holder)
+                                    .WaitAsync(timeLeft ())
+
+                            finished.Value <- true
+
+                            match released with
+                            | Ok () -> releaseFailure.Value <- None
+                            // An Error means this holder doesn't hold the lock (GlobalLock.Actor.fs:57-69). That's harmless
+                            // unless this holder's acquire confirmed and no earlier attempt may have released it.
+                            | Error _ when acquired.Value && not faulted.Value -> releaseFailure.Value <- Some "Error"
+                            | Error _ -> releaseFailure.Value <- None
+                        with
+                        | ex ->
+                            faulted.Value <- true
+                            releaseFailure.Value <- Some(ex.GetType().Name)
+
+                        if not finished.Value && attempts.Value < 3 then
+                            do! Task.Delay(min (TimeSpan.FromSeconds(1.0)) (timeLeft ()))
+
+                let releaseMessage = "The reminder service's lock was not released; later tests may see delayed Reminder processing."
+
+                match failure.Value, releaseFailure.Value with
+                | Some ex, releaseError ->
+                    if releaseError.IsSome then
+                        TestContext.Progress.WriteLine(releaseMessage)
+                        TestContext.Progress.Flush()
+
+                    System
+                        .Runtime
+                        .ExceptionServices
+                        .ExceptionDispatchInfo
+                        .Capture(ex)
+                        .Throw()
+                | None, Some failureName -> Assert.Fail($"{releaseMessage} ({failureName})")
+                | None, None -> ()
+            })
+
     /// What Cosmos holds for one DirectoryVersion grain: its stored events, or no events (cleared or never written).
     type StoredRecord =
         | Events of count: int
@@ -795,9 +881,8 @@ module HostedGrainProbes =
         | Events _ -> false
 
     /// Reads one DirectoryVersion grain's persisted record from its repository's partition, where DirectoryVersion state
-    /// is stored, and counts its events. A cleared record holds a null or absent `State`; any other shape than an event
-    /// array fails the read, so a layout this query doesn't understand can't pass for a cleared record.
-    let readDirectoryVersionRecordAsync (state: TestHostState) (repositoryId: RepositoryId) (directoryVersionId: DirectoryVersionId) =
+    /// is stored, and counts its events. Strict reads reject unexpected state shapes.
+    let readDirectoryVersionRecordAsync requireEventArray (state: TestHostState) (repositoryId: RepositoryId) (directoryVersionId: DirectoryVersionId) =
         task {
             use client = AspireTestHost.createCosmosClient state
             let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
@@ -831,7 +916,9 @@ module HostedGrainProbes =
                     | true, stored when stored.ValueKind = JsonValueKind.Array -> stored.GetArrayLength()
                     | true, stored when stored.ValueKind = JsonValueKind.Null -> 0
                     | false, _ -> 0
-                    | true, stored -> invalidOp $"DirectoryVersion {directoryVersionId}'s stored record has a {stored.ValueKind} State, not an event array.")
+                    | true, stored when requireEventArray ->
+                        invalidOp $"DirectoryVersion {directoryVersionId}'s stored record has a {stored.ValueKind} State, not an event array."
+                    | _ -> 0)
                 |> counts.AddRange
 
             let events = Seq.sum counts
@@ -1017,7 +1104,7 @@ module internal PhysicalDeletionRestartScenarios =
                 require rootWritten "The save did not write the reference-root edge within 60 seconds."
                 let! edgeWritten = waitForRelationshipAsync state (ExactRelationship.DirectoryVersionManifest edge) true (TimeSpan.FromSeconds(60.0))
                 require edgeWritten "The save did not write the manifest edge within 60 seconds."
-                let! recordBeforePass = readDirectoryVersionRecordAsync state repositoryGuid root.DirectoryVersionId
+                let! recordBeforePass = readDirectoryVersionRecordAsync false state repositoryGuid root.DirectoryVersionId
 
                 require
                     (match recordBeforePass with
@@ -1178,7 +1265,7 @@ module internal PhysicalDeletionRestartScenarios =
                             let! counterAfterPass = getCounterAsync ()
                             let! edgePresentAfterPass = relationshipPresentAsync state (ExactRelationship.DirectoryVersionManifest edge)
                             let! workflowAfterPass = getWorkflowAsync ()
-                            let! recordAfterPass = readDirectoryVersionRecordAsync state repositoryGuid root.DirectoryVersionId
+                            let! recordAfterPass = readDirectoryVersionRecordAsync false state repositoryGuid root.DirectoryVersionId
                             let! reminderAfterPass = bounded (reminderActor.Get correlationId)
 
                             // A new holder reaches the same manifest between the interrupted pass and its retry.
@@ -1454,7 +1541,7 @@ module internal PhysicalDeletionRestartScenarios =
                     })
 
             let! edgePresentFinal = relationshipPresentAsync state (ExactRelationship.DirectoryVersionManifest prepared.Edge)
-            let! recordFinal = readDirectoryVersionRecordAsync state prepared.RepositoryId prepared.DirectoryVersionId
+            let! recordFinal = readDirectoryVersionRecordAsync false state prepared.RepositoryId prepared.DirectoryVersionId
 
             // After the retry: no second decrement, the intervening add kept, the pending entry confirmed, the edge gone,
             // the workflow the DirectoryVersion's release, the record cleared, and the reminder deleted.
