@@ -765,26 +765,17 @@ module Repository =
         && repository.OwnerId = graceIds.OwnerId
         && repository.OrganizationId = graceIds.OrganizationId
 
-    /// Builds the error ValidateIds answers with when a request names a repository that doesn't exist: the request's
-    /// repository ID, or its name when it sent no ID, picks the message.
-    let missingRepositoryError (requestedRepositoryId: string) correlationId =
-        GraceError.Create
-            (Grace.Server.Middleware.ValidateIdsDecisions.notFoundErrorMessage
-                Grace.Server.Middleware.ValidateIdsDecisions.EntityKind.Repository
-                requestedRepositoryId)
-            correlationId
-
     /// Reads the Repository record once for `POST /repository/get` and returns it only when it answers for the request;
-    /// otherwise returns the missing-repository error. The read is the route's one Repository grain call, so the check
-    /// costs no extra call on a warm cache.
-    let readRepositoryForRequest (graceIds: GraceIds) (requestedRepositoryId: string) correlationId (readRepository: unit -> Task<RepositoryDto>) =
+    /// otherwise `None`, which the route answers with the not-found answer ValidateIds gives a missing repository. The
+    /// read is the route's one Repository grain call, so the check costs no extra call on a warm cache.
+    let readRepositoryForRequest (graceIds: GraceIds) (readRepository: unit -> Task<RepositoryDto>) =
         task {
             let! repository = readRepository ()
 
             if recordAnswersRequest graceIds repository then
-                return Ok repository
+                return Some repository
             else
-                return Error(missingRepositoryError requestedRepositoryId correlationId)
+                return None
         }
 
     /// Gets a repository.
@@ -812,12 +803,12 @@ module Repository =
 
                     let! result =
                         task {
-                            match! readRepositoryForRequest graceIds parameters.RepositoryId correlationId readRepository with
-                            | Ok repository ->
+                            match! readRepositoryForRequest graceIds readRepository with
+                            | Some repository ->
                                 /// Answers with the record already read, so the route makes one Repository grain call.
                                 let query (_: HttpContext) (_: int) (_: IRepositoryActor) = Task.FromResult repository
                                 return! processQuery context parameters validations 1 query
-                            | Error missingRepository -> return! context |> result400BadRequest missingRepository
+                            | None -> return! EntityNotFound.respond context
                         }
 
                     let duration_ms = getDurationRightAligned_ms startTime
@@ -873,13 +864,16 @@ module Repository =
                             let graceIds = context.Items[nameof GraceIds] :?> GraceIds
                             let includeDeleted = context.Items["IncludeDeleted"] :?> bool
 
-                            return!
-                                getBranches graceIds.OwnerId graceIds.OrganizationId graceIds.RepositoryId maxCount includeDeleted (getCorrelationId context)
+                            // Preserve the existing candidate set. The service orders by UpdatedAt only after hydration.
+                            let! branches =
+                                getBranches graceIds.OwnerId graceIds.OrganizationId graceIds.RepositoryId 1000 includeDeleted (getCorrelationId context)
+
+                            return Array.truncate maxCount branches
                         }
 
                     let! parameters = context |> parse<GetBranchesParameters>
                     context.Items.Add("IncludeDeleted", parameters.IncludeDeleted)
-                    let! result = processQuery context parameters validations 1000 query
+                    let! result = processQuery context parameters validations parameters.MaxCount query
 
                     let duration_ms = getDurationRightAligned_ms startTime
 
@@ -914,7 +908,7 @@ module Repository =
                         |> result500ServerError (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
             }
 
-    /// Gets a list of references, given a list of reference IDs.
+    /// Looks up References in the resolved Repository. Startup requires RepositoryRead once for the batch.
     let GetReferencesByReferenceId: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
             task {

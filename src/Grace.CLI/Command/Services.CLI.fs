@@ -2219,6 +2219,7 @@ module Services =
         copy.OwnerName <- source.OwnerName
         copy.OrganizationId <- source.OrganizationId
         copy.OrganizationName <- source.OrganizationName
+        copy.BranchId <- source.BranchId
         copy.RepositoryId <- source.RepositoryId
         copy.RepositoryName <- source.RepositoryName
         copy.CorrelationId <- source.CorrelationId
@@ -2241,6 +2242,7 @@ module Services =
                 OrganizationName = parameters.OrganizationName
                 RepositoryId = storageIdOrCurrent parameters.RepositoryId current.RepositoryId RepositoryId.Parse
                 RepositoryName = parameters.RepositoryName
+                BranchId = parameters.BranchId
                 AuthorizedScope = fileVersion.RelativePath
                 FileVersion = fileVersion
                 LocalFilePath = getLocalObjectCachePathForFileVersion fileVersion
@@ -2990,7 +2992,7 @@ module Services =
     /// Ensures that the provided directory versions are uploaded to Grace Server.
     /// This will add new directory versions, and ignore existing directory versions, as they are immutable.
     let saveDirectoryVersions (directoryVersions: IEnumerable<DirectoryVersion>) correlationId =
-        let saveParameters = SaveDirectoryVersionsParameters()
+        let saveParameters = SaveDirectoryVersionsParameters(BranchId = string (Current().BranchId))
         saveParameters.OwnerId <- $"{Current().OwnerId}"
         saveParameters.OwnerName <- Current().OwnerName
         saveParameters.OrganizationId <- $"{Current().OrganizationId}"
@@ -5190,6 +5192,7 @@ module Services =
 
             let parameters =
                 GetUploadMetadataForFilesParameters(
+                    BranchId = string current.BranchId,
                     OwnerId = $"{current.OwnerId}",
                     OwnerName = current.OwnerName,
                     OrganizationId = $"{current.OrganizationId}",
@@ -5496,3 +5499,50 @@ module Services =
                 }
 
         graceIds
+
+    /// Resolve the Branch once before staging a command's DirectoryVersions.
+    let internal getDirectoryWriteIds parseResult =
+        task {
+            let ids = getNormalizedIdsAndNames parseResult
+
+            if ids.BranchId <> Guid.Empty then
+                return ids
+            elif not ids.HasBranch then
+                // update-index and diff sha operate on the configured working tree.
+                let branchId = Current().BranchId
+                return { ids with BranchId = branchId; BranchIdString = string branchId; HasBranch = true }
+            elif String.IsNullOrWhiteSpace ids.BranchName then
+                return raise (InvalidOperationException "A destination Branch is required.")
+            else
+                let parameters =
+                    GetBranchParameters(
+                        OwnerId = ids.OwnerIdString,
+                        OwnerName = ids.OwnerName,
+                        OrganizationId = ids.OrganizationIdString,
+                        OrganizationName = ids.OrganizationName,
+                        RepositoryId = ids.RepositoryIdString,
+                        RepositoryName = ids.RepositoryName,
+                        BranchName = ids.BranchName,
+                        CorrelationId = resolveCorrelationId parseResult
+                    )
+
+                match! Grace.SDK.Branch.Get parameters with
+                | Ok result when result.ReturnValue.BranchId <> Guid.Empty ->
+                    let branchId = result.ReturnValue.BranchId
+                    return { ids with BranchId = branchId; BranchIdString = string branchId }
+                | Ok _ -> return raise (InvalidOperationException "The destination Branch has no ID.")
+                | Error error -> return raise (InvalidOperationException error.Error)
+        }
+
+    /// Use the same destination for every batch, including retries of missing children.
+    let internal directoryWriteParameters (ids: GraceIds) correlationId =
+        SaveDirectoryVersionsParameters(
+            BranchId = ids.BranchIdString,
+            OwnerId = ids.OwnerIdString,
+            OwnerName = ids.OwnerName,
+            OrganizationId = ids.OrganizationIdString,
+            OrganizationName = ids.OrganizationName,
+            RepositoryId = ids.RepositoryIdString,
+            RepositoryName = ids.RepositoryName,
+            CorrelationId = correlationId
+        )

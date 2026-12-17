@@ -975,13 +975,14 @@ module Notification =
             }
 
         /// Implements diff two directory versions for the server request pipeline.
-        let diffTwoDirectoryVersions directoryVersionId1 directoryVersionId2 ownerId organizationId repositoryId correlationId =
+        let diffTwoDirectoryVersions directoryVersionId1 directoryVersionId2 repositoryId correlationId =
             task {
-                let diffActorProxy = Diff.CreateActorProxy directoryVersionId1 directoryVersionId2 ownerId organizationId repositoryId correlationId
+                let diffActorProxy = Diff.CreateActorProxy directoryVersionId1 directoryVersionId2 correlationId
 
-                match! diffActorProxy.Compute correlationId with
-                | Ok result -> return ()
-                | Error graceError ->
+                match! diffActorProxy.Compute repositoryId correlationId with
+                | Some (Ok _) -> return ()
+                | None -> log.LogWarning("Diff inputs unavailable in Repository {RepositoryId}.", repositoryId)
+                | Some (Error graceError) ->
                     log.LogError(
                         "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; In Notification.Server.diffTwoDirectoryVersions: Error computing diff between DirectoryVersionId {DirectoryVersionId1} and {DirectoryVersionId2}:\n{GraceError}",
                         getCurrentInstantExtended (),
@@ -1258,26 +1259,18 @@ module Notification =
                 match context with
                 | None -> ()
                 | Some (repositoryId, branchId, branchName, promotionSetId, stepsComputationAttempt) ->
-                    let! validationSets = getValidationSets repositoryId 500 false correlationId
+                    /// Select rules matching both the event and the Branch before retaining a set.
+                    let eligible (validationSet: ValidationSetDto) =
+                        validationSet.Rules
+                        |> List.exists (fun rule ->
+                            rule.EventTypes
+                            |> List.contains sourceEnvelope.EventType
+                            && matchesBranchGlob branchName rule.BranchNameGlob)
 
-                    let matchingValidationSets =
-                        validationSets
-                        |> List.filter (fun validationSet ->
-                            validationSet.Rules
-                            |> List.exists (fun rule ->
-                                rule.EventTypes
-                                |> List.contains sourceEnvelope.EventType
-                                && matchesBranchGlob branchName rule.BranchNameGlob))
+                    let! matchingValidationSets = getValidationSets repositoryId eligible correlationId
 
-                    let mutable index = 0
-
-                    while index < matchingValidationSets.Length do
-                        let validationSet = matchingValidationSets[index]
-                        let mutable validationIndex = 0
-
-                        while validationIndex < validationSet.Validations.Length do
-                            let validation = validationSet.Validations[validationIndex]
-
+                    for validationSet in matchingValidationSets do
+                        for validation in validationSet.Validations do
                             match validation.ExecutionMode with
                             | ValidationExecutionMode.AsyncCallback ->
                                 let payload =
@@ -1344,9 +1337,6 @@ module Notification =
                                         graceError
                                     )
 
-                            validationIndex <- validationIndex + 1
-
-                        index <- index + 1
             }
 
         let hubContext = lazy (serviceProvider.GetService<IHubContext<NotificationHub, IGraceClientConnection>>())
@@ -1492,8 +1482,6 @@ module Notification =
                                     diffTwoDirectoryVersions
                                         latestTwoPromotions[0].DirectoryId
                                         latestTwoPromotions[1].DirectoryId
-                                        branchDto.OwnerId
-                                        branchDto.OrganizationId
                                         branchDto.RepositoryId
                                         correlationId
 
@@ -1515,8 +1503,6 @@ module Notification =
                                         diffTwoDirectoryVersions
                                             latestTwoCommits[0].DirectoryId
                                             latestTwoCommits[1].DirectoryId
-                                            branchDto.OwnerId
-                                            branchDto.OrganizationId
                                             branchDto.RepositoryId
                                             correlationId
 
@@ -1528,14 +1514,7 @@ module Notification =
                                 if exists then
                                     match! getLatestPromotion branchDto.RepositoryId branchDto.ParentBranchId with
                                     | Some latestPromotion ->
-                                        do!
-                                            diffTwoDirectoryVersions
-                                                directoryId
-                                                latestPromotion.DirectoryId
-                                                branchDto.OwnerId
-                                                branchDto.OrganizationId
-                                                branchDto.RepositoryId
-                                                correlationId
+                                        do! diffTwoDirectoryVersions directoryId latestPromotion.DirectoryId branchDto.RepositoryId correlationId
                                     | None -> ()
 
                                 let! parentBranchDto = getBranchDto branchDto.ParentBranchId repositoryId correlationId
@@ -1555,26 +1534,11 @@ module Notification =
                             let! checkpoints = getCheckpoints repositoryId branchId 2 correlationId
 
                             if checkpoints.Length = 2 then
-                                do!
-                                    diffTwoDirectoryVersions
-                                        checkpoints[0].DirectoryId
-                                        checkpoints[1].DirectoryId
-                                        branchDto.OwnerId
-                                        branchDto.OrganizationId
-                                        branchDto.RepositoryId
-                                        correlationId
+                                do! diffTwoDirectoryVersions checkpoints[0].DirectoryId checkpoints[1].DirectoryId branchDto.RepositoryId correlationId
 
                             // Create a diff between the checkpoint and the most recent commit.
                             match! getLatestCommit repositoryId branchId with
-                            | Some latestCommit ->
-                                do!
-                                    diffTwoDirectoryVersions
-                                        directoryId
-                                        latestCommit.DirectoryId
-                                        branchDto.OwnerId
-                                        branchDto.OrganizationId
-                                        branchDto.RepositoryId
-                                        correlationId
+                            | Some latestCommit -> do! diffTwoDirectoryVersions directoryId latestCommit.DirectoryId branchDto.RepositoryId correlationId
                             | None -> ()
 
                             do! emitCurrentBranchReference branchDto.BranchName
@@ -1597,14 +1561,7 @@ module Notification =
                             let! latestTwoSaves = getSaves branchDto.RepositoryId branchId 2 correlationId
 
                             if latestTwoSaves.Length = 2 then
-                                do!
-                                    diffTwoDirectoryVersions
-                                        latestTwoSaves[0].DirectoryId
-                                        latestTwoSaves[1].DirectoryId
-                                        branchDto.OwnerId
-                                        branchDto.OrganizationId
-                                        branchDto.RepositoryId
-                                        correlationId
+                                do! diffTwoDirectoryVersions latestTwoSaves[0].DirectoryId latestTwoSaves[1].DirectoryId branchDto.RepositoryId correlationId
 
                             // Create the diff between the new save and the most recent commit.
                             let mutable latestCommit = Reference.ReferenceDto.Default
@@ -1613,14 +1570,7 @@ module Notification =
                             | Some latest ->
                                 latestCommit <- latest
 
-                                do!
-                                    diffTwoDirectoryVersions
-                                        latestCommit.DirectoryId
-                                        directoryId
-                                        branchDto.OwnerId
-                                        branchDto.OrganizationId
-                                        branchDto.RepositoryId
-                                        correlationId
+                                do! diffTwoDirectoryVersions latestCommit.DirectoryId directoryId branchDto.RepositoryId correlationId
                             | None -> ()
 
                             // Create the diff between the new save and the most recent checkpoint,
@@ -1628,14 +1578,7 @@ module Notification =
                             match! getLatestCheckpoint branchDto.RepositoryId branchDto.BranchId with
                             | Some latestCheckpoint ->
                                 if latestCheckpoint.CreatedAt > latestCommit.CreatedAt then
-                                    do!
-                                        diffTwoDirectoryVersions
-                                            latestCheckpoint.DirectoryId
-                                            directoryId
-                                            branchDto.OwnerId
-                                            branchDto.OrganizationId
-                                            branchDto.RepositoryId
-                                            correlationId
+                                    do! diffTwoDirectoryVersions latestCheckpoint.DirectoryId directoryId branchDto.RepositoryId correlationId
                             | None -> ()
 
                             do! emitCurrentBranchReference branchDto.BranchName

@@ -72,6 +72,8 @@ module UploadSession =
             OperationId: UploadSessionOperationId
             [<Id(11u)>]
             LibraryPreparation: LibraryUploadPreparation option
+            [<Id(12u)>]
+            BranchId: BranchId option
         }
 
     /// Represents register block upload intent.
@@ -343,6 +345,8 @@ module UploadSession =
             CleanupReminderOperationId: UploadSessionOperationId option
             [<Id(23u)>]
             LastOperationId: UploadSessionOperationId option
+            [<Id(24u)>]
+            BranchId: BranchId option
         }
 
         /// Represents the deterministic default instance used when callers need an initialized contract value.
@@ -358,6 +362,7 @@ module UploadSession =
                 FileContentHash = FileContentHash String.Empty
                 ExpectedSize = 0L
                 ChunkingSuiteId = ChunkingSuiteId String.Empty
+                BranchId = None
                 SamplingPolicySnapshot = String.Empty
                 LifecycleState = UploadSessionLifecycleState.NotStarted
                 StartedAt = Constants.DefaultTimestamp
@@ -384,6 +389,7 @@ module UploadSession =
                     OrganizationId = start.OrganizationId
                     RepositoryId = start.RepositoryId
                     StoragePoolId = start.StoragePoolId
+                    BranchId = start.BranchId
                     AuthorizedScope = start.AuthorizedScope
                     FileContentHash = start.FileContentHash
                     ExpectedSize = start.ExpectedSize

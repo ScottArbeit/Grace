@@ -56,7 +56,9 @@
               summary: Framework authentication challenge
               value: ''
     '403':
-      description: Forbidden
+      description: >-
+        Forbidden. The caller doesn't have the permission this operation needs. When the organization, repository, or
+        branch named in the request is missing or hidden from the caller, the shared entity check answers 404 instead.
       content:
         text/plain:
           schema:
@@ -71,6 +73,63 @@
         application/json:
           schema:
             $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/GraceError'
+    EntityNotFound:
+      description: >-
+        The organization, repository, or branch in the request doesn't exist, or the caller can't see it. Both cases get
+        this same 404 with the same body. Owner names are public, so an owner that doesn't exist is reported precisely. A
+        caller who can see the entity but doesn't have the permission an operation needs gets 403 instead.
+      content:
+        application/json:
+          schema:
+            $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/GraceError'
+          examples:
+            entityNotFound:
+              summary: Missing or hidden organization, repository, or branch
+              value:
+                Error: The organization, repository, or branch in this request doesn't exist, or you don't have access to it.
+                EventTime: '2026-12-07T18:15:00Z'
+                CorrelationId: cli-20261207T181500Z-0001
+                Properties: {}
+    LibraryContentReadNotFound:
+      description: >-
+        One of two answers. When the organization or repository in the request doesn't exist, or the caller can't see
+        it, the body is the shared EntityNotFound Grace error (application/json), the same answer either way. When the
+        caller may read the repository but the content revision isn't an accepted change for that item and content
+        version, or the content version has no content location, the handler sets 404 with no body and ASP.NET Core's
+        status code page writes a text/plain body.
+      content:
+        application/json:
+          schema:
+            $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/GraceError'
+          examples:
+            entityNotFound:
+              summary: Missing or hidden organization or repository
+              value:
+                Error: The organization, repository, or branch in this request doesn't exist, or you don't have access to it.
+                EventTime: '2026-12-07T18:15:00Z'
+                CorrelationId: cli-20261207T181500Z-0001
+                Properties: {}
+        text/plain:
+          schema:
+            type: string
+          examples:
+            contentNotFound:
+              summary: No accepted content revision or content location for the request
+              value: 'Status Code: 404; Not Found'
+    LibraryContentDownloadNotFound:
+      description: >-
+        The read token is invalid or expired, the content revision no longer matches the item and content version the
+        token was signed for, the content version has no content location, or its bytes can't be materialized. The
+        handler sets 404 with no body and ASP.NET Core's status code page writes a text/plain body. This route takes no
+        request body, so ValidateIds never answers it.
+      content:
+        text/plain:
+          schema:
+            type: string
+          examples:
+            contentNotFound:
+              summary: Invalid, expired or unmatched read token
+              value: 'Status Code: 404; Not Found'
     '409':
       description: Conflict
       content:

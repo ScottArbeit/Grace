@@ -126,7 +126,11 @@ month after the allowance is consumed.
 The lab profile creates these top-level billable resources in one disposable resource group:
 
 - Standard LRS StorageV2 account and Grace blob containers
-- Cosmos DB for NoSQL serverless account, database, and `/PartitionKey` container
+- Cosmos DB for NoSQL serverless account, database, and a MultiHash v2 container with ordered paths
+  `/PartitionKey`, `/PartitionKey2`, and `/PartitionKey3`. For a fresh pre-production store, set
+  `primaryContainerName` to an unused name such as `grace-events-hpk` in the lab or production template.
+  Set `grace__azurecosmosdb__container_name` to that same name for local Aspire or a separately configured
+  server. Leave scalar containers intact. Grace rejects them at startup and does not migrate their data.
 - Service Bus Standard namespace with a partitioned Grace event topic and subscription
 - Azure SQL Database General Purpose serverless database with Microsoft Entra-only administration
 - Public TLS-only Azure Container Instances group running `redis:7.4-alpine`

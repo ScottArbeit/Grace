@@ -1,5 +1,9 @@
 namespace Grace.Server.Security
 
+open Giraffe
+open Grace.Server.Services
+open Microsoft.AspNetCore.Http
+open System.Threading.Tasks
 open Grace.Shared
 open Grace.Shared.Parameters
 open Grace.Types.Authorization
@@ -8,6 +12,34 @@ open System
 
 /// Contains Grace Server storage authorization resources behavior and supporting helpers.
 module internal StorageAuthorizationResources =
+    /// A path grant alone cannot select a Branch. Check the enclosing permission and every path before issuing URLs.
+    let requireUploadScope (branchExists: HttpContext -> BranchId -> Task<bool>) (paths: HttpHandler) : HttpHandler =
+        fun next context ->
+            task {
+                context.Request.EnableBuffering()
+                let! parameters = context.BindJsonAsync<Storage.UploadParameters>()
+                context.Request.Body.Position <- 0L
+                let ids = getGraceIds context
+                let repository _ = Task.FromResult(Resource.Repository(ids.OwnerId, ids.OrganizationId, ids.RepositoryId))
+
+                if String.IsNullOrEmpty parameters.BranchId then
+                    return! AuthorizationMiddleware.requiresPermission Operation.PathWrite repository (paths next) context
+                else
+                    match Guid.TryParse parameters.BranchId with
+                    | true, branchId when branchId <> Guid.Empty ->
+                        let branch _ = Task.FromResult(Resource.Branch(ids.OwnerId, ids.OrganizationId, ids.RepositoryId, branchId))
+
+                        let checkBranch =
+                            AuthorizationMiddleware.requiresPermissionOnRecordedScope Operation.BranchWrite branch (fun ctx _ -> branchExists ctx branchId)
+
+                        let verified (ctx: HttpContext) =
+                            ctx.Items[ nameof GraceIds ] <- { ids with BranchId = branchId; BranchIdString = string branchId; HasBranch = true }
+                            next ctx
+
+                        return! AuthorizationMiddleware.requiresPermission Operation.RepositoryRead repository (checkBranch (paths verified)) context
+                    | _ -> return! RequestErrors.FORBIDDEN "Forbidden." next context
+            }
+
     /// Builds the authorization resource for a repository path.
     let private pathResource ownerId organizationId repositoryId relativePath = Resource.Path(ownerId, organizationId, repositoryId, relativePath)
 

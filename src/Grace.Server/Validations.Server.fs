@@ -620,6 +620,49 @@ module Validations =
             }
             |> ValidationResult
 
+        /// Reports whether a DirectoryVersion actor read is the requested DirectoryVersion and records the given Repository.
+        let isDirectoryVersionInRepository
+            (repositoryId: RepositoryId)
+            (directoryId: DirectoryVersionId)
+            (directoryVersionDto: Grace.Types.DirectoryVersion.DirectoryVersionDto)
+            =
+            directoryVersionDto.DirectoryVersion.DirectoryVersionId = directoryId
+            && directoryVersionDto.DirectoryVersion.RepositoryId = repositoryId
+
+        /// Loads only the requested Repository's root for Direct ZIP and Cache access.
+        let loadZipRoot repositoryId directoryId correlationId =
+            task {
+                let proxy = DirectoryVersion.CreateActorProxy directoryId repositoryId correlationId
+                let! dto = proxy.Get correlationId
+                let path = dto.DirectoryVersion.RelativePath
+
+                if isDirectoryVersionInRepository repositoryId directoryId dto
+                   && (path = RootDirectoryPath || path = "/") then
+                    return Some proxy
+                else
+                    return None
+            }
+
+        /// Refuses a missing, foreign or non-root DirectoryVersion before Direct ZIP creation.
+        let zipRootExists directoryId repositoryId correlationId error =
+            loadZipRoot repositoryId directoryId correlationId
+            |> optionToResult error
+            |> ValidationResult
+
+        /// Passes only when the DirectoryVersion exists and belongs to the given Repository. It reads the actor every time,
+        /// because the existence cache that directoryIdExists uses is keyed by DirectoryVersionId alone.
+        let directoryIdExistsInRepository<'T> (directoryId: DirectoryVersionId) (repositoryId: RepositoryId) correlationId (error: 'T) =
+            task {
+                let directoryVersionActorProxy = DirectoryVersion.CreateActorProxy directoryId repositoryId correlationId
+                let! directoryVersionDto = directoryVersionActorProxy.Get correlationId
+
+                if isDirectoryVersionInRepository repositoryId directoryId directoryVersionDto then
+                    return Ok()
+                else
+                    return Error error
+            }
+            |> ValidationResult
+
         /// Implements directory ids exist for the server request pipeline.
         let directoryIdsExist<'T> (directoryIds: List<DirectoryVersionId>) repositoryId correlationId (error: 'T) =
             task {

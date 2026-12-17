@@ -1876,46 +1876,21 @@ module PromotionSet =
                     | Error graceError -> return Error graceError
             }
 
-        /// Returns required validations for apply data from the PromotionSet actor state or related storage.
-        member private this.GetRequiredValidationsForApply() =
-            task {
-                let! validationSets = getValidationSets promotionSetDto.RepositoryId 500 false this.correlationId
-
-                return
-                    validationSets
-                    |> List.filter (fun validationSet -> validationSet.TargetBranchId = promotionSetDto.TargetBranchId)
-                    |> List.collect (fun validationSet -> validationSet.Validations)
-                    |> List.filter (fun validation -> validation.RequiredForApply)
-                    |> List.distinctBy (fun validation -> $"{validation.Name.Trim().ToLowerInvariant()}::{validation.Version.Trim().ToLowerInvariant()}")
-            }
-
         /// Validates required validations pass before the operation continues.
         member private this.EnsureRequiredValidationsPass(metadata: EventMetadata) =
             task {
-                let! requiredValidations = this.GetRequiredValidationsForApply()
+                let! requiredValidations = getRequiredValidations promotionSetDto.RepositoryId promotionSetDto.TargetBranchId this.correlationId
 
                 if requiredValidations.IsEmpty then
                     return Ok()
                 else
-                    let! scopedValidationResults =
-                        getValidationResultsForPromotionSetAttempt
+                    let! missingOrFailing =
+                        getMissingValidations
                             promotionSetDto.RepositoryId
                             promotionSetDto.PromotionSetId
                             promotionSetDto.StepsComputationAttempt
-                            5000
+                            requiredValidations
                             this.correlationId
-
-                    /// Checks whether has pass is true for the PromotionSet actor state.
-                    let hasPass (validationName: string) (validationVersion: string) =
-                        scopedValidationResults
-                        |> List.exists (fun validationResult ->
-                            String.Equals(validationResult.ValidationName, validationName, StringComparison.OrdinalIgnoreCase)
-                            && String.Equals(validationResult.ValidationVersion, validationVersion, StringComparison.OrdinalIgnoreCase)
-                            && validationResult.Output.Status = ValidationStatus.Pass)
-
-                    let missingOrFailing =
-                        requiredValidations
-                        |> List.filter (fun validation -> not <| hasPass validation.Name validation.Version)
 
                     if missingOrFailing.IsEmpty then
                         return Ok()

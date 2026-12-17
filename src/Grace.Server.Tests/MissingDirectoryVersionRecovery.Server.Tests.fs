@@ -255,23 +255,22 @@ module MissingDirectoryVersionRecoveryHelpers =
         task {
             use cosmos = AspireTestHost.createCosmosClient HostState.Value
             let container = cosmos.GetContainer(HostState.Value.CosmosDatabaseName, HostState.Value.CosmosContainerName)
-            let partitionKey = Microsoft.Azure.Cosmos.PartitionKey(string repositoryId)
 
-            // DirectoryVersion grain documents are partitioned by repository, so this query reads one partition.
+
+            // Restrict this lookup to the Repository and DirectoryVersion prefix.
             let query =
                 Microsoft
                     .Azure
                     .Cosmos
                     .QueryDefinition(
-                        "SELECT * FROM c WHERE c.PartitionKey = @repositoryId AND c.GrainType = @grainType AND (ENDSWITH(c.id, @dashed, true) OR ENDSWITH(c.id, @compact, true))"
+                        "SELECT * FROM c WHERE c.PartitionKey = @repositoryId AND c.PartitionKey2 = @grainType AND (ENDSWITH(c.id, @dashed, true) OR ENDSWITH(c.id, @compact, true))"
                     )
                     .WithParameter("@repositoryId", string repositoryId)
                     .WithParameter("@grainType", Grace.Actors.Constants.StateName.DirectoryVersion)
                     .WithParameter("@dashed", $"_{sourceId:D}")
                     .WithParameter("@compact", $"_{sourceId:N}")
 
-            use iterator =
-                container.GetItemQueryIterator<JsonElement>(query, requestOptions = Microsoft.Azure.Cosmos.QueryRequestOptions(PartitionKey = partitionKey))
+            use iterator = container.GetItemQueryIterator<JsonElement>(query)
 
             let documents = ResizeArray<string>()
 
@@ -305,6 +304,18 @@ module MissingDirectoryVersionRecoveryHelpers =
                 |> List.fold (fun text (oldId, newId) -> replaceId oldId newId text) original
 
             use stream = new MemoryStream(Encoding.UTF8.GetBytes(copied))
+            let fields = JsonNode.Parse(copied)
+
+            let partitionKey =
+                Microsoft
+                    .Azure
+                    .Cosmos
+                    .PartitionKeyBuilder()
+                    .Add(string repositoryId)
+                    .Add(fields[ "PartitionKey2" ].GetValue<string>())
+                    .Add(fields[ "PartitionKey3" ].GetValue<string>())
+                    .Build()
+
             use! response = container.CreateItemStreamAsync(stream, partitionKey)
             Assert.That(response.IsSuccessStatusCode, Is.True, $"Storing the copied grain document failed with {response.StatusCode}: {response.ErrorMessage}")
         }
@@ -314,14 +325,14 @@ module MissingDirectoryVersionRecoveryHelpers =
         task {
             use cosmos = AspireTestHost.createCosmosClient HostState.Value
             let container = cosmos.GetContainer(HostState.Value.CosmosDatabaseName, HostState.Value.CosmosContainerName)
-            let partitionKey = Microsoft.Azure.Cosmos.PartitionKey(string repositoryId)
+
 
             let query =
                 Microsoft
                     .Azure
                     .Cosmos
                     .QueryDefinition(
-                        "SELECT VALUE c.State[0].Event.created.DirectoryVersionId FROM c WHERE c.PartitionKey = @repositoryId AND c.GrainType = @grainType AND STRINGEQUALS(c.State[0].Event.created.RelativePath, @root) AND STRINGEQUALS(c.State[0].Event.created.Sha256Hash, @sha256Hash, true) AND STRINGEQUALS(c.State[0].Event.created.Blake3Hash, @blake3Hash, true)"
+                        "SELECT VALUE c.State[0].Event.created.DirectoryVersionId FROM c WHERE c.PartitionKey = @repositoryId AND c.PartitionKey2 = @grainType AND STRINGEQUALS(c.State[0].Event.created.RelativePath, @root) AND STRINGEQUALS(c.State[0].Event.created.Sha256Hash, @sha256Hash, true) AND STRINGEQUALS(c.State[0].Event.created.Blake3Hash, @blake3Hash, true)"
                     )
                     .WithParameter("@repositoryId", string repositoryId)
                     .WithParameter("@grainType", Grace.Actors.Constants.StateName.DirectoryVersion)
@@ -329,8 +340,7 @@ module MissingDirectoryVersionRecoveryHelpers =
                     .WithParameter("@sha256Hash", string sha256Hash)
                     .WithParameter("@blake3Hash", string blake3Hash)
 
-            use iterator =
-                container.GetItemQueryIterator<JsonElement>(query, requestOptions = Microsoft.Azure.Cosmos.QueryRequestOptions(PartitionKey = partitionKey))
+            use iterator = container.GetItemQueryIterator<JsonElement>(query)
 
             let ids = ResizeArray<DirectoryVersionId>()
 

@@ -15,6 +15,7 @@
 
   <ItemGroup>
     <Compile Include="..\Grace.Server.Unit.Tests\ServiceBusReceiveBudget.fs" Link="ServiceBusReceiveBudget.fs" />
+    <Compile Include="..\Grace.Server.Unit.Tests\ApplyFailure.fs" Link="ApplyFailure.fs" />
     <Compile Include="AspireTestHost.fs" />
     <Compile Include="..\Grace.Server.Unit.Tests\ManifestContributionMeasurement.fs" Link="ManifestContributionMeasurement.fs" />
     <Compile Include="..\Grace.Server.Unit.Tests\ManifestContributionDeadLetterMeasurement.fs" Link="ManifestContributionDeadLetterMeasurement.fs" />
@@ -38,15 +39,18 @@
     <Compile Include="Webhook.Server.Tests.fs" />
     <Compile Include="Eventing.Integration.Server.Tests.fs" />
     <Compile Include="Access.Server.Tests.fs" />
+    <Compile Include="..\Grace.Server.Unit.Tests\DedupeIndexMeasurement.fs" Link="DedupeIndexMeasurement.fs" />
     <Compile Include="Storage.Server.Tests.fs" />
     <Compile Include="LibraryAdmission.Server.Tests.fs" />
     <Compile Include="LibrarySynchronization.Windows.Server.Tests.fs" />
     <Compile Include="DirectoryVersion.Server.Tests.fs" />
     <Compile Include="MissingDirectoryVersionRecovery.Server.Tests.fs" />
     <Compile Include="Cache.Server.Tests.fs" />
+    <Compile Include="CacheConnect.Diagnostics.Tests.fs" />
     <Compile Include="Diff.Server.Tests.fs" />
     <Compile Include="Reminder.Server.Tests.fs" />
     <Compile Include="Reference.Server.Tests.fs" />
+    <Compile Include="RepositoryRead.Server.Tests.fs" />
     <Compile Include="NotificationHub.Tests.fs" />
     <Compile Include="AgentSession.Server.Tests.fs" />
     <Compile Include="WorkItem.Integration.Server.Tests.fs" />
@@ -83,6 +87,7 @@
     <PackageReference Include="FsCheck" Version="3.6.0" />
     <PackageReference Include="FsCheck.NUnit" Version="3.6.0" />
     <PackageReference Include="FsUnit" Version="8.0.0" />
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="11.0.0" />
     <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="11.0.1" />
     <PackageReference Include="Microsoft.AspNetCore.SignalR.Protocols.Json" Version="11.0.1" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />

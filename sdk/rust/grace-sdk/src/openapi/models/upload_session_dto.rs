@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 /// UploadSessionDto : Server state snapshot for a manifest upload session.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UploadSessionDto {
+    #[serde(rename = "BranchId", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<Option<uuid::Uuid>>,
     #[serde(rename = "Class")]
     pub class: Class,
     #[serde(rename = "UploadSessionId")]
@@ -70,6 +72,7 @@ impl UploadSessionDto {
     /// Server state snapshot for a manifest upload session.
     pub fn new(class: Class, upload_session_id: uuid::Uuid, owner_id: uuid::Uuid, organization_id: uuid::Uuid, repository_id: uuid::Uuid, storage_pool_id: String, authorized_scope: String, file_content_hash: String, expected_size: i64, chunking_suite_id: String, sampling_policy_snapshot: String, lifecycle_state: models::UploadSessionLifecycleState, started_at: chrono::DateTime<chrono::FixedOffset>, completed_at: chrono::DateTime<chrono::FixedOffset>, finalized_manifest_address: String, block_upload_intents: Vec<models::BlockUploadIntent>, confirmed_block_uploads: Vec<models::ConfirmedBlockUpload>, dedupe_discovery: models::DedupeDiscoverySnapshot, claimed_reuse_ranges: Vec<models::ClaimedReuseRange>, cleanup_reminder_scheduled_at: chrono::DateTime<chrono::FixedOffset>, cleanup_reminder_operation_id: String, last_operation_id: String) -> UploadSessionDto {
         UploadSessionDto {
+            branch_id: None,
             class,
             upload_session_id,
             owner_id,

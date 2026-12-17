@@ -39,13 +39,14 @@ class ConfirmContentBlockUploadParameters(BaseModel):
     organization_name: Optional[StrictStr] = Field(default=None, alias="OrganizationName")
     repository_id: Optional[StrictStr] = Field(default=None, alias="RepositoryId")
     repository_name: Optional[StrictStr] = Field(default=None, alias="RepositoryName")
+    branch_id: Optional[StrictStr] = Field(default=None, description="Required when relying on BranchWriter. Omit for Repository-wide uploads. Use the same BranchId throughout an UploadSession.", alias="BranchId")
     upload_session_id: Optional[UUID] = Field(default=None, alias="UploadSessionId")
     authorized_scope: Optional[StrictStr] = Field(default=None, alias="AuthorizedScope")
     operation_id: Optional[StrictStr] = Field(default=None, description="Caller-supplied idempotency key for one upload-session operation.", alias="OperationId")
     content_block_address: Optional[Annotated[str, Field(strict=True)]] = Field(default=None, description="Lowercase 64-character BLAKE3-derived ContentBlock address.", alias="ContentBlockAddress")
     payload: Optional[Union[StrictBytes, StrictStr]] = Field(default=None, alias="Payload")
     storage_placement: Optional[ContentBlockStoragePlacement] = Field(default=None, alias="StoragePlacement")
-    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "UploadSessionId", "AuthorizedScope", "OperationId", "ContentBlockAddress", "Payload", "StoragePlacement"]
+    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "BranchId", "UploadSessionId", "AuthorizedScope", "OperationId", "ContentBlockAddress", "Payload", "StoragePlacement"]
 
     @field_validator('content_block_address')
     def content_block_address_validate_regular_expression(cls, value):
@@ -122,6 +123,7 @@ class ConfirmContentBlockUploadParameters(BaseModel):
             "OrganizationName": obj.get("OrganizationName"),
             "RepositoryId": obj.get("RepositoryId"),
             "RepositoryName": obj.get("RepositoryName"),
+            "BranchId": obj.get("BranchId"),
             "UploadSessionId": obj.get("UploadSessionId"),
             "AuthorizedScope": obj.get("AuthorizedScope"),
             "OperationId": obj.get("OperationId"),

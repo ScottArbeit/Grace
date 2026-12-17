@@ -34,6 +34,7 @@ module LibrarySynchronizationWindowsServerTests =
     type private AuthenticatedProxy(serverBaseAddress: string, principalId: string) =
         let client = new HttpClient()
         let requestTrace = ConcurrentQueue<string>()
+        let mutable recoveryObserver: (string -> string -> HttpStatusCode -> string -> bool) option = None
         let mutable dropNextAcceptedSubmit = 0
         let mutable droppedAcceptedSubmitCount = 0
         let mutable submitRequestCount = 0
@@ -167,6 +168,18 @@ module LibrarySynchronizationWindowsServerTests =
                 let! receivedBytes = response.Content.ReadAsByteArrayAsync()
                 let mutable bytes = receivedBytes
 
+                let! dropResponse =
+                    task {
+                        match recoveryObserver with
+                        | Some observe when
+                            path = "/libraries/content/prepare"
+                            || path = "/libraries/changes/submit"
+                            ->
+                            let! request = forward.Content.ReadAsStringAsync()
+                            return observe path request response.StatusCode (System.Text.Encoding.UTF8.GetString receivedBytes)
+                        | _ -> return false
+                    }
+
                 if response.IsSuccessStatusCode
                    && path = "/libraries/bootstrap/start" then
                     let callback =
@@ -219,6 +232,8 @@ module LibrarySynchronizationWindowsServerTests =
                     |> ignore
 
                     context.Response.StatusCode <- 502
+                elif dropResponse then
+                    context.Response.StatusCode <- 502
                 else
                     context.Response.StatusCode <- int response.StatusCode
 
@@ -239,6 +254,9 @@ module LibrarySynchronizationWindowsServerTests =
         do
             app.Run(Microsoft.AspNetCore.Http.RequestDelegate(fun context -> forwardAsync context :> Task))
             app.StartAsync().GetAwaiter().GetResult()
+
+        /// Observe Prepare and Submit after the server replies. Return true to withhold that response from the CLI.
+        member _.ObserveRecovery(observer) = recoveryObserver <- Some observer
 
         /// Supplies the isolated CLI process endpoint.
         member _.BaseAddress = prefix
@@ -1121,8 +1139,8 @@ module LibrarySynchronizationWindowsServerTests =
             use! prepareResponse = contributorClient.PostAsync("/libraries/content/prepare", createJsonContent prepare)
             Assert.That(prepareResponse.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
-            // A caller with no role in the repository is denied the catalog. A nonexistent repository fails ID validation
-            // with 400 before any route's permission check runs; that applies to every repository route, not just this one.
+            // A caller with no role in the repository can't see it, so the catalog route answers not-found, the same answer
+            // a nonexistent repository gets (#1117).
             use outsiderClient = new HttpClient()
             outsiderClient.BaseAddress <- Client.BaseAddress
             outsiderClient.DefaultRequestHeaders.Add("x-grace-user-id", $"{Guid.NewGuid()}")
@@ -1131,7 +1149,7 @@ module LibrarySynchronizationWindowsServerTests =
                 outsiderClient.PostAsync("/libraries/catalog/get", createJsonContent (scopedTo repositoryId (Parameters.Library.GetLibraryCatalogParameters())))
 
             let! outsiderBody = outsiderResponse.Content.ReadAsStringAsync()
-            Assert.That(outsiderResponse.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden), outsiderBody)
+            Assert.That(outsiderResponse.StatusCode, Is.EqualTo(HttpStatusCode.NotFound), outsiderBody)
             Assert.That(outsiderBody, Does.Not.Contain("Library"), "The denial revealed catalog content.")
         }
 
@@ -2210,7 +2228,7 @@ module LibrarySynchronizationWindowsServerTests =
             configuration.RepositoryId <- repositoryId
             let operationsBeforeCapture = Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
             let uploadsBeforeCapture = proxy.ManifestUploadCount
-            do! Grace.CLI.Command.LibrarySynchronization.classifyWatchObservations configuration [| renamed |] CancellationToken.None
+            do! Grace.CLI.Command.LibrarySynchronization.classifyWatchObservations ignore configuration [| renamed |] CancellationToken.None
 
             let scope =
                 Grace.CLI.Command.WorkingDirectoryUpdateCoordination.Scope.create repositoryId copyB
@@ -4792,6 +4810,82 @@ module LibrarySynchronizationWindowsServerTests =
         Assert.That(items, Has.Length.EqualTo(1), $"{copy} holds one live item named {name}.")
         items[0]
 
+    /// One run on each copy carries the readable edits. Releasing the lock is the only change before the retry.
+    [<Test>]
+    let ``a locked Library edit waits while other edits reach the second copy`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync "locked-edit"
+            use proxy = createdProxy
+            let sync copy = requireGraceSuccessAsync copy proxy.BaseAddress (syncCommand "run")
+            let path name = Path.Combine(copyA, "Library", name)
+
+            let initial =
+                [|
+                    "a.txt", "first"
+                    "b.txt", "accepted"
+                    "c.txt", "third"
+                |]
+
+            let changed =
+                [|
+                    "a.txt", "one"
+                    "b.txt", "held edit"
+                    "c.txt", "three"
+                |]
+
+            for name, text in initial do
+                File.WriteAllText(path name, text)
+
+            let! _ = sync copyA
+            let! _ = sync copyB
+            do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] initial [||]
+            let accepted = liveItemNamed copyB repositoryId "b.txt"
+
+            for name, text in changed do
+                File.WriteAllText(path name, text)
+
+            do!
+                task {
+                    use held = File.Open(path "b.txt", FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                    let failure = Assert.Throws<IOException>(Action(fun () -> File.ReadAllBytes(path "b.txt") |> ignore))
+                    Assert.That(failure.HResult, Is.EqualTo(0x80070020))
+                    Console.WriteLine($"Exclusive lock refused a second read of Library/b.txt (HRESULT {failure.HResult:X8}).")
+                    let! partial = sync copyA
+                    Assert.That(partial, Does.Contain("Library/b.txt"))
+                    Assert.That(partial, Does.Contain("locked"))
+                    Assert.That(partial, Does.Contain("\"State\": \"catchingUp\""))
+                    let! _ = sync copyB
+
+                    let expected =
+                        [|
+                            "a.txt", "one"
+                            "b.txt", "accepted"
+                            "c.txt", "three"
+                        |]
+
+                    Assert.That(libraryContents copyB, Is.EqualTo<(string * string) array>(expected))
+                    Assert.That(liveItemNamed copyB repositoryId "b.txt", Is.EqualTo(accepted))
+                }
+
+            Assert.That(libraryContents copyA, Is.EqualTo<(string * string) array>(changed))
+            let! retry = sync copyA
+            Assert.That(retry, Does.Not.Contain("locked"))
+            let! _ = sync copyB
+            do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] changed [||]
+
+            for copy in [| copyA; copyB |] do
+                Assert.That((liveItemNamed copy repositoryId "b.txt").ItemId, Is.EqualTo(accepted.ItemId))
+
+                Assert.That(
+                    (Grace.CLI.LibraryLocalState.readHealth (localDb copy) repositoryId)
+                        .LastFailure,
+                    Is.EqualTo(None)
+                )
+        }
+
     /// #1148: the one local create of this kind on a copy whose receipt is a conflict copy of the given item. Its
     /// SourcePath follows the move, so it's found by its receipt, not by the path it was created at.
     let private conflictCopyCreate copy repositoryId (kind: Grace.Types.Common.ItemKind) (originalItemId: Guid) =
@@ -5812,6 +5906,133 @@ module LibrarySynchronizationWindowsServerTests =
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
 
             do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] [| "renamed.txt", "edited on A" |] [||]
+        }
+
+    /// A real unfinished Start needs the full inactivity hour. Run separately from the regular Windows suite.
+    [<Test; Explicit("Waits one hour for an unfinished Library upload to expire.")>]
+    let ``a lost Prepare and lost expiry receipt carry one Save to both copies`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync "lost-prepare"
+            use proxy = createdProxy
+            let bytes = Array.init 70000 (fun index -> byte ((index * 7) % 251))
+            let path root = Path.Combine(root, "Library", "lost.bin")
+
+            let saves () =
+                Grace.CLI.LibraryLocalState.readOperations (localDb copyA) repositoryId
+                |> Array.filter (fun op -> op.SourcePath = "Library/lost.bin")
+
+            let preparations = ConcurrentQueue<Guid * Guid>()
+            let refusals = ConcurrentQueue<Guid * string>()
+            let submissions = ConcurrentQueue<string * LibraryOperationReceiptDto>()
+
+            proxy.ObserveRecovery (fun route request status body ->
+                match route, status with
+                | "/libraries/content/prepare", HttpStatusCode.OK ->
+                    let p = deserialize<Parameters.Library.PrepareLibraryContentParameters> request
+
+                    let prepared =
+                        (deserialize<GraceReturnValue<LibraryContentPreparationDto>> body)
+                            .ReturnValue
+
+                    preparations.Enqueue((p.OperationId, prepared.UploadSessionId))
+                    preparations.Count = 1
+                | "/libraries/content/prepare", HttpStatusCode.Gone ->
+                    let p = deserialize<Parameters.Library.PrepareLibraryContentParameters> request
+                    refusals.Enqueue((p.OperationId, string (deserialize<GraceError> body).Properties["ReasonCode"]))
+                    false
+                | "/libraries/changes/submit", HttpStatusCode.OK ->
+                    let receipt =
+                        (deserialize<GraceReturnValue<LibraryOperationReceiptDto>> body)
+                            .ReturnValue
+
+                    submissions.Enqueue((request, receipt))
+
+                    submissions.Count = 1
+                    && receipt.ReasonCode = Some RejectionReason.PreparedContentExpired
+                | _ -> false)
+
+            File.WriteAllBytes(path copyA, bytes)
+            let! lost = runGraceAsync copyA proxy.BaseAddress (syncCommand "run")
+            Assert.That(lost.ExitCode, Is.Not.Zero)
+            let save = saves () |> Array.exactlyOne
+            let operation, session = preparations.ToArray() |> Array.exactlyOne
+            Assert.That(operation, Is.EqualTo save.OperationId)
+
+            Assert.That(
+                save.RequestJson.IsNone
+                && not save.Uploaded
+                && not save.Terminal,
+                Is.True
+            )
+
+            Assert.That(proxy.SubmitRequestCount, Is.Zero)
+
+            do! Task.Delay(TimeSpan.FromHours 1.)
+            let mutable beforeSend = None
+
+            proxy.BeforeNextSubmit (fun () ->
+                beforeSend <- (saves () |> Array.exactlyOne).RequestJson
+                Task.CompletedTask)
+
+            let! lostReceipt = runGraceAsync copyA proxy.BaseAddress (syncCommand "run")
+            Assert.That(lostReceipt.ExitCode, Is.Not.Zero)
+            Assert.That(refusals.ToArray() |> Array.exactlyOne, Is.EqualTo((operation, RejectionReason.PreparedContentExpired)))
+            let pending = saves () |> Array.exactlyOne
+            let frozen = pending.RequestJson.Value
+            Assert.That(beforeSend, Is.EqualTo(Some frozen))
+
+            Assert.That(
+                pending.Receipt.IsNone
+                && not pending.Terminal
+                && not pending.Uploaded,
+                Is.True
+            )
+
+            Assert.That(proxy.ManifestUploadCount, Is.Zero)
+            let request = deserialize<Parameters.Library.SubmitLibraryChangeParameters> frozen
+            Assert.That(request.UploadSessionId.Value, Is.EqualTo session)
+            Assert.That(request.OperationId, Is.EqualTo operation)
+            let sent, rejected = submissions.ToArray() |> Array.exactlyOne
+            Assert.That(serialize (deserialize<Parameters.Library.SubmitLibraryChangeParameters> sent), Is.EqualTo frozen)
+            Assert.That(rejected.OperationId, Is.EqualTo operation)
+            Assert.That(rejected.Outcome, Is.EqualTo OutcomeKind.Rejected)
+            Assert.That(rejected.ReasonCode, Is.EqualTo(Some RejectionReason.PreparedContentExpired))
+
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            let attempts = submissions.ToArray()
+            Assert.That(attempts.Length, Is.EqualTo 3)
+            Assert.That(attempts[1], Is.EqualTo((sent, rejected)))
+            let all = saves ()
+            Assert.That(all.Length, Is.EqualTo 2)
+
+            let retired =
+                all
+                |> Array.find (fun op -> op.OperationId = operation)
+
+            Assert.That(retired.Terminal, Is.True)
+            Assert.That(retired.Receipt.Value, Is.EqualTo rejected)
+
+            let replacement =
+                Grace.CLI.LibraryOperation.carrying all operation
+                |> Option.get
+
+            Assert.That(replacement.OperationId, Is.Not.EqualTo operation)
+            Assert.That(replacement.SourceObject, Is.EqualTo save.SourceObject)
+
+            Assert.That(
+                replacement.Accepted.IsSome
+                && replacement.Terminal,
+                Is.True
+            )
+
+            Assert.That((snd attempts[2]).OperationId, Is.EqualTo replacement.OperationId)
+            Assert.That(proxy.ManifestUploadCount, Is.EqualTo 1)
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            Assert.That(File.ReadAllBytes(path copyA), Is.EqualTo bytes)
+            Assert.That(File.ReadAllBytes(path copyB), Is.EqualTo bytes)
         }
 
     /// #1145 "Prepare after the window": A's save uploads, and the copy loses the answer to the upload's finish, so it

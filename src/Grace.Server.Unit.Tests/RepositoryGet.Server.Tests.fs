@@ -2,9 +2,7 @@ namespace Grace.Server.Tests
 
 open Grace.Actors.Extensions.MemoryCache
 open Grace.Server
-open Grace.Server.Middleware
 open Grace.Shared.Utilities
-open Grace.Shared.Validation.Errors
 open Grace.Types.Common
 open Grace.Types.Repository
 open NodaTime
@@ -13,8 +11,8 @@ open System
 open System.Threading.Tasks
 
 /// Proves #1155 without hosting Grace: `POST /repository/get` answers from its one read of the Repository record, and
-/// a record that is gone, or recorded under another owner or organization, gets the missing-repository answer that
-/// ValidateIds gives, whatever the server's caches still say.
+/// a record that is gone, or recorded under another owner or organization, gets no answer from the record, so the route
+/// gives the not-found answer ValidateIds gives a missing repository (#1117), whatever the server's caches still say.
 [<NonParallelizable>]
 type RepositoryGetRecordCheck() =
 
@@ -47,7 +45,7 @@ type RepositoryGetRecordCheck() =
         }
 
     /// Runs the route's check over `record`, counting how many times it reads the record.
-    let readOnce (scope: GraceIds) (requestedRepositoryId: string) (record: RepositoryDto) =
+    let readOnce (scope: GraceIds) (record: RepositoryDto) =
         task {
             let mutable reads = 0
 
@@ -55,24 +53,15 @@ type RepositoryGetRecordCheck() =
                 reads <- reads + 1
                 Task.FromResult record
 
-            let! result = Repository.readRepositoryForRequest scope requestedRepositoryId "correlation-1155" read
+            let! result = Repository.readRepositoryForRequest scope read
             return result, reads
         }
 
-    /// Requires the missing-repository answer ValidateIds gives for `requestedRepositoryId`.
-    let assertMissing (result: Result<RepositoryDto, GraceError>) (requestedRepositoryId: string) (expected: RepositoryError) =
+    /// Requires that the record doesn't answer, so the route answers as for a missing repository.
+    let assertMissing (result: RepositoryDto option) =
         match result with
-        | Ok repository -> Assert.Fail($"A gone or foreign record must not be answered; got {serialize repository}.")
-        | Error error ->
-            let validateIds =
-                GraceError.Create
-                    (ValidateIdsDecisions.notFoundErrorMessage ValidateIdsDecisions.EntityKind.Repository requestedRepositoryId)
-                    "correlation-1155"
-
-            Assert.That(error.Error, Is.EqualTo(RepositoryError.getErrorMessage expected))
-            Assert.That(error.Error, Is.EqualTo validateIds.Error, "The same message ValidateIds gives.")
-            Assert.That(error.CorrelationId, Is.EqualTo validateIds.CorrelationId)
-            Assert.That(error.Properties, Is.Empty, "ValidateIds adds no properties to its missing-repository answer.")
+        | Some repository -> Assert.Fail($"A gone or foreign record must not be answered; got {serialize repository}.")
+        | None -> ()
 
     /// A record in the request's owner and organization is the answer, from one read.
     [<Test>]
@@ -80,9 +69,9 @@ type RepositoryGetRecordCheck() =
         task {
             let scope = newScope ()
             let record = recordedUnder scope scope.OwnerId scope.OrganizationId
-            let! result, reads = readOnce scope scope.RepositoryIdString record
+            let! result, reads = readOnce scope record
 
-            Assert.That(result, Is.EqualTo(Ok record: Result<RepositoryDto, GraceError>))
+            Assert.That(result, Is.EqualTo(Some record))
             Assert.That(reads, Is.EqualTo 1, "A warm POST /repository/get makes exactly one Repository grain call.")
         }
 
@@ -95,31 +84,20 @@ type RepositoryGetRecordCheck() =
             let record =
                 { recordedUnder scope scope.OwnerId scope.OrganizationId with DeletedAt = Some(Instant.FromUtc(2026, 12, 4, 1, 0)); DeleteReason = "logical" }
 
-            let! result, reads = readOnce scope scope.RepositoryIdString record
+            let! result, reads = readOnce scope record
 
-            Assert.That(result, Is.EqualTo(Ok record: Result<RepositoryDto, GraceError>))
+            Assert.That(result, Is.EqualTo(Some record))
             Assert.That(reads, Is.EqualTo 1)
         }
 
-    /// A physically deleted record reads as the default RepositoryDto; a request by ID gets the missing-ID answer.
+    /// A physically deleted record reads as the default RepositoryDto, and answers like a missing repository.
     [<Test>]
-    member _.``a gone record named by ID answers like a missing repository ID``() =
+    member _.``a gone record answers like a missing repository``() =
         task {
             let scope = newScope ()
-            let! result, reads = readOnce scope scope.RepositoryIdString RepositoryDto.Default
+            let! result, reads = readOnce scope RepositoryDto.Default
 
-            assertMissing result scope.RepositoryIdString RepositoryError.RepositoryIdDoesNotExist
-            Assert.That(reads, Is.EqualTo 1, "The check adds no read.")
-        }
-
-    /// A request that named the repository by name sends no ID, and gets the missing-name answer.
-    [<Test>]
-    member _.``a gone record named by name answers like a missing repository name``() =
-        task {
-            let scope = newScope ()
-            let! result, reads = readOnce scope String.Empty RepositoryDto.Default
-
-            assertMissing result String.Empty RepositoryError.RepositoryDoesNotExist
+            assertMissing result
             Assert.That(reads, Is.EqualTo 1, "The check adds no read.")
         }
 
@@ -130,9 +108,9 @@ type RepositoryGetRecordCheck() =
         task {
             let scope = newScope ()
             let record = recordedUnder scope scope.OwnerId (Guid.NewGuid())
-            let! result, _ = readOnce scope scope.RepositoryIdString record
+            let! result, _ = readOnce scope record
 
-            assertMissing result scope.RepositoryIdString RepositoryError.RepositoryIdDoesNotExist
+            assertMissing result
         }
 
     /// The same holds for a new repository with the ID under another owner.
@@ -141,9 +119,9 @@ type RepositoryGetRecordCheck() =
         task {
             let scope = newScope ()
             let record = recordedUnder scope (Guid.NewGuid()) scope.OrganizationId
-            let! result, _ = readOnce scope scope.RepositoryIdString record
+            let! result, _ = readOnce scope record
 
-            assertMissing result scope.RepositoryIdString RepositoryError.RepositoryIdDoesNotExist
+            assertMissing result
         }
 
     /// A warm existence check answers from the server's cache alone. This process has no Orleans client, so any grain

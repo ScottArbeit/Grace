@@ -423,6 +423,8 @@ type ManifestContributionAccountingServerTests() =
         Assert.That(document.Keys, Does.Not.Contain("Id"))
         Assert.That(document["id"], Is.EqualTo("relationship-id"))
         Assert.That(document["PartitionKey"], Is.EqualTo("relationship-partition"))
+        Assert.That(document["PartitionKey2"], Is.EqualTo("ExactRelationship"))
+        Assert.That(document["PartitionKey3"], Is.EqualTo("relationship-id"))
 
     /// Verifies duplicate subscriber delivery converges through the same exact identities for every ReferenceType.
     [<Test>]
@@ -720,9 +722,52 @@ type ManifestContributionAccountingServerTests() =
             )
         }
 
+    /// Only a terminal empty page proves absence. An incomplete read must reach the caller as an error.
+    [<TestCase("complete", 1); TestCase("continued", 2); TestCase("repeat", 2); TestCase("blank", 1); TestCase("error", 2)>]
+    member _.IncomingRelationshipRequiresCompleteReadBeforeReportingAbsence(scenario: string, expectedReads: int) =
+        task {
+            let mutable reads = 0
+
+            let store =
+                { new IExactRelationshipStore with
+                    member _.EnsurePresentAsync(_, _) = failwith "Unexpected write."
+                    member _.EnsureAbsentAsync(_, _) = failwith "Unexpected write."
+                    member _.VerifyAsync(_, _) = failwith "Unexpected point read."
+
+                    member _.EnumerateAsync(_, _, token, _) =
+                        reads <- reads + 1
+                        Assert.That(reads, Is.LessThanOrEqualTo(expectedReads))
+
+                        match scenario, token with
+                        | "complete", None
+                        | "continued", Some "next" -> Task.FromResult { Relationships = Array.empty; ContinuationToken = None }
+                        | "error", Some "next" -> Task.FromException<ExactRelationshipPage>(TimeoutException())
+                        | "blank", None -> Task.FromResult { Relationships = Array.empty; ContinuationToken = Some " " }
+                        | "repeat", Some "next"
+                        | _, None -> Task.FromResult { Relationships = Array.empty; ContinuationToken = Some "next" }
+                        | _ -> failwith "Unexpected continuation."
+                }
+
+            let operation = DirectoryVersionActor.readIncomingRelationship store repositoryId currentDirectoryVersionId CancellationToken.None
+
+            match scenario with
+            | "complete"
+            | "continued" ->
+                let! relationships = operation
+                Assert.That(relationships, Is.Empty)
+            | "error" ->
+                let! _ = Assert.ThrowsAsync<TimeoutException>(Func<Task>(fun () -> operation))
+                ()
+            | _ ->
+                let! _ = Assert.ThrowsAsync<InvalidOperationException>(Func<Task>(fun () -> operation))
+                ()
+
+            Assert.That(reads, Is.EqualTo(expectedReads))
+        }
+
     /// Verifies an already-retained shared child gains the new edge without walking its subtree again.
-    [<Test>]
-    member _.ReferenceCreatedStopsAtSharedChildWithExistingIncomingRelationship() =
+    [<TestCase(0); TestCase(2)>]
+    member _.ReferenceCreatedStopsAtSharedChildWithExistingIncomingRelationship(emptyPages: int) =
         task {
             let childDirectoryVersionId = Guid.Parse("aaaaaaaa-7290-4000-8000-aaaaaaaaaaaa")
             let existingReferenceId = Guid.Parse("bbbbbbbb-7290-4000-8000-bbbbbbbbbbbb")
@@ -746,6 +791,7 @@ type ManifestContributionAccountingServerTests() =
                     ]
                 )
 
+            let mutable pagesRead = 0
             let mutable childReads = 0
             let mutable manifestWrites = 0
 
@@ -761,18 +807,16 @@ type ManifestContributionAccountingServerTests() =
 
                     member _.EnsureAbsentAsync(_, _) = Task.FromResult ExactRelationshipWriteOutcome.AlreadyConverged
 
-                    member _.EnumerateAsync(partition, bound, _, _) =
-                        let maximumCount = ExactRelationshipReadBound.value bound
+                    member _.EnumerateAsync(partition, bound, token, _) =
+                        Assert.That(partition, Is.EqualTo(ExactRelationshipPartition.IncomingDirectoryVersion(repositoryId, childDirectoryVersionId)))
+                        Assert.That(ExactRelationshipReadBound.value bound, Is.EqualTo(1))
+                        Assert.That(token, Is.EqualTo(if pagesRead = 0 then None else Some(string pagesRead)))
+                        pagesRead <- pagesRead + 1
 
-                        Task.FromResult
-                            {
-                                Relationships =
-                                    storedRelationships
-                                    |> Seq.filter (fun relationship -> ExactRelationshipKey.partition relationship = Ok partition)
-                                    |> Seq.truncate maximumCount
-                                    |> Seq.toArray
-                                ContinuationToken = None
-                            }
+                        if pagesRead <= emptyPages then
+                            Task.FromResult { Relationships = Array.empty; ContinuationToken = Some(string pagesRead) }
+                        else
+                            Task.FromResult { Relationships = storedRelationships |> Seq.toArray; ContinuationToken = Some "unused" }
 
                     member _.VerifyAsync(relationship, _) =
                         Task.FromResult(
@@ -820,6 +864,7 @@ type ManifestContributionAccountingServerTests() =
                 )
             )
 
+            Assert.That(pagesRead, Is.EqualTo(emptyPages + 1))
             Assert.That(childReads, Is.EqualTo(1), "The child is reread only to validate the exact edge before mutation.")
             Assert.That(manifestWrites, Is.Zero, "An existing incoming edge proves the shared child's contents were already converged.")
         }

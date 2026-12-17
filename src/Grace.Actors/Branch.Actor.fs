@@ -667,6 +667,41 @@ module Branch =
         /// Requests deactivation without exposing the inherited protected call to a task state machine.
         member private this.DeactivateActorOnIdle() = this.DeactivateOnIdle()
 
+        /// Release the stored and current names before erasing the history needed to retry a failed clear.
+        member private this.EraseBranch correlationId =
+            let repositoryId, branchId = branchDto.RepositoryId, branchDto.BranchId
+
+            let createdName =
+                state.State
+                |> Seq.tryPick (fun e ->
+                    match e.Event with
+                    | Created (_, name, _, _, _, _, _, _) -> Some name
+                    | _ -> None)
+
+            releaseNamesThenErase
+                nameLookupGate
+                (namesReleasedByPhysicalDeletion createdName branchDto.BranchName)
+                (branchNameKey (string repositoryId))
+                (fun name ->
+                    task {
+                        if memoryCache.GetBranchNameEntry(repositoryId, name) = Some branchId then
+                            memoryCache.RemoveBranchNameEntry(repositoryId, name)
+
+                        let actor = BranchName.CreateActorProxy repositoryId name correlationId
+                        do! actor.ClearBranchId branchId correlationId
+                    })
+                (fun () ->
+                    task {
+                        // A lost clear reply must not leave a cached ID after storage is gone.
+                        memoryCache.RemoveBranchIdEntry branchId
+                        memoryCache.RemoveDeletedBranchIdEntry branchId
+                        // Storage may have committed even if the reply failed. Reload before answering another lookup.
+                        try
+                            do! state.ClearStateAsync()
+                        finally
+                            this.DeactivateActorOnIdle()
+                    })
+
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
 
@@ -717,7 +752,9 @@ module Branch =
                     | Rebased referenceId -> applyReferenceIdMetadata branchEvent.Metadata.Properties referenceId
                     | _ -> ()
 
-                    if shouldPersistAndPublishBranchEvent branchEvent.Event then
+                    // Physical deletion already cleared storage. Publish the event without recreating the record.
+                    if branchEvent.Event <> PhysicalDeleted
+                       && shouldPersistAndPublishBranchEvent branchEvent.Event then
                         match! persistBranchEventWithDurableRecovery state branchEvent with
                         | Persisted -> ()
                         | FailedRecovered writeError ->
@@ -786,8 +823,7 @@ module Branch =
                     | ReminderTypes.PhysicalDeletion, ReminderState.BranchPhysicalDeletion physicalDeletionReminderState ->
                         this.correlationId <- physicalDeletionReminderState.CorrelationId
 
-                        // Delete saved state for this actor.
-                        do! state.ClearStateAsync()
+                        do! this.EraseBranch this.correlationId
 
                         log.LogInformation(
                             "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for branch; RepositoryId: {repositoryId}; BranchId: {branchId}; BranchName: {branchName}; ParentBranchId: {parentBranchId}; deleteReason: {deleteReason}.",
@@ -801,7 +837,6 @@ module Branch =
                             physicalDeletionReminderState.DeleteReason
                         )
 
-                        this.DeactivateActorOnIdle()
                         return Ok()
                     | reminderType, state ->
                         return
@@ -837,6 +872,14 @@ module Branch =
 
             /// Routes a public actor command to the domain operation that validates and persists it.
             member this.Handle command metadata =
+                (this :> IBranchActor)
+                    .HandleWithDirectoryPermissions
+                    command
+                    metadata
+                    None
+
+            /// The server supplies the caller's current paths separately from persisted event metadata.
+            member this.HandleWithDirectoryPermissions command metadata permissions =
                 /// Checks whether command validation succeeded before emitting the domain event.
                 let isValid (command: BranchCommand) (metadata: EventMetadata) referenceDisposition =
                     task {
@@ -920,7 +963,56 @@ module Branch =
                             Reference.ReferenceCreatedRequiresBrokerAcceptanceProperty
                         ] <- string requiresBrokerAcceptance
 
-                        return! referenceActor.Handle referenceCommand metadata
+                        match permissions with
+                        | None -> return! referenceActor.Handle referenceCommand metadata
+                        | Some (expectedRepository, expectedBranch, grants, denials) ->
+                            let forbidden = Error(GraceError.Create "Reference path permission denied." metadata.CorrelationId)
+
+                            if expectedRepository <> repositoryId
+                               || expectedBranch <> branchId
+                               || branchDto.DeletedAt.IsSome
+                               || Array.isEmpty grants then
+                                return forbidden
+                            elif Array.isEmpty denials
+                                 && Array.contains RootDirectoryPath grants then
+                                return! referenceActor.Handle referenceCommand metadata
+                            else
+                                // A previous Reference can be durable even when its publication failed.
+                                let! destination = updateLatestReferences branchDto metadata.CorrelationId
+
+                                if
+                                    not (BranchDto.IsValidPublicProjection destination)
+                                    || destination.LatestReference.DirectoryId = Guid.Empty
+                                then
+                                    raise (InvalidOperationException "Cannot determine the destination Branch tree.")
+
+                                branchDto <- destination
+                                let mutable missing = None
+
+                                let load id =
+                                    task {
+                                        let actor = DirectoryVersion.CreateActorProxy id repositoryId metadata.CorrelationId
+                                        let! dto = actor.Get metadata.CorrelationId
+
+                                        if dto.DirectoryVersion.DirectoryVersionId = Guid.Empty
+                                           || dto.DeletedAt.IsSome then
+                                            missing <- Some id
+
+                                        return dto.DirectoryVersion
+                                    }
+
+                                let! allowed =
+                                    Authorization.checkDirectoryChanges (grants, denials) repositoryId load destination.LatestReference.DirectoryId directoryId
+
+                                match missing with
+                                | Some id ->
+                                    return
+                                        Error(
+                                            GraceError.Create "DirectoryVersion does not exist." metadata.CorrelationId
+                                            |> Grace.Types.DirectoryVersion.MissingDirectoryVersions.addTo [ id ]
+                                        )
+                                | None when allowed -> return! referenceActor.Handle referenceCommand metadata
+                                | None -> return forbidden
                     }
 
                 /// Creates a strict Reference with the identity owned by its producer contract.
@@ -1558,9 +1650,7 @@ module Branch =
 
                                                     return Ok(LogicalDeleted(force, deleteReason, reassignChildBranches, newParentBranchId))
                                     | DeletePhysical ->
-                                        // Delete the state from storage, and deactivate the actor.
-                                        do! state.ClearStateAsync()
-                                        this.DeactivateActorOnIdle()
+                                        do! this.EraseBranch metadata.CorrelationId
                                         return Ok PhysicalDeleted
                                     | Undelete -> return Ok Undeleted
                                 }

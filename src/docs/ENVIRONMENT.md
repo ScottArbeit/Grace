@@ -293,8 +293,13 @@ These capture failure classification, retryability, cleanup notes, and runtime m
 
 ### Operations SQL
 
-- `grace__operations__sql__connectionstring`: SQL Server connection string for the `GraceOperations` database. Aspire
-  and the infrastructure lab pass it to Grace Server. DebugAzure and the infrastructure lab point it at Azure SQL.
+- `grace__operations__sql__connectionstring` selects the persistent SQL Server 2025 development database on Workstation
+  for DebugLocal, including isolated launches. DebugAzure and the infrastructure lab point it at Azure SQL.
+- `GRACE_TEST_OPERATIONS_SQL_CONNECTION_STRING` selects the separate SQL Server 2025 test database on Workstation.
+  Local hosted tests require this setting in the test process and never fall back to the development database.
+  Both local databases have the `ops` schema and `ops.RepositoryStorageChange` table provisioned in advance.
+- Hosted GitHub Actions jobs set `GRACE_TEST_OPERATIONS_SQL_CONTAINER=1` to start a per-run Aspire SQL Server
+  container with the `2025-latest` tag. Leave this unset for local runs.
 
 ### Redis
 
@@ -336,6 +341,17 @@ counter/workflow snapshots remain responsible for correctness.
   has its own network stack, so it doesn't coordinate with a Windows run. Orleans listens with `SO_REUSEADDR`, so on Windows a
   second silo on a port another listener holds starts without an error. When these are set, `Grace.Server` stops at
   startup if another listener shares either port.
+
+### Grace Cache
+
+- `Cache__DatabasePath` and `Cache__ManagedRoot`: where `Grace.Cache` keeps its database file and the ZIPs it stores.
+  Set both or neither: the database records which ZIPs its managed root holds, so setting only one stops startup.
+  With neither set, a DebugLocal run uses `Grace/Cache/DebugLocal` in your local application data, and
+  `dotnet run --project src/Grace.Cache` with its launch profile uses `Grace/Cache/Standalone`, so the two can run at
+  once. Any other launch of `Grace.Cache` exits at startup unless both are set. A `GRACE_TEST_FIXED_PORTS` test run keeps
+  them in its own run folder. Other hosted test runs don't host `Grace.Cache`; each test that needs one starts its own
+  with paths it owns.
+- `GRACE_CACHE_MAX_CONCURRENT_FILLS`: how many different ZIPs `Grace.Cache` fills at once (default `4`).
 
 ### Pub/Sub Routing
 

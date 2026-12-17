@@ -245,8 +245,9 @@ module ContentBlockFormat =
 
                             Ok records
 
-    /// Parses the Grace binary block format and verifies chunk hashes before returning decoded chunks.
-    let decode (payload: byte array) =
+    /// Reads the footer, checks the trailer checksum, and parses the trailer. Returns where the chunk data ends and the
+    /// trailer's chunk records, without reading the chunk bytes.
+    let private readVerifiedTrailer (payload: byte array) =
         if isNull payload then
             Error NullPayload
         elif payload.Length < TrailerHeaderLength + FooterLength then
@@ -273,56 +274,67 @@ module ContentBlockFormat =
                     if not (sequenceEqual expectedTrailerHash actualTrailerHash) then
                         Error TrailerChecksumMismatch
                     else
-                        match parseTrailer trailer with
-                        | Error error -> Error error
-                        | Ok records ->
-                            let mutable logicalOffset = 0L
-                            let decodedChunks = ResizeArray<ContentBlockChunk>()
-                            let mutable error = None
-                            let mutable index = 0
+                        parseTrailer trailer
+                        |> Result.map (fun records -> trailerStart, records)
 
-                            while index < records.Length && Option.isNone error do
-                                let physicalOffset, length, expectedAddress = records[index]
+    /// Reads a block's ordered chunk addresses from its trailer and derives the block address from them, without hashing
+    /// the chunk bytes. The address commits to the chunk list, so a caller that checks it against the expected block
+    /// address knows the list is that block's.
+    let readChunkAddresses (payload: byte array) =
+        readVerifiedTrailer payload
+        |> Result.map (fun (_, records) ->
+            let chunkAddresses =
+                records
+                |> Array.map (fun (_, _, address) -> address)
 
-                                if physicalOffset < 0L then
-                                    error <- Some InvalidTrailer
-                                elif length = 0u || length > uint32 Int32.MaxValue then
-                                    error <- Some InvalidTrailer
-                                elif logicalOffset + int64 length > int64 trailerStart then
-                                    error <- Some InvalidTrailer
-                                else
-                                    let chunkBytes = copyRange payload (int logicalOffset) (int length)
-                                    let actualAddress = ContentAddress.computeChunkAddress chunkBytes
+            ContentAddress.computeContentBlockAddress FormatName chunkAddresses, chunkAddresses)
 
-                                    if actualAddress <> expectedAddress then
-                                        error <- Some(ChunkAddressMismatch(index, expectedAddress, actualAddress))
-                                    else
-                                        decodedChunks.Add(
-                                            {
-                                                PhysicalOffset = physicalOffset
-                                                LogicalOffset = logicalOffset
-                                                Length = int length
-                                                Address = actualAddress
-                                                Bytes = chunkBytes
-                                            }
-                                        )
+    /// Parses the Grace binary block format and verifies chunk hashes before returning decoded chunks.
+    let decode (payload: byte array) =
+        match readVerifiedTrailer payload with
+        | Error error -> Error error
+        | Ok (trailerStart, records) ->
+            let mutable logicalOffset = 0L
+            let decodedChunks = ResizeArray<ContentBlockChunk>()
+            let mutable error = None
+            let mutable index = 0
 
-                                        logicalOffset <- logicalOffset + int64 length
+            while index < records.Length && Option.isNone error do
+                let physicalOffset, length, expectedAddress = records[index]
 
-                                index <- index + 1
+                if physicalOffset < 0L then
+                    error <- Some InvalidTrailer
+                elif length = 0u || length > uint32 Int32.MaxValue then
+                    error <- Some InvalidTrailer
+                elif logicalOffset + int64 length > int64 trailerStart then
+                    error <- Some InvalidTrailer
+                else
+                    let chunkBytes = copyRange payload (int logicalOffset) (int length)
+                    let actualAddress = ContentAddress.computeChunkAddress chunkBytes
 
-                            match error with
-                            | Some error -> Error error
-                            | None when logicalOffset <> int64 trailerStart -> Error InvalidTrailer
-                            | None ->
-                                let chunks = decodedChunks.ToArray()
+                    if actualAddress <> expectedAddress then
+                        error <- Some(ChunkAddressMismatch(index, expectedAddress, actualAddress))
+                    else
+                        decodedChunks.Add(
+                            { PhysicalOffset = physicalOffset; LogicalOffset = logicalOffset; Length = int length; Address = actualAddress; Bytes = chunkBytes }
+                        )
 
-                                let address =
-                                    chunks
-                                    |> Array.map (fun chunk -> chunk.Address)
-                                    |> ContentAddress.computeContentBlockAddress FormatName
+                        logicalOffset <- logicalOffset + int64 length
 
-                                Ok({ Address = address; Payload = copyRange payload 0 trailerStart; Chunks = chunks }: DecodedContentBlock)
+                index <- index + 1
+
+            match error with
+            | Some error -> Error error
+            | None when logicalOffset <> int64 trailerStart -> Error InvalidTrailer
+            | None ->
+                let chunks = decodedChunks.ToArray()
+
+                let address =
+                    chunks
+                    |> Array.map (fun chunk -> chunk.Address)
+                    |> ContentAddress.computeContentBlockAddress FormatName
+
+                Ok({ Address = address; Payload = copyRange payload 0 trailerStart; Chunks = chunks }: DecodedContentBlock)
 
     /// Validates address.
     let validateAddress expectedAddress decodedBlock =

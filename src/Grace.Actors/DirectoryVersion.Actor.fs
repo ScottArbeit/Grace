@@ -555,29 +555,13 @@ module DirectoryVersion =
                 | None -> Ok()
         }
 
-    /// Validates manifest references for save boundary before the operation continues.
+    /// Validates manifest references for save boundary before the operation continues. Each manifest record is read once.
     let private validateManifestReferencesForSaveBoundary repositoryId correlationId manifestReferences =
-        /// Returns scoped range presence data from the DirectoryVersion actor state or related storage.
-        let getScopedRangePresence storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress query =
-            task {
-                let dedupeIndexActor = orleansClient.CreateActorProxyWithCorrelationId<IDedupeIndexActor>("dedupe-index:v1", correlationId)
-
-                match!
-                    dedupeIndexActor.TryGetFinalizedScopedContentBlockMetadata
-                        (
-                            storagePoolId,
-                            repositoryId,
-                            authorizedScope,
-                            manifestAddress,
-                            contentBlockAddress,
-                            correlationId
-                        )
-                    with
-                | Some metadata -> return Grace.Types.ContentBlockMetadata.rangePresence metadata query
-                | None -> return ContentBlockRangePresence.Absent
-            }
-
-        validateManifestReferencesForSaveBoundaryWithResolver getScopedRangePresence repositoryId correlationId manifestReferences
+        validateManifestReferencesForSaveBoundaryWithResolver
+            (DedupeIndexActor.scopedRangePresenceResolver correlationId)
+            repositoryId
+            correlationId
+            manifestReferences
 
     /// Reports whether physical deletion must wait or may clear the DirectoryVersion actor state.
     type PhysicalDeletionDisposition =
@@ -610,11 +594,39 @@ module DirectoryVersion =
         RepositoryContentCounterOperationId
             $"directory-version:{relationship.DirectoryVersionId:N}:{relationship.StoragePoolId}:{relationship.ManifestAddress}:remove"
 
-    /// Caps the physical-deletion incoming probe at the first relationship that blocks deletion.
+    /// Caps each incoming page at one relationship for both retention and deletion.
     let private oneIncomingRelationshipBound =
         match ExactRelationshipReadBound.create 1 with
         | Ok bound -> bound
         | Error error -> invalidOp error
+
+    /// Stop on the first relationship. Empty pages prove absence only when the partition is exhausted.
+    let readIncomingRelationship (store: IExactRelationshipStore) repositoryId directoryVersionId (cancellationToken: CancellationToken) =
+        task {
+            let partition = ExactRelationshipPartition.IncomingDirectoryVersion(repositoryId, directoryVersionId)
+            let tokens = HashSet<string>(StringComparer.Ordinal)
+            let mutable token = None
+            let mutable reading = true
+            let mutable relationships = Array.empty
+
+            while reading do
+                cancellationToken.ThrowIfCancellationRequested()
+                let! page = store.EnumerateAsync(partition, oneIncomingRelationshipBound, token, cancellationToken)
+                relationships <- page.Relationships
+
+                match page.ContinuationToken with
+                | Some next when relationships.Length = 0 ->
+                    if
+                        String.IsNullOrWhiteSpace next
+                        || not (tokens.Add next)
+                    then
+                        invalidOp "Incoming relationship enumeration returned a blank or repeated continuation token."
+
+                    token <- Some next
+                | _ -> reading <- false
+
+            return relationships
+        }
 
     /// Builds the shared repository, storage-pool, and manifest actor key.
     let private manifestAccountingPrimaryKey (repositoryId: RepositoryId) (storagePoolId: StoragePoolId) (manifestAddress: ManifestAddress) =
@@ -978,24 +990,7 @@ module DirectoryVersion =
         /// Supplies the exact relationship store and manifest counter to physical deletion.
         member private this.PhysicalDeletionDependencies() : PhysicalDeletionDependencies =
             {
-                EnumerateIncoming =
-                    fun repositoryId directoryVersionId cancellationToken ->
-                        task {
-                            // An empty page with a continuation token isn't the end: Cosmos can return one while the
-                            // partition still holds relationships, so read on until a relationship or the end.
-                            let partition = ExactRelationshipPartition.IncomingDirectoryVersion(repositoryId, directoryVersionId)
-                            let! first = exactRelationships.EnumerateAsync(partition, oneIncomingRelationshipBound, None, cancellationToken)
-                            let mutable page = first
-
-                            while page.Relationships.Length = 0
-                                  && page.ContinuationToken.IsSome do
-                                let! next =
-                                    exactRelationships.EnumerateAsync(partition, oneIncomingRelationshipBound, page.ContinuationToken, cancellationToken)
-
-                                page <- next
-
-                            return page.Relationships
-                        }
+                EnumerateIncoming = readIncomingRelationship exactRelationships
                 Verify = fun relationship cancellationToken -> exactRelationships.VerifyAsync(relationship, cancellationToken)
                 EnsureAbsent = fun relationship cancellationToken -> exactRelationships.EnsureAbsentAsync(relationship, cancellationToken)
                 ReleaseManifest =
@@ -1004,7 +999,7 @@ module DirectoryVersion =
                 ConfirmManifestRelease = fun relationship metadata _ -> this.ConfirmManifestRelease(relationship, metadata)
             }
 
-        /// Runs the one-shot incoming check and restart-safe outgoing convergence for physical deletion.
+        /// Runs the paginated incoming check and restart-safe outgoing convergence for physical deletion.
         member private this.ConvergePhysicalDeletion(metadata: EventMetadata, cancellationToken: CancellationToken) =
             convergePhysicalDeletionWith (this.PhysicalDeletionDependencies()) directoryVersionDto metadata cancellationToken
 

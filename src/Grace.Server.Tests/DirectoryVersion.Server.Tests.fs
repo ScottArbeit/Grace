@@ -68,7 +68,8 @@ module DirectoryVersionServerTestHelpers =
 
     /// Builds create parameters for route calls.
     let createParameters (directoryVersion: DirectoryVersionModel) =
-        let parameters = Parameters.DirectoryVersion.CreateParameters()
+        let index = Array.findIndex ((=) (string directoryVersion.RepositoryId)) repositoryIds
+        let parameters = Parameters.DirectoryVersion.CreateParameters(BranchId = repositoryDefaultBranchIds[index])
         parameters.OwnerId <- ownerId
         parameters.OrganizationId <- organizationId
         parameters.RepositoryId <- $"{directoryVersion.RepositoryId}"
@@ -110,7 +111,8 @@ module DirectoryVersionServerTestHelpers =
 
     /// Builds save parameters for route calls.
     let saveParameters (repositoryId: string) (directoryVersions: DirectoryVersionModel seq) =
-        let parameters = Parameters.DirectoryVersion.SaveDirectoryVersionsParameters()
+        let index = Array.findIndex ((=) repositoryId) repositoryIds
+        let parameters = Parameters.DirectoryVersion.SaveDirectoryVersionsParameters(BranchId = repositoryDefaultBranchIds[index])
         parameters.OwnerId <- ownerId
         parameters.OrganizationId <- organizationId
         parameters.RepositoryId <- repositoryId
@@ -438,13 +440,17 @@ type DirectoryVersionServer() =
 
             use cosmos = AspireTestHost.createCosmosClient HostState.Value
             let container = cosmos.GetContainer(HostState.Value.CosmosDatabaseName, HostState.Value.CosmosContainerName)
-            let partitionKey = PartitionKey(repositoryId)
+
 
             let query =
-                QueryDefinition("SELECT * FROM c WHERE c.State[0].Event.created.DirectoryVersionId = @directoryVersionId")
+                QueryDefinition(
+                    "SELECT * FROM c WHERE c.PartitionKey = @repo AND c.PartitionKey2 = @type AND c.State[0].Event.created.DirectoryVersionId = @directoryVersionId"
+                )
+                    .WithParameter("@repo", repositoryId)
+                    .WithParameter("@type", Grace.Actors.Constants.StateName.DirectoryVersion)
                     .WithParameter("@directoryVersionId", $"{childId}")
 
-            use iterator = container.GetItemQueryIterator<JsonNode>(query, requestOptions = QueryRequestOptions(PartitionKey = partitionKey))
+            use iterator = container.GetItemQueryIterator<JsonNode>(query)
             let storedDocuments = List<JsonNode>()
 
             while iterator.HasMoreResults do
@@ -491,6 +497,15 @@ type DirectoryVersionServer() =
                     created["DirectoryVersionId"] <- JsonValue.Create($"{copyId}")
 
                     if removeSize then created.Remove("Size") |> ignore
+
+                    copy["PartitionKey3"] <- JsonValue.Create($"{copyId:N}")
+
+                    let partitionKey =
+                        PartitionKeyBuilder()
+                            .Add(repositoryId)
+                            .Add(Grace.Actors.Constants.StateName.DirectoryVersion)
+                            .Add($"{copyId:N}")
+                            .Build()
 
                     let! _ = container.UpsertItemAsync<JsonNode>(copy, partitionKey)
                     return copyId

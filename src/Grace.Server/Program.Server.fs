@@ -67,6 +67,20 @@ module Program =
     [<InternalsVisibleTo("Grace.Server.Unit.Tests")>]
     do ()
 
+    /// Library Control requires exactly one /PartitionKey path.
+    let internal validateScalarCosmosPartitionKey containerName (paths: IReadOnlyList<string>) =
+        if
+            isNull paths || paths.Count <> 1
+            || not (String.Equals(paths[0], "/PartitionKey", StringComparison.Ordinal))
+        then
+            let actual = if isNull paths then "unavailable" else String.Join(", ", paths)
+
+            raise (
+                OrleansConfigurationException(
+                    $"Cosmos container '{containerName}' requires the single partition-key path /PartitionKey. Actual paths: {actual}."
+                )
+            )
+
     /// Represents file logger used by Grace Server APIs and background services.
     type FileLogger(name: string, minLevel: LogLevel, writer: StreamWriter, scopeProvider: unit -> IExternalScopeProvider) =
         let emptyScope =
@@ -292,10 +306,13 @@ module Program =
                 poll 0
             | _ -> ()
 
-        /// Waits for the configured local Cosmos container to answer the same read Orleans performs during provider initialization.
-        let waitForCosmosReady (client: CosmosClient) databaseName containerName =
-            match AzureEnvironment.debugEnvironment with
-            | Some value when value.Equals("Local", StringComparison.OrdinalIgnoreCase) ->
+        /// Waits for local provisioning and checks the primary and Library Control layouts before Orleans can write state.
+        let waitForCosmosReady (client: CosmosClient) databaseName containerName primary scalar =
+            let local =
+                AzureEnvironment.debugEnvironment
+                |> Option.exists (fun value -> value.Equals("Local", StringComparison.OrdinalIgnoreCase))
+
+            if local || primary || scalar then
                 let sw = Stopwatch.StartNew()
                 let timeout = TimeSpan.FromSeconds(60.0)
                 let delay = TimeSpan.FromSeconds(1.0)
@@ -303,17 +320,43 @@ module Program =
                 /// Repeats the container probe while the local emulator finishes starting its query extension.
                 let rec poll attempt =
                     try
-                        client
-                            .GetContainer(databaseName, containerName)
-                            .ReadContainerAsync()
-                            .GetAwaiter()
-                            .GetResult()
-                        |> ignore
+                        use response =
+                            client
+                                .GetContainer(databaseName, containerName)
+                                .ReadContainerStreamAsync()
+                                .GetAwaiter()
+                                .GetResult()
+
+                        response.EnsureSuccessStatusCode() |> ignore
+
+                        if primary || scalar then
+                            use metadata = JsonDocument.Parse(response.Content)
+                            let key = metadata.RootElement.GetProperty("partitionKey")
+
+                            let paths =
+                                key.GetProperty("paths").EnumerateArray()
+                                |> Seq.map (fun path -> path.GetString())
+                                |> Seq.toArray
+
+                            if scalar then
+                                validateScalarCosmosPartitionKey containerName paths
+                            elif paths
+                                 <> [|
+                                     "/PartitionKey"
+                                     "/PartitionKey2"
+                                     "/PartitionKey3"
+                                 |]
+                                 || key.GetProperty("kind").GetString() <> "MultiHash"
+                                 || key.GetProperty("version").GetInt32() <> 2 then
+                                invalidOp
+                                    $"Cosmos container {containerName} requires MultiHash v2 on /PartitionKey, /PartitionKey2, /PartitionKey3 in order. Select a fresh container."
 
                         logToConsole $"Cosmos DB container '{containerName}' ready after {attempt} attempt(s)."
                     with
+                    | :? OrleansConfigurationException
+                    | :? InvalidOperationException -> reraise ()
                     | ex ->
-                        if sw.Elapsed >= timeout then
+                        if not local || sw.Elapsed >= timeout then
                             logToConsole $"Cosmos DB endpoint was not ready after {timeout.TotalSeconds} seconds: {ex.Message}"
                             reraise ()
                         else
@@ -321,7 +364,6 @@ module Program =
                             poll (attempt + 1)
 
                 poll 0
-            | _ -> ()
 
         let logDirectory =
             let directoryValue = Environment.GetEnvironmentVariable EnvironmentVariables.GraceLogDirectory
@@ -352,7 +394,7 @@ module Program =
 
             options.ConfigureCosmosClient (fun (serviceProvider: IServiceProvider) ->
                 let client = serviceProvider.GetRequiredService<CosmosClient>()
-                waitForCosmosReady client options.DatabaseName options.ContainerName
+                waitForCosmosReady client options.DatabaseName options.ContainerName false (partitionKeyLevelCount = 1)
                 ValueTask.FromResult(client))
 
         /// Registers one parameterized document-id provider without creating a type per partition depth.
@@ -369,6 +411,9 @@ module Program =
         hostBuilder
             .UseContentRoot(Directory.GetCurrentDirectory())
             .UseOrleans(fun siloBuilder ->
+                siloBuilder.Services.AddKeyedSingleton<IDocumentIdProvider, GraceDocumentIdProvider>(GraceActorStorage)
+                |> ignore
+
                 registerLibraryDocumentProvider siloBuilder LibraryPersistence.ControlStorageName 1
                 registerLibraryDocumentProvider siloBuilder LibraryPersistence.ChangesStorageName 2
                 registerLibraryDocumentProvider siloBuilder LibraryPersistence.CurrentStorageName 2
@@ -420,6 +465,7 @@ module Program =
                     .AddCosmosGrainStorage(
                         GraceActorStorage,
                         (fun (options: CosmosGrainStorageOptions) ->
+                            options.PartitionKeyLevelCount <- 3
                             options.ContainerName <- configuration[getConfigKey EnvironmentVariables.AzureCosmosDBContainerName]
                             options.DatabaseName <- configuration[getConfigKey EnvironmentVariables.AzureCosmosDBDatabaseName]
 
@@ -471,9 +517,8 @@ module Program =
 
                                         new CosmosClient(azureCosmosDBConnectionString, cosmosClientOptions)
 
-                                waitForCosmosReady cosmosClient options.DatabaseName options.ContainerName
-                                ValueTask.FromResult(cosmosClient))),
-                        typeof<GracePartitionKeyProvider>
+                                waitForCosmosReady cosmosClient options.DatabaseName options.ContainerName true false
+                                ValueTask.FromResult(cosmosClient)))
                     )
                     .AddCosmosGrainStorage(
                         LibraryPersistence.ControlStorageName,

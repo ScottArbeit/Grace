@@ -1,5 +1,8 @@
 targetScope = 'resourceGroup'
 
+@description('Fresh primary Cosmos container for the three-level actor partition key.')
+param primaryContainerName string = 'grace-events'
+
 @description('Stable environment name used in production-shaped resource names and tags.')
 @allowed([
   'development'
@@ -92,7 +95,7 @@ module storage 'modules/storage.bicep' = {
 module cosmos 'modules/cosmos.bicep' = {
   name: 'cosmos'
   params: {
-    containerName: 'grace-events'
+    containerName: primaryContainerName
     databaseName: 'grace-${environmentName}'
     developerPrincipalId: developerPrincipalId
     graceServerPrincipalId: identity.outputs.principalId

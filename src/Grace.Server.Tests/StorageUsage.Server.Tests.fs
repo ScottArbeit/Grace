@@ -98,18 +98,22 @@ type StorageUsageAspireTests() =
             use client = AspireTestHost.createCosmosClient state
             let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
 
+            let builder = Microsoft.Azure.Cosmos.PartitionKeyBuilder()
+
+            let partitionKey =
+                builder
+                    .Add(key.PartitionKey)
+                    .Add("ExactRelationship")
+                    .Add(key.ItemId)
+                    .Build()
+
             // The deadline also cancels a read or a pause in flight, so the wait never runs past it.
             use deadline = new CancellationTokenSource(physicalDeletionDeadline)
             let mutable present = true
 
             while present && not deadline.IsCancellationRequested do
                 try
-                    let! _ =
-                        container.ReadItemAsync<JsonElement>(
-                            key.ItemId,
-                            Microsoft.Azure.Cosmos.PartitionKey key.PartitionKey,
-                            cancellationToken = deadline.Token
-                        )
+                    let! _ = container.ReadItemAsync<JsonElement>(key.ItemId, partitionKey, cancellationToken = deadline.Token)
 
                     do! Task.Delay(TimeSpan.FromSeconds 2.0, deadline.Token)
                 with

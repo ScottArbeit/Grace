@@ -264,6 +264,31 @@ type RepositoryLibraryActor
             | None -> return false, None
         }
 
+    /// Get enforces inactivity expiry. Retention hides whether an unfinished upload expired or was
+    /// abandoned, so recover that distinction for Library validation without changing the stored session.
+    let readLibraryUpload (actor: IUploadSessionActor) correlationId =
+        task {
+            let! upload = actor.Get correlationId
+
+            if upload.LifecycleState = UploadSessionLifecycleState.RetentionPending
+               && upload.FinalizedManifest.IsNone then
+                let! events = actor.GetEvents correlationId
+
+                let expired =
+                    events
+                    |> Seq.exists (fun event ->
+                        match event.Event with
+                        | UploadSessionEventType.Expired _ -> true
+                        | _ -> false)
+
+                if expired then
+                    return { upload with LifecycleState = UploadSessionLifecycleState.Expired }
+                else
+                    return upload
+            else
+                return upload
+        }
+
     /// Reads and validates the existing upload session used by an accepted content change.
     let resolveUpload repositoryId operationId principalId uploadSessionId correlationId =
         task {
@@ -271,7 +296,7 @@ type RepositoryLibraryActor
 
             let! now, upload, validation =
                 LibraryTransfer.readAndValidatePreparedUpload
-                    (fun () -> actor.Get correlationId)
+                    (fun () -> readLibraryUpload actor correlationId)
                     (fun () -> LibraryTransfer.uploadCheckInstant repositoryId uploadSessionId)
                     repositoryId
                     operationId
@@ -981,7 +1006,7 @@ type RepositoryLibraryActor
         member _.PrepareContent start correlationId =
             task {
                 let actor = Grace.Actors.Extensions.ActorProxy.UploadSession.CreateActorProxy start.UploadSessionId start.RepositoryId correlationId
-                let! existing = actor.Get correlationId
+                let! existing = readLibraryUpload actor correlationId
 
                 if existing.LifecycleState = UploadSessionLifecycleState.NotStarted then
                     match! actor.Handle (UploadSessionCommand.Start start) (EventMetadata.New correlationId "RepositoryLibraryActor") with
@@ -1013,9 +1038,14 @@ type RepositoryLibraryActor
                        || actual.ExpectedSha256 <> expected.ExpectedSha256 then
                         invalidOp "The Library operation is already bound to another upload descriptor."
 
-                    // #1145: a finished upload whose window passed can't be submitted, so handing it back would only lead
-                    // to a rejected submit.
+                    // Inactivity expiry starts no new submission window. Only finished uploads get that window.
                     match existing.LifecycleState with
+                    | UploadSessionLifecycleState.Expired ->
+                        if existing.UploadSessionId
+                           <> LibraryTransfer.preparedUploadSessionId start.RepositoryId expected.OperationId then
+                            invalidOp "The Library operation is already bound to another upload descriptor."
+
+                        return Error RejectionReason.PreparedContentExpired
                     | UploadSessionLifecycleState.Finalized
                     | UploadSessionLifecycleState.RetentionPending when
                         LibraryTransfer.windowPassed (LibraryTransfer.uploadCheckInstant start.RepositoryId existing.UploadSessionId) existing
