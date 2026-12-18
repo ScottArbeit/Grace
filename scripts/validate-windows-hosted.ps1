@@ -10,7 +10,8 @@ Desktop in Linux-container mode.
 The script resolves the commit (a pull request's head, or a SHA), builds it in a fresh worktree so no earlier build's
 binaries are reused, runs the LibrarySynchronizationWindowsServerTests fixture, prints the SHA, every test name, and
 the counts, and posts a windows-hosted status on that SHA. Any failed or skipped test, or no tests at all, posts
-failure. The worktree is removed afterward; the TRX file is kept and its path printed.
+failure. The worktree, which also holds the tests' temp files, is removed afterward; the TRX file is kept and its
+path printed.
 
 .EXAMPLE
 pwsh ./scripts/validate-windows-hosted.ps1 -PullRequest 1170
@@ -130,9 +131,28 @@ try {
 
     Write-Host ""
     Write-Host "== Test ($testFilter) =="
-    & dotnet test $project --configuration Release --no-build --filter $testFilter `
-        --logger "trx;LogFileName=$trxName" --results-directory $resultsDirectory | Out-Host
-    $testExit = $LASTEXITCODE
+    # The tests' temp files (working copies, client state, tool scratch) go inside the worktree, so its removal below
+    # takes them and -KeepWorktree keeps them. Creating the folder fails if the commit already has that path.
+    $testTemp = Join-Path $worktree ".hosted-test-temp"
+    New-Item -ItemType Directory -Path $testTemp -ErrorAction Stop | Out-Null
+    $tempVariables = "TEMP", "TMP", "TMPDIR"
+    $originalTemp = @{}
+    foreach ($name in $tempVariables) { $originalTemp[$name] = [Environment]::GetEnvironmentVariable($name) }
+    try {
+        foreach ($name in $tempVariables) { [Environment]::SetEnvironmentVariable($name, $testTemp) }
+        & dotnet test $project --configuration Release --no-build --filter $testFilter `
+            --logger "trx;LogFileName=$trxName" --results-directory $resultsDirectory | Out-Host
+        $testExit = $LASTEXITCODE
+    } finally {
+        # Remove a variable that was absent: PowerShell passes $null to a .NET string as "", which would set it empty.
+        foreach ($name in $tempVariables) {
+            if ($null -eq $originalTemp[$name]) {
+                Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $originalTemp[$name])
+            }
+        }
+    }
 
     if (-not (Test-Path -LiteralPath $trxPath)) {
         throw "dotnet test exited with $testExit and wrote no results file."
