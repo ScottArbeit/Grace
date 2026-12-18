@@ -216,10 +216,8 @@ module Program =
             | 1 -> None
             | count -> Some $"Orleans {name} port {port} has {count} listeners on this machine")
 
-    /// Has the silo listen on the given silo and gateway ports on loopback only, and stop its startup once Orleans has
-    /// bound them if another listener on this machine shares either one. Only a hosted test run sets these ports, and
-    /// its single-silo cluster stays on this machine; without loopback, Orleans advertises and listens on the first
-    /// non-loopback network adapter.
+    /// Binds the configured silo and gateway ports to loopback and stops startup if another listener shares either port.
+    /// The AppHost supplies a leased port pair for hosted tests whose single-silo clusters stay on this machine.
     let useOrleansPorts (siloBuilder: ISiloBuilder) (siloPort: int) (gatewayPort: int) =
         siloBuilder
             .Configure<EndpointOptions>(fun (options: EndpointOptions) ->
