@@ -308,10 +308,11 @@ type DirectoryVersionObservableRootScanTests() =
             DeletedAt = if deleted then Some(Instant.FromUnixTimeSeconds(createdAt + 1L)) else None
         }
 
-    /// Folds a Branch the way the scan does, from a Created event BasedOn a real Reference, with AutoRebase as given.
-    let foldedBranch autoRebase =
+    /// Folds a Branch the way the scan does, from a Created event BasedOn `basedOn` (ReferenceDto.Default with an empty
+    /// BasedOn id, as Repository initialization records its initial Branch) with the given permissions, AutoRebase as
+    /// given, then the later events `laterEvents` makes for the Branch id.
+    let foldedBranchFrom (basedOn: ReferenceDto) permissions autoRebase (laterEvents: BranchId -> BranchEventType list) =
         let branchId = Guid.NewGuid()
-        let basedOn = realReference (Guid.NewGuid()) 1L
         let metadata = EventMetadata.New "rebase-target-scan" Grace.Shared.Constants.GraceSystemUser
         metadata.Properties[ "basedOnReferenceDto" ] <- Grace.Shared.Utilities.serialize basedOn
 
@@ -324,21 +325,26 @@ type DirectoryVersionObservableRootScanTests() =
                 ownerId,
                 organizationId,
                 repositoryId,
-                [ ReferenceType.Save ],
+                permissions,
                 ResourceVisibility.Public,
                 ResourceOwnership.RepositoryOwned,
                 String.Empty
             )
 
-        let autoRebaseMetadata = EventMetadata.New "rebase-target-scan" Grace.Shared.Constants.GraceSystemUser
+        let later eventType : BranchEvent = { Event = eventType; Metadata = EventMetadata.New "rebase-target-scan" Grace.Shared.Constants.GraceSystemUser }
 
         let events: BranchEvent list =
             [
                 { Event = created; Metadata = metadata }
-                { Event = BranchEventType.EnabledAutoRebase autoRebase; Metadata = autoRebaseMetadata }
             ]
+            @ (BranchEventType.EnabledAutoRebase autoRebase
+               :: laterEvents branchId
+               |> List.map later)
 
         events, Grace.Actors.Services.foldListedBranchEvents branchId events
+
+    /// Folds a Branch the way the scan does, from a Created event BasedOn a real Reference, with AutoRebase as given.
+    let foldedBranch autoRebase = foldedBranchFrom (realReference (Guid.NewGuid()) 1L) [ ReferenceType.Save ] autoRebase (fun _ -> [])
 
     /// Runs the scan's check with counting readers: the target read answers from `targets` (Default when absent, as
     /// Reference.Get answers for a Reference with no state) and the stock Branch read raises as BranchActor.Get does.
@@ -361,7 +367,7 @@ type DirectoryVersionObservableRootScanTests() =
             let mutable failure: InvalidOperationException option = None
 
             try
-                do! DirectoryVersion.requireStockProjectionWhenRebaseTargetMissing readReference readBranchProjection branchDto branchReferences
+                do! DirectoryVersion.requireStockProjectionWhenBaseMissing readReference readBranchProjection branchDto branchReferences
             with
             | :? InvalidOperationException as ex -> failure <- Some ex
 
@@ -624,12 +630,12 @@ type DirectoryVersionObservableRootScanTests() =
 
         Assert.That(failure.Message, Does.Contain($"{branchId}"))
 
-    /// Verifies the scan rejects exactly when the stock BranchActor.Get rebuild rejects for the Rebase it selects: the
+    /// Verifies the scan rejects exactly when the stock BranchActor.Get rebuild rejects for the base it selects: the
     /// rebuild runs with the real projection rules and the real latest-by-type selection over the same References and
-    /// target reads, for each shape a Rebase target can have. Only the selected target is read, and the stock Branch read
-    /// happens only when that target is missing.
+    /// target reads, for each shape a Rebase target can have and for a Branch with no real durable base. Only the selected
+    /// target is read, and the stock Branch read happens only when the base the rebuild would take is missing.
     [<Test>]
-    member _.``scan rejects a missing selected Rebase target exactly as the stock Branch rebuild does``() =
+    member _.``scan rejects a missing Branch base exactly as the stock Branch rebuild does``() =
         task {
             let newestTarget = Guid.Parse("00000000-0000-0000-0000-0000000000b2")
             let olderTarget = Guid.Parse("00000000-0000-0000-0000-0000000000b1")
@@ -695,10 +701,51 @@ type DirectoryVersionObservableRootScanTests() =
                     "no Rebase References", true, (fun _ -> []), [], None
                 ]
 
+            // Repository initialization creates its initial Branch with an empty BasedOn, Promotion, Tag, and External
+            // permissions, and no Rebase Reference, then promotes it.
+            let initialBranch autoRebase laterEvents =
+                foldedBranchFrom
+                    ReferenceDto.Default
+                    [
+                        ReferenceType.Promotion
+                        ReferenceType.Tag
+                        ReferenceType.External
+                    ]
+                    autoRebase
+                    laterEvents
+
+            let firstPromotion branchId =
+                let promotion = { realReference (Guid.NewGuid()) 2L with BranchId = branchId }
+
+                [
+                    BranchEventType.Promoted(promotion, Guid.NewGuid(), promotion.Sha256Hash, promotion.Blake3Hash, ReferenceText "initial promotion")
+                ]
+
+            let noLink b =
+                [
+                    rebase b (Guid.NewGuid()) 20L false (Some olderTarget)
+                    rebase b (Guid.NewGuid()) 30L false None
+                ]
+
+            // name, the folded Branch and its events, its Rebase References, the targets that exist, the target the
+            // check must read. These Branches have no real durable base until a Promotion gives them one.
+            let baseScenarios: (string * (BranchEvent list * BranchDto) * (BranchDto -> ReferenceDto list) * (ReferenceId * ReferenceDto) list * ReferenceId option) list =
+                [
+                    "initial Branch before its first Promotion", initialBranch true (fun _ -> []), (fun _ -> []), [], None
+                    "initial Branch after its first Promotion", initialBranch true firstPromotion, (fun _ -> []), [], None
+                    "AutoRebase disabled, durable base missing", initialBranch false (fun _ -> []), olderAndNewest, [], None
+                    "newest Rebase has no BasedOn link, durable base missing", initialBranch true (fun _ -> []), noLink, [], None
+                ]
+
             let mutable rejections = 0
 
-            for (name, autoRebase, rebasesFor, existing, expectedTargetRead) in scenarios do
-                let events, folded = foldedBranch autoRebase
+            let allScenarios =
+                (scenarios
+                 |> List.map (fun (name, autoRebase, rebasesFor, existing, expectedTargetRead) ->
+                     name, foldedBranch autoRebase, rebasesFor, existing, expectedTargetRead))
+                @ baseScenarios
+
+            for (name, (events, folded), rebasesFor, existing, expectedTargetRead) in allScenarios do
 
                 // The References getReferences returns: oldest first, live and logically deleted alike.
                 let branchReferences =
@@ -735,8 +782,15 @@ type DirectoryVersionObservableRootScanTests() =
                     | Some referenceDto -> queried[ReferenceType.Rebase] <- referenceDto
                     | None -> ()
 
+                // A Promotion the Branch's events record is the projectable Promotion the stock read finds.
+                let latestProjectablePromotion =
+                    if folded.LatestPromotion.ReferenceId = ReferenceId.Empty then
+                        None
+                    else
+                        Some folded.LatestPromotion
+
                 let! rebuilt =
-                    Grace.Actors.Branch.projectLatestReferences folded folded referenceTypes queried None (fun referenceId ->
+                    Grace.Actors.Branch.projectLatestReferences folded folded referenceTypes queried latestProjectablePromotion (fun referenceId ->
                         match targets.TryGetValue referenceId with
                         | true, referenceDto -> Task.FromResult referenceDto
                         | false, _ -> Task.FromResult ReferenceDto.Default)
@@ -748,10 +802,10 @@ type DirectoryVersionObservableRootScanTests() =
 
                 Assert.That(failure.IsSome, Is.EqualTo(stockRejects), $"{name}: the scan must reject exactly when the stock rebuild rejects")
                 Assert.That(targetReads, Is.EqualTo(Option.toArray expectedTargetRead), $"{name}: only the selected Rebase target is read")
-                Assert.That(branchReads.Length, Is.EqualTo(if stockRejects then 1 else 0), $"{name}: the stock Branch read happens only for a missing target")
+                Assert.That(branchReads.Length, Is.EqualTo(if stockRejects then 1 else 0), $"{name}: the stock Branch read happens only for a missing base")
 
             // The scenarios must hold both answers, or the comparison would prove nothing.
-            Assert.That(rejections, Is.EqualTo 2)
+            Assert.That(rejections, Is.EqualTo 5)
         }
 
     /// Verifies a Branch whose selected Rebase target is missing goes to the stock Branch read, and the scan goes on when
@@ -769,7 +823,7 @@ type DirectoryVersionObservableRootScanTests() =
             let branchReads = List<BranchId>()
 
             do!
-                DirectoryVersion.requireStockProjectionWhenRebaseTargetMissing
+                DirectoryVersion.requireStockProjectionWhenBaseMissing
                     (fun _ -> Task.FromResult ReferenceDto.Default)
                     (fun branchId ->
                         branchReads.Add(branchId)

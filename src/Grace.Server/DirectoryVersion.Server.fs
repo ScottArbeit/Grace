@@ -184,12 +184,14 @@ module DirectoryVersion =
                     | ReferenceLinkType.BasedOn referenceId -> Some referenceId
                     | _ -> None))
 
-    /// Keeps the one rejection the folded Branch events can't see. A BranchActor.Get rebuild raises when the selected
-    /// Rebase target is not a real Reference (physically missing) and no newer Promotion replaces it as BasedOn. Every
-    /// other projection input is either a creation fact the fold already holds or can't make Get raise. So only the
-    /// selected target is read, and only when it isn't real does the Branch go to the stock read, which then decides
+    /// Keeps the rejections the folded Branch events can't decide alone. A BranchActor.Get rebuild raises when the base
+    /// it takes isn't a real Reference and no Promotion replaces it as BasedOn. That base is the selected Rebase target
+    /// when there is one; otherwise it is the durable base folded from the Branch's events, which `branchDto` holds
+    /// exactly, such as the empty BasedOn Repository initialization records before its first Promotion. Every other
+    /// projection input is either a creation fact the fold already holds or can't make Get raise. So only the selected
+    /// target is read, and only when the base isn't real does the Branch go to the stock read, which then decides
     /// exactly as it always has: it raises, or returns a Branch whose creation facts equal the fold's.
-    let internal requireStockProjectionWhenRebaseTargetMissing
+    let internal requireStockProjectionWhenBaseMissing
         (readReference: ReferenceId -> Task<ReferenceDto>)
         (readBranchProjection: BranchId -> Task<unit>)
         (branchDto: BranchDto)
@@ -197,7 +199,9 @@ module DirectoryVersion =
         =
         task {
             match selectedRebaseTargetId branchDto branchReferences with
-            | None -> ()
+            | None ->
+                if not (BranchDto.IsRealPublicReference branchDto.BasedOn) then
+                    do! readBranchProjection branchDto.BranchId
             | Some targetId ->
                 let! target = readReference targetId
 
@@ -207,8 +211,8 @@ module DirectoryVersion =
 
     /// Gets references in the repository that the caller can observe at response time. The scan reads only the
     /// Branch creation facts the visibility check uses, so it folds persisted Branch events instead of asking for the
-    /// latest-Reference projection; References come from getReferences and permissions from this request. The one
-    /// projection rejection the fold can't see, a missing Rebase target, is kept by requireStockProjectionWhenRebaseTargetMissing.
+    /// latest-Reference projection; References come from getReferences and permissions from this request. The projection
+    /// rejections the fold can't decide alone, a missing base, are kept by requireStockProjectionWhenBaseMissing.
     let private getObservableReferences
         (context: HttpContext)
         (ownerId: OwnerId)
@@ -242,7 +246,7 @@ module DirectoryVersion =
 
             for branchDto in branches do
                 let! branchReferences = getReferences repositoryId branchDto.BranchId Int32.MaxValue correlationId
-                do! requireStockProjectionWhenRebaseTargetMissing readRebaseTarget readBranchProjection branchDto branchReferences
+                do! requireStockProjectionWhenBaseMissing readRebaseTarget readBranchProjection branchDto branchReferences
                 let! observableReferences = getObservableLiveReferencesInBranch context branchDto branchReferences
                 visibleReferences.AddRange(observableReferences)
 
