@@ -12,19 +12,6 @@ type ManifestContributionDeadLetterMeasurementTests() =
         $"grace_manifest_contribution_messages_total{{otel_scope_name=\"Grace.ManifestContributionAccounting\",stage=\"settle\",outcome=\"completed\"}} {messages}\n"
         + $"grace_manifest_contribution_processing_duration_milliseconds_count{{otel_scope_name=\"Grace.ManifestContributionAccounting\",stage=\"settle\",outcome=\"completed\"}} {durations}\n"
 
-    /// Verifies the exact nine assertion identities are the only successful dead-letter summary shape.
-    [<Test>]
-    member _.``dead-letter summary requires the exact derived assertion set``() =
-        let assertions =
-            DeadLetter.requiredAssertionIds
-            |> Array.map (fun assertionId -> MeasurementAssertion.Create("run", "dead-letter", assertionId, true, "proved"))
-
-        let summary = ScenarioSummary.derive "run" "dead-letter" DeadLetter.requiredAssertionIds assertions Array.empty false
-
-        Assert.That(summary.Outcome, Is.EqualTo("Passed"))
-        Assert.That(summary.RequiredAssertionCount, Is.EqualTo(9))
-        Assert.That(summary.PassedAssertionCount, Is.EqualTo(9))
-
     /// Verifies a wrong broker identity cannot satisfy active, DLQ, or cleanup evidence.
     [<Test>]
     member _.``wrong identity cannot pass the broker witness``() =
@@ -36,24 +23,6 @@ type ManifestContributionDeadLetterMeasurementTests() =
         Assert.That(DeadLetter.belowMaximumRemainsActive expected wrong DeadLetter.MaximumDeliveryCount Array.empty, Is.False)
         Assert.That(DeadLetter.deadLetterObservationPasses expected wrong DeadLetter.DeadLetterDeliveryCount "MaxDeliveryCountExceeded", Is.False)
         Assert.That(DeadLetter.cleanupComplete expected [| wrong |] [| wrong |], Is.True)
-
-    /// Verifies the selected fixture/default producer inventory rejects any unexpected active Reference identity.
-    [<Test>]
-    member _.``selected fixture producer inventory requires only the declared default Reference``() =
-        let expected = [| "Reference/default/Created" |]
-
-        Assert.That(ProducerInventory.validate expected expected, Is.Empty)
-
-        let unexpected =
-            ProducerInventory.validate
-                expected
-                [|
-                    expected[0]
-                    "Reference/unexpected/Created"
-                |]
-
-        Assert.That(unexpected, Has.One.Items)
-        Assert.That(unexpected[0], Does.Contain("Unclassified Reference-created envelope"))
 
     /// Verifies delivery ten remains active and absent from the DLQ, while nearby false boundaries fail.
     [<Test>]

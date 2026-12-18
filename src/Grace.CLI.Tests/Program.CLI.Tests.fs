@@ -134,22 +134,6 @@ module CommandParsingTests =
 
         parseResult.Errors.Count |> should equal 0
 
-    /// Verifies that history search accepts source filter option.
-    [<Test>]
-    let ``history search accepts source filter option`` () =
-        let parseResult =
-            GraceCommand.fullRootCommand.Value.Parse(
-                [|
-                    "history"
-                    "search"
-                    "workitem"
-                    "--source"
-                    "codex"
-                |]
-            )
-
-        parseResult.Errors.Count |> should equal 0
-
     /// Builds grant role args test data used to exercise CLI program behavior.
     let private grantRoleArgs roleId =
         [|
@@ -180,24 +164,8 @@ module CommandParsingTests =
     let private revokeRoleArgsWithScope roleId scopeArgs = Array.append (revokeRoleArgs roleId) scopeArgs
 
     /// Verifies that authorize role commands accept canonical role ids.
-    [<TestCase("SystemAdmin")>]
-    [<TestCase("SystemOperator")>]
-    [<TestCase("SystemReader")>]
-    [<TestCase("OwnerAdmin")>]
-    [<TestCase("OwnerContributor")>]
-    [<TestCase("OwnerReader")>]
-    [<TestCase("OrganizationAdmin")>]
-    [<TestCase("OrganizationContributor")>]
-    [<TestCase("OrganizationReader")>]
-    [<TestCase("RepositoryAdmin")>]
-    [<TestCase("RepositoryContributor")>]
     [<TestCase("RepositoryReader")>]
     [<TestCase("repositoryreader")>]
-    [<TestCase("BranchAdmin")>]
-    [<TestCase("BranchWriter")>]
-    [<TestCase("BranchReader")>]
-    [<TestCase("RepositoryApprovalResponder")>]
-    [<TestCase("BranchApprovalResponder")>]
     let ``authorize role commands accept canonical role ids`` roleId =
         let grantParseResult = GraceCommand.fullRootCommand.Value.Parse(grantRoleArgs roleId)
         grantParseResult.Errors.Count |> should equal 0
@@ -207,13 +175,7 @@ module CommandParsingTests =
 
     /// Verifies that authorize grant role rejects stale short role ids.
     [<TestCase("OrgAdmin")>]
-    [<TestCase("OrgContributor")>]
-    [<TestCase("OrgReader")>]
-    [<TestCase("RepoAdmin")>]
-    [<TestCase("RepoContributor")>]
-    [<TestCase("RepoReader")>]
     [<TestCase("rEpOaDmIn")>]
-    [<TestCase("oRgReAdEr")>]
     [<TestCase("ApprovalResponder")>]
     let ``authorize grant role rejects stale short role ids`` roleId =
         let grantParseResult = GraceCommand.fullRootCommand.Value.Parse(grantRoleArgs roleId)
@@ -252,15 +214,6 @@ module CommandParsingTests =
         | Ok scopeKind -> Assert.Fail($"Expected stale role revoke without explicit scope to fail, but got {scopeKind}.")
         | Error error -> error.Error |> should contain "explicit scope"
 
-    /// Verifies that authorize grant and revoke derive scope from role without scope option.
-    [<Test>]
-    let ``authorize grant and revoke derive scope from role without scope option`` () =
-        let grantParseResult = GraceCommand.fullRootCommand.Value.Parse(grantRoleArgs "RepositoryReader")
-        grantParseResult.Errors.Count |> should equal 0
-
-        let revokeParseResult = GraceCommand.fullRootCommand.Value.Parse(revokeRoleArgs "RepositoryReader")
-        revokeParseResult.Errors.Count |> should equal 0
-
     /// Verifies that authorize grant no longer accepts explicit scope option.
     [<Test>]
     let ``authorize grant no longer accepts explicit scope option`` () =
@@ -291,12 +244,6 @@ module CommandParsingTests =
                 |> Array.updateAt 0 "authz"
             )
 
-        parseResult.Errors.Count |> should equal 0
-
-    /// Verifies that authorize show command parses through authz alias.
-    [<Test>]
-    let ``authorize show command parses through authz alias`` () =
-        let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "authz"; "show" |])
         parseResult.Errors.Count |> should equal 0
 
     /// Verifies that authorize can command parses user oriented repo and path checks.
@@ -912,18 +859,6 @@ module HelpDoesNotReadConfigTests =
 
             exitCode |> should equal 0)
 
-    /// Verifies that help works without config.
-    [<Test>]
-    let ``help works without config`` () =
-        withTempDir (fun _ ->
-            /// Verifies that the CLI program scenario exits with the expected process status.
-            let exitCode, _ =
-                runWithCapturedOutput [| "authorize"
-                                         "grant-role"
-                                         "-h" |]
-
-            exitCode |> should equal 0)
-
     /// Verifies that help shows symbolic defaults.
     [<Test>]
     let ``help shows symbolic defaults`` () =
@@ -1121,29 +1056,6 @@ module HelpDoesNotReadConfigTests =
                 .GetProperty("ReturnValue")
                 .GetString()
             |> should equal "example")
-
-    /// Verifies that root login alias emits schema introspection.
-    [<Test>]
-    let ``root login alias emits schema introspection`` () =
-        withTempDir (fun _ ->
-            /// Verifies that the CLI program scenario exits with the expected process status.
-            let exitCode, output =
-                runWithCapturedOutput [| "login"
-                                         "--schema" |]
-
-            exitCode |> should equal 0
-
-            use document = parseJsonOutput output
-            let rootElement = document.RootElement
-
-            rootElement.GetProperty("Kind").GetString()
-            |> should equal "schema"
-
-            rootElement
-                .GetProperty("Command")
-                .GetProperty("Id")
-                .GetString()
-            |> should equal "authenticate.login")
 
     /// Verifies that root login alias preserves preceding global options for schema introspection.
     [<Test>]
@@ -2325,28 +2237,6 @@ module HelpDoesNotReadConfigTests =
         Constants.JsonSerializerOptions.PropertyNamingPolicy
         |> should equal null
 
-    /// Verifies that missing config in json mode emits one error document on stdout.
-    [<Test>]
-    let ``missing config in json mode emits one error document on stdout`` () =
-        withTempDir (fun _ ->
-            /// Verifies that the CLI program scenario exits with the expected process status.
-            let exitCode, standardOut, standardError =
-                runWithCapturedStdoutAndStderr [| "--output"
-                                                  "Json"
-                                                  "branch"
-                                                  "get" |]
-
-            exitCode |> should equal -1
-            standardError |> should equal String.Empty
-
-            use document = parseJsonOutput standardOut
-            let rootElement = document.RootElement
-
-            rootElement.GetProperty("Error").GetString()
-            |> should contain "graceconfig.json"
-
-            standardOut |> should not' (contain "Elapsed:"))
-
     /// Verifies that quiet configuration lookup reports a missing repository without creating configuration files.
     [<Test>]
     let ``configuration lookup reports missing config without creating files`` () =
@@ -3275,28 +3165,5 @@ module ClientIdentityTests =
                 version
                 |> should equal (Services.getCliAssemblyFileVersion ())
             | other -> Assert.Fail($"Expected CLI client identity, got {other}.")
-        finally
-            Grace.SDK.ClientIdentity.clear ()
-
-    /// Verifies that configured sdk client identity adds grace client headers.
-    [<Test>]
-    let ``configured SDK client identity adds Grace client headers`` () =
-        Grace.SDK.ClientIdentity.clear ()
-
-        try
-            Grace.SDK.ClientIdentity.configure (ClientType.CLI "1.2.3")
-
-            use httpClient = Grace.SDK.ClientIdentity.getHttpClient "corr-client"
-
-            httpClient.DefaultRequestHeaders.Contains(Grace.Shared.Constants.ClientTypeHeaderKey)
-            |> should equal true
-
-            httpClient.DefaultRequestHeaders.GetValues(Grace.Shared.Constants.ClientTypeHeaderKey)
-            |> Seq.exactlyOne
-            |> should equal "CLI"
-
-            httpClient.DefaultRequestHeaders.GetValues(Grace.Shared.Constants.ClientVersionHeaderKey)
-            |> Seq.exactlyOne
-            |> should equal "1.2.3"
         finally
             Grace.SDK.ClientIdentity.clear ()

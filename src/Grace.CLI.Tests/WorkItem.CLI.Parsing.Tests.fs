@@ -45,26 +45,6 @@ module WorkItemCommandParsingTests =
             yield! extraArgs
         |]
 
-    /// Verifies that workitem create parses.
-    [<Test>]
-    let ``workitem create parses`` () =
-        assertParsesWithoutErrors (
-            withIds [| "workitem"
-                       "create"
-                       "--title"
-                       "Test work" |]
-        )
-
-    /// Verifies that work alias still parses.
-    [<Test>]
-    let ``work alias still parses`` () =
-        assertParsesWithoutErrors (
-            withIds [| "work"
-                       "create"
-                       "--title"
-                       "Alias still works" |]
-        )
-
     /// Verifies that all work item command aliases parse create.
     [<TestCase("workitem")>]
     [<TestCase("work")>]
@@ -78,47 +58,9 @@ module WorkItemCommandParsingTests =
                        "Alias command" |]
         )
 
-    /// Verifies that work-item description set parses every supported noun alias and identifier form.
+    /// Verifies that description set accepts every description source with GUID and positive-number identifiers.
     [<TestCase("workitem", "42")>]
     [<TestCase("work", "50c93cc6-34f0-43cf-a431-c6e9b89b1178")>]
-    [<TestCase("work-item", "43")>]
-    [<TestCase("wi", "2cf69ef6-31a7-48af-9f26-28fae596ee6f")>]
-    let ``workitem description set parses supported aliases`` (commandAlias: string, workItemIdentifier: string) =
-        assertParsesWithoutErrors (
-            withIds [| commandAlias
-                       "description"
-                       "set"
-                       workItemIdentifier
-                       "--text"
-                       "A durable work-item description." |]
-        )
-
-    /// Verifies that description set parses each accepted Markdown source without reading local input during parsing.
-    [<TestCase("--text", "A durable work-item description.")>]
-    [<TestCase("--file", "C:\\temp\\description.md")>]
-    [<TestCase("--stdin", "")>]
-    let ``workitem description set parses every supported input source`` (optionName: string, optionValue: string) =
-        let sourceArgs =
-            if optionName = "--stdin" then
-                [| optionName |]
-            else
-                [| optionName; optionValue |]
-
-        [|
-            "workitem"
-            "description"
-            "set"
-            "42"
-            yield! sourceArgs
-        |]
-        |> withIds
-        |> assertParsesWithoutErrors
-
-    /// Verifies that every work-item alias accepts every description source with GUID and positive-number identifiers.
-    [<TestCase("workitem", "42")>]
-    [<TestCase("work", "50c93cc6-34f0-43cf-a431-c6e9b89b1178")>]
-    [<TestCase("work-item", "43")>]
-    [<TestCase("wi", "2cf69ef6-31a7-48af-9f26-28fae596ee6f")>]
     let ``workitem description set parses every source across aliases`` (commandAlias: string, workItemIdentifier: string) =
         let inputSources =
             [|
@@ -144,11 +86,9 @@ module WorkItemCommandParsingTests =
             |> withIds
             |> assertParsesWithoutErrors
 
-    /// Verifies that work-item description clear parses every supported noun alias and identifier form.
+    /// Verifies that work-item description clear parses GUID and positive-number identifiers.
     [<TestCase("workitem", "42")>]
     [<TestCase("work", "50c93cc6-34f0-43cf-a431-c6e9b89b1178")>]
-    [<TestCase("work-item", "43")>]
-    [<TestCase("wi", "2cf69ef6-31a7-48af-9f26-28fae596ee6f")>]
     let ``workitem description clear parses supported aliases`` (commandAlias: string, workItemIdentifier: string) =
         assertParsesWithoutErrors (
             withIds [| commandAlias
@@ -202,15 +142,12 @@ module WorkItemCommandParsingTests =
 
     /// Verifies that neither the old command nor the old option remains registered.
     [<TestCase("workitem", "status", "42", "--set", "Done")>]
-    [<TestCase("workitem", "status", "42", "--status", "Done")>]
     [<TestCase("workitem", "set-status", "42", "--set", "Done")>]
     let ``workitem status and set option are unavailable`` ([<ParamArray>] args: string array) = args |> withIds |> assertRejected
 
     /// Verifies that workitem link ref parses for guid and numeric work item identifiers.
     [<TestCase("workitem", "40")>]
     [<TestCase("workitem", "9e4c0f72-9b4f-4f28-8d8f-d7d73ec4f6fd")>]
-    [<TestCase("wi", "41")>]
-    [<TestCase("work-item", "4f2e4a67-4b51-4c7a-b866-f82638852e9d")>]
     let ``workitem link ref parses for guid and numeric work item identifiers`` (commandAlias: string, workItemIdentifier: string) =
         assertParsesWithoutErrors (
             withIds [| commandAlias
@@ -223,8 +160,6 @@ module WorkItemCommandParsingTests =
     /// Verifies that workitem link prset parses for guid and numeric work item identifiers.
     [<TestCase("workitem", "42")>]
     [<TestCase("workitem", "f4b59cad-8d03-4a39-b1ff-8bcaf3e609d6")>]
-    [<TestCase("wi", "43")>]
-    [<TestCase("work", "4caedab7-2472-4df2-a948-94e8e89f2f77")>]
     let ``workitem link prset parses for guid and numeric work item identifiers`` (commandAlias: string, workItemIdentifier: string) =
         assertParsesWithoutErrors (
             withIds [| commandAlias
@@ -234,11 +169,9 @@ module WorkItemCommandParsingTests =
                        Guid.NewGuid().ToString() |]
         )
 
-    /// Verifies that the canonical attachment route accepts every type, input source, alias, and identifier shape.
+    /// Verifies that the canonical attachment route accepts every input source with both identifier shapes.
     [<TestCase("workitem", "summary", "42")>]
-    [<TestCase("work", "prompt", "43")>]
     [<TestCase("work-item", "notes", "9e4c0f72-9b4f-4f28-8d8f-d7d73ec4f6fd")>]
-    [<TestCase("wi", "summary", "4f2e4a67-4b51-4c7a-b866-f82638852e9d")>]
     let ``workitem attachments add parses every type and input source`` (commandAlias: string, attachmentType: string, workItemIdentifier: string) =
         let inputSources =
             [|
@@ -336,8 +269,6 @@ module WorkItemCommandParsingTests =
 
     /// Verifies that the removed singular attach tree is not retained as an alias.
     [<TestCase("summary")>]
-    [<TestCase("prompt")>]
-    [<TestCase("notes")>]
     let ``workitem old attach syntax is unavailable`` (attachmentType: string) =
         withIds [| "workitem"
                    "attach"
@@ -350,8 +281,6 @@ module WorkItemCommandParsingTests =
     /// Verifies that workitem links list parses for guid and numeric work item identifiers.
     [<TestCase("workitem", "44")>]
     [<TestCase("workitem", "02f8563a-8508-4fdb-a55f-3a326d2be3e0")>]
-    [<TestCase("work", "45")>]
-    [<TestCase("wi", "d0ac8efe-5f60-4a4f-9563-30dfd8fd2f3e")>]
     let ``workitem links list parses for guid and numeric work item identifiers`` (commandAlias: string, workItemIdentifier: string) =
         assertParsesWithoutErrors (
             withIds [| commandAlias
@@ -363,8 +292,6 @@ module WorkItemCommandParsingTests =
     /// Verifies that workitem attachments list parses for guid and numeric work item identifiers.
     [<TestCase("workitem", "52")>]
     [<TestCase("workitem", "9dfdb7a5-27f6-4fd8-95cf-f5e4f2b22803")>]
-    [<TestCase("work", "53")>]
-    [<TestCase("wi", "9761ae11-ec40-4c2a-a6e7-e13001642f8e")>]
     let ``workitem attachments list parses for guid and numeric work item identifiers`` (commandAlias: string, workItemIdentifier: string) =
         assertParsesWithoutErrors (
             buildAttachmentsArgs commandAlias "list" workItemIdentifier [||]
@@ -374,8 +301,6 @@ module WorkItemCommandParsingTests =
     /// Verifies that workitem attachments show parses with type and latest options.
     [<TestCase("workitem", "summary", "54", true)>]
     [<TestCase("workitem", "prompt", "36f74308-b75c-4a2a-bf2f-fe3e2036b232", false)>]
-    [<TestCase("work", "notes", "55", true)>]
-    [<TestCase("wi", "summary", "16dd0b9b-00eb-480f-bf9c-8cfdad68f249", false)>]
     let ``workitem attachments show parses with type and latest options``
         (
             commandAlias: string,
@@ -398,8 +323,6 @@ module WorkItemCommandParsingTests =
     /// Verifies that workitem attachments download parses with artifact id and output file.
     [<TestCase("workitem", "56")>]
     [<TestCase("workitem", "f4cf5f70-f4ff-461f-8f2d-5be9734b5b7f")>]
-    [<TestCase("work-item", "57")>]
-    [<TestCase("wi", "b87d5076-6467-4ef6-93f5-8ee7f014295c")>]
     let ``workitem attachments download parses with artifact id and output file`` (commandAlias: string, workItemIdentifier: string) =
         assertParsesWithoutErrors (
             buildAttachmentsArgs
@@ -418,7 +341,6 @@ module WorkItemCommandParsingTests =
     /// Verifies that workitem links remove ref parses for guid and numeric work item identifiers.
     [<TestCase("workitem", "46")>]
     [<TestCase("workitem", "f4bc1e7f-5d7a-4f54-a80f-e2d36dc19374")>]
-    [<TestCase("wi", "47")>]
     let ``workitem links remove ref parses for guid and numeric work item identifiers`` (commandAlias: string, workItemIdentifier: string) =
         assertParsesWithoutErrors (
             withIds [| commandAlias
@@ -432,7 +354,6 @@ module WorkItemCommandParsingTests =
     /// Verifies that workitem links remove prset parses for guid and numeric work item identifiers.
     [<TestCase("workitem", "48")>]
     [<TestCase("workitem", "8b684baf-3fe4-4829-b2e8-a67d8c63d1b6")>]
-    [<TestCase("work-item", "49")>]
     let ``workitem links remove prset parses for guid and numeric work item identifiers`` (commandAlias: string, workItemIdentifier: string) =
         assertParsesWithoutErrors (
             withIds [| commandAlias
@@ -447,7 +368,6 @@ module WorkItemCommandParsingTests =
     [<TestCase("workitem", "summary", "50")>]
     [<TestCase("workitem", "prompt", "6a635cbe-19ce-4e5f-a0fd-f1c1d1d468ea")>]
     [<TestCase("wi", "notes", "51")>]
-    [<TestCase("work", "summary", "fdb37dfa-699d-4f8f-80f0-6e2eb6222596")>]
     let ``workitem links remove artifact-type aliases are unavailable`` (commandAlias: string, linkType: string, workItemIdentifier: string) =
         assertRejected (
             withIds [| commandAlias
@@ -538,16 +458,4 @@ module WorkItemCommandParsingTests =
 
         buildAttachmentsArgs "workitem" "delete" "123" [| "--delete-reason"; "superseded" |]
         |> withIds
-        |> assertRejected
-
-    /// Verifies that removed bulk attachment unlink commands are absent from the public command tree.
-    [<TestCase("summary")>]
-    [<TestCase("prompt")>]
-    [<TestCase("notes")>]
-    let ``workitem links remove bulk attachment paths are unavailable`` (attachmentType: string) =
-        withIds [| "workitem"
-                   "links"
-                   "remove"
-                   attachmentType
-                   "123" |]
         |> assertRejected

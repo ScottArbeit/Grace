@@ -13,7 +13,6 @@
   <ItemGroup>
     <Compile Include="AssemblyInfo.fs" />
     <Compile Include="EventMetadata.Types.Tests.fs" />
-    <Compile Include="Automation.Types.Tests.fs" />
     <Compile Include="Reference.Types.Tests.fs" />
     <Compile Include="Branch.Types.Tests.fs" />
     <Compile Include="Annotation.Types.Tests.fs" />

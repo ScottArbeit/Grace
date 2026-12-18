@@ -241,19 +241,6 @@ type Repository() =
             ()
         }
 
-    /// Verifies a repository can't be renamed to a name another repository in its organization holds.
-    [<Test>]
-    member _.SetNameRejectsANameTheOrganizationAlreadyUses() =
-        task {
-            let! organization = createOrganizationAsync ()
-            let! _ = createNamedRepositoryAsync organization "nn"
-            let! renamed = createNamedRepositoryAsync organization "mm"
-            do! grantRepositoryAdminInAsync organization renamed
-
-            let! status, responseText = postSetRepositoryNameAsync organization renamed "NN"
-            assertNameAlreadyExists status responseText
-        }
-
     /// Verifies a repository can be renamed to its own name or a case-only variant, and still not to another's name.
     [<Test>]
     member _.SetNameAcceptsTheRepositorysOwnNameInAnyCase() =

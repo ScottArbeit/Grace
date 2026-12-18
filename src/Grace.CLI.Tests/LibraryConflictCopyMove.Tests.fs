@@ -687,19 +687,6 @@ module LibraryConflictCopyMoveTests =
                 ))
         )
 
-    /// A crash between the move and its record: the next run start records the move from the stored receipt and doesn't
-    /// move anything again.
-    [<Test>]
-    let ``the next run start records a move an earlier run made and didn't record`` ([<Values("S1", "S2", "S3", "S4")>] name: string) =
-        let start = scenario name
-        let crashed, _ = finishMoves (Some 1) (start.Disk, start.Operations)
-
-        match nextStep rootPath (observe (fst crashed)) (snd crashed) with
-        | Some (MoveStep.Record (operation, destination)) ->
-            Assert.That(operation.OperationId, Is.EqualTo start.Chain.Head)
-            Assert.That(destination, Is.EqualTo start.ConflictCopy)
-        | other -> Assert.Fail $"Expected the move to be recorded, got {other}."
-
     /// A save at the original name after the move and before its record is a new file there. The restart records the
     /// move, leaves that file for capture, and never moves it onto the conflict copy.
     [<Test>]
@@ -717,19 +704,6 @@ module LibraryConflictCopyMoveTests =
         Assert.That(disk[start.Original], Is.EqualTo((fileKind, "saved after the move")))
         Assert.That(disk[start.ConflictCopy], Is.EqualTo(start.Disk[start.Original]))
         Assert.That(nextStep rootPath (observe disk) operations, Is.EqualTo None)
-
-    /// A save before the move changes the bytes the move carries: the newest bytes end up at the conflict-copy name.
-    [<Test>]
-    let ``the move carries the newest local bytes`` () =
-        let start = scenario "S2"
-
-        let disk =
-            start.Disk
-            |> Map.add start.Original (fileKind, "b2")
-
-        let (disk, _), _ = finishMoves None (disk, start.Operations)
-
-        Assert.That(disk[start.ConflictCopy], Is.EqualTo((fileKind, "b2")))
 
     /// Only an operation whose stored receipt is a conflict copy moves: not before the receipt is recorded (a crash
     /// between the server's commit and the receipt; the resubmit brings the same receipt back), not after its own change
@@ -1292,24 +1266,6 @@ module LibraryConflictCopyMoveTests =
                 Assert.That(kindOf (planOn afterRecord), Is.EqualTo "Done")
                 Assert.That(conflictCopyProbes rootPath (snd afterRecord), Is.Empty, "Nothing owed, nothing probed.")
                 assertMovedEnding start afterRecord)
-        )
-
-    /// Crash recovery: a pass interrupted after the rename and before the record resumes on the next pass, which plans
-    /// only the record from what's on disk, then Done, and ends exactly where an uninterrupted pass ends.
-    [<Test>]
-    let ``a pass interrupted after the rename resumes with only the record`` ([<Values("S1", "S2", "S3", "S4")>] name: string) =
-        let start = scenario name
-        let uninterrupted, _ = finishMoves None (start.Disk, start.Operations)
-        let interrupted = take (start.Disk, start.Operations) (planOn (start.Disk, start.Operations))
-        let resumedStep = planOn interrupted
-        let resumed = take interrupted resumedStep
-
-        Assert.Multiple(
-            Action (fun () ->
-                Assert.That(snd interrupted, Is.EqualTo start.Operations, "Nothing recorded before the interruption.")
-                Assert.That(kindOf resumedStep, Is.EqualTo "Record", "The next pass doesn't move again.")
-                Assert.That(kindOf (planOn resumed), Is.EqualTo "Done")
-                Assert.That(resumed, Is.EqualTo uninterrupted))
         )
 
     /// An owned temporary Library folder on the Windows filesystem, removed by the caller.

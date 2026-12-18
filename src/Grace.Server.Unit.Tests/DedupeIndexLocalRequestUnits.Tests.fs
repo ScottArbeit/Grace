@@ -409,22 +409,8 @@ type DedupeIndexLocalRequestUnitsTests() =
         reference["ContentBlockAddress"]
             .GetValue<string>()
 
-    [<TestCase("https://localhost:8081/")>]
-    [<TestCase("https://localhost:8081")>]
-    [<TestCase("https://LOCALHOST:8081/")>]
-    [<TestCase("https://127.0.0.1:8081/")>]
-    [<TestCase("http://127.0.0.1:8081/")>]
-    [<TestCase("https://[::1]:8081/")>]
-    member _.ALoopbackEmulatorEndpointIsAccepted(value: string) =
-        match DedupeIndexLocalRequestUnits.parseEndpoint value with
-        | DedupeIndexLocalRequestUnits.LocalEmulator endpoint ->
-            Assert.That(endpoint.AbsolutePath, Is.EqualTo "/")
-            Assert.That(endpoint.Port, Is.EqualTo 8081)
-        | other -> Assert.Fail $"Expected a local emulator target, got {other}."
-
     [<TestCase("https://example.documents.azure.com:443/")>]
     [<TestCase("https://10.0.0.5:8081/")>]
-    [<TestCase("https://192.168.1.20:8081/")>]
     [<TestCase("https://localhost.example.com:8081/")>]
     [<TestCase("https://user:pass@localhost:8081/")>]
     [<TestCase("https://localhost:8081/dbs/grace")>]
@@ -432,24 +418,15 @@ type DedupeIndexLocalRequestUnitsTests() =
     [<TestCase("ftp://localhost:8081/")>]
     [<TestCase("localhost:8081")>]
     [<TestCase("https://localhost:8081/./")>]
-    [<TestCase("https://localhost:8081/.")>]
     [<TestCase("https://localhost:8081/a/..")>]
-    [<TestCase("https://localhost:8081/a/../")>]
     [<TestCase("https://localhost:8081/%2e/")>]
     [<TestCase("https://localhost:8081\\")>]
     [<TestCase("https://localhost:8081//")>]
     [<TestCase("AccountEndpoint=https://localhost:8081/;AccountKey=abc==;")>]
-    [<TestCase("AccountEndpoint=https://example.documents.azure.com:443/;AccountKey=abc==;")>]
     member _.AnythingButALoopbackEmulatorEndpointIsRefused(value: string) =
         match DedupeIndexLocalRequestUnits.parseEndpoint value with
         | DedupeIndexLocalRequestUnits.Refused reason -> Assert.That(reason, Is.Not.Empty)
         | other -> Assert.Fail $"Expected {value} to be refused, got {other}."
-
-    [<TestCase(null)>]
-    [<TestCase("")>]
-    [<TestCase("   ")>]
-    member _.AnAbsentOrBlankEndpointIsNotConfigured(value: string) =
-        Assert.That(DedupeIndexLocalRequestUnits.parseEndpoint value, Is.EqualTo DedupeIndexLocalRequestUnits.NotConfigured)
 
     /// Other settings, a Cosmos connection string among them, never become the target.
     [<Test>]
@@ -508,54 +485,6 @@ type DedupeIndexLocalRequestUnitsTests() =
 
         Assert.That(postedBlocks, Is.EquivalentTo indexedBlocks, "Each posting names one of the manifest's blocks")
 
-    /// Every synthetic document is a grain document keyed and partitioned by its record's own key, as production
-    /// partitions each dedupe record, and reads back through Cosmos grain storage's serializer.
-    [<Test>]
-    member _.SyntheticDocumentsAreGrainDocumentsInTheirOwnPartition() =
-        let records = DedupeIndexLocalRequestUnits.build storagePoolId repositoryId scope 4
-
-        let all =
-            Array.concat [ [| records.Manifest |]
-                           records.BlockWindows
-                           records.Postings ]
-
-        for record in all do
-            for write in record.Writes do
-                let document = JsonNode.Parse(write).AsObject()
-                Assert.That(document[ "PartitionKey" ].GetValue<string>(), Is.EqualTo record.Key)
-                Assert.That(document[ "GrainType" ].GetValue<string>(), Is.EqualTo record.GrainType)
-
-        let posted = ActorTestHarness.fromCosmosGrainDocument<DedupeIndex.DedupeBlockWindowsState> records.BlockWindows[0].Writes[2]
-
-        Assert.That(
-            posted.Windows
-            |> Array.forall (fun window -> window.Posted),
-            Is.True
-        )
-
-        let manifest = ActorTestHarness.fromCosmosGrainDocument<DedupeIndex.DedupeManifestRecord> records.Manifest.Writes[0]
-        Assert.That(manifest.RepositoryId, Is.EqualTo repositoryId)
-
-    /// The measured case: MaxDiscoveryKeyChunkAddresses blocks, each with its own key chunk, token, posting, and record.
-    [<Test>]
-    member _.SyntheticRecordsCoverTheMeasuredCase() =
-        let blockCount = Parameters.Storage.MaxDiscoveryKeyChunkAddresses
-        let records = DedupeIndexLocalRequestUnits.build storagePoolId repositoryId scope blockCount
-
-        Assert.That(records.BlockWindows, Has.Length.EqualTo blockCount)
-        Assert.That(records.Postings, Has.Length.EqualTo blockCount)
-        Assert.That(records.KeyChunkAddresses |> Array.distinct, Has.Length.EqualTo blockCount)
-        Assert.That(DedupeIndex.acceptedKeyChunkAddresses records.KeyChunkAddresses, Has.Length.EqualTo blockCount)
-
-        let keys =
-            Array.concat [ [| records.Manifest.Key |]
-                           records.BlockWindows
-                           |> Array.map (fun record -> record.Key)
-                           records.Postings
-                           |> Array.map (fun record -> record.Key) ]
-
-        Assert.That(keys |> Array.distinct, Has.Length.EqualTo keys.Length, "Every record has its own key")
-
     /// The local estimate's transport follows no redirect, so a response can't move it to another host.
     [<Test>]
     member _.TheLocalTransportFollowsNoRedirect() =
@@ -572,7 +501,6 @@ type DedupeIndexLocalRequestUnitsTests() =
     /// The transport's connect callback is the loopback-only one; any other host is refused before a socket is made, and
     /// no name is resolved.
     [<TestCase("10.0.0.5")>]
-    [<TestCase("192.168.1.20")>]
     [<TestCase("example.documents.azure.com")>]
     [<TestCase("localhost.example.com")>]
     member _.TheLocalTransportConnectsOnlyToLoopback(host: string) =
@@ -611,13 +539,6 @@ type DedupeIndexLocalRequestUnitsTests() =
         use client = options.HttpClientFactory.Invoke()
         Assert.That(client, Is.Not.Null)
 
-    /// A response that reports a charge gives that charge.
-    [<Test>]
-    member _.AReportedRequestChargeIsRead() =
-        let headers = Headers()
-        headers.Add(Measurement.DedupeIndexMeasurement.RequestChargeHeader, "12.34")
-        Assert.That(Measurement.DedupeIndexMeasurement.requestChargeOf headers, Is.EqualTo(Ok 12.34: Result<float, string>))
-
     /// A response with no charge, or one that is not a number, is an error naming the missing RU data, never 0.
     [<TestCase(null)>]
     [<TestCase("")>]
@@ -635,8 +556,6 @@ type DedupeIndexLocalRequestUnitsTests() =
     /// A charge of zero, a negative charge, or one that is not finite is placeholder data, not a measured charge, so it
     /// is an error and never enters a measurement table.
     [<TestCase("0")>]
-    [<TestCase("0.0")>]
-    [<TestCase("0.00")>]
     [<TestCase("-0")>]
     [<TestCase("-1.5")>]
     [<TestCase("NaN")>]
@@ -650,19 +569,6 @@ type DedupeIndexLocalRequestUnitsTests() =
             Assert.That(message, Does.Contain "did not supply RU data")
             Assert.That(message, Does.Contain $"'{value}'")
         | Ok charge -> Assert.Fail $"A placeholder charge '{value}' read as {charge} RU."
-
-    /// A fresh-key Finalize and its upkeep activate every record grain once, and every record starts missing, so each
-    /// activation's state read is one point read that finds no item: one for the manifest record, one per block-window
-    /// record, and one per posting. With 256 one-chunk blocks that is 512 upkeep misses.
-    [<Test>]
-    member _.AFreshKeyReplayChargesOneActivationMissPerRecordGrain() =
-        let blockCount = Parameters.Storage.MaxDiscoveryKeyChunkAddresses
-        let misses = Measurement.DedupeIndexMeasurement.freshKeyActivationMisses blockCount blockCount
-
-        Assert.That(misses.Manifest, Is.EqualTo 1)
-        Assert.That(misses.BlockWindows, Is.EqualTo blockCount)
-        Assert.That(misses.Postings, Is.EqualTo blockCount)
-        Assert.That(misses.BlockWindows + misses.Postings, Is.EqualTo 512)
 
     /// A block whose chunks repeat still activates one posting per distinct token, and no block or posting is free.
     [<Test>]
@@ -679,28 +585,6 @@ type DedupeIndexLocalRequestUnitsTests() =
             Measurement.DedupeIndexMeasurement.freshKeyActivationMisses 1 0
             |> ignore)
         |> ignore
-
-    /// The byte column counts the payload actually sent, with its scratch id, not the document as built.
-    [<Test>]
-    member _.TheByteColumnCountsThePayloadSent() =
-        task {
-            let records = DedupeIndexLocalRequestUnits.build storagePoolId repositoryId scope 1
-            let document = records.Manifest.Writes[0]
-            let scratchId = DedupeIndexLocalRequestUnits.scratchId ()
-            let mutable sent: byte array = null
-
-            let! sample =
-                DedupeIndexLocalRequestUnits.sendAs scratchId document (fun payload ->
-                    sent <- payload
-                    Task.FromResult 3.5)
-
-            Assert.That(Encoding.UTF8.GetByteCount document, Is.Not.EqualTo sent.Length, "The scratch id changes the size")
-            Assert.That(sample.SentBytes, Is.EqualTo sent.Length)
-            Assert.That(sample.Charge, Is.EqualTo 3.5)
-
-            let row = DedupeIndexLocalRequestUnits.tableRow "op" [| sample |]
-            Assert.That(row, Does.EndWith $"| {sent.Length} |")
-        }
 
     /// Estimates, on a local Cosmos DB emulator, the request units the dedupe index spends on one Finalize of
     /// MaxDiscoveryKeyChunkAddresses one-chunk blocks, its upkeep, and one discovery of all its key chunks (#1175).

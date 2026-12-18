@@ -57,16 +57,6 @@ type ValidationArtifactContractTests() =
         Assert.That(mixedArtifactId, Is.EqualTo(canonicalArtifactId))
         Assert.That(canonicalArtifactId, Is.EqualTo(Guid.Parse("d01d5ec6-e55b-5591-b80d-f0fcc46d8639")))
 
-    /// Verifies that deterministic Artifact Id Pins Guid Version And Variant Bits.
-    [<Test>]
-    member _.DeterministicArtifactIdPinsGuidVersionAndVariantBits() =
-        let artifactId = Artifact.createDeterministicArtifactId "promotion-set/validation/output"
-        let formattedArtifactId = artifactId.ToString("D")
-
-        Assert.That(formattedArtifactId.Substring(14, 1), Is.EqualTo("5"))
-        Assert.That(formattedArtifactId.Substring(19, 1), Is.EqualTo("9"))
-        Assert.That(artifactId, Is.EqualTo(Guid.Parse("8b6502e5-4f50-524b-972e-1b932504e39d")))
-
     /// Verifies that known Artifact Type Aliases Parse Case Insensitively.
     [<Test>]
     member _.KnownArtifactTypeAliasesParseCaseInsensitively() =

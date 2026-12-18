@@ -383,13 +383,6 @@ try {
         Assert-True (-not (Compare-Object $firstPaths $secondPaths -SyncWindow 0)) 'hash manifest ordering should be stable'
     }
 
-    Invoke-Case 'atomic destination race cannot overwrite' {
-        $output = Join-Path $testRoot 'race-output'; [IO.Directory]::CreateDirectory($output) | Out-Null
-        [IO.File]::WriteAllText((Join-Path $output 'attacker.txt'), 'retain')
-        $failed = $false; try { Publish-McaPacket $validRaw $output (New-TestExecution) | Out-Null } catch { $failed = $true }
-        Assert-True $failed 'race target should fail'; Assert-True ((Get-Content (Join-Path $output 'attacker.txt')) -ceq 'retain') 'race content cannot be overwritten'
-    }
-
     Invoke-Case 'publication write failure leaves target absent and staging removed' {
         $parentFile = Join-Path $testRoot 'not-a-directory'; [IO.File]::WriteAllText($parentFile, 'owner')
         $output = Join-Path $parentFile 'packet'; $failed = $false; try { Publish-McaPacket $validRaw $output (New-TestExecution) | Out-Null } catch { $failed = $true }

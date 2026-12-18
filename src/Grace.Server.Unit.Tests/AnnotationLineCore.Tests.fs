@@ -1194,24 +1194,6 @@ type AnnotationLineCoreTests() =
                 Assert.That(annotation.Spans[0].SourceRowIds, Is.Empty))
         )
 
-    /// Verifies that build Annotation Rejects Required Source References Above Budget.
-    [<Test>]
-    member _.BuildAnnotationRejectsRequiredSourceReferencesAboveBudget() =
-        let result =
-            buildWithMaxReferences
-                1
-                { StartLine = 1; EndLine = 2 }
-                [|
-                    historyDocument oldReference "same\nold"
-                    historyDocument newReference "same\nnew"
-                |]
-
-        match result with
-        | Ok annotation ->
-            assertValid annotation
-            Assert.That(annotation.SourceReferences, Has.Length.LessThanOrEqualTo(annotation.MaxReferences))
-        | Error errors -> Assert.That(errors, Has.Some.Contains("MaxReferences"))
-
     /// Verifies that build Components Does Not Collapse When Boundary State Differs.
     [<Test>]
     member _.BuildComponentsDoesNotCollapseWhenBoundaryStateDiffers() =

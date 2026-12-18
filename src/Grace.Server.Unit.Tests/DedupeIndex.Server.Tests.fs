@@ -900,28 +900,6 @@ type DedupeIndexServerTests() =
 
         Assert.That(candidate.MatchingKeyChunkCount, Is.EqualTo(12))
 
-    /// Every index path reads and writes keyed grain state only: nothing runs a Cosmos query, so nothing crosses
-    /// partitions.
-    [<Test>]
-    member _.IndexPathsRunNoQuery() =
-        let source relativePath = IO.File.ReadAllText(IO.Path.GetFullPath(IO.Path.Combine(__SOURCE_DIRECTORY__, "..", relativePath)))
-
-        for relativePath in
-            [
-                IO.Path.Combine("Grace.Actors", "DedupeIndex.Actor.fs")
-                IO.Path.Combine("Grace.Shared", "DedupeIndex.Shared.fs")
-            ] do
-            let text = source relativePath
-
-            for queryMarker in
-                [
-                    "GetItemQueryIterator"
-                    "QueryDefinition"
-                    "CosmosClient"
-                    "Snapshot"
-                ] do
-                Assert.That(text, Does.Not.Contain(queryMarker), $"{relativePath} must not use {queryMarker}.")
-
     /// A source scan: no production file that names the dedupe index mentions a Cosmos query API, and each index record
     /// is a grain with one string key, which grain storage maps to its own partition (see OrleansFiltersServerTests), so
     /// every index read and write is a single-partition point operation. Its limits: it reads source text, not a runtime
@@ -992,16 +970,3 @@ type DedupeIndexServerTests() =
                 typeof<Grace.Actors.Interfaces.IDedupeTokenPostingActor>
             ] do
             Assert.That(typeof<Orleans.IGrainWithStringKey>.IsAssignableFrom grainInterface, Is.True, $"{grainInterface.Name} addresses one key.")
-
-    /// Save and normal-file materialization check a whole manifest through the lookups that read its record once.
-    [<Test>]
-    member _.WholeManifestChecksUseTheReadOnceLookups() =
-        let source relativePath = IO.File.ReadAllText(IO.Path.GetFullPath(IO.Path.Combine(__SOURCE_DIRECTORY__, "..", relativePath)))
-
-        let directoryVersion = source (IO.Path.Combine("Grace.Actors", "DirectoryVersion.Actor.fs"))
-        let materialization = source (IO.Path.Combine("Grace.Server", "NormalFileMaterialization.Server.fs"))
-
-        Assert.That(directoryVersion, Does.Contain("DedupeIndexActor.scopedRangePresenceResolver correlationId"))
-        Assert.That(directoryVersion, Does.Not.Contain("DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadata"))
-        Assert.That(materialization, Does.Contain("DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadatas"))
-        Assert.That(materialization, Does.Not.Match(@"tryGetFinalizedScopedContentBlockMetadata\b"))

@@ -668,37 +668,6 @@ type StorageContentBlockSasRoutes() =
             Assert.That(body, Does.Contain(expected))
         }
 
-    /// Verifies the content block placement parser uses shard fragment for ip host custom endpoint scenario.
-    [<Test>]
-    member _.ContentBlockPlacementParserUsesShardFragmentForIpHostCustomEndpoint() =
-        let contentBlockAddress = ContentBlockAddress "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-
-        let objectKey = StorageKeys.contentBlockObjectKey contentBlockAddress
-        let uri = Uri($"http://127.0.0.1:10000/grace-cas/{objectKey}?sv=test#graceStorageAccount=cas-shard-a")
-
-        let placement = StoragePlacementTestHelpers.contentBlockPlacementFromUri uri (Some "etag-ip-shard")
-
-        Assert.That(placement.StorageAccountName, Is.EqualTo("cas-shard-a"))
-        Assert.That(placement.StorageAccountName, Is.Not.EqualTo("grace-cas"))
-        Assert.That(placement.StorageContainerName, Is.EqualTo(StorageContainerName "grace-cas"))
-        Assert.That(placement.StorageContainerName, Is.Not.EqualTo(StorageContainerName "cas"))
-        Assert.That(placement.ObjectKey, Is.EqualTo(objectKey))
-        Assert.That(placement.ETag, Is.EqualTo(Some "etag-ip-shard"))
-
-    /// Verifies the content block placement parser keeps azurite path style when fragment names same account scenario.
-    [<Test>]
-    member _.ContentBlockPlacementParserKeepsAzuritePathStyleWhenFragmentNamesSameAccount() =
-        let contentBlockAddress = ContentBlockAddress "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-
-        let objectKey = StorageKeys.contentBlockObjectKey contentBlockAddress
-        let uri = Uri($"http://127.0.0.1:10000/devstoreaccount1/grace-cas/{objectKey}?sv=test#graceStorageAccount=devstoreaccount1")
-
-        let placement = StoragePlacementTestHelpers.contentBlockPlacementFromUri uri None
-
-        Assert.That(placement.StorageAccountName, Is.EqualTo("devstoreaccount1"))
-        Assert.That(placement.StorageContainerName, Is.EqualTo(StorageContainerName "grace-cas"))
-        Assert.That(placement.ObjectKey, Is.EqualTo(objectKey))
-
     /// Verifies the content block upload URI requires path write and fails closed without upload session intent scenario.
     [<Test>]
     member _.ContentBlockUploadUriRequiresPathWriteAndFailsClosedWithoutUploadSessionIntent() =

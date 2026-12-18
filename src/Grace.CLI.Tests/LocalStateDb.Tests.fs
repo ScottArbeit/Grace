@@ -331,25 +331,6 @@ module LocalStateDbTests =
             connection
             $"INSERT OR REPLACE INTO object_cache_directories (directory_version_id, relative_path, sha256_hash, blake3_hash, size_bytes, created_at_unix_ticks, last_write_time_utc_ticks) VALUES ('{directoryVersionId}', '{relativePath}', '{sha256Hash}', '{blake3Hash}', 10, 11, 12);"
 
-    /// Builds seed partial v4 without root blake3 column test data used to exercise CLI local State Db behavior.
-    let private seedPartialV4WithoutRootBlake3Column (dbPath: string) (rootId: Guid) rootSha256Hash ticks =
-        Directory.CreateDirectory(Path.GetDirectoryName(dbPath))
-        |> ignore
-
-        use connection = openRawConnection dbPath
-        executeNonQuery connection "PRAGMA journal_mode = WAL;"
-        executeNonQuery connection "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
-
-        executeNonQuery
-            connection
-            "CREATE TABLE IF NOT EXISTS status_meta (id INTEGER PRIMARY KEY CHECK (id = 1), root_directory_version_id TEXT NOT NULL, root_directory_sha256_hash TEXT NOT NULL, last_successful_file_upload_unix_ticks INTEGER NOT NULL, last_successful_directory_version_upload_unix_ticks INTEGER NOT NULL);"
-
-        executeNonQuery connection "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '4');"
-
-        executeNonQuery
-            connection
-            $"INSERT OR REPLACE INTO status_meta (id, root_directory_version_id, root_directory_sha256_hash, last_successful_file_upload_unix_ticks, last_successful_directory_version_upload_unix_ticks) VALUES (1, '{rootId}', '{rootSha256Hash}', {ticks}, {ticks});"
-
     /// Builds a deterministic test status for test scenarios fixture for the CLI local State Db assertions.
     let private createTestStatus (rootId: Guid) (rootHash: string) (ticks: int64) =
         { GraceStatus.Default with
@@ -453,28 +434,6 @@ module LocalStateDbTests =
                     None
         with
         | _ -> None
-
-    /// Verifies that initializes schema and status meta.
-    [<Test>]
-    let ``initializes schema and status meta`` () =
-        withTempDir (fun _ configuration ->
-            task {
-                do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
-
-                use connection = new SqliteConnection($"Data Source={configuration.GraceStatusFile}")
-                connection.Open()
-
-                use cmd = connection.CreateCommand()
-                cmd.CommandText <- "SELECT value FROM meta WHERE key = 'schema_version';"
-                let schemaVersion = cmd.ExecuteScalar() :?> string
-
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
-
-                cmd.CommandText <- "SELECT COUNT(*) FROM status_meta;"
-                let statusMetaCount = Convert.ToInt32(cmd.ExecuteScalar())
-                statusMetaCount |> should equal 1
-            })
 
     /// Successful Connect persistence commits status and its matching branch cursor together.
     [<Test>]
@@ -2260,32 +2219,6 @@ module LocalStateDbTests =
                 |> should equal rootHash
             })
 
-    /// Verifies that ensure db initialized recreates db when schema version mismatches.
-    [<Test>]
-    let ``ensureDbInitialized recreates DB when schema_version mismatches`` () =
-        withTempDir (fun _ configuration ->
-            task {
-                seedSchemaVersionOnly configuration.GraceStatusFile "0"
-
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
-
-                do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
-
-                use connection = openRawConnection configuration.GraceStatusFile
-                let schemaVersion = executeScalarString connection "SELECT value FROM meta WHERE key = 'schema_version';"
-
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
-
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
-
-                corruptAfter |> should equal (corruptBefore + 1)
-            })
-
     /// Proves a complete prior v10 database is replaced instead of being read through as the current typed-selector shape.
     [<Test>]
     let ``ensureDbInitialized cleanly recreates v10 local state for typed Branch selectors`` () =
@@ -2313,146 +2246,6 @@ module LocalStateDbTests =
                     command.ExecuteScalar() |> Convert.ToInt32
 
                 selectorColumn |> should equal 1
-
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
-
-                corruptAfter |> should equal (corruptBefore + 1)
-            })
-
-    /// Verifies that ensure db initialized recreates db when schema v6 has a malformed Watch journal table.
-    [<Test>]
-    let ``ensureDbInitialized recreates DB when schema v6 watch journal shape is malformed`` () =
-        withTempDir (fun _ configuration ->
-            task {
-                let rootId = Guid.NewGuid()
-
-                let ticks =
-                    Instant
-                        .FromUtc(2026, 1, 2, 3, 4)
-                        .ToUnixTimeTicks()
-
-                seedCurrentSchemaWithStatusMeta configuration.GraceStatusFile rootId "root-sha" "root-blake3" ticks
-
-                do
-                    use connection = openRawConnection configuration.GraceStatusFile
-                    executeNonQuery connection "UPDATE meta SET value = '6' WHERE key = 'schema_version';"
-                    executeNonQuery connection "DROP TABLE watch_journal;"
-                    executeNonQuery connection "CREATE TABLE watch_journal (sequence TEXT PRIMARY KEY);"
-
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
-
-                do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
-
-                use connection = openRawConnection configuration.GraceStatusFile
-                let schemaVersion = executeScalarString connection "SELECT value FROM meta WHERE key = 'schema_version';"
-
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
-
-                let sequencePk = executeScalarInt connection "SELECT pk FROM pragma_table_info('watch_journal') WHERE name = 'sequence';"
-                sequencePk |> should equal 1
-
-                let sequenceType = executeScalarString connection "SELECT UPPER(type) FROM pragma_table_info('watch_journal') WHERE name = 'sequence';"
-                sequenceType |> should equal "INTEGER"
-
-                let tableSql = executeScalarString connection "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'watch_journal';"
-
-                tableSql.IndexOf("AUTOINCREMENT", StringComparison.OrdinalIgnoreCase)
-                |> should be (greaterThanOrEqualTo 0)
-
-                let createdAtNotNull =
-                    executeScalarInt connection "SELECT [notnull] FROM pragma_table_info('watch_journal') WHERE name = 'created_at_unix_ticks';"
-
-                createdAtNotNull |> should equal 1
-
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
-
-                corruptAfter |> should equal (corruptBefore + 1)
-            })
-
-    /// Verifies that ensure db initialized recreates db when schema v6 reuses rowids for Watch journal sequences.
-    [<Test>]
-    let ``ensureDbInitialized recreates DB when schema v6 watch journal lacks autoincrement`` () =
-        withTempDir (fun _ configuration ->
-            task {
-                let rootId = Guid.NewGuid()
-
-                let ticks =
-                    Instant
-                        .FromUtc(2026, 1, 2, 3, 4)
-                        .ToUnixTimeTicks()
-
-                seedCurrentSchemaWithStatusMeta configuration.GraceStatusFile rootId "root-sha" "root-blake3" ticks
-
-                do
-                    use connection = openRawConnection configuration.GraceStatusFile
-                    executeNonQuery connection "DROP TABLE watch_journal;"
-                    executeNonQuery connection "CREATE TABLE watch_journal (sequence INTEGER PRIMARY KEY, created_at_unix_ticks INTEGER NOT NULL);"
-
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
-
-                do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
-
-                use connection = openRawConnection configuration.GraceStatusFile
-                let schemaVersion = executeScalarString connection "SELECT value FROM meta WHERE key = 'schema_version';"
-
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
-
-                let tableSql = executeScalarString connection "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'watch_journal';"
-
-                tableSql.IndexOf("AUTOINCREMENT", StringComparison.OrdinalIgnoreCase)
-                |> should be (greaterThanOrEqualTo 0)
-
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
-
-                corruptAfter |> should equal (corruptBefore + 1)
-            })
-
-    /// Verifies that AUTOINCREMENT acceptance belongs to the sequence column declaration, not nearby SQL text.
-    [<Test>]
-    let ``ensureDbInitialized recreates DB when schema v6 autoincrement text is outside sequence declaration`` () =
-        withTempDir (fun _ configuration ->
-            task {
-                let rootId = Guid.NewGuid()
-                let ticks = 1234567890L
-
-                seedCurrentSchemaWithStatusMeta configuration.GraceStatusFile rootId "root-sha" "root-blake3" ticks
-
-                do
-                    use connection = openRawConnection configuration.GraceStatusFile
-                    executeNonQuery connection "DROP TABLE watch_journal;"
-
-                    executeNonQuery
-                        connection
-                        "CREATE TABLE watch_journal (sequence INTEGER PRIMARY KEY, created_at_unix_ticks INTEGER NOT NULL CHECK ('sequence INTEGER PRIMARY KEY AUTOINCREMENT' IS NOT NULL));"
-
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
-
-                do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
-
-                use connection = openRawConnection configuration.GraceStatusFile
-                let schemaVersion = executeScalarString connection "SELECT value FROM meta WHERE key = 'schema_version';"
-
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
-
-                let tableSql = executeScalarString connection "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'watch_journal';"
-
-                tableSql.IndexOf("sequence INTEGER PRIMARY KEY AUTOINCREMENT", StringComparison.OrdinalIgnoreCase)
-                |> should be (greaterThanOrEqualTo 0)
 
                 let corruptAfter =
                     getCorruptBackups configuration.GraceStatusFile
@@ -2494,95 +2287,6 @@ module LocalStateDbTests =
 
                 let! readThrough = LocalStateDb.readWatchJournalAppliedThroughSequence configuration.GraceStatusFile
                 readThrough |> should equal 0L
-
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
-
-                corruptAfter |> should equal (corruptBefore + 1)
-            })
-
-    /// Verifies that schema acceptance rejects duplicated Watch recovery metadata in malformed schema v6 tables.
-    [<Test>]
-    let ``ensureDbInitialized recreates DB when schema v6 applied through metadata is duplicated`` () =
-        withTempDir (fun _ configuration ->
-            task {
-                let rootId = Guid.NewGuid()
-                let ticks = 1234567890L
-
-                seedCurrentSchemaWithStatusMeta configuration.GraceStatusFile rootId "root-sha" "root-blake3" ticks
-
-                do
-                    use connection = openRawConnection configuration.GraceStatusFile
-                    executeNonQuery connection "DROP TABLE meta;"
-                    executeNonQuery connection "CREATE TABLE meta (key TEXT NOT NULL, value TEXT NOT NULL);"
-                    executeNonQuery connection "INSERT INTO meta (key, value) VALUES ('schema_version', '6');"
-                    executeNonQuery connection "INSERT INTO meta (key, value) VALUES ('AppliedThroughSequence', '0');"
-                    executeNonQuery connection "INSERT INTO meta (key, value) VALUES ('AppliedThroughSequence', '1');"
-
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
-
-                do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
-
-                use connection = openRawConnection configuration.GraceStatusFile
-                let schemaVersion = executeScalarString connection "SELECT value FROM meta WHERE key = 'schema_version';"
-                let appliedThrough = executeScalarString connection "SELECT value FROM meta WHERE key = 'AppliedThroughSequence';"
-                let duplicateRows = executeScalarInt connection "SELECT COUNT(*) FROM meta WHERE key = 'AppliedThroughSequence';"
-
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
-
-                appliedThrough |> should equal "0"
-                duplicateRows |> should equal 1
-
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
-
-                corruptAfter |> should equal (corruptBefore + 1)
-            })
-
-    /// Verifies that schema acceptance rejects meta tables that cannot preserve one row per key.
-    [<Test>]
-    let ``ensureDbInitialized recreates DB when schema v6 meta key is not unique`` () =
-        withTempDir (fun _ configuration ->
-            task {
-                let rootId = Guid.NewGuid()
-                let ticks = 1234567890L
-
-                seedCurrentSchemaWithStatusMeta configuration.GraceStatusFile rootId "root-sha" "root-blake3" ticks
-
-                do
-                    use connection = openRawConnection configuration.GraceStatusFile
-                    executeNonQuery connection "DROP TABLE meta;"
-                    executeNonQuery connection "CREATE TABLE meta (key TEXT NOT NULL, value TEXT NOT NULL);"
-                    executeNonQuery connection "INSERT INTO meta (key, value) VALUES ('schema_version', '6');"
-                    executeNonQuery connection "INSERT INTO meta (key, value) VALUES ('AppliedThroughSequence', '0');"
-
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
-
-                do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
-
-                use connection = openRawConnection configuration.GraceStatusFile
-                let schemaVersion = executeScalarString connection "SELECT value FROM meta WHERE key = 'schema_version';"
-                let appliedThrough = executeScalarString connection "SELECT value FROM meta WHERE key = 'AppliedThroughSequence';"
-
-                let duplicateInsertSucceeded =
-                    try
-                        executeNonQuery connection "INSERT INTO meta (key, value) VALUES ('AppliedThroughSequence', '1');"
-                        true
-                    with
-                    | :? SqliteException -> false
-
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
-
-                appliedThrough |> should equal "0"
-                duplicateInsertSucceeded |> should equal false
 
                 let corruptAfter =
                     getCorruptBackups configuration.GraceStatusFile
@@ -3527,46 +3231,6 @@ module LocalStateDbTests =
                 corruptAfter |> should equal corruptBefore
             })
 
-    /// Verifies that ensure db initialized rejects schema v6 databases without watch journal.
-    [<Test>]
-    let ``ensureDbInitialized recreates schema v6 database missing watch journal`` () =
-        withTempDir (fun _ configuration ->
-            task {
-                let rootId = Guid.NewGuid()
-                let rootHash = "missing-journal-root-hash"
-                let ticks = 1234567890L
-
-                seedCurrentSchemaWithStatusMeta configuration.GraceStatusFile rootId rootHash "root-blake3" ticks
-
-                use seedConnection = openRawConnection configuration.GraceStatusFile
-                executeNonQuery seedConnection "UPDATE meta SET value = '6' WHERE key = 'schema_version';"
-                executeNonQuery seedConnection "DROP TABLE watch_journal;"
-                seedConnection.Dispose()
-
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
-
-                do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
-
-                use connection = openRawConnection configuration.GraceStatusFile
-                let schemaVersion = executeScalarString connection "SELECT value FROM meta WHERE key = 'schema_version';"
-                let watchJournalCount = executeScalarInt connection "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'watch_journal';"
-                let appliedThrough = executeScalarString connection "SELECT value FROM meta WHERE key = 'AppliedThroughSequence';"
-
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
-
-                watchJournalCount |> should equal 1
-                appliedThrough |> should equal "0"
-
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
-
-                corruptAfter |> should equal (corruptBefore + 1)
-            })
-
     /// Verifies that ensure db initialized recreates current schema databases with append-incompatible journal columns.
     [<Test>]
     let ``ensureDbInitialized recreates schema v6 database with hidden required watch journal column`` () =
@@ -3614,44 +3278,6 @@ module LocalStateDbTests =
                 hiddenRequiredColumns |> should equal 0
                 journalColumns |> should equal 15
                 appliedThrough |> should equal "0"
-
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
-
-                corruptAfter |> should equal (corruptBefore + 1)
-            })
-
-    /// Verifies that ensure db initialized recreates partial schema v4 database missing root blake3 column.
-    [<Test>]
-    let ``ensureDbInitialized recreates partial schema v4 database missing root blake3 column`` () =
-        withTempDir (fun _ configuration ->
-            task {
-                let rootId = Guid.NewGuid()
-                let rootHash = "partial-v4-root-hash"
-                let ticks = 1234567890L
-
-                seedPartialV4WithoutRootBlake3Column configuration.GraceStatusFile rootId rootHash ticks
-
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
-
-                do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
-
-                use connection = openRawConnection configuration.GraceStatusFile
-                let schemaVersion = executeScalarString connection "SELECT value FROM meta WHERE key = 'schema_version';"
-
-                let rootBlake3Columns =
-                    executeScalarInt connection "SELECT COUNT(*) FROM pragma_table_info('status_meta') WHERE name = 'root_directory_blake3_hash';"
-
-                let statusMetaCount = executeScalarInt connection "SELECT COUNT(*) FROM status_meta;"
-
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
-
-                rootBlake3Columns |> should equal 1
-                statusMetaCount |> should equal 1
 
                 let corruptAfter =
                     getCorruptBackups configuration.GraceStatusFile

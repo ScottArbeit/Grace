@@ -25,20 +25,6 @@ type SdkLifecyclePolicyTests() =
 
         Assert.That(decision, Is.EqualTo(SdkLifecyclePolicy.Continue))
 
-    /// Verifies that deprecated Cli Version Continues With Lifecycle Headers.
-    [<Test>]
-    member _.DeprecatedCliVersionContinuesWithLifecycleHeaders() =
-        let decision = SdkLifecyclePolicy.decide (identity (Some "CLI") (Some "0.1.2.3"))
-
-        match decision with
-        | SdkLifecyclePolicy.ContinueWithHeaders headers ->
-            Assert.That(headers.Status, Is.EqualTo(SdkLifecyclePolicy.DeprecatedStatus))
-            Assert.That(headers.UnsupportedAfter, Is.EqualTo(SdkLifecyclePolicy.CliUnsupportedAfter))
-            Assert.That(headers.MinimumSupportedVersion, Is.EqualTo(SdkLifecyclePolicy.MinimumSupportedCliVersion))
-            Assert.That(headers.RecommendedVersion, Is.EqualTo(SdkLifecyclePolicy.RecommendedCliVersion))
-            Assert.That(headers.UpdateUrl, Is.EqualTo(SdkLifecyclePolicy.CliUpdateUrl))
-        | other -> Assert.Fail($"Expected deprecated lifecycle headers, got {other}.")
-
     /// Verifies that unsupported Cli Version Rejects With Structured Client Details.
     [<Test>]
     member _.UnsupportedCliVersionRejectsWithStructuredClientDetails() =

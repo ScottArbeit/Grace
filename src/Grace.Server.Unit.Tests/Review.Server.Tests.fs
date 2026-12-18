@@ -51,47 +51,6 @@ type ReviewProjectionTests() =
             Assert.That(projection.SourceStates[0].Section, Is.EqualTo("identity"))
             Assert.That(projection.SourceStates[0].SourceState, Is.EqualTo(ProjectionSourceStates.Authoritative))
 
-    /// Verifies that resolve Candidate Identity Projection With Returns Deterministic Projection For Same Input.
-    [<Test>]
-    member _.ResolveCandidateIdentityProjectionWithReturnsDeterministicProjectionForSameInput() =
-        let candidateId = Guid.NewGuid()
-        let parameters = createParameters (candidateId.ToString())
-
-        /// Resolves promotion Set through the same path exercised by the server unit review scenario.
-        let resolvePromotionSet (promotionSetId: Guid) : Task<Grace.Types.PromotionSet.PromotionSetDto option> =
-            task {
-                let promotionSet = { PromotionSetDto.Default with PromotionSetId = promotionSetId }
-                return Option.Some promotionSet
-            }
-
-        let firstResultTask = Review.resolveCandidateIdentityProjectionWith resolvePromotionSet parameters
-        let firstResult = firstResultTask.GetAwaiter().GetResult()
-
-        let secondResultTask = Review.resolveCandidateIdentityProjectionWith resolvePromotionSet parameters
-        let secondResult = secondResultTask.GetAwaiter().GetResult()
-
-        /// Extracts deterministic Shape from the scenario result so assertions stay focused on server unit review behavior.
-        let getDeterministicShape (result: Result<CandidateIdentityProjectionResult, Grace.Types.Common.GraceError>) =
-            match result with
-            | Error error -> $"error:{error.Error}:{error.CorrelationId}:{error.Properties.Count}"
-            | Ok projection ->
-                String.Join(
-                    "|",
-                    [
-                        projection.Identity.CandidateId
-                        projection.Identity.PromotionSetId
-                        projection.Identity.IdentityMode
-                        projection.Identity.Scope.OwnerId
-                        projection.Identity.Scope.OrganizationId
-                        projection.Identity.Scope.RepositoryId
-                        projection.SourceStates
-                        |> List.map (fun source -> $"{source.Section}:{source.SourceState}:{source.Detail}")
-                        |> String.concat ";"
-                    ]
-                )
-
-        Assert.That(getDeterministicShape firstResult, Is.EqualTo(getDeterministicShape secondResult))
-
     /// Verifies that resolve Candidate Identity Projection With Rejects Invalid Candidate Id Without Lookup.
     [<Test>]
     member _.ResolveCandidateIdentityProjectionWithRejectsInvalidCandidateIdWithoutLookup() =

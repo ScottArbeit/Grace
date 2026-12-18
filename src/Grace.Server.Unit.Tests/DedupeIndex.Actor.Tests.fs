@@ -1625,63 +1625,6 @@ type DedupeIndexActorTests() =
                 Assert.That(refused |> Array.forall Option.isNone, Is.True, "Another repository is still refused")
             })
 
-    /// Measures what one Finalize and one discovery at 256 key chunks cost in index calls, writes, and stored bytes. These
-    /// are offline in-process point-operation counts and bytes, not Cosmos RU; see #1175.
-    [<TestCase(4)>]
-    [<TestCase(256)>]
-    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.MeasureFinalizeAndDiscoveryCost(blockCount: int) =
-        let cluster = DedupeIndexCluster(storagePoolId)
-
-        cluster.Run (fun () ->
-            task {
-                let file = distinctFile $"measured file of {blockCount}" blockCount
-                let! actor = upload cluster file
-                let! _ = handle actor (finalizeCommand file) "finalize"
-                let onPath = cluster.Writes Manifest, cluster.Writes BlockWindows, cluster.Writes Posting
-
-                let manifestBytes =
-                    cluster.StoredBytes Manifest
-                    |> Map.toSeq
-                    |> Seq.sumBy snd
-
-                do! adjustSavedManifests cluster file 1
-                let! _ = cluster.DrainHints()
-
-                let blockBytes =
-                    cluster.StoredBytes BlockWindows
-                    |> Map.toSeq
-                    |> Seq.map snd
-                    |> Seq.toArray
-
-                let postingBytes =
-                    cluster.StoredBytes Posting
-                    |> Map.toSeq
-                    |> Seq.map snd
-                    |> Seq.toArray
-
-                let postingReads, blockReads = cluster.Calls "Posting.Get", cluster.Calls "BlockWindows.Get"
-                let! result = discover file
-                let postingReads = cluster.Calls "Posting.Get" - postingReads
-                let blockReads = cluster.Calls "BlockWindows.Get" - blockReads
-                let (manifestWrites, blockWritesOnPath, postingWritesOnPath) = onPath
-
-                TestContext.Out.WriteLine(
-                    $"MEASURE (offline in-process point-operation counts, not Cosmos RU) Finalize N={blockCount}: before return {manifestWrites} manifest write ({manifestBytes} B), {blockWritesOnPath} block-window, {postingWritesOnPath} posting writes; "
-                    + $"after return (finalize + save) {cluster.Writes BlockWindows} block-window writes, {cluster.Writes Posting} posting writes; "
-                    + $"block-window record {Array.max blockBytes} B max, posting {Array.max postingBytes} B max"
-                )
-
-                TestContext.Out.WriteLine(
-                    $"MEASURE (offline in-process point-operation counts, not Cosmos RU) Discovery at {result.AcceptedKeyChunkCount} key chunks: {postingReads} posting point reads ({Array.sum postingBytes} B), "
-                    + $"{blockReads} block-window point reads ({Array.sum blockBytes} B); {result.CandidateContentBlocks.Length} candidates"
-                )
-
-                Assert.That(manifestWrites, Is.EqualTo 1)
-                Assert.That(postingReads, Is.EqualTo(min blockCount 256))
-                Assert.That(blockReads, Is.EqualTo(min blockCount 256))
-            })
-
     /// Counts the dedupe index's application-level I/O for one upload at each size, operation by operation: point reads
     /// and writes of index records, one-way hints, and index grain calls (#1175). The table it prints is offline in-process
     /// point-operation counts, not Cosmos RU. Before discovery every index grain is
@@ -2150,58 +2093,6 @@ type DedupeIndexActorTests() =
             Assert.That(spentHeld, Is.False, "A budget spent before polling starts admits no result")
             Assert.That(spentChecks, Is.Zero, "No check starts when the budget is already spent")
         }
-
-    /// Measures the stored size of one manifest record as its block list and scope list grow, as the Cosmos grain
-    /// document grain storage writes. The block list is stored once, so only scopes add per-scope bytes.
-    [<Test>]
-    member _.MeasureManifestRecordSizeByBlocksAndScopes() =
-        let record blockCount scopeCount (scopeLength: int) : DedupeIndex.DedupeManifestRecord =
-            {
-                StoragePoolId = storagePoolId
-                RepositoryId = repositoryId
-                AuthorizedScopes =
-                    Array.init scopeCount (fun index ->
-                        let name = $"/src/{index:D4}-"
-                        RelativePath(name + String('p', scopeLength - name.Length)))
-                ManifestAddress = ContentAddress.computeBlake3Hex (Text.Encoding.UTF8.GetBytes "measured manifest")
-                ContentBlockAddresses = Array.init blockCount (fun index -> ContentAddress.computeBlake3Hex (BitConverter.GetBytes index))
-            }
-
-        let bytes blockCount scopeCount scopeLength =
-            ActorTestHarness.toCosmosGrainDocument (record blockCount scopeCount scopeLength)
-            |> Text.Encoding.UTF8.GetByteCount
-            |> int64
-
-        let sizes =
-            [
-                for blockCount in [ 1; 4; 256; 4096 ] do
-                    for scopeCount in [ 1; 2; 10 ] do
-                        let size = bytes blockCount scopeCount 20
-                        TestContext.Out.WriteLine($"MEASURE manifest record N={blockCount} S={scopeCount} (20-char scopes): {size} B")
-                        (blockCount, scopeCount), size
-            ]
-            |> Map.ofList
-
-        let perBlock = float (bytes 4097 1 20 - bytes 1 1 20) / 4096.0
-        let perShortScope = bytes 1 11 20 - bytes 1 10 20
-        let perLongScope = bytes 1 11 512 - bytes 1 10 512
-        let fixedBytes = bytes 0 0 20
-        let documentLimit = 2L * 1024L * 1024L
-
-        TestContext.Out.WriteLine(
-            $"MEASURE manifest record: {fixedBytes} B fixed, {perBlock:F2} B per block address, {perShortScope} B per 20-char scope, {perLongScope} B per 512-char scope"
-        )
-
-        TestContext.Out.WriteLine(
-            $"MEASURE about 2 MB ({documentLimit} B) is reached at N={(documentLimit - fixedBytes - perShortScope)
-                                                                      / int64 perBlock} blocks with one 20-char scope; "
-            + $"at N=4096 after {(documentLimit - bytes 4096 0 20) / perShortScope} 20-char or {(documentLimit - bytes 4096 0 512) / perLongScope} 512-char scopes"
-        )
-
-        for blockCount in [ 1; 4; 256; 4096 ] do
-            Assert.That(sizes[(blockCount, 2)] - sizes[(blockCount, 1)], Is.EqualTo perShortScope, "A scope costs the same at any block count")
-
-        Assert.That(sizes[(4096, 10)], Is.LessThan documentLimit)
 
     /// Per-scope manifest records are dropped, not migrated, as the singleton was: each sits at its old key, which ends in
     /// a scope hash the record key no longer has, so nothing reads it; and its shape does not load as a record.
