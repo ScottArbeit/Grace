@@ -1575,9 +1575,10 @@ type TestRunIsolationTests() =
                 ))
         )
 
-    /// A silo set up by Grace.Server's useOrleansPorts starts when it holds its ports alone, and stops at startup,
-    /// naming the port, when another listener shares its gateway port. It runs a real silo in this process on loopback
-    /// with in-memory membership and no Grace storage.
+    /// A silo set up by Grace.Server's useOrleansPorts listens on its silo and gateway ports on loopback only, whatever
+    /// network adapters this machine has, starts when it holds its ports alone, and stops at startup, naming the port,
+    /// when another listener shares its gateway port. It runs a real silo in this process with in-memory membership
+    /// and no Grace storage.
     [<Test>]
     member _.ASiloSetUpWithGraceServerPortsStopsWhenAnotherListenerSharesItsPort() =
         task {
@@ -1585,8 +1586,22 @@ type TestRunIsolationTests() =
             let pool, poolGuard = freeTestPool ()
             use _poolGuard = poolGuard
 
+            /// The addresses this machine listens on for the silo and gateway ports, as "port address".
+            let listenersOn (siloPort: int) (gatewayPort: int) =
+                System
+                    .Net
+                    .NetworkInformation
+                    .IPGlobalProperties
+                    .GetIPGlobalProperties()
+                    .GetActiveTcpListeners()
+                |> Seq.filter (fun listener ->
+                    listener.Port = siloPort
+                    || listener.Port = gatewayPort)
+                |> Seq.map (fun listener -> listener.Port, listener.Address)
+                |> Seq.toList
+
             /// Starts a silo on the pair's ports with Grace.Server's port setup, then stops it, and returns the
-            /// startup failure, if any.
+            /// startup failure, if any, and the addresses holding its ports once its silo port is bound.
             let startSiloAsync (siloPort: int) (gatewayPort: int) =
                 task {
                     let host =
@@ -1603,13 +1618,6 @@ type TestRunIsolationTests() =
                                     )
                                     |> ignore
 
-                                    Microsoft.Extensions.DependencyInjection.OptionsServiceCollectionExtensions.Configure<Orleans.Configuration.EndpointOptions>(
-                                        siloBuilder.Services,
-                                        Action<Orleans.Configuration.EndpointOptions> (fun options ->
-                                            options.AdvertisedIPAddress <- System.Net.IPAddress.Loopback)
-                                    )
-                                    |> ignore
-
                                     Microsoft.Extensions.DependencyInjection.OptionsServiceCollectionExtensions.Configure<Orleans.Configuration.ClusterOptions>(
                                         siloBuilder.Services,
                                         Action<Orleans.Configuration.ClusterOptions> (fun options ->
@@ -1622,21 +1630,39 @@ type TestRunIsolationTests() =
                             )
                             .Build()
 
+                    // A silo that doesn't listen where membership expects it never finishes joining, so startup is bounded.
+                    use timeout = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds 30.0)
+
                     try
                         try
-                            do! host.StartAsync()
-                            do! host.StopAsync()
-                            return None
+                            let startup = host.StartAsync(timeout.Token)
+
+                            while not startup.IsCompleted
+                                  && not (
+                                      listenersOn siloPort gatewayPort
+                                      |> List.exists (fun (port, _) -> port = siloPort)
+                                  ) do
+                                do! Task.Delay 50
+
+                            let boundWhileStarting = listenersOn siloPort gatewayPort
+
+                            try
+                                do! startup
+                                let bound = listenersOn siloPort gatewayPort
+                                do! host.StopAsync()
+                                return None, bound
+                            with
+                            | ex -> return Some ex, boundWhileStarting
                         with
-                        | ex -> return Some ex
+                        | ex -> return Some ex, []
                     finally
                         host.Dispose()
                 }
 
-            let! alone = startSiloAsync pool.SiloPortBase pool.GatewayPortBase
+            let! alone, aloneListeners = startSiloAsync pool.SiloPortBase pool.GatewayPortBase
             let sharer = listenOnIPv6Only (pool.GatewayPortBase + 1)
 
-            let! shared =
+            let! shared, _ =
                 task {
                     try
                         return! startSiloAsync (pool.SiloPortBase + 1) (pool.GatewayPortBase + 1)
@@ -1649,8 +1675,24 @@ type TestRunIsolationTests() =
                 |> Option.map (fun ex -> ex.ToString())
                 |> Option.defaultValue ""
 
+            let offLoopback =
+                aloneListeners
+                |> List.filter (fun (_, address) -> not (System.Net.IPAddress.IsLoopback address))
+
             Assert.Multiple(
                 Action (fun () ->
+                    Assert.That(offLoopback, Is.Empty, $"The silo listens off loopback: %A{aloneListeners}")
+
+                    Assert.That(
+                        aloneListeners
+                        |> List.map fst
+                        |> List.distinct
+                        |> List.sort,
+                        Is.EqualTo [ pool.SiloPortBase
+                                     pool.GatewayPortBase ],
+                        "The silo listens on both its silo and gateway ports."
+                    )
+
                     Assert.That(alone |> Option.map (fun ex -> ex.ToString()), Is.EqualTo(None: string option), "A silo that holds its ports alone starts.")
                     Assert.That(shared.IsSome, Is.True, "A silo whose gateway port another listener shares must not start.")
                     Assert.That(failure, Does.Contain $"Orleans gateway port {pool.GatewayPortBase + 1} has 2 listeners", failure))
