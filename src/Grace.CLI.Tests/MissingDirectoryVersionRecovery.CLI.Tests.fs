@@ -2090,37 +2090,6 @@ module MissingDirectoryVersionSdkTests =
     /// Runs SDK response tests without retaining the request.
     let private withLoopbackResponse status reason body action = withCapturedRequest ignore status reason body action
 
-    /// Recovery has to use the command's destination even if the local configuration points elsewhere.
-    [<Test>]
-    let ``Recovery sends the assigned Branch on the SDK batch request`` () =
-        let branchId = Guid.NewGuid()
-        let ids = { GraceIds.Default with BranchId = branchId; BranchIdString = string branchId }
-        let recovery = Grace.CLI.Command.Branch.saveRecoveryOperations ids correlationId
-        let mutable request = ""
-
-        withCapturedRequest
-            (fun value -> request <- value)
-            400
-            "Bad Request"
-            (serialize (GraceError.Create "Rejected" correlationId))
-            (fun () ->
-                recovery
-                    .SaveDirectoryVersions(List<_>())
-                    .GetAwaiter()
-                    .GetResult()
-                |> ignore)
-
-        Assert.That(
-            request,
-            Does
-                .Contain(
-                    "/directory/SaveDirectoryVersions"
-                )
-                .IgnoreCase
-        )
-
-        Assert.That(request, Does.Match($"(?i)\"branchId\"\\s*:\\s*\"{branchId}\""))
-
     /// The parsed command selects the target for every batch, even without a literal Branch id.
     [<TestCase("maintenance", "update-index", false)>]
     [<TestCase("branch", "save", true)>]

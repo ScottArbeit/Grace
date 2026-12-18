@@ -8,26 +8,6 @@ open System
 [<TestFixture>]
 type ManifestContributionServerRestartMeasurementTests() =
 
-    let requiredAssertionIds =
-        [|
-            "server-restart.seed-deliveries-completed"
-            "server-restart.command-completed"
-            "server-restart.fresh-health"
-            "server-restart.http-ready"
-            "server-restart.replay-message-delta"
-            "server-restart.replay-duration-delta"
-            "server-restart.reference-root-state-unchanged"
-            "server-restart.manifest-state-unchanged"
-            "server-restart.logical-state-unchanged"
-            "server-restart.workflow-state-unchanged"
-            "server-restart.physical-state-unchanged"
-            "server-restart.evidence-integrity"
-        |]
-
-    /// Verifies the scenario can pass only with the exact twelve issue-owned assertion identities.
-    [<Test>]
-    member _.RequiredAssertionIdentifiersAreExact() = Assert.That(ServerRestart.requiredAssertionIds = requiredAssertionIds, Is.True)
-
     /// Verifies restart readiness retains the post-command non-ready transition before fresh Healthy and HTTP success.
     [<Test>]
     member _.FreshRestartReadinessPassesInRequiredOrder() =

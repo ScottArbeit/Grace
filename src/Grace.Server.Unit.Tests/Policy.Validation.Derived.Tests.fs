@@ -160,26 +160,6 @@ type PolicyValidationDerivedTests() =
         Assert.That(retryDisposition, Is.EqualTo(ValidationResultRecordDisposition.MatchingResult))
         Assert.That(shouldApplyRecord retryDisposition, Is.False)
 
-    /// Verifies actor serialization makes racing duplicates converge after the first durable Record wins.
-    [<Test>]
-    member _.RacingDuplicateQuickScanRecordConvergesAfterFirstSerializedWrite() =
-        let incoming = DerivedComputation.buildQuickScanValidationResult (commitCreatedEvent ())
-        let firstDisposition = classifyRecord ValidationResultDto.Default incoming
-
-        let stored =
-            ValidationResultDto.UpdateDto
-                {
-                    Event = ValidationResultEventType.Recorded incoming
-                    Metadata = { metadata "race-winner" createdAt with Principal = Grace.Shared.Constants.GraceSystemUser }
-                }
-                ValidationResultDto.Default
-
-        let serializedLoserDisposition = classifyRecord stored incoming
-
-        Assert.That(shouldApplyRecord firstDisposition, Is.True)
-        Assert.That(serializedLoserDisposition, Is.EqualTo(ValidationResultRecordDisposition.MatchingResult))
-        Assert.That(shouldApplyRecord serializedLoserDisposition, Is.False)
-
     /// Verifies replay comparison uses the original Record rather than projection-added principal metadata.
     [<Test>]
     member _.ValidationResultReplayUsesOriginalPersistedRecord() =

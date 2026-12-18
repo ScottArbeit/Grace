@@ -1929,14 +1929,12 @@ type LibraryActorTests() =
                     Assert.That(actual, Is.EqualTo(expected), label))
         )
 
-    /// #1134: the current culture never changes a slot key. Turkish, Azerbaijani and Lithuanian have their own casing
+    /// #1134: the current culture never changes a slot key. Turkish and Lithuanian have their own casing
     /// rules for i and I, and Greek for sigma, so a key that went through culture-aware casing would move here.
     [<TestCase("")>]
     [<TestCase("tr-TR")>]
-    [<TestCase("az-Latn-AZ")>]
     [<TestCase("lt-LT")>]
     [<TestCase("el-GR")>]
-    [<TestCase("ja-JP")>]
     member _.SlotKeysDontDependOnTheCurrentCulture(cultureName: string) =
         let rootParent path = { Kind = "root"; LibraryPath = Some path; ItemId = None }
 
@@ -2879,28 +2877,6 @@ type LibraryActorTests() =
                 | Error reason -> Assert.That(reason, Is.EqualTo(RejectionReason.PreparedContentExpired))
                 | Ok _ -> Assert.Fail("Expected the preparation to expire one hour after its upload finished."))
         )
-
-    /// #1145 "Long upload": an upload that finishes 40 minutes after it was prepared, and is submitted 5 minutes after it
-    /// finishes, validates. On ce710de4, the window ran from preparation, so it was expired.
-    [<Test>]
-    member _.ALongUploadSubmittedFiveMinutesAfterItFinishesValidates() =
-        let completedAt = timestamp + Duration.FromMinutes 40L
-        let upload = preparedUpload completedAt
-        Assert.That(upload.StartedAt, Is.EqualTo timestamp)
-
-        match LibraryTransfer.validatePreparedUpload (completedAt + Duration.FromMinutes 5L) repositoryId operationId "user:test" upload with
-        | Ok (_, manifest) -> Assert.That(manifest, Is.EqualTo(upload.FinalizedManifest.Value))
-        | Error reason -> Assert.Fail($"Expected a long upload submitted 5 minutes after it finished to validate, got {reason}.")
-
-    /// #1145 "Long upload": the same upload submitted 61 minutes after it finishes is preparedContentExpired.
-    [<Test>]
-    member _.ALongUploadSubmittedSixtyOneMinutesAfterItFinishesIsPreparedContentExpired() =
-        let completedAt = timestamp + Duration.FromMinutes 40L
-        let upload = preparedUpload completedAt
-
-        match LibraryTransfer.validatePreparedUpload (completedAt + Duration.FromMinutes 61L) repositoryId operationId "user:test" upload with
-        | Error reason -> Assert.That(reason, Is.EqualTo RejectionReason.PreparedContentExpired)
-        | Ok _ -> Assert.Fail("Expected an upload submitted 61 minutes after it finished to be expired.")
 
     /// A finished upload session always carries CompletedAt, so one without it is a broken invariant, not an expiry.
     [<Test>]

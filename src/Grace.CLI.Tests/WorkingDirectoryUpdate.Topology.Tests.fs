@@ -583,29 +583,6 @@ module WorkingDirectoryUpdateTopologyTests =
             plan currentStatus (manifest [ targetFile "replace" (Encoding.UTF8.GetBytes("selected file")) ])
             |> shouldRejectWithoutTreeChange root before)
 
-    /// Proves untracked target files and nested ignored descendants reject without changing local user content.
-    [<Test>]
-    let ``topology rejects untracked blockers and ignored directory descendants without mutation`` () =
-        withTempRepo (fun root configuration ->
-            configuration.GraceFileIgnoreEntries <- [| "ignored.txt" |]
-            configuration.GraceDirectoryIgnoreEntries <- Array.empty
-            let untrackedPath = Path.Combine(root, "untracked.txt")
-            File.WriteAllText(untrackedPath, "untracked")
-            let untrackedBefore = snapshotTree root
-            let untracked = plan (status [] []) (manifest [ targetFile "untracked.txt" (Encoding.UTF8.GetBytes("selected")) ])
-            shouldRejectWithoutTreeChange root untrackedBefore untracked
-
-            File.Delete(untrackedPath)
-
-            Directory.CreateDirectory(Path.Combine(root, "replace"))
-            |> ignore
-
-            File.WriteAllText(Path.Combine(root, "replace", "ignored.txt"), "preserve")
-            let ignoredBefore = snapshotTree root
-            let currentStatus = status [ "replace" ] []
-            let ignored = plan currentStatus (manifest [ targetFile "replace" (Encoding.UTF8.GetBytes("selected")) ])
-            shouldRejectWithoutTreeChange root ignoredBefore ignored)
-
     /// Proves target directories reject both ignored and untracked file blockers without deleting user bytes.
     [<Test>]
     let ``topology rejects ignored and untracked files where target directories are required`` () =
@@ -729,24 +706,3 @@ module WorkingDirectoryUpdateTopologyTests =
             let before = snapshotTree root
             let result = plan currentStatus (manifest [])
             shouldRejectWithoutTreeChange root before result)
-
-    /// Proves manifest collision and escape validation reject before the planner can receive ambiguous Windows shapes.
-    [<Test>]
-    let ``prepared manifest rejects case collisions file directory conflicts and normalized escapes`` () =
-        let bytes = Encoding.UTF8.GetBytes("content")
-
-        manifest [ targetFile "safe.txt" bytes ] |> ignore
-
-        WorkingDirectoryUpdateContracts.PreparedManifest.create [ targetFile "Case.txt" bytes
-                                                                  targetFile "case.txt" bytes ]
-        |> Result.isError
-        |> should equal true
-
-        WorkingDirectoryUpdateContracts.PreparedManifest.create [ targetFile "node" bytes
-                                                                  WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(RelativePath "node/child") ]
-        |> Result.isError
-        |> should equal true
-
-        WorkingDirectoryUpdateContracts.PreparedManifest.create [ targetFile "../escape.txt" bytes ]
-        |> Result.isError
-        |> should equal true

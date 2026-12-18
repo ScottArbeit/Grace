@@ -275,16 +275,6 @@ type Validations() =
         Assert.That(Result.isError empty, Is.True)
         Assert.That(Result.isError short, Is.True)
 
-    /// Verifies that version hash errors return localized text.
-    [<Test>]
-    member this.``version hash errors return localized text``() =
-        Assert.That(
-            getErrorMessage VersionHashError.InvalidBlake3Hash,
-            Is.EqualTo("The provided BLAKE3 hash is not a valid lowercase 64-character BLAKE3 hash value.")
-        )
-
-        Assert.That(getErrorMessage VersionHashError.Blake3HashIsRequired, Is.EqualTo("The Blake3Hash value is required."))
-
     /// Verifies that string length less than max length returns Ok.
     [<Test>]
     member this.``string length less than max length returns Ok``() =

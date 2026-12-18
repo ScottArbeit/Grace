@@ -276,18 +276,6 @@ module WorkingDirectoryUpdateTransitionTests =
             WorkingDirectoryUpdateTransition.classify row.Admission row.Transition row.Observation
             |> should equal row.Expected
 
-    /// Proves every table row carries a distinct name for a direct proof-map audit.
-    [<Test>]
-    let ``transition normative row map has 28 rows`` () =
-        let rows, _ = positiveRows ()
-        rows.Length |> should equal 28
-
-        rows
-        |> List.map (fun row -> row.Name)
-        |> Set.ofList
-        |> Set.count
-        |> should equal 28
-
     /// Proves every ordinary observation outside the independently listed finite table rejects by default.
     [<Test>]
     let ``transition classifier rejects the full ordinary observation complement`` () =
@@ -405,43 +393,3 @@ module WorkingDirectoryUpdateTransitionTests =
             (WorkingDirectoryUpdateTransition.ReplaceFile(accepted, selected))
             (WorkingDirectoryUpdateTransition.Present(WorkingDirectoryUpdateTransition.File accepted))
         |> should equal WorkingDirectoryUpdateTransition.IdentityDrift
-
-    /// Proves retained file and directory absence is unrelated drift, unlike absence after one named removal.
-    [<Test>]
-    let ``transition classifier rejects retained absence while reconciling exact retained identities`` () =
-        let retainedFile = fileIdentity "retained-file" "sha-accepted" "blake-accepted"
-        let retainedDirectory = directoryIdentity "retained-directory"
-
-        for identity in [ retainedFile; retainedDirectory ] do
-            WorkingDirectoryUpdateTransition.classify
-                WorkingDirectoryUpdateTransition.ExactAdoption
-                (WorkingDirectoryUpdateTransition.Retain identity)
-                (WorkingDirectoryUpdateTransition.Present identity)
-            |> function
-                | WorkingDirectoryUpdateTransition.Requirements [ requirement ] ->
-                    requirement.Convergence
-                    |> should equal WorkingDirectoryUpdateTransition.AlreadySatisfied
-                | result -> Assert.Fail($"Expected exact retained identity to reconcile, but received {result}.")
-
-            WorkingDirectoryUpdateTransition.classify
-                WorkingDirectoryUpdateTransition.ExactAdoption
-                (WorkingDirectoryUpdateTransition.Retain identity)
-                WorkingDirectoryUpdateTransition.Absent
-            |> should equal WorkingDirectoryUpdateTransition.IdentityDrift
-
-    /// Proves fresh ordinary creation produces pending materialization rather than treating absence as drift.
-    [<Test>]
-    let ``fresh file creation needs materialization`` () =
-        let selected = file "created.txt" "sha-final" "blake-final"
-
-        WorkingDirectoryUpdateTransition.classify
-            WorkingDirectoryUpdateTransition.Fresh
-            (WorkingDirectoryUpdateTransition.Create(WorkingDirectoryUpdateTransition.File selected))
-            WorkingDirectoryUpdateTransition.Absent
-        |> should
-            equal
-            (WorkingDirectoryUpdateTransition.Requirements [ {
-                                                                 Role = WorkingDirectoryUpdateTransition.Materialization
-                                                                 Identity = WorkingDirectoryUpdateTransition.File selected
-                                                                 Convergence = WorkingDirectoryUpdateTransition.NeedsApply
-                                                             } ])

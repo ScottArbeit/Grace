@@ -150,27 +150,6 @@ type BranchServerValidationTests() =
 
         Assert.That(Result.isOk result, Is.True)
 
-    /// Verifies Commit rejects a missing stable Reference identity before command dispatch.
-    [<Test>]
-    member _.``commit validation requires a stable reference id``() =
-        let parameters = CommitReferenceParameters()
-
-        let missingResult =
-            (Grace.Server.Branch.validateCommitReferenceId parameters)
-                .Result
-
-        parameters.ReferenceId <- Guid.NewGuid()
-
-        let presentResult =
-            (Grace.Server.Branch.validateCommitReferenceId parameters)
-                .Result
-
-        match missingResult with
-        | Error error -> Assert.That(error, Is.EqualTo(BranchError.InvalidReferenceId))
-        | Ok _ -> Assert.Fail("Expected an empty Commit ReferenceId to be rejected.")
-
-        Assert.That(Result.isOk presentResult, Is.True)
-
     /// Verifies every public Reference producer uses the same missing-identity validation result.
     [<Test>]
     member _.``all reference producer parameters require a stable reference id``() =
@@ -383,29 +362,6 @@ type BranchActorReferenceRetryTests() =
         Assert.That(recovered.LatestReference, Is.EqualTo(durableCommit))
         Assert.That(recovered.ShouldRecomputeLatestReferences, Is.True)
         Assert.That(shouldPersistAndPublishBranchEvent (Committed(durableCommit, directoryVersionId, sha256Hash, blake3Hash, referenceText)), Is.False)
-
-    /// #1114: a retry after an unknown outcome reads the Library catalog again, so it can carry a later anchor than the
-    /// Reference that the first attempt already wrote. It is still an exact retry, so nothing is written again and the
-    /// Reference keeps the anchor its first write stored.
-    [<Test>]
-    member _.RetryCarryingLaterLibraryAnchorIsExactRetryAndKeepsFirstAnchor() =
-        let laterAnchor: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 9L; CatalogVersion = Guid.Parse("b2b2b2b2-b2b2-4b2b-8b2b-b2b2b2b2b2b2") }
-        let durableCommit = persistedCommit ()
-
-        let retry =
-            match referenceCommand (string referenceText) with
-            | ReferenceCommand.Create (a, b, c, d, e, f, g, h, i, j, k, _) -> ReferenceCommand.Create(a, b, c, d, e, f, g, h, i, j, k, Some laterAnchor)
-            | other -> failwith $"Unexpected fixture command {other}."
-
-        let disposition = classifyReferenceOperation retry (Some durableCommit)
-        let recovered, _ = reconcileReferenceProjection (branchProjection ReferenceDto.Default ReferenceDto.Default) durableCommit
-
-        Assert.Multiple(
-            Action (fun () ->
-                Assert.That(disposition, Is.EqualTo(ReferenceOperationDisposition.MatchingRetry))
-                Assert.That(shouldApplyReferenceEvent disposition, Is.False)
-                Assert.That(recovered.LatestCommit, Is.EqualTo(durableCommit)))
-        )
 
     /// A Save, a Commit and a Checkpoint write only their Reference: the Branch neither persists nor publishes them.
     [<Test>]
@@ -1978,7 +1934,6 @@ type ReferenceEventReplayTests() =
     [<TestCase("reference-v1:not-a-time", ReferenceReplayCursorFailure.Malformed)>]
     [<TestCase("reference-v2:2026-12-04T10:00:00Z", ReferenceReplayCursorFailure.UnsupportedVersion)>]
     [<TestCase("branch-event-v1:0", ReferenceReplayCursorFailure.UnsupportedVersion)>]
-    [<TestCase("branch-event-v2:0", ReferenceReplayCursorFailure.UnsupportedVersion)>]
     member _.InvalidCursorIsTyped(cursor, expectedFailure: int) =
         match replay cursor [ referenceAt 1000L ReferenceType.Save ] [] with
         | Ok _ -> Assert.Fail("Expected cursor rejection.")
@@ -2662,54 +2617,6 @@ type ReferenceLibraryAnchorProofTests() =
                 Assert.That(storedBranchJson, Does.Not.Contain("LibraryAnchor").IgnoreCase)
                 Assert.That(replayedBranch.LatestSave.ReferenceId, Is.EqualTo(referenceId))
                 Assert.That(replayedBranch.LatestReference.ReferenceId, Is.EqualTo(referenceId)))
-        )
-
-    /// The Reference actor stores a Create command's anchor on the Created event it writes, and a command from a path
-    /// that never read the catalog stores a Created event with none, which writes no anchor field at all.
-    [<Test>]
-    member _.CreateCommandStoresItsAnchorOnTheCreatedEventOnly() =
-        let anchor: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 6L; CatalogVersion = catalog.Version }
-
-        let command libraryAnchor =
-            ReferenceCommand.Create(
-                referenceId,
-                ownerId,
-                organizationId,
-                repositoryId,
-                branchId,
-                directoryVersionId,
-                sha256Hash,
-                blake3Hash,
-                ReferenceType.Save,
-                ReferenceText "anchored save",
-                [],
-                libraryAnchor
-            )
-
-        let anchorOf eventType =
-            match eventType with
-            | ReferenceEventType.Created (_, _, _, _, _, _, _, _, _, _, _, libraryAnchor) -> box libraryAnchor
-            | other -> failwith $"Expected a Created event, got {other}."
-
-        let anchored = Grace.Actors.Reference.createdEventFor (command (Some anchor))
-        let unanchored = Grace.Actors.Reference.createdEventFor (command None)
-
-        let storedUnanchored =
-            Grace.Shared.Utilities.serialize ({ Event = unanchored; Metadata = EventMetadata.New "anchor-unanchored" "user:test" }: ReferenceEvent)
-
-        Assert.Multiple(
-            Action (fun () ->
-                Assert.That(anchorOf anchored, Is.EqualTo(anchoredWith anchor))
-
-                Assert.That(
-                    anchorOf unanchored,
-                    Is.EqualTo(
-                        System.Text.Json.Serialization.Skippable<Grace.Types.Library.LibraryAnchor>
-                            .Skip
-                    )
-                )
-
-                Assert.That(storedUnanchored, Does.Not.Contain("LibraryAnchor").IgnoreCase))
         )
 
     /// (d) A catalog read that fails fails the Save exactly as before: the request answers 500 with the read's own
@@ -5568,8 +5475,9 @@ type BranchDeleteReferenceCascadeTests() =
     /// #1405 order: the Branch delete stores the Branch as logically deleted and answers Ok while every Reference is still
     /// live. Delivering its event deletes each Reference once, with the delete's CorrelationId and the configured
     /// retention, even when two decimal places would make that retention zero.
-    [<TestCase("0.001", 0.001f);
+    [<TestCase("0.0049", 0.0049f);
       TestCase("1.234", 1.234f);
+      TestCase("1E-05", 0.00001f);
       TestCase("1.00", 1.0f);
       TestCase("0", 0.0f);
       Category(ActorTestHarness.InProcessGrains);

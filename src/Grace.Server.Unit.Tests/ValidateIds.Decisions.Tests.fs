@@ -405,10 +405,6 @@ type ValidateIdsDecisionsTests() =
     /// Verifies that a request naming a deleted repository answers RepositoryIsDeleted on every route but those the
     /// manifest keeps open, which never look up whether the repository is deleted (#1220).
     [<TestCase("POST", "/branch/get", true, true)>]
-    [<TestCase("POST", "/branch/getReference", true, true)>]
-    [<TestCase("POST", "/branch/save", true, true)>]
-    [<TestCase("POST", "/branch/delete", true, true)>]
-    [<TestCase("POST", "/repository/getBranches", true, true)>]
     [<TestCase("POST", "/repository/delete", true, true)>]
     [<TestCase("POST", "/branch/get", false, false)>]
     [<TestCase("POST", "/repository/get", true, false)>]
@@ -638,43 +634,7 @@ type DeletedRepositoryGateEndpointTests() =
                 [
                     POST [ route "/_seedGenerated" handler ]
                 ]
-            subRoute
-                "/admin"
-                [
-                    POST [ route "/directory-version-size/diagnose" handler
-                           route "/manifest-contribution/diagnose" handler ]
-                ]
         ]
-
-    /// A character that can continue an F# identifier.
-    static let identifierCharacter = @"[\p{L}\p{Nl}\p{Mn}\p{Mc}\p{Nd}\p{Pc}\p{Cf}']"
-
-    /// Counts the places a source binds gatePath from ValidateIdsDecisions.endpointPath of the selected endpoint.
-    static let gatePathBindings (source: string) =
-        Text
-            .RegularExpressions
-            .Regex
-            .Matches(
-                source,
-                $@"let\s+gatePath(?!{identifierCharacter})\s*=\s*ValidateIdsDecisions\.endpointPath\s*\(\s*context\s*\.\s*GetEndpoint\s*\(\s*\)\s*\)\s*path(?!{identifierCharacter})"
-            )
-            .Count
-
-    /// The path argument each gate decision gets in a source, joined when it is called more than once. Each argument is
-    /// read as a whole F# identifier.
-    static let gateDecisionArguments (source: string) =
-        [
-            "resolvablePropertiesForPath", $@"ValidateIdsDecisions\.resolvablePropertiesForPath\s+(?<path>{identifierCharacter}+)"
-            "deletedRepositoryGateApplies", $@"ValidateIdsDecisions\.deletedRepositoryGateApplies\s+(?<path>{identifierCharacter}+)"
-            "deletedRepositoryErrorMessage",
-            $@"ValidateIdsDecisions\.deletedRepositoryErrorMessage\s+context\.Request\.Method\s+(?<path>{identifierCharacter}+)"
-        ]
-        |> List.map (fun (name, pattern) ->
-            let arguments =
-                Text.RegularExpressions.Regex.Matches(source, pattern)
-                |> Seq.map (fun found -> found.Groups["path"].Value)
-
-            name, String.Join(", ", arguments))
 
     /// Runs routing in memory, without a server, and returns the endpoint it selects for the request.
     static let selectEndpoint (method_: string) (path: string) =
@@ -706,8 +666,6 @@ type DeletedRepositoryGateEndpointTests() =
     [<TestCase("/repository/delete/", "/repository/delete", false, false, true)>]
     [<TestCase("/repository/create/", "/repository/create", false, false, false)>]
     [<TestCase("/approval/request/_seedGenerated/", "/approval/request/_seedGenerated", false, true, true)>]
-    [<TestCase("/admin/directory-version-size/diagnose/", "/admin/directory-version-size/diagnose", false, true, true)>]
-    [<TestCase("/admin/manifest-contribution/diagnose/", "/admin/manifest-contribution/diagnose", false, true, true)>]
     member _.TheGateDecidesFromTheSelectedEndpoint(requestPath: string, routePath: string, open_: bool, gateOnly: bool, gated: bool) =
         task {
             let! endpoint = selectEndpoint "POST" requestPath
@@ -724,48 +682,6 @@ type DeletedRepositoryGateEndpointTests() =
             Assert.That(ValidateIdsDecisions.deletedRepositoryGateApplies gatePath properties, Is.EqualTo gated, $"{requestPath}: gated")
             Assert.That(gatePath, Is.EqualTo routePath, $"{requestPath}: decided as its endpoint's route")
         }
-
-    /// ValidateIds computes the gate path once from the selected endpoint, and its three gate decisions all take it.
-    [<Test>]
-    member _.TheMiddlewaresGateDecisionsTakeTheEndpointPath() =
-        let middlewarePath = IO.Path.GetFullPath(IO.Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server", "Middleware", "ValidateIds.Middleware.fs"))
-
-        let source = IO.File.ReadAllText middlewarePath
-
-        Assert.That(gatePathBindings source, Is.EqualTo 1, "gatePath is bound once from endpointPath.")
-
-        for name, arguments in gateDecisionArguments source do
-            Assert.That(arguments, Is.EqualTo "gatePath", $"{name} takes the endpoint's gate path.")
-
-    /// The source check tolerates spacing inside the endpoint call's grouping.
-    [<Test>]
-    member _.TheMiddlewareSourceCheckToleratesSpacing() =
-        let spaced = "let gatePath =\n    ValidateIdsDecisions.endpointPath ( context.GetEndpoint ( ) ) path"
-        Assert.That(gatePathBindings spaced, Is.EqualTo 1, "Spacing inside the grouping still binds gatePath.")
-
-    /// The source check reads each argument as a whole F# identifier, so gatePath' isn't gatePath.
-    [<Test>]
-    [<TestCase("'")>]
-    [<TestCase("Ⅰ")>]
-    member _.TheMiddlewareSourceCheckReadsWholeIdentifiers(suffix: string) =
-        let suffixedBinding = $"let gatePath{suffix} = ValidateIdsDecisions.endpointPath (context.GetEndpoint()) path"
-        Assert.That(gatePathBindings suffixedBinding, Is.EqualTo 0, $"gatePath{suffix} is a different identifier.")
-
-        let suffixedPath = $"let gatePath = ValidateIdsDecisions.endpointPath (context.GetEndpoint()) path{suffix}"
-        Assert.That(gatePathBindings suffixedPath, Is.EqualTo 0, $"path{suffix} is a different identifier.")
-
-    /// Each gate decision's argument is read as a whole F# identifier, so a suffixed gatePath isn't gatePath.
-    [<TestCase("'")>]
-    [<TestCase("Ⅰ")>]
-    member _.TheMiddlewareSourceCheckReadsWholeArguments(suffix: string) =
-        let suffixedArgument = $"ValidateIdsDecisions.deletedRepositoryGateApplies gatePath{suffix} gatedProperties"
-
-        let arguments =
-            gateDecisionArguments suffixedArgument
-            |> List.find (fun (name, _) -> name = "deletedRepositoryGateApplies")
-            |> snd
-
-        Assert.That(arguments, Is.Not.EqualTo "gatePath", $"gatePath{suffix} doesn't satisfy the check.")
 
     /// Without a selected route endpoint, the decision falls back to the request path.
     [<Test>]

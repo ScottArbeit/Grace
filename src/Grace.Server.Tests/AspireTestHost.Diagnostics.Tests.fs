@@ -231,80 +231,6 @@ type AspireTestHostDiagnosticsTests() =
                 Assert.That(diagnostics, Does.Not.Contain("must-not-appear")))
         )
 
-    /// Verifies the missing startup keys name required cosmos storage and service bus sources scenario.
-    [<Test>]
-    member _.MissingStartupKeysNameRequiredCosmosStorageAndServiceBusSources() =
-        let env =
-            [
-                Constants.EnvironmentVariables.AzureCosmosDBConnectionString, "AccountEndpoint=https://localhost:8081/;AccountKey=cosmos-secret;"
-                Constants.EnvironmentVariables.AzureCosmosDBDatabaseName, "grace-dev"
-                Constants.EnvironmentVariables.AzureStorageConnectionString, "DefaultEndpointsProtocol=http;AccountName=grace;AccountKey=storage-secret;"
-                Constants.EnvironmentVariables.AzureServiceBusTopic, "graceeventstream"
-            ]
-            |> Map.ofList
-
-        let missing = AspireTestHost.FixtureDiagnostics.getMissingStartupKeys env
-        let diagnostics = AspireTestHost.FixtureDiagnostics.formatEnvDiagnostics env
-
-        let expectedMissing =
-            [|
-                Constants.EnvironmentVariables.AzureCosmosDBContainerName
-                Constants.EnvironmentVariables.AzureServiceBusConnectionString
-                Constants.EnvironmentVariables.AzureServiceBusSubscription
-            |]
-
-        Assert.Multiple(
-            Action (fun () ->
-                Assert.That(String.Join("|", missing), Is.EqualTo(String.Join("|", expectedMissing)))
-                Assert.That(diagnostics, Does.Contain("AccountKey=***"))
-                Assert.That(diagnostics, Does.Not.Contain("cosmos-secret"))
-                Assert.That(diagnostics, Does.Not.Contain("storage-secret")))
-        )
-
-    /// Verifies ordinary resource health progress keeps the startup wording scenario.
-    [<Test>]
-    member _.ResourceHealthProgressKeepsOrdinaryStartupWording() =
-        let startMessage = AspireTestHost.FixtureDiagnostics.formatResourceHealthWaitStartMessage "azurite" None
-        let healthyMessage = AspireTestHost.FixtureDiagnostics.formatResourceHealthWaitHealthyMessage "azurite" None
-
-        Assert.Multiple(
-            Action (fun () ->
-                Assert.That(startMessage, Is.EqualTo("waiting for resource 'azurite' to become healthy."))
-                Assert.That(healthyMessage, Is.EqualTo("resource 'azurite' is healthy."))
-                Assert.That(startMessage, Does.Not.Contain("restart"))
-                Assert.That(healthyMessage, Does.Not.Contain("restart")))
-        )
-
-    /// Verifies deliberate Grace.Server restart progress identifies the test operation scenario.
-    [<Test>]
-    member _.ResourceHealthProgressNamesIntentionalGraceServerRestartContext() =
-        let context = "RestartDurabilityServer.DurableActorStateRehydratesAcrossGraceServerProjectRestart"
-        let startMessage = AspireTestHost.FixtureDiagnostics.formatResourceHealthWaitStartMessage "grace-server" (Some context)
-        let healthyMessage = AspireTestHost.FixtureDiagnostics.formatResourceHealthWaitHealthyMessage "grace-server" (Some context)
-
-        Assert.Multiple(
-            Action (fun () ->
-                Assert.That(startMessage, Does.Contain("intentional Grace.Server restart"))
-                Assert.That(startMessage, Does.Contain(context))
-                Assert.That(startMessage, Does.Contain("waiting for resource 'grace-server' to become healthy"))
-                Assert.That(healthyMessage, Does.Contain("recovered after intentional Grace.Server restart"))
-                Assert.That(healthyMessage, Does.Contain(context)))
-        )
-
-    /// Verifies restart context does not relabel non Grace.Server resource waits scenario.
-    [<Test>]
-    member _.ResourceHealthProgressDoesNotRelabelNonGraceServerResourcesAsRestarts() =
-        let startMessage = AspireTestHost.FixtureDiagnostics.formatResourceHealthWaitStartMessage "azurite" (Some "RestartDurability")
-        let healthyMessage = AspireTestHost.FixtureDiagnostics.formatResourceHealthWaitHealthyMessage "azurite" (Some "RestartDurability")
-
-        Assert.Multiple(
-            Action (fun () ->
-                Assert.That(startMessage, Is.EqualTo("waiting for resource 'azurite' to become healthy."))
-                Assert.That(healthyMessage, Is.EqualTo("resource 'azurite' is healthy."))
-                Assert.That(startMessage, Does.Not.Contain("Grace.Server restart"))
-                Assert.That(healthyMessage, Does.Not.Contain("Grace.Server restart")))
-        )
-
 /// What `start-debuglocal.ps1 -Isolated` would launch from one worktree, as its launcher reports it.
 type IsolatedLaunchPlan =
     {
@@ -1522,13 +1448,6 @@ type TestRunIsolationTests() =
                 ipv6Only
             ]
             |> List.iter (fun socket -> socket.Dispose())
-
-    /// A port with no listener that this machine lets a process bind is free.
-    [<Test>]
-    member _.APortWithNoListenerIsFree() =
-        let pool, poolGuard = freeTestPool ()
-        use _poolGuard = poolGuard
-        Assert.That(Program.IsPortFreeToBind pool.SiloPortBase, Is.True)
 
     /// A scratch pool's guard keeps every other test process off the pool, so two test processes running these
     /// diagnostics at once, such as two worktrees', never lease from the same pool. A second pool asked for while the

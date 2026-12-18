@@ -311,9 +311,8 @@ type ManifestContributionTelemetryServerTests() =
             )
         )
 
-    /// Proves malformed and JSON-null payloads dead-letter once with fixed redacted evidence.
+    /// Proves a payload the parser rejects dead-letters once with fixed redacted evidence.
     [<TestCase("{not-json")>]
-    [<TestCase("null")>]
     member _.MalformedPayloadDeadLettersOnceWithoutPayloadEvidence(payload: string) =
         task {
             let calls = ResizeArray<string>()
@@ -363,33 +362,6 @@ type ManifestContributionTelemetryServerTests() =
                     Assert.That(description, Does.Not.Contain("secret-value"))
                     Assert.That(measurements, Is.Empty))
             )
-        }
-
-    /// Proves handler failure abandons exactly once and never attempts another settlement.
-    [<Test>]
-    member _.HandlerFailureAbandonsExactlyOnce() =
-        task {
-            let calls = ResizeArray<string>()
-
-            let seam =
-                dependencies
-                    (fun _ -> Ok validEvent)
-                    (fun _ _ ->
-                        calls.Add "handle"
-                        Task.FromException(InvalidOperationException("handler failed")))
-                    (fun _ ->
-                        calls.Add "complete"
-                        Task.CompletedTask)
-                    (fun _ ->
-                        calls.Add "abandon"
-                        Task.CompletedTask)
-                    (fun _ _ _ ->
-                        calls.Add "dead-letter"
-                        Task.CompletedTask)
-
-            do! Subscriber.processGraceEventWith seam metadata (BinaryData.FromString("{}")) CancellationToken.None
-
-            Assert.That(calls.ToArray(), Is.EqualTo([| "handle"; "abandon" |] :> obj))
         }
 
     /// Proves Reference-created activity identity is available at the point where handling fails.

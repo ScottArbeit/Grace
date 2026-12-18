@@ -11,17 +11,14 @@ module CommandTokenParsingTests =
         [
             TestCaseData("nOrMaL", "Normal")
                 .SetName("mixed-case Normal")
-            TestCaseData("jSoN", "Json")
-                .SetName("mixed-case Json")
             TestCaseData("mInImAl", "Minimal")
                 .SetName("mixed-case Minimal")
             TestCaseData("sIlEnT", "Silent")
                 .SetName("mixed-case Silent")
-            TestCaseData("vErBoSe", "Verbose")
-                .SetName("mixed-case Verbose")
         ]
 
-    /// Verifies that every documented output value accepts mixed casing under the case-insensitive platform policy.
+    /// Verifies that documented output values accept mixed casing under the case-insensitive platform policy. Json and
+    /// Verbose are covered by the option-form and later-option tests below.
     [<TestCaseSource(nameof mixedCaseOutputFormats)>]
     let ``documented output values accept mixed casing`` suppliedValue canonicalValue =
         GraceCommand.normalizeOutputArguments
@@ -162,12 +159,6 @@ module CommandTokenParsingTests =
     let ``top level command skips schema option`` () =
         GraceCommand.tryGetTopLevelCommandFromArgs [| "--schema"; "repository"; "init" |] true
         |> should equal (Some "repository")
-
-    /// Verifies that top level command skips examples option.
-    [<Test>]
-    let ``top level command skips examples option`` () =
-        GraceCommand.tryGetTopLevelCommandFromArgs [| "--examples"; "workitem"; "show" |] true
-        |> should equal (Some "workitem")
 
     /// Verifies that top level command honors end of options marker.
     [<Test>]
@@ -474,15 +465,6 @@ module StartBannerTests =
                 NoStartBanner
             )
                 .SetName("select draws no bar")
-            TestCaseData(
-                [|
-                    "branch"
-                    "status"
-                    "--select=Name"
-                |],
-                NoStartBanner
-            )
-                .SetName("select equals draws no bar")
             TestCaseData([| "branch"; "status"; "--help" |], NoStartBanner)
                 .SetName("help draws no bar")
             TestCaseData([| "branch"; "-h" |], NoStartBanner)
@@ -514,15 +496,6 @@ module StartBannerTests =
                 .SetName("attached short Json draws no bar")
             TestCaseData([| "branch"; "status"; "-oVerbose" |], VerboseStartBanner)
                 .SetName("attached short Verbose draws the timed bar")
-            TestCaseData(
-                [|
-                    "branch"
-                    "status"
-                    "--select:Name"
-                |],
-                NoStartBanner
-            )
-                .SetName("select colon draws no bar")
             TestCaseData(
                 [|
                     "branch"

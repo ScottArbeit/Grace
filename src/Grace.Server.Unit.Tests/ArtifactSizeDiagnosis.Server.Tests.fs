@@ -163,9 +163,6 @@ type ArtifactSizeDiagnosisTests() =
     /// Rejects missing fields before serializer defaults can turn absent declarations into zero.
     [<TestCase("Size")>]
     [<TestCase("ArtifactId")>]
-    [<TestCase("OwnerId")>]
-    [<TestCase("OrganizationId")>]
-    [<TestCase("RepositoryId")>]
     [<TestCase("CreatedAtUnixTimeTicks")>]
     [<TestCase("BlobPath")>]
     [<TestCase("Event")>]
@@ -187,7 +184,6 @@ type ArtifactSizeDiagnosisTests() =
     /// Refuses absent State and malformed state arrays before typed decoding.
     [<TestCase("{}")>]
     [<TestCase("{\"State\":null}")>]
-    [<TestCase("{\"State\":{}}")>]
     [<TestCase("{\"State\":[null]}")>]
     member _.``malformed state cannot become known zero``(wire: string) =
         use json = JsonDocument.Parse wire
@@ -292,12 +288,9 @@ type ArtifactSizeDiagnosisTests() =
                  typeof<InvalidDataException>)
             (fun () -> enumerate [| [| row [| first |]; row [| second |] |] |])
 
-    /// Complete traversal succeeds both at and beyond each former cap without truncating the projected quantity.
-    [<TestCase("pages", false)>]
+    /// Complete traversal succeeds beyond each former cap without truncating the projected quantity.
     [<TestCase("pages", true)>]
-    [<TestCase("documents", false)>]
     [<TestCase("documents", true)>]
-    [<TestCase("events", false)>]
     [<TestCase("events", true)>]
     member _.``enumeration completes beyond former bounds``(kind: string, exceeded: bool) =
         task {

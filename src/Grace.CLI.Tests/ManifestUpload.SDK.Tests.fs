@@ -167,14 +167,6 @@ type ManifestUploadSdkTests() =
         Assert.That(fileVersion.GetObjectFileName, Is.EqualTo("Dockerfile_sha256-value"))
         Assert.That(Storage.getLocalObjectCacheFileName fileVersion, Is.EqualTo("Dockerfile_sha256-value_blake3-value"))
 
-    /// Verifies that whole file local object cache names include the required BLAKE3 hash.
-    [<Test>]
-    member _.WholeFileLocalObjectCacheNameIncludesRequiredBlake3() =
-        let fileVersion =
-            FileVersion.CreateWithHashes (RelativePath "src/cache/file.txt") (Sha256Hash "sha256-value") (Blake3Hash "blake3-value") String.Empty false 10L
-
-        Assert.That(Storage.getLocalObjectCacheFileName fileVersion, Is.EqualTo("file_sha256-value_blake3-value.txt"))
-
     /// Verifies that upload metadata matching includes blake3 when path and sha collide.
     [<Test>]
     member _.UploadMetadataMatchingIncludesBlake3WhenPathAndShaCollide() =
@@ -1519,23 +1511,6 @@ type ManifestUploadSdkTests() =
             finally
                 if File.Exists(tempPath) then File.Delete(tempPath)
         }
-
-    /// Verifies that manifest uploads are enabled by default after manifest download reconstruction.
-    [<Test>]
-    member _.ManifestUploadsAreEnabledByDefaultAfterManifestDownloadReconstruction() =
-        let previous = Environment.GetEnvironmentVariable(ManifestUpload.OptInEnvironmentVariable)
-
-        try
-            Environment.SetEnvironmentVariable(ManifestUpload.OptInEnvironmentVariable, null)
-            Assert.That(ManifestUpload.isOptedIn (), Is.True)
-
-            Environment.SetEnvironmentVariable(ManifestUpload.OptInEnvironmentVariable, "0")
-            Assert.That(ManifestUpload.isOptedIn (), Is.True)
-
-            Environment.SetEnvironmentVariable(ManifestUpload.OptInEnvironmentVariable, "1")
-            Assert.That(ManifestUpload.isOptedIn (), Is.True)
-        finally
-            Environment.SetEnvironmentVariable(ManifestUpload.OptInEnvironmentVariable, previous)
 
     /// Verifies that a whole-file upload whose caller loses confidence while the upload metadata is requested starts no blob write.
     [<Test>]

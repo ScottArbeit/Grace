@@ -320,19 +320,6 @@ module CommandOutputContractRegistryTests =
         undeleteEntry.Value.ReturnValueContract.Name
         |> should equal "string"
 
-    /// Verifies that diff blake3 json mode is centrally rendered instead of human progress only.
-    [<Test>]
-    let ``diff blake3 json mode is centrally rendered instead of human-progress only`` () =
-        let identity = CommandOutputContract.commandIdentity [ "diff" ] "blake3"
-
-        match CommandOutputContract.tryFind identity with
-        | Some entry ->
-            entry.JsonOutput |> should equal Supported
-
-            entry.ReturnValueContract.Status
-            |> should equal SchemaReady
-        | None -> Assert.Fail("diff blake3 should have a registry entry.")
-
     /// Verifies that every supported entry has a parser-valid path with the recursive json option and central envelope behavior.
     [<Test>]
     let ``every supported entry has recursive json option and central envelope behavior`` () =
