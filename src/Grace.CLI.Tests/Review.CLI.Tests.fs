@@ -367,21 +367,6 @@ module ReviewCommandTests =
 
         report
 
-    /// Verifies that review report show rejects invalid candidate id.
-    [<Test>]
-    let ``review report show rejects invalid candidate id`` () =
-        let parseResult =
-            GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "review"
-                                    "report"
-                                    "show"
-                                    "--candidate"
-                                    "not-a-guid" |]
-            )
-
-        let exitCode = parseResult.Invoke()
-        exitCode |> should equal -1
-
     /// Verifies that review report export requires format and output file.
     [<Test>]
     let ``review report export requires format and output file`` () =

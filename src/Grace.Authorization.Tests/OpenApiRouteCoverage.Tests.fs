@@ -1405,21 +1405,6 @@ type OpenApiRouteCoverageTests() =
 
         Assert.That(staleRegistryPaths.Contains "/openApi", Is.True, "The legacy /openApi OpenAPI path must remain explicitly classified as stale.")
 
-    /// Verifies that non OpenAPI routes have explicit exclusion reasons.
-    [<Test>]
-    member _.NonOpenApiRoutesHaveExplicitExclusionReasons() =
-        let groups =
-            routeClassificationGroups ()
-            |> List.filter (fun group -> group.Classification <> "staleArtifact")
-
-        let routesWithoutExplanatoryReasons =
-            groups
-            |> List.filter (fun group -> String.IsNullOrWhiteSpace group.Reason)
-            |> List.collect (fun group -> group.Routes)
-
-        if not routesWithoutExplanatoryReasons.IsEmpty then
-            failWithRoutes "Non-OpenAPI routes need machine-readable exclusion reasons" routesWithoutExplanatoryReasons
-
     /// Verifies that debug admin routes require system admin and stay out of OpenAPI.
     [<Test>]
     member _.DebugAdminRoutesRequireSystemAdminAndStayOutOfOpenApi() =

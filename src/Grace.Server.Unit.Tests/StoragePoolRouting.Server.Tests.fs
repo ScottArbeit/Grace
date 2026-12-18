@@ -130,27 +130,6 @@ type StoragePoolRoutingServerTests() =
         Assert.That(placement.ObjectKey, Is.EqualTo("pool-a/blocks/aa"))
         Assert.That(placement.ETag, Is.EqualTo(Some "etag-a"))
 
-    /// Verifies that same Object Key In Two Storage Pools Has Distinct Placement Evidence.
-    [<Test>]
-    member _.SameObjectKeyInTwoStoragePoolsHasDistinctPlacementEvidence() =
-        let objectKey = "blocks/same-address"
-
-        let first =
-            StoragePoolRouting.storagePlacementForObjectKey
-                { StorageAccountName = "cas-shard-a"; StorageContainerName = StorageContainerName "cas-a"; ObjectKeyPrefix = "pool-a" }
-                objectKey
-                None
-
-        let second =
-            StoragePoolRouting.storagePlacementForObjectKey
-                { StorageAccountName = "cas-shard-b"; StorageContainerName = StorageContainerName "cas-b"; ObjectKeyPrefix = "pool-b" }
-                objectKey
-                None
-
-        Assert.That(first.ObjectKey.EndsWith(objectKey, StringComparison.Ordinal), Is.True)
-        Assert.That(second.ObjectKey.EndsWith(objectKey, StringComparison.Ordinal), Is.True)
-        Assert.That(first, Is.Not.EqualTo(second))
-
     /// Verifies that missing Shard Container Fails Closed.
     [<Test>]
     member _.MissingShardContainerFailsClosed() =

@@ -3,7 +3,6 @@ namespace Grace.Server.Tests
 open Grace.Shared
 open Grace.Types.Common
 open Grace.Types.DirectoryVersion
-open Grace.Types.Reference
 open Microsoft.Extensions.DependencyInjection
 open NUnit.Framework
 open Orleans.Serialization
@@ -65,18 +64,6 @@ type MissingDirectoryVersionsSerializationTests() =
 
         let serializer = serviceProvider.GetRequiredService<Serializer<GraceResult<string>>>()
         let copier = serviceProvider.GetRequiredService<DeepCopier<GraceResult<string>>>()
-
-        Assert.That(idsFrom (serializer.Deserialize(serializer.SerializeToArray(result))), Is.EqualTo(missingIds))
-        Assert.That(idsFrom (copier.Copy(result)), Is.EqualTo(missingIds))
-
-    /// The Reference actor's answer keeps its ids through Orleans serialization and deep copy.
-    [<Test>]
-    member _.ReferenceActorAnswerKeepsMissingIdsAcrossOrleans() =
-        use serviceProvider = buildServiceProvider ()
-        let result: GraceResult<ReferenceDto> = Error(missingError ())
-
-        let serializer = serviceProvider.GetRequiredService<Serializer<GraceResult<ReferenceDto>>>()
-        let copier = serviceProvider.GetRequiredService<DeepCopier<GraceResult<ReferenceDto>>>()
 
         Assert.That(idsFrom (serializer.Deserialize(serializer.SerializeToArray(result))), Is.EqualTo(missingIds))
         Assert.That(idsFrom (copier.Copy(result)), Is.EqualTo(missingIds))

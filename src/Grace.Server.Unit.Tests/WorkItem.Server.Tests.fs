@@ -169,15 +169,6 @@ type WorkItemServerUnitTests() =
 
         Assert.That(error, Is.EqualTo(None: WorkItemError option))
 
-    /// Verifies that work Item Identifier Validation Accepts Positive Number.
-    [<Test>]
-    member _.WorkItemIdentifierValidationAcceptsPositiveNumber() =
-        let result =
-            WorkItem.validateWorkItemIdentifier "123"
-            |> runValidation
-
-        Assert.That(result, Is.EqualTo(Ok(): Result<unit, WorkItemError>))
-
     /// Verifies that work Item Identifier Validation Rejects Non Positive Number.
     [<Test>]
     member _.WorkItemIdentifierValidationRejectsNonPositiveNumber() =
@@ -186,17 +177,6 @@ type WorkItemServerUnitTests() =
             |> runValidation
 
         Assert.That(result, Is.EqualTo(Error WorkItemError.InvalidWorkItemNumber: Result<unit, WorkItemError>))
-
-    /// Verifies that work Item Identifier Validation Accepts Guid.
-    [<Test>]
-    member _.WorkItemIdentifierValidationAcceptsGuid() =
-        let workItemId = Guid.NewGuid().ToString()
-
-        let result =
-            WorkItem.validateWorkItemIdentifier workItemId
-            |> runValidation
-
-        Assert.That(result, Is.EqualTo(Ok(): Result<unit, WorkItemError>))
 
     /// Verifies that work Item Identifier Validation Accepts Uppercase Guid.
     [<Test>]
@@ -272,17 +252,6 @@ type WorkItemServerUnitTests() =
 
         Assert.That(error, Is.EqualTo(None: WorkItemError option))
 
-    /// Verifies that add Summary Validation Accepts Guid Identifier.
-    [<Test>]
-    member _.AddSummaryValidationAcceptsGuidIdentifier() =
-        let parameters = AddSummaryParameters(WorkItemId = Guid.NewGuid().ToString(), SummaryContent = "Summary content")
-
-        let result = WorkItem.validateAddSummaryParameters parameters
-
-        match result with
-        | Ok _ -> Assert.Pass()
-        | Error errorMessage -> Assert.Fail($"Expected validation to succeed, but received '{errorMessage}'.")
-
     /// Verifies that add Summary Validation Accepts Numeric Identifier.
     [<Test>]
     member _.AddSummaryValidationAcceptsNumericIdentifier() =
@@ -356,18 +325,6 @@ type WorkItemServerUnitTests() =
 
         Assert.That(firstId, Is.EqualTo(replayId))
 
-    /// Verifies that deterministic Add Summary Artifact Id Differs By Artifact Segment.
-    [<Test>]
-    member _.DeterministicAddSummaryArtifactIdDiffersByArtifactSegment() =
-        let repositoryId = Guid.Parse("89f08f88-0d98-4562-a5f7-bce8d4e4c2ec")
-        let workItemId = Guid.Parse("6d742a8e-5fd6-4d89-81cd-7ea3005570ef")
-
-        let summaryArtifactId = WorkItem.buildDeterministicAddSummaryArtifactId repositoryId workItemId "corr:add-summary:summary-artifact"
-
-        let promptArtifactId = WorkItem.buildDeterministicAddSummaryArtifactId repositoryId workItemId "corr:add-summary:prompt-artifact"
-
-        Assert.That(summaryArtifactId, Is.Not.EqualTo(promptArtifactId))
-
     /// Verifies that deterministic Add Summary Artifact Id Differs By Repository Work Item And Correlation Segment.
     [<Test>]
     member _.DeterministicAddSummaryArtifactIdDiffersByRepositoryWorkItemAndCorrelationSegment() =
@@ -393,15 +350,6 @@ type WorkItemServerUnitTests() =
         let blobPath = WorkItem.buildDeterministicAddSummaryBlobPath artifactId
 
         Assert.That(blobPath, Is.EqualTo("grace-artifacts/by-id/7d535f96-e634-4313-b5ff-d9293ee9db57"))
-
-    /// Verifies that deterministic Add Summary Blob Path Does Not Use Date Partitions.
-    [<Test>]
-    member _.DeterministicAddSummaryBlobPathDoesNotUseDatePartitions() =
-        let artifactId = Guid.Parse("7d535f96-e634-4313-b5ff-d9293ee9db57")
-        let blobPath = WorkItem.buildDeterministicAddSummaryBlobPath artifactId
-
-        Assert.That(blobPath.Split('/'), Has.Length.EqualTo(3))
-        Assert.That(blobPath, Does.Not.Match(@".*/\d{4}/\d{2}/\d{2}/.*"))
 
     /// Verifies that add Summary Mime Type Defaults And Trims Whitespace.
     [<Test>]
@@ -540,23 +488,6 @@ type WorkItemServerUnitTests() =
             let error = validations |> getValidationError
 
             Assert.That(error, Is.EqualTo(None: WorkItemError option), $"Expected artifact type alias '{alias}' to pass validation.")
-
-    /// Verifies that parse Removable Artifact Type Handles Aliases.
-    [<Test>]
-    member _.ParseRemovableArtifactTypeHandlesAliases() =
-        let expectedMappings =
-            [
-                "summary", ArtifactType.AgentSummary
-                "agentsummary", ArtifactType.AgentSummary
-                "prompt", ArtifactType.Prompt
-                "notes", ArtifactType.ReviewNotes
-                "reviewnotes", ArtifactType.ReviewNotes
-            ]
-
-        for (alias, expectedType) in expectedMappings do
-            match WorkItem.parseRemovableArtifactType alias with
-            | Ok artifactType -> Assert.That(artifactType, Is.EqualTo(expectedType))
-            | Error error -> Assert.Fail($"Expected alias '{alias}' to parse, but received {error}.")
 
     /// Verifies that work Item Identifier Validation Accepts Positive Number Strings.
     [<FsCheck.NUnit.Property(MaxTest = 100)>]

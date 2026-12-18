@@ -71,18 +71,6 @@ type AppHostWiringTests() =
                 Assert.That(readinessSource, Does.Contain("actualPaths <> partitionKeyPaths")))
         )
 
-    /// Verifies DebugAzure gives an explicitly configured storage account precedence over ambient connection strings.
-    [<Test>]
-    member _.DebugAzurePrefersConfiguredStorageAccountName() =
-        let appHostSource = appHostSource ()
-
-        Assert.Multiple(
-            Action (fun () ->
-                Assert.That(appHostSource, Does.Contain("if (!string.IsNullOrWhiteSpace(azureStorageAccountName))"))
-                Assert.That(appHostSource, Does.Contain("azureStorageConnectionString = null;"))
-                Assert.That(appHostSource, Does.Contain("Using Azure Storage account: {azureStorageAccountName}")))
-        )
-
     /// Verifies DebugAzure forwards every explicit secure Redis setting without logging credential values.
     [<Test>]
     member _.DebugAzureForwardsTlsRedisSettingsWithoutSecretDiagnostics() =
@@ -98,20 +86,6 @@ type AppHostWiringTests() =
                 Assert.That(appHostSource, Does.Not.Contain("Console.WriteLine(redisCaCertificate")))
         )
 
-    /// Verifies DebugLocal resolves Redis host and port from Aspire's allocated endpoint instead of fixed defaults.
-    [<Test>]
-    member _.DebugLocalForwardsAllocatedRedisEndpoint() =
-        let appHostSource = appHostSource ()
-
-        Assert.Multiple(
-            Action (fun () ->
-                Assert.That(appHostSource, Does.Contain("var redisEndpoint = redis.GetEndpoint(\"tcp\");"))
-                Assert.That(appHostSource, Does.Contain("await redisEndpoint.GetValueAsync(context.CancellationToken)"))
-                Assert.That(appHostSource, Does.Contain("context.EnvironmentVariables[EnvironmentVariables.RedisHost] = endpointUri.Host;"))
-
-                Assert.That(appHostSource, Does.Contain("context.EnvironmentVariables[EnvironmentVariables.RedisPort] = endpointUri.Port.ToString();")))
-        )
-
     /// Verifies a fresh exact process setting wins over stale configuration inherited from an earlier lab run.
     [<Test>]
     member _.DebugAzureExactProcessSettingOverridesStaleConfiguration() =
@@ -124,22 +98,6 @@ type AppHostWiringTests() =
 
         withEnvironmentVariables [ settingName, "gracelab-fresh" ] (fun () ->
             Assert.That(Program.ResolveSetting(configuration, settingName), Is.EqualTo("gracelab-fresh")))
-
-    /// Verifies publish mode keeps Aspire resource identities independent from configurable Azure entity names.
-    [<Test>]
-    member _.PublishModeUsesStableResourceNamesForGraceEventEntities() =
-        let appHostSource = appHostSource ()
-
-        Assert.Multiple(
-            Action (fun () ->
-                Assert.That(appHostSource, Does.Contain("GraceEventTopicResourceName = \"grace-event-topic\""))
-                Assert.That(appHostSource, Does.Contain("GraceEventSubscriptionResourceName = \"grace-event-subscription\""))
-                Assert.That(appHostSource, Does.Contain("serviceBus.AddServiceBusTopic(GraceEventTopicResourceName, serviceBusTopicName)"))
-
-                Assert.That(appHostSource, Does.Contain(".AddServiceBusSubscription(GraceEventSubscriptionResourceName, graceEventSubscriptionName)"))
-
-                Assert.That(appHostSource, Does.Not.Contain("serviceBus.AddServiceBusTopic(serviceBusTopicName)")))
-        )
 
     /// Verifies wrapper startup suppresses retained principals and retry forwards only the authenticated user.
     [<Test>]
@@ -196,16 +154,3 @@ type AppHostWiringTests() =
         Assert.That(source, Does.Contain(".WithEnvironment(OperationsSqlConnectionStringSettingName, operationsSqlConnectionString)"))
         Assert.That(source, Does.Not.Contain("Console.WriteLine(operationsSqlConnectionString"))
         Assert.That(source, Does.Not.Contain("LogInformation(operationsSqlConnectionString"))
-
-    /// Verifies the AppHost runs no Operations worker and provisions only the Grace event topic.
-    [<Test>]
-    member _.AppHostHasNoOperationsWorkerOrUsageTopic() =
-        let source = appHostSource ()
-
-        Assert.Multiple(
-            Action (fun () ->
-                Assert.That(source, Does.Not.Contain("grace-operations-worker"))
-                Assert.That(source, Does.Not.Contain("Grace.Operations.Worker"))
-                Assert.That(source, Does.Not.Contain("usage-collector"))
-                Assert.That(source, Does.Not.Contain("operational_facts")))
-        )

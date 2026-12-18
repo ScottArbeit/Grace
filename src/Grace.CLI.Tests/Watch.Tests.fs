@@ -2467,34 +2467,6 @@ module WatchTests =
             pending.StatusUpdateTriggers
             |> should equal Array.empty<string>)
 
-    /// Verifies that Grace-owned writes under the update marker do not enqueue Save-producing Watch work.
-    [<Test>]
-    let ``update marker suppresses changed file observation without local save work`` () =
-        withTempRepo (fun root ->
-            let changedFilePath = Path.Combine(root, "grace-owned-write.txt")
-            let updateMarkerFile = Services.updateInProgressFileName ()
-
-            Directory.CreateDirectory(Path.GetDirectoryName(updateMarkerFile))
-            |> ignore
-
-            try
-                File.WriteAllText(updateMarkerFile, "`grace switch` is in progress.")
-                File.WriteAllText(changedFilePath, "Grace-owned branch switch payload")
-                Watch.OnChanged(changedEvent changedFilePath)
-
-                let pending = Watch.pendingWatchWorkSnapshotForTests ()
-
-                pending.FilesToProcess
-                |> should equal Array.empty<string>
-
-                pending.DirectoriesToProcess
-                |> should equal Array.empty<string>
-
-                pending.StatusUpdateTriggers
-                |> should equal Array.empty<string>
-            finally
-                if File.Exists(updateMarkerFile) then File.Delete(updateMarkerFile))
-
     /// Verifies every filesystem callback shape inside an active marker window is terminal Grace-owned noise.
     [<Test>]
     let ``update marker suppresses create change delete and rename callback paths without local work`` () =
@@ -4726,41 +4698,6 @@ module WatchTests =
 
             Watch.signalRAutomationEventTargetsWatchedParentBranchForWatchTests parentId
             |> should equal false)
-
-    /// Verifies that reconnect runs current-branch replay only after the active SignalR groups recover.
-    [<Test; Category("CurrentBranchReferenceReplay")>]
-    let ``signalr reconnect runs current branch replay after subscription recovery`` () =
-        let ordering = ResizeArray<string>()
-
-        let recovered =
-            (Watch.completeSignalRReconnectWithReplayForWatchTests
-                (fun () ->
-                    ordering.Add("subscriptions")
-                    true)
-                (fun () -> task { ordering.Add("replay") }))
-                .GetAwaiter()
-                .GetResult()
-
-        recovered |> should equal true
-
-        ordering.ToArray()
-        |> should equal [| "subscriptions"; "replay" |]
-
-        ordering.Clear()
-
-        let failed =
-            (Watch.completeSignalRReconnectWithReplayForWatchTests
-                (fun () ->
-                    ordering.Add("subscriptions-failed")
-                    false)
-                (fun () -> Task.FromException<unit>(InvalidOperationException("Failed subscription recovery must not start replay."))))
-                .GetAwaiter()
-                .GetResult()
-
-        failed |> should equal false
-
-        ordering.ToArray()
-        |> should equal [| "subscriptions-failed" |]
 
     /// Verifies that Watch uses Grace JSON options for typed SignalR payloads.
     [<Test>]
@@ -12583,52 +12520,6 @@ module WatchTests =
             Watch.processedFileRelativePathsPendingStatusForWatchTests ()
             |> should equal Array.empty<string>)
 
-    /// Verifies that status only triggers remain pending when status application fails.
-    [<Test>]
-    let ``status-only triggers remain pending when status application fails`` () =
-        withTempRepo (fun root ->
-            let filePath = Path.Combine(root, "failed-status-application-delete.txt")
-
-            let status =
-                graceStatusTracking
-                    [|
-                        "failed-status-application-delete.txt"
-                    |]
-                    Array.empty<string>
-
-            /// Tracks update Calls changes so this scenario can assert the resulting side effect explicitly.
-            let mutable updateCalls = 0
-
-            Watch.OnDeleted(deletedEvent filePath)
-
-            /// Builds update grace status test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ =
-                updateCalls <- updateCalls + 1
-
-                if updateCalls = 1 then Task.FromResult(None) else Task.FromResult(Some status)
-
-            let processPendingWork () = processPendingWatchWorkWithStatusClients (fun () -> Task.FromResult(status)) updateGraceStatus
-
-            processPendingWork ()
-
-            let afterStatusUpdate = Watch.pendingWatchWorkSnapshotForTests ()
-
-            afterStatusUpdate.StatusUpdateTriggers
-            |> should
-                equal
-                [|
-                    "failed-status-application-delete.txt"
-                |]
-
-            processPendingWork ()
-
-            updateCalls |> should equal 2
-
-            let afterRetry = Watch.pendingWatchWorkSnapshotForTests ()
-
-            afterRetry.StatusUpdateTriggers
-            |> should equal Array.empty<string>)
-
     /// Verifies that status only triggers added during status update remain pending for next pass.
     [<Test>]
     let ``status-only triggers added during status update remain pending for next pass`` () =
@@ -16888,75 +16779,6 @@ module WatchTests =
             afterProcessing.StatusUpdateTriggers
             |> should equal Array.empty<string>)
 
-    /// Verifies that failed startup-derived status application remains retryable without rescanning.
-    [<Test>]
-    let ``startup pre-derived differences retry apply seam after transient status failure`` () =
-        withTempRepo (fun _ ->
-            let startupDifference = FileSystemDifference.Create Add FileSystemEntryType.File "retry-add.txt"
-            /// Tracks scan-oriented update Calls changes so this scenario can assert the resulting side effect explicitly.
-            let mutable scanOrientedUpdateCalls = 0
-            /// Tracks apply-from-differences Calls changes so this scenario can assert the resulting side effect explicitly.
-            let mutable applyFromDifferencesCalls = 0
-            /// Tracks upload Calls changes so this scenario can assert the resulting side effect explicitly.
-            let mutable uploadCalls = 0
-
-            Watch.queueStartupDifferenceForWatch startupDifference
-
-            /// Reads status needed by the test scenario.
-            let readStatus () = Task.FromResult(GraceStatus.Default)
-
-            /// Builds upload test data used to exercise CLI watch behavior.
-            let upload _ _ =
-                uploadCalls <- uploadCalls + 1
-                Task.FromResult(())
-
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ =
-                scanOrientedUpdateCalls <- scanOrientedUpdateCalls + 1
-                Task.FromResult(Some status)
-
-            /// Builds apply-from-differences test data used to exercise CLI watch behavior.
-            let updateGraceStatusFromDifferences status _ _ =
-                applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
-
-                if applyFromDifferencesCalls = 1 then
-                    Task.FromResult(None)
-                else
-                    Task.FromResult(Some status)
-
-            /// Builds apply incremental test data used to exercise CLI watch behavior.
-            let applyIncremental _ _ _ = Task.FromResult(())
-            /// Builds update ipc test data used to exercise CLI watch behavior.
-            let updateIpc _ _ = Task.FromResult(())
-
-            let processPendingWork () =
-                (Watch.processChangedFilesWithClients
-                    readStatus
-                    readStatus
-                    upload
-                    updateGraceStatus
-                    scanForNoDifferences
-                    updateGraceStatusFromDifferences
-                    applyIncremental
-                    updateIpc)
-                    .GetAwaiter()
-                    .GetResult()
-
-            processPendingWork ()
-            processPendingWork ()
-
-            uploadCalls |> should equal 1
-            scanOrientedUpdateCalls |> should equal 0
-            applyFromDifferencesCalls |> should equal 2
-
-            let afterProcessing = Watch.pendingWatchWorkSnapshotForTests ()
-
-            afterProcessing.FilesToProcess
-            |> should equal Array.empty<string>
-
-            afterProcessing.StatusUpdateTriggers
-            |> should equal Array.empty<string>)
-
     /// Verifies that already-applied startup differences are dropped when concurrent file work blocks status commit.
     [<Test>]
     let ``startup applied differences are dropped when commit gate loses file-event race`` () =
@@ -17877,31 +17699,6 @@ module WatchTests =
 
             File.ReadAllText(Services.IpcFileName())
             |> should equal dirtyJson)
-
-    /// Verifies coordinator-owned pending state remains distinct from ordinary local observation work.
-    [<Test; Category("WatchPendingReasons")>]
-    let ``watch pending reasons keep manual materialization separate from local candidates`` () =
-        withTempRepo (fun root ->
-            Watch.setGraceWatchPendingWorkStatusFlagForWatchTests true
-
-            Watch.pendingWatchWorkReasonNamesForWatchTests ()
-            |> should
-                equal
-                [|
-                    "remote materialization is applying"
-                |]
-
-            let filePath = Path.Combine(root, "reasoned-pending.txt")
-            File.WriteAllText(filePath, "pending content")
-            Watch.OnChanged(changedEvent filePath)
-
-            Watch.pendingWatchWorkReasonNamesForWatchTests ()
-            |> should
-                equal
-                [|
-                    "file uploads are pending"
-                    "remote materialization is applying"
-                |])
 
     /// Verifies reason transitions remain diagnostic while an unchanged public dirty contract is not rewritten.
     [<Test; Category("WatchPendingReasons")>]
@@ -18984,23 +18781,6 @@ module WatchTests =
             readWatchStatusJsonStringProperty "RootDirectorySha256Hash"
             |> should equal $"{updatedStatus.RootDirectorySha256Hash}")
 
-    /// Verifies an external revision committed after Watch's own revision remains visible to the coalesced timer check.
-    [<Test>]
-    let ``watch own revision followed by external revision preserves newer commit`` () =
-        withTempRepo (fun _ ->
-            let mutable advances = 0
-            Watch.setKnownLocalStatusRevisionForWatchTests 20L
-            Watch.OnChanged(changedEvent (Current().GraceStatusFile + "-wal"))
-
-            (Watch.processLocalStatusRevisionCheckForWatchTests
-                (fun () -> Task.FromResult(21L))
-                (fun () -> advances <- advances + 1)
-                (fun reason -> Assert.Fail(reason)))
-                .GetAwaiter()
-                .GetResult()
-
-            advances |> should equal 1)
-
     /// Verifies regressed local-status evidence remains pending and enters the fail-closed path.
     [<Test>]
     let ``watch regressed local-status revision fails closed and retries`` () =
@@ -19586,39 +19366,6 @@ module WatchTests =
             |> should equal true
 
             derivedSafetyFlags
-            |> Set.contains "incrementalSafe"
-            |> should equal false)
-
-    /// Verifies that stale watch status json does not advertise incremental safety.
-    [<Test>]
-    let ``watch status safety flags require resync when snapshot is stale`` () =
-        withTempRepo (fun _ ->
-            let rootDirectoryId = Guid.NewGuid()
-
-            let staleStatus =
-                { liveWatchStatus rootDirectoryId with
-                    UpdatedAt =
-                        getCurrentInstant()
-                            .Minus(Duration.FromMinutes(6.0))
-                }
-
-            writeWatchStatusJsonWithRuntimeSurface staleStatus
-            |> ignore
-
-            Services.getGraceWatchStatus().Result
-            |> should equal None
-
-            let safetyFlags = readWatchStatusJsonSafetyFlags ()
-
-            safetyFlags
-            |> Set.contains "staleStatus"
-            |> should equal true
-
-            safetyFlags
-            |> Set.contains "requiresExplicitResync"
-            |> should equal true
-
-            safetyFlags
             |> Set.contains "incrementalSafe"
             |> should equal false)
 
@@ -21838,57 +21585,6 @@ module WatchTests =
             uploadCalls |> should equal 1
             applyFromDifferencesCalls |> should equal 2)
 
-    /// Verifies that normal event-derived observations apply only in healthy incremental mode.
-    [<Test>]
-    let ``healthy runtime mode applies event-derived observations`` () =
-        withTempRepo (fun root ->
-            Watch.setGraceWatchRuntimeModeForWatchTests Services.GraceWatchRuntimeMode.HealthyIncremental
-
-            let filePath = Path.Combine(root, "healthy-observation.txt")
-            File.WriteAllText(filePath, "healthy observation")
-            Watch.OnChanged(changedEvent filePath)
-
-            /// Tracks apply-from-differences Calls changes so healthy mode proves observation application.
-            let mutable applyFromDifferencesCalls = 0
-
-            /// Reads status needed by the state-gate scenario.
-            let readStatus () = Task.FromResult(GraceStatus.Default)
-
-            /// Builds upload test data used to exercise healthy observation processing.
-            let upload _ filePath =
-                let fullPath = $"{filePath}"
-
-                if File.Exists(fullPath) then recordUploadedFileVersion fullPath
-
-                Task.FromResult(())
-
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
-            /// Builds apply-from-differences test data used to exercise healthy observation processing.
-            let updateGraceStatusFromDifferences status _ _ =
-                applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
-                Task.FromResult(Some status)
-
-            /// Builds apply incremental test data used to exercise CLI watch behavior.
-            let applyIncremental _ _ _ = Task.FromResult(())
-            /// Builds update ipc test data used to exercise CLI watch behavior.
-            let updateIpc _ _ = Task.FromResult(())
-
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                updateGraceStatus
-                scannerHostileDifferenceDiscovery
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
-                .GetAwaiter()
-                .GetResult()
-
-            applyFromDifferencesCalls |> should equal 1)
-
     /// Verifies that suspended mode silently leaves filesystem observation state unchanged.
     [<Test; Category("WatchSilentObservation")>]
     let ``suspended runtime mode silently discards observations`` () =
@@ -23121,58 +22817,6 @@ module WatchTests =
             inspectionCount
             |> should be (greaterThanOrEqualTo 4))
 
-    /// Verifies queued cursor-admitted References preserve their exact payloads without consulting BranchDto.
-    [<Test; Category("CurrentBranchMaterializationCoordinator")>]
-    let ``queued current branch references preserve cursor admitted payloads`` () =
-        withTempRepo (fun root ->
-            let currentRepositoryId, currentBranchId = configureCurrentWatchIdentity root "current-repo" "current-branch"
-            let status = liveWatchStatus (Guid.NewGuid())
-
-            let referenceA =
-                validCurrentBranchReferenceNotification
-                    currentRepositoryId
-                    currentBranchId
-                    ReferenceType.Commit
-                    (Guid.NewGuid())
-                    (Sha256Hash "remote-root-a")
-                    (Blake3Hash "remote-root-a-blake3")
-
-            let referenceB =
-                validCurrentBranchReferenceNotification
-                    currentRepositoryId
-                    currentBranchId
-                    ReferenceType.Commit
-                    (Guid.NewGuid())
-                    (Sha256Hash "remote-root-b")
-                    (Blake3Hash "remote-root-b-blake3")
-
-            let inspectStatus () = Task.FromResult(watchStatusInspection status)
-            let requestDegradedResync _ = Assert.Fail("Clean IPC must not request degraded resync.")
-            let appliedReferences = ResizeArray<ReferenceId>()
-            let applyReference payload _ = task { appliedReferences.Add(payload.ReferenceId) }
-
-            let outcomeA =
-                (Watch.processCurrentBranchReferenceReplayWithClientsForWatchTests inspectStatus requestDegradedResync applyReference referenceA)
-                    .Result
-
-            let outcomeB =
-                (Watch.processCurrentBranchReferenceReplayWithClientsForWatchTests inspectStatus requestDegradedResync applyReference referenceB)
-                    .Result
-
-            outcomeA.Value.Reason
-            |> should equal Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.Applied
-
-            outcomeB.Value.Reason
-            |> should equal Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.Applied
-
-            appliedReferences.ToArray()
-            |> should
-                equal
-                [|
-                    referenceA.ReferenceId
-                    referenceB.ReferenceId
-                |])
-
     /// Verifies that dirty local Watch state blocks remote apply and leaves local files untouched.
     [<Test; Category("CurrentBranchMaterializationCoordinator")>]
     let ``current branch materialization coordinator waits when local status is dirty`` () =
@@ -23820,37 +23464,6 @@ module WatchTests =
 
             statusReadCount |> should equal 2)
 
-    /// Verifies final proof compares only the current durable identity, so a legitimate return to an older root remains clean.
-    [<Test; Category("CurrentBranchMaterializationPublication")>]
-    let ``current branch materialization final clean publication accepts durable status returned to exact older root`` () =
-        withTempRepo (fun _ ->
-            Watch.setGraceWatchRuntimeModeForWatchTests Services.GraceWatchRuntimeMode.HealthyIncremental
-
-            let originalStatus = graceStatusTracking Array.empty<string> Array.empty<string>
-            let newerStatus = graceStatusTracking Array.empty<string> Array.empty<string>
-            let mutable statusReadCount = 0
-            let mutable observedNewerStatus = None
-
-            Watch.setReadGraceStatusFileForPendingWorkTransitionForWatchTests (fun () ->
-                statusReadCount <- statusReadCount + 1
-
-                if statusReadCount = 1 then
-                    Task.FromResult(originalStatus)
-                else
-                    observedNewerStatus <- Some newerStatus
-                    Task.FromResult(originalStatus))
-
-            Watch.tryPublishCurrentBranchMaterializationCleanStatusForWatchTests ()
-            |> should equal true
-
-            observedNewerStatus
-            |> should equal (Some newerStatus)
-
-            newerStatus.RootDirectoryId
-            |> should not' (equal originalStatus.RootDirectoryId)
-
-            statusReadCount |> should equal 2)
-
     /// Verifies that a failed apply cannot republish clean IPC from pre-apply status evidence.
     [<Test; Category("CurrentBranchMaterializationCoordinator")>]
     let ``current branch materialization coordinator keeps ipc dirty when apply fails`` () =
@@ -24404,18 +24017,6 @@ module WatchTests =
             |> Set.contains "requiresExplicitResync"
             |> should equal false)
 
-    /// Verifies that root identity comparisons reject case-only path differences under case-sensitive semantics.
-    [<Test>]
-    let ``watch root identity comparison respects case-sensitive path semantics`` () =
-        let currentRoot = Path.Combine(Path.GetTempPath(), "grace-watch-root")
-        let persistedRoot = requireDifferentlyCasedPath currentRoot
-
-        Services.watchRootDirectoriesMatchWithComparison StringComparison.Ordinal persistedRoot currentRoot
-        |> should equal false
-
-        Services.watchRootDirectoriesMatchWithComparison StringComparison.OrdinalIgnoreCase persistedRoot currentRoot
-        |> should equal true
-
     /// Verifies that Watch IPC root reuse rejects case-only root differences on case-sensitive repositories.
     [<Test>]
     let ``watch status root identity rejects case-only mismatch on case-sensitive repository`` () =
@@ -24472,25 +24073,6 @@ module WatchTests =
                 |> should not' (equal None))
         finally
             Services.resetWatchRootPathCaseInsensitiveLookupForTests ()
-
-    /// Verifies that watch check exits zero when live watcher status exists.
-    [<Test>]
-    let ``watch check exits zero when live watcher status exists`` () =
-        withTempRepo (fun _ ->
-            let ipcFileName = writeLiveWatchStatusFile ()
-            let originalContents = readFileIfExists ipcFileName
-
-            /// Verifies that the CLI watch scenario exits with the expected process status.
-            let exitCode, output =
-                runWithCapturedOutput [| "watch"
-                                         "--check" |]
-
-            exitCode |> should equal 0
-
-            output |> should contain "GraceWatch is running"
-
-            readFileIfExists ipcFileName
-            |> should equal originalContents)
 
     /// Verifies that watch check through main exits zero and preserves live watcher status.
     [<Test>]

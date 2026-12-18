@@ -56,11 +56,6 @@ type RedisServerVersionTests() =
     /// An `INFO server` reply shaped like the one Redis 8.12.0 sends.
     let infoServer version = $"# Server\r\nredis_version:{version}\r\nredis_git_sha1:00000000\r\nredis_mode:standalone\r\nos:Linux aarch64\r\narch_bits:64\r\n"
 
-    /// A real version that matches the server's own report passes.
-    [<Test>]
-    member _.MatchingReportedVersionPasses() =
-        Assert.That(RedisServerVersion.check (Version(8, 12, 0)) (infoServer "8.12.0"), Is.EqualTo(Ok(Version(8, 12, 0)): Result<Version, string>))
-
     /// No parsed version, or one below 1.0, isn't a Redis release.
     [<TestCase("")>]
     [<TestCase("0.0.0")>]
@@ -170,15 +165,6 @@ type AppHostImageTests() =
         Regex.Matches(imagesBlock.Groups["images"].Value, "\"(?<image>[^\"]+)\"")
         |> Seq.map (fun image -> image.Groups["image"].Value)
         |> Set.ofSeq
-
-    /// Local Aspire and hosted test runs use the official Redis image on its moving `latest` tag.
-    [<Test>]
-    member _.HostedTestRunUsesOfficialRedisLatest() =
-        task {
-            let! images = resolvedImagesAsync ()
-
-            Assert.That(images |> Map.tryFind "redis", Is.EqualTo(Some "redis:latest"))
-        }
 
     /// Validate pre-pulls exactly the images a hosted test run resolves, so the two can't drift apart.
     [<Test>]

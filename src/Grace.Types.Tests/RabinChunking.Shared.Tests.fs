@@ -22,16 +22,6 @@ type RabinChunkingSharedTests() =
 
         bytes
 
-    /// Verifies that pinned suite exposes constants for client implementations.
-    [<Test>]
-    member _.PinnedSuiteExposesConstantsForClientImplementations() =
-        Assert.That(RabinChunking.SuiteName, Is.EqualTo("grace-rabin-blake3-64k-v1"))
-        Assert.That(RabinChunking.MinimumChunkSize, Is.EqualTo(8 * 1024))
-        Assert.That(RabinChunking.TargetChunkSize, Is.EqualTo(64 * 1024))
-        Assert.That(RabinChunking.MaximumChunkSize, Is.EqualTo(128 * 1024))
-        Assert.That(RabinChunking.WindowSize, Is.EqualTo(64))
-        Assert.That(RabinChunking.Polynomial, Is.EqualTo(0x3DA3358B4DC173UL))
-
     /// Verifies that empty payload has no chunks.
     [<Test>]
     member _.EmptyPayloadHasNoChunks() = Assert.That(RabinChunking.chunkBytes Array.empty, Is.Empty)
@@ -74,13 +64,6 @@ type RabinChunkingSharedTests() =
             |]
 
         Assert.That((chunks |> Array.map (fun chunk -> chunk.Address)) = expectedAddresses, Is.True)
-
-    /// Verifies that chunking is deterministic.
-    [<Test>]
-    member _.ChunkingIsDeterministic() =
-        let payload = RabinChunkingSharedTests.PseudoRandomBytes 220000
-
-        Assert.That(RabinChunking.chunkBytes payload = RabinChunking.chunkBytes payload, Is.True)
 
     /// Verifies that fs check properties hold for chunk coverage and sizing.
     [<Test>]

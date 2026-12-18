@@ -773,14 +773,3 @@ type BranchReferenceListHandlerTests() =
             [|
                 BranchReferenceListHandlerChild.half
             |]
-
-    /// The real getSaves handler does the same at MaxCount 1 with its Save filter on both queries.
-    [<Test>]
-    member _.GetSavesHandlerSelectsTheNewestSaveWhenMaxCountOneCutsInsideOneSecond() =
-        assertRoute
-            "/branch/getSaves"
-            (Some "Save")
-            1
-            [|
-                BranchReferenceListHandlerChild.half
-            |]

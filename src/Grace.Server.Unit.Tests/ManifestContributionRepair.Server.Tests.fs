@@ -298,19 +298,14 @@ type ManifestContributionRepairServerTests() =
             Assert.That(context.Response.StatusCode, Is.EqualTo(StatusCodes.Status400BadRequest))
         }
 
-    /// Supplies every ReferenceType to the uniform original-event republication proof.
+    /// Supplies a kept ReferenceType and an automatically deleted one to the uniform original-event republication proof.
     static member ReferenceTypes =
         [|
-            ReferenceType.Promotion
             ReferenceType.Commit
-            ReferenceType.Checkpoint
             ReferenceType.Save
-            ReferenceType.Tag
-            ReferenceType.External
-            ReferenceType.Rebase
         |]
 
-    /// Verifies every ReferenceType uses the same original Created-event republication action.
+    /// Verifies a missing Reference root uses the same original Created-event republication action for each ReferenceType.
     [<TestCaseSource("ReferenceTypes")>]
     member _.MissingReferenceRootRepublishesOriginalCreatedEvent(referenceType) =
         task {

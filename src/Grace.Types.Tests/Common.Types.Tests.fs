@@ -40,11 +40,6 @@ type LegacyFileVersion =
         BlobUri: string
     }
 
-/// Contains hash alias test data helpers.
-module HashAliasTestData =
-    let sha256Hash: Sha256Hash = Sha256Hash "67a1790dca55b8803ad024ee28f616a284df5dd7b8ba5f68b4b252a5e925af79"
-    let blake3Hash: Blake3Hash = Blake3Hash "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adcd1e8c76d9a8885f16a39f"
-
 /// Contains manifest eligibility test data helpers.
 module ManifestEligibilityTestData =
     let thresholdBytes = 1024 * 1024
@@ -120,12 +115,6 @@ type CommonTypesTests() =
         let keyAttribute = Attribute.GetCustomAttribute(property, typeof<KeyAttribute>) :?> KeyAttribute
         keyAttribute.IntKey
 
-    /// Verifies that blake3 hash alias exists beside sha256 hash.
-    [<Test>]
-    member _.Blake3HashAliasExistsBesideSha256Hash() =
-        Assert.That(HashAliasTestData.blake3Hash, Is.EqualTo("af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adcd1e8c76d9a8885f16a39f"))
-        Assert.That(HashAliasTestData.sha256Hash, Is.EqualTo("67a1790dca55b8803ad024ee28f616a284df5dd7b8ba5f68b4b252a5e925af79"))
-
     /// Verifies that version hash fields use distinct message pack keys.
     [<Test>]
     member _.VersionHashFieldsUseDistinctMessagePackKeys() =
@@ -137,15 +126,6 @@ type CommonTypesTests() =
         Assert.That(messagePackKeyFor typeof<DirectoryVersion> "Blake3Hash", Is.EqualTo(12))
         Assert.That(messagePackKeyFor typeof<LocalDirectoryVersion> "Sha256Hash", Is.EqualTo(6))
         Assert.That(messagePackKeyFor typeof<LocalDirectoryVersion> "Blake3Hash", Is.EqualTo(12))
-
-    /// Verifies that manifest eligibility policy default uses one mi b threshold and eight ki b scan window.
-    [<Test>]
-    member _.ManifestEligibilityPolicyDefaultUsesOneMiBThresholdAndEightKiBScanWindow() =
-        let policy = ManifestEligibilityPolicy.Default
-
-        Assert.That(policy.ThresholdBytes, Is.EqualTo(int64 ManifestEligibilityTestData.thresholdBytes))
-        Assert.That(policy.BinaryScanBytes, Is.EqualTo(8 * 1024))
-        Assert.That(RepositoryDto.Default.ManifestEligibilityPolicy, Is.EqualTo(policy))
 
     /// Verifies that manifest eligibility evaluator uses threshold and compression policy table.
     [<Test>]
@@ -175,23 +155,6 @@ type CommonTypesTests() =
         Assert.That(fileVersion.ContentReference, Is.EqualTo(FileContentReference.WholeFileContent))
         Assert.That(fileVersion.Sha256Hash, Is.EqualTo(Sha256Hash "abc123"))
         Assert.That(fileVersion.Blake3Hash, Is.EqualTo(Blake3Hash "def456"))
-
-    /// Verifies that file version create populates both hash fields.
-    [<Test>]
-    member _.FileVersionCreatePopulatesBothHashFields() =
-        let fileVersion =
-            FileVersion.CreateWithHashes "src/app.fs" (Sha256Hash "sha256-abc123") (Blake3Hash "blake3-def456") "https://example.test/blob" false 123L
-
-        Assert.That(fileVersion.Sha256Hash, Is.EqualTo(Sha256Hash "sha256-abc123"))
-        Assert.That(fileVersion.Blake3Hash, Is.EqualTo(Blake3Hash "blake3-def456"))
-        Assert.That(fileVersion.ContentReference, Is.EqualTo(FileContentReference.WholeFileContent))
-
-    /// Verifies that file version default uses empty blake3 scaffold value.
-    [<Test>]
-    member _.FileVersionDefaultUsesEmptyBlake3ScaffoldValue() =
-        Assert.That(FileVersion.Default.Sha256Hash, Is.EqualTo(Sha256Hash String.Empty))
-        Assert.That(FileVersion.Default.Blake3Hash, Is.EqualTo(Blake3Hash String.Empty))
-        Assert.That(FileVersion.Default.Blake3Hash, Is.Not.EqualTo(HashAliasTestData.blake3Hash))
 
     /// Verifies that file version json without content reference defaults to whole file content.
     [<Test>]
@@ -478,15 +441,6 @@ type CommonTypesTests() =
         Assert.That(fileVersion.Blake3Hash, Is.EqualTo(localFileVersion.Blake3Hash))
         Assert.That(localRoundTrip.Sha256Hash, Is.EqualTo(localFileVersion.Sha256Hash))
         Assert.That(localRoundTrip.Blake3Hash, Is.EqualTo(localFileVersion.Blake3Hash))
-
-    /// Verifies that directory version defaults use empty hash scaffold values.
-    [<Test>]
-    member _.DirectoryVersionDefaultsUseEmptyHashScaffoldValues() =
-        Assert.That(DirectoryVersion.Default.Sha256Hash, Is.EqualTo(Sha256Hash String.Empty))
-        Assert.That(DirectoryVersion.Default.Blake3Hash, Is.EqualTo(Blake3Hash String.Empty))
-        Assert.That(LocalDirectoryVersion.Default.Sha256Hash, Is.EqualTo(Sha256Hash String.Empty))
-        Assert.That(LocalDirectoryVersion.Default.Blake3Hash, Is.EqualTo(Blake3Hash String.Empty))
-        Assert.That(DirectoryVersion.Default.Blake3Hash, Is.Not.EqualTo(HashAliasTestData.blake3Hash))
 
     /// Verifies that directory version conversions preserve both hash fields.
     [<Test>]

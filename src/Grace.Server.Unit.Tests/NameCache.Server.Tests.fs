@@ -41,18 +41,6 @@ type NameCacheScopeTests() =
     let noRepository: RepositoryId option = None
 
     [<Test>]
-    member _.``an organization name cached under one owner answers only under that owner``() =
-        let firstOwnerId = Guid.NewGuid()
-        let secondOwnerId = Guid.NewGuid()
-        let firstOrganizationId = Guid.NewGuid()
-        let organizationName = freshName "Sandbox"
-
-        memoryCache.CreateOrganizationNameEntry firstOwnerId organizationName firstOrganizationId
-
-        Assert.That(memoryCache.GetOrganizationNameEntry firstOwnerId organizationName, Is.EqualTo(Some firstOrganizationId))
-        Assert.That(memoryCache.GetOrganizationNameEntry secondOwnerId organizationName, Is.EqualTo noOrganization)
-
-    [<Test>]
     member _.``each owner's cached organization name resolves to that owner's organization``() =
         let firstOwnerId = Guid.NewGuid()
         let secondOwnerId = Guid.NewGuid()

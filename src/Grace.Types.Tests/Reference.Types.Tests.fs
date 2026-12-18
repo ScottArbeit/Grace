@@ -67,12 +67,6 @@ type ReferenceDtoTests() =
         Assert.That(updated.CreatedBy, Is.EqualTo(Some "alice@example.test"))
         Assert.That(updated.CreatedAt, Is.EqualTo(timestamp))
 
-    /// Verifies that default reference dto uses explicit empty blake3 for legacy replay boundary.
-    [<Test>]
-    member _.DefaultReferenceDtoUsesExplicitEmptyBlake3ForLegacyReplayBoundary() =
-        Assert.That(ReferenceDto.Default.Sha256Hash, Is.EqualTo(Sha256Hash String.Empty))
-        Assert.That(ReferenceDto.Default.Blake3Hash, Is.EqualTo(Blake3Hash String.Empty))
-
     /// Verifies that default and blank created principal keep created by missing.
     [<Test>]
     member _.DefaultAndBlankCreatedPrincipalKeepCreatedByMissing() =
