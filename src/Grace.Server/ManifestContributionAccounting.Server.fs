@@ -134,7 +134,7 @@ module ManifestContributionAccounting =
                             |> Seq.map (fun document ->
                                 match ExactRelationshipKey.tryParse { PartitionKey = document.PartitionKey; ItemId = document.id } with
                                 | Ok relationship -> relationship
-                                | Error error -> invalidOp $"Exact relationship partition {partitionKey} returned an unreadable row: {error}")
+                                | Error error -> invalidOp $"Exact relationship enumeration returned an unreadable row: {error}")
                             |> Seq.toArray
                             |> Array.truncate maximumCount
 
