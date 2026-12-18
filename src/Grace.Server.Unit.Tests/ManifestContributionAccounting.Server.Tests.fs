@@ -414,6 +414,29 @@ type ManifestContributionAccountingServerTests() =
                 )
             | name -> failwith $"Unexpected workflow call {name}.")
 
+    /// The incoming partition of the current root DirectoryVersion, which its Reference-root edges live in.
+    let incomingRootPartition = ExactRelationshipPartition.IncomingDirectoryVersion(repositoryId, currentDirectoryVersionId)
+
+    /// Creates a read bound for one Cosmos store enumeration.
+    let readBound maximumCount =
+        match ExactRelationshipReadBound.create maximumCount with
+        | Ok bound -> bound
+        | Error error -> invalidOp error
+
+    /// The canonical key of the edge from one Reference to the current root.
+    let cosmosRowKey holder =
+        match
+            ExactRelationshipKey.create
+                (ExactRelationship.ReferenceRoot { RepositoryId = repositoryId; RootDirectoryVersionId = currentDirectoryVersionId; ReferenceId = holder })
+            with
+        | Ok key -> key
+        | Error error -> invalidOp error
+
+    /// One query row as the Cosmos SDK hands it to the store: the projected JSON, deserialized with Grace's options.
+    let cosmosQueryRow (json: string) =
+        Text.Json.JsonSerializer.Deserialize<ExactRelationshipDocument>(json, Constants.JsonSerializerOptions)
+        |> box
+
     /// Verifies Cosmos writes carry its required lowercase id and the existing partition-key property.
     [<Test>]
     member _.ExactRelationshipWriteDocumentUsesCosmosPropertyNames() =
@@ -1648,6 +1671,116 @@ type ManifestContributionAccountingServerTests() =
 
             Assert.That(disposition, Is.EqualTo(DirectoryVersionActor.PhysicalDeletionDisposition.BlockedByIncomingRelationship))
             Assert.That(calls, Is.EqualTo<string array>([| "check-incoming" |]), "A held root is never condemned or released.")
+        }
+
+    /// #1401: a page of incoming edges whose rows the Cosmos store can't read as canonical keys fails the whole read.
+    /// Dropping the row would read as "nothing points here" and let reclaim proceed.
+    [<TestCase("missing-partition-key", 5)>]
+    [<TestCase("missing-id", 5)>]
+    [<TestCase("empty-row", 5)>]
+    [<TestCase("non-canonical-key", 5)>]
+    [<TestCase("unknown-item-prefix", 5)>]
+    [<TestCase("bad-row-after-valid-row", 5)>]
+    [<TestCase("bad-row-past-the-read-bound", 1)>]
+    member _.CosmosStoreFailsAPageWithAnUnreadableRow(case: string, maximumCount: int) =
+        task {
+            let key = cosmosRowKey referenceId
+            let valid = cosmosQueryRow $"""{{"id":"{key.ItemId}","PartitionKey":"{key.PartitionKey}"}}"""
+            let missingPartitionKey = cosmosQueryRow $"""{{"id":"{key.ItemId}"}}"""
+
+            let rows =
+                match case with
+                | "missing-partition-key" -> [| missingPartitionKey |]
+                | "missing-id" ->
+                    [|
+                        cosmosQueryRow $"""{{"PartitionKey":"{key.PartitionKey}"}}"""
+                    |]
+                | "empty-row" -> [| cosmosQueryRow "{}" |]
+                | "non-canonical-key" ->
+                    [|
+                        cosmosQueryRow $"""{{"id":"{key.ItemId.ToUpperInvariant()}","PartitionKey":"{key.PartitionKey}"}}"""
+                    |]
+                | "unknown-item-prefix" ->
+                    let itemId = key.ItemId.Substring(key.ItemId.IndexOf(':'))
+
+                    [|
+                        cosmosQueryRow $"""{{"id":"Unknown{itemId}","PartitionKey":"{key.PartitionKey}"}}"""
+                    |]
+                | _ -> [| valid; missingPartitionKey |]
+
+            let container = RecordingCosmosContainer(fun _ -> [ Ok rows ])
+            let store = CosmosExactRelationshipStore(container) :> IExactRelationshipStore
+
+            let! _ =
+                Assert.ThrowsAsync<InvalidOperationException>(
+                    Func<Task>(fun () -> store.EnumerateAsync(incomingRootPartition, readBound maximumCount, None, CancellationToken.None))
+                )
+
+            Assert.That(container.PagesRead, Is.EqualTo(1))
+        }
+
+    /// #1401: the Cosmos store's unreadable-row check leaves valid pages, empty pages, paging, and failed or canceled
+    /// reads as they were.
+    [<TestCase("valid-rows", ExpectedResult = "rows=2 exact=True token=none reads=1")>]
+    [<TestCase("valid-rows-past-the-read-bound", ExpectedResult = "rows=1 exact=True token=none reads=1")>]
+    [<TestCase("valid-page-with-more", ExpectedResult = "rows=1 exact=True token=more reads=1")>]
+    [<TestCase("empty-page-with-more", ExpectedResult = "rows=0 exact=True token=more reads=1")>]
+    [<TestCase("empty-last-page", ExpectedResult = "rows=0 exact=True token=none reads=1")>]
+    [<TestCase("empty-partition", ExpectedResult = "rows=0 exact=True token=none reads=0")>]
+    [<TestCase("read-canceled", ExpectedResult = "threw=OperationCanceledException reads=1")>]
+    [<TestCase("read-failed", ExpectedResult = "threw=TimeoutException reads=1")>]
+    member _.CosmosStoreKeepsValidAndEmptyPagesAndReadFailures(case: string) =
+        task {
+            let secondReferenceId = Guid.Parse("88888888-7290-4000-8000-888888888888")
+
+            let validRow holder =
+                let key = cosmosRowKey holder
+                cosmosQueryRow $"""{{"id":"{key.ItemId}","PartitionKey":"{key.PartitionKey}"}}"""
+
+            let edge holder =
+                ExactRelationship.ReferenceRoot { RepositoryId = repositoryId; RootDirectoryVersionId = currentDirectoryVersionId; ReferenceId = holder }
+
+            let both =
+                [|
+                    validRow referenceId
+                    validRow secondReferenceId
+                |]
+
+            let pages, maximumCount, expected =
+                match case with
+                | "valid-rows" ->
+                    [ Ok both ],
+                    5,
+                    [|
+                        edge referenceId
+                        edge secondReferenceId
+                    |]
+                | "valid-rows-past-the-read-bound" -> [ Ok both ], 1, [| edge referenceId |]
+                | "valid-page-with-more" -> [ Ok [| both[0] |]; Ok [| both[1] |] ], 1, [| edge referenceId |]
+                | "empty-page-with-more" -> [ Ok Array.empty; Ok both ], 1, Array.empty
+                | "empty-last-page" -> [ Ok Array.empty ], 1, Array.empty
+                | "empty-partition" -> [], 1, Array.empty
+                | "read-canceled" ->
+                    [
+                        Error(OperationCanceledException() :> exn)
+                    ],
+                    1,
+                    Array.empty
+                | _ -> [ Error(TimeoutException() :> exn) ], 1, Array.empty
+
+            let container = RecordingCosmosContainer(fun _ -> pages)
+            let store = CosmosExactRelationshipStore(container) :> IExactRelationshipStore
+
+            try
+                let! page = store.EnumerateAsync(incomingRootPartition, readBound maximumCount, None, CancellationToken.None)
+
+                let token =
+                    page.ContinuationToken
+                    |> Option.defaultValue "none"
+
+                return $"rows={page.Relationships.Length} exact={page.Relationships = expected} token={token} reads={container.PagesRead}"
+            with
+            | ex -> return $"threw={ex.GetType().Name} reads={container.PagesRead}"
         }
 
     /// #1158: an unreachable DirectoryVersion is condemned before anything is released, and each child edge is removed
