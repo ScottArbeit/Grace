@@ -640,15 +640,21 @@ module Reference =
 
                         return Ok()
                     | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState when
-                        referenceDto.DeletedAt.IsNone
-                        && reminder.ReminderId
-                           <> automaticPhysicalDeletionReminderId physicalDeletionReminderState.RepositoryId (this.GetPrimaryKey())
+                        reminder.ReminderId
+                        <> automaticPhysicalDeletionReminderId physicalDeletionReminderState.RepositoryId (this.GetPrimaryKey())
+                        && not (
+                            PhysicalDeletionGuard.isCurrentDeletion
+                                PhysicalDeletionGuard.referenceDeletionEvent
+                                state.State
+                                physicalDeletionReminderState.CorrelationId
+                        )
                         ->
                         // Only a logical delete schedules a deletion reminder under another id, and it does so before it
-                        // writes the delete. Arriving at a Reference that isn't logically deleted, this reminder outlived a
-                        // delete that never committed, or one that was undone, so the Reference is retained.
+                        // writes the delete. Unless that delete is the Reference's current one, this reminder outlived a
+                        // delete that never committed, one that was undone, or one a later delete replaced (#1405), so
+                        // the Reference is retained; a later delete's own reminder deletes it when its retention ends.
                         log.LogInformation(
-                            "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Kept a reference whose logical delete isn't stored; RepositoryId: {RepositoryId}; ReferenceId: {ReferenceId}.",
+                            "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Kept a reference whose logical delete isn't current; RepositoryId: {RepositoryId}; ReferenceId: {ReferenceId}.",
                             getCurrentInstantExtended (),
                             getMachineName,
                             physicalDeletionReminderState.CorrelationId,

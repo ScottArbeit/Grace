@@ -3871,6 +3871,25 @@ module Services =
 
         queryReferenceDtos queryDefinition "getReferencesByDirectoryVersionId" correlationId
 
+    /// Gets the stored events of every Reference on a branch, deleted or not, so a caller can tell which delete deleted
+    /// each one (#1405).
+    let getReferenceHistories (repositoryId: RepositoryId) (branchId: BranchId) (correlationId: CorrelationId) =
+        let queryDefinition =
+            QueryDefinition(
+                """
+                SELECT c.State
+                FROM c
+                WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
+                    AND c.PartitionKey2 = @grainType
+                    AND c.PartitionKey = @partitionKey
+                """
+            )
+                .WithParameter("@branchId", branchId)
+                .WithParameter("@grainType", StateName.Reference)
+                .WithParameter("@partitionKey", repositoryId)
+
+        queryReferences returnTask queryDefinition "getReferenceHistories" correlationId
+
     /// Resolves persisted branch identities through BranchActor.Get so every public query uses the normalized projection contract.
     let private getPublicBranchDtos (repositoryId: RepositoryId) (branchIds: IEnumerable<BranchId>) correlationId =
         task {

@@ -820,6 +820,28 @@ module Branch =
 
                 task {
                     match reminder.ReminderType, reminder.State with
+                    | ReminderTypes.PhysicalDeletion, ReminderState.BranchPhysicalDeletion physicalDeletionReminderState when
+                        not
+                            (
+                                PhysicalDeletionGuard.isCurrentDeletion
+                                    PhysicalDeletionGuard.branchDeletionEvent
+                                    state.State
+                                    physicalDeletionReminderState.CorrelationId
+                            )
+                        ->
+                        // The delete that stored this reminder failed to store its event, or an undelete or a later
+                        // delete followed it (#1405). Answer Ok so the reminder is cleared, and keep the branch; a later
+                        // delete's own reminder erases it when that delete's retention ends.
+                        log.LogInformation(
+                            "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Kept a branch whose logical delete isn't current; RepositoryId: {repositoryId}; BranchId: {branchId}.",
+                            getCurrentInstantExtended (),
+                            getMachineName,
+                            physicalDeletionReminderState.CorrelationId,
+                            physicalDeletionReminderState.RepositoryId,
+                            physicalDeletionReminderState.BranchId
+                        )
+
+                        return Ok()
                     | ReminderTypes.PhysicalDeletion, ReminderState.BranchPhysicalDeletion physicalDeletionReminderState ->
                         this.correlationId <- physicalDeletionReminderState.CorrelationId
 
@@ -1557,102 +1579,51 @@ module Branch =
                                                             return repositoryDto.LogicalDeleteDays
                                                         }
 
-                                                // Delete the references for this branch. A Reference already logically
-                                                // deleted, such as by an earlier attempt of this request, is left alone,
-                                                // as the repository cascade leaves an already deleted branch.
-                                                let! references = getReferences branchDto.RepositoryId branchDto.BranchId Int32.MaxValue metadata.CorrelationId
+                                                // The References react to the stored and published LogicalDeleted event
+                                                // (#1405): the subscriber deletes them. The event names this branch and
+                                                // carries the retention each Reference delete uses, so a redelivery after
+                                                // this branch is erased still deletes them with the same retention.
+                                                metadata.Properties[ nameof BranchId ] <- $"{branchDto.BranchId}"
+                                                metadata.Properties[ nameof BranchName ] <- $"{branchDto.BranchName}"
 
-                                                let referencesToDelete =
-                                                    references
-                                                    |> Array.filter (fun reference -> reference.DeletedAt.IsNone)
+                                                metadata.Properties[ "RepositoryLogicalDeleteDays" ] <-
+                                                    logicalDeleteDays.ToString("R", CultureInfo.InvariantCulture)
 
-                                                let failedReferenceIds = System.Collections.Concurrent.ConcurrentBag<ReferenceId>()
+                                                // Stored before the event, so a reminder exists for every stored deletion.
+                                                // One whose event was never stored, or was undone, erases nothing.
+                                                let (physicalDeletionReminderState: PhysicalDeletionReminderState) =
+                                                    {
+                                                        RepositoryId = branchDto.RepositoryId
+                                                        BranchId = branchDto.BranchId
+                                                        BranchName = branchDto.BranchName
+                                                        ParentBranchId = branchDto.ParentBranchId
+                                                        DeleteReason = deleteReason
+                                                        CorrelationId = metadata.CorrelationId
+                                                    }
 
                                                 do!
-                                                    Parallel.ForEachAsync(
-                                                        referencesToDelete,
-                                                        Constants.ParallelOptions,
-                                                        (fun reference ct ->
-                                                            ValueTask(
-                                                                task {
-                                                                    let referenceActorProxy =
-                                                                        Reference.CreateActorProxy
-                                                                            reference.ReferenceId
-                                                                            branchDto.RepositoryId
-                                                                            metadata.CorrelationId
+                                                    (this :> IGraceReminderWithGuidKey)
+                                                        .ScheduleReminderAsync
+                                                        ReminderTypes.PhysicalDeletion
+                                                        (Duration.FromDays(float logicalDeleteDays))
+                                                        (ReminderState.BranchPhysicalDeletion physicalDeletionReminderState)
+                                                        metadata.CorrelationId
 
-                                                                    let metadata = EventMetadata.New metadata.CorrelationId GraceSystemUser
-                                                                    metadata.Properties[ nameof (RepositoryId) ] <- $"{branchDto.RepositoryId}"
+                                                // Add child branch results to metadata for output
+                                                if childBranchResults.Count > 0 then
+                                                    metadata.Properties[ "ChildBranchResults" ] <-
+                                                        childBranchResults.ToArray()
+                                                        |> String.concat Environment.NewLine
 
-                                                                    metadata.Properties[ "RepositoryLogicalDeleteDays" ] <-
-                                                                        logicalDeleteDays.ToString("R", CultureInfo.InvariantCulture)
-
-                                                                    match!
-                                                                        referenceActorProxy.Handle
-                                                                            (ReferenceCommand.DeleteLogical(
-                                                                                true,
-                                                                                $"Branch {branchDto.BranchName} is being deleted."
-                                                                            ))
-                                                                            metadata
-                                                                        with
-                                                                    | Ok _ -> ()
-                                                                    | Error error ->
-                                                                        log.LogError(
-                                                                            "{CurrentInstant}: Error deleting reference {ReferenceId}: {Error}",
-                                                                            getCurrentInstantExtended (),
-                                                                            reference.ReferenceId,
-                                                                            error
-                                                                        )
-
-                                                                        failedReferenceIds.Add reference.ReferenceId
-                                                                }
-                                                                :> Task
-                                                            ))
-                                                    )
-
-                                                // A Reference whose delete failed keeps its tree. Recording the branch as deleted
-                                                // would leave nothing to retry it, so the branch delete fails and can be retried.
-                                                if not failedReferenceIds.IsEmpty then
-                                                    return
-                                                        Error(
-                                                            (GraceError.Create
-                                                                (BranchError.getErrorMessage BranchError.FailedWhileApplyingEvent)
-                                                                metadata.CorrelationId)
-                                                                .enhance(nameof RepositoryId, branchDto.RepositoryId)
-                                                                .enhance(nameof BranchId, branchDto.BranchId)
-                                                                .enhance("FailedReferenceIds", String.Join(",", failedReferenceIds))
-                                                                .enhance ("IsRetryable", "true")
-                                                        )
-                                                else
-                                                    let (physicalDeletionReminderState: PhysicalDeletionReminderState) =
-                                                        {
-                                                            RepositoryId = branchDto.RepositoryId
-                                                            BranchId = branchDto.BranchId
-                                                            BranchName = branchDto.BranchName
-                                                            ParentBranchId = branchDto.ParentBranchId
-                                                            DeleteReason = deleteReason
-                                                            CorrelationId = metadata.CorrelationId
-                                                        }
-
-                                                    do!
-                                                        (this :> IGraceReminderWithGuidKey)
-                                                            .ScheduleReminderAsync
-                                                            ReminderTypes.PhysicalDeletion
-                                                            (Duration.FromDays(float logicalDeleteDays))
-                                                            (ReminderState.BranchPhysicalDeletion physicalDeletionReminderState)
-                                                            metadata.CorrelationId
-
-                                                    // Add child branch results to metadata for output
-                                                    if childBranchResults.Count > 0 then
-                                                        metadata.Properties[ "ChildBranchResults" ] <-
-                                                            childBranchResults.ToArray()
-                                                            |> String.concat Environment.NewLine
-
-                                                    return Ok(LogicalDeleted(force, deleteReason, reassignChildBranches, newParentBranchId))
+                                                return Ok(LogicalDeleted(force, deleteReason, reassignChildBranches, newParentBranchId))
                                     | DeletePhysical ->
                                         do! this.EraseBranch metadata.CorrelationId
                                         return Ok PhysicalDeleted
-                                    | Undelete -> return Ok Undeleted
+                                    | Undelete ->
+                                        // The subscriber restores the References this branch's undone delete deleted
+                                        // (#1405), so the event names this branch.
+                                        metadata.Properties[ nameof BranchId ] <- $"{branchDto.BranchId}"
+                                        return Ok Undeleted
                                 }
 
                             match event, referenceDisposition with
