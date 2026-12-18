@@ -1212,3 +1212,46 @@ type ManifestContributionRepairServerTests() =
             Assert.That(counter.Value, Is.Not.EqualTo counterBefore, "The RepositoryContentCounter was reconciled.")
             Assert.That(diagnosisCalls.Value, Is.EqualTo 4)
         }
+
+    /// #1220: the repair guard's Repository read is on the repair route only. The Grace.Server files that ask whether a
+    /// Repository is deleted are the ones that did before the guard, plus the repair module, so ordinary Save and read
+    /// paths make no added Repository read.
+    [<Test>]
+    member _.TheRepairGuardAddsNoRepositoryReadOutsideRepair() =
+        let serverDirectory = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server"))
+
+        /// The Grace.Server files whose source matches a pattern, relative to Grace.Server, sorted.
+        let filesMatching (pattern: string) =
+            Directory.GetFiles(serverDirectory, "*.fs", SearchOption.AllDirectories)
+            |> Array.filter (fun file -> RegularExpressions.Regex.IsMatch(File.ReadAllText file, pattern))
+            |> Array.map (fun file ->
+                Path
+                    .GetRelativePath(serverDirectory, file)
+                    .Replace('\\', '/'))
+            |> Array.sort
+
+        Assert.That(
+            filesMatching @"\brepositoryIsDeleted\b",
+            Is.EqualTo(
+                [|
+                    "ManifestContributionRepair.Server.fs"
+                    "Middleware/ValidateIds.Decisions.fs"
+                    "Middleware/ValidateIds.Middleware.fs"
+                    "Repository.Server.fs"
+                    "Validations.Server.fs"
+                |]
+                :> obj
+            ),
+            "Files that ask whether a Repository is deleted."
+        )
+
+        Assert.That(
+            filesMatching @"\brepairUnlessRepositoryDeletedWith\b",
+            Is.EqualTo(
+                [|
+                    "ManifestContributionRepair.Server.fs"
+                |]
+                :> obj
+            ),
+            "The repair guard runs only on the repair route."
+        )

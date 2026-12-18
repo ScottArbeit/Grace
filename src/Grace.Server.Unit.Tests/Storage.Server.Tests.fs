@@ -760,3 +760,71 @@ type StorageContentBlockSdkContract() =
             Is.False,
             "Fresh finalization must reject claimed ranges that run past the manifest block length."
         )
+
+    /// Verifies that upload Session Backed Sas Uses Recorded Session Pool Route.
+    [<Test>]
+    member _.UploadSessionBackedSasUsesRecordedSessionPoolRoute() =
+        let storageServerPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server", "Storage.Server.fs"))
+        let storageServerSource = File.ReadAllText(storageServerPath)
+        let compactedSource = String.Join(" ", storageServerSource.Split([| '\r'; '\n'; '\t'; ' ' |], StringSplitOptions.RemoveEmptyEntries))
+
+        Assert.That(compactedSource, Does.Contain("resolveUploadSessionStoragePoolRoute session.RepositoryId session.StoragePoolId"))
+
+        Assert.That(
+            compactedSource,
+            Does.Contain("resolveUploadSessionStoragePoolRoute requestContext.SessionForScope.RepositoryId requestContext.SessionForScope.StoragePoolId")
+        )
+
+        Assert.That(storageServerSource, Does.Contain("StoragePoolId = storagePoolId"))
+        Assert.That(storageServerSource, Does.Contain("parameters.StoragePoolId"))
+        Assert.That(storageServerSource, Does.Contain("validateManifestForContentBlockDownload scopedLookup repositoryId parameters"))
+        Assert.That(storageServerSource, Does.Contain("DedupeIndexActor.discover correlationId storagePoolId keyChunkAddresses"))
+
+    /// Verifies that discover Content Blocks Validates Repository Before Resolving Shared Dedupe Pool.
+    [<Test>]
+    member _.DiscoverContentBlocksValidatesRepositoryBeforeResolvingSharedDedupePool() =
+        let storageServerPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server", "Storage.Server.fs"))
+        let storageServerSource = File.ReadAllText(storageServerPath)
+        let handlerStart = storageServerSource.IndexOf("let DiscoverContentBlocks: HttpHandler =", StringComparison.Ordinal)
+        let handlerEnd = storageServerSource.IndexOf("let StartManifestUploadSession: HttpHandler =", handlerStart, StringComparison.Ordinal)
+
+        Assert.That(handlerStart, Is.GreaterThanOrEqualTo(0))
+        Assert.That(handlerEnd, Is.GreaterThan(handlerStart))
+
+        let handlerSource = storageServerSource.Substring(handlerStart, handlerEnd - handlerStart)
+
+        let repositoryValidation =
+            handlerSource.IndexOf("validateRepositoryExistsForStorageRequest repositoryId repositoryDto correlationId", StringComparison.Ordinal)
+
+        let poolResolution = handlerSource.IndexOf("resolveRepositoryDedupeStoragePoolId repositoryDto correlationId", StringComparison.Ordinal)
+        let dedupeLookup = handlerSource.IndexOf("DedupeIndexActor.discover correlationId storagePoolId keyChunkAddresses", StringComparison.Ordinal)
+
+        Assert.That(repositoryValidation, Is.GreaterThanOrEqualTo(0))
+        Assert.That(poolResolution, Is.GreaterThan(repositoryValidation))
+        Assert.That(dedupeLookup, Is.GreaterThan(poolResolution))
+
+    /// Verifies that upload Session Staging Cleanup Uses Recorded Session Pool Route.
+    [<Test>]
+    member _.UploadSessionStagingCleanupUsesRecordedSessionPoolRoute() =
+        let servicesPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Actors", "Services.Actor.fs"))
+        let servicesSource = File.ReadAllText(servicesPath)
+        let cleanupStart = servicesSource.IndexOf("let deleteUploadSessionStagingPayloads", StringComparison.Ordinal)
+        let cleanupEnd = servicesSource.IndexOf("let getAzureBlobClientForFileVersion", cleanupStart, StringComparison.Ordinal)
+
+        Assert.That(cleanupStart, Is.GreaterThanOrEqualTo(0))
+        Assert.That(cleanupEnd, Is.GreaterThan(cleanupStart))
+
+        let cleanupSource = servicesSource.Substring(cleanupStart, cleanupEnd - cleanupStart)
+        let compactedSource = String.Join(" ", cleanupSource.Split([| '\r'; '\n'; '\t'; ' ' |], StringSplitOptions.RemoveEmptyEntries))
+
+        Assert.That(
+            compactedSource,
+            Does.Contain("resolveUploadSessionStoragePoolRoute session.RepositoryId session.StoragePoolId"),
+            "Cleanup must resolve the route from the session's recorded StoragePoolId, not current repository state."
+        )
+
+        Assert.That(
+            compactedSource,
+            Does.Not.Contain("StoragePoolRouting.resolveRepositoryRoute repositoryDto correlationId"),
+            "Cleanup must not reload the repository and follow mutable route state after SAS issuance."
+        )

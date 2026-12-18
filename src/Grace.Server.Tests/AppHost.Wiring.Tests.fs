@@ -7,10 +7,13 @@ open System
 open System.Collections.Generic
 open System.IO
 
-/// Covers the AppHost's Library container contracts and its DebugAzure setting and bootstrap resolution.
+/// Covers how the Aspire AppHost wires Grace Server and its local and Azure resources.
 [<TestFixture>]
 [<NonParallelizable>]
 type AppHostWiringTests() =
+
+    /// Reads the AppHost source so focused wiring assertions stay on the Aspire-facing test surface.
+    let appHostSource () = File.ReadAllText(Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Aspire.AppHost", "Program.Aspire.AppHost.cs")))
 
     /// Reads the integration-host source so readiness wiring remains pinned to the AppHost container contract.
     let aspireTestHostSource () = File.ReadAllText(Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "AspireTestHost.fs")))
@@ -66,6 +69,21 @@ type AppHostWiringTests() =
                 Assert.That(readinessSource, Does.Contain("Program.LibraryContainers"))
                 Assert.That(readinessSource, Does.Contain("CreateContainerIfNotExistsAsync(properties)"))
                 Assert.That(readinessSource, Does.Contain("actualPaths <> partitionKeyPaths")))
+        )
+
+    /// Verifies DebugAzure forwards every explicit secure Redis setting without logging credential values.
+    [<Test>]
+    member _.DebugAzureForwardsTlsRedisSettingsWithoutSecretDiagnostics() =
+        let appHostSource = appHostSource ()
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(appHostSource, Does.Contain(".WithEnvironment(EnvironmentVariables.RedisTls, redisTls)"))
+                Assert.That(appHostSource, Does.Contain(".WithEnvironment(EnvironmentVariables.RedisUsername, redisUsername)"))
+                Assert.That(appHostSource, Does.Contain(".WithEnvironment(EnvironmentVariables.RedisPassword, redisPassword)"))
+                Assert.That(appHostSource, Does.Contain(".WithEnvironment(EnvironmentVariables.RedisCaCertificate, redisCaCertificate)"))
+                Assert.That(appHostSource, Does.Not.Contain("Console.WriteLine(redisPassword"))
+                Assert.That(appHostSource, Does.Not.Contain("Console.WriteLine(redisCaCertificate")))
         )
 
     /// Verifies a fresh exact process setting wins over stale configuration inherited from an earlier lab run.
@@ -127,3 +145,12 @@ type AppHostWiringTests() =
                 let directStart = Program.ResolveAuthorizationBootstrapSettings(configuration, true)
                 Assert.That(directStart.Users, Is.EqualTo("configured-user"))
                 Assert.That(directStart.Groups, Is.EqualTo("configured-group")))
+
+    /// Verifies DebugAzure forwards the Operations SQL setting without logging its value.
+    [<Test>]
+    member _.DebugAzureForwardsOperationsSql() =
+        let source = appHostSource ()
+        Assert.That(source, Does.Not.Contain("Initial Catalog=GraceOperations;"))
+        Assert.That(source, Does.Contain(".WithEnvironment(OperationsSqlConnectionStringSettingName, operationsSqlConnectionString)"))
+        Assert.That(source, Does.Not.Contain("Console.WriteLine(operationsSqlConnectionString"))
+        Assert.That(source, Does.Not.Contain("LogInformation(operationsSqlConnectionString"))
