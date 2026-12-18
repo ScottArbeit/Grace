@@ -591,7 +591,10 @@ module Branch =
 
         returnValue
 
-    /// Implements the Orleans grain for branch actor.
+    /// Implements the Orleans grain for branch actor. Orleans admits only MarkForRecompute while another request on this
+    /// activation is suspended (see MayInterleaveWhileBusy), so a PromotionSet that marks this Branch from inside its
+    /// Apply turn never waits on a Branch request that is waiting on that PromotionSet (Issue #1342).
+    [<Orleans.Concurrency.MayInterleave("MayInterleaveWhileBusy")>]
     type BranchActor([<PersistentState(StateName.Branch, Constants.GraceActorStorage)>] state: IPersistentState<List<BranchEvent>>) =
         inherit Grain()
 
@@ -602,6 +605,11 @@ module Branch =
         let mutable branchDto: BranchDto = BranchDto.Default
 
         let mutable currentCommand = String.Empty
+
+        /// Set by MarkForRecompute, which may run while another request is suspended. Only Get consumes it, so a mark
+        /// never changes the DTO, command or correlation of a request in flight, and survives any rebuild that started
+        /// before it.
+        let mutable recomputeRequested = false
 
         /// Finds the newest promotion that can truthfully advance the public Branch projection.
         let getLatestProjectablePromotion (branchDto: BranchDto) correlationId =
@@ -660,6 +668,12 @@ module Branch =
                             let referenceActorProxy = Reference.CreateActorProxy referenceId branchDto.RepositoryId correlationId
                             referenceActorProxy.Get correlationId)
             }
+
+        /// Orleans' interleaving predicate: admits IBranchActor.MarkForRecompute while another request is suspended, and
+        /// nothing else.
+        static member MayInterleaveWhileBusy(request: Orleans.Serialization.Invocation.IInvokable) =
+            request.GetInterfaceType() = typeof<IBranchActor>
+            && request.GetMethod().Name = nameof Unchecked.defaultof<IBranchActor>.MarkForRecompute
 
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
@@ -1680,6 +1694,12 @@ module Branch =
                 task {
                     this.correlationId <- correlationId
 
+                    // Consume a pending mark before the first await, so a mark that arrives during this rebuild stays
+                    // pending for the next Get, and a failed rebuild leaves the DTO marked.
+                    if recomputeRequested then
+                        recomputeRequested <- false
+                        branchDto <- { branchDto with ShouldRecomputeLatestReferences = true }
+
                     if branchDto.ShouldRecomputeLatestReferences then
                         let! branchDtoWithLatestReferences = updateLatestReferences branchDto correlationId
                         branchDto <- branchDtoWithLatestReferences
@@ -1713,8 +1733,8 @@ module Branch =
                 this.correlationId <- correlationId
                 branchDto.LatestPromotion |> returnTask
 
-            /// Marks branch-derived state so background workers know it must be recomputed.
-            member this.MarkForRecompute(correlationId: CorrelationId) : Task =
-                this.correlationId <- correlationId
-                branchDto <- { branchDto with ShouldRecomputeLatestReferences = true }
+            /// Records that the next Get must rebuild the latest-Reference projection. It may run while another request
+            /// is suspended, so it sets only recomputeRequested and leaves the DTO and correlation to that request.
+            member this.MarkForRecompute(_correlationId: CorrelationId) : Task =
+                recomputeRequested <- true
                 Task.CompletedTask
