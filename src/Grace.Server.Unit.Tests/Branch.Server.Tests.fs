@@ -4935,9 +4935,40 @@ module BranchDeleteCascadeStorage =
         ActorTestHarness.fromCosmosGrainDocument<List<'E>> (unbox<string> document.Document.Value)
         |> Seq.toList
 
-/// Drives the real Branch grain's logical delete through its child-branch and Reference cascades. Branches and
-/// References are real grains over stored documents. The Branch grain lists its children and References through a
-/// recording Cosmos container that reads those same documents, so a delete that committed shows in the next listing.
+    /// One step of a Branch delete cascade, run against real grains over stored documents.
+    type CascadeStep =
+        /// Sends a command to the Branch grain's Handle, as the Branch routes do, with the given CorrelationId.
+        | Command of BranchId * BranchCommand * CorrelationId
+        /// Hands the Branch's last stored LogicalDeleted event to the subscriber, as Service Bus delivers what it published.
+        | Deliver of BranchId
+        /// Hands the Branch's last stored Undeleted event to the subscriber, as Service Bus delivers what it published.
+        | DeliverUndeleted of BranchId
+        /// Hands the given Branch event to the subscriber, as Service Bus would deliver it.
+        | DeliverEvent of BranchEvent
+        /// Delivers a physical-deletion reminder to the Branch it names, as the reminder service does.
+        | RemindBranch of BranchId * Grace.Types.Reminder.ReminderDto
+        /// Delivers a physical-deletion reminder to the given Reference, as the reminder service does.
+        | RemindReference of ReferenceId * Grace.Types.Reminder.ReminderDto
+
+    /// What a cascade run answered and cost.
+    type CascadeRun =
+        {
+            /// Each step's answer, in order. A delivery that throws answers Error, so Service Bus would redeliver it.
+            Answers: Result<string, string> array
+            /// The reminders the grains stored.
+            Reminders: Grace.Types.Reminder.ReminderDto array
+            /// The Cosmos queries the grains and the subscriber ran.
+            Queries: int
+            /// The Repository reads the grains and the subscriber made.
+            RepositoryReads: int
+            /// The Branch activations a delivery made: the subscriber reads the Branch's history before and after.
+            BranchActivationsWhileDelivering: int
+        }
+
+/// Drives the real Branch grain's logical delete through its child-branch cascade, and the subscriber's Reference
+/// cascade that its LogicalDeleted event starts (#1405). Branches and References are real grains over stored documents.
+/// The Branch grain and the subscriber list children and References through a recording Cosmos container that reads
+/// those same documents, so a delete that committed shows in the next listing.
 [<NonParallelizable>]
 type BranchDeleteReferenceCascadeTests() =
     let repositoryId = Guid.Parse("11111111-1158-4000-8000-0000000000c1")
@@ -5037,12 +5068,13 @@ type BranchDeleteReferenceCascadeTests() =
 
         System.Text.Json.JsonSerializer.Deserialize<Grace.Actors.Services.ReferenceEventValue>(json, JsonSerializerOptions)
 
-    /// Answers the queries a Branch grain sends, from the stored documents. A Reference query returns the queried
-    /// branch's References of the queried types, newest first. The child-branch query returns the children that aren't
-    /// logically deleted. Every other query returns nothing.
+    /// Answers the queries a Branch grain or the subscriber sends, from the stored documents. A Reference query returns
+    /// the queried branch's References of the queried types, newest first, each as `listed` gives its row. The
+    /// child-branch query returns the children that aren't logically deleted. Every other query returns nothing.
     let answer
         (branches: (BranchId * StoredGrainDocument<List<BranchEvent>>) list)
         (references: (ReferenceDto * StoredGrainDocument<List<ReferenceEvent>>) list)
+        (listed: ReferenceDto -> StoredGrainDocument<List<ReferenceEvent>> -> obj)
         (queryDefinition: Microsoft.Azure.Cosmos.QueryDefinition)
         _
         =
@@ -5071,7 +5103,7 @@ type BranchDeleteReferenceCascadeTests() =
                         || referenceTypes
                            |> List.contains (Grace.Shared.Utilities.getDiscriminatedUnionCaseName referenceDto.ReferenceType)))
                 |> List.sortByDescending (fun (referenceDto, _) -> referenceDto.CreatedAt)
-                |> List.map (fun (_, document) -> box (referenceRow document))
+                |> List.map (fun (referenceDto, document) -> listed referenceDto document)
                 |> List.toArray
             ]
         | Some grainType when grainType = Grace.Actors.Constants.StateName.Branch ->
@@ -5094,19 +5126,24 @@ type BranchDeleteReferenceCascadeTests() =
             ]
         | _ -> [ Array.empty<obj> ]
 
-    /// Runs the given branch deletes, in order, against the real grains over the stored documents. Each delete runs on a
-    /// fresh activation of its branch, and each grain a delete calls is a fresh activation over its own document.
-    /// Returns each delete's answer and the reminders scheduled.
-    let runDeletes
+
+    /// Runs the given steps, in order, against the real grains over the stored documents. Each step starts fresh
+    /// activations, as a message after a restart would. A Reference listed in `listedAs` is listed with that row instead
+    /// of what its document holds now, as a listing that hasn't caught up with a committed write would show it.
+    let runSteps
         (days: string)
         (branches: (BranchId * StoredGrainDocument<List<BranchEvent>>) list)
         (references: (ReferenceDto * StoredGrainDocument<List<ReferenceEvent>>) list)
-        (deletes: (BranchId * BranchCommand * CorrelationId) list)
+        (listedAs: (ReferenceId * obj) list)
+        (steps: BranchDeleteCascadeStorage.CascadeStep list)
         =
         task {
             let gate = obj ()
             let reminders = List<Grace.Types.Reminder.ReminderDto>()
             let factory = ref Unchecked.defaultof<Orleans.IGrainFactory>
+            let repositoryReads = ref 0
+            let delivering = ref false
+            let branchActivationsWhileDelivering = ref 0
 
             let exactRelationships =
                 ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore> (fun methodInfo _ ->
@@ -5123,7 +5160,9 @@ type BranchDeleteReferenceCascadeTests() =
             let repositoryGrain =
                 ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryActor> (fun methodInfo _ ->
                     match methodInfo.Name with
-                    | "Get" -> box (Task.FromResult { RepositoryDto.Default with RepositoryId = repositoryId; LogicalDeleteDays = 1.0f })
+                    | "Get" ->
+                        lock gate (fun () -> repositoryReads.Value <- repositoryReads.Value + 1)
+                        box (Task.FromResult { RepositoryDto.Default with RepositoryId = repositoryId; LogicalDeleteDays = 1.0f })
                     | name -> failwith $"Unexpected Repository call {name}.")
 
             let reminderTurns = SimulatedGrainTurns("reminder", TimeSpan.FromSeconds 30.0)
@@ -5131,6 +5170,9 @@ type BranchDeleteReferenceCascadeTests() =
 
             /// Activates the real Branch grain over its stored document.
             let activateBranch (branchId: BranchId) =
+                if delivering.Value then
+                    lock gate (fun () -> branchActivationsWhileDelivering.Value <- branchActivationsWhileDelivering.Value + 1)
+
                 let _, document =
                     branches
                     |> List.find (fun (id, _) -> id = branchId)
@@ -5184,10 +5226,50 @@ type BranchDeleteReferenceCascadeTests() =
                     else
                         failwith $"Unexpected grain {grainInterface.Name}.")
 
-            let container = Grace.Server.Unit.Tests.RecordingReferenceContainer(answer branches references)
+            /// Lists a Reference with the row the test gave it, or with what its document holds now.
+            let listed (referenceDto: ReferenceDto) document =
+                match listedAs
+                      |> List.tryFind (fun (referenceId, _) -> referenceId = referenceDto.ReferenceId)
+                    with
+                | Some (_, row) -> row
+                | None -> box (referenceRow document)
+
+            let container = Grace.Server.Unit.Tests.RecordingReferenceContainer(answer branches references listed)
             let previousProvider = Grace.Actors.Context.actorStateStorageProvider
             let previousContainer = Grace.Actors.Context.cosmosContainer
-            let answers = List<GraceResult<string>>()
+            let answers = List<Result<string, string>>()
+
+            /// Hands one Branch event to the subscriber as Service Bus carries it: serialized, then read back.
+            let deliver (branchEvent: BranchEvent) =
+                task {
+                    let payload =
+                        System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(Grace.Types.Events.GraceEvent.BranchEvent branchEvent, JsonSerializerOptions)
+
+                    match System.Text.Json.JsonSerializer.Deserialize<Grace.Types.Events.GraceEvent>(ReadOnlySpan<byte>(payload), JsonSerializerOptions) with
+                    | Grace.Types.Events.GraceEvent.BranchEvent delivered ->
+                        delivering.Value <- true
+
+                        try
+                            try
+                                do! Grace.Server.Notification.Subscriber.reconcileReferencesOfBranch delivered
+                                return Ok "Ok"
+                            with
+                            | ex -> return Error ex.Message
+                        finally
+                            delivering.Value <- false
+                    | other -> return Error $"The payload read back as {other}."
+                }
+
+            /// Delivers a reminder to a grain, as the reminder service does: an error or a throw keeps the reminder.
+            let remind (grain: Grace.Actors.Interfaces.IGraceReminderWithGuidKey) reminder =
+                task {
+                    try
+                        match! grain.ReceiveReminderAsync reminder with
+                        | Ok () -> return Ok "Ok"
+                        | Error graceError -> return Error $"{graceError}"
+                    with
+                    | ex -> return Error ex.Message
+                }
 
             try
                 Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
@@ -5196,25 +5278,79 @@ type BranchDeleteReferenceCascadeTests() =
                 do!
                     ActorTestHarness.withActorContext factory.Value (fun () ->
                         task {
-                            for branchId, command, correlationId in deletes do
-                                let grain = activateBranch branchId
-                                let metadata = EventMetadata.New correlationId "user:test"
-                                metadata.Properties[ "RepositoryLogicalDeleteDays" ] <- days
+                            for step in steps do
+                                match step with
+                                | BranchDeleteCascadeStorage.Command (branchId, command, correlationId) ->
+                                    let grain = activateBranch branchId
+                                    let metadata = EventMetadata.New correlationId "user:test"
+                                    metadata.Properties[ "RepositoryLogicalDeleteDays" ] <- days
 
-                                let! answered =
-                                    (grain :> Grace.Actors.Interfaces.IBranchActor)
-                                        .Handle
-                                        command
-                                        metadata
+                                    let! answered =
+                                        (grain :> Grace.Actors.Interfaces.IBranchActor)
+                                            .Handle
+                                            command
+                                            metadata
 
-                                answers.Add answered
+                                    answers.Add(
+                                        match answered with
+                                        | Ok _ -> Ok "Ok"
+                                        | Error graceError -> Error $"{graceError}"
+                                    )
+                                | BranchDeleteCascadeStorage.Deliver branchId ->
+                                    let _, document =
+                                        branches
+                                        |> List.find (fun (id, _) -> id = branchId)
+
+                                    let deletion =
+                                        BranchDeleteCascadeStorage.storedEvents document
+                                        |> List.findBack (fun branchEvent ->
+                                            match branchEvent.Event with
+                                            | BranchEventType.LogicalDeleted _ -> true
+                                            | _ -> false)
+
+                                    let! answered = deliver deletion
+                                    answers.Add answered
+                                | BranchDeleteCascadeStorage.DeliverUndeleted branchId ->
+                                    let _, document =
+                                        branches
+                                        |> List.find (fun (id, _) -> id = branchId)
+
+                                    let undelete =
+                                        BranchDeleteCascadeStorage.storedEvents document
+                                        |> List.findBack (fun branchEvent ->
+                                            match branchEvent.Event with
+                                            | BranchEventType.Undeleted -> true
+                                            | _ -> false)
+
+                                    let! answered = deliver undelete
+                                    answers.Add answered
+                                | BranchDeleteCascadeStorage.DeliverEvent branchEvent ->
+                                    let! answered = deliver branchEvent
+                                    answers.Add answered
+                                | BranchDeleteCascadeStorage.RemindBranch (branchId, reminder) ->
+                                    let grain = activateBranch branchId
+                                    let! answered = remind (grain :> Grace.Actors.Interfaces.IGraceReminderWithGuidKey) reminder
+                                    answers.Add answered
+                                | BranchDeleteCascadeStorage.RemindReference (referenceId, reminder) ->
+                                    let grain = activateReference referenceId
+                                    let! answered = remind (grain :> Grace.Actors.Interfaces.IGraceReminderWithGuidKey) reminder
+                                    answers.Add answered
                         }
                         :> Task)
             finally
                 Grace.Actors.Context.setActorStateStorageProvider previousProvider
                 Grace.Actors.Context.setCosmosContainer previousContainer
 
-            return answers.ToArray(), lock gate (fun () -> reminders.ToArray())
+            let run: BranchDeleteCascadeStorage.CascadeRun =
+                {
+                    Answers = answers.ToArray()
+                    Reminders = lock gate (fun () -> reminders.ToArray())
+                    Queries = container.Received.Length
+                    RepositoryReads = repositoryReads.Value
+                    BranchActivationsWhileDelivering = branchActivationsWhileDelivering.Value
+                }
+
+            return run
         }
 
     /// The branches whose physical deletion the given reminders schedule.
@@ -5225,6 +5361,9 @@ type BranchDeleteReferenceCascadeTests() =
             | Grace.Types.Reminder.ReminderState.BranchPhysicalDeletion deletion -> Some deletion.BranchId
             | _ -> None)
 
+    /// What a step that succeeded answers.
+    let answeredOk: Result<string, string> = Ok "Ok"
+
     /// How many logical deletes a stored Reference document holds.
     let referenceDeletes (document: StoredGrainDocument<List<ReferenceEvent>>) =
         BranchDeleteCascadeStorage.storedEvents document
@@ -5234,23 +5373,108 @@ type BranchDeleteReferenceCascadeTests() =
             | _ -> false)
         |> List.length
 
-    /// A delete's answer, readable in a failure message.
-    let describe (answered: GraceResult<string>) =
-        match answered with
-        | Ok _ -> "Ok"
-        | Error graceError -> $"{graceError}"
-
-    /// Makes the next write of a stored document fail before it reaches storage.
-    let failNextWrite (document: StoredGrainDocument<'T>) =
-        let failing = ref true
+    /// Makes the next `count` writes of a stored document fail before they reach storage.
+    let failWrites (count: int) (document: StoredGrainDocument<'T>) =
+        let remaining = ref count
 
         document.BeforeCommit <-
             fun _ ->
-                if failing.Value then
-                    failing.Value <- false
+                if remaining.Value > 0 then
+                    remaining.Value <- remaining.Value - 1
                     raise (IOException "The storage write failed.")
 
-    /// The Reference must serve the configured period, even when two decimal places would make it zero.
+    /// The reminders the given reminders store for References' physical deletion.
+    let referenceDeletionsScheduled (reminders: Grace.Types.Reminder.ReminderDto array) =
+        reminders
+        |> Array.filter (fun reminder ->
+            match reminder.State with
+            | Grace.Types.Reminder.ReminderState.ReferencePhysicalDeletion _ -> true
+            | _ -> false)
+
+    /// The CorrelationIds of the logical deletes a stored Reference document holds.
+    let referenceDeleteCorrelations (document: StoredGrainDocument<List<ReferenceEvent>>) =
+        BranchDeleteCascadeStorage.storedEvents document
+        |> List.choose (fun referenceEvent ->
+            match referenceEvent.Event with
+            | ReferenceEventType.LogicalDeleted _ -> Some referenceEvent.Metadata.CorrelationId
+            | _ -> None)
+
+    /// The feature branch's stored document, holding only its Created event.
+    let featureBranchDocument () =
+        BranchDeleteCascadeStorage.storedDocument<BranchEvent>
+            [
+                branchCreated featureBranchId "feature" mainBranchId
+            ]
+
+    /// The branch's last stored LogicalDeleted event.
+    let lastDeletion (document: StoredGrainDocument<List<BranchEvent>>) =
+        BranchDeleteCascadeStorage.storedEvents document
+        |> List.findBack (fun branchEvent ->
+            match branchEvent.Event with
+            | BranchEventType.LogicalDeleted _ -> true
+            | _ -> false)
+
+    /// Writes one measurement line for the PR's I/O table.
+    let report (label: string) (run: BranchDeleteCascadeStorage.CascadeRun) (referenceWrites: int) =
+        let answered =
+            run.Answers
+            |> Array.map (fun answer -> if Result.isOk answer then "Ok" else "Error")
+
+        TestContext.Out.WriteLine(
+            $"MEASURE {label}: queries={run.Queries} repositoryReads={run.RepositoryReads} referenceWrites={referenceWrites} "
+            + $"remindersStored={run.Reminders.Length} branchActivationsWhileDelivering={run.BranchActivationsWhileDelivering} "
+            + $"answers={String.Join('|', answered)}"
+        )
+
+    /// The physical-deletion reminder a Branch delete with the given CorrelationId stored.
+    let branchReminder (reminders: Grace.Types.Reminder.ReminderDto array) (correlationId: CorrelationId) =
+        reminders
+        |> Array.find (fun reminder ->
+            match reminder.State with
+            | Grace.Types.Reminder.ReminderState.BranchPhysicalDeletion deletion -> deletion.CorrelationId = correlationId
+            | _ -> false)
+
+    /// The physical-deletion reminder a Reference delete with the given CorrelationId stored for the given Reference.
+    let referenceReminder (reminders: Grace.Types.Reminder.ReminderDto array) (referenceDto: ReferenceDto) (correlationId: CorrelationId) =
+        reminders
+        |> Array.find (fun reminder ->
+            match reminder.State with
+            | Grace.Types.Reminder.ReminderState.ReferencePhysicalDeletion deletion ->
+                deletion.CorrelationId = correlationId
+                && deletion.DirectoryVersionId = referenceDto.DirectoryId
+            | _ -> false)
+
+    /// A Reference event with the given CorrelationId.
+    let referenceEvent (correlationId: CorrelationId) (eventType: ReferenceEventType) : ReferenceEvent =
+        { Event = eventType; Metadata = EventMetadata.New correlationId "user:test" }
+
+    /// The stored Reference document for a Save, holding its Created event followed by the given events.
+    let referenceDocumentWith (referenceDto: ReferenceDto) (events: ReferenceEvent list) =
+        BranchDeleteCascadeStorage.storedDocument<ReferenceEvent> (
+            (RecordedReferenceStorage.storedRow referenceDto)
+                .State[0]
+            :: events
+        )
+
+    /// The delete-related events a stored Reference document holds, as (event, CorrelationId), in order.
+    let referenceDeletionHistory (document: StoredGrainDocument<List<ReferenceEvent>>) =
+        BranchDeleteCascadeStorage.storedEvents document
+        |> List.choose (fun referenceEvent ->
+            match referenceEvent.Event with
+            | ReferenceEventType.LogicalDeleted _ -> Some("deleted", referenceEvent.Metadata.CorrelationId)
+            | ReferenceEventType.Undeleted -> Some("undeleted", referenceEvent.Metadata.CorrelationId)
+            | _ -> None)
+
+    /// The feature branch's Undeleted event as its undelete records it.
+    let undeletedEvent (correlationId: CorrelationId) : BranchEvent =
+        let metadata = EventMetadata.New correlationId "user:test"
+        metadata.Properties[ "RepositoryId" ] <- $"{repositoryId}"
+        metadata.Properties[ "BranchId" ] <- $"{featureBranchId}"
+        { Event = BranchEventType.Undeleted; Metadata = metadata }
+
+    /// #1405 order: the Branch delete stores the Branch as logically deleted and answers Ok while every Reference is still
+    /// live. Delivering its event deletes each Reference once, with the delete's CorrelationId and the configured
+    /// retention, even when two decimal places would make that retention zero.
     [<TestCase("0.0049", 0.0049f);
       TestCase("1.234", 1.234f);
       TestCase("1E-05", 0.00001f);
@@ -5258,122 +5482,399 @@ type BranchDeleteReferenceCascadeTests() =
       TestCase("0", 0.0f);
       Category(ActorTestHarness.InProcessGrains);
       Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.BranchDeleteSchedulesReferenceAfterConfiguredRetention(days: string, expectedDays: single) =
+    member _.ABranchDeleteIsStoredBeforeItsEventDeletesTheReferences(days: string, expectedDays: single) =
         task {
-            let reference = save featureBranchId 1L
+            let first = save featureBranchId 1L
+            let second = save featureBranchId 2L
+            let firstDocument = referenceDocument first
+            let secondDocument = referenceDocument second
+            let branch = featureBranchDocument ()
+            let delete = BranchCommand.DeleteLogical(false, "test delete", false, None)
 
-            let branch =
-                BranchDeleteCascadeStorage.storedDocument<BranchEvent>
-                    [
-                        branchCreated featureBranchId "feature" mainBranchId
-                    ]
+            let references =
+                [
+                    first, firstDocument
+                    second, secondDocument
+                ]
 
-            let delete = BranchCommand.DeleteLogical(false, "test retention", false, None)
-            let started = Grace.Shared.Utilities.getCurrentInstant ()
-
-            let! answers, reminders =
-                runDeletes
+            let! deleted =
+                runSteps
                     days
                     [ featureBranchId, branch ]
+                    references
+                    []
                     [
-                        reference, referenceDocument reference
+                        BranchDeleteCascadeStorage.Command(featureBranchId, delete, "branch-delete-order")
                     ]
+
+            report $"delete days={days}" deleted (firstDocument.Writes + secondDocument.Writes)
+
+            // What the caller sees when the delete answers: the Branch is deleted, and its References are still live.
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(deleted.Answers, Is.EqualTo([| answeredOk |]))
+                    Assert.That(branch.Writes, Is.EqualTo(1))
+                    Assert.That(isLogicallyDeleted (BranchDeleteCascadeStorage.storedEvents branch), Is.True)
+
+                    Assert.That(
+                        referenceDeletes firstDocument
+                        + referenceDeletes secondDocument,
+                        Is.Zero,
+                        "No Reference is deleted before the event."
+                    )
+
+                    Assert.That(branchDeletionsScheduled deleted.Reminders, Is.EqualTo([| featureBranchId |]))
+                    Assert.That(referenceDeletionsScheduled deleted.Reminders, Is.Empty))
+            )
+
+            let started = Grace.Shared.Utilities.getCurrentInstant ()
+
+            let! delivered =
+                runSteps
+                    days
+                    [ featureBranchId, branch ]
+                    references
+                    []
                     [
-                        featureBranchId, delete, "branch-retention"
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
                     ]
 
-            Assert.That(Result.isOk answers[0], Is.True, describe answers[0])
-
-            let scheduled =
-                reminders
-                |> Array.filter (fun reminder ->
-                    match reminder.State with
-                    | Grace.Types.Reminder.ReminderState.ReferencePhysicalDeletion _ -> true
-                    | _ -> false)
-                |> Array.exactlyOne
-
-            // The actor reads the clock for the due time just before stamping CreatedAt.
+            report $"delivery days={days}" delivered (firstDocument.Writes + secondDocument.Writes)
             let delay = Duration.FromDays(float expectedDays)
-            Assert.That(scheduled.ReminderTime, Is.InRange(started.Plus(delay), scheduled.CreatedAt.Plus(delay)))
+            let scheduled = referenceDeletionsScheduled delivered.Reminders
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(delivered.Answers, Is.EqualTo([| answeredOk |]))
+                    Assert.That(referenceDeleteCorrelations firstDocument, Is.EqualTo([ "branch-delete-order" ]))
+                    Assert.That(referenceDeleteCorrelations secondDocument, Is.EqualTo([ "branch-delete-order" ]))
+                    Assert.That(scheduled, Has.Length.EqualTo(2))
+
+                    for reminder in scheduled do
+                        Assert.That(reminder.ReminderTime, Is.InRange(started.Plus(delay), reminder.CreatedAt.Plus(delay))))
+            )
         }
 
-    /// A branch delete fails while one of its Reference deletes fails, and records nothing. The caller retries the same
-    /// request, with the same CorrelationId, as the SDK does. The Reference deleted by the first attempt is already
-    /// deleted, so the retry leaves it alone, deletes the other, and completes the branch delete.
+    /// #1405 resume: a Reference delete's write fails, and so does the Reference's own rewrite when the subscriber asks
+    /// whether it is deleted, so the delivery fails and Service Bus redelivers it. The Branch delete already answered Ok
+    /// and nobody retries it. The redelivery deletes only the Reference that failed, and the one deleted the first time
+    /// gets no second delete and no second reminder.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.ARetriedBranchDeleteCompletesAfterAReferenceDeleteFailed() =
+    member _.ARedeliveryFinishesTheReferencesAFailedDeliveryLeft() =
         task {
             let failing = save featureBranchId 1L
             let deleting = save featureBranchId 2L
             let failingDocument = referenceDocument failing
             let deletingDocument = referenceDocument deleting
-            failNextWrite failingDocument
-
-            let featureDocument =
-                BranchDeleteCascadeStorage.storedDocument<BranchEvent>
-                    [
-                        branchCreated featureBranchId "feature" mainBranchId
-                    ]
-
+            failWrites 2 failingDocument
+            let branch = featureBranchDocument ()
             let delete = BranchCommand.DeleteLogical(false, "test delete", false, None)
 
-            let! answers, reminders =
-                runDeletes
+            let references =
+                [
+                    failing, failingDocument
+                    deleting, deletingDocument
+                ]
+
+            let! deleted =
+                runSteps
                     "1.00"
-                    [ featureBranchId, featureDocument ]
+                    [ featureBranchId, branch ]
+                    references
+                    []
                     [
-                        failing, failingDocument
-                        deleting, deletingDocument
-                    ]
-                    [
-                        featureBranchId, delete, "branch-delete-cascade"
-                        featureBranchId, delete, "branch-delete-cascade"
+                        BranchDeleteCascadeStorage.Command(featureBranchId, delete, "branch-delete-retry")
                     ]
 
-            let failed, retried = answers[0], answers[1]
+            let! failed =
+                runSteps
+                    "1.00"
+                    [ featureBranchId, branch ]
+                    references
+                    []
+                    [
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
+                    ]
+
+            let writesAfterFailure = failingDocument.Writes + deletingDocument.Writes
+
+            let! redelivered =
+                runSteps
+                    "1.00"
+                    [ featureBranchId, branch ]
+                    references
+                    []
+                    [
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
+                    ]
+
+            report "failed delivery" failed writesAfterFailure
+
+            report
+                "redelivery"
+                redelivered
+                (failingDocument.Writes + deletingDocument.Writes
+                 - writesAfterFailure)
 
             Assert.Multiple(
                 Action (fun () ->
-                    match failed with
-                    | Error graceError ->
-                        Assert.That(graceError.Properties.ContainsKey("IsRetryable"), Is.True, $"{graceError}")
-                        Assert.That($"{graceError}", Does.Contain($"{failing.ReferenceId}"))
-                        Assert.That($"{graceError}", Does.Not.Contain($"{deleting.ReferenceId}"))
-                    | Ok _ -> Assert.Fail("The first branch delete succeeded while a Reference delete failed.")
-
-                    Assert.That(retried |> Result.isOk, Is.True, $"The retry answered {describe retried}.")
-                    Assert.That(featureDocument.Writes, Is.EqualTo(1), "Only the retry records the branch's logical delete.")
-                    Assert.That(isLogicallyDeleted (BranchDeleteCascadeStorage.storedEvents featureDocument), Is.True)
-                    Assert.That(referenceDeletes failingDocument, Is.EqualTo(1), "The retry deletes the Reference that failed.")
-                    Assert.That(referenceDeletes deletingDocument, Is.EqualTo(1), "The retry leaves the deleted Reference alone.")
+                    Assert.That(deleted.Answers, Is.EqualTo([| answeredOk |]), "The Branch delete answers before any Reference is deleted.")
+                    Assert.That(Result.isError failed.Answers[0], Is.True, "A delivery that left a Reference live fails, so it is redelivered.")
+                    Assert.That(redelivered.Answers, Is.EqualTo([| answeredOk |]))
+                    Assert.That(branch.Writes, Is.EqualTo(1))
+                    Assert.That(referenceDeletes failingDocument, Is.EqualTo(1))
+                    Assert.That(referenceDeletes deletingDocument, Is.EqualTo(1))
 
                     Assert.That(
-                        branchDeletionsScheduled reminders,
-                        Is.EqualTo([| featureBranchId |]),
-                        "Only the retry schedules the branch's physical deletion."
-                    ))
+                        referenceDeletionsScheduled failed.Reminders,
+                        Has.Length.EqualTo(2),
+                        "Each Reference delete stores its reminder before its write."
+                    )
+
+                    Assert.That(referenceDeletionsScheduled redelivered.Reminders, Has.Length.EqualTo(1), "Only the Reference that failed is deleted again."))
             )
         }
 
-    /// A forced delete of a parent fails while a child's delete fails, and the parent records nothing and keeps its own
-    /// References. Retrying the same request deletes the child, whose first Reference is already deleted, and then the
-    /// parent.
+    /// #1405: a Reference delete's write fails once. When the subscriber asks whether it is deleted, the Reference's own
+    /// recovery rewrites the event it meant to store, so the delivery completes with each Reference deleted once.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.AForcedParentDeleteFailsWhileAChildDeleteFailsAndARetryCompletesBoth() =
+    member _.AReferenceWriteThatItsRecoveryCompletesFinishesTheDelivery() =
+        task {
+            let failing = save featureBranchId 1L
+            let failingDocument = referenceDocument failing
+            failWrites 1 failingDocument
+            let branch = featureBranchDocument ()
+
+            let! run =
+                runSteps
+                    "1.00"
+                    [ featureBranchId, branch ]
+                    [ failing, failingDocument ]
+                    []
+                    [
+                        BranchDeleteCascadeStorage.Command(
+                            featureBranchId,
+                            BranchCommand.DeleteLogical(false, "test delete", false, None),
+                            "branch-delete-heal"
+                        )
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
+                    ]
+
+            Assert.That(run.Answers, Is.EqualTo([| answeredOk; answeredOk |]))
+            Assert.That(referenceDeleteCorrelations failingDocument, Is.EqualTo([ "branch-delete-heal" ]))
+            Assert.That(referenceDeletionsScheduled run.Reminders, Has.Length.EqualTo(1))
+        }
+
+    /// #1405 duplicates: Service Bus delivers the event again after every Reference delete committed, once with a listing
+    /// that has caught up and once with a listing that still shows the References live. Neither writes, schedules, nor
+    /// fails.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ADuplicateDeliveryChangesNothing() =
+        task {
+            let first = save featureBranchId 1L
+            let second = save featureBranchId 2L
+            let firstDocument = referenceDocument first
+            let secondDocument = referenceDocument second
+
+            let staleRows =
+                [
+                    first.ReferenceId, box (referenceRow firstDocument)
+                    second.ReferenceId, box (referenceRow secondDocument)
+                ]
+
+            let branch = featureBranchDocument ()
+
+            let references =
+                [
+                    first, firstDocument
+                    second, secondDocument
+                ]
+
+            let delete = BranchCommand.DeleteLogical(false, "test delete", false, None)
+
+            let! _ =
+                runSteps
+                    "1.00"
+                    [ featureBranchId, branch ]
+                    references
+                    []
+                    [
+                        BranchDeleteCascadeStorage.Command(featureBranchId, delete, "branch-delete-duplicate")
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
+                    ]
+
+            let writesBefore = firstDocument.Writes + secondDocument.Writes
+
+            let! caughtUp =
+                runSteps
+                    "1.00"
+                    [ featureBranchId, branch ]
+                    references
+                    []
+                    [
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
+                    ]
+
+            let! stale =
+                runSteps
+                    "1.00"
+                    [ featureBranchId, branch ]
+                    references
+                    staleRows
+                    [
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
+                    ]
+
+            report "duplicate delivery, listing caught up" caughtUp 0
+            report "duplicate delivery, stale listing" stale 0
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(caughtUp.Answers, Is.EqualTo([| answeredOk |]))
+                    Assert.That(stale.Answers, Is.EqualTo([| answeredOk |]))
+                    Assert.That(firstDocument.Writes + secondDocument.Writes, Is.EqualTo(writesBefore))
+                    Assert.That(caughtUp.Reminders, Is.Empty)
+                    Assert.That(stale.Reminders, Is.Empty)
+                    Assert.That(referenceDeleteCorrelations firstDocument, Is.EqualTo([ "branch-delete-duplicate" ]))
+                    Assert.That(referenceDeleteCorrelations secondDocument, Is.EqualTo([ "branch-delete-duplicate" ])))
+            )
+        }
+
+    /// #1405: an event that doesn't name its Branch can't say which References to delete. Its delivery fails, so Service
+    /// Bus dead-letters it after its retries, and no Reference is deleted.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AnEventWithoutItsBranchFailsAndDeletesNothing() =
+        task {
+            let reference = save featureBranchId 1L
+            let document = referenceDocument reference
+            let metadata = EventMetadata.New "branch-delete-unnamed" "user:test"
+            metadata.Properties[ "RepositoryId" ] <- $"{repositoryId}"
+
+            let unnamed: BranchEvent = { Event = BranchEventType.LogicalDeleted(false, "test delete", false, None); Metadata = metadata }
+
+            let! run =
+                runSteps
+                    "1.00"
+                    [
+                        featureBranchId, featureBranchDocument ()
+                    ]
+                    [ reference, document ]
+                    []
+                    [
+                        BranchDeleteCascadeStorage.DeliverEvent unnamed
+                    ]
+
+            Assert.That(Result.isError run.Answers[0], Is.True)
+            Assert.That(referenceDeletes document, Is.Zero)
+        }
+
+    /// #1405: a Branch delete whose LogicalDeleted write fails has already stored its physical-deletion reminder. The
+    /// reminder answers Ok, so it is cleared, and erases nothing; the Branch and its References stay live.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.APhysicalDeletionReminderFromAFailedDeleteErasesNothing() =
+        task {
+            let reference = save featureBranchId 1L
+            let document = referenceDocument reference
+            let branch = featureBranchDocument ()
+            failWrites 1 branch
+            let delete = BranchCommand.DeleteLogical(false, "test delete", false, None)
+
+            let! run =
+                runSteps
+                    "0"
+                    [ featureBranchId, branch ]
+                    [ reference, document ]
+                    []
+                    [
+                        BranchDeleteCascadeStorage.Command(featureBranchId, delete, "branch-delete-unwritten")
+                    ]
+
+            let! reminded =
+                runSteps
+                    "0"
+                    [ featureBranchId, branch ]
+                    [ reference, document ]
+                    []
+                    [
+                        BranchDeleteCascadeStorage.RemindBranch(featureBranchId, branchReminder run.Reminders "branch-delete-unwritten")
+                    ]
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(Result.isError run.Answers[0], Is.True, "The delete's write failed.")
+                    Assert.That(branchDeletionsScheduled run.Reminders, Is.EqualTo([| featureBranchId |]), "The reminder was stored before the write.")
+                    Assert.That(reminded.Answers, Is.EqualTo([| answeredOk |]), "The reminder is answered, so it is cleared.")
+                    Assert.That(branch.ClearAttempts, Is.Zero, "The Branch isn't erased.")
+                    Assert.That(isLogicallyDeleted (BranchDeleteCascadeStorage.storedEvents branch), Is.False)
+                    Assert.That(referenceDeletes document, Is.Zero))
+            )
+        }
+
+    /// #1405: with no recovery period, the Branch can be erased before its event is delivered. The subscriber finds no
+    /// history and still deletes the References with what the event carries. An Undeleted event delivered that late
+    /// restores nothing.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ReferencesAreDeletedAfterTheirBranchWasErased() =
+        task {
+            let reference = save featureBranchId 1L
+            let document = referenceDocument reference
+            let branch = featureBranchDocument ()
+            let delete = BranchCommand.DeleteLogical(false, "test delete", false, None)
+
+            let! _ =
+                runSteps
+                    "0"
+                    [ featureBranchId, branch ]
+                    [ reference, document ]
+                    []
+                    [
+                        BranchDeleteCascadeStorage.Command(featureBranchId, delete, "branch-delete-erased")
+                    ]
+
+            let deletion = lastDeletion branch
+
+            // The physical-deletion reminder erased the Branch's record.
+            branch.Document <- None
+
+            let! run =
+                runSteps
+                    "0"
+                    [ featureBranchId, branch ]
+                    [ reference, document ]
+                    []
+                    [
+                        BranchDeleteCascadeStorage.DeliverEvent deletion
+                    ]
+
+            let writes = document.Writes
+
+            let! late =
+                runSteps
+                    "0"
+                    [ featureBranchId, branch ]
+                    [ reference, document ]
+                    []
+                    [
+                        BranchDeleteCascadeStorage.DeliverEvent(undeletedEvent "branch-undelete-erased")
+                    ]
+
+            Assert.That(run.Answers, Is.EqualTo([| answeredOk |]))
+            Assert.That(referenceDeleteCorrelations document, Is.EqualTo([ "branch-delete-erased" ]))
+            Assert.That(late.Answers, Is.EqualTo([| answeredOk |]))
+            Assert.That(document.Writes, Is.EqualTo(writes), "An Undeleted event for an erased Branch restores nothing.")
+        }
+
+    /// #1405 forced children: a forced parent delete fails while a child's LogicalDeleted write fails, and the parent
+    /// records nothing. Retrying the same request deletes the child and then the parent. Neither delete touches a
+    /// Reference; each Branch's own event deletes only that Branch's References.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AForcedParentDeleteFailsWhileAChildDeleteFailsAndEachEventDeletesItsOwnReferences() =
         task {
             let parentSave = save featureBranchId 1L
-            let childDeleted = save childBranchId 2L
-            let childFailing = save childBranchId 3L
+            let childSave = save childBranchId 2L
             let parentSaveDocument = referenceDocument parentSave
-            let childDeletedDocument = referenceDocument childDeleted
-            let childFailingDocument = referenceDocument childFailing
-            failNextWrite childFailingDocument
-
-            let featureDocument =
-                BranchDeleteCascadeStorage.storedDocument<BranchEvent>
-                    [
-                        branchCreated featureBranchId "feature" mainBranchId
-                    ]
+            let childSaveDocument = referenceDocument childSave
+            let featureDocument = featureBranchDocument ()
 
             let childDocument =
                 BranchDeleteCascadeStorage.storedDocument<BranchEvent>
@@ -5381,46 +5882,588 @@ type BranchDeleteReferenceCascadeTests() =
                         branchCreated childBranchId "child" featureBranchId
                     ]
 
+            failWrites 1 childDocument
             let delete = BranchCommand.DeleteLogical(true, "test delete", false, None)
 
-            let! answers, reminders =
-                runDeletes
-                    "1.00"
-                    [
-                        featureBranchId, featureDocument
-                        childBranchId, childDocument
-                    ]
-                    [
-                        parentSave, parentSaveDocument
-                        childDeleted, childDeletedDocument
-                        childFailing, childFailingDocument
-                    ]
-                    [
-                        featureBranchId, delete, "forced-parent-delete"
-                        featureBranchId, delete, "forced-parent-delete"
-                    ]
+            let branches =
+                [
+                    featureBranchId, featureDocument
+                    childBranchId, childDocument
+                ]
 
-            let failed, retried = answers[0], answers[1]
+            let references =
+                [
+                    parentSave, parentSaveDocument
+                    childSave, childSaveDocument
+                ]
+
+            let! deletes =
+                runSteps
+                    "1.00"
+                    branches
+                    references
+                    []
+                    [
+                        BranchDeleteCascadeStorage.Command(featureBranchId, delete, "forced-parent-delete")
+                        BranchDeleteCascadeStorage.Command(featureBranchId, delete, "forced-parent-delete")
+                    ]
 
             Assert.Multiple(
                 Action (fun () ->
-                    match failed with
-                    | Error graceError ->
-                        Assert.That(graceError.Properties.ContainsKey("IsRetryable"), Is.True, $"{graceError}")
-                        Assert.That($"{graceError}", Does.Contain($"{childBranchId}"))
+                    match deletes.Answers[0] with
+                    | Error message -> Assert.That(message, Does.Contain($"{childBranchId}"))
                     | Ok _ -> Assert.Fail("The forced parent delete succeeded while its child's delete failed.")
 
-                    Assert.That(retried |> Result.isOk, Is.True, $"The retry answered {describe retried}.")
+                    Assert.That(deletes.Answers[1], Is.EqualTo(answeredOk))
                     Assert.That(featureDocument.Writes, Is.EqualTo(1), "Only the retry records the parent's logical delete.")
                     Assert.That(childDocument.Writes, Is.EqualTo(1), "Only the retry records the child's logical delete.")
-                    Assert.That(referenceDeletes parentSaveDocument, Is.EqualTo(1), "The parent's Reference is deleted once, by the retry.")
-                    Assert.That(referenceDeletes childDeletedDocument, Is.EqualTo(1))
-                    Assert.That(referenceDeletes childFailingDocument, Is.EqualTo(1))
 
                     Assert.That(
-                        branchDeletionsScheduled reminders,
-                        Is.EquivalentTo([| childBranchId; featureBranchId |]),
-                        "Only the retry schedules the branches' physical deletion."
+                        referenceDeletes parentSaveDocument
+                        + referenceDeletes childSaveDocument,
+                        Is.Zero
+                    )
+
+                    Assert.That(
+                        branchDeletionsScheduled deletes.Reminders
+                        |> Array.distinct,
+                        Is.EquivalentTo([| childBranchId; featureBranchId |])
                     ))
+            )
+
+            let! child =
+                runSteps
+                    "1.00"
+                    branches
+                    references
+                    []
+                    [
+                        BranchDeleteCascadeStorage.Deliver childBranchId
+                    ]
+
+            Assert.That(child.Answers, Is.EqualTo([| answeredOk |]))
+            Assert.That(referenceDeletes childSaveDocument, Is.EqualTo(1))
+            Assert.That(referenceDeletes parentSaveDocument, Is.Zero, "The child's event deletes only the child's References.")
+
+            let! parent =
+                runSteps
+                    "1.00"
+                    branches
+                    references
+                    []
+                    [
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
+                    ]
+
+            Assert.That(parent.Answers, Is.EqualTo([| answeredOk |]))
+            Assert.That(referenceDeletes parentSaveDocument, Is.EqualTo(1))
+            Assert.That(referenceDeletes childSaveDocument, Is.EqualTo(1))
+        }
+
+    /// #1405 undelete: a Branch undelete restores the References its delete's event deleted, with the undelete's
+    /// CorrelationId. A Reference deleted on its own, before the Branch delete or after its cascade, stays deleted.
+    /// Delivering either event again changes nothing.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AnUndeleteRestoresOnlyTheReferencesItsBranchDeleteDeleted() =
+        task {
+            let cascaded = save featureBranchId 1L
+            let deletedBefore = save featureBranchId 2L
+            let deletedAfter = save featureBranchId 3L
+            let cascadedDocument = referenceDocument cascaded
+
+            let deletedBeforeDocument =
+                referenceDocumentWith
+                    deletedBefore
+                    [
+                        referenceEvent "reference-delete-before" (ReferenceEventType.LogicalDeleted(false, "own"))
+                    ]
+
+            let deletedAfterDocument =
+                referenceDocumentWith
+                    deletedAfter
+                    [
+                        referenceEvent "branch-delete-restore" (ReferenceEventType.LogicalDeleted(true, "cascade"))
+                        referenceEvent "reference-delete-after" (ReferenceEventType.LogicalDeleted(false, "own"))
+                    ]
+
+            let branch = featureBranchDocument ()
+
+            let references =
+                [
+                    cascaded, cascadedDocument
+                    deletedBefore, deletedBeforeDocument
+                    deletedAfter, deletedAfterDocument
+                ]
+
+            let! _ =
+                runSteps
+                    "1.00"
+                    [ featureBranchId, branch ]
+                    references
+                    []
+                    [
+                        BranchDeleteCascadeStorage.Command(
+                            featureBranchId,
+                            BranchCommand.DeleteLogical(false, "test delete", false, None),
+                            "branch-delete-restore"
+                        )
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
+                        BranchDeleteCascadeStorage.Command(featureBranchId, BranchCommand.Undelete, "branch-undelete-restore")
+                    ]
+
+            let writesBefore =
+                cascadedDocument.Writes
+                + deletedBeforeDocument.Writes
+                + deletedAfterDocument.Writes
+
+            let! restored =
+                runSteps
+                    "1.00"
+                    [ featureBranchId, branch ]
+                    references
+                    []
+                    [
+                        BranchDeleteCascadeStorage.DeliverUndeleted featureBranchId
+                    ]
+
+            let restoreWrites =
+                cascadedDocument.Writes
+                + deletedBeforeDocument.Writes
+                + deletedAfterDocument.Writes
+                - writesBefore
+
+            let! duplicates =
+                runSteps
+                    "1.00"
+                    [ featureBranchId, branch ]
+                    references
+                    []
+                    [
+                        BranchDeleteCascadeStorage.DeliverUndeleted featureBranchId
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
+                    ]
+
+            report "undelete delivery" restored restoreWrites
+
+            report
+                "duplicate undelete and delete deliveries"
+                duplicates
+                (cascadedDocument.Writes
+                 + deletedBeforeDocument.Writes
+                 + deletedAfterDocument.Writes
+                 - writesBefore
+                 - restoreWrites)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(restored.Answers, Is.EqualTo([| answeredOk |]))
+                    Assert.That(duplicates.Answers, Is.EqualTo([| answeredOk; answeredOk |]))
+                    Assert.That(isLogicallyDeleted (BranchDeleteCascadeStorage.storedEvents branch), Is.False)
+
+                    Assert.That(
+                        referenceDeletionHistory cascadedDocument,
+                        Is.EqualTo(
+                            [
+                                "deleted", "branch-delete-restore"
+                                "undeleted", "branch-undelete-restore"
+                            ]
+                        )
+                    )
+
+                    Assert.That(deletedBeforeDocument.Writes, Is.Zero, "A Reference deleted before the Branch delete stays deleted.")
+                    Assert.That(deletedAfterDocument.Writes, Is.Zero, "A Reference deleted again on its own stays deleted.")
+                    Assert.That(restoreWrites, Is.EqualTo(1))
+                    Assert.That(duplicates.Reminders, Is.Empty))
+            )
+        }
+
+    /// #1405 undelete: Service Bus delivers the Branch delete's event only after the undelete, or delivers the undelete's
+    /// event first. Neither deletes a Reference, and the delete's own physical-deletion reminder erases nothing.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ADeleteDeliveredAfterItsUndeleteDeletesNothing() =
+        task {
+            let reference = save featureBranchId 1L
+            let document = referenceDocument reference
+            let branch = featureBranchDocument ()
+
+            let! commands =
+                runSteps
+                    "0"
+                    [ featureBranchId, branch ]
+                    [ reference, document ]
+                    []
+                    [
+                        BranchDeleteCascadeStorage.Command(
+                            featureBranchId,
+                            BranchCommand.DeleteLogical(false, "test delete", false, None),
+                            "branch-delete-late"
+                        )
+                        BranchDeleteCascadeStorage.Command(featureBranchId, BranchCommand.Undelete, "branch-undelete-early")
+                    ]
+
+            let! run =
+                runSteps
+                    "0"
+                    [ featureBranchId, branch ]
+                    [ reference, document ]
+                    []
+                    [
+                        BranchDeleteCascadeStorage.DeliverUndeleted featureBranchId
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
+                        BranchDeleteCascadeStorage.RemindBranch(featureBranchId, branchReminder commands.Reminders "branch-delete-late")
+                    ]
+
+            report "delete delivered after its undelete" run document.Writes
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(commands.Answers, Is.EqualTo([| answeredOk; answeredOk |]))
+                    Assert.That(run.Answers, Is.EqualTo([| answeredOk; answeredOk; answeredOk |]))
+                    Assert.That(document.Writes, Is.Zero, "No Reference is deleted.")
+                    Assert.That(branch.ClearAttempts, Is.Zero, "The undone delete's reminder doesn't erase the Branch.")
+                    Assert.That(isLogicallyDeleted (BranchDeleteCascadeStorage.storedEvents branch), Is.False))
+            )
+        }
+
+    /// #1405 undelete, then delete again: the undelete's event is never delivered before the second delete's event. That
+    /// delivery stores the undelete on the References, then deletes them again with the second delete's CorrelationId
+    /// and retention. The undelete's late
+    /// event changes nothing, and the first delete's Branch and Reference reminders erase nothing; the second delete's
+    /// reminders go on to erase.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ASecondDeleteRestartsRetentionAndTheFirstDeletesRemindersEraseNothing() =
+        task {
+            let reference = save featureBranchId 1L
+            let document = referenceDocument reference
+            let branch = featureBranchDocument ()
+            let delete = BranchCommand.DeleteLogical(false, "test delete", false, None)
+
+            let! first =
+                runSteps
+                    "1.00"
+                    [ featureBranchId, branch ]
+                    [ reference, document ]
+                    []
+                    [
+                        BranchDeleteCascadeStorage.Command(featureBranchId, delete, "branch-delete-first")
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
+                        BranchDeleteCascadeStorage.Command(featureBranchId, BranchCommand.Undelete, "branch-undelete-lost")
+                        BranchDeleteCascadeStorage.Command(featureBranchId, delete, "branch-delete-second")
+                    ]
+
+            let started = Grace.Shared.Utilities.getCurrentInstant ()
+
+            let! second =
+                runSteps
+                    "1.00"
+                    [ featureBranchId, branch ]
+                    [ reference, document ]
+                    []
+                    [
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
+                    ]
+
+            let writesAfterSecond = document.Writes
+            let reminders = Array.append first.Reminders second.Reminders
+
+            let! late =
+                runSteps
+                    "1.00"
+                    [ featureBranchId, branch ]
+                    [ reference, document ]
+                    []
+                    [
+                        BranchDeleteCascadeStorage.DeliverUndeleted featureBranchId
+                        BranchDeleteCascadeStorage.RemindReference(reference.ReferenceId, referenceReminder reminders reference "branch-delete-first")
+                        BranchDeleteCascadeStorage.RemindBranch(featureBranchId, branchReminder reminders "branch-delete-first")
+                    ]
+
+            let lateWrites = document.Writes - writesAfterSecond
+            let lateClears = branch.ClearAttempts + document.ClearAttempts
+
+            let! current =
+                runSteps
+                    "1.00"
+                    [ featureBranchId, branch ]
+                    [ reference, document ]
+                    []
+                    [
+                        BranchDeleteCascadeStorage.RemindReference(reference.ReferenceId, referenceReminder reminders reference "branch-delete-second")
+                        BranchDeleteCascadeStorage.RemindBranch(featureBranchId, branchReminder reminders "branch-delete-second")
+                    ]
+
+            report "second delete delivery, undelete undelivered" second (writesAfterSecond - 1)
+            report "late undelete delivery and first delete's reminders" late lateWrites
+            let secondReminder = referenceReminder reminders reference "branch-delete-second"
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        first.Answers,
+                        Is.EqualTo(
+                            [|
+                                answeredOk
+                                answeredOk
+                                answeredOk
+                                answeredOk
+                            |]
+                        )
+                    )
+
+                    Assert.That(second.Answers, Is.EqualTo([| answeredOk |]))
+
+                    Assert.That(
+                        referenceDeletionHistory document,
+                        Is.EqualTo(
+                            [
+                                "deleted", "branch-delete-first"
+                                "undeleted", "branch-undelete-lost"
+                                "deleted", "branch-delete-second"
+                            ]
+                        )
+                    )
+
+                    Assert.That(
+                        secondReminder.ReminderTime,
+                        Is.InRange(started.Plus(Duration.FromDays 1.0), secondReminder.CreatedAt.Plus(Duration.FromDays 1.0)),
+                        "The second delete's retention starts at its own delivery."
+                    )
+
+                    Assert.That(late.Answers, Is.EqualTo([| answeredOk; answeredOk; answeredOk |]))
+                    Assert.That(lateWrites, Is.Zero, "The late undelete restores nothing while the second delete is current.")
+                    Assert.That(lateClears, Is.Zero, "The first delete's reminders erase nothing.")
+
+                    // The second delete's reminders aren't kept: each goes on to erase, and reaches an erase dependency
+                    // this harness doesn't provide.
+                    Assert.That(current.Answers[0], Is.EqualTo(Result<string, string>.Error "Unexpected exact relationship call EnsureAbsentAsync."))
+                    Assert.That(current.Answers[1], Is.EqualTo(Result<string, string>.Error "Unexpected grain IBranchNameActor.")))
+            )
+        }
+
+    /// #1405 race: an Undeleted delivery reads the Branch live and the Reference deleted by the undone delete, and plans
+    /// to restore it. Before its undelete reaches the Reference, the Branch is deleted again and that delete's delivery
+    /// deletes the Reference again. The stale undelete then arrives. The Reference must end deleted by the second
+    /// delete, after the stale delivery's failure and every redelivery.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AStaleRestoreArrivingAfterASecondDeleteLeavesTheReferenceDeleted() =
+        task {
+            let reference = save featureBranchId 1L
+            let document = referenceDocument reference
+            let branch = featureBranchDocument ()
+            let delete = BranchCommand.DeleteLogical(false, "test delete", false, None)
+
+            let! _ =
+                runSteps
+                    "1.00"
+                    [ featureBranchId, branch ]
+                    [ reference, document ]
+                    []
+                    [
+                        BranchDeleteCascadeStorage.Command(featureBranchId, delete, "branch-delete-before-race")
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
+                        BranchDeleteCascadeStorage.Command(featureBranchId, BranchCommand.Undelete, "branch-undelete-stale")
+                    ]
+
+            // What the Undeleted delivery reads before it pauses: the Branch live, the Reference deleted by the first delete.
+            let liveBranch = branch.Document
+            let staleRow = box (referenceRow document)
+
+            let! second =
+                runSteps
+                    "1.00"
+                    [ featureBranchId, branch ]
+                    [ reference, document ]
+                    []
+                    [
+                        BranchDeleteCascadeStorage.Command(featureBranchId, delete, "branch-delete-after-race")
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
+                    ]
+
+            let currentBranch = branch.Document
+
+            // The paused delivery resumes with what it read; the Branch's second delete is already stored by then.
+            branch.Document <- liveBranch
+            document.BeforeCommit <- fun _ -> branch.Document <- currentBranch
+
+            let! stale =
+                runSteps
+                    "1.00"
+                    [ featureBranchId, branch ]
+                    [ reference, document ]
+                    [ reference.ReferenceId, staleRow ]
+                    [
+                        BranchDeleteCascadeStorage.DeliverUndeleted featureBranchId
+                    ]
+
+            document.BeforeCommit <- ignore
+            branch.Document <- currentBranch
+
+            let! redelivered =
+                runSteps
+                    "1.00"
+                    [ featureBranchId, branch ]
+                    [ reference, document ]
+                    []
+                    [
+                        BranchDeleteCascadeStorage.DeliverUndeleted featureBranchId
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
+                    ]
+
+            report "second delete delivery that the stale restore races" second document.Writes
+            report "stale restore delivery" stale 0
+            report "redeliveries after the stale restore" redelivered 0
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(second.Answers, Is.EqualTo([| answeredOk; answeredOk |]))
+                    Assert.That(Result.isError stale.Answers[0], Is.True, "The stale delivery fails, so it is redelivered.")
+                    Assert.That(redelivered.Answers, Is.EqualTo([| answeredOk; answeredOk |]))
+                    Assert.That(isLogicallyDeleted (BranchDeleteCascadeStorage.storedEvents branch), Is.True)
+
+                    Assert.That(
+                        referenceDeletionHistory document,
+                        Is.EqualTo(
+                            [
+                                "deleted", "branch-delete-before-race"
+                                "undeleted", "branch-undelete-stale"
+                                "deleted", "branch-delete-after-race"
+                            ]
+                        ),
+                        "The Reference ends deleted by the second delete."
+                    ))
+            )
+        }
+
+    /// #1405 race: when the second delete's delivery can't store the undone delete's undelete on a Reference (its write
+    /// fails, and so does the Reference's own rewrite), the delivery fails before it deletes that Reference with the second
+    /// delete, and its redelivery stores the undelete and then the delete, in order.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ARedeleteWhoseUndeleteFailsWaitsForTheRedelivery() =
+        task {
+            let reference = save featureBranchId 1L
+            let document = referenceDocument reference
+            let branch = featureBranchDocument ()
+            let delete = BranchCommand.DeleteLogical(false, "test delete", false, None)
+
+            let! _ =
+                runSteps
+                    "1.00"
+                    [ featureBranchId, branch ]
+                    [ reference, document ]
+                    []
+                    [
+                        BranchDeleteCascadeStorage.Command(featureBranchId, delete, "branch-delete-undone")
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
+                        BranchDeleteCascadeStorage.Command(featureBranchId, BranchCommand.Undelete, "branch-undelete-unstored")
+                        BranchDeleteCascadeStorage.Command(featureBranchId, delete, "branch-delete-current")
+                    ]
+
+            // The undelete's write fails, and so does the Reference's own rewrite when the subscriber asks about it.
+            failWrites 2 document
+
+            let! run =
+                runSteps
+                    "1.00"
+                    [ featureBranchId, branch ]
+                    [ reference, document ]
+                    []
+                    [
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
+                    ]
+
+            Assert.That(Result.isError run.Answers[0], Is.True, "The delivery that couldn't store the undelete fails.")
+            Assert.That(run.Answers[1], Is.EqualTo(answeredOk))
+
+            Assert.That(
+                referenceDeletionHistory document,
+                Is.EqualTo(
+                    [
+                        "deleted", "branch-delete-undone"
+                        "undeleted", "branch-undelete-unstored"
+                        "deleted", "branch-delete-current"
+                    ]
+                )
+            )
+        }
+
+    /// #1405 undelete during a delivery: the Branch is undeleted while its delete's event is deleting the References. The
+    /// delivery sees the Branch changed and fails, and its redelivery restores every Reference the delete deleted.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AnUndeleteDuringADeliveryFailsItAndTheRedeliveryRestores() =
+        task {
+            let first = save featureBranchId 1L
+            let second = save featureBranchId 2L
+            let firstDocument = referenceDocument first
+            let secondDocument = referenceDocument second
+            let branch = featureBranchDocument ()
+
+            let references =
+                [
+                    first, firstDocument
+                    second, secondDocument
+                ]
+
+            let! _ =
+                runSteps
+                    "1.00"
+                    [ featureBranchId, branch ]
+                    references
+                    []
+                    [
+                        BranchDeleteCascadeStorage.Command(
+                            featureBranchId,
+                            BranchCommand.DeleteLogical(false, "test delete", false, None),
+                            "branch-delete-raced"
+                        )
+                    ]
+
+            // Another node stores the Branch's undelete while the delivery deletes the first Reference.
+            let undeleted = ref false
+
+            firstDocument.BeforeCommit <-
+                fun _ ->
+                    if not undeleted.Value then
+                        undeleted.Value <- true
+
+                        branch.Document <-
+                            Some(
+                                box (
+                                    ActorTestHarness.toCosmosGrainDocument (
+                                        List<BranchEvent>(
+                                            BranchDeleteCascadeStorage.storedEvents branch
+                                            @ [
+                                                undeletedEvent "branch-undelete-raced"
+                                            ]
+                                        )
+                                    )
+                                )
+                            )
+
+            let! run =
+                runSteps
+                    "1.00"
+                    [ featureBranchId, branch ]
+                    references
+                    []
+                    [
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
+                    ]
+
+            report "delivery raced by an undelete, then its redelivery" run (firstDocument.Writes + secondDocument.Writes)
+
+            let raced =
+                [
+                    "deleted", "branch-delete-raced"
+                    "undeleted", "branch-undelete-raced"
+                ]
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(Result.isError run.Answers[0], Is.True, "The delivery that raced the undelete fails, so it is redelivered.")
+                    Assert.That(run.Answers[1], Is.EqualTo(answeredOk))
+                    Assert.That(referenceDeletionHistory firstDocument, Is.EqualTo(raced))
+                    Assert.That(referenceDeletionHistory secondDocument, Is.EqualTo(raced)))
             )
         }

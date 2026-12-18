@@ -159,7 +159,8 @@ type ServicesReferenceOrderingTests() =
         // Whole-set reads return every match unordered, and their callers sort on the parsed creation time (#1197).
         let unorderedReaders =
             set [ "getReferencesCreatedAtOrAfter"
-                  "getReferencesByDirectoryVersionId" ]
+                  "getReferencesByDirectoryVersionId"
+                  "getReferenceHistories" ]
 
         // Boundary-second reads are unordered; they are checked against their top query separately.
         let queries =
