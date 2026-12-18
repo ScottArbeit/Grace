@@ -1132,14 +1132,20 @@ module DirectoryVersion =
                     | ReminderTypes.DeleteZipFile, ReminderState.DirectoryVersionDeleteZipFile reminderState ->
                         this.correlationId <- reminderState.CorrelationId
 
-                        let directoryVersion = directoryVersionDto.DirectoryVersion
+                        // Reclaim can clear the DTO before delivery. Use the same identities that routed the reminder.
+                        let repositoryId = reminder.RepositoryId
+                        let directoryVersionId = this.GetPrimaryKey()
 
-                        let repositoryActorProxy = Repository.CreateActorProxy directoryVersion.RepositoryId reminderState.CorrelationId
+                        let repositoryActorProxy = Repository.CreateActorProxy repositoryId reminderState.CorrelationId
 
                         let! repositoryDto = repositoryActorProxy.Get reminderState.CorrelationId
 
-                        // Delete zip file for this directory version.
-                        let blobName = getZipFileBlobName directoryVersion.DirectoryVersionId
+                        if repositoryId = Guid.Empty
+                           || directoryVersionId = Guid.Empty
+                           || repositoryDto.RepositoryId <> repositoryId then
+                            invalidOp "Cannot resolve the repository and directory version for ZIP cleanup."
+
+                        let blobName = getZipFileBlobName directoryVersionId
                         let! zipFileBlobClient = getAzureBlobClient repositoryDto blobName reminderState.CorrelationId
 
                         let! deleted = zipFileBlobClient.DeleteIfExistsAsync()
@@ -1150,8 +1156,8 @@ module DirectoryVersion =
                                 getCurrentInstantExtended (),
                                 getMachineName,
                                 reminderState.CorrelationId,
-                                directoryVersionDto.DirectoryVersion.RepositoryId,
-                                directoryVersionDto.DirectoryVersion.DirectoryVersionId,
+                                repositoryId,
+                                directoryVersionId,
                                 reminderState.DeleteReason
                             )
                         else
@@ -1160,8 +1166,8 @@ module DirectoryVersion =
                                 getCurrentInstantExtended (),
                                 getMachineName,
                                 reminderState.CorrelationId,
-                                directoryVersionDto.DirectoryVersion.RepositoryId,
-                                directoryVersionDto.DirectoryVersion.DirectoryVersionId,
+                                repositoryId,
+                                directoryVersionId,
                                 reminderState.DeleteReason
                             )
 
