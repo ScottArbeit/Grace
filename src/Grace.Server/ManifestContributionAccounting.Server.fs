@@ -127,13 +127,16 @@ module ManifestContributionAccounting =
                     else
                         let! response = iterator.ReadNextAsync(cancellationToken)
 
+                        // Every row must parse. A dropped row would read as "nothing points here", and reclaim
+                        // would proceed, so an unreadable row fails the whole page instead.
                         let relationships =
                             response
-                            |> Seq.choose (fun document ->
-                                ExactRelationshipKey.tryParse { PartitionKey = document.PartitionKey; ItemId = document.id }
-                                |> Result.toOption)
-                            |> Seq.truncate maximumCount
+                            |> Seq.map (fun document ->
+                                match ExactRelationshipKey.tryParse { PartitionKey = document.PartitionKey; ItemId = document.id } with
+                                | Ok relationship -> relationship
+                                | Error error -> invalidOp $"Exact relationship partition {partitionKey} returned an unreadable row: {error}")
                             |> Seq.toArray
+                            |> Array.truncate maximumCount
 
                         return
                             {
