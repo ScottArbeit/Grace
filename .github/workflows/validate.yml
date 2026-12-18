@@ -183,6 +183,7 @@ jobs:
 
           images=(
             "redis:latest"
+            "mcr.microsoft.com/mssql/server:2025-latest"
             "mcr.microsoft.com/azure-storage/azurite:latest"
             "mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-latest"
           )
@@ -220,6 +221,7 @@ jobs:
         if: env.RUN_HOSTED_TESTS == 'true'
         env:
           GRACE_TEST_SERVER_CLEANUP: "0"
+          GRACE_TEST_OPERATIONS_SQL_CONTAINER: "1"
           GRACE_TEST_SERVICEBUS_CONNECTION_STRING: ${{ secrets.GRACE_TEST_SERVICEBUS_CONNECTION_STRING }}
           GRACE_TEST_RESULTS_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: pwsh ./scripts/validate.ps1 -Full -SkipFormat -SkipBuild -Configuration Release -ReportHostedTestNames
@@ -380,6 +382,7 @@ jobs:
         if: steps.tip.outputs.current == 'true'
         env:
           GRACE_TEST_SERVER_CLEANUP: "0"
+          GRACE_TEST_OPERATIONS_SQL_CONTAINER: "1"
           GRACE_TEST_SERVICEBUS_CONNECTION_STRING: ${{ secrets.GRACE_TEST_SERVICEBUS_CONNECTION_STRING }}
         run: pwsh ./scripts/validate.ps1 -Full -SkipFormat -SkipBuild -Configuration Release
 

@@ -286,12 +286,15 @@ module Branch =
             && referenceDto.DeletedAt.IsNone
             && String.IsNullOrEmpty referenceDto.DeleteReason
 
+        /// Reports whether a Reference is real enough to stand in a public Branch projection: it exists and carries both root hashes.
+        static member IsRealPublicReference(referenceDto: ReferenceDto) =
+            referenceDto.ReferenceId <> ReferenceId.Empty
+            && not (String.IsNullOrWhiteSpace(string referenceDto.Sha256Hash))
+            && not (String.IsNullOrWhiteSpace(string referenceDto.Blake3Hash))
+
         /// Reports whether a BranchDto can cross the public boundary with strict real References and canonical typed sentinels.
         static member IsValidPublicProjection(branchDto: BranchDto) =
-            let isRealReference (referenceDto: ReferenceDto) =
-                referenceDto.ReferenceId <> ReferenceId.Empty
-                && not (String.IsNullOrWhiteSpace(string referenceDto.Sha256Hash))
-                && not (String.IsNullOrWhiteSpace(string referenceDto.Blake3Hash))
+            let isRealReference = BranchDto.IsRealPublicReference
 
             let isTypedReferenceOrDefault expectedType (referenceDto: ReferenceDto) =
                 BranchDto.IsCanonicalReferenceDefault referenceDto

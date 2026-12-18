@@ -117,6 +117,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchAnnotationReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -186,6 +188,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchAnnotationReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -255,6 +259,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchAnnotationReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -300,7 +306,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -397,6 +404,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -466,6 +475,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -535,6 +546,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -580,7 +593,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -677,6 +691,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "MissingDirectoryVersionsError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -746,6 +762,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "MissingDirectoryVersionsError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -815,6 +833,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "MissingDirectoryVersionsError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -860,7 +880,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -957,6 +978,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "MissingDirectoryVersionsError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1026,6 +1049,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "MissingDirectoryVersionsError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1095,6 +1120,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "MissingDirectoryVersionsError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1140,7 +1167,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -1237,6 +1265,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1306,6 +1336,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1375,6 +1407,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1420,7 +1454,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -1517,6 +1552,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "MissingDirectoryVersionsError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1586,6 +1623,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "MissingDirectoryVersionsError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1655,6 +1694,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "MissingDirectoryVersionsError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1700,7 +1741,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -1797,6 +1839,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1866,6 +1910,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1935,6 +1981,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1980,7 +2028,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -2077,6 +2126,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -2146,6 +2197,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -2215,6 +2268,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -2260,7 +2315,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -2357,6 +2413,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -2426,6 +2484,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -2495,6 +2555,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -2540,7 +2602,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -2637,6 +2700,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -2706,6 +2771,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -2775,6 +2842,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -2820,7 +2889,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -2917,6 +2987,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -2986,6 +3058,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -3055,6 +3129,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -3100,7 +3176,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -3197,6 +3274,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -3266,6 +3345,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -3335,6 +3416,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -3380,7 +3463,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -3477,6 +3561,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -3546,6 +3632,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -3615,6 +3703,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -3660,7 +3750,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -3757,6 +3848,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchRecursiveSizeReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -3826,6 +3919,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchRecursiveSizeReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -3895,6 +3990,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchRecursiveSizeReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -3940,7 +4037,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -4037,6 +4135,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -4106,6 +4206,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -4175,6 +4277,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -4220,7 +4324,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -4317,6 +4422,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchVersionReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -4386,6 +4493,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchVersionReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -4455,6 +4564,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchVersionReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -4500,7 +4611,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -4597,6 +4709,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -4666,6 +4780,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -4735,6 +4851,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -4780,7 +4898,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -4877,6 +4996,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceMaterializationBoundaryReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -4946,6 +5067,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceMaterializationBoundaryReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -5015,6 +5138,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceMaterializationBoundaryReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -5060,7 +5185,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -5157,6 +5283,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceListReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -5226,6 +5354,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceListReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -5295,6 +5425,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceListReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -5340,7 +5472,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -5437,6 +5570,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceListReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -5506,6 +5641,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceListReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -5575,6 +5712,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceListReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -5620,7 +5759,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -5717,6 +5857,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchContentsReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -5786,6 +5928,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchContentsReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -5855,6 +5999,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchContentsReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -5900,7 +6046,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -5997,6 +6144,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceListReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -6066,6 +6215,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceListReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -6135,6 +6286,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceListReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -6180,7 +6333,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -6277,6 +6431,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceListReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -6346,6 +6502,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceListReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -6415,6 +6573,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceListReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -6460,7 +6620,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -6557,6 +6718,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceListReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -6626,6 +6789,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceListReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -6695,6 +6860,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceListReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -6740,7 +6907,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -6837,6 +7005,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceListReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -6906,6 +7076,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceListReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -6975,6 +7147,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceListReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -7020,7 +7194,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -7117,6 +7292,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -7186,6 +7363,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -7255,6 +7434,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -7300,7 +7481,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -7397,6 +7579,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -7466,6 +7650,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -7535,6 +7721,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -7580,7 +7768,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -7677,6 +7866,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceReplayReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -7746,6 +7937,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceReplayReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -7815,6 +8008,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceReplayReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -7860,7 +8055,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -7957,6 +8153,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceMaterializationBoundaryReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -8026,6 +8224,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceMaterializationBoundaryReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -8095,6 +8295,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "ReferenceMaterializationBoundaryReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -8140,7 +8342,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -8237,6 +8440,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "MissingDirectoryVersionsError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -8306,6 +8511,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "MissingDirectoryVersionsError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -8375,6 +8582,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "MissingDirectoryVersionsError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -8420,7 +8629,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -8517,6 +8727,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "MissingDirectoryVersionsError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -8586,6 +8798,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "MissingDirectoryVersionsError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -8655,6 +8869,8 @@ class BranchesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "BranchCommandReturnValue",
             '400': "MissingDirectoryVersionsError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -8700,7 +8916,8 @@ class BranchesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 

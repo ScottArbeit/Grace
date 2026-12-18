@@ -34,13 +34,15 @@ pub struct SaveDirectoryVersionsParameters {
     pub repository_name: Option<String>,
     #[serde(rename = "DirectoryVersionId", skip_serializing_if = "Option::is_none")]
     pub directory_version_id: Option<uuid::Uuid>,
+    #[serde(rename = "BranchId")]
+    pub branch_id: uuid::Uuid,
     #[serde(rename = "DirectoryVersions", skip_serializing_if = "Option::is_none")]
     pub directory_versions: Option<Vec<models::DirectoryVersion>>,
 }
 
 impl SaveDirectoryVersionsParameters {
     /// Parameters for the /directory/saveDirectoryVersions endpoint.
-    pub fn new() -> SaveDirectoryVersionsParameters {
+    pub fn new(branch_id: uuid::Uuid) -> SaveDirectoryVersionsParameters {
         SaveDirectoryVersionsParameters {
             correlation_id: None,
             principal: None,
@@ -51,6 +53,7 @@ impl SaveDirectoryVersionsParameters {
             repository_id: None,
             repository_name: None,
             directory_version_id: None,
+            branch_id,
             directory_versions: None,
         }
     }

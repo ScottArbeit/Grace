@@ -715,7 +715,9 @@ module Repository =
                                                                 (fun directoryVersionGroup ct ->
                                                                     ValueTask(
                                                                         task {
-                                                                            let saveParameters = SaveDirectoryVersionsParameters()
+                                                                            let saveParameters =
+                                                                                SaveDirectoryVersionsParameters(BranchId = string (Current().BranchId))
+
                                                                             saveParameters.OwnerId <- parameters.OwnerId
                                                                             saveParameters.OwnerName <- parameters.OwnerName
                                                                             saveParameters.OrganizationId <- parameters.OrganizationId
@@ -2171,7 +2173,7 @@ module Repository =
             new Command(
                 "usage",
                 Description =
-                    "Shows the logical bytes Grace keeps for a repository, by content class, and which classes are counted yet. Needs OwnerAdmin on the owner. Takes IDs, not names; IDs you leave out come from graceconfig.json."
+                    "Shows the logical bytes Grace keeps for a repository by content class and which classes are counted. Requires OwnerAdmin or RepositoryAdmin, including access inherited from OrganizationAdmin. Takes IDs only. Omitted IDs come from graceconfig.json."
             )
             |> addOption Options.ownerId
             |> addOption Options.organizationId

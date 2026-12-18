@@ -93,7 +93,17 @@ type TextContentSizeDiagnosisHttpTests() =
             let second = TextContentStorage.createDescription repositoryId producerId "second" "four"
             let sameTextNewId = TextContentStorage.createDescription repositoryId producerId "distinct-id" "é🙂"
             let cleared: Description = { DescriptionId = Guid.NewGuid(); TextContent = None }
-            let inserted = ResizeArray<string * Guid>()
+            let inserted = ResizeArray<string * PartitionKey>()
+
+            /// Addresses the seeded state by its repository, type and synthetic grain key.
+            let point (scope: Guid) (kind: string) (id: string) =
+                PartitionKeyBuilder()
+                    .Add(string scope)
+                    .Add(kind)
+                    .Add(id)
+                    .Build()
+
+            let localPoint = point repositoryId Grace.Actors.Constants.StateName.WorkItem
 
             /// Writes actual event types and Grace serialization without uploading the declared content objects.
             let persist partition grain initial subsequent =
@@ -120,9 +130,10 @@ type TextContentSizeDiagnosisHttpTests() =
                             (subsequent
                              |> Array.map (fun value -> { Event = value; Metadata = metadata }))
 
-                    let document = {| id = string workItemId; PartitionKey = string partition; GrainType = grain; State = events |}
-                    let! _ = container.CreateItemAsync(document, PartitionKey(string partition))
-                    inserted.Add(document.id, partition)
+                    let id = string workItemId
+                    let document = {| id = id; PartitionKey = string partition; PartitionKey2 = grain; PartitionKey3 = id; GrainType = grain; State = events |}
+                    let! _ = container.CreateItemAsync(document, point partition grain id)
+                    inserted.Add(document.id, point partition grain id)
                     return document.id
                 }
 
@@ -159,13 +170,13 @@ type TextContentSizeDiagnosisHttpTests() =
             Assert.That(conflictResponse.StatusCode, Is.EqualTo HttpStatusCode.BadRequest, conflictBody)
             Assert.That((deserialize<GraceError> conflictBody).Error, Does.Contain "disagree")
             Assert.That(conflictBody, Does.Not.Contain "DeclaredTextContentUtf8Bytes")
-            let! _ = container.DeleteItemAsync<obj>(conflictId, PartitionKey(string repositoryId))
+            let! _ = container.DeleteItemAsync<obj>(conflictId, localPoint conflictId)
 
-            inserted.Remove(conflictId, repositoryId)
+            inserted.Remove(conflictId, localPoint conflictId)
             |> ignore
 
             let! malformedId = persist repositoryId Grace.Actors.Constants.StateName.WorkItem (Some first) [||]
-            let! original = container.ReadItemAsync<JsonElement>(malformedId, PartitionKey(string repositoryId))
+            let! original = container.ReadItemAsync<JsonElement>(malformedId, localPoint malformedId)
             let originalJson = original.Resource.GetRawText()
 
             let controls =
@@ -194,7 +205,7 @@ type TextContentSizeDiagnosisHttpTests() =
                 else
                     createdData["ownerId"] <- JsonValue.Create(string (Guid.NewGuid()))
 
-                let! _ = container.UpsertItemAsync<JsonNode>(document, PartitionKey(string repositoryId))
+                let! _ = container.UpsertItemAsync<JsonNode>(document, localPoint malformedId)
                 use! invalid = Client.PostAsync(route, createJsonContent parameters)
                 let! invalidBody = invalid.Content.ReadAsStringAsync()
                 Assert.That(invalid.StatusCode, Is.EqualTo HttpStatusCode.BadRequest, invalidBody)
@@ -212,7 +223,7 @@ type TextContentSizeDiagnosisHttpTests() =
 
             while index < inserted.Count do
                 let id, partition = inserted[index]
-                let! _ = container.DeleteItemAsync<obj>(id, PartitionKey(string partition))
+                let! _ = container.DeleteItemAsync<obj>(id, partition)
                 index <- index + 1
 
             let! _ = persist repositoryId Grace.Actors.Constants.StateName.WorkItem None [||]

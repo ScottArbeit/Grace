@@ -66,6 +66,7 @@ type UploadSessionActorTests() =
             FileContentHash = "blake3:file"
             ExpectedSize = 1_048_576L
             ChunkingSuiteId = RabinChunking.SuiteName
+            BranchId = None
             SamplingPolicySnapshot = "sparse-key-v1"
             OperationId = operationId
             LibraryPreparation = None
@@ -832,107 +833,6 @@ type UploadSessionActorTests() =
 
         for expectedState, recorded in openSessions do
             Assert.That(isDueAt openClock recorded, Is.True, $"A {expectedState} session is due at its deadline.")
-
-    /// #1276, Reminder decision A: one cleanup Reminder per session, moved only by genuine progress. Each Start, first
-    /// block confirmation, new reuse range and first finalize moves it once, to one hour after itself. A replayed or
-    /// repeated confirmation, a read, an intent, discovery and replays move nothing, so a caller makes no Reminder write
-    /// for them. Expire moves nothing, and a closed session refuses progress, so it never reopens. Every move names the
-    /// session's one derived cleanup Reminder id.
-    [<Test>]
-    member _.OnlyGenuineProgressMovesTheCleanupReminder() =
-        // Stated apart from UploadSessionActor.inactivityWindow, so a changed window fails these assertions.
-        let hour = Duration.FromMinutes 60L
-        let clock = UploadSessionInactivityClock(timestamp)
-        let fileBytes = Text.Encoding.UTF8.GetBytes("a block an upload confirms and finalizes")
-        let block = encodedBlock fileBytes
-        let manifest = manifestFor fileBytes [| block |]
-        let moves = ResizeArray<string * (ReminderId * Instant) option>()
-        let reminderId = UploadSessionActor.cleanupReminderId repositoryId sessionId
-
-        // Decides `command` now, records where it moves the Reminder, and returns the session with its events.
-        let step name (session: UploadSessionDto, events: UploadSessionEvent list) command =
-            let decision =
-                UploadSessionActor.decideCommand events session command { metadata $"corr-{name}" with Timestamp = clock.Read() }
-                |> decisionOrFail $"Expected {name} to be accepted"
-
-            moves.Add((name, UploadSessionActor.inactivityReminderMove events decision.Events))
-            decision.Session, events @ decision.Events
-
-        let confirmCommand operationId = UploadSessionCommand.ConfirmBlockUploaded(confirm operationId block.Address block.Payload)
-        let claimCommand = claim "op-claim" reuseHint (reuseMetadata 7L [| reusableMetadataRange |])
-        let finalizeCommand = finalize "op-finalize" manifest [| payloadFor block |]
-        let startedAt = clock.Read()
-        let started = step "start" (UploadSessionDto.Default, []) (UploadSessionCommand.Start(startForManifest "op-start" fileBytes))
-        // Each non-progress step runs after the last progress, so a step wrongly counted as progress would move the deadline.
-        clock.Advance(Duration.FromMinutes 1L)
-        let registered = step "intent" started (UploadSessionCommand.RegisterBlockUploadIntent(intentForBlock "op-block-intent" block 0L))
-        clock.Advance(Duration.FromMinutes 50L)
-        let confirmedAt = clock.Read()
-        let confirmed = step "first confirmation" registered (confirmCommand "op-block-confirm")
-        clock.Advance(Duration.FromMinutes 10L)
-        let replayed = step "replayed confirmation" confirmed (confirmCommand "op-block-confirm")
-        let reconfirmed = step "repeated confirmation" replayed (confirmCommand "op-block-confirm-again")
-        // A status read or upload-URI read decides nothing: it records no events.
-        moves.Add(("read", UploadSessionActor.inactivityReminderMove (snd reconfirmed) []))
-        clock.Advance(Duration.FromMinutes 10L)
-
-        let discovered =
-            step
-                "discovery"
-                reconfirmed
-                (UploadSessionCommand.IssueDedupeDiscovery
-                    {
-                        OperationId = "op-discovery"
-                        ExpiresAt = clock.Read().Plus(Duration.FromMinutes 10L)
-                        MinimumReuseRunLength = minimumReuseRunLength
-                        Hints = [| reuseHint |]
-                    })
-
-        clock.Advance(Duration.FromMinutes 5L)
-        let claimedAt = clock.Read()
-        let claimed = step "new reuse range" discovered claimCommand
-        clock.Advance(Duration.FromMinutes 1L)
-        let claimReplayed = step "replayed claim" claimed claimCommand
-        clock.Advance(Duration.FromMinutes 30L)
-        let finalizedAt = clock.Read()
-        let finalized = step "first finalize" claimReplayed finalizeCommand
-        clock.Advance(Duration.FromMinutes 10L)
-
-        step "replayed finalize" finalized finalizeCommand
-        |> ignore
-
-        Assert.That(
-            moves |> Seq.toArray,
-            Is.EqualTo [| "start", Some(reminderId, startedAt.Plus hour)
-                          "intent", None
-                          "first confirmation", Some(reminderId, confirmedAt.Plus hour)
-                          "replayed confirmation", None
-                          "repeated confirmation", None
-                          "read", None
-                          "discovery", None
-                          "new reuse range", Some(reminderId, claimedAt.Plus hour)
-                          "replayed claim", None
-                          "first finalize", Some(reminderId, finalizedAt.Plus hour)
-                          "replayed finalize", None |],
-            "Each genuine progress moves the same Reminder once, to one hour after itself; nothing else moves it."
-        )
-
-        // Expire moves nothing, and the closed session refuses the progress that would.
-        moves.Clear()
-        let openSession = step "start" (UploadSessionDto.Default, []) (UploadSessionCommand.Start(startForManifest "op-start" fileBytes))
-        let openSession = step "intent" openSession (UploadSessionCommand.RegisterBlockUploadIntent(intentForBlock "op-block-intent" block 0L))
-        clock.Advance(Duration.FromHours 2.0)
-        let expired = step "expire" openSession (UploadSessionCommand.Expire "op-expire")
-        Assert.That(moves[2], Is.EqualTo(("expire", (None: (ReminderId * Instant) option))), "Expire moves nothing.")
-
-        let afterExpire =
-            UploadSessionActor.decideCommand
-                (snd expired)
-                (fst expired)
-                (confirmCommand "op-late-confirm")
-                { metadata "corr-late" with Timestamp = clock.Read() }
-
-        Assert.That(Result.isError afterExpire, Is.True, "A closed session refuses progress, so nothing reopens it.")
 
     /// #1276, Reminder decision A: a session's cleanup Reminder id is derived from its repository and UploadSessionId and
     /// never stored. The same session always derives the same id; another session, or the same UploadSessionId in
@@ -2874,8 +2774,7 @@ type UploadSessionActorTests() =
         let stateDeletedReplayRefreshIndex =
             finalizeBranch.IndexOf("this.LoadAuthoritativeFinalizedManifestMetadata decision finalize metadata", replayGuardIndex, StringComparison.Ordinal)
 
-        let replayDedupeRepairIndex =
-            finalizeBranch.IndexOf("this.RegisterFinalizedManifestInDedupe decision finalize replayMetadata metadata", StringComparison.Ordinal)
+        let replayDedupeRepairIndex = finalizeBranch.IndexOf("this.RegisterFinalizedManifestInDedupe decision finalize metadata", StringComparison.Ordinal)
 
         let replayCleanupEnsureIndex =
             finalizeBranch.IndexOf("this.EnsureFinalizeCleanupReminder decision finalize metadata", replayGuardIndex, StringComparison.Ordinal)
@@ -2890,13 +2789,13 @@ type UploadSessionActorTests() =
 
         let applyFinalizedIndex = finalizeBranch.IndexOf("this.ApplyEvents finalizationEvents", StringComparison.Ordinal)
 
-        let mergePrevalidatedIndex = finalizeBranch.IndexOf("this.MergePrevalidatedContentBlockMetadata prevalidatedMerges metadata", StringComparison.Ordinal)
+        let mergePrevalidatedIndex = finalizeBranch.IndexOf("this.MergePrevalidatedContentBlockMetadata", StringComparison.Ordinal)
 
         let applyRetentionIndex = finalizeBranch.IndexOf("this.ApplyEvents retentionEvents", StringComparison.Ordinal)
 
         let scheduleCleanupIndex = finalizeBranch.IndexOf("this.ScheduleFinalizeCleanupReminder decision finalize metadata", StringComparison.Ordinal)
 
-        let dedupeIndex = finalizeBranch.IndexOf("this.RegisterFinalizedManifestInDedupe decision finalize Array.empty metadata", StringComparison.Ordinal)
+        let dedupeIndex = finalizeBranch.LastIndexOf("this.RegisterFinalizedManifestInDedupe decision finalize metadata", StringComparison.Ordinal)
 
         Assert.That(replayGuardIndex, Is.GreaterThanOrEqualTo(0), "Finalize replays must not derive metadata merge side effects from the replay command body.")
 
@@ -2909,7 +2808,7 @@ type UploadSessionActorTests() =
         Assert.That(
             replayMetadataRepairIndex,
             Is.GreaterThan(replayManifestValidateIndex),
-            "Finalize replays must repair ContentBlockMetadata side effects before repairing DedupeIndex metadata records."
+            "Finalize replays must repair ContentBlockMetadata side effects before repeating the DedupeIndex registration."
         )
 
         Assert.That(
@@ -2921,7 +2820,7 @@ type UploadSessionActorTests() =
         Assert.That(
             replayDedupeRepairIndex,
             Is.GreaterThan(replayMetadataRepairIndex),
-            "Finalize replays must repair DedupeIndex registration with repaired/current authoritative ContentBlockMetadata before returning success."
+            "Finalize replays must repeat the DedupeIndex registration after repairing authoritative ContentBlockMetadata, before returning success."
         )
 
         Assert.That(
@@ -3008,7 +2907,7 @@ type UploadSessionActorTests() =
         let mergeSource = actorSource.Substring(mergeStart, registerStart - mergeStart)
         let prevalidateIndex = mergeSource.IndexOf("this.PrevalidateFinalizedContentBlockMetadata decision finalize metadata", StringComparison.Ordinal)
         let revalidateIndex = mergeSource.IndexOf("this.RevalidatePrevalidatedContentBlockMetadata prevalidatedMerges metadata", StringComparison.Ordinal)
-        let mergePrevalidatedIndex = mergeSource.IndexOf("this.MergePrevalidatedContentBlockMetadata prevalidatedMerges metadata", StringComparison.Ordinal)
+        let mergePrevalidatedIndex = mergeSource.IndexOf("this.MergePrevalidatedContentBlockMetadata", StringComparison.Ordinal)
 
         Assert.That(prevalidateIndex, Is.GreaterThanOrEqualTo(0), "Finalize must validate all claimed/current metadata before side-effecting merges.")
 

@@ -217,6 +217,19 @@ module internal LibraryFilesystem =
         use stream = openStableSource path
         streamIdentity stream
 
+    /// Only a locked working file can wait for another scan. A locked object or staging file must still fail the run.
+    exception CaptureSourceLocked
+
+    /// Recognizes Windows sharing and byte-range lock violations only while reading the working file.
+    let private readCaptureSource read source =
+        try
+            read source
+        with
+        | :? IOException as ex when ex.HResult = 0x80070020 || ex.HResult = 0x80070021 -> raise CaptureSourceLocked
+
+    /// Checks the working file before deciding whether it needs a saved object.
+    let captureIdentity path = readCaptureSource stableIdentity path
+
     /// Resolves a frozen locator under the configured object directory, independent of working-file placement.
     let objectPath (configuration: GraceConfiguration) (reference: SavedObject) =
         let root =
@@ -260,6 +273,21 @@ module internal LibraryFilesystem =
             stream.Dispose()
             reraise ()
 
+    /// A range lock can interrupt a read after the source opened. Keep writes outside the source lock handler.
+    let copyCaptureSource (source: Stream) (staged: Stream) =
+        let buffer = Buffers.ArrayPool<byte>.Shared.Rent (65536)
+
+        try
+            /// Only the working file's read can defer capture.
+            let read = readCaptureSource (fun (stream: Stream) -> stream.Read(buffer, 0, 65536))
+            let mutable count = read source
+
+            while count > 0 do
+                staged.Write(buffer, 0, count)
+                count <- read source
+        finally
+            Buffers.ArrayPool<byte>.Shared.Return (buffer)
+
     /// Publishes a complete verified snapshot before its caller can commit a saved operation.
     let captureObjectWith afterPublication (configuration: GraceConfiguration) relative expected =
         let sourcePath = Path.Combine(configuration.RootDirectory, relative)
@@ -270,18 +298,19 @@ module internal LibraryFilesystem =
         let temporary = Path.Combine(configuration.ObjectDirectory, $"library-capture-{Guid.NewGuid():N}.tmp")
 
         try
-            use source = openStableSource sourcePath
+            use source = readCaptureSource openStableSource sourcePath
             if source.Length <= 0L then invalidOp "Library capture excludes empty files."
 
             do
                 use staged = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, FileOptions.WriteThrough)
-                source.CopyTo(staged, 65536)
+                copyCaptureSource source staged
                 staged.Flush(true)
 
             let captured = stableIdentity temporary
 
             if captured <> expected
-               || streamIdentity source <> captured then
+               || readCaptureSource streamIdentity source
+                  <> captured then
                 invalidOp "Library source changed before object capture."
 
             let name = Grace.CLI.Services.getLocalObjectCacheFileName relative captured.Sha256Hash captured.Blake3Hash
@@ -323,6 +352,9 @@ module internal LibraryFilesystem =
             Some "directory"
         else
             None
+
+    /// Watch can defer a locked observation. Incoming changes still require the ordinary fingerprint check.
+    let watchFingerprint path = readCaptureSource fingerprint path
 
     /// Names the test-only variable whose text the CLI writes to a Library path just after sync's last check of that path
     /// and just before it displaces it, once per process, and only while GRACE_TESTING is "1". It lets a hosted test

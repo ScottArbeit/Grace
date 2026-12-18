@@ -1,5 +1,8 @@
 targetScope = 'resourceGroup'
 
+@description('Fresh primary Cosmos container for the three-level actor partition key.')
+param primaryContainerName string = 'grace-events'
+
 @description('Short stable suffix used to make globally unique lab resource names.')
 @minLength(3)
 @maxLength(12)
@@ -61,7 +64,7 @@ module cosmos 'modules/cosmos.bicep' = {
   name: 'cosmos'
   params: {
     databaseName: 'grace-lab'
-    containerName: 'grace-events'
+    containerName: primaryContainerName
     developerPrincipalId: developerPrincipalId
     location: location
     name: cosmosName

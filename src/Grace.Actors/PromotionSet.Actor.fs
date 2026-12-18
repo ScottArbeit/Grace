@@ -347,12 +347,6 @@ module PromotionSet =
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
 
-        /// Rebuilds the materialized PromotionSet projection from the persisted event stream before read decisions.
-        member private this.RefreshPromotionSetDto() =
-            promotionSetDto <-
-                state.State
-                |> Seq.fold (fun dto event -> PromotionSetDto.UpdateDto event dto) PromotionSetDto.Default
-
         /// Coordinates with actor metadata logic for the PromotionSet actor.
         member private this.WithActorMetadata(metadata: EventMetadata) =
             let properties = Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -1623,6 +1617,7 @@ module PromotionSet =
 
             logActorActivation log this.IdentityString activateStartTime (getActorActivationMessage state.RecordExists)
 
+            // Project once per activation. Replaying InputPromotionsUpdated on every read would assign fresh StepIds.
             promotionSetDto <-
                 state.State
                 |> Seq.fold (fun dto event -> PromotionSetDto.UpdateDto event dto) promotionSetDto
@@ -1898,46 +1893,21 @@ module PromotionSet =
                     | Error graceError -> return Error graceError
             }
 
-        /// Returns required validations for apply data from the PromotionSet actor state or related storage.
-        member private this.GetRequiredValidationsForApply() =
-            task {
-                let! validationSets = getValidationSets promotionSetDto.RepositoryId 500 false this.correlationId
-
-                return
-                    validationSets
-                    |> List.filter (fun validationSet -> validationSet.TargetBranchId = promotionSetDto.TargetBranchId)
-                    |> List.collect (fun validationSet -> validationSet.Validations)
-                    |> List.filter (fun validation -> validation.RequiredForApply)
-                    |> List.distinctBy (fun validation -> $"{validation.Name.Trim().ToLowerInvariant()}::{validation.Version.Trim().ToLowerInvariant()}")
-            }
-
         /// Validates required validations pass before the operation continues.
         member private this.EnsureRequiredValidationsPass(metadata: EventMetadata) =
             task {
-                let! requiredValidations = this.GetRequiredValidationsForApply()
+                let! requiredValidations = getRequiredValidations promotionSetDto.RepositoryId promotionSetDto.TargetBranchId this.correlationId
 
                 if requiredValidations.IsEmpty then
                     return Ok()
                 else
-                    let! scopedValidationResults =
-                        getValidationResultsForPromotionSetAttempt
+                    let! missingOrFailing =
+                        getMissingValidations
                             promotionSetDto.RepositoryId
                             promotionSetDto.PromotionSetId
                             promotionSetDto.StepsComputationAttempt
-                            5000
+                            requiredValidations
                             this.correlationId
-
-                    /// Checks whether has pass is true for the PromotionSet actor state.
-                    let hasPass (validationName: string) (validationVersion: string) =
-                        scopedValidationResults
-                        |> List.exists (fun validationResult ->
-                            String.Equals(validationResult.ValidationName, validationName, StringComparison.OrdinalIgnoreCase)
-                            && String.Equals(validationResult.ValidationVersion, validationVersion, StringComparison.OrdinalIgnoreCase)
-                            && validationResult.Output.Status = ValidationStatus.Pass)
-
-                    let missingOrFailing =
-                        requiredValidations
-                        |> List.filter (fun validation -> not <| hasPass validation.Name validation.Version)
 
                     if missingOrFailing.IsEmpty then
                         return Ok()
@@ -2277,7 +2247,6 @@ module PromotionSet =
             /// Reports whether this PromotionSet actor has persisted state.
             member this.Exists correlationId =
                 this.correlationId <- correlationId
-                this.RefreshPromotionSetDto()
 
                 not
                 <| promotionSetDto.PromotionSetId.Equals(PromotionSetId.Empty)
@@ -2286,13 +2255,11 @@ module PromotionSet =
             /// Reports whether this PromotionSet actor state is marked logically deleted.
             member this.IsDeleted correlationId =
                 this.correlationId <- correlationId
-                this.RefreshPromotionSetDto()
                 promotionSetDto.DeletedAt.IsSome |> returnTask
 
             /// Returns the current PromotionSet actor state snapshot.
             member this.Get correlationId =
                 this.correlationId <- correlationId
-                this.RefreshPromotionSetDto()
                 promotionSetDto |> returnTask
 
             /// Returns the persisted PromotionSet event stream for replay or audit.
@@ -2330,7 +2297,6 @@ module PromotionSet =
                     currentCommand <- getDiscriminatedUnionCaseName command
                     this.correlationId <- metadata.CorrelationId
                     RequestContext.Set(Constants.CurrentCommandProperty, getDiscriminatedUnionCaseName command)
-                    this.RefreshPromotionSetDto()
 
                     match validateCommandForState state.State promotionSetDto command metadata with
                     | Error validationError -> return Error validationError
@@ -2369,10 +2335,7 @@ module PromotionSet =
             member this.Handle command metadata =
                 /// Checks whether command validation succeeded before emitting the domain event.
                 let isValid (promotionSetCommand: PromotionSetCommand) (eventMetadata: EventMetadata) =
-                    task {
-                        this.RefreshPromotionSetDto()
-                        return validateCommandForState state.State promotionSetDto promotionSetCommand eventMetadata
-                    }
+                    task { return validateCommandForState state.State promotionSetDto promotionSetCommand eventMetadata }
 
                 /// Runs PromotionSet command decisions, applies emitted events, and persists the result.
                 let processCommand (promotionSetCommand: PromotionSetCommand) (eventMetadata: EventMetadata) =

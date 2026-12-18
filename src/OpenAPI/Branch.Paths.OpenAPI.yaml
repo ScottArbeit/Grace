@@ -33,6 +33,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/BranchCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -69,6 +73,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/BranchCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -98,6 +106,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/BranchCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -134,6 +146,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/BranchCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -161,6 +177,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/BranchCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/MissingDirectoryVersions400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -188,6 +208,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/BranchCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/MissingDirectoryVersions400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -215,6 +239,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/BranchCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/MissingDirectoryVersions400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -242,6 +270,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/BranchCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/MissingDirectoryVersions400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -269,6 +301,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/BranchCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/MissingDirectoryVersions400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -301,6 +337,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/BranchCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -326,6 +366,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/BranchCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -351,6 +395,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/BranchCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -376,6 +424,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/BranchCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -401,6 +453,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/BranchCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -431,6 +487,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/BranchCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -465,6 +525,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/BranchResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -500,6 +564,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/BranchAnnotationResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -527,6 +595,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/BranchResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -556,6 +628,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/ReferenceResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -585,6 +661,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/ReferenceMaterializationBoundaryResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -617,6 +697,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/ReferenceMaterializationBoundaryResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -646,6 +730,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/ReferenceReplayResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -679,6 +767,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/ReferenceListResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -704,6 +796,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/ReferenceListResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -729,6 +825,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/ReferenceListResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -754,6 +854,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/ReferenceListResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -779,6 +883,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/ReferenceListResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -804,6 +912,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/ReferenceListResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -856,6 +968,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/BranchVersionResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -895,6 +1011,10 @@
           $ref: './Branch.Components.OpenAPI.yaml#/BranchContentsResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -932,5 +1052,9 @@
           $ref: './Branch.Components.OpenAPI.yaml#/BranchRecursiveSizeResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'

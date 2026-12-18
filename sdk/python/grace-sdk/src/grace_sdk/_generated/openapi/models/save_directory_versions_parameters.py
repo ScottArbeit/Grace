@@ -39,8 +39,9 @@ class SaveDirectoryVersionsParameters(BaseModel):
     repository_id: Optional[UUID] = Field(default=None, alias="RepositoryId")
     repository_name: Optional[StrictStr] = Field(default=None, alias="RepositoryName")
     directory_version_id: Optional[UUID] = Field(default=None, alias="DirectoryVersionId")
+    branch_id: UUID = Field(alias="BranchId")
     directory_versions: Optional[List[DirectoryVersion]] = Field(default=None, alias="DirectoryVersions")
-    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "DirectoryVersionId", "DirectoryVersions"]
+    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "DirectoryVersionId", "BranchId", "DirectoryVersions"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -109,6 +110,7 @@ class SaveDirectoryVersionsParameters(BaseModel):
             "RepositoryId": obj.get("RepositoryId"),
             "RepositoryName": obj.get("RepositoryName"),
             "DirectoryVersionId": obj.get("DirectoryVersionId"),
+            "BranchId": obj.get("BranchId"),
             "DirectoryVersions": [DirectoryVersion.from_dict(_item) for _item in obj["DirectoryVersions"]] if obj.get("DirectoryVersions") is not None else None
         })
         return _obj

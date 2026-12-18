@@ -316,7 +316,7 @@ module LibraryContentReuseServerTests =
                 let query =
                     // ContentBlockMetadata documents are partitioned by storage pool (GracePartitionKeyProvider).
                     QueryDefinition(
-                        "SELECT c.id, c.State FROM c WHERE c.GrainType = @grainType AND c.PartitionKey = @storagePoolId AND ENDSWITH(c.id, @idSuffix)"
+                        "SELECT c.id, c.State FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @storagePoolId AND ENDSWITH(c.id, @idSuffix)"
                     )
                         .WithParameter("@grainType", "ContentBlockMetadata")
                         .WithParameter("@storagePoolId", string storagePoolId)
@@ -763,7 +763,7 @@ module ReferenceLibraryAnchorServerTests =
         }
 
     /// Reads the anchor a Reference stored on its Created event, from that Reference's own event stream in its
-    /// repository's partition. The anchor is internal metadata, so no public route returns it.
+    /// Repository prefix. The anchor is internal metadata, so no public route returns it.
     let private storedAnchorAsync (repository: string) (referenceId: ReferenceId) =
         task {
             let state = HostState.Value
@@ -771,11 +771,11 @@ module ReferenceLibraryAnchorServerTests =
             let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
 
             let query =
-                QueryDefinition("SELECT * FROM c WHERE c.GrainType = @grainType")
+                QueryDefinition("SELECT * FROM c WHERE c.PartitionKey = @repo AND c.PartitionKey2 = @grainType")
+                    .WithParameter("@repo", repository)
                     .WithParameter("@grainType", Grace.Actors.Constants.StateName.Reference)
 
-            let options = QueryRequestOptions(PartitionKey = Nullable(PartitionKey(repository)))
-            use iterator = container.GetItemQueryIterator<JsonElement>(query, requestOptions = options)
+            use iterator = container.GetItemQueryIterator<JsonElement>(query)
             let anchors = ResizeArray<Skippable<LibraryAnchor>>()
 
             while iterator.HasMoreResults do

@@ -246,9 +246,9 @@ type ServicesReferenceOrderingTests() =
             )
         )
 
-        // The paged Promotion reader reads bounded pages from one partition, so each page it reads costs a bounded amount.
+        // The paged Promotion reader limits each page and routes by the Repository and Reference prefix in SQL.
         let pagedPromotionReader = functionBody "findLatestPromotion"
-        Assert.That(pagedPromotionReader, Does.Contain("PartitionKey = PartitionKey(string repositoryId)"))
+        Assert.That(pagedPromotionReader, Does.Contain("c.PartitionKey = @partitionKey"))
         Assert.That(pagedPromotionReader, Does.Contain("MaxItemCount = promotionPageSize"))
         Assert.That(pagedPromotionReader, Does.Not.Match(@"\bTOP\b"), "The paged Promotion reader never caps its rows.")
 
@@ -285,8 +285,8 @@ type ServicesReferenceOrderingTests() =
         Assert.Multiple(
             Action (fun () ->
                 for query in queries do
-                    Assert.That(query.QueryText, Does.Contain("c.PartitionKey = @partitionKey"), $"{query.FunctionName} must stay in one partition.")
-                    Assert.That(query.QueryText, Does.Contain("c.GrainType = @grainType"), $"{query.FunctionName} must stay on Reference documents.")
+                    Assert.That(query.QueryText, Does.Contain("c.PartitionKey = @partitionKey"), $"{query.FunctionName} must stay in the Repository.")
+                    Assert.That(query.QueryText, Does.Contain("c.PartitionKey2 = @grainType"), $"{query.FunctionName} must stay on Reference documents.")
 
                     Assert.That(
                         query.QueryText,
@@ -317,7 +317,20 @@ type ServicesReferenceOrderingTests() =
         Assert.Multiple(
             Action (fun () ->
                 Assert.That(options.PartitionKey.HasValue, Is.True, "Reference reads name their partition.")
-                Assert.That(options.PartitionKey.Value, Is.EqualTo(Microsoft.Azure.Cosmos.PartitionKey(string repositoryId)))
+
+                Assert.That(
+                    options.PartitionKey.Value,
+                    Is.EqualTo(
+                        Microsoft
+                            .Azure
+                            .Cosmos
+                            .PartitionKeyBuilder()
+                            .Add(string repositoryId)
+                            .Add(Grace.Actors.Constants.StateName.Reference)
+                            .Build()
+                    )
+                )
+
                 Assert.That(options.MaxItemCount, Is.EqualTo(shared.MaxItemCount), "Routing never changes page size.")
                 Assert.That(options.PopulateIndexMetrics, Is.EqualTo(shared.PopulateIndexMetrics))
                 Assert.That(options.MaxConcurrency, Is.EqualTo(shared.MaxConcurrency))

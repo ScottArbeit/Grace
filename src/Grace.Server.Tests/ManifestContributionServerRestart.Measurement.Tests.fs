@@ -289,7 +289,7 @@ type ManifestContributionServerRestartMeasurementTests() =
                 let! _ = BaselineRuntime.waitForCompletedSettlementSamplesAsync state
                 let! blockAddress, manifest, bytes = BaselineRuntime.createManifestAssetAsync state ownerId organizationId repositoryId 0
                 let root = BaselineRuntime.createRoot ownerId organizationId repositoryId 0 manifest bytes
-                do! BaselineRuntime.saveRootAsync state ownerId organizationId repositoryId root
+                do! BaselineRuntime.saveRootAsync state ownerId organizationId repositoryId defaultBranchId root
                 let rebaseReferenceId = Guid.NewGuid()
                 let saveReferenceId = Guid.NewGuid()
                 let! rebaseBaseline = BaselineRuntime.scrapeMetricsAsync state

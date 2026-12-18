@@ -31,6 +31,9 @@ pub struct GetUploadMetadataForFilesParameters {
     pub repository_id: Option<String>,
     #[serde(rename = "RepositoryName", skip_serializing_if = "Option::is_none")]
     pub repository_name: Option<String>,
+    /// Required when relying on BranchWriter. Omit for Repository-wide uploads. Use the same BranchId throughout an UploadSession.
+    #[serde(rename = "BranchId", skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
     #[serde(rename = "FileVersions", skip_serializing_if = "Option::is_none")]
     pub file_versions: Option<Vec<models::FileVersion>>,
 }
@@ -46,6 +49,7 @@ impl GetUploadMetadataForFilesParameters {
             organization_name: None,
             repository_id: None,
             repository_name: None,
+            branch_id: None,
             file_versions: None,
         }
     }

@@ -48,15 +48,18 @@ type internal DeletableResource =
 type PhysicalDeletionAspireTests() =
 
     /// Sends a JSON POST with an explicit correlation ID, so the test knows the ID the delete's events and reminder carry.
-    let postAsync (path: string) (parameters: obj) (correlationId: string) =
+    let postAsAsync (client: HttpClient) (path: string) (parameters: obj) (correlationId: string) =
         task {
             use request = new HttpRequestMessage(HttpMethod.Post, path)
             request.Content <- createJsonContent parameters
             request.Headers.Add(Constants.CorrelationIdHeaderKey, correlationId)
-            use! response = Client.SendAsync request
+            use! response = client.SendAsync request
             let! body = response.Content.ReadAsStringAsync()
             return response.StatusCode, body
         }
+
+    /// Send the request as the creator.
+    let postAsync path parameters correlationId = postAsAsync Client path parameters correlationId
 
     /// Posts and requires 200, and returns the correlation ID the request used.
     let postOkAsync (path: string) (setCorrelationId: string -> obj) =
@@ -349,6 +352,30 @@ type PhysicalDeletionAspireTests() =
             return ()
         }
 
+    /// Read the actor directly because HTTP get rejects deleted resources. Check identity on every read.
+    let readDeletionAsync (client: IClusterClient) kind (expectedId: Guid) (stage: string) =
+        task {
+            let correlationId = generateCorrelationId ()
+
+            if kind = owner.Kind then
+                let! dto =
+                    client
+                        .GetGrain<IOwnerActor>(expectedId)
+                        .Get(correlationId)
+
+                Assert.That(dto.OwnerId, Is.EqualTo expectedId, $"Owner ID {stage}")
+                return dto.DeletedAt
+            else
+                let! dto =
+                    client
+                        .GetGrain<IOrganizationActor>(expectedId)
+                        .Get(correlationId)
+
+                Assert.That(dto.OrganizationId, Is.EqualTo expectedId, $"Organization ID {stage}")
+                Assert.That(dto.OwnerId, Is.EqualTo(Guid.Parse ownerId), $"Organization's owner {stage}")
+                return dto.DeletedAt
+        }
+
     /// Runs a Cosmos query that returns one value per matching document.
     let queryAsync (state: TestHostState) (query: QueryDefinition) : Task<'T list> =
         task {
@@ -367,7 +394,7 @@ type PhysicalDeletionAspireTests() =
     /// Counts the events in each stored record of the resource. A cleared record has no events, so it isn't listed.
     let eventCountsAsync (state: TestHostState) (resource: DeletableResource) (id: string) =
         QueryDefinition(
-            $"SELECT VALUE ARRAY_LENGTH(c.State) FROM c WHERE c.GrainType = @grainType AND c.State[0].Event.created.{resource.CreatedIdField} = @id"
+            $"SELECT VALUE ARRAY_LENGTH(c.State) FROM c WHERE c.PartitionKey2 = @grainType AND c.State[0].Event.created.{resource.CreatedIdField} = @id"
         )
             .WithParameter("@grainType", resource.StateName)
             .WithParameter("@id", id)
@@ -378,7 +405,7 @@ type PhysicalDeletionAspireTests() =
         task {
             let! reminderIds =
                 QueryDefinition(
-                    "SELECT VALUE c.State.Reminder.ReminderId FROM c WHERE c.GrainType = @grainType AND c.State.Reminder.ActorName = @actorName AND c.State.Reminder.CorrelationId = @correlationId"
+                    "SELECT VALUE c.State.Reminder.ReminderId FROM c WHERE c.PartitionKey2 = @grainType AND c.State.Reminder.ActorName = @actorName AND c.State.Reminder.CorrelationId = @correlationId"
                 )
                     .WithParameter("@grainType", StateName.Reminder)
                     .WithParameter("@actorName", resource.ActorName)
@@ -428,7 +455,7 @@ type PhysicalDeletionAspireTests() =
         task {
             let correlationId = generateCorrelationId ()
             let! status, body = postAsync $"/{resource.Kind}/get" (withCorrelationId (resource.GetParameters id) correlationId) correlationId
-            Assert.That(status, Is.EqualTo HttpStatusCode.OK, $"{resource.Kind}: get after the reminder. Body: {body}")
+            Assert.That(status, Is.EqualTo HttpStatusCode.OK, $"{resource.Kind}: creator could not read the active resource. Body: {body}")
             use document = JsonDocument.Parse body
             let dto = document.RootElement.GetProperty("ReturnValue")
 
@@ -510,7 +537,7 @@ type PhysicalDeletionAspireTests() =
             .Replace(named, "<named>", StringComparison.OrdinalIgnoreCase)
 
     /// Sends `get` for `gone` and then for `missing` (an ID or name no repository has) with the same correlation ID,
-    /// and requires the same status and body for both: the missing-repository answer, which ValidateIds gives as 400.
+    /// and requires the same status and body for both: the missing-repository answer, which ValidateIds gives as 404.
     let assertAnswersLikeMissingAsync (get: string -> string -> Task<HttpStatusCode * string>) (gone: string) (missing: string) (situation: string) =
         task {
             let correlationId = generateCorrelationId ()
@@ -520,7 +547,7 @@ type PhysicalDeletionAspireTests() =
             TestContext.Progress.WriteLine($"#1155 {situation}: erased repository -> {int goneStatus} {goneBody}")
             TestContext.Progress.WriteLine($"#1155 {situation}: missing repository -> {int missingStatus} {missingBody}")
 
-            Assert.That(missingStatus, Is.EqualTo HttpStatusCode.BadRequest, $"{situation}: a missing repository's answer. Body: {missingBody}")
+            Assert.That(missingStatus, Is.EqualTo HttpStatusCode.NotFound, $"{situation}: a missing repository's answer. Body: {missingBody}")
             Assert.That(goneStatus, Is.EqualTo missingStatus, $"{situation}: status. Erased-repository body: {goneBody}")
             Assert.That(normalize gone goneBody, Is.EqualTo(normalize missing missingBody), $"{situation}: body.")
         }
@@ -564,7 +591,7 @@ type PhysicalDeletionAspireTests() =
     /// name. Reads storage directly, so it doesn't depend on what `POST /repository/get` answers.
     let createdRecordEventCountsAsync (state: TestHostState) (organization: string) (repositoryId: string) (repositoryName: string) =
         QueryDefinition(
-            "SELECT VALUE ARRAY_LENGTH(c.State) FROM c WHERE c.GrainType = @grainType AND c.State[0].Event.created.repositoryId = @repositoryId AND LOWER(c.State[0].Event.created.ownerId) = @ownerId AND LOWER(c.State[0].Event.created.organizationId) = @organizationId AND c.State[0].Event.created.repositoryName = @repositoryName"
+            "SELECT VALUE ARRAY_LENGTH(c.State) FROM c WHERE c.PartitionKey2 = @grainType AND c.State[0].Event.created.repositoryId = @repositoryId AND LOWER(c.State[0].Event.created.ownerId) = @ownerId AND LOWER(c.State[0].Event.created.organizationId) = @organizationId AND c.State[0].Event.created.repositoryName = @repositoryName"
         )
             .WithParameter("@grainType", repository.StateName)
             .WithParameter("@repositoryId", repositoryId)
@@ -672,7 +699,7 @@ type PhysicalDeletionAspireTests() =
             writeReceipt
                 "erased-repository-by-id"
                 "repository"
-                "created 200; get 200; deleted 200; reminder erased the record; get answers 400 like a missing ID"
+                "created 200; get 200; deleted 200; reminder erased the record; get answers 404 like a missing ID"
         }
 
     /// Done when (#1155): the same holds for a request that names the repository by name after a by-name lookup has
@@ -700,7 +727,7 @@ type PhysicalDeletionAspireTests() =
             writeReceipt
                 "erased-repository-by-name"
                 "repository"
-                "created 200; get by name 200; deleted 200; reminder erased the record; get by name answers 400 like a missing name"
+                "created 200; get by name 200; deleted 200; reminder erased the record; get by name answers 404 like a missing name"
         }
 
     /// Done when (#1155), partial initialization: reusing an erased repository's ID in another organization fails at the
@@ -732,7 +759,7 @@ type PhysicalDeletionAspireTests() =
             writeReceipt
                 "partial-initialization-reused-repository-id"
                 "repository"
-                "created 200; get 200; deleted 200; reminder erased the record; created again in another organization 400 at the initial branch step with its Created event stored; old organization get answers 400 like a missing ID"
+                "created 200; get 200; deleted 200; reminder erased the record; created again in another organization 400 at the initial branch step with its Created event stored; old organization get answers 404 like a missing ID"
         }
 
     /// Done when (#1155, review): reusing an erased repository's ID under another name in the same organization leaves
@@ -757,7 +784,7 @@ type PhysicalDeletionAspireTests() =
             writeReceipt
                 "reused-id-other-name"
                 "repository"
-                "created 200; get by name 200; deleted 200; reminder erased the record; created again with the ID under another name, its Created event stored; old name answers 400 like a missing name"
+                "created 200; get by name 200; deleted 200; reminder erased the record; created again with the ID under another name, its Created event stored; old name answers 404 like a missing name"
         }
 
     /// Done when (#1155, review), partial initialization: a by-name answer stays inside the organization the caller
@@ -781,7 +808,7 @@ type PhysicalDeletionAspireTests() =
             writeReceipt
                 "partial-initialization-reused-id-name-other-organization"
                 "repository"
-                "created 200; get by name 200; deleted 200; reminder erased the record; created again in another organization with the same ID and name 400 at the initial branch step with its Created event stored; old organization get by name answers 400 like a missing name"
+                "created 200; get by name 200; deleted 200; reminder erased the record; created again in another organization with the same ID and name 400 at the initial branch step with its Created event stored; old organization get by name answers 404 like a missing name"
         }
 
     /// Done when (#1155, review): a renamed repository keeps today's by-name access. Its created name still answers,
@@ -821,8 +848,86 @@ type PhysicalDeletionAspireTests() =
                 "created 200; get by name 200; renamed 200; get by created name 200 with current name; get by upper-case created name 200"
         }
 
+    /// A second user cannot delete an active resource or restore one deleted by its creator, even with read access.
+    [<TestCase("owner", false)>]
+    [<TestCase("owner", true)>]
+    [<TestCase("organization", false)>]
+    [<TestCase("organization", true)>]
+    member _.``a second user cannot delete or undelete without admin access``(kind: string, grantReader: bool) =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let resource = resourceOf kind
+            let! id = resource.Create()
+            let userId = $"{Guid.NewGuid()}"
+            use secondUser = new HttpClient(BaseAddress = Client.BaseAddress)
+            secondUser.DefaultRequestHeaders.Add("x-grace-user-id", userId)
+
+            if grantReader then
+                let grant = Parameters.Access.GrantRoleParameters()
+                grant.PrincipalType <- "User"
+                grant.PrincipalId <- userId
+                grant.Source <- "test"
+                grant.CorrelationId <- generateCorrelationId ()
+
+                if kind = owner.Kind then
+                    grant.ScopeKind <- "owner"
+                    grant.OwnerId <- id
+                    grant.RoleId <- "OwnerReader"
+                else
+                    grant.ScopeKind <- "org"
+                    grant.OwnerId <- ownerId
+                    grant.OrganizationId <- id
+                    grant.RoleId <- "OrganizationReader"
+
+                use! response = Client.PostAsync("/authorize/grant-role", createJsonContent grant)
+                Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, grant.RoleId)
+
+            // Check the second user's effective access while the resource is still active.
+            let getPath = $"/{kind}/get"
+            let correlationId = generateCorrelationId ()
+            let! getStatus, _ = postAsAsync secondUser getPath (withCorrelationId (resource.GetParameters id) correlationId) correlationId
+            // Owner names are public. An Organization stays hidden until the user can read it.
+            let deniedStatus =
+                if kind = "organization" && not grantReader then
+                    HttpStatusCode.NotFound
+                else
+                    HttpStatusCode.Forbidden
+
+            let expectedStatus = if grantReader then HttpStatusCode.OK else deniedStatus
+            Assert.That(getStatus, Is.EqualTo expectedStatus, $"{getPath} before delete, grantReader={grantReader}")
+
+            do!
+                AspireTestHost.OrleansClient.withClientAsync state (fun client ->
+                    task {
+                        let readDeletedAtAsync = readDeletionAsync client kind (Guid.Parse id)
+
+                        /// Compare the exact deletion timestamp before and after each refused request.
+                        let assertRefusedAsync operation parameters before =
+                            task {
+                                let path = $"/{kind}/{operation}"
+                                let correlationId = generateCorrelationId ()
+                                let! status, _ = postAsAsync secondUser path (withCorrelationId parameters correlationId) correlationId
+                                Assert.That(status, Is.EqualTo deniedStatus, path)
+                                let! after = readDeletedAtAsync $"after refused {operation}"
+                                Assert.That((after = before), Is.True, $"{path}: DeletedAt changed")
+                            }
+
+                        let! active = readDeletedAtAsync "after create"
+                        Assert.That(active.IsNone, Is.True, "Expected an active resource")
+                        do! assertRefusedAsync "delete" (resource.DeleteParameters id) active
+                        do! assertReadsUndeletedAsync resource id
+                        let! _ = deleteAsync resource id
+                        let! deleted = readDeletedAtAsync "after creator delete"
+                        Assert.That(deleted.IsSome, Is.True, "Expected a deleted resource")
+                        // Both get routes reject deleted resources, so only the actor can show the preserved timestamp here.
+                        do! assertRefusedAsync "undelete" (resource.UndeleteParameters id) deleted
+                        do! undeleteAsync resource id
+                    })
+        }
+
     /// Done when: delete with force, undelete, then deliver the reminder the delete scheduled. The resource keeps all
-    /// its events and still reads.
+    /// its events and still reads. For the creator's Owner and Organization, also check the identity and deletion
+    /// timestamp at each step, before delivering the reminder.
     [<TestCase("repository")>]
     [<TestCase("owner")>]
     [<TestCase("organization")>]
@@ -831,8 +936,38 @@ type PhysicalDeletionAspireTests() =
             let! state = AspireTestHost.startAsync testUserId
             let resource = resourceOf kind
             let! id = resource.Create()
-            let! deleteCorrelationId = deleteAsync resource id
-            do! undeleteAsync resource id
+            let checkCreatorLifecycle = kind = owner.Kind || kind = organization.Kind
+            let mutable deleteCorrelationId = String.Empty
+
+            if checkCreatorLifecycle then
+                do!
+                    AspireTestHost.OrleansClient.withClientAsync state (fun client ->
+                        task {
+                            let readDeletedAtAsync = readDeletionAsync client kind (Guid.Parse id)
+                            let! created = readDeletedAtAsync "after create"
+                            Assert.That(created.IsNone, Is.True, $"{kind}: DeletedAt after create")
+
+                            // Compare at millisecond precision so serialization can drop fractional milliseconds.
+                            let started = (getCurrentInstant ()).ToUnixTimeMilliseconds()
+                            let! correlationId = deleteAsync resource id
+                            let finished = (getCurrentInstant ()).ToUnixTimeMilliseconds()
+                            deleteCorrelationId <- correlationId
+                            let! deleted = readDeletedAtAsync "after delete"
+
+                            match deleted with
+                            | Some timestamp ->
+                                Assert.That(timestamp.ToUnixTimeMilliseconds(), Is.InRange(started, finished), $"{kind}: DeletedAt during delete")
+                            | None -> Assert.Fail($"{kind}: missing DeletedAt after delete")
+
+                            do! undeleteAsync resource id
+                            let! restored = readDeletedAtAsync "after undelete"
+                            Assert.That(restored.IsNone, Is.True, $"{kind}: DeletedAt after undelete")
+                        })
+            else
+                let! correlationId = deleteAsync resource id
+                deleteCorrelationId <- correlationId
+                do! undeleteAsync resource id
+
             let! reminderId = findReminderAsync state resource deleteCorrelationId
             let! before = eventCountsAsync state resource id
             Assert.That(before, Has.Length.EqualTo 1, $"{kind}: one stored record before the reminder.")
@@ -841,6 +976,9 @@ type PhysicalDeletionAspireTests() =
 
             do! assertKeptAsync state resource id before "an undeleted resource keeps its events after its old reminder."
             do! assertReadsUndeletedAsync resource id
+
+            if checkCreatorLifecycle then
+                writeReceipt "creator-lifecycle" kind "same identity throughout; DeletedAt absent after create, within delete bounds, cleared after undelete"
 
             writeReceipt
                 "undeleted-survives"
@@ -915,7 +1053,7 @@ type PhysicalDeletionAspireTests() =
 
     /// Counts the events in each stored record of a branch or Reference, found by the ID its Created event holds.
     member private _.StoredEventCountsAsync (state: TestHostState) (stateName: string) (createdIdField: string) (id: Guid) =
-        QueryDefinition($"SELECT VALUE ARRAY_LENGTH(c.State) FROM c WHERE c.GrainType = @grainType AND c.State[0].Event.created.{createdIdField} = @id")
+        QueryDefinition($"SELECT VALUE ARRAY_LENGTH(c.State) FROM c WHERE c.PartitionKey2 = @grainType AND c.State[0].Event.created.{createdIdField} = @id")
             .WithParameter("@grainType", stateName)
             .WithParameter("@id", $"{id}")
         |> fun query -> (queryAsync state query: Task<int list>)

@@ -8,6 +8,7 @@ open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Server.Security
 open Grace.Server.Services
+open Grace.Server.Security
 open Grace.Server.Validations
 open Grace.Shared
 open Grace.Shared.Parameters.DirectoryVersion
@@ -163,7 +164,55 @@ module DirectoryVersion =
                             VisibilityAuthorization.canObserveBranchReference caller (fun _ -> branchAudience) (referenceVisibilityResource referenceDto))
         }
 
-    /// Gets references in the repository that the caller can observe at response time.
+    /// Finds the Reference a BranchActor.Get rebuild would take as the Branch's Rebase target: the BasedOn link of the
+    /// newest live Rebase among the Branch's References, newest by creation time and then ReferenceId, as the
+    /// latest-by-type read orders them. The rebuild reads Rebase References only while AutoRebase is enabled.
+    let internal selectedRebaseTargetId (branchDto: BranchDto) (branchReferences: ReferenceDto seq) =
+        if not branchDto.AutoRebaseEnabled then
+            None
+        else
+            branchReferences
+            |> Seq.filter (fun referenceDto ->
+                referenceDto.ReferenceType = ReferenceType.Rebase
+                && referenceDto.DeletedAt.IsNone)
+            |> Seq.sortByDescending (fun referenceDto -> referenceDto.CreatedAt, referenceDto.ReferenceId)
+            |> Seq.tryHead
+            |> Option.bind (fun rebase ->
+                rebase.Links
+                |> Seq.tryPick (fun link ->
+                    match link with
+                    | ReferenceLinkType.BasedOn referenceId -> Some referenceId
+                    | _ -> None))
+
+    /// Keeps the rejections the folded Branch events can't decide alone. A BranchActor.Get rebuild raises when the base
+    /// it takes isn't a real Reference and no Promotion replaces it as BasedOn. That base is the selected Rebase target
+    /// when there is one; otherwise it is the durable base folded from the Branch's events, which `branchDto` holds
+    /// exactly, such as the empty BasedOn Repository initialization records before its first Promotion. Every other
+    /// projection input is either a creation fact the fold already holds or can't make Get raise. So only the selected
+    /// target is read, and only when the base isn't real does the Branch go to the stock read, which then decides
+    /// exactly as it always has: it raises, or returns a Branch whose creation facts equal the fold's.
+    let internal requireStockProjectionWhenBaseMissing
+        (readReference: ReferenceId -> Task<ReferenceDto>)
+        (readBranchProjection: BranchId -> Task<unit>)
+        (branchDto: BranchDto)
+        (branchReferences: ReferenceDto seq)
+        =
+        task {
+            match selectedRebaseTargetId branchDto branchReferences with
+            | None ->
+                if not (BranchDto.IsRealPublicReference branchDto.BasedOn) then
+                    do! readBranchProjection branchDto.BranchId
+            | Some targetId ->
+                let! target = readReference targetId
+
+                if not (BranchDto.IsRealPublicReference target) then
+                    do! readBranchProjection branchDto.BranchId
+        }
+
+    /// Gets references in the repository that the caller can observe at response time. The scan reads only the
+    /// Branch creation facts the visibility check uses, so it folds persisted Branch events instead of asking for the
+    /// latest-Reference projection; References come from getReferences and permissions from this request. The projection
+    /// rejections the fold can't decide alone, a missing base, are kept by requireStockProjectionWhenBaseMissing.
     let private getObservableReferences
         (context: HttpContext)
         (ownerId: OwnerId)
@@ -172,11 +221,32 @@ module DirectoryVersion =
         (correlationId: CorrelationId)
         =
         task {
-            let! branches = getBranches ownerId organizationId repositoryId Int32.MaxValue false correlationId
+            let! branches = getBranchesFromPersistedEvents ownerId organizationId repositoryId Int32.MaxValue false correlationId
             let visibleReferences = List<ReferenceDto>()
+            // Branches rebased onto the same Reference share one authoritative read of it per request.
+            let rebaseTargets = Dictionary<ReferenceId, ReferenceDto>()
+
+            let readRebaseTarget (referenceId: ReferenceId) =
+                task {
+                    match rebaseTargets.TryGetValue referenceId with
+                    | true, referenceDto -> return referenceDto
+                    | false, _ ->
+                        let referenceActorProxy = Reference.CreateActorProxy referenceId repositoryId correlationId
+                        let! referenceDto = referenceActorProxy.Get correlationId
+                        rebaseTargets[referenceId] <- referenceDto
+                        return referenceDto
+                }
+
+            let readBranchProjection (branchId: BranchId) =
+                task {
+                    let branchActorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
+                    let! _ = branchActorProxy.Get correlationId
+                    return ()
+                }
 
             for branchDto in branches do
                 let! branchReferences = getReferences repositoryId branchDto.BranchId Int32.MaxValue correlationId
+                do! requireStockProjectionWhenBaseMissing readRebaseTarget readBranchProjection branchDto branchReferences
                 let! observableReferences = getObservableLiveReferencesInBranch context branchDto branchReferences
                 visibleReferences.AddRange(observableReferences)
 
@@ -350,6 +420,42 @@ module DirectoryVersion =
                 )
                 .Length
 
+    /// Check all candidates before allowing the first write. The Branch is never stored on the content.
+    let private canStage (context: HttpContext) (parameters: DirectoryVersionParameters) =
+        task {
+            let ids = getGraceIds context
+            let correlationId = getCorrelationId context
+
+            let target, candidates =
+                match parameters with
+                | :? CreateParameters as single -> single.BranchId, Seq.singleton single.DirectoryVersion
+                | :? SaveDirectoryVersionsParameters as batch -> batch.BranchId, seq batch.DirectoryVersions
+                | _ -> String.Empty, Seq.empty
+
+            match Guid.TryParse target with
+            | true, branchId when branchId <> Guid.Empty ->
+                let! policy = PermissionEvaluatorDefaults.directoryWritePolicy ids branchId context.User correlationId
+
+                match policy with
+                | Some paths when
+                    candidates
+                    |> Seq.forall (fun node ->
+                        node.RepositoryId = ids.RepositoryId
+                        && Authorization.canStageDirectory paths node.RelativePath)
+                    ->
+                    let actor = Branch.CreateActorProxy branchId ids.RepositoryId correlationId
+                    let! branch = actor.Get correlationId
+
+                    return
+                        branch.BranchId = branchId
+                        && branch.RepositoryId = ids.RepositoryId
+                        && branch.OwnerId = ids.OwnerId
+                        && branch.OrganizationId = ids.OrganizationId
+                        && branch.DeletedAt.IsNone
+                | _ -> return false
+            | _ -> return false
+        }
+
     /// Coordinates command processing for Grace Server. Each validation carries where its input came from, and only the
     /// first failed validation, in order, is described in the error.
     let private processCommandWithValidationOrigins<'T, 'Origin when 'T :> DirectoryVersionParameters>
@@ -367,11 +473,27 @@ module DirectoryVersion =
                 let! validationsPassed = validationResults |> allPass
 
                 if validationsPassed then
-                    let! cmd = command parameters context
+                    let! allowed =
+                        task {
+                            try
+                                let! decision = canStage context parameters
+                                return Some decision
+                            with
+                            | _ -> return None
+                        }
 
-                    match cmd with
-                    | Ok graceReturnValue -> return! context |> result200Ok graceReturnValue
-                    | Error graceError -> return! context |> result400BadRequest graceError
+                    match allowed with
+                    | None ->
+                        return!
+                            (setStatusCode 503
+                             >=> text PermissionEvaluation.UnavailableMessage)
+                                earlyReturn
+                                context
+                    | Some false -> return! RequestErrors.FORBIDDEN "Forbidden." earlyReturn context
+                    | Some true ->
+                        match! command parameters context with
+                        | Ok graceReturnValue -> return! context |> result200Ok graceReturnValue
+                        | Error graceError -> return! context |> result400BadRequest graceError
                 else
                     let mutable errorMessage = None
                     let mutable index = 0
@@ -882,7 +1004,7 @@ module DirectoryVersion =
                             $"{parameters.RepositoryId}"
                             parameters.CorrelationId
                             DirectoryVersionError.RepositoryDoesNotExist
-                        DirectoryVersion.directoryIdExists
+                        DirectoryVersion.zipRootExists
                             (Guid.Parse(parameters.DirectoryVersionId))
                             repositoryId
                             parameters.CorrelationId
@@ -897,12 +1019,7 @@ module DirectoryVersion =
                     |]
 
                 /// Implements query for the server request pipeline.
-                let query (context: HttpContext) (maxCount: int) (actorProxy: IDirectoryVersionActor) =
-                    task {
-                        let! zipFile = actorProxy.GetZipFileUri(getCorrelationId context)
-                        logToConsole $"In DirectoryVersion.GetZipFile: zipFile: {zipFile}."
-                        return zipFile
-                    }
+                let query (context: HttpContext) (maxCount: int) (actorProxy: IDirectoryVersionActor) = actorProxy.GetZipFileUri(getCorrelationId context)
 
                 let! parameters = context |> parse<GetZipFileParameters>
                 context.Items[ nameof GetZipFileParameters ] <- parameters

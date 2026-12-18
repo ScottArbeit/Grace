@@ -23,6 +23,9 @@ GetUploadMetadataForFilesParameters:
     - $ref: '#/StorageParameters'
   type: object
   properties:
+    BranchId:
+      description: Required when relying on BranchWriter. Omit for Repository-wide uploads. Use the same BranchId throughout an UploadSession.
+      type: string
     FileVersions:
       type: array
       items:
@@ -34,6 +37,9 @@ GetUploadUriParameters:
     - $ref: '#/StorageParameters'
   type: object
   properties:
+    BranchId:
+      description: Required when relying on BranchWriter. Omit for Repository-wide uploads. Use the same BranchId throughout an UploadSession.
+      type: string
     FileVersions:
       type: array
       items:
@@ -88,6 +94,9 @@ GetContentBlockUploadUriParameters:
     - $ref: '#/StorageParameters'
   type: object
   properties:
+    BranchId:
+      description: Required when relying on BranchWriter. Omit for Repository-wide uploads. Use the same BranchId throughout an UploadSession.
+      type: string
     UploadSessionId:
       type: string
       format: uuid
@@ -158,6 +167,9 @@ UploadSessionStorageParameters:
     - $ref: '#/StorageParameters'
   type: object
   properties:
+    BranchId:
+      description: Required when relying on BranchWriter. Omit for Repository-wide uploads. Use the same BranchId throughout an UploadSession.
+      type: string
     UploadSessionId:
       type: string
       format: uuid
@@ -186,6 +198,9 @@ StartUploadSession:
   description: Event payload recorded when a manifest upload session starts.
   type: object
   properties:
+    BranchId:
+      type: [string, 'null']
+      format: uuid
     UploadSessionId:
       type: string
       format: uuid
@@ -511,6 +526,9 @@ UploadSessionDto:
   description: Server state snapshot for a manifest upload session.
   type: object
   properties:
+    BranchId:
+      type: [string, 'null']
+      format: uuid
     Class:
       type: string
       enum:

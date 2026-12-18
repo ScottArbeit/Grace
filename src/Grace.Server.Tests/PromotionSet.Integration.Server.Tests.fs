@@ -50,16 +50,6 @@ module private PromotionSetIntegrationHelpers =
             return body
         }
 
-    /// Posts status contains to the running test server.
-    let postStatusContainsAsync route parameters (expectedStatus: HttpStatusCode) expectedText =
-        task {
-            let! response = postAsync route (createJsonContent parameters)
-            let! body = response.Content.ReadAsStringAsync()
-            Assert.That(response.StatusCode, Is.EqualTo(expectedStatus), body)
-            Assert.That(body, Does.Contain(expectedText))
-            return body
-        }
-
     /// Requires property and fails the test when missing.
     let private requireProperty (name: string) (element: JsonElement) =
         let mutable property = Unchecked.defaultof<JsonElement>
@@ -168,13 +158,19 @@ module private PromotionSetIntegrationHelpers =
         returnValue |> requireProperty "Status" |> ignore
 
     /// Gets promotion set from the running test server.
-    let getPromotionSetAsync repositoryId promotionSetId =
+    let getPromotionSetAsync repositoryId promotionSetId targetBranchId =
         task {
             let parameters = scoped (GetPromotionSetParameters()) repositoryId promotionSetId
-            let! response = postAsync "/promotion-set/get" (createJsonContent parameters)
-            let! body = response.Content.ReadAsStringAsync()
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
-            return body
+            let! body = postOkAsync "/promotion-set/get" parameters
+
+            let dto =
+                (deserialize<GraceReturnValue<PromotionSetDto>> body)
+                    .ReturnValue
+
+            assertPromotionSetDtoPayload body promotionSetId ownerId organizationId repositoryId targetBranchId
+            Assert.That(dto.PromotionSetId, Is.EqualTo(Guid.Parse promotionSetId))
+            Assert.That(dto.RepositoryId, Is.EqualTo(Guid.Parse repositoryId))
+            return dto
         }
 
     /// Gets events from the running test server.
@@ -223,8 +219,8 @@ module private PromotionSetIntegrationHelpers =
         let parameters = scoped (ApplyPromotionSetParameters()) repositoryId promotionSetId
         postBadRequestContainsAsync "/promotion-set/apply" parameters expectedText
 
-    /// Defines resolve conflicts current failure behavior for the surrounding tests used by the server integration promotion Set Integration scenario.
-    let resolveConflictsCurrentFailureAsync repositoryId promotionSetId stepId =
+    /// Requires conflict resolution to reject a failed set before processing any decisions.
+    let resolveConflictsBadRequestAsync repositoryId promotionSetId stepId =
         let parameters = scoped (ResolvePromotionSetConflictsParameters()) repositoryId promotionSetId
         parameters.StepId <- stepId
         parameters.StepsComputationAttempt <- 1
@@ -234,11 +230,7 @@ module private PromotionSetIntegrationHelpers =
                 { FilePath = "src/app.fs"; Accepted = true; OverrideContentArtifactId = Option.None }
             ]
 
-        postStatusContainsAsync
-            $"/promotion-set/{promotionSetId}/resolve-conflicts"
-            parameters
-            HttpStatusCode.BadRequest
-            "PromotionSet is not blocked for conflict resolution."
+        postBadRequestContainsAsync $"/promotion-set/{promotionSetId}/resolve-conflicts" parameters "PromotionSet is not blocked for conflict resolution."
 
     /// Defines delete behavior for the surrounding tests used by the server integration promotion Set Integration scenario.
     let deleteAsync repositoryId promotionSetId =
@@ -262,8 +254,13 @@ type PromotionSetRouteIntegrationTests() =
             let targetBranchId = repositoryDefaultBranchIds[0]
             let! promotionSetId = PromotionSetIntegrationHelpers.createAsync repositoryId targetBranchId
 
-            let! created = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId
-            PromotionSetIntegrationHelpers.assertPromotionSetDtoPayload created promotionSetId ownerId organizationId repositoryId targetBranchId
+            let! created = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId targetBranchId
+            Assert.That(created.TargetBranchId, Is.EqualTo(Guid.Parse targetBranchId))
+            Assert.That(created.Status, Is.EqualTo(PromotionSetStatus.Ready))
+            Assert.That(created.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.NotComputed))
+            Assert.That(created.Steps, Is.Empty)
+            Assert.That(created.DeletedAt.IsNone, Is.True)
+
 
             let! recomputeBody = PromotionSetIntegrationHelpers.recomputeAsync repositoryId promotionSetId "hosted proof empty set"
 
@@ -281,8 +278,17 @@ type PromotionSetRouteIntegrationTests() =
 
             do! PromotionSetIntegrationHelpers.updateInputPromotionsAsync repositoryId promotionSetId [ firstPointer; secondPointer ]
 
-            let! updated = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId
-            PromotionSetIntegrationHelpers.assertPromotionSetDtoPayload updated promotionSetId ownerId organizationId repositoryId targetBranchId
+            let! updated = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId targetBranchId
+            Assert.That(updated.Status, Is.EqualTo(PromotionSetStatus.Failed))
+            Assert.That(updated.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.ComputeFailed))
+
+            Assert.That(
+                updated.Steps
+                |> List.map (fun step -> step.OriginalPromotion),
+                Is.EqualTo([ firstPointer; secondPointer ])
+            )
+
+            Assert.That(updated.DeletedAt.IsNone, Is.True)
 
             let! eventsBeforeDelete = PromotionSetIntegrationHelpers.getEventsAsync repositoryId promotionSetId
 
@@ -298,13 +304,17 @@ type PromotionSetRouteIntegrationTests() =
                     "recomputeFailed"
                 |]
 
-            let! _ = PromotionSetIntegrationHelpers.resolveConflictsCurrentFailureAsync repositoryId promotionSetId (Guid.NewGuid().ToString())
+            let! _ = PromotionSetIntegrationHelpers.resolveConflictsBadRequestAsync repositoryId promotionSetId (string updated.Steps[0].StepId)
 
             let! _ = PromotionSetIntegrationHelpers.applyBadRequestAsync repositoryId promotionSetId "DirectoryVersion was not found"
 
             do! PromotionSetIntegrationHelpers.deleteAsync repositoryId promotionSetId
-            let! deleted = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId
-            PromotionSetIntegrationHelpers.assertPromotionSetDtoPayload deleted promotionSetId ownerId organizationId repositoryId targetBranchId
+            let! deleted = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId targetBranchId
+            Assert.That(deleted.Status, Is.EqualTo(PromotionSetStatus.Failed))
+            Assert.That(deleted.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.ComputeFailed))
+            Assert.That(deleted.Steps, Is.EqualTo(updated.Steps))
+            Assert.That(deleted.DeletedAt.IsSome, Is.True)
+            Assert.That(deleted.DeleteReason, Is.EqualTo("integration lifecycle cleanup"))
 
             let! eventsAfterDelete = PromotionSetIntegrationHelpers.getEventsAsync repositoryId promotionSetId
 
