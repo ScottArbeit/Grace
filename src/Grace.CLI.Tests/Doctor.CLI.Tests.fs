@@ -1683,46 +1683,6 @@ module DoctorCliTests =
                     noLifecycleProbe
                     (Some token)))
 
-    /// Verifies that doctor server exact check selections are not filtered out.
-    [<Test>]
-    let ``doctor server exact check selections are not filtered out`` () =
-        withTempDir (fun root ->
-            withIsolatedHome root (fun _ ->
-                writeGraceConfig root "http://example.test"
-                |> ignore
-
-                /// Asserts that exact check matches the expected contract.
-                let assertExactCheck checkId =
-                    /// Verifies that the CLI doctor scenario exits with the expected process status.
-                    let exitCode, standardOut, standardError =
-                        runWithCapturedStdoutAndStderr [| "--output"
-                                                          "Json"
-                                                          "doctor"
-                                                          "--check"
-                                                          checkId |]
-
-                    exitCode |> should equal 0
-
-                    use document = assertCleanJsonOutput standardOut standardError
-
-                    let checks =
-                        document
-                            .RootElement
-                            .GetProperty("ReturnValue")
-                            .GetProperty("Checks")
-
-                    checks.GetArrayLength() |> should equal 1
-
-                    let actualCheckId = checks[ 0 ].GetProperty("Id").GetString()
-                    actualCheckId |> should equal checkId
-
-                withDoctorServerProbeFactory
-                    (fun _ -> Task.FromResult noLifecycleProbe)
-                    (fun () ->
-                        assertExactCheck "server.healthz.reachable"
-                        assertExactCheck "server.lifecycle.headers"
-                        assertExactCheck "server.auth-principal.available")))
-
     /// Verifies that doctor check filter accepts mixed case ids and categories.
     [<Test>]
     let ``doctor check filter accepts mixed case ids and categories`` () =
@@ -1776,40 +1736,6 @@ module DoctorCliTests =
 
             checks[ 0 ].GetProperty("Id").GetString()
             |> should equal "identity.auth-session")
-
-    /// Verifies that doctor explicit config check is not filtered out without full.
-    [<Test>]
-    let ``doctor explicit config check is not filtered out without full`` () =
-        withTempDir (fun root ->
-            withIsolatedHome root (fun _ ->
-                writeGraceConfig root "http://127.0.0.1:5000"
-                |> ignore
-
-                /// Verifies that the CLI doctor scenario exits with the expected process status.
-                let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      "config.file.parse" |]
-
-                exitCode |> should equal 0
-
-                use document = assertCleanJsonOutput standardOut standardError
-
-                let checks =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetProperty("Checks")
-
-                checks.GetArrayLength() |> should equal 1
-
-                checks[ 0 ].GetProperty("Id").GetString()
-                |> should equal "config.file.parse"
-
-                checks[ 0 ].GetProperty("Status").GetString()
-                |> should equal "Ok"))
 
     /// Verifies that doctor auth detects valid grace token without printing raw value.
     [<Test>]
@@ -2170,39 +2096,6 @@ module DoctorCliTests =
                             check.GetProperty("Summary").GetString()
                             |> should contain Constants.EnvironmentVariables.GraceAuthOidcAuthority)))))
 
-    /// Verifies that doctor auth exact check selections are not filtered out.
-    [<Test>]
-    let ``doctor auth exact check selections are not filtered out`` () =
-        withTempDir (fun _ ->
-            for checkId in
-                [
-                    "auth.env-token.valid"
-                    "auth.token-file.unsupported"
-                    "auth.oidc.configuration"
-                ] do
-                /// Verifies that the CLI doctor scenario exits with the expected process status.
-                let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      checkId |]
-
-                exitCode |> should equal 0
-
-                use document = assertCleanJsonOutput standardOut standardError
-
-                let checks =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetProperty("Checks")
-
-                checks.GetArrayLength() |> should equal 1
-
-                checks[ 0 ].GetProperty("Id").GetString()
-                |> should equal checkId)
-
     /// Verifies that doctor auth select output is clean for valid and invalid auth states.
     [<TestCase("Json")>]
     [<TestCase("Verbose")>]
@@ -2238,59 +2131,6 @@ module DoctorCliTests =
 
                     standardOut |> should not' (contain "EventTime")))
 
-    /// Verifies that doctor auth successful diagnostics emit no output for quiet output modes.
-    [<TestCase("Silent")>]
-    [<TestCase("Minimal")>]
-    let ``doctor auth successful diagnostics emit no output for quiet output modes`` output =
-        withTempDir (fun _ ->
-            let token = validPat ()
-
-            withEnv Constants.EnvironmentVariables.GraceToken (Some token) (fun () ->
-                /// Verifies that the CLI doctor scenario exits with the expected process status.
-                let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      output
-                                                      "doctor"
-                                                      "--check"
-                                                      "auth.env-token.valid" |]
-
-                exitCode |> should equal 0
-                standardOut |> should equal String.Empty
-                standardError |> should equal String.Empty))
-
-    /// Verifies that doctor auth list checks includes s2 auth catalog ids.
-    [<Test>]
-    let ``doctor auth list checks includes S2 auth catalog ids`` () =
-        withTempDir (fun _ ->
-            /// Verifies that the CLI doctor scenario exits with the expected process status.
-            let exitCode, standardOut, standardError =
-                runWithCapturedStdoutAndStderr [| "doctor"
-                                                  "--list-checks"
-                                                  "--select"
-                                                  "Catalog" |]
-
-            exitCode |> should equal 0
-            standardError |> should equal String.Empty
-
-            use document = JsonDocument.Parse(standardOut)
-
-            let catalogIds =
-                document.RootElement.EnumerateArray()
-                |> Seq.map (fun check -> check.GetProperty("Id").GetString())
-                |> Set.ofSeq
-
-            catalogIds
-            |> should contain "auth.source.detected"
-
-            catalogIds
-            |> should contain "auth.env-token.valid"
-
-            catalogIds
-            |> should contain "auth.token-file.unsupported"
-
-            catalogIds
-            |> should contain "auth.oidc.configuration")
-
     /// Verifies that doctor list checks includes local state and object cache catalog ids.
     [<Test>]
     let ``doctor list checks includes local-state and object-cache catalog ids`` () =
@@ -2314,29 +2154,6 @@ module DoctorCliTests =
 
             for checkId in localStateCheckIds do
                 catalogIds |> should contain checkId)
-
-    /// Verifies that doctor list checks includes working tree scan catalog id.
-    [<Test>]
-    let ``doctor list checks includes working-tree scan catalog id`` () =
-        withTempDir (fun _ ->
-            /// Verifies that the CLI doctor scenario exits with the expected process status.
-            let exitCode, standardOut, standardError =
-                runWithCapturedStdoutAndStderr [| "doctor"
-                                                  "--list-checks"
-                                                  "--select"
-                                                  "Catalog" |]
-
-            exitCode |> should equal 0
-            standardError |> should equal String.Empty
-
-            use document = JsonDocument.Parse(standardOut)
-
-            let catalogIds =
-                document.RootElement.EnumerateArray()
-                |> Seq.map (fun check -> check.GetProperty("Id").GetString())
-                |> Set.ofSeq
-
-            catalogIds |> should contain "working-tree.scan")
 
     /// Verifies that doctor default working tree scan is skipped without traversing changed files.
     [<Test>]

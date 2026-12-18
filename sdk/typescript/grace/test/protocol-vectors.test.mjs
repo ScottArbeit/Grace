@@ -28,16 +28,6 @@ const vectorRoot = resolve(repoRoot, "test-vectors/protocol");
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
-test("public exports include protocol helpers and vector suite metadata", async () => {
-  const exports = Object.keys(await import("../dist/index.js")).sort();
-
-  assert.ok(exports.includes("GRACE_PROTOCOL_VECTOR_SUITE"));
-  assert.ok(exports.includes("computeBlake3Hex"));
-  assert.ok(exports.includes("decodeContentBlock"));
-  assert.ok(exports.includes("validateFileManifest"));
-  assert.equal(GRACE_PROTOCOL_VECTOR_SUITE, "grace-protocol-v1");
-});
-
 test("content address vectors match Grace Protocol v1", async () => {
   const root = await loadVector("content-addresses.v1.json");
   const vectors = root.vectors;

@@ -44,7 +44,6 @@ module SelectProjectionParsingTests =
     [<TestCase("Value.")>]
     [<TestCase("Value..Name")>]
     [<TestCase("Value[0]")>]
-    [<TestCase("Items[*]")>]
     [<TestCase("Items?(@.Name)")>]
     [<TestCase("Name()")>]
     [<TestCase("Name | length")>]

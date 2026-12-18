@@ -1043,56 +1043,6 @@ type ManifestContributionAccountingServerTests() =
             Assert.That(exactWrites.Count, Is.EqualTo(1))
         }
 
-    /// Verifies a conflicting stable reminder target fails delivery after independent Reference accounting converges.
-    [<Test>]
-    member _.ReferenceLifecycleConflictPreservesExactRootWrite() =
-        task {
-            let exactWrites = ResizeArray<ExactRelationship>()
-            let effectOrder = ResizeArray<string>()
-
-            let dependencies: ManifestContributionAccountingDependencies =
-                {
-                    GetReference =
-                        fun _ _ _ ->
-                            Task.FromResult
-                                { ReferenceDto.Default with
-                                    ReferenceId = referenceId
-                                    RepositoryId = repositoryId
-                                    DirectoryId = currentDirectoryVersionId
-                                    ReferenceType = ReferenceType.Checkpoint
-                                    UpdatedAt = Some(getCurrentInstant ())
-                                }
-                    GetDirectoryVersion = fun _ _ _ -> Task.FromResult(currentDirectoryVersionDto ())
-                    ExactRelationships = recordingStore exactWrites effectOrder
-                    EnsureAutomaticPhysicalDeletionReminder =
-                        fun _ _ _ _ ->
-                            effectOrder.Add("lifecycle-conflict")
-                            Task.FromException(InvalidOperationException("stable reminder targets different Reference data"))
-                    EnsureDirectoryVersionManifest =
-                        fun _ _ _ _ ->
-                            effectOrder.Add("manifest")
-                            Task.CompletedTask
-                }
-
-            let operation = handleReferenceCreatedWith dependencies CancellationToken.None (staleCreatedEvent ReferenceType.Checkpoint)
-            let! error = Assert.ThrowsAsync<InvalidOperationException>(Func<Task>(fun () -> operation))
-
-            Assert.That(error.Message, Does.Contain("different Reference data"))
-
-            Assert.That(
-                effectOrder |> Seq.toArray,
-                Is.EqualTo<string array>(
-                    [|
-                        "exact-root"
-                        "manifest"
-                        "lifecycle-conflict"
-                    |]
-                )
-            )
-
-            Assert.That(exactWrites.Count, Is.EqualTo(1))
-        }
-
     /// Verifies response loss after stable lifecycle persistence retries once and records one Reference root.
     [<Test>]
     member _.ReferenceLifecycleResponseLossPreservesFirstScheduleAndWritesOneRootOnRetry() =

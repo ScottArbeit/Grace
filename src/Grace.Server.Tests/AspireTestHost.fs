@@ -721,12 +721,6 @@ module AspireTestHost =
 
     /// Groups shared helpers for fixture diagnostics.
     module FixtureDiagnostics =
-        /// Formats the progress message emitted before waiting for an Aspire resource to become healthy.
-        let formatResourceHealthWaitStartMessage resourceName restartContext = formatResourceHealthWaitStartProgress resourceName restartContext
-
-        /// Formats the progress message emitted after an Aspire resource reports healthy.
-        let formatResourceHealthWaitHealthyMessage resourceName restartContext = formatResourceHealthWaitHealthyProgress resourceName restartContext
-
         /// Defines redact connection string segments behavior for the surrounding tests used by the server integration aspire Test Host scenario.
         let private redactConnectionStringSegments (sensitivePrefixes: string list) (connectionString: string) =
             if String.IsNullOrWhiteSpace connectionString then

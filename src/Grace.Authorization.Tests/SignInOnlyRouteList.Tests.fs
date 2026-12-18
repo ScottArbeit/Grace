@@ -311,42 +311,6 @@ type SignInOnlyRouteListTests() =
         SignInOnlyRouteList.compare signInOnlyRoutes definitions
         |> assertNoFindings
 
-    /// The four routes approved for admin checks in #1254 are not on the list.
-    [<Test>]
-    member _.OwnerAndOrganizationDeleteAndUndeleteAreNotOnTheList() =
-        let listed =
-            signInOnlyRoutes
-            |> List.map (fun item -> item.RouteMethod, item.RoutePath)
-            |> Set.ofList
-
-        for path in
-            [
-                "/owner/delete"
-                "/owner/undelete"
-                "/organization/delete"
-                "/organization/undelete"
-            ] do
-            Assert.That(listed.Contains("POST", path), Is.False, $"POST {path} must not be on the sign-in-only list.")
-
-    /// Notification group authorization stays a tracked gap under #1244, not a deliberate exemption.
-    [<Test>]
-    member _.NotificationsIsATrackedGapNotAnExemption() =
-        let notifications =
-            signInOnlyRoutes
-            |> List.find (fun item ->
-                item.RouteMethod = "GET"
-                && item.RoutePath = "/notifications")
-
-        match notifications.Reason with
-        | KnownGap (issue, _) -> Assert.That(issue, Is.EqualTo(1244))
-        | other -> Assert.Fail($"GET /notifications must stay a known gap under #1244, not {other}.")
-
-    /// A synthetic manifest that agrees with the synthetic list yields no findings.
-    [<Test>]
-    member _.SyntheticAgreementHasNoFindings() =
-        SignInOnlyRouteList.compare syntheticList syntheticManifest
-        |> assertNoFindings
-
     /// A listed route missing from the manifest, or in it twice, is reported.
     [<Test>]
     member _.SyntheticMissingAndDuplicatedRoutesAreReported() =

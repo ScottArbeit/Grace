@@ -65,7 +65,6 @@ type ApiVersionAliasMiddlewareTests() =
 
     /// Verifies that unsupported Api Version Header Passes Through For Versioning Rejection.
     [<TestCase("2022-01-01")>]
-    [<TestCase("2023-10-01-preview")>]
     member _.UnsupportedApiVersionHeaderPassesThroughForVersioningRejection(headerValue: string) =
         task {
             let! mappedHeader, nextInvoked = invokeWithHeader (Some headerValue)

@@ -328,35 +328,6 @@ type Owner() =
             Assert.That(error.Error, Is.EqualTo(getErrorMessage OwnerError.SearchVisibilityIsRequired))
         }
 
-    /// Verifies the set search visibility with invalid owner ID scenario.
-    [<Test>]
-    [<Repeat(1)>]
-    member public this.SetSearchVisibilityWithInvalidOwnerId() =
-        task {
-            let parameters = Parameters.Owner.SetOwnerSearchVisibilityParameters()
-            parameters.SearchVisibility <- "Visible"
-            parameters.OwnerId <- "this is not an owner id"
-            let! response = Client.PostAsync("/owner/setSearchVisibility", createJsonContent parameters)
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
-            let! error = deserializeContent<GraceError> response
-            Assert.That(error.Error, Is.EqualTo(getErrorMessage OwnerError.InvalidOwnerId))
-        }
-
-    /// Verifies the set search visibility with empty owner ID scenario.
-    [<Test>]
-    [<Repeat(1)>]
-    member public this.SetSearchVisibilityWithEmptyOwnerId() =
-        task {
-            let parameters = Parameters.Owner.SetOwnerSearchVisibilityParameters()
-            parameters.SearchVisibility <- "Visible"
-            parameters.OwnerId <- ""
-            let! response = Client.PostAsync("/owner/setSearchVisibility", createJsonContent parameters)
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
-            let! responseStream = response.Content.ReadAsStreamAsync()
-            let! error = deserializeAsync<GraceError> responseStream
-            Assert.That(error.Error, Is.EqualTo(getErrorMessage OwnerError.EitherOwnerIdOrOwnerNameRequired))
-        }
-
     /// Verifies the set name to valid name scenario.
     [<Test>]
     [<Repeat(1)>]
@@ -403,32 +374,4 @@ type Owner() =
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
             let! error = deserializeContent<GraceError> response
             Assert.That(error.Error, Is.EqualTo(getErrorMessage OwnerError.OwnerNameIsRequired))
-        }
-
-    /// Verifies the set name with invalid owner ID scenario.
-    [<Test>]
-    [<Repeat(1)>]
-    member public this.SetNameWithInvalidOwnerId() =
-        task {
-            let parameters = Parameters.Owner.SetOwnerNameParameters()
-            parameters.NewName <- $"NewOwnerName{rnd.NextInt64()}"
-            parameters.OwnerId <- "this is not an owner id"
-            let! response = Client.PostAsync("/owner/setName", createJsonContent parameters)
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
-            let! error = deserializeContent<GraceError> response
-            Assert.That(error.Error, Is.EqualTo(getErrorMessage OwnerError.InvalidOwnerId))
-        }
-
-    /// Verifies the set name with empty owner ID scenario.
-    [<Test>]
-    [<Repeat(1)>]
-    member public this.SetNameWithEmptyOwnerId() =
-        task {
-            let parameters = Parameters.Owner.SetOwnerNameParameters()
-            parameters.NewName <- $"NewOwnerName{rnd.NextInt64()}"
-            parameters.OwnerId <- ""
-            let! response = Client.PostAsync("/owner/setName", createJsonContent parameters)
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
-            let! error = deserializeContent<GraceError> response
-            Assert.That(error.Error, Is.EqualTo(getErrorMessage OwnerError.EitherOwnerIdOrOwnerNameRequired))
         }

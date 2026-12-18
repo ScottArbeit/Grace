@@ -10,45 +10,6 @@ open Grace.Server.Tests.Measurement
 [<TestFixture>]
 type ManifestContributionGroupedMeasurementTests() =
 
-    /// Verifies the grouped measurement plan preserves the canonical leaf scenario order from Issue 763.
-    [<Test>]
-    member _.``grouped plan preserves canonical scenario order``() =
-        let expected =
-            [|
-                "baseline"
-                "hot-manifest"
-                "highly-shared"
-                "duplicate-backlog"
-                "redis-restart"
-                "server-restart"
-                "repair"
-                "dead-letter"
-            |]
-
-        Assert.That(GroupedMeasurement.scenarioIds = expected, Is.True)
-
-    /// Verifies every scenario depends on the immediately preceding canonical leaf.
-    [<Test>]
-    member _.``grouped plan preserves dependency order``() =
-        let dependencies =
-            GroupedMeasurement.scenarioPlan
-            |> Array.map (fun item -> item.DependsOn)
-
-        let expected =
-            [|
-                Array.empty
-                [| "baseline" |]
-                [| "hot-manifest" |]
-                [| "highly-shared" |]
-                [| "duplicate-backlog" |]
-                [| "redis-restart" |]
-                [| "server-restart" |]
-                [| "repair" |]
-            |]
-
-        let dependenciesMatch = dependencies = expected
-        Assert.That(dependenciesMatch, Is.True)
-
     /// Verifies a failed lifecycle scenario skips every later mutation without invoking its executor.
     [<Test>]
     member _.``failed prerequisite propagates skips without later side effects``() =

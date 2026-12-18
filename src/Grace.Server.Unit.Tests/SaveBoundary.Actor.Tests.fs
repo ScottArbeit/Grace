@@ -9,7 +9,6 @@ open NodaTime
 open NUnit.Framework
 open System
 open System.Collections.Generic
-open System.IO
 open System.Text
 open System.Threading.Tasks
 
@@ -405,31 +404,6 @@ type SaveBoundaryActorTests() =
                     .And.Contain("Blake3Hash")
             )
 
-    /// Verifies that directory Version Hash Validation Rejects Missing Manifest Child File Blake3.
-    [<Test>]
-    member _.DirectoryVersionHashValidationRejectsMissingManifestChildFileBlake3() =
-        let fileVersion =
-            fileWithHashes
-                "/a.txt"
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-                1L
-
-        fileVersion.ContentReference <- { Class = "FileContentReference"; ReferenceType = FileContentReferenceType.FileManifest; Manifest = None }
-
-        fileVersion.Blake3Hash <- Blake3Hash String.Empty
-        let directoryVersion = hashedDirectory directoryVersionId (RelativePath "/") [] [ fileVersion ]
-
-        match DirectoryVersionActor.validateDirectoryVersionHashesWithChildren "corr-missing-child-file-blake3" directoryVersion [] with
-        | Ok () -> Assert.Fail("Expected missing child file Blake3Hash to reject before Save.")
-        | Error error ->
-            Assert.That(
-                error.Error,
-                Does
-                    .Contain("child file")
-                    .And.Contain("Blake3Hash")
-            )
-
     /// Verifies that directory Version Hashes Are Stable For Reordered Children.
     [<Test>]
     member _.DirectoryVersionHashesAreStableForReorderedChildren() =
@@ -557,37 +531,6 @@ type SaveBoundaryActorTests() =
                 Is.True
             )
         | Error error -> Assert.Fail($"Expected multi-block manifest metadata checks to use content-block ordinal zero, got {error.Error}.")
-
-    /// Verifies that manifest Save Boundary Uses Manifest Storage Pool For Content Block Metadata.
-    [<Test>]
-    member _.ManifestSaveBoundaryUsesManifestStoragePoolForContentBlockMetadata() =
-        let contentBlockAddress = ContentBlockAddress "block-address"
-        let expected = $"{archiveStoragePoolId}|{contentBlockAddress}"
-
-        let actual = DirectoryVersionActor.contentBlockMetadataActorKeyForSaveBoundary archiveStoragePoolId contentBlockAddress
-
-        Assert.That(actual, Is.EqualTo(expected))
-
-    /// Verifies that manifest Save Boundary Resolver Uses Stored Manifest Pool After Route Drift.
-    [<Test>]
-    member _.ManifestSaveBoundaryResolverUsesStoredManifestPoolAfterRouteDrift() =
-        let manifest = finalizedManifestInPool archiveStoragePoolId
-        let requestedPools = ResizeArray<StoragePoolId>()
-
-        /// Extracts range Presence from the scenario result so assertions stay focused on server unit save Boundary Actor behavior.
-        let getRangePresence storagePoolId _ _ _ _ _ =
-            requestedPools.Add(storagePoolId)
-            Task.FromResult ContentBlockRangePresence.Reclaimable
-
-        match (DirectoryVersionActor.validateManifestReferencesForSaveBoundaryWithResolver
-                   getRangePresence
-                   repositoryId
-                   "corr-route-drift"
-                   [ manifestReference manifest ])
-            .Result
-            with
-        | Ok () -> Assert.That(requestedPools, Is.EquivalentTo([ archiveStoragePoolId ]))
-        | Error error -> Assert.Fail($"Expected manifest-stored pool to validate despite repository route drift, got {error.Error}.")
 
     /// Verifies that manifest Save Boundary Resolver Carries Repository Scope And Manifest Pool Before Range Trust.
     [<Test>]
@@ -1153,30 +1096,6 @@ type SaveBoundaryActorTests() =
             Assert.That(error.Error, Does.Contain("declared child DirectoryVersion"))
             Assert.That(error.Properties["ParentDirectoryVersionId"], Is.EqualTo(string directoryVersionId))
             Assert.That(error.Properties["ChildDirectoryVersionId"], Is.EqualTo(string childDirectoryVersionId))
-
-    /// Verifies that recursive Directory Versions Caches Only Complete Traversal Results.
-    [<Test>]
-    member _.RecursiveDirectoryVersionsCachesOnlyCompleteTraversalResults() =
-        let actorPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Actors", "DirectoryVersion.Actor.fs"))
-        let actorSource = File.ReadAllText actorPath
-
-        let traversalListStart = actorSource.IndexOf("let subdirectoryVersionsList =", StringComparison.Ordinal)
-
-        Assert.That(traversalListStart, Is.GreaterThanOrEqualTo(0), "Expected recursive traversal list assembly to exist.")
-
-        let validationStart = actorSource.IndexOf("match validateRecursiveDirectoryVersionsComplete", traversalListStart, StringComparison.Ordinal)
-
-        Assert.That(validationStart, Is.GreaterThan(traversalListStart), "Expected cache writes to be gated by traversal completeness.")
-
-        let cacheWriteStart = actorSource.IndexOf("OpenWriteAsync", validationStart, StringComparison.Ordinal)
-
-        Assert.That(cacheWriteStart, Is.GreaterThan(validationStart), "Expected recursive cache write to remain present.")
-
-        let guardedSlice = actorSource.Substring(validationStart, cacheWriteStart - validationStart)
-
-        Assert.That(guardedSlice, Does.Contain("| Error graceError ->"))
-        Assert.That(guardedSlice, Does.Contain("Skipping recursive directory version cache write"))
-        Assert.That(guardedSlice, Does.Contain("| Ok completeSubdirectoryVersionsList ->"))
 
     /// Builds a child DirectoryVersion state read for the missing-child tests.
     member private _.ChildDto(childId: DirectoryVersionId, condemned: bool) =

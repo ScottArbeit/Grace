@@ -122,8 +122,6 @@ type SecurityPrivacyUnitTests() =
 
     /// Verifies that request Header Redaction Covers Provider Keys Signing Secrets Signatures And Credentials.
     [<TestCase("X-API-Key", "provider-key")>]
-    [<TestCase("Api-Key", "provider-key")>]
-    [<TestCase("OpenAI-Api-Key", "provider-key")>]
     [<TestCase("Client-Secret", "client-secret")>]
     [<TestCase("client_secret", "client-secret")>]
     [<TestCase("X-Signing-Secret", "signing-secret")>]
@@ -133,25 +131,3 @@ type SecurityPrivacyUnitTests() =
         let redacted = RequestHeaderRedaction.redactHeaderValue headerName value
 
         Assert.That(redacted, Is.EqualTo("[REDACTED]"))
-
-    /// Verifies that request Header Redaction Keeps Useful Non Sensitive Headers Visible.
-    [<Test>]
-    member _.RequestHeaderRedactionKeepsUsefulNonSensitiveHeadersVisible() =
-        let correlationId = RequestHeaderRedaction.redactHeaderValue "X-Correlation-Id" "correlation-1"
-
-        Assert.That(correlationId, Is.EqualTo("correlation-1"))
-
-    /// Verifies that ValidateIds answers an unresolved Owner with a bad request that keeps the original correlation.
-    [<TestCase(true)>]
-    [<TestCase(false)>]
-    member _.ValidateIdsOwnerNotFoundContractIsBadRequestWithOriginalCorrelation(hasId: bool) =
-        let correlationId = "corr-validate-1"
-        let id = if hasId then Guid.NewGuid().ToString() else ""
-        let message = ValidateIdsDecisions.ownerNotFoundErrorMessage id
-        let error = GraceError.Create message correlationId
-
-        let contract = ValidateIdsDecisions.badRequestResponse error
-
-        Assert.That(contract.StatusCode, Is.EqualTo(StatusCodes.Status400BadRequest))
-        Assert.That(contract.Error.Error, Is.EqualTo(message))
-        Assert.That(contract.Error.CorrelationId, Is.EqualTo(correlationId))

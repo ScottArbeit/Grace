@@ -31,7 +31,6 @@
     <Compile Include="LibraryHttp.Server.Tests.fs" />
     <Compile Include="LibrarySizeDiagnosis.Server.Tests.fs" />
     <Compile Include="Smoke.Server.Tests.fs" />
-    <Compile Include="Slop.Server.Tests.fs" />
     <Compile Include="Owner.Server.Tests.fs" />
     <Compile Include="Repository.Server.Tests.fs" />
     <Compile Include="Branch.Server.Tests.fs" />

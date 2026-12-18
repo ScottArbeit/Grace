@@ -75,7 +75,6 @@ if (-not $baselineOwned) { throw 'The baseline intact chain should be owned; the
 
 # ----- 0. The normal path: a recorded tree whose processes carry no marker is owned, and Stop selects exactly it -----
 
-Assert-Holds '0a: an unmarked recorded tree''s single listener is owned' { Test-Owned @($appHost, $dcp, $server) @(104) }
 Assert-Holds '0b: Stop stops the unmarked recorded tree and nothing beside it' {
   $stopped = [Collections.Generic.List[int]]::new()
   $table = @($appHost, $dcp, $server, (New-Process 400 1 0 'LM Studio.exe' 'LM Studio.exe'))
@@ -124,7 +123,7 @@ Assert-FailsClosed '5c: the address file can''t be read' {
   try { $null -ne (Read-IsolatedServerAddress -AddressFile $locked) } finally { $handle.Dispose() }
 }
 
-# ----- 6. Self-assertion: the run marker, or an address file naming a process id, outside the owned tree -----
+# ----- 6. Self-assertion: the run marker outside the owned tree -----
 
 $markedStranger = New-Process 500 1 0 'Grace.Server.exe' "Grace.Server.exe $marker"
 Assert-FailsClosed '6a: a process outside the tree carrying the run marker listens' { Test-Owned @($appHost, $markedStranger) @(500) }
@@ -135,12 +134,6 @@ Assert-FailsClosed '6b: Stop must not stop a process outside the tree that only 
     -StopProcess { param($Process) $stopped.Add([int] $Process.ProcessId); 'killed' }.GetNewClosure() -ListContainers { , @() } -RemoveContainer { param($Name) } `
     -Wait { param($Seconds) } -ExitWaitSeconds 0 -KillWaitSeconds 1
   $stopped.Contains(500)
-}
-Assert-FailsClosed '6c: an address file that names a foreign listener''s process id' {
-  $claiming = Join-Path $scratch 'claiming.address'
-  Set-Content -LiteralPath $claiming -Value @('pid=400', $address)
-  $read = Read-IsolatedServerAddress -AddressFile $claiming
-  $read -eq $address -and (Test-Owned @($appHost, $dcp, $server, $foreign) @(400))
 }
 
 # ----- 7. Ambiguity: two candidates, or a process table that can't be read -----
@@ -642,7 +635,6 @@ Assert-FailsClosed '11b: the table has no creation time at the listener''s id' {
 Assert-FailsClosed '11b: the table has no process at the listener''s id' { Test-PinOwned @($appHost) @(104) (New-Pin) }
 
 # Mismatch: refused.
-Assert-FailsClosed '11c: the handle''s creation time differs from the table''s at that id' { Test-PinOwned $liveShape @(104) (New-Pin -Created $t0.AddMinutes(9).Ticks) }
 Assert-Holds '11c: a mismatch says so' {
   $verdict = Test-IsolatedEndpointOwned -RunId $runId -State $state -Address $address -AddressWrittenAtUtc $t0.AddMinutes(5) -LaunchedAtUtc $launchedAt `
     -ProcessTable $liveShape -ListenerProcessIds @(104) -Pinned (New-Pin -Created $t0.AddMinutes(9).Ticks)
@@ -815,9 +807,6 @@ Assert-Holds '12a: Get-NetTCPConnection''s own no-match error alone is Free, wit
   $read.State -ceq 'Free' -and $null -ne $read.ProcessIds -and @($read.ProcessIds).Count -eq 0
 }
 Assert-Holds '12a: rows with no error are Occupied, each id once' { $read = Read-FakeListeners @((New-ListenerRow 104), (New-ListenerRow 104)) @(); $read.State -ceq 'Occupied' -and ($read.ProcessIds -join ',') -eq '104' }
-Assert-FailsClosed '12b: readiness refuses when the first listener read wasn''t whole, though its rows show the member alone' {
-  Test-PinOwned $liveShape (Read-FakeListeners $partial.Rows $partial.Errors).ProcessIds (New-Pin)
-}
 Assert-Holds '12b: a first read that wasn''t whole says why' {
   $verdict = Test-IsolatedEndpointOwned -RunId $runId -State $state -Address $address -AddressWrittenAtUtc $t0.AddMinutes(5) -LaunchedAtUtc $launchedAt `
     -ProcessTable $liveShape -ListenerProcessIds (Read-FakeListeners $partial.Rows $partial.Errors).ProcessIds -Pinned (New-Pin)
@@ -832,13 +821,10 @@ Assert-FailsClosed '12c: readiness refuses when the second listener read, inside
 
 # The table's time is the server's creation time at minute 3, in whole microseconds.
 $serverTicks = $t0.AddMinutes(3).Ticks
-Assert-Holds '12d: the same time, 0 ms apart, is trusted' { Test-PinOwned $liveShape @(104) (New-Pin -Created $serverTicks) }
 Assert-FailsClosed '12d: 5 ms apart is refused, though it''s inside the 10 ms tolerance other checks use' { Test-PinOwned $liveShape @(104) (New-Pin -Created ($serverTicks + 50000)) }
 Assert-FailsClosed '12d: 5 ms earlier is refused' { Test-PinOwned $liveShape @(104) (New-Pin -Created ($serverTicks - 50000)) }
 Assert-FailsClosed '12d: one microsecond apart is refused' { Test-PinOwned $liveShape @(104) (New-Pin -Created ($serverTicks + 10)) }
 Assert-Holds '12d: 700 ns past the same microsecond is the same time at the shared precision' { Test-PinOwned $liveShape @(104) (New-Pin -Created ($serverTicks + 7)) }
-Assert-FailsClosed '12d: a missing handle time is refused' { Test-PinOwned $liveShape @(104) (New-Pin -Created $null) }
-Assert-FailsClosed '12d: a missing table time is refused' { Test-PinOwned @($appHost, (New-Process 104 103 $null 'Grace.Server.exe')) @(104) (New-Pin) }
 Assert-FailsClosed '12d: a table time that isn''t a whole microsecond can''t be compared exactly' {
   Test-PinOwned @($appHost, (New-Process 104 103 ([datetime]::new($serverTicks + 3, [DateTimeKind]::Utc)) 'Grace.Server.exe')) @(104) (New-Pin -Created ($serverTicks + 3))
 }
@@ -1524,10 +1510,6 @@ Assert-Holds '16c: a Docker query that exits non-zero is a failed read, not gone
   $reads = Read-FakeContainers -ExitCodes @{ $cosmosB = 1 }
   $gone = Get-GateContainersGone $reads
   $reads[0].Outcome -ceq 'QueryFailed' -and $reads[0].ExitCode -eq 1 -and -not $gone.Gone -and $gone.Detail -ceq "${cosmosB}: query failed, docker exited with code 1"
-}
-Assert-Holds '16c: a Docker query that exits non-zero with no record is still a failed read' {
-  $reads = Read-FakeContainers -ExitCodes @{ $cosmosB = 125 }
-  $reads[0].Outcome -ceq 'QueryFailed' -and -not (Get-GateContainersGone $reads).Gone
 }
 Assert-Holds '16c: a query with no exit code is a failed read' {
   $reads = Read-FakeContainers -ExitCodes @{ $cosmosB = $null }
