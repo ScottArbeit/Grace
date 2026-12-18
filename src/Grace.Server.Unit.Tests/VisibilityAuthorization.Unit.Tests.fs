@@ -282,6 +282,92 @@ type DirectoryVersionObservableRootScanTests() =
         |> Seq.map (fun referenceDto -> referenceDto.ReferenceId)
         |> Seq.toList
 
+    /// A real Reference with both root hashes, as a Rebase target or BasedOn.
+    let realReference (referenceId: ReferenceId) createdAt =
+        { ReferenceDto.Default with
+            ReferenceId = referenceId
+            OwnerId = ownerId
+            OrganizationId = organizationId
+            RepositoryId = repositoryId
+            ReferenceType = ReferenceType.Promotion
+            Sha256Hash = Sha256Hash $"sha256-{referenceId:N}"
+            Blake3Hash = Blake3Hash $"blake3-{referenceId:N}"
+            CreatedAt = Instant.FromUnixTimeSeconds createdAt
+            UpdatedAt = Some(Instant.FromUnixTimeSeconds createdAt)
+        }
+
+    /// A Rebase Reference on the Branch, created at the given second, optionally linked BasedOn a target.
+    let rebase (branchDto: BranchDto) (referenceId: ReferenceId) createdAt deleted (target: ReferenceId option) =
+        { realReference referenceId createdAt with
+            BranchId = branchDto.BranchId
+            ReferenceType = ReferenceType.Rebase
+            Links =
+                target
+                |> Option.map ReferenceLinkType.BasedOn
+                |> Option.toArray
+            DeletedAt = if deleted then Some(Instant.FromUnixTimeSeconds(createdAt + 1L)) else None
+        }
+
+    /// Folds a Branch the way the scan does, from a Created event BasedOn a real Reference, with AutoRebase as given.
+    let foldedBranch autoRebase =
+        let branchId = Guid.NewGuid()
+        let basedOn = realReference (Guid.NewGuid()) 1L
+        let metadata = EventMetadata.New "rebase-target-scan" Grace.Shared.Constants.GraceSystemUser
+        metadata.Properties[ "basedOnReferenceDto" ] <- Grace.Shared.Utilities.serialize basedOn
+
+        let created =
+            BranchEventType.Created(
+                branchId,
+                BranchName $"rebase-target-{branchId:N}",
+                Grace.Shared.Constants.DefaultParentBranchId,
+                basedOn.ReferenceId,
+                ownerId,
+                organizationId,
+                repositoryId,
+                [ ReferenceType.Save ],
+                ResourceVisibility.Public,
+                ResourceOwnership.RepositoryOwned,
+                String.Empty
+            )
+
+        let autoRebaseMetadata = EventMetadata.New "rebase-target-scan" Grace.Shared.Constants.GraceSystemUser
+
+        let events: BranchEvent list =
+            [
+                { Event = created; Metadata = metadata }
+                { Event = BranchEventType.EnabledAutoRebase autoRebase; Metadata = autoRebaseMetadata }
+            ]
+
+        events, Grace.Actors.Services.foldListedBranchEvents branchId events
+
+    /// Runs the scan's check with counting readers: the target read answers from `targets` (Default when absent, as
+    /// Reference.Get answers for a Reference with no state) and the stock Branch read raises as BranchActor.Get does.
+    let runRebaseTargetCheck (targets: IDictionary<ReferenceId, ReferenceDto>) (branchDto: BranchDto) (branchReferences: ReferenceDto seq) =
+        task {
+            let targetReads = List<ReferenceId>()
+            let branchReads = List<BranchId>()
+
+            let readReference referenceId =
+                targetReads.Add(referenceId)
+
+                match targets.TryGetValue referenceId with
+                | true, referenceDto -> Task.FromResult referenceDto
+                | false, _ -> Task.FromResult ReferenceDto.Default
+
+            let readBranchProjection (branchId: BranchId) : Task<unit> =
+                branchReads.Add(branchId)
+                raise (InvalidOperationException $"Branch '{branchId}' cannot be returned with incomplete or mismatched References.")
+
+            let mutable failure: InvalidOperationException option = None
+
+            try
+                do! DirectoryVersion.requireStockProjectionWhenRebaseTargetMissing readReference readBranchProjection branchDto branchReferences
+            with
+            | :? InvalidOperationException as ex -> failure <- Some ex
+
+            return targetReads.ToArray(), branchReads.ToArray(), failure
+        }
+
     /// Verifies that the per-branch scan keeps exactly the references the per-reference check keeps, for every branch
     /// shape and every evaluator answer.
     [<Test>]
@@ -537,3 +623,159 @@ type DirectoryVersionObservableRootScanTests() =
                 |> ignore)
 
         Assert.That(failure.Message, Does.Contain($"{branchId}"))
+
+    /// Verifies the scan rejects exactly when the stock BranchActor.Get rebuild rejects for the Rebase it selects: the
+    /// rebuild runs with the real projection rules and the real latest-by-type selection over the same References and
+    /// target reads, for each shape a Rebase target can have. Only the selected target is read, and the stock Branch read
+    /// happens only when that target is missing.
+    [<Test>]
+    member _.``scan rejects a missing selected Rebase target exactly as the stock Branch rebuild does``() =
+        task {
+            let newestTarget = Guid.Parse("00000000-0000-0000-0000-0000000000b2")
+            let olderTarget = Guid.Parse("00000000-0000-0000-0000-0000000000b1")
+            let deletedRebaseTarget = Guid.Parse("00000000-0000-0000-0000-0000000000b3")
+            let tiedLowerTarget = Guid.Parse("00000000-0000-0000-0000-0000000000b4")
+            let tiedLowerRebaseId = Guid.Parse("00000000-0000-0000-0000-0000000000a1")
+            let tiedHigherRebaseId = Guid.Parse("00000000-0000-0000-0000-0000000000a2")
+
+            let real id = realReference id 5L
+            let logicallyDeleted id = { real id with DeletedAt = Some(Instant.FromUnixTimeSeconds 6L) }
+
+            let olderAndNewest b =
+                [
+                    rebase b (Guid.NewGuid()) 20L false (Some olderTarget)
+                    rebase b (Guid.NewGuid()) 30L false (Some newestTarget)
+                ]
+
+            let tied b =
+                [
+                    rebase b tiedLowerRebaseId 30L false (Some tiedLowerTarget)
+                    rebase b tiedHigherRebaseId 30L false (Some newestTarget)
+                ]
+
+            // name, AutoRebase, the Branch's Rebase References, the targets that exist, the target the check must read.
+            let scenarios: (string * bool * (BranchDto -> ReferenceDto list) * (ReferenceId * ReferenceDto) list * ReferenceId option) list =
+                [
+                    "newest target real", true, olderAndNewest, [ newestTarget, real newestTarget ], Some newestTarget
+                    "newest target logically deleted",
+                    true,
+                    olderAndNewest,
+                    [
+                        newestTarget, logicallyDeleted newestTarget
+                    ],
+                    Some newestTarget
+                    "newest target physically missing", true, olderAndNewest, [ olderTarget, real olderTarget ], Some newestTarget
+                    "newest Rebase deleted, its target missing",
+                    true,
+                    (fun b ->
+                        [
+                            rebase b (Guid.NewGuid()) 30L false (Some newestTarget)
+                            rebase b (Guid.NewGuid()) 40L true (Some deletedRebaseTarget)
+                        ]),
+                    [ newestTarget, real newestTarget ],
+                    Some newestTarget
+                    "tie on creation time, higher ReferenceId missing",
+                    true,
+                    tied,
+                    [
+                        tiedLowerTarget, real tiedLowerTarget
+                    ],
+                    Some newestTarget
+                    "tie on creation time, lower ReferenceId missing", true, tied, [ newestTarget, real newestTarget ], Some newestTarget
+                    "newest Rebase has no BasedOn link",
+                    true,
+                    (fun b ->
+                        [
+                            rebase b (Guid.NewGuid()) 20L false (Some olderTarget)
+                            rebase b (Guid.NewGuid()) 30L false None
+                        ]),
+                    [],
+                    None
+                    "AutoRebase disabled, target missing", false, olderAndNewest, [], None
+                    "no Rebase References", true, (fun _ -> []), [], None
+                ]
+
+            let mutable rejections = 0
+
+            for (name, autoRebase, rebasesFor, existing, expectedTargetRead) in scenarios do
+                let events, folded = foldedBranch autoRebase
+
+                // The References getReferences returns: oldest first, live and logically deleted alike.
+                let branchReferences =
+                    rebasesFor folded
+                    |> List.sortBy (fun referenceDto -> referenceDto.CreatedAt, referenceDto.ReferenceId)
+                    |> List.toArray
+
+                let targets = Dictionary<ReferenceId, ReferenceDto>()
+
+                for (id, referenceDto) in existing do
+                    targets[id] <- referenceDto
+
+                // The stock rebuild: the latest-by-type read selects the newest live Rebase from a newest-first query, then
+                // the real projection rules read its target and decide BasedOn.
+                let referenceTypes = Grace.Actors.Branch.projectionReconstructionReferenceTypes events folded
+                let queried = Dictionary<ReferenceType, ReferenceDto>()
+
+                if referenceTypes
+                   |> Array.contains ReferenceType.Rebase then
+                    let mutable served = false
+
+                    let source: Grace.Actors.Services.ReferencePageSource =
+                        {
+                            HasMoreResults = fun () -> not served
+                            ReadNextAsync =
+                                fun () ->
+                                    served <- true
+                                    Task.FromResult(Grace.Actors.Services.sortNewestFirst branchReferences)
+                        }
+
+                    let! latestRebase = Grace.Actors.Services.findNewestQualifyingReferenceAsync Grace.Actors.Services.isNotDeletedReference source
+
+                    match latestRebase with
+                    | Some referenceDto -> queried[ReferenceType.Rebase] <- referenceDto
+                    | None -> ()
+
+                let! rebuilt =
+                    Grace.Actors.Branch.projectLatestReferences folded folded referenceTypes queried None (fun referenceId ->
+                        match targets.TryGetValue referenceId with
+                        | true, referenceDto -> Task.FromResult referenceDto
+                        | false, _ -> Task.FromResult ReferenceDto.Default)
+
+                let stockRejects = not (BranchDto.IsValidPublicProjection rebuilt)
+                let! targetReads, branchReads, failure = runRebaseTargetCheck targets folded branchReferences
+
+                if stockRejects then rejections <- rejections + 1
+
+                Assert.That(failure.IsSome, Is.EqualTo(stockRejects), $"{name}: the scan must reject exactly when the stock rebuild rejects")
+                Assert.That(targetReads, Is.EqualTo(Option.toArray expectedTargetRead), $"{name}: only the selected Rebase target is read")
+                Assert.That(branchReads.Length, Is.EqualTo(if stockRejects then 1 else 0), $"{name}: the stock Branch read happens only for a missing target")
+
+            // The scenarios must hold both answers, or the comparison would prove nothing.
+            Assert.That(rejections, Is.EqualTo 2)
+        }
+
+    /// Verifies a Branch whose selected Rebase target is missing goes to the stock Branch read, and the scan goes on when
+    /// that read accepts it, as it does when a newer Promotion replaces the target as BasedOn.
+    [<Test>]
+    member _.``missing Rebase target defers to the stock Branch read and continues when it accepts``() =
+        task {
+            let _, folded = foldedBranch true
+
+            let branchReferences =
+                [|
+                    rebase folded (Guid.NewGuid()) 30L false (Some(Guid.NewGuid()))
+                |]
+
+            let branchReads = List<BranchId>()
+
+            do!
+                DirectoryVersion.requireStockProjectionWhenRebaseTargetMissing
+                    (fun _ -> Task.FromResult ReferenceDto.Default)
+                    (fun branchId ->
+                        branchReads.Add(branchId)
+                        Task.FromResult())
+                    folded
+                    branchReferences
+
+            Assert.That(branchReads, Is.EqualTo([| folded.BranchId |]))
+        }

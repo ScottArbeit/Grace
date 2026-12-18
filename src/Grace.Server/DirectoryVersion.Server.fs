@@ -164,9 +164,51 @@ module DirectoryVersion =
                             VisibilityAuthorization.canObserveBranchReference caller (fun _ -> branchAudience) (referenceVisibilityResource referenceDto))
         }
 
+    /// Finds the Reference a BranchActor.Get rebuild would take as the Branch's Rebase target: the BasedOn link of the
+    /// newest live Rebase among the Branch's References, newest by creation time and then ReferenceId, as the
+    /// latest-by-type read orders them. The rebuild reads Rebase References only while AutoRebase is enabled.
+    let internal selectedRebaseTargetId (branchDto: BranchDto) (branchReferences: ReferenceDto seq) =
+        if not branchDto.AutoRebaseEnabled then
+            None
+        else
+            branchReferences
+            |> Seq.filter (fun referenceDto ->
+                referenceDto.ReferenceType = ReferenceType.Rebase
+                && referenceDto.DeletedAt.IsNone)
+            |> Seq.sortByDescending (fun referenceDto -> referenceDto.CreatedAt, referenceDto.ReferenceId)
+            |> Seq.tryHead
+            |> Option.bind (fun rebase ->
+                rebase.Links
+                |> Seq.tryPick (fun link ->
+                    match link with
+                    | ReferenceLinkType.BasedOn referenceId -> Some referenceId
+                    | _ -> None))
+
+    /// Keeps the one rejection the folded Branch events can't see. A BranchActor.Get rebuild raises when the selected
+    /// Rebase target is not a real Reference (physically missing) and no newer Promotion replaces it as BasedOn. Every
+    /// other projection input is either a creation fact the fold already holds or can't make Get raise. So only the
+    /// selected target is read, and only when it isn't real does the Branch go to the stock read, which then decides
+    /// exactly as it always has: it raises, or returns a Branch whose creation facts equal the fold's.
+    let internal requireStockProjectionWhenRebaseTargetMissing
+        (readReference: ReferenceId -> Task<ReferenceDto>)
+        (readBranchProjection: BranchId -> Task<unit>)
+        (branchDto: BranchDto)
+        (branchReferences: ReferenceDto seq)
+        =
+        task {
+            match selectedRebaseTargetId branchDto branchReferences with
+            | None -> ()
+            | Some targetId ->
+                let! target = readReference targetId
+
+                if not (BranchDto.IsRealPublicReference target) then
+                    do! readBranchProjection branchDto.BranchId
+        }
+
     /// Gets references in the repository that the caller can observe at response time. The scan reads only the
     /// Branch creation facts the visibility check uses, so it folds persisted Branch events instead of asking for the
-    /// latest-Reference projection; References come from getReferences and permissions from this request.
+    /// latest-Reference projection; References come from getReferences and permissions from this request. The one
+    /// projection rejection the fold can't see, a missing Rebase target, is kept by requireStockProjectionWhenRebaseTargetMissing.
     let private getObservableReferences
         (context: HttpContext)
         (ownerId: OwnerId)
@@ -177,9 +219,30 @@ module DirectoryVersion =
         task {
             let! branches = getBranchesFromPersistedEvents ownerId organizationId repositoryId Int32.MaxValue false correlationId
             let visibleReferences = List<ReferenceDto>()
+            // Branches rebased onto the same Reference share one authoritative read of it per request.
+            let rebaseTargets = Dictionary<ReferenceId, ReferenceDto>()
+
+            let readRebaseTarget (referenceId: ReferenceId) =
+                task {
+                    match rebaseTargets.TryGetValue referenceId with
+                    | true, referenceDto -> return referenceDto
+                    | false, _ ->
+                        let referenceActorProxy = Reference.CreateActorProxy referenceId repositoryId correlationId
+                        let! referenceDto = referenceActorProxy.Get correlationId
+                        rebaseTargets[referenceId] <- referenceDto
+                        return referenceDto
+                }
+
+            let readBranchProjection (branchId: BranchId) =
+                task {
+                    let branchActorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
+                    let! _ = branchActorProxy.Get correlationId
+                    return ()
+                }
 
             for branchDto in branches do
                 let! branchReferences = getReferences repositoryId branchDto.BranchId Int32.MaxValue correlationId
+                do! requireStockProjectionWhenRebaseTargetMissing readRebaseTarget readBranchProjection branchDto branchReferences
                 let! observableReferences = getObservableLiveReferencesInBranch context branchDto branchReferences
                 visibleReferences.AddRange(observableReferences)
 
