@@ -960,3 +960,262 @@ type DirectoryVersionObservableRootScanTests() =
 
             Assert.That(pages, Is.EqualTo 1, "The read stops once two observable matches settle the answer.")
         }
+
+    /// Verifies the shared page loop never lets a caller decide on part of a query: a later page that fails raises after
+    /// the earlier page was visited, a request cancelled between pages raises before the next page is read, and every
+    /// read is given the request's token so a read in flight stops too.
+    [<Test>]
+    member _.``paged reads raise on a failed or cancelled later page after visiting an earlier one``() =
+        task {
+            let run (failSecond: bool) =
+                task {
+                    use cancellation = new CancellationTokenSource()
+                    let reads = List<string>()
+                    let visited = List<string>()
+                    let tokens = List<CancellationToken>()
+                    let pages = Queue<string>([ "page 1"; "page 2"; "page 3" ])
+
+                    let readNext (token: CancellationToken) =
+                        let page = pages.Dequeue()
+                        reads.Add page
+                        tokens.Add token
+
+                        if failSecond && page = "page 2" then
+                            raise (TimeoutException "page 2 store detail")
+
+                        Task.FromResult page
+
+                    let visit (page: string) =
+                        visited.Add page
+
+                        // The request is aborted while the first page is being decided.
+                        if not failSecond then cancellation.Cancel()
+
+                        Task.FromResult false
+
+                    let! failure =
+                        task {
+                            try
+                                let! stopped = Grace.Actors.Services.readPagesUntilAsync (fun () -> pages.Count > 0) readNext visit cancellation.Token
+
+                                return Error stopped
+                            with
+                            | ex -> return Ok(ex.GetType().Name)
+                        }
+
+                    Assert.That(
+                        tokens
+                        |> Seq.forall (fun token -> token = cancellation.Token),
+                        Is.True,
+                        "Every read carries the request token."
+                    )
+
+                    return failure, List.ofSeq reads, List.ofSeq visited
+                }
+
+            let! failed, failedReads, failedVisits = run true
+            Assert.That(failed, Is.EqualTo(Ok "TimeoutException": Result<string, bool>))
+            Assert.That(failedReads, Is.EqualTo([ "page 1"; "page 2" ]))
+            Assert.That(failedVisits, Is.EqualTo([ "page 1" ]))
+
+            let! cancelled, cancelledReads, cancelledVisits = run false
+            Assert.That(cancelled, Is.EqualTo(Ok "OperationCanceledException": Result<string, bool>))
+            Assert.That(cancelledReads, Is.EqualTo([ "page 1" ]), "No page is read after the request is cancelled.")
+            Assert.That(cancelledVisits, Is.EqualTo([ "page 1" ]))
+        }
+
+    /// Verifies a hash prefix whose first page already held an observable match fails, rather than answering that match
+    /// as unique, when a later page fails or the request is cancelled before the scan finishes.
+    [<Test>]
+    member _.``hash prefix fails instead of answering from an earlier page``() =
+        task {
+            let directory (hash: string) = Grace.Types.Common.DirectoryVersion(DirectoryVersionId = Guid.NewGuid(), Sha256Hash = Sha256Hash hash)
+            let visible, later = directory "abcA", directory "abcB"
+            let publicBranch = branch 1 ResourceVisibility.Public ResourceOwnership.RepositoryOwned String.Empty
+
+            let rows =
+                [
+                    rootedReference publicBranch 1 visible.DirectoryVersionId
+                ]
+
+            for laterFailure in
+                [
+                    TimeoutException "page 2 store detail" :> exn
+                    OperationCanceledException "request aborted" :> exn
+                ] do
+                let reads, _ = walkReads Map.empty rows (fun _ -> true) false Set.empty None
+                let reachability = DirectoryVersion.DirectoryVersionReachability(reads)
+                let firstPageObservable = ref false
+
+                let scan (visit: Grace.Types.Common.DirectoryVersion array -> Task<bool>) =
+                    task {
+                        let! _ = visit [| visible |]
+                        firstPageObservable.Value <- true
+                        raise laterFailure
+                        let! _ = visit [| later |]
+                        ()
+                    }
+
+                let! outcome =
+                    task {
+                        try
+                            let! resolution = reachability.ResolveHashPrefixAsync scan "abc" (fun directoryVersion -> $"{directoryVersion.Sha256Hash}")
+                            return Error $"{resolution}"
+                        with
+                        | ex -> return Ok ex.Message
+                    }
+
+                Assert.That(firstPageObservable.Value, Is.True, "The first page was read and decided before the failure.")
+                Assert.That(outcome, Is.EqualTo(Ok laterFailure.Message: Result<string, string>))
+        }
+
+    /// Verifies a candidate path grants a read only when the stock Branch projection accepts its Branch, read last and
+    /// once per Branch per request: a missing base the projection can't replace fails the request, as the stock read
+    /// does; a base the projection replaced is accepted; a projection that no longer returns the Branch live denies; and
+    /// a Branch with no events, a row the caller can't observe, or a Reference that changed denies with no projection read.
+    [<Test>]
+    member _.``a path is accepted only when the stock Branch projection returns its Branch``() =
+        task {
+            let publicBranch =
+                { branch 1 ResourceVisibility.Public ResourceOwnership.RepositoryOwned String.Empty with BranchName = BranchName "path-confirmation" }
+
+            let hiddenBranch =
+                { branch 2 ResourceVisibility.Private ResourceOwnership.ContributorOwned otherUserId with BranchName = BranchName "hidden-confirmation" }
+
+            let eventsOf (branchDto: BranchDto) =
+                let basedOn =
+                    { reference branchDto 90 ResourceVisibility.Public ResourceOwnership.RepositoryOwned None false (Guid.NewGuid()) with
+                        Sha256Hash = Sha256Hash "based-on-sha256"
+                        Blake3Hash = Blake3Hash "based-on-blake3"
+                        ReferenceType = ReferenceType.Promotion
+                    }
+
+                let metadata = EventMetadata.New "path-confirmation" Grace.Shared.Constants.GraceSystemUser
+                metadata.Properties[ "basedOnReferenceDto" ] <- Grace.Shared.Utilities.serialize basedOn
+
+                [|
+                    ({
+                         Event =
+                             BranchEventType.Created(
+                                 branchDto.BranchId,
+                                 branchDto.BranchName,
+                                 Grace.Shared.Constants.DefaultParentBranchId,
+                                 basedOn.ReferenceId,
+                                 branchDto.OwnerId,
+                                 branchDto.OrganizationId,
+                                 branchDto.RepositoryId,
+                                 [ ReferenceType.Save ],
+                                 branchDto.Visibility,
+                                 branchDto.Ownership,
+                                 branchDto.UserId
+                             )
+                         Metadata = metadata
+                     }: BranchEvent)
+                |]
+
+            let missingBase = InvalidOperationException "cannot be returned with incomplete or mismatched References."
+
+            /// Confirms `rows` in order with one request's PathConfirmation and returns each answer, or the failure, and
+            /// the reads made.
+            let confirm (branchEvents: BranchEvent array) (projection: BranchDto -> Task<BranchDto>) (current: ReferenceDto -> ReferenceDto) rows =
+                task {
+                    let log = List<string>()
+                    let work = Grace.Actors.Services.DirectoryVersionReachabilityWork()
+                    let context = createContext (countingEvaluator (fun _ -> denied) (ref 0)) (countingRoleReader Set.empty None (ref 0) (ref 0))
+
+                    let rowsById =
+                        rows
+                        |> List.map (fun (row: ReferenceDto) -> row.ReferenceId, row)
+                        |> Map.ofList
+
+                    let reads: DirectoryVersion.PathConfirmationReads =
+                        {
+                            ReadBranchEvents =
+                                fun branchId ->
+                                    log.Add "events"
+
+                                    branchEvents
+                                    |> Array.filter (fun branchEvent ->
+                                        match branchEvent.Event with
+                                        | BranchEventType.Created (id, _, _, _, _, _, _, _, _, _, _) -> id = branchId
+                                        | _ -> false)
+                                    :> IReadOnlyList<BranchEvent>
+                                    |> Task.FromResult
+                            ReadBranchProjection =
+                                fun branchId ->
+                                    log.Add "projection"
+                                    let folded = Grace.Actors.Services.foldPersistedBranchEvents branchEvents
+                                    projection { folded with BranchId = branchId }
+                            ReadReference =
+                                fun referenceId ->
+                                    log.Add "reference"
+                                    Task.FromResult(current rowsById[referenceId])
+                        }
+
+                    let confirmation = DirectoryVersion.PathConfirmation(context, ownerId, organizationId, repositoryId, reads, work)
+
+                    let! answers =
+                        task {
+                            try
+                                let answers = List<bool>()
+
+                                for row in rows do
+                                    let! answer = confirmation.ConfirmAsync row
+                                    answers.Add answer
+
+                                return Ok(List.ofSeq answers)
+                            with
+                            | ex -> return Error ex.Message
+                        }
+
+                    Assert.That(work.BranchProjectionReads, Is.EqualTo(log |> Seq.filter ((=) "projection") |> Seq.length))
+                    return answers, List.ofSeq log
+                }
+
+            let root = Guid.NewGuid()
+            let publicRow = rootedReference publicBranch 1 root
+            let secondPublicRow = rootedReference publicBranch 2 root
+            let accept = fun (projected: BranchDto) -> Task.FromResult projected
+            let unchanged = id
+
+            // A base the projection replaced, such as by a newer Promotion: accepted, and the Branch is read once.
+            let! replaced, replacedLog = confirm (eventsOf publicBranch) accept unchanged [ publicRow; secondPublicRow ]
+            Assert.That(replaced, Is.EqualTo(Ok [ true; true ]: Result<bool list, string>))
+
+            Assert.That(
+                replacedLog,
+                Is.EqualTo(
+                    [
+                        "events"
+                        "reference"
+                        "projection"
+                        "reference"
+                    ]
+                )
+            )
+
+            // A missing base nothing replaces: the stock read raises, and so does the decision.
+            let! missing, missingLog = confirm (eventsOf publicBranch) (fun _ -> raise missingBase) unchanged [ publicRow ]
+            Assert.That(missing, Is.EqualTo(Error missingBase.Message: Result<bool list, string>))
+            Assert.That(missingLog, Is.EqualTo([ "events"; "reference"; "projection" ]))
+
+            // A projection that no longer returns the Branch live.
+            let deleted = fun (projected: BranchDto) -> Task.FromResult { projected with DeletedAt = Some(Instant.FromUnixTimeSeconds 9L) }
+            let! gone, _ = confirm (eventsOf publicBranch) deleted unchanged [ publicRow ]
+            Assert.That(gone, Is.EqualTo(Ok [ false ]: Result<bool list, string>))
+
+            // Denials decided before the projection never read it.
+            let! noEvents, noEventsLog = confirm [||] (fun _ -> raise missingBase) unchanged [ publicRow ]
+            Assert.That(noEvents, Is.EqualTo(Ok [ false ]: Result<bool list, string>))
+            Assert.That(noEventsLog, Is.EqualTo([ "events" ]))
+
+            let hiddenRow = rootedReference hiddenBranch 1 root
+            let! hidden, hiddenLog = confirm (eventsOf hiddenBranch) (fun _ -> raise missingBase) unchanged [ hiddenRow ]
+            Assert.That(hidden, Is.EqualTo(Ok [ false ]: Result<bool list, string>))
+            Assert.That(hiddenLog, Is.EqualTo([ "events" ]))
+
+            let moved = fun (row: ReferenceDto) -> { row with DirectoryId = Guid.NewGuid() }
+            let! changed, changedLog = confirm (eventsOf publicBranch) (fun _ -> raise missingBase) moved [ publicRow ]
+            Assert.That(changed, Is.EqualTo(Ok [ false ]: Result<bool list, string>))
+            Assert.That(changedLog, Is.EqualTo([ "events"; "reference" ]))
+        }

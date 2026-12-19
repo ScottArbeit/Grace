@@ -129,6 +129,11 @@ module DirectoryVersionServerTestHelpers =
         parameters.RepositoryId <- repositoryId
         parameters.CorrelationId <- generateCorrelationId ()
 
+        // The route names its actor by the first id, as the CLI sends it.
+        match directoryVersionIds |> Seq.tryHead with
+        | Some first -> parameters.DirectoryVersionId <- $"{first}"
+        | None -> ()
+
         for directoryVersionId in directoryVersionIds do
             parameters.DirectoryIds.Add(directoryVersionId)
 
@@ -1004,6 +1009,216 @@ type DirectoryVersionServer() =
                 let! seen = observeAsync client
                 Assert.That(seen.Listed, Is.False, $"{who} after the Branch is deleted: /repository/getBranches")
                 Assert.That(seen.Directory, Is.EqualTo(seen.MissingDirectory), $"{who} after the Branch is deleted: /directory/get")
+        }
+
+    /// Verifies nested DirectoryVersions follow the live paths above them on all six routes (#1247). A subdirectory
+    /// saved only on a private contributor-owned Branch opens at once for its creator and for RepositoryAdmin, and answers
+    /// as missing for another contributor. When a public Branch saves a root that shares the subdirectory, the other
+    /// contributor can read the shared part, but not the private root; deleting the public Branch hides the shared
+    /// part again, and deleting the private Branch hides it from its creator too.
+    [<Test>]
+    member _.NestedDirectoryVersionsFollowLivePathsOnEveryRoute() =
+        task {
+            let creatorUserId = $"{Guid.NewGuid()}"
+            let outsiderUserId = $"{Guid.NewGuid()}"
+            let adminUserId = $"{Guid.NewGuid()}"
+            let! repositoryId = BranchServerTestHelpers.createRepositoryAsync "NestedPaths"
+
+            do! BranchServerTestHelpers.setRepositoryVisibilityAsync repositoryId "Public"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId creatorUserId "RepositoryContributor"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId outsiderUserId "RepositoryContributor"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId adminUserId "RepositoryAdmin"
+
+            use creatorClient = BranchServerTestHelpers.createClientWithUserId creatorUserId
+            use outsiderClient = BranchServerTestHelpers.createClientWithUserId outsiderUserId
+            use adminClient = BranchServerTestHelpers.createClientWithUserId adminUserId
+
+            let! initialBranches = BranchServerTestHelpers.getRepositoryBranchesWithClientAsync creatorClient repositoryId
+            let parentBranch = initialBranches |> Array.exactlyOne
+
+            /// Creates a Branch with the given visibility and returns it as its creator sees it.
+            let createBranchAsync (client: HttpClient) name visibility ownership =
+                task {
+                    let! branchId =
+                        BranchServerTestHelpers.createBranchWithVisibilityAsync
+                            client
+                            repositoryId
+                            parentBranch
+                            $"{name}{Guid.NewGuid():N}"
+                            visibility
+                            ownership
+
+                    use! response = BranchServerTestHelpers.getBranchResponseAsync client repositoryId branchId
+                    do! BranchServerTestHelpers.assertOk response
+                    let! branch = deserializeContent<GraceReturnValue<Branch.BranchDto>> response
+                    return branch.ReturnValue
+                }
+
+            let! privateBranch = createBranchAsync creatorClient "NestedPrivate" "Private" "ContributorOwned"
+            let! publicBranch = createBranchAsync Client "NestedPublic" "Public" "RepositoryOwned"
+
+            let leaf = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId $"/nested/{Guid.NewGuid():N}/deep/" []
+            let middle = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId $"/nested/{Guid.NewGuid():N}/" [ leaf ]
+            let privateRoot = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ middle ]
+
+            // The first private Save on the Branch, read immediately below.
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ leaf; middle; privateRoot ]
+
+            let! privateSave =
+                BranchServerTestHelpers.saveReferenceWithClientResponseAsync
+                    creatorClient
+                    repositoryId
+                    privateBranch
+                    privateRoot.DirectoryVersionId
+                    privateRoot.Sha256Hash
+
+            do! BranchServerTestHelpers.assertOk privateSave
+
+            let missingMessage = DirectoryVersionError.getErrorMessage DirectoryVersionError.DirectoryDoesNotExist
+
+            /// Status and error text, so a hidden answer can be compared with the answer for something that never existed.
+            let answerOf (response: HttpResponseMessage) =
+                task {
+                    let! body = response.Content.ReadAsStringAsync()
+
+                    let text =
+                        if response.IsSuccessStatusCode then
+                            String.Empty
+                        else
+                            (deserialize<GraceError> body).Error
+
+                    return response.StatusCode, text
+                }
+
+            /// What one caller gets for a DirectoryVersion on all six routes.
+            let readAllRoutesAsync (client: HttpClient) (directoryVersion: DirectoryVersionServerTestHelpers.DirectoryVersionModel) =
+                task {
+                    use! get = DirectoryVersionServerTestHelpers.getDirectoryVersionResponseAsync client repositoryId directoryVersion.DirectoryVersionId
+
+                    use! recursive =
+                        DirectoryVersionServerTestHelpers.getDirectoryVersionsRecursiveResponseAsync client repositoryId directoryVersion.DirectoryVersionId
+
+                    use! batch = DirectoryVersionServerTestHelpers.getByDirectoryIdsResponseAsync client repositoryId [ directoryVersion.DirectoryVersionId ]
+                    use! zip = DirectoryVersionServerTestHelpers.getZipFileResponseAsync client repositoryId directoryVersion.DirectoryVersionId
+
+                    use! sha256 =
+                        DirectoryVersionServerTestHelpers.getBySha256HashResponseAsync
+                            client
+                            repositoryId
+                            directoryVersion.DirectoryVersionId
+                            directoryVersion.Sha256Hash
+
+                    use! blake3 = DirectoryVersionServerTestHelpers.getByBlake3HashResponseAsync client repositoryId directoryVersion.Blake3Hash
+
+                    let! answers =
+                        [
+                            get
+                            recursive
+                            batch
+                            zip
+                            sha256
+                            blake3
+                        ]
+                        |> List.map answerOf
+                        |> System.Threading.Tasks.Task.WhenAll
+
+                    return answers
+                }
+
+            let routes =
+                [
+                    "get"
+                    "getDirectoryVersionsRecursive"
+                    "getByDirectoryIds"
+                    "getZipFile"
+                    "getBySha256Hash"
+                    "getByBlake3Hash"
+                ]
+
+            let assertReadable (who: string) client directoryVersion =
+                task {
+                    let! answers = readAllRoutesAsync client directoryVersion
+
+                    for route, (status, error) in List.zip routes (List.ofArray answers) do
+                        // Direct ZIP serves only root DirectoryVersions; any other is missing there for everyone.
+                        if route = "getZipFile"
+                           && directoryVersion.RelativePath <> "/" then
+                            Assert.That((status, error), Is.EqualTo((HttpStatusCode.BadRequest, missingMessage)), $"{who}: /directory/{route}")
+                        else
+                            Assert.That(status, Is.EqualTo HttpStatusCode.OK, $"{who}: /directory/{route} {directoryVersion.RelativePath} {error}")
+                }
+
+            let assertMissing (who: string) client (directoryVersion: DirectoryVersionServerTestHelpers.DirectoryVersionModel) =
+                task {
+                    let! answers = readAllRoutesAsync client directoryVersion
+
+                    let! neverCreated =
+                        readAllRoutesAsync client (DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/never/" [])
+
+                    for route, (hidden, absent) in List.zip routes (List.zip (List.ofArray answers) (List.ofArray neverCreated)) do
+                        Assert.That(fst hidden, Is.EqualTo HttpStatusCode.BadRequest, $"{who}: /directory/{route} {directoryVersion.RelativePath}")
+
+                        // A hash lookup names the prefix it was given, so only its wording, not the hash, can match.
+                        if route = "getByBlake3Hash" then
+                            Assert.That(snd hidden, Does.StartWith "No DirectoryVersion matched the supplied BLAKE3 hash prefix", $"{who}: /directory/{route}")
+                        else
+                            Assert.That(hidden, Is.EqualTo absent, $"{who}: /directory/{route} {directoryVersion.RelativePath}")
+                            Assert.That(snd hidden, Is.EqualTo missingMessage, $"{who}: /directory/{route}")
+                }
+
+            for directoryVersion in [ leaf; middle; privateRoot ] do
+                do! assertReadable "creator after the first private Save" creatorClient directoryVersion
+                do! assertReadable "RepositoryAdmin" adminClient directoryVersion
+                do! assertMissing "another contributor" outsiderClient directoryVersion
+
+            // A public root that shares the middle subdirectory and adds one of its own, so its hash differs.
+            let publicOnly = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId $"/public/{Guid.NewGuid():N}/" []
+            let publicRoot = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ middle; publicOnly ]
+            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId publicBranch publicRoot [ publicOnly; publicRoot ]
+
+            for directoryVersion in [ leaf; middle; publicRoot ] do
+                do! assertReadable "another contributor through the public root" outsiderClient directoryVersion
+
+            do! assertMissing "another contributor, private root" outsiderClient privateRoot
+
+            // A batch answers missing when any one entry is hidden, and opens when every entry is reachable.
+            use! mixedBatch =
+                DirectoryVersionServerTestHelpers.getByDirectoryIdsResponseAsync
+                    outsiderClient
+                    repositoryId
+                    [
+                        leaf.DirectoryVersionId
+                        privateRoot.DirectoryVersionId
+                    ]
+
+            do! DirectoryVersionServerTestHelpers.assertBadRequestGraceError missingMessage mixedBatch
+
+            use! sharedBatch =
+                DirectoryVersionServerTestHelpers.getByDirectoryIdsResponseAsync
+                    outsiderClient
+                    repositoryId
+                    [
+                        leaf.DirectoryVersionId
+                        middle.DirectoryVersionId
+                        publicRoot.DirectoryVersionId
+                        leaf.DirectoryVersionId
+                    ]
+
+            do! DirectoryVersionServerTestHelpers.assertOk sharedBatch
+            let! shared = deserializeContent<GraceReturnValue<DirectoryVersionDto array>> sharedBatch
+            Assert.That(shared.ReturnValue.Length, Is.EqualTo 4, "A batch keeps its duplicate entries.")
+
+            do! DirectoryVersionServerTestHelpers.deleteBranchReferencesAsync repositoryId publicBranch.BranchId
+
+            for directoryVersion in [ leaf; middle ] do
+                do! assertMissing "another contributor after the public Branch is deleted" outsiderClient directoryVersion
+                do! assertReadable "creator after the public Branch is deleted" creatorClient directoryVersion
+
+            do! DirectoryVersionServerTestHelpers.deleteBranchReferencesAsync repositoryId privateBranch.BranchId
+
+            for directoryVersion in [ leaf; middle; privateRoot ] do
+                do! assertMissing "creator after the private Branch is deleted" creatorClient directoryVersion
+                do! assertMissing "RepositoryAdmin after the private Branch is deleted" adminClient directoryVersion
         }
 
     /// Verifies deleted references do not authorize directory id, hash, recursive, or zip reads.

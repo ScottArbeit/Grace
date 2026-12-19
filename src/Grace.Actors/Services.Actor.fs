@@ -4057,8 +4057,10 @@ module Services =
         member val HashPages = 0 with get, set
         /// DirectoryVersions those pages returned.
         member val HashRows = 0 with get, set
-        /// Branch actor reads made to confirm a candidate.
+        /// Branch event reads made to confirm a candidate.
         member val BranchReads = 0 with get, set
+        /// Stock Branch projection reads, BranchActor.Get, made to accept a confirmed candidate.
+        member val BranchProjectionReads = 0 with get, set
         /// Reference actor reads made to confirm a candidate.
         member val ReferenceReads = 0 with get, set
         /// Request units Cosmos DB reported for the queries above. The emulator charges a flat amount per operation.
@@ -4099,14 +4101,42 @@ module Services =
     /// The parameter list text `addListParameters` fills.
     let private parameterList (prefix: string) (count: int) = String.Join(", ", Array.init count (fun index -> $"@{prefix}{index}"))
 
+    /// Reads a query a page at a time, handing each page to `visit` until `visit` returns true or no page remains. It
+    /// checks `cancellationToken` before every page and passes it to the read, so an aborted request stops between pages
+    /// and mid-read instead of reading on. A failed or cancelled read raises after any earlier page was visited, so a
+    /// caller never decides on part of a query. Returns whether `visit` stopped the read.
+    let internal readPagesUntilAsync
+        (hasMoreResults: unit -> bool)
+        (readNextAsync: CancellationToken -> Task<'Page>)
+        (visit: 'Page -> Task<bool>)
+        (cancellationToken: CancellationToken)
+        =
+        task {
+            let mutable stopped = false
+
+            while not stopped && hasMoreResults () do
+                cancellationToken.ThrowIfCancellationRequested()
+                let! page = readNextAsync cancellationToken
+                let! visited = visit page
+                stopped <- visited
+
+            return stopped
+        }
+
+    /// Reads one Cosmos DB page under the default retry policy, which stops retrying once `cancellationToken` is
+    /// cancelled.
+    let private readCosmosPageAsync (iterator: FeedIterator<'T>) (cancellationToken: CancellationToken) =
+        DefaultAsyncRetryPolicy.ExecuteAsync((fun token -> iterator.ReadNextAsync(token)), cancellationToken)
+
     /// Lists the DirectoryVersions whose Directories name any of `childIds`: the exact parent edges that
-    /// GetRecursiveDirectoryVersions follows downward. It reads every page. A failed page raises, so no caller decides on
-    /// part of the parents.
+    /// GetRecursiveDirectoryVersions follows downward. It reads every page. A failed or cancelled page raises, so no
+    /// caller decides on part of the parents.
     let readParentDirectoryVersionIds
         (repositoryId: RepositoryId)
         (childIds: DirectoryVersionId array)
         (work: DirectoryVersionReachabilityWork)
         (correlationId: CorrelationId)
+        (cancellationToken: CancellationToken)
         =
         task {
             match actorStateStorageProvider with
@@ -4139,10 +4169,7 @@ module Services =
                         requestOptions = routeToRepositoryState repositoryId StateName.DirectoryVersion
                     )
 
-                while iterator.HasMoreResults do
-                    addTiming TimingFlag.BeforeStorageQuery "readParentDirectoryVersionIds" correlationId
-                    let! page = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
-                    addTiming TimingFlag.AfterStorageQuery "readParentDirectoryVersionIds" correlationId
+                let visit (page: FeedResponse<string>) =
                     work.ParentPages <- work.ParentPages + 1
                     work.ParentRows <- work.ParentRows + page.Count
                     work.RequestCharge <- work.RequestCharge + page.RequestCharge
@@ -4152,13 +4179,24 @@ module Services =
                         | true, parentId -> parents.Add parentId
                         | _ -> invalidOp "A DirectoryVersion query returned a row without a DirectoryVersionId."
 
+                    Task.FromResult false
+
+                let readPage token =
+                    task {
+                        addTiming TimingFlag.BeforeStorageQuery "readParentDirectoryVersionIds" correlationId
+                        let! page = readCosmosPageAsync iterator token
+                        addTiming TimingFlag.AfterStorageQuery "readParentDirectoryVersionIds" correlationId
+                        return page
+                    }
+
+                let! _ = readPagesUntilAsync (fun () -> iterator.HasMoreResults) readPage visit cancellationToken
                 return parents.ToArray()
             | storageProvider -> return invalidOp $"Can't walk DirectoryVersion parents with actor state storage provider {storageProvider}."
         }
 
     /// Reads the References whose root is one of `directoryIds`, a page at a time, handing each projected page to `visit`
     /// until `visit` returns true. Deleted References are included, so the caller decides what a deletion means. A failed
-    /// page raises. Returns whether `visit` stopped the read.
+    /// or cancelled page raises. Returns whether `visit` stopped the read.
     let scanReferencesOnDirectoryVersions
         (repositoryId: RepositoryId)
         (directoryIds: DirectoryVersionId array)
@@ -4166,6 +4204,7 @@ module Services =
         (visit: ReferenceDto array -> Task<bool>)
         (work: DirectoryVersionReachabilityWork)
         (correlationId: CorrelationId)
+        (cancellationToken: CancellationToken)
         =
         task {
             match actorStateStorageProvider with
@@ -4226,31 +4265,35 @@ module Services =
                         requestOptions = routeToRepositoryPartition queryRequestOptions repositoryId
                     )
 
-                let mutable stopped = false
+                let visitPage (page: FeedResponse<ReferenceEventValue>) =
+                    task {
+                        work.ReferencePages <- work.ReferencePages + 1
+                        work.ReferenceRows <- work.ReferenceRows + page.Count
+                        work.RequestCharge <- work.RequestCharge + page.RequestCharge
+                        let rows = page.Resource |> Seq.toArray
+                        let references = Array.zeroCreate<ReferenceDto> rows.Length
 
-                while not stopped && iterator.HasMoreResults do
-                    addTiming TimingFlag.BeforeStorageQuery "scanReferencesOnDirectoryVersions" correlationId
-                    let! page = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
-                    addTiming TimingFlag.AfterStorageQuery "scanReferencesOnDirectoryVersions" correlationId
-                    work.ReferencePages <- work.ReferencePages + 1
-                    work.ReferenceRows <- work.ReferenceRows + page.Count
-                    work.RequestCharge <- work.RequestCharge + page.RequestCharge
-                    let rows = page.Resource |> Seq.toArray
-                    let references = Array.zeroCreate<ReferenceDto> rows.Length
+                        for index in 0 .. rows.Length - 1 do
+                            let! referenceDto = projectReferenceEvents rows[index].State
+                            references[index] <- referenceDto
 
-                    for index in 0 .. rows.Length - 1 do
-                        let! referenceDto = projectReferenceEvents rows[index].State
-                        references[index] <- referenceDto
+                        return! visit references
+                    }
 
-                    let! visited = visit references
-                    stopped <- visited
+                let readPage token =
+                    task {
+                        addTiming TimingFlag.BeforeStorageQuery "scanReferencesOnDirectoryVersions" correlationId
+                        let! page = readCosmosPageAsync iterator token
+                        addTiming TimingFlag.AfterStorageQuery "scanReferencesOnDirectoryVersions" correlationId
+                        return page
+                    }
 
-                return stopped
+                return! readPagesUntilAsync (fun () -> iterator.HasMoreResults) readPage visitPage cancellationToken
             | storageProvider -> return invalidOp $"Can't read References by root with actor state storage provider {storageProvider}."
         }
 
     /// Reads every DirectoryVersion whose hash field starts with `hashPrefix`, case-insensitively, a page at a time, handing
-    /// each page to `visit` until `visit` returns true. A failed page raises.
+    /// each page to `visit` until `visit` returns true. A failed or cancelled page raises.
     let scanDirectoryVersionsByHashPrefix
         (repositoryId: RepositoryId)
         (hashFieldName: string)
@@ -4258,6 +4301,7 @@ module Services =
         (visit: DirectoryVersion array -> Task<bool>)
         (work: DirectoryVersionReachabilityWork)
         (correlationId: CorrelationId)
+        (cancellationToken: CancellationToken)
         =
         task {
             match actorStateStorageProvider with
@@ -4284,12 +4328,7 @@ module Services =
                         requestOptions = routeToRepositoryState repositoryId StateName.DirectoryVersion
                     )
 
-                let mutable stopped = false
-
-                while not stopped && iterator.HasMoreResults do
-                    addTiming TimingFlag.BeforeStorageQuery "scanDirectoryVersionsByHashPrefix" correlationId
-                    let! page = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
-                    addTiming TimingFlag.AfterStorageQuery "scanDirectoryVersionsByHashPrefix" correlationId
+                let visitPage (page: FeedResponse<DirectoryVersionEventValue>) =
                     work.HashPages <- work.HashPages + 1
                     work.HashRows <- work.HashRows + page.Count
                     work.RequestCharge <- work.RequestCharge + page.RequestCharge
@@ -4306,8 +4345,18 @@ module Services =
                                 .DirectoryVersion)
                         |> Seq.toArray
 
-                    let! visited = visit directoryVersions
-                    stopped <- visited
+                    visit directoryVersions
+
+                let readPage token =
+                    task {
+                        addTiming TimingFlag.BeforeStorageQuery "scanDirectoryVersionsByHashPrefix" correlationId
+                        let! page = readCosmosPageAsync iterator token
+                        addTiming TimingFlag.AfterStorageQuery "scanDirectoryVersionsByHashPrefix" correlationId
+                        return page
+                    }
+
+                let! _ = readPagesUntilAsync (fun () -> iterator.HasMoreResults) readPage visitPage cancellationToken
+                return ()
             | storageProvider -> return invalidOp $"Can't read DirectoryVersions by hash with actor state storage provider {storageProvider}."
         }
 

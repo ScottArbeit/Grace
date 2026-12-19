@@ -285,67 +285,98 @@ module DirectoryVersion =
                 return resolveVisibleHashPrefix hashPrefix getHash observableMatches
             }
 
-    /// Decides from authoritative state whether a Reference a query returned is a live path the caller can observe: its
-    /// Branch, folded from persisted events and read once per Branch per request, is live and in this Repository; the
-    /// caller can observe both under the Branch-scope rule; and the Reference actor still holds the Reference, live, on the
-    /// same Branch and root. The row's own facts are checked first, so a row the caller can't observe costs no Reference
-    /// read.
-    let private confirmReferencePath
-        (context: HttpContext)
-        (ownerId: OwnerId)
-        (organizationId: OrganizationId)
-        (repositoryId: RepositoryId)
-        (branches: Dictionary<BranchId, BranchDto option>)
-        (work: DirectoryVersionReachabilityWork)
-        (correlationId: CorrelationId)
-        (row: ReferenceDto)
-        =
-        task {
-            let! branch =
-                task {
-                    match branches.TryGetValue row.BranchId with
-                    | true, branch -> return branch
-                    | false, _ ->
-                        work.BranchReads <- work.BranchReads + 1
-                        let branchActorProxy = Branch.CreateActorProxy row.BranchId repositoryId correlationId
-                        let! branchEvents = branchActorProxy.GetEvents correlationId
-                        let branchDto = foldPersistedBranchEvents branchEvents
-
-                        let branch =
-                            if
-                                branchDto.BranchId = row.BranchId
-                                && branchDto.DeletedAt.IsNone
-                                && branchDto.OwnerId = ownerId
-                                && branchDto.OrganizationId = organizationId
-                                && branchDto.RepositoryId = repositoryId
-                                && not (String.IsNullOrEmpty branchDto.BranchName)
-                            then
-                                Some branchDto
-                            else
-                                None
-
-                        branches[row.BranchId] <- branch
-                        return branch
-                }
-
-            match branch with
-            | None -> return false
-            | Some branchDto ->
-                match! BranchAudience.canObserveReferenceInBranch context branchDto row with
-                | false -> return false
-                | true ->
-                    work.ReferenceReads <- work.ReferenceReads + 1
-                    let referenceActorProxy = Reference.CreateActorProxy row.ReferenceId repositoryId correlationId
-                    let! current = referenceActorProxy.Get correlationId
-
-                    if current.ReferenceId <> row.ReferenceId
-                       || current.DeletedAt.IsSome
-                       || current.BranchId <> row.BranchId
-                       || current.DirectoryId <> row.DirectoryId then
-                        return false
-                    else
-                        return! BranchAudience.canObserveReferenceInBranch context branchDto current
+    /// The actor reads that confirm a candidate path. Production reads the Branch and Reference actors; tests supply them.
+    type internal PathConfirmationReads =
+        {
+            /// Reads a Branch's persisted events.
+            ReadBranchEvents: BranchId -> Task<IReadOnlyList<BranchEvent>>
+            /// Reads the stock Branch projection, BranchActor.Get, which raises when it can't return the Branch, such as
+            /// when its base is missing and nothing replaces it.
+            ReadBranchProjection: BranchId -> Task<BranchDto>
+            /// Reads a Reference's current state.
+            ReadReference: ReferenceId -> Task<ReferenceDto>
         }
+
+    /// Decides from authoritative state whether a Reference a query returned is a live path the caller can observe, for
+    /// one request. Cheapest checks run first, and each Branch is read at most once per request:
+    ///
+    /// 1. The Branch, folded from its persisted events, is live and in this Repository.
+    /// 2. The caller can observe the Branch and the row under the Branch-scope rule.
+    /// 3. The Reference actor still holds the Reference, live, on the same Branch and root, and the caller can observe it.
+    /// 4. The stock Branch projection accepts the Branch, as every Branch read does. It raises when the Branch's base is
+    ///    missing and nothing replaces it; that raise fails the request, as it does on the epic's whole-Repository scan.
+    ///
+    /// The projection is read only when it is all that stands between the path and a grant.
+    type internal PathConfirmation
+        (
+            context: HttpContext,
+            ownerId: OwnerId,
+            organizationId: OrganizationId,
+            repositoryId: RepositoryId,
+            reads: PathConfirmationReads,
+            work: DirectoryVersionReachabilityWork
+        ) =
+        let folded = Dictionary<BranchId, BranchDto option>()
+        let accepted = Dictionary<BranchId, bool>()
+
+        /// Reports whether a Branch is live and belongs to this Repository.
+        let isLiveHere (branchId: BranchId) (branchDto: BranchDto) =
+            branchDto.BranchId = branchId
+            && branchDto.DeletedAt.IsNone
+            && branchDto.OwnerId = ownerId
+            && branchDto.OrganizationId = organizationId
+            && branchDto.RepositoryId = repositoryId
+            && not (String.IsNullOrEmpty branchDto.BranchName)
+
+        /// Returns the Branch folded from its persisted events when it is live here.
+        let liveBranch (branchId: BranchId) =
+            task {
+                match folded.TryGetValue branchId with
+                | true, branch -> return branch
+                | false, _ ->
+                    work.BranchReads <- work.BranchReads + 1
+                    let! branchEvents = reads.ReadBranchEvents branchId
+                    let branchDto = foldPersistedBranchEvents branchEvents
+                    let branch = if isLiveHere branchId branchDto then Some branchDto else None
+                    folded[branchId] <- branch
+                    return branch
+            }
+
+        /// Reports whether the stock Branch projection still returns the Branch, live here. A raise propagates.
+        let projectionAccepts (branchId: BranchId) =
+            task {
+                match accepted.TryGetValue branchId with
+                | true, answer -> return answer
+                | false, _ ->
+                    work.BranchProjectionReads <- work.BranchProjectionReads + 1
+                    let! projected = reads.ReadBranchProjection branchId
+                    let answer = isLiveHere branchId projected
+                    accepted[branchId] <- answer
+                    return answer
+            }
+
+        /// Decides whether `row` is a live path the caller can observe.
+        member _.ConfirmAsync(row: ReferenceDto) =
+            task {
+                match! liveBranch row.BranchId with
+                | None -> return false
+                | Some branchDto ->
+                    match! BranchAudience.canObserveReferenceInBranch context branchDto row with
+                    | false -> return false
+                    | true ->
+                        work.ReferenceReads <- work.ReferenceReads + 1
+                        let! current = reads.ReadReference row.ReferenceId
+
+                        if current.ReferenceId <> row.ReferenceId
+                           || current.DeletedAt.IsSome
+                           || current.BranchId <> row.BranchId
+                           || current.DirectoryId <> row.DirectoryId then
+                            return false
+                        else
+                            match! BranchAudience.canObserveReferenceInBranch context branchDto current with
+                            | false -> return false
+                            | true -> return! projectionAccepts row.BranchId
+            }
 
     /// One request's reachability decisions for one Repository, with the work they did.
     type private RequestReachability = { Reachability: DirectoryVersionReachability; Work: DirectoryVersionReachabilityWork }
@@ -365,16 +396,40 @@ module DirectoryVersion =
         | true, (:? RequestReachability as existing) -> existing
         | _ ->
             let work = DirectoryVersionReachabilityWork()
-            let branches = Dictionary<BranchId, BranchDto option>()
+            let cancellationToken = context.RequestAborted
+
+            let confirmation =
+                PathConfirmation(
+                    context,
+                    ownerId,
+                    organizationId,
+                    repositoryId,
+                    {
+                        ReadBranchEvents =
+                            fun branchId ->
+                                let branchActorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
+                                branchActorProxy.GetEvents correlationId
+                        ReadBranchProjection =
+                            fun branchId ->
+                                let branchActorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
+                                branchActorProxy.Get correlationId
+                        ReadReference =
+                            fun referenceId ->
+                                let referenceActorProxy = Reference.CreateActorProxy referenceId repositoryId correlationId
+                                referenceActorProxy.Get correlationId
+                    },
+                    work
+                )
 
             let reads =
                 {
                     CallerUserId =
                         PrincipalMapper.tryGetUserId context.User
                         |> Option.map UserId
-                    ReadParents = fun childIds -> readParentDirectoryVersionIds repositoryId childIds work correlationId
+                    ReadParents = fun childIds -> readParentDirectoryVersionIds repositoryId childIds work correlationId cancellationToken
                     ScanReferences =
-                        fun directoryIds filter visit -> scanReferencesOnDirectoryVersions repositoryId directoryIds filter visit work correlationId
+                        fun directoryIds filter visit ->
+                            scanReferencesOnDirectoryVersions repositoryId directoryIds filter visit work correlationId cancellationToken
                     HasRepositoryAdministration =
                         fun () ->
                             task {
@@ -395,7 +450,7 @@ module DirectoryVersion =
                                             (Resource.Repository(ownerId, organizationId, repositoryId))
                                             ex
                             }
-                    ConfirmPath = confirmReferencePath context ownerId organizationId repositoryId branches work correlationId
+                    ConfirmPath = confirmation.ConfirmAsync
                 }
 
             let created = { Reachability = DirectoryVersionReachability(reads); Work = work }
@@ -414,7 +469,7 @@ module DirectoryVersion =
         let log = ApplicationContext.loggerFactory.CreateLogger("DirectoryVersion.Server")
 
         log.LogInformation(
-            "DirectoryVersion visibility check. CorrelationId: {CorrelationId}; RepositoryId: {RepositoryId}; Check: {Check}; Outcome: {Outcome}; DirectoryVersionsVisited: {Visited}; ParentQueries: {ParentQueries}; ParentPages: {ParentPages}; ParentRows: {ParentRows}; ReferenceQueries: {ReferenceQueries}; ReferencePages: {ReferencePages}; ReferenceRows: {ReferenceRows}; HashQueries: {HashQueries}; HashPages: {HashPages}; HashRows: {HashRows}; BranchReads: {BranchReads}; ReferenceReads: {ReferenceReads}; RepositoryAdminChecked: {AdminChecked}; BranchScopeCandidatesRead: {CandidatesRead}; RequestCharge: {RequestCharge}",
+            "DirectoryVersion visibility check. CorrelationId: {CorrelationId}; RepositoryId: {RepositoryId}; Check: {Check}; Outcome: {Outcome}; DirectoryVersionsVisited: {Visited}; ParentQueries: {ParentQueries}; ParentPages: {ParentPages}; ParentRows: {ParentRows}; ReferenceQueries: {ReferenceQueries}; ReferencePages: {ReferencePages}; ReferenceRows: {ReferenceRows}; HashQueries: {HashQueries}; HashPages: {HashPages}; HashRows: {HashRows}; BranchReads: {BranchReads}; BranchProjectionReads: {BranchProjectionReads}; ReferenceReads: {ReferenceReads}; RepositoryAdminChecked: {AdminChecked}; BranchScopeCandidatesRead: {CandidatesRead}; RequestCharge: {RequestCharge}",
             getCorrelationId context,
             repositoryId,
             check,
@@ -430,6 +485,7 @@ module DirectoryVersion =
             work.HashPages,
             work.HashRows,
             work.BranchReads,
+            work.BranchProjectionReads,
             work.ReferenceReads,
             context.Items.ContainsKey $"Grace.Server.BranchAudience.Caller:{repositoryId}",
             context.Items.ContainsKey $"Grace.Server.BranchAudience.Candidates:{repositoryId}",
@@ -501,7 +557,8 @@ module DirectoryVersion =
             let requestReachability = getRequestReachability context ownerId organizationId repositoryId correlationId
             let trimmedPrefix = hashPrefix.Trim()
 
-            let scan visit = scanDirectoryVersionsByHashPrefix repositoryId hashFieldName trimmedPrefix visit requestReachability.Work correlationId
+            let scan visit =
+                scanDirectoryVersionsByHashPrefix repositoryId hashFieldName trimmedPrefix visit requestReachability.Work correlationId context.RequestAborted
 
             let! resolution = requestReachability.Reachability.ResolveHashPrefixAsync scan trimmedPrefix getHash
 
