@@ -230,9 +230,11 @@ type AspireTestHostDiagnosticsTests() =
         }
 
     /// A client created while the shared host was healthy, like the namespace setup's cached Client, sends nothing once
-    /// a restart leaves the host unready, and reports the recorded cause instead.
-    [<Test>]
-    member _.CachedClientRefusesToSendAfterTheSharedHostBecomesUnready() =
+    /// a restart leaves the host unready, and reports the recorded cause instead. Both HttpClient entry points are
+    /// covered: SendAsync, and the synchronous Send that a DelegatingHandler would otherwise pass straight through.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    member _.CachedClientRefusesToSendAfterTheSharedHostBecomesUnready(synchronous: bool) =
         task {
             let mutable unready: string option = None
             let mutable sent = 0
@@ -242,16 +244,29 @@ type AspireTestHostDiagnosticsTests() =
                     override _.SendAsync(_, _) =
                         sent <- sent + 1
                         Task.FromResult(new Net.Http.HttpResponseMessage(Net.HttpStatusCode.OK))
+
+                    override _.Send(_, _) =
+                        sent <- sent + 1
+                        new Net.Http.HttpResponseMessage(Net.HttpStatusCode.OK)
                 }
 
             use client =
                 new Net.Http.HttpClient(new AspireTestHost.SharedServerUnreadyGuard((fun () -> unready), inner), BaseAddress = Uri("http://127.0.0.1:1"))
 
-            use! healthy = client.GetAsync("/healthz")
+            /// Sends one request through the entry point under test.
+            let send () =
+                let request = new Net.Http.HttpRequestMessage(Net.Http.HttpMethod.Get, "/healthz")
+
+                if synchronous then
+                    Task.FromResult(client.Send(request))
+                else
+                    client.SendAsync(request)
+
+            use! healthy = send ()
             Assert.That(healthy.StatusCode, Is.EqualTo(Net.HttpStatusCode.OK))
 
             unready <- Some "Grace.Server restart failed before HTTP readiness: phase=stop command."
-            let! refused = Assert.ThrowsAsync<InvalidOperationException>(fun () -> client.GetAsync("/healthz") :> Task)
+            let! refused = Assert.ThrowsAsync<InvalidOperationException>(fun () -> send () :> Task)
 
             Assert.That(refused.Message, Does.Contain("phase=stop command"))
             Assert.That(sent, Is.EqualTo(1), "The request after the failure must not reach the server.")

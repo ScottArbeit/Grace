@@ -122,15 +122,27 @@ module AspireTestHost =
     let private unusableSharedServerMessage (reason: string) = $"The shared Grace.Server is not usable. {reason}"
 
     /// Refuses every request once a restart has left the shared Grace.Server unready, so a client created earlier, such
-    /// as the namespace setup's cached Client, never sends to a host that may be down.
+    /// as the namespace setup's cached Client, never sends to a host that may be down. Both HttpClient entry points,
+    /// SendAsync and the synchronous Send, pass the same check.
     type SharedServerUnreadyGuard(isUnready: unit -> string option, inner: HttpMessageHandler) =
         inherit DelegatingHandler(inner)
 
+        /// Returns the refusal for a request while the shared host is unusable.
+        member private _.Refusal() =
+            isUnready ()
+            |> Option.map (fun reason -> InvalidOperationException(unusableSharedServerMessage reason))
+
         /// Fails the request with the recorded cause, or sends it when the shared host is usable.
         override this.SendAsync(request, cancellationToken) =
-            match isUnready () with
-            | Some reason -> Task.FromException<HttpResponseMessage>(InvalidOperationException(unusableSharedServerMessage reason))
+            match this.Refusal() with
+            | Some refusal -> Task.FromException<HttpResponseMessage>(refusal)
             | None -> ``base``.SendAsync(request, cancellationToken)
+
+        /// Throws the recorded cause, or sends the request synchronously when the shared host is usable.
+        override this.Send(request, cancellationToken) =
+            match this.Refusal() with
+            | Some refusal -> raise refusal
+            | None -> ``base``.Send(request, cancellationToken)
 
     /// Returns why a test must not run: only tests in the hosted namespace are refused, and only while the shared
     /// Grace.Server is unusable.
