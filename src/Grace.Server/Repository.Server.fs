@@ -49,36 +49,6 @@ module Repository =
 
     let log = ApplicationContext.loggerFactory.CreateLogger("Repository.Server")
 
-    /// Checks whether RBAC grants elevated branch administration authority for repository branch materialization.
-    let private canAdministerBranch (context: HttpContext) (branchDto: BranchDto) =
-        task {
-            let principals = PrincipalMapper.getPrincipals context.User
-            let claims = PrincipalMapper.getEffectiveClaims context.User
-            let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
-
-            let resource = Resource.Branch(branchDto.OwnerId, branchDto.OrganizationId, branchDto.RepositoryId, branchDto.BranchId)
-
-            match! evaluator.CheckAsync(principals, claims, Operation.BranchAdmin, resource) with
-            | Decided (Allowed _) -> return true
-            | Decided (Denied _) -> return false
-            | CouldNotEvaluate ex -> return AuthorizationMiddleware.failVisibilityCheck context Operation.BranchAdmin resource ex
-        }
-
-    /// Determines whether the caller may observe a branch in repository branch list materialization.
-    let internal canObserveBranch (context: HttpContext) (branchDto: BranchDto) =
-        task {
-            match branchDto.Visibility, branchDto.Ownership with
-            | ResourceVisibility.Public, _ -> return true
-            | _, ResourceOwnership.RepositoryOwned -> return true
-            | _, ResourceOwnership.ContributorOwned ->
-                let isCreator =
-                    PrincipalMapper.tryGetUserId context.User
-                    |> Option.map UserId
-                    |> Option.exists ((=) branchDto.UserId)
-
-                if isCreator then return true else return! canAdministerBranch context branchDto
-        }
-
     /// Applies branch visibility before route-level limits so hidden branches do not create observable list gaps.
     let private filterObservableBranches (context: HttpContext) maxCount (branches: BranchDto seq) =
         task {
@@ -90,7 +60,7 @@ module Repository =
                 && enumerator.MoveNext()
 
             while keepScanning do
-                let! isObservable = canObserveBranch context enumerator.Current
+                let! isObservable = BranchAudience.canObserveBranch context enumerator.Current
 
                 if isObservable then visibleBranches.Add enumerator.Current
 

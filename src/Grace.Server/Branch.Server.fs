@@ -612,90 +612,11 @@ module Branch =
             | CouldNotEvaluate ex -> return Error(AnnotationPermissionUnavailable(resource, ex))
         }
 
-    /// Checks whether RBAC grants the requested operation over an authoritative Grace resource.
-    let private canPerformOperation (context: HttpContext) operation resource =
-        task {
-            let principals = PrincipalMapper.getPrincipals context.User
-            let claims = PrincipalMapper.getEffectiveClaims context.User
-            let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
-
-            match! evaluator.CheckAsync(principals, claims, operation, resource) with
-            | Decided (Allowed _) -> return true
-            | Decided (Denied _) -> return false
-            | CouldNotEvaluate ex -> return AuthorizationMiddleware.failVisibilityCheck context operation resource ex
-        }
-
-    /// Checks whether RBAC already grants the caller elevated authority over the branch.
-    let private canAdministerBranch (context: HttpContext) (branchDto: BranchDto) =
-        let resource = Resource.Branch(branchDto.OwnerId, branchDto.OrganizationId, branchDto.RepositoryId, branchDto.BranchId)
-        canPerformOperation context Operation.BranchAdmin resource
-
-    /// Converts the authenticated HTTP principal into the reusable visibility audience facts.
-    let private getVisibilityCallerAudience (context: HttpContext) (branchDto: BranchDto) =
-        task {
-            let callerUserId =
-                PrincipalMapper.tryGetUserId context.User
-                |> Option.map UserId
-
-            let resource = Resource.Repository(branchDto.OwnerId, branchDto.OrganizationId, branchDto.RepositoryId)
-            let! hasRepositoryAdministration = canPerformOperation context Operation.RepositoryAdmin resource
-
-            return { VisibilityCallerAudience.Anonymous with UserId = callerUserId; HasRepositoryAdministration = hasRepositoryAdministration }
-        }
-
-    /// Projects branch durable visibility facts into the shared visibility helper resource shape.
-    let private branchVisibilityResource (branchDto: BranchDto) =
-        let creatorUserId = if branchDto.UserId = UserId String.Empty then None else Some branchDto.UserId
-
-        { AuthorityKey = branchDto.BranchId; Visibility = branchDto.Visibility; Ownership = branchDto.Ownership; CreatorUserId = creatorUserId }
-
-    /// Builds branch-scoped authority only after checking the exact branch resource being considered.
-    let private getBranchResourceAudience (context: HttpContext) (branchDto: BranchDto) =
-        task {
-            let! hasBranchAdministration = canAdministerBranch context branchDto
-
-            return { VisibilityResourceAudience.None with HasBranchAdministration = hasBranchAdministration }
-        }
-
-    /// Checks whether the already-authenticated caller can observe the stored branch visibility boundary.
-    let internal canObserveBranch (context: HttpContext) (branchDto: BranchDto) =
-        task {
-            let! caller = getVisibilityCallerAudience context branchDto
-            let! branchAudience = getBranchResourceAudience context branchDto
-            let resource = branchVisibilityResource branchDto
-            return VisibilityAuthorization.canObserveBranch caller (fun _ -> branchAudience) resource
-        }
-
-    /// Projects reference durable visibility facts into the shared visibility helper resource shape.
-    let private referenceVisibilityResource (referenceDto: Reference.ReferenceDto) =
-        {
-            AuthorityKey = referenceDto.ReferenceId
-            Visibility = referenceDto.Visibility
-            Ownership = referenceDto.Ownership
-            CreatorUserId = referenceDto.CreatorUserId
-        }
-
-    /// Checks branch and reference visibility before a reference can reach public read, list, hash, or traversal surfaces.
-    let private canObserveReferenceInBranch (context: HttpContext) (branchDto: BranchDto) (referenceDto: Reference.ReferenceDto) =
-        task {
-            let! caller = getVisibilityCallerAudience context branchDto
-            let! branchAudience = getBranchResourceAudience context branchDto
-            let branchResource = branchVisibilityResource branchDto
-
-            let branchObservable = VisibilityAuthorization.canObserveBranch caller (fun _ -> branchAudience) branchResource
-
-            if not branchObservable then
-                return false
-            else
-                let resource = referenceVisibilityResource referenceDto
-                return VisibilityAuthorization.canObserveBranchReference caller (fun _ -> branchAudience) resource
-        }
-
-    /// Checks private-reference audience without treating branch administration alone as terminal reveal authority.
+    /// Checks private-reference audience without treating a Branch-scope role alone as terminal reveal authority.
     let private canObserveReferenceForReveal (context: HttpContext) (branchDto: BranchDto) (referenceDto: Reference.ReferenceDto) =
         task {
-            let! caller = getVisibilityCallerAudience context branchDto
-            let resource = referenceVisibilityResource referenceDto
+            let! caller = BranchAudience.getCallerAudience context branchDto
+            let resource = BranchAudience.referenceResource referenceDto
             return VisibilityAuthorization.canObserveReference caller (fun _ -> VisibilityResourceAudience.None) resource
         }
 
@@ -728,7 +649,7 @@ module Branch =
             if referenceDto.ReferenceId = ReferenceId.Empty then
                 return Reference.ReferenceDto.Default
             else
-                let! isObservable = canObserveReferenceInBranch context branchDto referenceDto
+                let! isObservable = BranchAudience.canObserveReferenceInBranch context branchDto referenceDto
                 return if isObservable then referenceDto else Reference.ReferenceDto.Default
         }
 
@@ -749,7 +670,7 @@ module Branch =
 
                 while keepScanning do
                     let referenceDto = latestFirst[index]
-                    let! isObservable = canObserveReferenceInBranch context branchDto referenceDto
+                    let! isObservable = BranchAudience.canObserveReferenceInBranch context branchDto referenceDto
 
                     if isObservable then visibleReferences.Add referenceDto
 
@@ -866,7 +787,7 @@ module Branch =
             let graceIds = getGraceIds context
             let actorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId (getCorrelationId context)
             let! branchDto = actorProxy.Get(getCorrelationId context)
-            let! isObservable = canObserveBranch context branchDto
+            let! isObservable = BranchAudience.canObserveBranch context branchDto
 
             if isObservable then
                 return Ok(actorProxy, branchDto)
@@ -1225,7 +1146,7 @@ module Branch =
 
                 let branchActorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId correlationId
                 let! branchDto = branchActorProxy.Get correlationId
-                let! isBranchObservable = canObserveBranch context branchDto
+                let! isBranchObservable = BranchAudience.canObserveBranch context branchDto
 
                 if not isBranchObservable then
                     return Error(InvalidAnnotationRequest(hiddenBranchError context (callerSuppliedBranchId context parameters)))
@@ -1886,7 +1807,7 @@ module Branch =
                 return Reference.ReferenceDto.Default
             else
                 let! branchDto = loadReferenceBranch referenceDto (getCorrelationId context)
-                let! isObservable = canObserveReferenceInBranch context branchDto referenceDto
+                let! isObservable = BranchAudience.canObserveReferenceInBranch context branchDto referenceDto
                 return if isObservable then referenceDto else Reference.ReferenceDto.Default
         }
 
@@ -2815,7 +2736,7 @@ module Branch =
                     let! parameters = context |> parse<GetBranchParameters>
                     let actorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId (getCorrelationId context)
                     let! branchDto = actorProxy.Get(getCorrelationId context)
-                    let! isObservable = canObserveBranch context branchDto
+                    let! isObservable = BranchAudience.canObserveBranch context branchDto
 
                     let! result =
                         match isObservable with
@@ -4487,7 +4408,7 @@ module Branch =
                 if referenceDto.ReferenceId <> ReferenceId.Empty then
                     let branchActorProxy = Branch.CreateActorProxy referenceDto.BranchId referenceDto.RepositoryId correlationId
                     let! branchDto = branchActorProxy.Get correlationId
-                    let! isObservable = canObserveReferenceInBranch context branchDto referenceDto
+                    let! isObservable = BranchAudience.canObserveReferenceInBranch context branchDto referenceDto
 
                     if isObservable then parameters.BranchId <- $"{referenceDto.BranchId}"
         }

@@ -1,0 +1,196 @@
+namespace Grace.Server.Security
+
+open Grace.Server
+open Grace.Types.Authorization
+open Grace.Types.Branch
+open Grace.Types.Common
+open Grace.Types.Reference
+open Grace.Types.Visibility
+open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.DependencyInjection
+open System
+open System.Threading
+open System.Threading.Tasks
+
+/// Reads the Branch-scope role assignments that let a caller observe a contributor-owned private Branch.
+type IBranchScopeRoleReader =
+    /// Lists the Branches in the Repository whose Branch-scope assignments name any of the principals. The list comes
+    /// from a Cosmos DB query that can lag a grant or revoke, so it only proposes candidates.
+    abstract member ReadCandidatesAsync: repositoryId: RepositoryId * principals: Principal list * cancellationToken: CancellationToken -> Task<Set<BranchId>>
+
+    /// Reads one Branch scope's assignments from its AccessControl actor, which holds every completed grant and revoke.
+    abstract member ReadAssignmentsAsync: scope: Scope * correlationId: CorrelationId -> Task<RoleAssignment list>
+
+/// Proposes candidates with the by-Principal Cosmos DB query and confirms them through the AccessControl actor.
+type BranchScopeRoleReader() =
+    interface IBranchScopeRoleReader with
+        /// Runs the single-partition query from Issue #1410.
+        member _.ReadCandidatesAsync(repositoryId, principals, cancellationToken) =
+            Grace.Actors.Services.readBranchIdsForPrincipals repositoryId principals cancellationToken
+
+        /// Loads the scope's assignments the same way the permission evaluator does.
+        member _.ReadAssignmentsAsync(scope, correlationId) = PermissionEvaluatorDefaults.getAssignmentsForScope (scope, correlationId)
+
+/// Decides whether a caller can observe a Branch, and the References read through it, with the Branch-scope rule from
+/// Issue #1247: the creator, a caller with RepositoryAdmin, or a caller holding any role at the Branch's own scope.
+/// Each request checks RepositoryAdmin at most once and runs the candidate query at most once per Repository, so the
+/// work does not grow with the number of Branches it decides.
+module BranchAudience =
+
+    /// Returns the request's task for `key`, starting it on first use, so concurrent and repeated callers share one read.
+    let private once<'T> (context: HttpContext) (key: string) (start: unit -> Task<'T>) : Task<'T> =
+        match context.Items.TryGetValue key with
+        | true, (:? Task<'T> as started) -> started
+        | _ ->
+            let started = start ()
+            context.Items[ key ] <- box started
+            started
+
+    /// Projects a Branch's durable visibility facts into the shared visibility resource shape.
+    let branchResource (branchDto: BranchDto) =
+        let creatorUserId = if branchDto.UserId = UserId String.Empty then None else Some branchDto.UserId
+
+        { AuthorityKey = branchDto.BranchId; Visibility = branchDto.Visibility; Ownership = branchDto.Ownership; CreatorUserId = creatorUserId }
+
+    /// Projects a Reference's durable visibility facts into the shared visibility resource shape.
+    let referenceResource (referenceDto: ReferenceDto) =
+        {
+            AuthorityKey = referenceDto.ReferenceId
+            Visibility = referenceDto.Visibility
+            Ownership = referenceDto.Ownership
+            CreatorUserId = referenceDto.CreatorUserId
+        }
+
+    /// Checks RepositoryAdmin over the Branch's Repository once per request and returns the caller's audience facts.
+    let getCallerAudience (context: HttpContext) (branchDto: BranchDto) =
+        once context $"Grace.Server.BranchAudience.Caller:{branchDto.RepositoryId}" (fun () ->
+            task {
+                let callerUserId =
+                    PrincipalMapper.tryGetUserId context.User
+                    |> Option.map UserId
+
+                let resource = Resource.Repository(branchDto.OwnerId, branchDto.OrganizationId, branchDto.RepositoryId)
+                let principals = PrincipalMapper.getPrincipals context.User
+                let claims = PrincipalMapper.getEffectiveClaims context.User
+                let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
+
+                let! hasRepositoryAdministration =
+                    task {
+                        match! evaluator.CheckAsync(principals, claims, Operation.RepositoryAdmin, resource) with
+                        | Decided (Allowed _) -> return true
+                        | Decided (Denied _) -> return false
+                        | CouldNotEvaluate ex -> return AuthorizationMiddleware.failVisibilityCheck context Operation.RepositoryAdmin resource ex
+                    }
+
+                return { VisibilityCallerAudience.Anonymous with UserId = callerUserId; HasRepositoryAdministration = hasRepositoryAdministration }
+            })
+
+    /// Checks whether the caller holds any role at the Branch's own scope. The candidate query runs once per request;
+    /// a Branch it proposes is confirmed from the AccessControl actor, so a revoke that the query has not yet reflected
+    /// never reveals the Branch. A check that can't run fails the request rather than answering hidden.
+    let private holdsBranchScopeRole (context: HttpContext) (branchDto: BranchDto) =
+        once context $"Grace.Server.BranchAudience.Holds:{branchDto.RepositoryId}:{branchDto.BranchId}" (fun () ->
+            task {
+                let resource = Resource.Branch(branchDto.OwnerId, branchDto.OrganizationId, branchDto.RepositoryId, branchDto.BranchId)
+
+                try
+                    let reader = context.RequestServices.GetRequiredService<IBranchScopeRoleReader>()
+                    let principals = PrincipalMapper.getPrincipals context.User
+
+                    let! candidates =
+                        once context $"Grace.Server.BranchAudience.Candidates:{branchDto.RepositoryId}" (fun () ->
+                            reader.ReadCandidatesAsync(branchDto.RepositoryId, principals, context.RequestAborted))
+
+                    if not (candidates.Contains branchDto.BranchId) then
+                        return false
+                    else
+                        let scope = Scope.Branch(branchDto.OwnerId, branchDto.OrganizationId, branchDto.RepositoryId, branchDto.BranchId)
+                        let! assignments = reader.ReadAssignmentsAsync(scope, Services.getCorrelationId context)
+
+                        return
+                            assignments
+                            |> List.exists (fun assignment -> principals |> List.contains assignment.Principal)
+                with
+                | ex -> return AuthorizationMiddleware.failVisibilityCheck context Operation.BranchRead resource ex
+            })
+
+    /// Decides with the least authority first: the caller's identity alone, then RepositoryAdmin, then the Branch-scope
+    /// role. Each step only widens what the caller observes, so a step runs only when the previous one left something
+    /// hidden. Public and Repository-owned content, and the creator's own, need no read.
+    let private decideWithBranchAudience
+        (context: HttpContext)
+        (branchDto: BranchDto)
+        (decide: VisibilityCallerAudience -> VisibilityResourceAudience -> 'T)
+        (isComplete: 'T -> bool)
+        =
+        task {
+            let identifiedCaller =
+                { VisibilityCallerAudience.Anonymous with
+                    UserId =
+                        PrincipalMapper.tryGetUserId context.User
+                        |> Option.map UserId
+                }
+
+            let byIdentity = decide identifiedCaller VisibilityResourceAudience.None
+
+            if isComplete byIdentity then
+                return byIdentity
+            else
+                let! caller = getCallerAudience context branchDto
+                let withoutRole = decide caller VisibilityResourceAudience.None
+
+                if isComplete withoutRole then
+                    return withoutRole
+                else
+                    let! holds = holdsBranchScopeRole context branchDto
+
+                    return
+                        if holds then
+                            decide caller { VisibilityResourceAudience.None with HasBranchScopeRole = true }
+                        else
+                            withoutRole
+        }
+
+    /// Checks whether the caller can observe the Branch.
+    let canObserveBranch (context: HttpContext) (branchDto: BranchDto) =
+        let resource = branchResource branchDto
+        decideWithBranchAudience context branchDto (fun caller audience -> VisibilityAuthorization.canObserveBranch caller (fun _ -> audience) resource) id
+
+    /// Returns the live References of one Branch that the caller can observe through it: none when the Branch is hidden,
+    /// otherwise each Reference the Branch-reference rule allows.
+    let observableLiveReferencesInBranch (context: HttpContext) (branchDto: BranchDto) (branchReferences: ReferenceDto seq) =
+        task {
+            let liveReferences =
+                branchReferences
+                |> Seq.filter (fun referenceDto -> referenceDto.DeletedAt.IsNone)
+                |> Seq.toArray
+
+            if liveReferences.Length = 0 then
+                return Array.empty<ReferenceDto>
+            else
+                let branch = branchResource branchDto
+
+                let decide caller audience =
+                    if not (VisibilityAuthorization.canObserveBranch caller (fun _ -> audience) branch) then
+                        Array.empty<ReferenceDto>
+                    else
+                        liveReferences
+                        |> Array.filter (fun referenceDto ->
+                            VisibilityAuthorization.canObserveBranchReference caller (fun _ -> audience) (referenceResource referenceDto))
+
+                return! decideWithBranchAudience context branchDto decide (fun observable -> observable.Length = liveReferences.Length)
+        }
+
+    /// Checks whether the caller can observe one Reference through its Branch.
+    let canObserveReferenceInBranch (context: HttpContext) (branchDto: BranchDto) (referenceDto: ReferenceDto) =
+        task {
+            let! observable =
+                observableLiveReferencesInBranch
+                    context
+                    branchDto
+                    [
+                        { referenceDto with DeletedAt = None }
+                    ]
+
+            return observable.Length = 1
+        }
