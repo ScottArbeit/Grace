@@ -83,7 +83,7 @@ module DiffServerTestHelpers =
         | None -> failwith "Could not generate same-prefix SHA-256 directory versions for diff route tests."
 
 /// Covers diff server scenarios.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 type DiffServer() =
 
     /// Verifies the diff routes reject invalid directory IDs and SHA inputs before returning success envelopes scenario.

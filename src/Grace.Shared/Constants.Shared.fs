@@ -380,6 +380,10 @@ module Constants =
         [<Literal>]
         let GraceReminderBatchSize = "grace__reminder__batch__size"
 
+        /// The environment variable that contains how many seconds each Grace instance waits between checks for due reminders.
+        [<Literal>]
+        let GraceReminderIntervalSeconds = "grace__reminder__interval__seconds"
+
         /// Limits Unicode scalar values accepted for one immutable work-item text object.
         [<Literal>]
         let GraceTextContentMaxCharacters = "grace__text_content__max_characters"

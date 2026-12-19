@@ -45,7 +45,7 @@ type internal NamedScope = { OwnerId: string; OwnerName: string; OrganizationId:
 /// Shows that organization and repository names resolve to the named owner's own records after the server has already
 /// resolved the same names for another owner (#1176). Each test creates two owners of the test user's own, each holding
 /// `sandbox/hello`, resolves the first owner's names, then resolves the second owner's names.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 type NameResolutionAspireTests() =
 
     let organizationName = "sandbox"

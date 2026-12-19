@@ -59,7 +59,7 @@ module private ValidationResultIntegrationHelpers =
         }
 
 /// Covers validation result route scenarios.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 type ValidationResultRouteIntegrationTests() =
 
     /// Checks the persisted output and replay behavior through the actor.

@@ -164,7 +164,7 @@ module private WebhookTestHelpers =
         Assert.That(rule.SigningSecretVersion, Is.EqualTo("test-secret-v1"))
 
 /// Covers webhook API scenarios.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 type WebhookApiIntegrationTests() =
 
     /// Resets shared test state before each integration test.
@@ -289,7 +289,7 @@ type WebhookApiIntegrationTests() =
         }
 
     /// Verifies every Grace.SDK WebhookRule and WebhookDelivery method reads the running server's GraceReturnValue envelopes.
-    [<Test>]
+    [<Test; NonParallelizable>]
     member _.SdkRoundTripsWebhookRuleAndDeliveryEnvelopes() =
         task {
             let repositoryId = repositoryIds[0]

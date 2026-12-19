@@ -2158,7 +2158,8 @@ module AspireTestHost =
                 sharedStateLock.Release() |> ignore
         }
 
-    /// Builds a deterministic service bus receiver for integration setup fixture for the server integration aspire Test Host assertions.
+    /// Builds a receiver on the run's one Service Bus test subscription. It deletes each message it reads, so two
+    /// fixtures that receive at the same time can take each other's events; callers stay NonParallelizable.
     let private createServiceBusReceiver (state: TestHostState) =
         let options = ServiceBusReceiverOptions(ReceiveMode = ServiceBusReceiveMode.ReceiveAndDelete)
         let client = ServiceBusClient(state.ServiceBusConnectionString)

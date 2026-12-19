@@ -59,7 +59,7 @@ module private PolicyServerTestHelpers =
         }
 
 /// Covers policy API scenarios.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 type PolicyApiIntegrationTests() =
 
     /// Verifies the current without snapshot returns coherent none shape and acknowledge rejects missing or stale snapshot scenario.

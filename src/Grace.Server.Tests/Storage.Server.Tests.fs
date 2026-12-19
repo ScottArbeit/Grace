@@ -314,7 +314,7 @@ module private StoragePlacementTestHelpers =
         }
 
 /// Covers storage whole file compatibility scenarios.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 type StorageWholeFileCompatibility() =
 
     /// Defines compute SHA256 hash behavior for the surrounding tests used by the server integration storage scenario.
@@ -569,7 +569,7 @@ type StorageWholeFileCompatibility() =
         }
 
 /// Covers storage content block SAS routes scenarios.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 type StorageContentBlockSasRoutes() =
 
     /// Builds a deterministic client with user ID for integration setup fixture for the server integration storage assertions.
@@ -906,7 +906,7 @@ type StorageContentBlockSasRoutes() =
         }
 
 /// Covers storage content block discovery routes scenarios.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 type StorageContentBlockDiscoveryRoutes() =
 
     let maxDiscoveryKeyChunkAddresses = 256
@@ -1754,7 +1754,7 @@ module private StorageManifestUploadHelpers =
 open StorageManifestUploadHelpers
 
 /// Covers storage manifest upload session routes scenarios.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 type StorageManifestUploadSessionRoutes() =
     /// Verifies the large manifest upload can upload blob confirm finalize and download content block scenario.
     [<Test>]

@@ -462,6 +462,14 @@ public partial class Program
                     Console.WriteLine($"Using Orleans silo port {orleansPorts.SiloPort} and gateway port {orleansPorts.GatewayPort}.");
                 }
 
+                // Hosted tests wait on physical deletion and attachment cleanup, which take one reminder pass per step.
+                // A five-second pass keeps those waits short. DebugLocal, its isolated stacks, and deployments keep the
+                // 60-second default.
+                if (testRunId is not null && isolatedRunId is null)
+                {
+                    graceServer.WithEnvironment(EnvironmentVariables.GraceReminderIntervalSeconds, "5");
+                }
+
                 // Hosted tests also need a private request-log directory on a shared machine.
                 if (testRunId is not null && isolatedRunId is null)
                 {
