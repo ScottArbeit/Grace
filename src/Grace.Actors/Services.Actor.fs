@@ -488,6 +488,87 @@ module Services =
 
         routed
 
+    /// Reads every page of the Repository's Branch scopes that hold a role for one of the caller's principals.
+    let internal readBranchIdsForPrincipalsWith
+        (container: Container)
+        (options: QueryRequestOptions)
+        (repositoryId: RepositoryId)
+        (principals: Grace.Types.Authorization.Principal list)
+        (cancellationToken: CancellationToken)
+        =
+        task {
+            cancellationToken.ThrowIfCancellationRequested()
+
+            let principalIds principalType =
+                principals
+                |> Seq.choose (fun principal ->
+                    if principal.PrincipalType = principalType then
+                        Some principal.PrincipalId
+                    else
+                        None)
+                |> Seq.distinct
+                |> Seq.toArray
+
+            let query =
+                QueryDefinition(
+                    """
+                    SELECT VALUE c.PartitionKey3
+                    FROM c
+                    WHERE c.PartitionKey = @repositoryId
+                        AND c.PartitionKey2 = @stateName
+                        AND STARTSWITH(c.PartitionKey3, 'branch:')
+                        AND EXISTS (
+                            SELECT VALUE a
+                            FROM a IN c.State.Assignments
+                            WHERE (a.Principal.PrincipalType = 'user' AND ARRAY_CONTAINS(@userIds, a.Principal.PrincipalId))
+                                OR (a.Principal.PrincipalType = 'group' AND ARRAY_CONTAINS(@groupIds, a.Principal.PrincipalId))
+                                OR (a.Principal.PrincipalType = 'service' AND ARRAY_CONTAINS(@serviceIds, a.Principal.PrincipalId))
+                        )
+                    """
+                )
+                    .WithParameter("@repositoryId", string repositoryId)
+                    .WithParameter("@stateName", StateName.AccessControl)
+                    .WithParameter("@userIds", principalIds Grace.Types.Authorization.PrincipalType.User)
+                    .WithParameter("@groupIds", principalIds Grace.Types.Authorization.PrincipalType.Group)
+                    .WithParameter("@serviceIds", principalIds Grace.Types.Authorization.PrincipalType.Service)
+
+            let routed = options.ShallowCopy() :?> QueryRequestOptions
+
+            routed.PartitionKey <-
+                PartitionKeyBuilder()
+                    .Add(string repositoryId)
+                    .Add(StateName.AccessControl)
+                    .Build()
+
+            use iterator = container.GetItemQueryIterator<string>(query, requestOptions = routed)
+            let branchIds = HashSet<BranchId>()
+
+            while iterator.HasMoreResults do
+                let! page = iterator.ReadNextAsync(cancellationToken)
+
+                for scopeKey in page.Resource do
+                    match scopeKey.Split(':') with
+                    | [| "branch"; _; _; scopeRepositoryId; scopeBranchId |] ->
+                        match Guid.TryParse scopeRepositoryId, Guid.TryParse scopeBranchId with
+                        | (true, actualRepositoryId), (true, branchId) when
+                            actualRepositoryId = repositoryId
+                            && branchId <> Guid.Empty
+                            ->
+                            branchIds.Add branchId |> ignore
+                        | _ -> invalidOp "AccessControl query returned an invalid Branch scope for the Repository."
+                    | _ -> invalidOp "AccessControl query returned an invalid Branch scope."
+
+            cancellationToken.ThrowIfCancellationRequested()
+            return Set.ofSeq branchIds
+        }
+
+    /// Finds Branch-scoped grants for the caller without activating AccessControl actors.
+    let readBranchIdsForPrincipals repositoryId principals cancellationToken =
+        match actorStateStorageProvider with
+        | AzureCosmosDb -> readBranchIdsForPrincipalsWith cosmosContainer queryRequestOptions repositoryId principals cancellationToken
+        | _ -> invalidOp "Reading Branch grants by principal requires Cosmos DB actor storage."
+
+
     /// Gets an Azure Blob Storage container client for the container that holds the object files for the given repository.
     let getContainerClient (repositoryDto: RepositoryDto) correlationId =
         task {
