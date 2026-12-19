@@ -2181,6 +2181,129 @@ type BranchServer() =
             Assert.That(delete.StatusCode, Is.EqualTo(HttpStatusCode.OK), deleteBody)
         }
 
+    /// Verifies Issue #1251 for Branch create: a Repository contributor outside a private parent's audience gets the answer
+    /// a missing parent gets, by ParentBranchId and by ParentBranchName, and no Branch is stored, while the creator, a
+    /// Branch admin and a Repository admin create from that parent.
+    [<Test>]
+    member _.CreateFromHiddenParentAnswersAsMissingParentAndStoresNothing() =
+        task {
+            let creatorUserId = $"{Guid.NewGuid()}"
+            let writerUserId = $"{Guid.NewGuid()}"
+            let branchAdminUserId = $"{Guid.NewGuid()}"
+            let repositoryAdminUserId = $"{Guid.NewGuid()}"
+            let! repositoryId = BranchServerTestHelpers.createRepositoryAsync "HiddenParentCreate"
+
+            do! BranchServerTestHelpers.setRepositoryVisibilityAsync repositoryId "Public"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId creatorUserId "RepositoryContributor"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId writerUserId "RepositoryContributor"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId branchAdminUserId "RepositoryContributor"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId repositoryAdminUserId "RepositoryAdmin"
+
+            use creatorClient = BranchServerTestHelpers.createClientWithUserId creatorUserId
+            use writerClient = BranchServerTestHelpers.createClientWithUserId writerUserId
+            use branchAdminClient = BranchServerTestHelpers.createClientWithUserId branchAdminUserId
+            use repositoryAdminClient = BranchServerTestHelpers.createClientWithUserId repositoryAdminUserId
+
+            let! branches = BranchServerTestHelpers.getRepositoryBranchesWithClientAsync writerClient repositoryId
+            let rootBranch = branches |> Array.exactlyOne
+            let parentName = $"HiddenParent{Guid.NewGuid():N}"
+
+            let! parentBranchId =
+                BranchServerTestHelpers.createBranchWithVisibilityAsync creatorClient repositoryId rootBranch parentName "Private" "ContributorOwned"
+
+            do! BranchServerTestHelpers.grantBranchRoleAsync repositoryId parentBranchId branchAdminUserId "BranchAdmin"
+
+            // Create needs a parent that allows promotions; enabling it leaves visibility as the only check a hidden parent fails.
+            let enablePromotion = Parameters.Branch.EnableFeatureParameters()
+            enablePromotion.OwnerId <- ownerId
+            enablePromotion.OrganizationId <- organizationId
+            enablePromotion.RepositoryId <- repositoryId
+            enablePromotion.BranchId <- parentBranchId
+            enablePromotion.Enabled <- true
+            enablePromotion.CorrelationId <- generateCorrelationId ()
+            let! enablePromotionResponse = creatorClient.PostAsync("/branch/enablePromotion", createJsonContent enablePromotion)
+            do! BranchServerTestHelpers.assertOk enablePromotionResponse
+
+            /// Posts a Branch create naming the parent by ID, by name, or both; returns the new BranchId with the response.
+            let postCreateAsync (client: HttpClient) (parentId: string) (parentBranchName: string) =
+                task {
+                    let branchId = $"{Guid.NewGuid()}"
+                    let parameters = Parameters.Branch.CreateBranchParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- organizationId
+                    parameters.RepositoryId <- repositoryId
+                    parameters.BranchId <- branchId
+                    parameters.BranchName <- $"Child{Guid.NewGuid():N}"
+                    parameters.ParentBranchId <- parentId
+                    parameters.ParentBranchName <- parentBranchName
+                    parameters.ReferenceId <- Guid.NewGuid()
+                    parameters.Visibility <- "Private"
+                    parameters.Ownership <- "ContributorOwned"
+                    parameters.CorrelationId <- generateCorrelationId ()
+
+                    let! response = client.PostAsync("/branch/create", createJsonContent parameters)
+                    return branchId, response
+                }
+
+            /// Reads the parent's stored event count as the Repository admin.
+            let parentEventCountAsync () =
+                task {
+                    let! response = BranchServerTestHelpers.postBranchIdRouteAsync repositoryAdminClient "/branch/getEvents" repositoryId parentBranchId
+                    do! BranchServerTestHelpers.assertOk response
+                    let! returnValue = deserializeContent<GraceReturnValue<string array>> response
+                    return returnValue.ReturnValue.Length
+                }
+
+            let! branchCountBefore = BranchServerTestHelpers.getRepositoryBranchesWithClientAsync repositoryAdminClient repositoryId
+            let! parentEventsBefore = parentEventCountAsync ()
+
+            let cases =
+                [
+                    "by ParentBranchId", (parentBranchId, String.Empty), ($"{Guid.NewGuid()}", String.Empty)
+                    "by ParentBranchName", (String.Empty, parentName), (String.Empty, $"MissingParent{Guid.NewGuid():N}")
+                ]
+
+            for name, (hiddenId, hiddenName), (missingId, missingName) in cases do
+                let! hiddenChildId, hidden = postCreateAsync writerClient hiddenId hiddenName
+                let! _missingChildId, missing = postCreateAsync writerClient missingId missingName
+                let! hiddenBody = hidden.Content.ReadAsStringAsync()
+                let! missingBody = missing.Content.ReadAsStringAsync()
+
+                Assert.That(missing.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), $"{name}: {missingBody}")
+                Assert.That(hidden.StatusCode, Is.EqualTo(missing.StatusCode), $"{name}: {hiddenBody}")
+
+                let hiddenError = deserialize<GraceError> hiddenBody
+                let missingError = deserialize<GraceError> missingBody
+
+                Assert.That(missingError.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.ParentBranchDoesNotExist), name)
+                Assert.That(hiddenError.Error, Is.EqualTo(missingError.Error), name)
+                Assert.That(hiddenError.Properties.Keys, Is.EquivalentTo(missingError.Properties.Keys), name)
+
+                let! hiddenChild = BranchServerTestHelpers.getBranchResponseAsync repositoryAdminClient repositoryId hiddenChildId
+                let! hiddenChildBody = hiddenChild.Content.ReadAsStringAsync()
+                Assert.That(hiddenChild.StatusCode, Is.EqualTo(HttpStatusCode.NotFound), $"{name}: {hiddenChildBody}")
+
+            let! branchCountAfterRefusals = BranchServerTestHelpers.getRepositoryBranchesWithClientAsync repositoryAdminClient repositoryId
+            let! parentEventsAfterRefusals = parentEventCountAsync ()
+            Assert.That(branchCountAfterRefusals.Length, Is.EqualTo(branchCountBefore.Length))
+            Assert.That(parentEventsAfterRefusals, Is.EqualTo(parentEventsBefore))
+
+            for name, client in
+                [
+                    "creator", creatorClient
+                    "branch admin", branchAdminClient
+                    "repository admin", repositoryAdminClient
+                ] do
+                let! childId, created = postCreateAsync client parentBranchId parentName
+                let! createdBody = created.Content.ReadAsStringAsync()
+                Assert.That(created.StatusCode, Is.EqualTo(HttpStatusCode.OK), $"{name}: {createdBody}")
+
+                let! child = BranchServerTestHelpers.getBranchResponseAsync client repositoryId childId
+                do! BranchServerTestHelpers.assertOk child
+                let! childReturnValue = deserializeContent<GraceReturnValue<Branch.BranchDto>> child
+                Assert.That(childReturnValue.ReturnValue.ParentBranchId, Is.EqualTo(Guid.Parse(parentBranchId)), name)
+        }
+
     /// Verifies hash-based content reads require an observable reference owner and do not treat known hashes as capabilities.
     [<Test>]
     member _.HashOwnedPrivateBranchContentIsHiddenFromRepositoryReaderAndVisibleToBranchAdmin() =

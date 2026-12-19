@@ -1981,6 +1981,34 @@ module Branch =
                 return None
         }
 
+    /// Checks that the parent Branch exists and that the caller can observe it. A parent outside the caller's audience
+    /// fails with the error a missing parent gets, so creating from it stores nothing and doesn't reveal it (Issue #1251).
+    let private observableParentBranchExists (context: HttpContext) (graceIds: GraceIds) parentBranchId parentBranchName correlationId =
+        task {
+            match!
+                Branch.branchExists
+                    graceIds.OwnerId
+                    graceIds.OrganizationId
+                    graceIds.RepositoryId
+                    parentBranchId
+                    parentBranchName
+                    correlationId
+                    BranchError.ParentBranchDoesNotExist
+                with
+            | Error error -> return Error error
+            | Ok () ->
+                match! resolveBranchId graceIds.OwnerId graceIds.OrganizationId graceIds.RepositoryId parentBranchId parentBranchName correlationId with
+                | None -> return Error BranchError.ParentBranchDoesNotExist
+                | Some resolvedParentBranchId ->
+                    let parentActorProxy = Branch.CreateActorProxy resolvedParentBranchId graceIds.RepositoryId correlationId
+                    let! parentBranchDto = parentActorProxy.Get correlationId
+
+                    match! BranchAudience.canObserveBranch context parentBranchDto with
+                    | true -> return Ok()
+                    | false -> return Error BranchError.ParentBranchDoesNotExist
+        }
+        |> ValueTask<Result<unit, BranchError>>
+
     /// Creates a new branch.
     let Create: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
@@ -1993,14 +2021,7 @@ module Branch =
                         validateReferenceId parameters.ReferenceId
                         Guid.isValidAndNotEmptyGuid parameters.ParentBranchId BranchError.InvalidBranchId
                         String.isValidGraceName parameters.ParentBranchName BranchError.InvalidBranchName
-                        Branch.branchExists
-                            graceIds.OwnerId
-                            graceIds.OrganizationId
-                            graceIds.RepositoryId
-                            parameters.ParentBranchId
-                            parameters.ParentBranchName
-                            parameters.CorrelationId
-                            BranchError.ParentBranchDoesNotExist
+                        observableParentBranchExists context graceIds parameters.ParentBranchId parameters.ParentBranchName parameters.CorrelationId
                         Branch.parentBranchAllowsPromotions
                             graceIds.OwnerId
                             graceIds.OrganizationId
