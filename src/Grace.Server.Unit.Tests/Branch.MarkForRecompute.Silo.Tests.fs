@@ -172,6 +172,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     let references = ConcurrentQueue<ReferenceDto>()
     let marks = ConcurrentQueue<string * bool>()
     let branchCorrelations = ConcurrentQueue<string * string * string>()
+    let branchReads = ConcurrentQueue<string>()
     let branchAskedAppliedSet = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
     let earlierSetAsked = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
     let earlierSetRelease = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -271,6 +272,9 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
 
     /// Completes when the Branch grain asks the applied set for its outcome.
     member _.WhenBranchAsksAppliedSet() = branchAskedAppliedSet.Task
+
+    /// Records Get completion and GetLatestCommit admission inside the Branch activation.
+    member _.BranchReads = branchReads.ToArray()
 
     /// Holds the earlier set's GetEvents from now on; completes when one is held.
     member _.HoldEarlierSetEvents() =
@@ -453,12 +457,19 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                            && marks.Count = this.FailMark then
                             raise (InvalidOperationException "mark failed")
 
+                        if isBranch context.TargetId
+                           && context.MethodName = "GetLatestCommit" then
+                            branchReads.Enqueue(context.Request.GetArgument(0) :?> string)
+
                         do! context.Invoke()
 
                         if isBranch context.TargetId then
                             let expected =
                                 match context.MethodName with
-                                | "Get" -> Some(context.Request.GetArgument(0) :?> string)
+                                | "Get" ->
+                                    let correlationId = context.Request.GetArgument(0) :?> string
+                                    branchReads.Enqueue correlationId
+                                    Some correlationId
                                 | "Handle" ->
                                     Some(
                                         (context.Request.GetArgument(1) :?> EventMetadata)
@@ -711,7 +722,6 @@ type BranchMarkForRecomputeSiloTests() =
     member _.ApplyFinishesWhileABranchGetWaitsOnTheAppliedSet() =
         runFixture (fun fixture ->
             task {
-                let order = ConcurrentQueue<string>()
                 let mutable subscriber: Task<BranchDto> = null
                 let mutable ordinary: Task<ReferenceDto> = null
 
@@ -723,29 +733,23 @@ type BranchMarkForRecomputeSiloTests() =
 
                             subscriber <-
                                 outside (fun () ->
-                                    task {
-                                        let! dto =
-                                            fixture
-                                                .Branch("subscriber-get")
-                                                .Get "subscriber-get"
-
-                                        order.Enqueue "subscriber-get"
-                                        return dto
-                                    })
+                                    fixture
+                                        .Branch("subscriber-get")
+                                        .Get "subscriber-get")
 
                             do! asked.WaitAsync(gateLimit)
 
-                            ordinary <-
+                            // Issue the ordinary call before letting Apply resume. Waiting for its reply here would
+                            // keep Apply from releasing the subscriber Get.
+                            let! pending =
                                 outside (fun () ->
-                                    task {
-                                        let! latest =
-                                            fixture
-                                                .Branch("ordinary")
-                                                .GetLatestCommit "ordinary"
+                                    Task.FromResult(
+                                        fixture
+                                            .Branch("ordinary")
+                                            .GetLatestCommit "ordinary"
+                                    ))
 
-                                        order.Enqueue "ordinary"
-                                        return latest
-                                    })
+                            ordinary <- pending
                         }
 
                 let! apply = fixture.Apply()
@@ -756,7 +760,13 @@ type BranchMarkForRecomputeSiloTests() =
                 let terminal = fixture.AppliedTerminal()
 
                 Assert.That(subscribed.LatestPromotion.ReferenceId, Is.EqualTo(terminal.ReferenceId))
-                Assert.That(order.ToArray(), Is.EqualTo([| "subscriber-get"; "ordinary" |]))
+                // Caller continuations may run in either order. Check the two boundaries in the silo.
+                Assert.That(
+                    fixture.BranchReads,
+                    Is.EqualTo([| "subscriber-get"; "ordinary" |]),
+                    "GetLatestCommit must enter the Branch after the subscriber Get finishes."
+                )
+
                 fixture.AssertMarksInOriginalOrder()
                 fixture.AssertDequeued()
                 fixture.AssertBranchCorrelationsKept()
