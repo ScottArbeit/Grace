@@ -1487,13 +1487,18 @@ type StorageUsageAspireTests() =
                         let! childLinksLeft = presentCount wideChildEdges
                         let! wideRecord = HostedGrainProbes.readDirectoryVersionRecordAsync true state repositoryGuid wide.DirectoryVersionId
 
+                        let answerText =
+                            match answer with
+                            | Ok () -> "Ok"
+                            | Error error -> $"Error ({error.Error})"
+
                         TestContext.Out.WriteLine(
-                            $"#1401 7A first pass: answer=%A{answer}; reminder-stored={after.IsSome}; wide-file-edge={wideManifestPresent}; child-links-left={childLinksLeft}/100; wide-cleared={HostedGrainProbes.isCleared wideRecord}"
+                            $"#1401 7A first pass: answer={answerText}; reminder-stored={after.IsSome}; wide-file-edge={wideManifestPresent}; child-links-left={childLinksLeft}/100; wide-cleared={HostedGrainProbes.isCleared wideRecord}"
                         )
 
                         match answer with
                         | Error error ->
-                            Assert.That(error.Properties["IsRetryable"], Is.EqualTo "true", error.Error)
+                            Assert.That(string error.Properties["IsRetryable"], Is.EqualTo("true").IgnoreCase, error.Error)
                             Assert.That(error.Error, Does.Contain "limit of files and child links")
                         | Ok () -> Assert.Fail "A pass over 101 files and child links answered Ok; it may handle 100."
 
