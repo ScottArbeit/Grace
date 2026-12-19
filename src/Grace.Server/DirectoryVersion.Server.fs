@@ -209,8 +209,9 @@ module DirectoryVersion =
             Ok directoryVersionDto
 
     /// Coordinates query processing for Grace Server, naming the DirectoryVersions the query asked for so a
-    /// DirectoryDoesNotExist answer can carry them as typed missing DirectoryVersions.
-    let private processQueryNamingDirectoryVersions<'T, 'U when 'T :> DirectoryVersionParameters>
+    /// DirectoryDoesNotExist answer can carry them as typed missing DirectoryVersions. `respond` writes a successful
+    /// answer, so a route can make a last check before its result leaves the server.
+    let private processQueryResponding<'T, 'U when 'T :> DirectoryVersionParameters>
         (context: HttpContext)
         (parameters: 'T)
         (validations: Validations<'T>)
@@ -218,6 +219,7 @@ module DirectoryVersion =
         (query: QueryResult<IDirectoryVersionActor, 'U>)
         (queriedDirectoryVersionIds: 'T -> DirectoryVersionId seq)
         (checkQueryResult: CorrelationId -> DirectoryVersionId seq -> 'U -> Result<'U, GraceError>)
+        (respond: HttpContext -> GraceReturnValue<'U> -> Task<HttpContext option>)
         =
         task {
             use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
@@ -247,7 +249,7 @@ module DirectoryVersion =
                         graceReturnValue.Properties[ nameof RepositoryId ] <- graceIds.RepositoryId
                         graceReturnValue.Properties[ nameof BranchId ] <- graceIds.BranchId
 
-                        return! context |> result200Ok graceReturnValue
+                        return! respond context graceReturnValue
                 else
                     let! error = validationResults |> getFirstError
 
@@ -261,6 +263,20 @@ module DirectoryVersion =
                     context
                     |> result500ServerError (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
         }
+
+    /// Coordinates query processing for Grace Server, naming the DirectoryVersions the query asked for, and answers a
+    /// result with 200.
+    let private processQueryNamingDirectoryVersions<'T, 'U when 'T :> DirectoryVersionParameters>
+        (context: HttpContext)
+        (parameters: 'T)
+        (validations: Validations<'T>)
+        maxCount
+        (query: QueryResult<IDirectoryVersionActor, 'U>)
+        (queriedDirectoryVersionIds: 'T -> DirectoryVersionId seq)
+        (checkQueryResult: CorrelationId -> DirectoryVersionId seq -> 'U -> Result<'U, GraceError>)
+        =
+        processQueryResponding context parameters validations maxCount query queriedDirectoryVersionIds checkQueryResult (fun context graceReturnValue ->
+            context |> result200Ok graceReturnValue)
 
     /// Coordinates process query processing for Grace Server.
     let processQuery<'T, 'U when 'T :> DirectoryVersionParameters>
@@ -612,9 +628,24 @@ module DirectoryVersion =
                 /// Implements query for the server request pipeline.
                 let query (context: HttpContext) (maxCount: int) (actorProxy: IDirectoryVersionActor) = actorProxy.GetZipFileUri(getCorrelationId context)
 
+                /// The Repository the route guard checked.
+                let repositoryResource (_: HttpContext) =
+                    Task.FromResult(Grace.Types.Authorization.Resource.Repository(graceIds.OwnerId, graceIds.OrganizationId, graceIds.RepositoryId))
+
+                /// #1200: checks whole-root ZIP access again just before the URI is issued, so a change made while it was
+                /// prepared is honored, with the route guard's answers: 403, the not-found answer for a hidden
+                /// Repository, or 503 when the check can't run.
+                let respond (context: HttpContext) (graceReturnValue: GraceReturnValue<Uri>) =
+                    task {
+                        do! enterRequestTestGate context "X-Grace-Test-Direct-Zip-Gate-Port" "direct-zip-ready"
+
+                        return!
+                            AuthorizationMiddleware.requiresWholeRootRead repositoryResource (fun context -> context |> result200Ok graceReturnValue) context
+                    }
+
                 let! parameters = context |> parse<GetZipFileParameters>
                 context.Items[ nameof GetZipFileParameters ] <- parameters
-                return! processQuery context parameters validations 1 query
+                return! processQueryResponding context parameters validations 1 query (fun _ -> Seq.empty) (fun _ _ result -> Ok result) respond
             }
 
     /// Combines the per-entry create results of one SaveDirectoryVersions request into the route's answer.

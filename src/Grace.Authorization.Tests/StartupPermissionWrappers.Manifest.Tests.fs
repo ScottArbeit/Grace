@@ -113,6 +113,7 @@ type StartupPermissionWrapperManifestTests() =
                          ]
                          ResourceKind.Repository
                      "requireRepositoryRead", one Operation.RepositoryRead ResourceKind.Repository
+                     "requireWholeRootRead", one Operation.RepositoryRead ResourceKind.Repository
                      "requireRepositoryWrite", one Operation.RepositoryWrite ResourceKind.Repository
                      "requireLibraryRead", one Operation.LibraryRead ResourceKind.Repository
                      "requireLibraryWrite", one Operation.LibraryWrite ResourceKind.Repository
