@@ -17,12 +17,15 @@ open System.Threading
 
 /// Prepares and verifies AccessControl grants around the shared server restart.
 module AccessControlRepositoryPartitionScenario =
+    /// Defers a setup failure to this scenario without recording an assertion in the shared NUnit setup context.
+    let private requirePreparation condition message = if not condition then invalidOp message
+
     /// Posts a request through the hosted server and returns its success envelope.
     let postAsync (path: string) parameters =
         task {
             use! response = Client.PostAsync(path, createJsonContent parameters)
             let! body = response.Content.ReadAsStringAsync()
-            Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, $"{path}: {body}")
+            requirePreparation (response.StatusCode = HttpStatusCode.OK) $"{path}: {response.StatusCode}: {body}"
             return body
         }
 
@@ -95,11 +98,11 @@ module AccessControlRepositoryPartitionScenario =
                         let scopeKey = AccessControl.getScopeKey scope
                         let firstKey = if repoId = Guid.Empty then scopeKey else string repoId
                         let! keys = readScopeKeysAsync container firstKey
-                        Assert.That(keys, Does.Contain(scopeKey), $"missing {scopeKind} scope at {firstKey}")
+                        requirePreparation (keys.Contains scopeKey) $"Missing {scopeKind} scope {scopeKey} at {firstKey}."
 
                         if repoId <> Guid.Empty then
                             let! oldKeys = readScopeKeysAsync container scopeKey
-                            Assert.That(oldKeys, Is.Empty, $"old key for {scopeKey} still holds assignments")
+                            requirePreparation oldKeys.IsEmpty $"Old key for {scopeKey} still holds assignments."
                 }
 
             do! verifyStorageAsync ()
@@ -114,7 +117,7 @@ module AccessControlRepositoryPartitionScenario =
                 Grace.Actors.Services.readBranchIdsForPrincipalsWith container (QueryRequestOptions(MaxItemCount = 1)) repository principals cancellationToken
 
             let! beforeRestart = readAsync CancellationToken.None
-            Assert.That(beforeRestart, Is.EqualTo(Set.ofList [ userBranch; groupBranch ]))
+            requirePreparation (beforeRestart = Set.ofList [ userBranch; groupBranch ]) $"Unexpected Branch grants before restart: {beforeRestart}."
 
             let listParameters =
                 Parameters.Access.ListRoleAssignmentsParameters(
@@ -137,11 +140,11 @@ module AccessControlRepositoryPartitionScenario =
 
             let! assignments = listAssignmentsAsync ()
 
-            Assert.That(
+            let assignedPrincipals =
                 assignments
-                |> List.map (fun assignment -> assignment.Principal.PrincipalId),
-                Is.EqualTo([ user ])
-            )
+                |> List.map (fun assignment -> assignment.Principal.PrincipalId)
+
+            requirePreparation (assignedPrincipals = [ user ]) $"Unexpected principals before deactivation: {assignedPrincipals}."
 
             do!
                 AspireTestHost.OrleansClient.withClientAsync host (fun client ->
@@ -152,7 +155,7 @@ module AccessControlRepositoryPartitionScenario =
                         .AsTask())
 
             let! reactivated = listAssignmentsAsync ()
-            Assert.That(reactivated, Is.EqualTo(assignments))
+            requirePreparation (reactivated = assignments) "Role assignments changed after actor reactivation."
 
             return
                 fun () ->
