@@ -87,7 +87,9 @@ module BranchAudience =
 
     /// Checks whether the caller holds any role at the Branch's own scope. The candidate query runs once per request;
     /// a Branch it proposes is confirmed from the AccessControl actor, so a revoke that the query has not yet reflected
-    /// never reveals the Branch. A check that can't run fails the request rather than answering hidden.
+    /// never reveals the Branch. A request reads one actor per proposed Branch it decides, so actor reads grow with the
+    /// Branches the caller holds a role on, not with the Branches it cannot see. A check that can't run fails the request
+    /// rather than answering hidden.
     let private holdsBranchScopeRole (context: HttpContext) (branchDto: BranchDto) =
         once context $"Grace.Server.BranchAudience.Holds:{branchDto.RepositoryId}:{branchDto.BranchId}" (fun () ->
             task {

@@ -457,12 +457,13 @@ type DirectoryVersionObservableRootScanTests() =
         }
 
     /// Verifies the read budget: deciding many hidden Branches and their References in one request checks RepositoryAdmin
-    /// once, runs the candidate query once and reads only the AccessControl actors of the Branches the query lists, so
-    /// the count does not grow with the number of Branches.
+    /// once, runs the candidate query once and reads only the AccessControl actors of the Branches the query lists. Actor
+    /// reads therefore grow with the Branches the caller holds a role on, which are the Branches revealed, and not with
+    /// the Branches the caller cannot see.
     [<Test>]
-    member _.``a request reads Branch-scope roles a bounded number of times as the Repository grows``() =
+    member _.``a request reads one AccessControl actor per Branch it reveals, however many Branches are hidden``() =
         task {
-            let readsFor branchCount =
+            let readsFor branchCount listedCount =
                 task {
                     let hidden =
                         [
@@ -472,7 +473,7 @@ type DirectoryVersionObservableRootScanTests() =
 
                     let listed =
                         hidden
-                        |> List.take 2
+                        |> List.take listedCount
                         |> List.map (fun branchDto -> branchDto.BranchId)
                         |> Set.ofList
 
@@ -499,11 +500,13 @@ type DirectoryVersionObservableRootScanTests() =
                     return visibleBranches, counts.Checks.Value, counts.Queries.Value, counts.ActorReads.Value
                 }
 
-            let! small = readsFor 10
-            let! large = readsFor 200
+            let! small = readsFor 10 2
+            let! large = readsFor 200 2
+            let! manyListed = readsFor 200 20
 
             Assert.That(small, Is.EqualTo((2, 1, 1, 2)))
             Assert.That(large, Is.EqualTo small)
+            Assert.That(manyListed, Is.EqualTo((20, 1, 1, 20)))
         }
 
     /// Verifies that public and Repository-owned content, and the caller's own work, need no permission check or query,
