@@ -418,6 +418,117 @@ type DirectoryVersionObservableRootScanTests() =
     let rootedReference (branchDto: BranchDto) index root =
         reference branchDto index branchDto.Visibility branchDto.Ownership (Some branchDto.UserId) false root
 
+    /// A real Reference with both root hashes, as a Rebase target or BasedOn.
+    let realReference (referenceId: ReferenceId) createdAt =
+        { ReferenceDto.Default with
+            ReferenceId = referenceId
+            OwnerId = ownerId
+            OrganizationId = organizationId
+            RepositoryId = repositoryId
+            ReferenceType = ReferenceType.Promotion
+            Sha256Hash = Sha256Hash $"sha256-{referenceId:N}"
+            Blake3Hash = Blake3Hash $"blake3-{referenceId:N}"
+            CreatedAt = Instant.FromUnixTimeSeconds createdAt
+            UpdatedAt = Some(Instant.FromUnixTimeSeconds createdAt)
+        }
+
+    /// A Rebase Reference on the Branch, created at the given second, optionally linked BasedOn a target.
+    let rebase (branchDto: BranchDto) (referenceId: ReferenceId) createdAt deleted (target: ReferenceId option) =
+        { realReference referenceId createdAt with
+            BranchId = branchDto.BranchId
+            ReferenceType = ReferenceType.Rebase
+            Links =
+                target
+                |> Option.map ReferenceLinkType.BasedOn
+                |> Option.toArray
+            DeletedAt = if deleted then Some(Instant.FromUnixTimeSeconds(createdAt + 1L)) else None
+        }
+
+    /// A Branch's persisted events and their fold: a Created event BasedOn `basedOn` (ReferenceDto.Default with an empty
+    /// BasedOn id, as Repository initialization records its initial Branch) with the given permissions, AutoRebase as
+    /// given, then the later events `laterEvents` makes for the Branch id.
+    let foldedBranchFrom (basedOn: ReferenceDto) permissions autoRebase (laterEvents: BranchId -> BranchEventType list) =
+        let branchId = Guid.NewGuid()
+        let metadata = EventMetadata.New "rebase-target-scan" Grace.Shared.Constants.GraceSystemUser
+        metadata.Properties[ "basedOnReferenceDto" ] <- Grace.Shared.Utilities.serialize basedOn
+
+        let created =
+            BranchEventType.Created(
+                branchId,
+                BranchName $"rebase-target-{branchId:N}",
+                Grace.Shared.Constants.DefaultParentBranchId,
+                basedOn.ReferenceId,
+                ownerId,
+                organizationId,
+                repositoryId,
+                permissions,
+                ResourceVisibility.Public,
+                ResourceOwnership.RepositoryOwned,
+                String.Empty
+            )
+
+        let later eventType : BranchEvent = { Event = eventType; Metadata = EventMetadata.New "rebase-target-scan" Grace.Shared.Constants.GraceSystemUser }
+
+        let events: BranchEvent list =
+            [
+                { Event = created; Metadata = metadata }
+            ]
+            @ (BranchEventType.EnabledAutoRebase autoRebase
+               :: laterEvents branchId
+               |> List.map later)
+
+        events, Grace.Actors.Services.foldPersistedBranchEvents events
+
+    /// A Branch folded from a Created event BasedOn a real Reference, with AutoRebase as given.
+    let foldedBranch autoRebase = foldedBranchFrom (realReference (Guid.NewGuid()) 1L) [ ReferenceType.Save ] autoRebase (fun _ -> [])
+
+    /// BranchActor.Get for a Branch marked for recompute, built from the same functions its updateLatestReferences runs,
+    /// with storage answered from the fixture: the projection types the Branch's events prove, the newest live Rebase
+    /// from a newest-first page, the projectable Promotion the events record, and Reference reads from `targets`
+    /// (ReferenceDto.Default when absent, as Reference.Get answers for a Reference with no state). It raises exactly as
+    /// Get raises when the projection can't cross the public boundary.
+    let stockBranchGet (events: BranchEvent list) (folded: BranchDto) (branchReferences: ReferenceDto array) (targets: IDictionary<ReferenceId, ReferenceDto>) =
+        task {
+            let referenceTypes = Grace.Actors.Branch.projectionReconstructionReferenceTypes events folded
+            let queried = Dictionary<ReferenceType, ReferenceDto>()
+
+            if referenceTypes
+               |> Array.contains ReferenceType.Rebase then
+                let mutable served = false
+
+                let source: Grace.Actors.Services.ReferencePageSource =
+                    {
+                        HasMoreResults = fun () -> not served
+                        ReadNextAsync =
+                            fun () ->
+                                served <- true
+                                Task.FromResult(Grace.Actors.Services.sortNewestFirst branchReferences)
+                    }
+
+                let! latestRebase = Grace.Actors.Services.findNewestQualifyingReferenceAsync Grace.Actors.Services.isNotDeletedReference source
+
+                match latestRebase with
+                | Some referenceDto -> queried[ReferenceType.Rebase] <- referenceDto
+                | None -> ()
+
+            let latestProjectablePromotion =
+                if folded.LatestPromotion.ReferenceId = ReferenceId.Empty then
+                    None
+                else
+                    Some folded.LatestPromotion
+
+            let! rebuilt =
+                Grace.Actors.Branch.projectLatestReferences folded folded referenceTypes queried latestProjectablePromotion (fun referenceId ->
+                    match targets.TryGetValue referenceId with
+                    | true, referenceDto -> Task.FromResult referenceDto
+                    | false, _ -> Task.FromResult ReferenceDto.Default)
+
+            if not (BranchDto.IsValidPublicProjection rebuilt) then
+                raise (InvalidOperationException $"Branch '{rebuilt.BranchId}' cannot be returned with incomplete or mismatched References.")
+
+            return rebuilt
+        }
+
     /// A failed read is recorded and answered through the server's logging and configuration, which need the local
     /// environment and a logger.
     [<OneTimeSetUp>]
@@ -1069,10 +1180,10 @@ type DirectoryVersionObservableRootScanTests() =
                 Assert.That(outcome, Is.EqualTo(Ok laterFailure.Message: Result<string, string>))
         }
 
-    /// Verifies a candidate path grants a read only when the stock Branch projection accepts its Branch, read last and
-    /// once per Branch per request: a missing base the projection can't replace fails the request, as the stock read
-    /// does; a base the projection replaced is accepted; a projection that no longer returns the Branch live denies; and
-    /// a Branch with no events, a row the caller can't observe, or a Reference that changed denies with no projection read.
+    /// Verifies the order and caching of the stock Branch projection read on a candidate path: it is read last, once per
+    /// Branch per request; a projection read that raises fails the decision; a projection that returns the Branch live
+    /// accepts and one that no longer does denies; and a Branch with no events, a row the caller can't observe, or a
+    /// Reference that changed denies with no projection read. The real projection rules are exercised by the next test.
     [<Test>]
     member _.``a path is accepted only when the stock Branch projection returns its Branch``() =
         task {
@@ -1178,7 +1289,7 @@ type DirectoryVersionObservableRootScanTests() =
             let accept = fun (projected: BranchDto) -> Task.FromResult projected
             let unchanged = id
 
-            // A base the projection replaced, such as by a newer Promotion: accepted, and the Branch is read once.
+            // A projection that returns the Branch live: accepted, and the Branch is read once.
             let! replaced, replacedLog = confirm (eventsOf publicBranch) accept unchanged [ publicRow; secondPublicRow ]
             Assert.That(replaced, Is.EqualTo(Ok [ true; true ]: Result<bool list, string>))
 
@@ -1218,4 +1329,195 @@ type DirectoryVersionObservableRootScanTests() =
             let! changed, changedLog = confirm (eventsOf publicBranch) (fun _ -> raise missingBase) moved [ publicRow ]
             Assert.That(changed, Is.EqualTo(Ok [ false ]: Result<bool list, string>))
             Assert.That(changedLog, Is.EqualTo([ "events"; "reference" ]))
+        }
+
+    /// Verifies the production path decision keeps the receiving Branch's stock-projection behavior for every Branch base
+    /// shape: each scenario runs PathConfirmation with BranchActor.Get's own projection rules as the projection read, and
+    /// the decision fails exactly when that projection can't return the Branch, and grants the path otherwise. The cases
+    /// are the epic's Rebase-target and durable-base cases, plus a missing Rebase target a later Promotion replaces.
+    [<Test>]
+    member _.``a path fails exactly when the stock Branch projection rejects the Branch's base``() =
+        task {
+            let newestTarget = Guid.Parse("00000000-0000-0000-0000-0000000000b2")
+            let olderTarget = Guid.Parse("00000000-0000-0000-0000-0000000000b1")
+            let deletedRebaseTarget = Guid.Parse("00000000-0000-0000-0000-0000000000b3")
+            let tiedLowerTarget = Guid.Parse("00000000-0000-0000-0000-0000000000b4")
+            let tiedLowerRebaseId = Guid.Parse("00000000-0000-0000-0000-0000000000a1")
+            let tiedHigherRebaseId = Guid.Parse("00000000-0000-0000-0000-0000000000a2")
+
+            let real id = realReference id 5L
+            let logicallyDeleted id = { real id with DeletedAt = Some(Instant.FromUnixTimeSeconds 6L) }
+
+            let olderAndNewest b =
+                [
+                    rebase b (Guid.NewGuid()) 20L false (Some olderTarget)
+                    rebase b (Guid.NewGuid()) 30L false (Some newestTarget)
+                ]
+
+            let tied b =
+                [
+                    rebase b tiedLowerRebaseId 30L false (Some tiedLowerTarget)
+                    rebase b tiedHigherRebaseId 30L false (Some newestTarget)
+                ]
+
+            let noLink b =
+                [
+                    rebase b (Guid.NewGuid()) 20L false (Some olderTarget)
+                    rebase b (Guid.NewGuid()) 30L false None
+                ]
+
+            let firstPromotion branchId =
+                let promotion = { realReference (Guid.NewGuid()) 40L with BranchId = branchId }
+
+                [
+                    BranchEventType.Promoted(promotion, Guid.NewGuid(), promotion.Sha256Hash, promotion.Blake3Hash, ReferenceText "promotion")
+                ]
+
+            // Repository initialization creates its initial Branch with an empty BasedOn, Promotion, Tag, and External
+            // permissions, and no Rebase Reference, then promotes it.
+            let initialBranch autoRebase laterEvents =
+                foldedBranchFrom
+                    ReferenceDto.Default
+                    [
+                        ReferenceType.Promotion
+                        ReferenceType.Tag
+                        ReferenceType.External
+                    ]
+                    autoRebase
+                    laterEvents
+
+            // name, the Branch's events and fold, its Rebase References, and the Rebase targets that exist.
+            let scenarios: (string * (BranchEvent list * BranchDto) * (BranchDto -> ReferenceDto list) * (ReferenceId * ReferenceDto) list) list =
+                [
+                    "newest target real", foldedBranch true, olderAndNewest, [ newestTarget, real newestTarget ]
+                    "newest target logically deleted",
+                    foldedBranch true,
+                    olderAndNewest,
+                    [
+                        newestTarget, logicallyDeleted newestTarget
+                    ]
+                    "newest target physically missing", foldedBranch true, olderAndNewest, [ olderTarget, real olderTarget ]
+                    "newest Rebase deleted, its target missing",
+                    foldedBranch true,
+                    (fun b ->
+                        [
+                            rebase b (Guid.NewGuid()) 30L false (Some newestTarget)
+                            rebase b (Guid.NewGuid()) 40L true (Some deletedRebaseTarget)
+                        ]),
+                    [ newestTarget, real newestTarget ]
+                    "tie on creation time, higher ReferenceId missing",
+                    foldedBranch true,
+                    tied,
+                    [
+                        tiedLowerTarget, real tiedLowerTarget
+                    ]
+                    "tie on creation time, lower ReferenceId missing", foldedBranch true, tied, [ newestTarget, real newestTarget ]
+                    "newest Rebase has no BasedOn link", foldedBranch true, noLink, []
+                    "AutoRebase disabled, target missing", foldedBranch false, olderAndNewest, []
+                    "no Rebase References", foldedBranch true, (fun _ -> []), []
+                    "initial Branch before its first Promotion", initialBranch true (fun _ -> []), (fun _ -> []), []
+                    "initial Branch after its first Promotion", initialBranch true firstPromotion, (fun _ -> []), []
+                    "AutoRebase disabled, durable base missing", initialBranch false (fun _ -> []), olderAndNewest, []
+                    "newest Rebase has no BasedOn link, durable base missing", initialBranch true (fun _ -> []), noLink, []
+                    "newest target missing, a later Promotion replaces it",
+                    foldedBranchFrom
+                        (realReference (Guid.NewGuid()) 1L)
+                        [
+                            ReferenceType.Save
+                            ReferenceType.Promotion
+                        ]
+                        true
+                        firstPromotion,
+                    olderAndNewest,
+                    [ olderTarget, real olderTarget ]
+                ]
+
+            let outcomes = Dictionary<string, Result<bool, string>>()
+
+            for (name, (events, folded), rebasesFor, existing) in scenarios do
+                let branchReferences =
+                    rebasesFor folded
+                    |> List.sortBy (fun referenceDto -> referenceDto.CreatedAt, referenceDto.ReferenceId)
+                    |> List.toArray
+
+                let targets = Dictionary<ReferenceId, ReferenceDto>()
+
+                for (id, referenceDto) in existing do
+                    targets[id] <- referenceDto
+
+                // The stock answer, computed on its own.
+                let! stockRejects =
+                    task {
+                        try
+                            let! _ = stockBranchGet events folded branchReferences targets
+                            return false
+                        with
+                        | :? InvalidOperationException -> return true
+                    }
+
+                // A live public Save on the Branch, the path the decision confirms.
+                let row =
+                    { realReference (Guid.NewGuid()) 50L with
+                        BranchId = folded.BranchId
+                        DirectoryId = Guid.NewGuid()
+                        ReferenceType = ReferenceType.Save
+                        Visibility = ResourceVisibility.Public
+                        Ownership = ResourceOwnership.RepositoryOwned
+                    }
+
+                let work = Grace.Actors.Services.DirectoryVersionReachabilityWork()
+                let context = createContext (countingEvaluator (fun _ -> denied) (ref 0)) (countingRoleReader Set.empty None (ref 0) (ref 0))
+
+                let reads: DirectoryVersion.PathConfirmationReads =
+                    {
+                        ReadBranchEvents = fun _ -> Task.FromResult(List.toArray events :> IReadOnlyList<BranchEvent>)
+                        ReadBranchProjection = fun _ -> stockBranchGet events folded branchReferences targets
+                        ReadReference = fun _ -> Task.FromResult row
+                    }
+
+                let confirmation = DirectoryVersion.PathConfirmation(context, ownerId, organizationId, repositoryId, reads, work)
+
+                let! outcome =
+                    task {
+                        try
+                            let! granted = confirmation.ConfirmAsync row
+                            return Ok granted
+                        with
+                        | :? InvalidOperationException as ex -> return Error ex.Message
+                    }
+
+                outcomes[name] <- outcome
+
+                match outcome with
+                | Error _ -> Assert.That(stockRejects, Is.True, $"{name}: the decision failed where the stock projection accepts")
+                | Ok granted ->
+                    Assert.That(stockRejects, Is.False, $"{name}: the decision answered where the stock projection rejects")
+                    Assert.That(granted, Is.True, $"{name}: a usable projection grants the live path")
+
+                Assert.That(work.BranchProjectionReads, Is.EqualTo 1, name)
+
+            let failed =
+                outcomes
+                |> Seq.filter (fun pair -> pair.Value |> Result.isError)
+                |> Seq.map (fun pair -> pair.Key)
+                |> Seq.sort
+                |> Seq.toList
+
+            // The epic's five rejections, and a missing Rebase target answered both ways, or the comparison proves nothing.
+            let expectedFailures =
+                [
+                    "newest target physically missing"
+                    "tie on creation time, higher ReferenceId missing"
+                    "initial Branch before its first Promotion"
+                    "AutoRebase disabled, durable base missing"
+                    "newest Rebase has no BasedOn link, durable base missing"
+                ]
+
+            Assert.That(String.Join("; ", failed), Is.EqualTo(String.Join("; ", List.sort expectedFailures)))
+
+            Assert.That(
+                outcomes["newest target missing, a later Promotion replaces it"],
+                Is.EqualTo(Ok true: Result<bool, string>),
+                "A missing Rebase target a later Promotion replaces still grants the path."
+            )
         }
