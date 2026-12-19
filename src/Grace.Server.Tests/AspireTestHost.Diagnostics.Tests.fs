@@ -174,126 +174,72 @@ type AspireTestHostDiagnosticsTests() =
             )
         }
 
-    /// After a failed stop, sends Start only once every captured run-owned process has exited and Aspire reports no
-    /// uncaptured launcher, and reports recovery only with a fresh launcher and HTTP readiness.
-    [<TestCase("identity-unproven", "NotAttempted", "")>]
-    [<TestCase("still-running", "NotAttempted", "exit")>]
-    [<TestCase("uncaptured-launcher", "NotAttempted", "exit|current")>]
-    [<TestCase("reused-launcher", "Failed", "exit|current|start")>]
-    [<TestCase("missing-launcher", "Failed", "exit|current|start")>]
-    [<TestCase("start-fails", "Failed", "exit|current|start")>]
-    [<TestCase("http-fails", "Failed", "exit|current|start|http")>]
-    [<TestCase("proven", "Recovered", "exit|current|start|http")>]
-    member _.FailedStopRecoveryStartsOnlyAfterProvenExit(scenario: string, expectedOutcome: string, expectedCalls: string) =
+    /// A restart that fails before HTTP readiness rethrows its original failure unchanged and records one cause for later
+    /// fixtures, naming the phase and typed state but never the failure's own message.
+    [<Test>]
+    member _.RestartFailureBeforeReadinessIsRecordedWithoutItsMessage() =
         task {
-            let calls = ResizeArray<string>()
+            let recorded = ResizeArray<string>()
+            let original = InvalidOperationException("Failed to stop resource 'grace-server-secret' with key=hidden")
 
-            let captured =
-                if scenario = "identity-unproven" then
-                    Error "Aspire reported no launcher process id"
-                else
-                    Ok [ 100; 101 ]
-
-            let ports: AspireTestHost.FailedStopRecoveryPorts =
-                {
-                    WaitForCapturedExitAsync =
-                        fun () ->
-                            task {
-                                calls.Add("exit")
-                                return if scenario = "still-running" then [ 101 ] else []
-                            }
-                    CurrentLauncherProcessId =
-                        fun () ->
-                            calls.Add("current")
-                            // A stale snapshot naming the captured, exited launcher is allowed; an unknown one is not.
-                            if scenario = "uncaptured-launcher" then Some 200 else Some 100
-                    StartAndWaitHealthyAsync =
-                        fun () ->
-                            task {
-                                calls.Add("start")
-
-                                match scenario with
-                                | "start-fails" -> return invalidOp "start failed"
-                                | "reused-launcher" -> return Some 100
-                                | "missing-launcher" -> return None
-                                | _ -> return Some 300
-                            }
-                    WaitForHttpReadyAsync =
-                        fun () ->
-                            task {
-                                calls.Add("http")
-                                if scenario = "http-fails" then invalidOp "http failed"
-                            }
+            let restart (progress: AspireTestHost.RestartProgress) =
+                task {
+                    progress.Phase <- "stop-command"
+                    return raise original
                 }
 
-            let! outcome = AspireTestHost.recoverAfterFailedStopAsync captured ports
+            let! thrown =
+                Assert.ThrowsAsync<InvalidOperationException> (fun () ->
+                    AspireTestHost.failClosedUnlessReadyAsync recorded.Add (fun () -> "state=Running") restart :> Task)
 
-            let outcomeName =
-                match outcome with
-                | AspireTestHost.Recovered _ -> "Recovered"
-                | AspireTestHost.NotAttempted _ -> "NotAttempted"
-                | AspireTestHost.RecoveryFailed _ -> "Failed"
-
-            Assert.That(outcomeName, Is.EqualTo(expectedOutcome))
-            Assert.That(String.Join("|", calls), Is.EqualTo(expectedCalls))
+            Assert.That(thrown, Is.SameAs(original))
+            Assert.That(recorded, Has.Count.EqualTo(1))
+            Assert.That(recorded[0], Does.Contain("phase=stop-command"))
+            Assert.That(recorded[0], Does.Contain("state=Running"))
+            Assert.That(recorded[0], Does.Not.Contain("secret"))
+            Assert.That(recorded[0], Does.Not.Contain("hidden"))
         }
 
-    /// A launcher that exits while its child keeps running must not count as a stopped Grace.Server: the capture follows
-    /// the orphaned descendant until it exits too.
-    [<Test; Platform("Win")>]
-    member _.ProcessTreeCaptureWaitsForOrphanedDescendant() =
+    /// A failure reported after Grace.Server reached HTTP readiness, such as a failed offline edit, leaves the shared host
+    /// usable, and a restart that succeeds records nothing.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    member _.RestartThatReachedReadinessRecordsNothing(failsAfterReadiness: bool) =
         task {
-            // cmd starts a long-lived ping in the background, lives about three seconds, then exits and orphans it.
-            let startInfo =
-                Diagnostics.ProcessStartInfo(
-                    "cmd.exe",
-                    "/d /c start /b ping -n 60 127.0.0.1 >nul & ping -n 4 127.0.0.1 >nul",
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                )
+            let recorded = ResizeArray<string>()
+            let original = InvalidOperationException("offline preparation failed")
 
-            use launcher = Diagnostics.Process.Start(startInfo)
-            let mutable capture = None
+            let restart (progress: AspireTestHost.RestartProgress) =
+                task {
+                    progress.Ready <- true
+                    if failsAfterReadiness then raise original
+                    return 42
+                }
 
-            try
-                let deadline = DateTime.UtcNow.AddSeconds(3.0)
+            if failsAfterReadiness then
+                let! thrown =
+                    Assert.ThrowsAsync<InvalidOperationException> (fun () ->
+                        AspireTestHost.failClosedUnlessReadyAsync recorded.Add (fun () -> "unused") restart :> Task)
 
-                // Capture once the background child exists; the launcher lives long enough for that.
-                while capture.IsNone && DateTime.UtcNow < deadline do
-                    match AspireTestHost.RunOwnedProcessTree.tryCapture launcher.Id with
-                    | Ok found when found.ProcessIds.Length >= 2 -> capture <- Some found
-                    | Ok found ->
-                        AspireTestHost.RunOwnedProcessTree.release found
-                        do! Task.Delay(100)
-                    | Error reason -> Assert.Fail(reason)
+                Assert.That(thrown, Is.SameAs(original))
+            else
+                let! result = AspireTestHost.failClosedUnlessReadyAsync recorded.Add (fun () -> "unused") restart
+                Assert.That(result, Is.EqualTo(42))
 
-                Assert.That(capture.IsSome, "The launcher's child process was never captured.")
-                let! stillRunning = AspireTestHost.RunOwnedProcessTree.waitForExitAsync capture.Value (TimeSpan.FromSeconds(8.0))
-
-                Assert.That(launcher.HasExited, "The launcher should exit inside the window.")
-                Assert.That(stillRunning, Has.Length.EqualTo(1), "Only the orphaned ping should still be running.")
-                Assert.That(stillRunning, Does.Not.Contain(launcher.Id))
-
-                let orphan =
-                    capture.Value.Processes
-                    |> List.find (fun p -> p.Id = stillRunning.Head)
-
-                orphan.Kill()
-                let! afterKill = AspireTestHost.RunOwnedProcessTree.waitForExitAsync capture.Value (TimeSpan.FromSeconds(5.0))
-                Assert.That(afterKill, Is.Empty)
-            finally
-                // Kill only through the captured handles, which pin each process, so a reused id is never touched.
-                match capture with
-                | Some found ->
-                    for p in found.Processes do
-                        try
-                            if not p.HasExited then p.Kill()
-                        with
-                        | _ -> ()
-
-                    AspireTestHost.RunOwnedProcessTree.release found
-                | None -> ()
+            Assert.That(recorded, Is.Empty)
         }
+
+    /// Resource state facts name only known Aspire states; any other state text is reported as "other".
+    [<TestCase("Running", "state=Running")>]
+    [<TestCase("Exited", "state=Exited")>]
+    [<TestCase("Stopping", "state=Stopping")>]
+    [<TestCase("Failed: key=hidden", "state=other")>]
+    [<TestCase("", "state=none")>]
+    member _.StateFactsNameOnlyKnownStates(state: string, expected: string) =
+        let facts = AspireTestHost.formatStateFacts state None (Some 3) true
+        Assert.That(facts, Does.StartWith(expected))
+        Assert.That(facts, Does.Contain("health=none; exitCode=3; stopTimestamp=present"))
+        Assert.That(facts, Does.Not.Contain("hidden"))
 
     /// Verifies isolated lifecycle cleanup attempts every step and preserves both failures.
     [<Test>]

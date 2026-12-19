@@ -21,7 +21,7 @@ open System.Net
 open System.Net.Sockets
 open System.Net.Http
 open System.Net.Security
-open System.Runtime.InteropServices
+open System.Runtime.ExceptionServices
 open System.Security.Cryptography.X509Certificates
 open System.Text
 open System.Text.Json
@@ -111,9 +111,9 @@ module AspireTestHost =
     let mutable private sharedDescriptionClearPreAppendTestGatePort: int option = None
     let mutable private sharedBootstrapUserId: string option = None
 
-    /// Set when the shared Grace.Server could not be recovered after a failed stop, so later fixtures fail with the cause
-    /// instead of connection refusals.
-    let mutable private sharedServerUnrecoverable: string option = None
+    /// Set when a restart left the shared Grace.Server without HTTP readiness, so later fixtures fail with that cause
+    /// instead of reusing a host that may be down.
+    let mutable private sharedServerUnready: string option = None
 
     /// The contributor-owned work setting Grace.Server reads at its next start. Hosted runs turn it on, so Visibility tests
     /// can create contributor-owned work; a gate-closed test restarts the server with it off (Issue #1248).
@@ -1727,8 +1727,7 @@ module AspireTestHost =
 
             try
                 match sharedState with
-                | Some _ when sharedServerUnrecoverable.IsSome ->
-                    return invalidOp $"The shared Grace.Server was not recovered after a failed stop: {sharedServerUnrecoverable.Value}"
+                | Some _ when sharedServerUnready.IsSome -> return invalidOp $"The shared Grace.Server is not usable. {sharedServerUnready.Value}"
                 | Some state ->
                     ensureBootstrapCompatible bootstrapUserId
                     return state
@@ -1818,328 +1817,80 @@ module AspireTestHost =
             return preparationError
         }
 
-    /// Captures a run-owned launcher process and its descendants, and proves when every one of them has exited. Aspire
-    /// launches Grace.Server through `dotnet run`, so the process id Aspire reports is the launcher, not Grace.Server.
-    module RunOwnedProcessTree =
+    /// Tracks how far one Grace.Server restart got: the phase in progress, and whether HTTP readiness was observed.
+    type RestartProgress() =
+        /// The restart step in progress, named by the harness, never taken from a command or exception message.
+        member val Phase = "before command" with get, set
+        /// Whether Grace.Server answered HTTP readiness after the command.
+        member val Ready = false with get, set
 
-        /// One row of a Windows Toolhelp process snapshot.
-        [<Struct; StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)>]
-        type ProcessEntry32 =
-            val mutable Size: uint32
-            val mutable Usage: uint32
-            val mutable ProcessId: uint32
-            val mutable DefaultHeapId: unativeint
-            val mutable ModuleId: uint32
-            val mutable Threads: uint32
-            val mutable ParentProcessId: uint32
-            val mutable PriorityClassBase: int
-            val mutable Flags: uint32
-
-            [<MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)>]
-            val mutable ExeFile: string
-
-        [<DllImport("kernel32.dll", SetLastError = true)>]
-        extern nativeint CreateToolhelp32Snapshot(uint32 flags, uint32 processId)
-
-        [<DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)>]
-        extern bool Process32FirstW(nativeint snapshot, ProcessEntry32& entry)
-
-        [<DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)>]
-        extern bool Process32NextW(nativeint snapshot, ProcessEntry32& entry)
-
-        [<DllImport("kernel32.dll", SetLastError = true)>]
-        extern bool CloseHandle(nativeint handle)
-
-        /// A launcher and the descendants alive when it was captured, each pinned by an open handle so its id is never
-        /// reused while the capture lives.
-        type Capture =
-            {
-                Processes: Process list
-            }
-
-            /// The captured process ids, launcher first.
-            member this.ProcessIds = this.Processes |> List.map (fun p -> p.Id)
-
-        /// Lists (process id, parent process id) for every process, or None where Windows Toolhelp is unavailable.
-        let private tryListParentLinks () =
-            if not (OperatingSystem.IsWindows()) then
-                None
-            else
-                let snapshot = CreateToolhelp32Snapshot(0x2u, 0u)
-
-                if snapshot = nativeint -1 then
-                    None
-                else
-                    try
-                        let links = ResizeArray<int * int>()
-                        let mutable entry = ProcessEntry32()
-                        entry.Size <- uint32 (Marshal.SizeOf<ProcessEntry32>())
-                        let mutable more = Process32FirstW(snapshot, &entry)
-
-                        while more do
-                            links.Add((int entry.ProcessId, int entry.ParentProcessId))
-                            more <- Process32NextW(snapshot, &entry)
-
-                        Some(links.ToArray())
-                    finally
-                        CloseHandle(snapshot) |> ignore
-
-        /// Opens a running process and pins its handle, returning it with its start time.
-        let private tryOpen (processId: int) =
-            try
-                let p = Process.GetProcessById(processId)
-
-                try
-                    p.Handle |> ignore
-                    Some(p, p.StartTime)
-                with
-                | _ ->
-                    p.Dispose()
-                    None
-            with
-            | _ -> None
-
-        /// Releases every handle a capture holds.
-        let release (capture: Capture) =
-            for p in capture.Processes do
-                p.Dispose()
-
-        /// Captures the launcher and every live descendant. A parent link counts only when the child started no earlier
-        /// than its parent, so a link left behind by a reused process id is ignored.
-        let tryCapture (launcherProcessId: int) : Result<Capture, string> =
-            match tryListParentLinks () with
-            | None -> Error "this platform offers no process parent links"
-            | Some links ->
-                match tryOpen launcherProcessId with
-                | None -> Error $"launcher process {launcherProcessId} is not running"
-                | Some launcher ->
-                    let captured = ResizeArray<Process * DateTime>([ launcher ])
-                    let mutable next = 0
-
-                    while next < captured.Count do
-                        let parent, parentStart = captured[next]
-                        next <- next + 1
-
-                        for childId, parentId in links do
-                            if
-                                parentId = parent.Id && childId <> parent.Id
-                                && not
-                                    (
-                                        captured
-                                        |> Seq.exists (fun (p, _) -> p.Id = childId)
-                                    )
-                            then
-                                match tryOpen childId with
-                                | Some (child, childStart) when childStart >= parentStart -> captured.Add((child, childStart))
-                                | Some (child, _) -> child.Dispose()
-                                | None -> ()
-
-                    Ok { Processes = captured |> Seq.map fst |> Seq.toList }
-
-        /// Waits up to the window for every captured process to exit and returns the ids still running when it ends.
-        let waitForExitAsync (capture: Capture) (window: TimeSpan) =
-            task {
-                use cts = new CancellationTokenSource(window)
-
-                for p in capture.Processes do
-                    try
-                        do! p.WaitForExitAsync(cts.Token)
-                    with
-                    | :? OperationCanceledException -> ()
-
-                return
-                    capture.Processes
-                    |> List.filter (fun p -> not p.HasExited)
-                    |> List.map (fun p -> p.Id)
-            }
-
-    /// The Aspire and operating-system steps a failed-stop recovery takes, supplied as functions so its safety gates can
-    /// be tested without a host.
-    type FailedStopRecoveryPorts =
-        {
-            /// Waits for the captured run-owned processes to exit and returns the ids still running.
-            WaitForCapturedExitAsync: unit -> Task<int list>
-            /// Returns the launcher process id Aspire reports for Grace.Server now, if any.
-            CurrentLauncherProcessId: unit -> int option
-            /// Sends Start and waits for a Running, Healthy snapshot; returns the launcher process id it reports.
-            StartAndWaitHealthyAsync: unit -> Task<int option>
-            /// Waits for Grace.Server HTTP readiness.
-            WaitForHttpReadyAsync: unit -> Task<unit>
-        }
-
-    /// What recovery after a failed stop established.
-    type FailedStopRecoveryOutcome =
-        /// A fresh launcher, outside the exited capture, reached health and HTTP readiness.
-        | Recovered of launcherProcessId: int
-        /// Start was not sent, because the original process tree was not proven gone.
-        | NotAttempted of reason: string
-        /// Start was sent, but recovery was not established.
-        | RecoveryFailed of reason: string * error: exn option
-
-    /// How long recovery waits for the original run-owned processes to exit after Aspire gave up on a stop. Grace.Server
-    /// sets no host shutdown timeout, so .NET's 30-second default bounds its own shutdown.
-    let failedStopExitWindow = TimeSpan.FromSeconds(60.0)
-
-    /// Recovers Grace.Server after a failed stop only when that is proven safe: every captured run-owned process has
-    /// exited, Aspire reports no launcher outside the capture, and Start yields a fresh launcher that reaches health and
-    /// HTTP readiness.
-    let recoverAfterFailedStopAsync (captured: Result<int list, string>) (ports: FailedStopRecoveryPorts) =
+    /// Runs one restart. If it fails before HTTP readiness, records the phase, elapsed time and typed state, then rethrows
+    /// the original failure unchanged. A failure after readiness, such as a failed offline edit, records nothing.
+    let failClosedUnlessReadyAsync (recordUnready: string -> unit) (describeState: unit -> string) (restart: RestartProgress -> Task<'T>) =
         task {
-            match captured with
-            | Error reason -> return NotAttempted $"run-owned process identity unproven: {reason}"
-            | Ok capturedIds ->
-                let exitWait = Stopwatch.StartNew()
-                let! stillRunning = ports.WaitForCapturedExitAsync()
-                let waited = exitWait.Elapsed.TotalSeconds
+            let progress = RestartProgress()
+            let elapsed = Stopwatch.StartNew()
 
-                if not stillRunning.IsEmpty then
-                    let running = String.Join(",", stillRunning)
-                    return NotAttempted $"{stillRunning.Length} of {capturedIds.Length} captured process(es) still running after {waited:n1}s: {running}"
-                else
-                    match ports.CurrentLauncherProcessId() with
-                    | Some current when not (List.contains current capturedIds) ->
-                        return
-                            NotAttempted
-                                $"all {capturedIds.Length} captured process(es) exited in {waited:n1}s, but Aspire reports uncaptured launcher {current}"
-                    | _ ->
-                        try
-                            let! fresh = ports.StartAndWaitHealthyAsync()
+            try
+                return! restart progress
+            with
+            | failure ->
+                if not progress.Ready then
+                    recordUnready
+                        $"Grace.Server restart failed before HTTP readiness: phase={progress.Phase}; elapsed={elapsed.Elapsed.TotalSeconds:n1}s; {describeState ()}."
 
-                            match fresh with
-                            | Some launcher when not (List.contains launcher capturedIds) ->
-                                do! ports.WaitForHttpReadyAsync()
-                                return Recovered launcher
-                            | other ->
-                                let reported =
-                                    other
-                                    |> Option.map string
-                                    |> Option.defaultValue "none"
-
-                                return RecoveryFailed($"Start reported no fresh launcher (reported {reported})", None)
-                        with
-                        | error -> return RecoveryFailed($"recovery after {waited:n1}s exit wait failed: {error.Message}", Some error)
+                ExceptionDispatchInfo.Capture(failure).Throw()
+                return Unchecked.defaultof<'T>
         }
 
-    /// Reads the launcher process id Aspire reports for Grace.Server.
-    let private tryGetLauncherProcessId (resourceEvent: ResourceEvent) =
-        resourceEvent.Snapshot.Properties
-        |> Seq.tryFind (fun property -> property.Name = "executable.pid")
-        |> Option.bind (fun property ->
-            match property.Value with
-            | :? int as pid -> Some pid
-            | :? int64 as pid -> Some(int pid)
-            | null -> None
-            | value ->
-                match Int32.TryParse(string value) with
-                | true, pid -> Some pid
-                | _ -> None)
+    /// The Aspire resource states named in diagnostics. Any other state text is reported as "other".
+    let private knownResourceStates =
+        set [ KnownResourceStates.Running
+              KnownResourceStates.Starting
+              KnownResourceStates.Stopping
+              KnownResourceStates.Exited
+              KnownResourceStates.Finished
+              KnownResourceStates.FailedToStart
+              KnownResourceStates.NotStarted
+              KnownResourceStates.Waiting
+              KnownResourceStates.RuntimeUnhealthy
+              "Unknown" ]
 
-    /// Describes Grace.Server's current Aspire state with state fields only, never health reports or resource logs.
+    /// Formats typed resource state facts: a known state name, the health status, the exit code, and whether Aspire
+    /// recorded a stop time.
+    let formatStateFacts (state: string) (health: Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus option) (exitCode: int option) (stopped: bool) =
+        let stateName =
+            if String.IsNullOrWhiteSpace state then "none"
+            elif knownResourceStates.Contains state then state
+            else "other"
+
+        let healthName =
+            health
+            |> Option.map string
+            |> Option.defaultValue "none"
+
+        let exitCodeText =
+            exitCode
+            |> Option.map string
+            |> Option.defaultValue "none"
+
+        let stopTimestamp = if stopped then "present" else "none"
+        $"state={stateName}; health={healthName}; exitCode={exitCodeText}; stopTimestamp={stopTimestamp}"
+
+    /// Describes Grace.Server's current Aspire state with typed facts only, never health reports, logs or messages.
     let private describeGraceServerStateFacts (notificationService: ResourceNotificationService) =
         let mutable resourceEvent = Unchecked.defaultof<ResourceEvent>
 
         if not (notificationService.TryGetCurrentState(graceServerResourceName, &resourceEvent)) then
-            "no Aspire state"
+            "state=unavailable"
         else
             let snapshot = resourceEvent.Snapshot
-            let orNone (value: string) = if String.IsNullOrWhiteSpace value then "none" else value
-            let state = if isNull snapshot.State then "none" else orNone snapshot.State.Text
 
-            let health =
-                if snapshot.HealthStatus.HasValue then
-                    string snapshot.HealthStatus.Value
-                else
-                    "none"
-
-            let exitCode = if snapshot.ExitCode.HasValue then string snapshot.ExitCode.Value else "none"
-
-            let stopped =
-                if snapshot.StopTimeStamp.HasValue then
-                    snapshot.StopTimeStamp.Value.ToString("O")
-                else
-                    "none"
-
-            let launcher =
-                tryGetLauncherProcessId resourceEvent
-                |> Option.map string
-                |> Option.defaultValue "none"
-
-            $"state={state}; health={health}; exitCode={exitCode}; stopTimestamp={stopped}; launcherPid={launcher}"
-
-    /// Recovers a run's Grace.Server through Aspire after a stop or restart command failed, starting it only once the
-    /// process tree captured before the command has exited within the window. The caller holds the shared host lock.
-    let internal recoverGraceServerAfterFailedCommandAsync
-        (state: TestHostState)
-        (capture: Result<RunOwnedProcessTree.Capture, string>)
-        (exitWindow: TimeSpan)
-        =
-        task {
-            let commandService = state.App.Services.GetRequiredService<ResourceCommandService>()
-            let notificationService = state.App.Services.GetRequiredService<ResourceNotificationService>()
-            use recoveryCts = new CancellationTokenSource(defaultWaitTimeout)
-
-            let capturedIds =
-                capture
-                |> Result.map (fun captured -> captured.ProcessIds)
-
-            let ports =
-                {
-                    WaitForCapturedExitAsync =
-                        fun () ->
-                            match capture with
-                            | Ok captured -> RunOwnedProcessTree.waitForExitAsync captured exitWindow
-                            | Error _ -> Task.FromResult []
-                    CurrentLauncherProcessId =
-                        fun () ->
-                            let mutable current = Unchecked.defaultof<ResourceEvent>
-
-                            if notificationService.TryGetCurrentState(graceServerResourceName, &current) then
-                                tryGetLauncherProcessId current
-                            else
-                                None
-                    StartAndWaitHealthyAsync =
-                        fun () ->
-                            task {
-                                let! started =
-                                    commandService.ExecuteCommandAsync(graceServerResourceName, KnownResourceCommands.StartCommand, recoveryCts.Token)
-
-                                if not started.Success then invalidOp $"Start failed: {started.Message}"
-                                let exited = capturedIds |> Result.defaultValue []
-
-                                // Wait for a Running, Healthy snapshot from a launcher outside the exited capture.
-                                let! healthy =
-                                    notificationService.WaitForResourceAsync(
-                                        graceServerResourceName,
-                                        (fun (resourceEvent: ResourceEvent) ->
-                                            not (isNull resourceEvent.Snapshot.State)
-                                            && resourceEvent.Snapshot.State.Text = KnownResourceStates.Running
-                                            && resourceEvent.Snapshot.HealthStatus.HasValue
-                                            && resourceEvent.Snapshot.HealthStatus.Value = Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Healthy
-                                            && (match tryGetLauncherProcessId resourceEvent with
-                                                | Some launcher -> not (List.contains launcher exited)
-                                                | None -> false)),
-                                        recoveryCts.Token
-                                    )
-
-                                return tryGetLauncherProcessId healthy
-                            }
-                    WaitForHttpReadyAsync = fun () -> waitForGraceServerHttpReadyAsync state.Client recoveryCts.Token
-                }
-
-            return! recoverAfterFailedStopAsync capturedIds ports
-        }
-
-    /// Captures the launcher process tree Aspire reports for a run's Grace.Server, pinning each process.
-    let internal captureGraceServerProcessTree (state: TestHostState) =
-        let notificationService = state.App.Services.GetRequiredService<ResourceNotificationService>()
-        let mutable current = Unchecked.defaultof<ResourceEvent>
-
-        if notificationService.TryGetCurrentState(graceServerResourceName, &current) then
-            match tryGetLauncherProcessId current with
-            | Some launcher -> RunOwnedProcessTree.tryCapture launcher
-            | None -> Error "Aspire reported no launcher process id"
-        else
-            Error "Aspire reported no Grace.Server state"
+            formatStateFacts
+                (if isNull snapshot.State then String.Empty else snapshot.State.Text)
+                (Option.ofNullable snapshot.HealthStatus)
+                (Option.ofNullable snapshot.ExitCode)
+                snapshot.StopTimeStamp.HasValue
 
     /// Observes restart transitions, optionally pausing at a terminal stopped state for offline test edits.
     let private restartGraceServerCoreAsync (state: TestHostState) (restartContext: string) (offlinePreparation: (unit -> Task<unit>) option) =
@@ -2147,215 +1898,197 @@ module AspireTestHost =
             do! sharedStateLock.WaitAsync()
 
             try
-                let normalizedRestartContext = normalizeRestartContext restartContext
-                Console.WriteLine($"Restarting Grace.Server Aspire project resource for {normalizedRestartContext}...")
-                let commandService = state.App.Services.GetRequiredService<ResourceCommandService>()
                 let notificationService = state.App.Services.GetRequiredService<ResourceNotificationService>()
-                use cts = new CancellationTokenSource(defaultWaitTimeout)
 
-                if offlinePreparation.IsSome then
-                    let mutable beforeStop = Unchecked.defaultof<ResourceEvent>
+                let isShared =
+                    sharedState
+                    |> Option.exists (fun shared -> Object.ReferenceEquals(shared, state))
 
-                    if
-                        not (notificationService.TryGetCurrentState(graceServerResourceName, &beforeStop))
-                        || beforeStop.Snapshot.State.Text
-                           <> KnownResourceStates.Running
-                    then
-                        invalidOp "Shared offline preparation requires a running Grace.Server before the stop command."
+                /// Logs why a restart left Grace.Server unready, and keeps later fixtures off the shared host it left behind.
+                let recordUnready (reason: string) =
+                    logProgress reason
+                    if isShared then sharedServerUnready <- Some reason
 
-                let events =
-                    notificationService
-                        .WatchAsync(cts.Token)
-                        .GetAsyncEnumerator(cts.Token)
+                /// Runs the restart, marking each phase and the moment HTTP readiness is observed.
+                let restartBody (progress: RestartProgress) =
+                    task {
+                        let normalizedRestartContext = normalizeRestartContext restartContext
+                        Console.WriteLine($"Restarting Grace.Server Aspire project resource for {normalizedRestartContext}...")
+                        let commandService = state.App.Services.GetRequiredService<ResourceCommandService>()
+                        let notificationService = state.App.Services.GetRequiredService<ResourceNotificationService>()
+                        use cts = new CancellationTokenSource(defaultWaitTimeout)
 
-                let mutable preparationError: exn option = None
+                        if offlinePreparation.IsSome then
+                            let mutable beforeStop = Unchecked.defaultof<ResourceEvent>
 
-                // Pin the run-owned launcher and its descendants before the command, so a failed stop can prove they exited.
-                let capture = captureGraceServerProcessTree state
+                            if
+                                not (notificationService.TryGetCurrentState(graceServerResourceName, &beforeStop))
+                                || beforeStop.Snapshot.State.Text
+                                   <> KnownResourceStates.Running
+                            then
+                                invalidOp "Shared offline preparation requires a running Grace.Server before the stop command."
 
-                match capture with
-                | Ok captured -> logProgress $"Grace.Server process tree captured for '{normalizedRestartContext}': {String.Join(',', captured.ProcessIds)}."
-                | Error reason -> logProgress $"Grace.Server process tree not captured for '{normalizedRestartContext}': {reason}."
+                        let events =
+                            notificationService
+                                .WatchAsync(cts.Token)
+                                .GetAsyncEnumerator(cts.Token)
 
-                try
-                    try
-                        let commandStartedAt = DateTimeOffset.UtcNow
-                        let mutable nextResourceEvent = events.MoveNextAsync().AsTask()
+                        let mutable preparationError: exn option = None
 
-                        let command =
-                            if offlinePreparation.IsSome then
-                                KnownResourceCommands.StopCommand
-                            else
-                                KnownResourceCommands.RestartCommand
+                        try
+                            try
+                                let commandStartedAt = DateTimeOffset.UtcNow
+                                let mutable nextResourceEvent = events.MoveNextAsync().AsTask()
 
-                        let! result = commandService.ExecuteCommandAsync(graceServerResourceName, command, cts.Token)
+                                let command =
+                                    if offlinePreparation.IsSome then
+                                        KnownResourceCommands.StopCommand
+                                    else
+                                        KnownResourceCommands.RestartCommand
 
-                        if not result.Success then
-                            let errorMessage =
-                                if not (String.IsNullOrWhiteSpace result.Message) then result.Message
-                                elif result.Canceled then "Restart command was canceled."
-                                else "Restart command failed without details."
+                                progress.Phase <- $"{command} command"
+                                let! result = commandService.ExecuteCommandAsync(graceServerResourceName, command, cts.Token)
 
-                            let commandFailure = $"Grace.Server restart failed during {normalizedRestartContext}: {errorMessage}"
+                                if not result.Success then
+                                    let errorMessage =
+                                        if not (String.IsNullOrWhiteSpace result.Message) then result.Message
+                                        elif result.Canceled then "Restart command was canceled."
+                                        else "Restart command failed without details."
 
-                            let commandSeconds =
-                                (DateTimeOffset.UtcNow - commandStartedAt)
-                                    .TotalSeconds
+                                    raise (InvalidOperationException($"Grace.Server restart failed during {normalizedRestartContext}: {errorMessage}"))
 
-                            logProgress
-                                $"Grace.Server {command} failed after {commandSeconds:n1}s for '{normalizedRestartContext}'; {describeGraceServerStateFacts notificationService}."
+                                let commandCompletedAt = DateTimeOffset.UtcNow
+                                progress.Phase <- "resource events"
+                                logProgress $"Grace.Server {command} command completed for '{normalizedRestartContext}'."
+                                let mutable healthyEvent: ResourceEvent option = None
+                                let mutable nonReadyEvent: (DateTimeOffset * ResourceEvent) option = None
+                                let mutable offlineCompleted = false
 
-                            // Offline preparation never runs here. Start only after the original process tree is proven gone.
-                            let! outcome = recoverGraceServerAfterFailedCommandAsync state capture failedStopExitWindow
+                                while healthyEvent.IsNone do
+                                    let! hasEvent = nextResourceEvent
 
-                            let isSharedState =
-                                sharedState
-                                |> Option.exists (fun shared -> Object.ReferenceEquals(shared, state))
+                                    if not hasEvent then
+                                        invalidOp "Grace.Server resource event observation ended before fresh Healthy evidence."
 
-                            // The original command failure always fails the caller; the outcome only says what recovery established.
-                            match outcome with
-                            | Recovered launcher ->
-                                let recovered = $"Recovery: Grace.Server restarted as launcher {launcher} and reached HTTP readiness."
-                                logProgress recovered
-                                raise (InvalidOperationException($"{commandFailure} {recovered}"))
-                            | NotAttempted reason ->
-                                let notAttempted = $"Recovery not attempted: {reason}."
-                                logProgress notAttempted
+                                    let resourceEvent = events.Current
 
-                                if isSharedState then
-                                    sharedServerUnrecoverable <- Some $"{commandFailure} {notAttempted}"
+                                    if resourceEvent.Resource.Name.Equals(graceServerResourceName, StringComparison.OrdinalIgnoreCase) then
+                                        let resourceState = resourceEvent.Snapshot.State.Text
 
-                                raise (InvalidOperationException($"{commandFailure} {notAttempted}"))
-                            | RecoveryFailed (reason, error) ->
-                                let failed = $"Recovery failed: {reason}; {describeGraceServerStateFacts notificationService}."
-                                logProgress failed
+                                        let isHealthy =
+                                            resourceEvent.Snapshot.HealthStatus.HasValue
+                                            && resourceEvent.Snapshot.HealthStatus.Value = Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Healthy
 
-                                if isSharedState then
-                                    sharedServerUnrecoverable <- Some $"{commandFailure} {failed}"
+                                        let hasNamedNonRunningState =
+                                            not (String.IsNullOrWhiteSpace resourceState)
+                                            && not (String.Equals(resourceState, "Unknown", StringComparison.OrdinalIgnoreCase))
+                                            && not (String.Equals(resourceState, KnownResourceStates.Running, StringComparison.Ordinal))
 
-                                raise (InvalidOperationException($"{commandFailure} {failed}", Option.toObj error))
+                                        let hasKnownNonHealthyStatus =
+                                            resourceEvent.Snapshot.HealthStatus.HasValue
+                                            && not isHealthy
 
-                        let commandCompletedAt = DateTimeOffset.UtcNow
-                        logProgress $"Grace.Server {command} command completed for '{normalizedRestartContext}'."
-                        let mutable healthyEvent: ResourceEvent option = None
-                        let mutable nonReadyEvent: (DateTimeOffset * ResourceEvent) option = None
-                        let mutable offlineCompleted = false
+                                        let isStopped =
+                                            resourceState = KnownResourceStates.Exited
+                                            || resourceState = KnownResourceStates.Finished
+                                            || resourceState = KnownResourceStates.NotStarted
 
-                        while healthyEvent.IsNone do
-                            let! hasEvent = nextResourceEvent
+                                        if offlinePreparation.IsSome
+                                           && not offlineCompleted
+                                           && isStopped then
+                                            nonReadyEvent <- Some(DateTimeOffset.UtcNow, resourceEvent)
+                                            logProgress $"Grace.Server observed stopped for '{normalizedRestartContext}'; preparing offline scenarios."
 
-                            if not hasEvent then
-                                invalidOp "Grace.Server resource event observation ended before fresh Healthy evidence."
+                                            /// Starts after the observed terminal event, even if offline edits failed.
+                                            let start () =
+                                                task {
+                                                    let! started =
+                                                        commandService.ExecuteCommandAsync(
+                                                            graceServerResourceName,
+                                                            KnownResourceCommands.StartCommand,
+                                                            cts.Token
+                                                        )
 
-                            let resourceEvent = events.Current
+                                                    if not started.Success then
+                                                        invalidOp $"Grace.Server start failed during {normalizedRestartContext}: {started.Message}"
 
-                            if resourceEvent.Resource.Name.Equals(graceServerResourceName, StringComparison.OrdinalIgnoreCase) then
-                                let resourceState = resourceEvent.Snapshot.State.Text
+                                                    logProgress $"Grace.Server Start command completed for '{normalizedRestartContext}'."
+                                                }
 
-                                let isHealthy =
-                                    resourceEvent.Snapshot.HealthStatus.HasValue
-                                    && resourceEvent.Snapshot.HealthStatus.Value = Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Healthy
+                                            progress.Phase <- "offline preparation and start"
+                                            let! error = prepareStoppedServerAndRecoverAsync offlinePreparation.Value start
+                                            progress.Phase <- "resource events"
+                                            preparationError <- error
+                                            offlineCompleted <- true
 
-                                let hasNamedNonRunningState =
-                                    not (String.IsNullOrWhiteSpace resourceState)
-                                    && not (String.Equals(resourceState, "Unknown", StringComparison.OrdinalIgnoreCase))
-                                    && not (String.Equals(resourceState, KnownResourceStates.Running, StringComparison.Ordinal))
+                                        if hasNamedNonRunningState
+                                           || hasKnownNonHealthyStatus then
+                                            if nonReadyEvent.IsNone then
+                                                nonReadyEvent <- Some(DateTimeOffset.UtcNow, resourceEvent)
+                                        elif
+                                            nonReadyEvent.IsSome
+                                            && isHealthy
+                                            && (offlinePreparation.IsNone || offlineCompleted)
+                                            && String.Equals(resourceState, KnownResourceStates.Running, StringComparison.Ordinal)
+                                        then
+                                            healthyEvent <- Some resourceEvent
 
-                                let hasKnownNonHealthyStatus =
-                                    resourceEvent.Snapshot.HealthStatus.HasValue
-                                    && not isHealthy
+                                    if healthyEvent.IsNone then nextResourceEvent <- events.MoveNextAsync().AsTask()
 
-                                let isStopped =
-                                    resourceState = KnownResourceStates.Exited
-                                    || resourceState = KnownResourceStates.Finished
-                                    || resourceState = KnownResourceStates.NotStarted
+                                let resourceEventObservedAt = DateTimeOffset.UtcNow
+                                let resourceState = healthyEvent.Value.Snapshot.HealthStatus.Value.ToString()
+                                let nonReadyEventObservedAt, observedNonReadyEvent = nonReadyEvent.Value
+                                let nonReadyResourceState = observedNonReadyEvent.Snapshot.State.Text
 
-                                if offlinePreparation.IsSome
-                                   && not offlineCompleted
-                                   && isStopped then
-                                    nonReadyEvent <- Some(DateTimeOffset.UtcNow, resourceEvent)
-                                    logProgress $"Grace.Server observed stopped for '{normalizedRestartContext}'; preparing offline scenarios."
+                                let nonReadyHealthStatus =
+                                    if observedNonReadyEvent.Snapshot.HealthStatus.HasValue then
+                                        observedNonReadyEvent.Snapshot.HealthStatus.Value.ToString()
+                                    else
+                                        "Unknown"
 
-                                    /// Starts after the observed terminal event, even if offline edits failed.
-                                    let start () =
-                                        task {
-                                            let! started =
-                                                commandService.ExecuteCommandAsync(graceServerResourceName, KnownResourceCommands.StartCommand, cts.Token)
+                                logProgress (formatResourceHealthWaitHealthyProgress graceServerResourceName (Some normalizedRestartContext))
+                                progress.Phase <- "HTTP readiness"
+                                do! waitForGraceServerHttpReadyAsync state.Client cts.Token
+                                progress.Ready <- true
+                                let httpReadyObservedAt = DateTimeOffset.UtcNow
+                                logProgress $"Grace.Server HTTP readiness recovered after intentional restart '{normalizedRestartContext}'."
+                                Console.WriteLine($"Grace.Server Aspire project resource restart completed for {normalizedRestartContext}.")
 
-                                            if not started.Success then
-                                                invalidOp $"Grace.Server start failed during {normalizedRestartContext}: {started.Message}"
+                                match preparationError with
+                                | Some error ->
+                                    preparationError <- None
+                                    raise (InvalidOperationException("Offline scenario preparation failed; Grace.Server recovered to HTTP readiness.", error))
+                                | None -> ()
 
-                                            logProgress $"Grace.Server Start command completed for '{normalizedRestartContext}'."
-                                        }
+                                return
+                                    {
+                                        CommandStartedAt = commandStartedAt
+                                        CommandCompletedAt = commandCompletedAt
+                                        NonReadyEventObservedAt = nonReadyEventObservedAt
+                                        NonReadyResourceState = nonReadyResourceState
+                                        NonReadyHealthStatus = nonReadyHealthStatus
+                                        ResourceEventObservedAt = resourceEventObservedAt
+                                        ResourceState = resourceState
+                                        HttpReadyObservedAt = httpReadyObservedAt
+                                    }
+                            with
+                            | recoveryError ->
+                                match preparationError with
+                                | Some error ->
+                                    return
+                                        raise (
+                                            AggregateException("Offline preparation failed and Grace.Server did not recover readiness.", error, recoveryError)
+                                        )
+                                | None -> return raise recoveryError
+                        finally
+                            events
+                                .DisposeAsync()
+                                .AsTask()
+                                .GetAwaiter()
+                                .GetResult()
+                    }
 
-                                    let! error = prepareStoppedServerAndRecoverAsync offlinePreparation.Value start
-                                    preparationError <- error
-                                    offlineCompleted <- true
-
-                                if hasNamedNonRunningState
-                                   || hasKnownNonHealthyStatus then
-                                    if nonReadyEvent.IsNone then
-                                        nonReadyEvent <- Some(DateTimeOffset.UtcNow, resourceEvent)
-                                elif
-                                    nonReadyEvent.IsSome
-                                    && isHealthy
-                                    && (offlinePreparation.IsNone || offlineCompleted)
-                                    && String.Equals(resourceState, KnownResourceStates.Running, StringComparison.Ordinal)
-                                then
-                                    healthyEvent <- Some resourceEvent
-
-                            if healthyEvent.IsNone then nextResourceEvent <- events.MoveNextAsync().AsTask()
-
-                        let resourceEventObservedAt = DateTimeOffset.UtcNow
-                        let resourceState = healthyEvent.Value.Snapshot.HealthStatus.Value.ToString()
-                        let nonReadyEventObservedAt, observedNonReadyEvent = nonReadyEvent.Value
-                        let nonReadyResourceState = observedNonReadyEvent.Snapshot.State.Text
-
-                        let nonReadyHealthStatus =
-                            if observedNonReadyEvent.Snapshot.HealthStatus.HasValue then
-                                observedNonReadyEvent.Snapshot.HealthStatus.Value.ToString()
-                            else
-                                "Unknown"
-
-                        logProgress (formatResourceHealthWaitHealthyProgress graceServerResourceName (Some normalizedRestartContext))
-                        do! waitForGraceServerHttpReadyAsync state.Client cts.Token
-                        let httpReadyObservedAt = DateTimeOffset.UtcNow
-                        logProgress $"Grace.Server HTTP readiness recovered after intentional restart '{normalizedRestartContext}'."
-                        Console.WriteLine($"Grace.Server Aspire project resource restart completed for {normalizedRestartContext}.")
-
-                        match preparationError with
-                        | Some error ->
-                            preparationError <- None
-                            raise (InvalidOperationException("Offline scenario preparation failed; Grace.Server recovered to HTTP readiness.", error))
-                        | None -> ()
-
-                        return
-                            {
-                                CommandStartedAt = commandStartedAt
-                                CommandCompletedAt = commandCompletedAt
-                                NonReadyEventObservedAt = nonReadyEventObservedAt
-                                NonReadyResourceState = nonReadyResourceState
-                                NonReadyHealthStatus = nonReadyHealthStatus
-                                ResourceEventObservedAt = resourceEventObservedAt
-                                ResourceState = resourceState
-                                HttpReadyObservedAt = httpReadyObservedAt
-                            }
-                    with
-                    | recoveryError ->
-                        match preparationError with
-                        | Some error ->
-                            return raise (AggregateException("Offline preparation failed and Grace.Server did not recover readiness.", error, recoveryError))
-                        | None -> return raise recoveryError
-                finally
-                    match capture with
-                    | Ok captured -> RunOwnedProcessTree.release captured
-                    | Error _ -> ()
-
-                    events
-                        .DisposeAsync()
-                        .AsTask()
-                        .GetAwaiter()
-                        .GetResult()
+                return! failClosedUnlessReadyAsync recordUnready (fun () -> describeGraceServerStateFacts notificationService) restartBody
             finally
                 sharedStateLock.Release() |> ignore
         }
