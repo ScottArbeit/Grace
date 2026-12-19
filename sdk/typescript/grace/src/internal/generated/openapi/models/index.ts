@@ -216,6 +216,7 @@ export * from './PrepareDirectoryVersionZipParameters.js';
 export * from './PrepareLibraryContentParameters.js';
 export * from './PrepareLibraryContentReadParameters.js';
 export * from './ProblemDetails.js';
+export * from './PromoteParameters.js';
 export * from './PromotionSetApprovalState.js';
 export * from './PromotionSetApprovalSummary.js';
 export * from './RebaseParameters.js';

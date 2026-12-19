@@ -78,6 +78,51 @@ module PromotionSet =
                 || leftFile.Blake3Hash = rightFile.Blake3Hash)
         | _ -> false
 
+    /// The one answer for a pointer that does not name a live Promotion in the PromotionSet's Repository. A missing
+    /// Reference, one in another Repository, a deleted one, another Reference type, and a pointer whose Branch or root
+    /// differs from the Reference all get it, so the answer reveals nothing about a Reference the pointer doesn't match.
+    [<Literal>]
+    let InputPromotionNotFoundMessage = "The PromotionPointer does not identify a Promotion in this Repository."
+
+    /// The answer for a genuine input Promotion whose BasedOn link is missing or does not resolve to a live Promotion in
+    /// this Repository. Without its base, the Promotion's own change can't be computed.
+    [<Literal>]
+    let InputPromotionBaseUnverifiableMessage = "The base of this Promotion cannot be verified, so its change cannot be computed."
+
+    /// Checks that `referenceDto`, read for `pointer`, is a live Promotion in `repositoryId` whose Branch and root match
+    /// the pointer. Returns the Promotion's BasedOn Reference ID, which is empty when the Promotion has none.
+    let internal validateInputPromotion (repositoryId: RepositoryId) (pointer: PromotionPointer) (referenceDto: ReferenceDto) =
+        if referenceDto.ReferenceId <> pointer.ReferenceId
+           || referenceDto.RepositoryId <> repositoryId
+           || referenceDto.DeletedAt.IsSome
+           || referenceDto.ReferenceType
+              <> ReferenceType.Promotion
+           || referenceDto.BranchId <> pointer.BranchId
+           || referenceDto.DirectoryId
+              <> pointer.DirectoryVersionId
+           || referenceDto.DirectoryId = DirectoryVersionId.Empty then
+            Error InputPromotionNotFoundMessage
+        else
+            referenceDto.Links
+            |> Seq.tryPick (fun link ->
+                match link with
+                | ReferenceLinkType.BasedOn referenceId -> Option.Some referenceId
+                | _ -> Option.None)
+            |> Option.defaultValue ReferenceId.Empty
+            |> Ok
+
+    /// Returns the root of `basedOnReferenceDto`, read for `basedOnReferenceId`, when it is a live Promotion in
+    /// `repositoryId`; otherwise returns the empty DirectoryVersionId, which means the base can't be verified.
+    let internal verifiedBaseDirectoryVersionId (repositoryId: RepositoryId) (basedOnReferenceId: ReferenceId) (basedOnReferenceDto: ReferenceDto) =
+        if basedOnReferenceId <> ReferenceId.Empty
+           && basedOnReferenceDto.ReferenceId = basedOnReferenceId
+           && basedOnReferenceDto.RepositoryId = repositoryId
+           && basedOnReferenceDto.DeletedAt.IsNone
+           && basedOnReferenceDto.ReferenceType = ReferenceType.Promotion then
+            basedOnReferenceDto.DirectoryId
+        else
+            DirectoryVersionId.Empty
+
     type private StepConflictFile =
         {
             FilePath: RelativePath
@@ -558,66 +603,52 @@ module PromotionSet =
                 | Option.None -> return Ok()
             }
 
-        /// Coordinates hydrate step provenance logic for the PromotionSet actor.
+        /// Resolves a step's input Promotion and the base it was created from. The input must be a live Promotion in this
+        /// Repository whose Branch and root match the submitted pointer, and its stored BasedOn link must name a live
+        /// Promotion in this Repository. A base recorded by an earlier computation is kept, so later moves of either Branch
+        /// never change it.
         member private this.HydrateStepProvenance(step: PromotionSetStep) =
             task {
                 let referenceActorProxy = Reference.CreateActorProxy step.OriginalPromotion.ReferenceId promotionSetDto.RepositoryId this.correlationId
                 let! promotionReferenceDto = referenceActorProxy.Get this.correlationId
 
-                let promotionDirectoryVersionId =
-                    if promotionReferenceDto.ReferenceId
-                       <> ReferenceId.Empty then
-                        promotionReferenceDto.DirectoryId
-                    else
-                        step.OriginalPromotion.DirectoryVersionId
-
-                if promotionDirectoryVersionId = DirectoryVersionId.Empty then
+                match validateInputPromotion promotionSetDto.RepositoryId step.OriginalPromotion promotionReferenceDto with
+                | Error message ->
                     return
                         Error(
-                            (GraceError.Create "Original promotion did not include a directory version." this.correlationId)
-                                .enhance (nameof PromotionSetStepId, step.StepId)
+                            (GraceError.Create message this.correlationId)
+                                .enhance(nameof PromotionSetStepId, step.StepId)
+                                .enhance (nameof ReferenceId, step.OriginalPromotion.ReferenceId)
                         )
-                else
+                | Ok basedOnReferenceIdFromLink ->
                     let basedOnReferenceId =
                         if step.OriginalBasePromotionReferenceId
                            <> ReferenceId.Empty then
                             step.OriginalBasePromotionReferenceId
-                        elif promotionReferenceDto.ReferenceId
-                             <> ReferenceId.Empty then
-                            promotionReferenceDto.Links
-                            |> Seq.tryPick (fun link ->
-                                match link with
-                                | ReferenceLinkType.BasedOn referenceId -> Option.Some referenceId
-                                | _ -> Option.None)
-                            |> Option.defaultValue ReferenceId.Empty
                         else
-                            ReferenceId.Empty
+                            basedOnReferenceIdFromLink
 
                     let! basedOnDirectoryVersionId =
                         if step.OriginalBaseDirectoryVersionId
                            <> DirectoryVersionId.Empty then
                             Task.FromResult step.OriginalBaseDirectoryVersionId
-                        elif basedOnReferenceId <> ReferenceId.Empty then
+                        else
                             task {
                                 let basedOnReferenceActorProxy = Reference.CreateActorProxy basedOnReferenceId promotionSetDto.RepositoryId this.correlationId
-
                                 let! basedOnReferenceDto = basedOnReferenceActorProxy.Get this.correlationId
-
-                                if basedOnReferenceDto.ReferenceId = ReferenceId.Empty then
-                                    return promotionDirectoryVersionId
-                                else
-                                    return basedOnReferenceDto.DirectoryId
+                                return verifiedBaseDirectoryVersionId promotionSetDto.RepositoryId basedOnReferenceId basedOnReferenceDto
                             }
-                        else
-                            Task.FromResult promotionDirectoryVersionId
 
-                    return
-                        Ok
-                            { step with
-                                OriginalPromotion = { step.OriginalPromotion with DirectoryVersionId = promotionDirectoryVersionId }
-                                OriginalBasePromotionReferenceId = basedOnReferenceId
-                                OriginalBaseDirectoryVersionId = basedOnDirectoryVersionId
-                            }
+                    if basedOnDirectoryVersionId = DirectoryVersionId.Empty then
+                        return
+                            Error(
+                                (GraceError.Create InputPromotionBaseUnverifiableMessage this.correlationId)
+                                    .enhance(nameof PromotionSetStepId, step.StepId)
+                                    .enhance (nameof ReferenceId, step.OriginalPromotion.ReferenceId)
+                            )
+                    else
+                        return
+                            Ok { step with OriginalBasePromotionReferenceId = basedOnReferenceId; OriginalBaseDirectoryVersionId = basedOnDirectoryVersionId }
             }
 
         /// Attempts to get file version and returns no value when the required invariant is not met.
@@ -1832,8 +1863,10 @@ module PromotionSet =
                                 | Error graceError -> return Error graceError
             }
 
-        /// Builds promotion reference data needed by the PromotionSet actor.
-        member private this.CreatePromotionReference(step: PromotionSetStep, isTerminal: bool, metadata: EventMetadata) =
+        /// Writes the Promotion for one applied step. Besides its membership and terminal links, it records BasedOn: the
+        /// Promotion this step was computed against, so it can later serve as another PromotionSet's input. An empty
+        /// `basedOnReferenceId` means the target Branch had no Promotion to compute against, and no BasedOn is written.
+        member private this.CreatePromotionReference(step: PromotionSetStep, isTerminal: bool, basedOnReferenceId: ReferenceId, metadata: EventMetadata) =
             task {
                 let directoryVersionActorProxy =
                     DirectoryVersion.CreateActorProxy step.AppliedDirectoryVersionId promotionSetDto.RepositoryId this.correlationId
@@ -1854,6 +1887,9 @@ module PromotionSet =
 
                     if isTerminal then
                         links.Add(ReferenceLinkType.PromotionSetTerminal promotionSetDto.PromotionSetId)
+
+                    if basedOnReferenceId <> ReferenceId.Empty then
+                        links.Add(ReferenceLinkType.BasedOn basedOnReferenceId)
 
                     let referenceMetadata = this.WithActorMetadata metadata
                     referenceMetadata.Properties[ "ActorId" ] <- $"{referenceId}"
@@ -2186,10 +2222,18 @@ module PromotionSet =
                             let mutable applyError: GraceError option = Option.None
                             let mutable index = 0
 
+                            // Each step was computed against the step before it; the first against the target's terminal Promotion.
+                            let firstStepBasedOn =
+                                promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId
+                                |> Option.defaultValue ReferenceId.Empty
+
                             while index < orderedSteps.Length && applyError.IsNone do
                                 let step = orderedSteps[index]
                                 let isTerminal = index = (orderedSteps.Length - 1)
-                                let! createReferenceResult = this.CreatePromotionReference(step, isTerminal, metadata)
+
+                                let basedOnReferenceId = if index = 0 then firstStepBasedOn else createdReferenceIds[index - 1]
+
+                                let! createReferenceResult = this.CreatePromotionReference(step, isTerminal, basedOnReferenceId, metadata)
 
                                 match createReferenceResult with
                                 | Ok referenceId -> createdReferenceIds.Add(referenceId)

@@ -50,13 +50,16 @@ module Branch =
             sha256Hash: Sha256Hash *
             blake3Hash: Blake3Hash *
             referenceText: ReferenceText
+        /// Creates a Promotion on this Branch. A non-empty basedOn is the verified Promotion on this Branch that the
+        /// promoted work started from; the Promotion records it as its BasedOn link. Only Repository bootstrap passes Empty.
         | Promote of
             referenceId: ReferenceId *
             directoryVersionId: DirectoryVersionId *
             sha256Hash: Sha256Hash *
             blake3Hash: Blake3Hash *
             referenceText: ReferenceText *
-            libraryAnchor: Library.LibraryAnchor option
+            libraryAnchor: Library.LibraryAnchor option *
+            basedOn: ReferenceId
         | Commit of
             referenceId: ReferenceId *
             directoryVersionId: DirectoryVersionId *

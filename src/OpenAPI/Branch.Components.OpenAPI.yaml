@@ -106,8 +106,22 @@
               $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceId'
             BasedOn:
               $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceId'
+    PromoteParameters:
+      description: Parameters for /branch/promote. BranchId names the receiving Branch.
+      allOf:
+        - $ref: '#/CreateReferenceParameters'
+        - type: object
+          required: [SourceBranchId, BasedOn]
+          properties:
+            SourceBranchId:
+              description: The child of the receiving Branch whose work is promoted.
+              type: string
+              format: uuid
+              example: 6b2f0c8e-5d1a-4f7e-9c3b-2a8d4e6f1b05
+            BasedOn:
+              $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceId'
     CreateReferenceParameters:
-      description: Parameters for /branch/promote, /branch/commit, /branch/checkpoint, /branch/save, /branch/tag, and /branch/createExternal.
+      description: Parameters for /branch/commit, /branch/checkpoint, /branch/save, /branch/tag, and /branch/createExternal.
       allOf:
         - $ref: '#/BranchParameters'
         - type: object

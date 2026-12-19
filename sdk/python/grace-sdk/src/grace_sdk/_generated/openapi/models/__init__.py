@@ -230,6 +230,7 @@ from grace_sdk._generated.openapi.models.prepare_directory_version_zip_parameter
 from grace_sdk._generated.openapi.models.prepare_library_content_parameters import PrepareLibraryContentParameters
 from grace_sdk._generated.openapi.models.prepare_library_content_read_parameters import PrepareLibraryContentReadParameters
 from grace_sdk._generated.openapi.models.problem_details import ProblemDetails
+from grace_sdk._generated.openapi.models.promote_parameters import PromoteParameters
 from grace_sdk._generated.openapi.models.promotion_set_approval_state import PromotionSetApprovalState
 from grace_sdk._generated.openapi.models.promotion_set_approval_summary import PromotionSetApprovalSummary
 from grace_sdk._generated.openapi.models.rebase_parameters import RebaseParameters

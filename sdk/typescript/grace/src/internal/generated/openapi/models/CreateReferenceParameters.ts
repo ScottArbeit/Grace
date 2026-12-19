@@ -14,7 +14,7 @@
 
 import { mapValues } from '../runtime.js';
 /**
- * Parameters for /branch/promote, /branch/commit, /branch/checkpoint, /branch/save, /branch/tag, and /branch/createExternal.
+ * Parameters for /branch/commit, /branch/checkpoint, /branch/save, /branch/tag, and /branch/createExternal.
  * @export
  * @interface CreateReferenceParameters
  */

@@ -287,7 +287,7 @@ type BranchDtoHashTests() =
                 "Assign",
                 BranchEventType.Assigned(promotion, directoryVersionId, sha256Hash, blake3Hash, referenceText),
                 "Assigned"
-                BranchCommand.Promote(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None),
+                BranchCommand.Promote(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None, ReferenceId.Empty),
                 "Promote",
                 BranchEventType.Promoted(promotion, directoryVersionId, sha256Hash, blake3Hash, referenceText),
                 "Promoted"

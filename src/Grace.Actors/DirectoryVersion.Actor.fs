@@ -849,6 +849,76 @@ module DirectoryVersion =
         }
         :> Task
 
+    /// The reclaim reminder that replaces `stored`: `requested`, created just after `stored` when the requester's clock
+    /// reads the same or an earlier instant. ReminderDto equality covers `CreatedAt`, and storage and grain calls keep
+    /// an Instant to the nanosecond, so the replacement never equals the reminder stored when it was chosen.
+    let reclaimReplacement (stored: ReminderDto) (requested: ReminderDto) =
+        if stored.ReminderId = requested.ReminderId
+           && requested.CreatedAt <= stored.CreatedAt then
+            { requested with CreatedAt = stored.CreatedAt.Plus Duration.Epsilon }
+        else
+            requested
+
+    /// Requests a DirectoryVersion's reclaim again, due now, after an incoming edge it may already have seen is gone.
+    /// A delivery whose DirectoryVersion saw that edge answers Ok, and the reminder service then deletes its reminder
+    /// only while it is still the one delivered. So this reads the stored reminder and saves a replacement that differs
+    /// from it, through `reminderActor`, which may first finish a delivery of the stored one: that delivery then keeps
+    /// the replacement. Use it only after the edge is gone; a hand-off that must not move a stored reminder uses
+    /// `scheduleReclaimAsync`.
+    let replaceReclaimWithAsync
+        (reminderActor: IReminderActor)
+        (directoryVersionActorId: string)
+        (reminderId: ReminderId)
+        (ownerId: OwnerId)
+        (organizationId: OrganizationId)
+        (repositoryId: RepositoryId)
+        (deleteReason: DeleteReason)
+        (correlationId: CorrelationId)
+        =
+        task {
+            let! stored = reminderActor.Get correlationId
+
+            let requested =
+                ReminderDto.CreateWithId
+                    reminderId
+                    ActorName.DirectoryVersion
+                    directoryVersionActorId
+                    ownerId
+                    organizationId
+                    repositoryId
+                    ReminderTypes.PhysicalDeletion
+                    (getCurrentInstant ())
+                    (ReminderState.DirectoryVersionPhysicalDeletion { DeleteReason = deleteReason; CorrelationId = correlationId })
+                    correlationId
+
+            do! reminderActor.Create (reclaimReplacement stored requested) correlationId
+        }
+        :> Task
+
+    /// Requests a DirectoryVersion's reclaim again under its stable id; see `replaceReclaimWithAsync`.
+    let replaceReclaimAsync
+        (reminderId: ReminderId)
+        (directoryVersionId: DirectoryVersionId)
+        (ownerId: OwnerId)
+        (organizationId: OrganizationId)
+        (repositoryId: RepositoryId)
+        (deleteReason: DeleteReason)
+        (correlationId: CorrelationId)
+        =
+        let directoryVersionGrainId =
+            (DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId)
+                .GetGrainId()
+
+        replaceReclaimWithAsync
+            (Reminder.CreateActorProxy reminderId correlationId)
+            $"{directoryVersionGrainId}"
+            reminderId
+            ownerId
+            organizationId
+            repositoryId
+            deleteReason
+            correlationId
+
     /// Implements the Orleans grain for directory version actor.
     type DirectoryVersionActor
         (

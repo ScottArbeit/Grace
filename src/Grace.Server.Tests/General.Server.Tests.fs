@@ -58,6 +58,11 @@ module Services =
     [<Literal>]
     let numberOfRepositories = 3
 
+    /// Index of the fixture-owned Repository reserved for the Assign hash-prefix tests. It sits after the shared
+    /// Repositories, so shared-Repository picks never reach it, and the fixture creates and deletes it with them.
+    [<Literal>]
+    let assignPrefixRepositoryIndex = numberOfRepositories
+
     let rnd = Random.Shared
 
     let mutable App: Aspire.Hosting.DistributedApplication option = None
@@ -231,8 +236,9 @@ type Setup() =
             logToTestConsole $"Owner Created event observed on Service Bus test subscription for {ownerId}."
 
             organizationId <- $"{Guid.NewGuid()}"
-            repositoryIds <- Array.init numberOfRepositories (fun _ -> $"{Guid.NewGuid()}")
-            repositoryDefaultBranchIds <- Array.zeroCreate numberOfRepositories
+            // The shared Repositories plus the one reserved for the Assign hash-prefix tests.
+            repositoryIds <- Array.init (numberOfRepositories + 1) (fun _ -> $"{Guid.NewGuid()}")
+            repositoryDefaultBranchIds <- Array.zeroCreate (numberOfRepositories + 1)
 
             let organizationParameters = Parameters.Organization.CreateOrganizationParameters()
             organizationParameters.OwnerId <- ownerId
