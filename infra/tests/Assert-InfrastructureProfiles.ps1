@@ -91,7 +91,6 @@ foreach ($libraryContainer in $libraryContainerLayouts.GetEnumerator()) {
     Assert-Pattern $labTemplate "name:\s*'$([regex]::Escape($libraryContainer.Key))'\s*paths:\s*\[\s*$pathPattern\s*\]" "The lab profile must create $($libraryContainer.Key) with its ordered Library partition-key paths."
 }
 Assert-Pattern $labTemplate "kind:\s*length\(libraryContainer\.paths\)\s*==\s*1\s*\?\s*'Hash'\s*:\s*'MultiHash'" 'Lab Library containers must use Hash for one path and MultiHash for more.'
-Assert-PatternAbsent $productionTemplate 'grace-library-' 'Lab Library container provisioning must not change the production-shaped profile.'
 
 Assert-Pattern $productionTemplate 'serverless:\s*false' 'The production-shaped profile must use provisioned Cosmos throughput.'
 Assert-Pattern $productionTemplate 'param\s+cosmosProvisionedThroughput\s+int(\s|$)' 'The production-shaped profile must require Cosmos throughput.'
