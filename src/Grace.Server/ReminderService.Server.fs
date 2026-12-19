@@ -43,7 +43,9 @@ module ReminderService =
     /// grain, so no Reminder grain call is outstanding while the session handles it and the session may write that
     /// Reminder without waiting on itself (#1276). It is then deleted only if it is still the one delivered; a delete
     /// that storage does not confirm propagates to the caller, which logs it, and the reminder may still be stored or
-    /// may already be cleared. Every other reminder goes through the Reminder grain's Remind.
+    /// may already be cleared. Every other reminder goes through the Reminder grain's Remind. A DirectoryVersion
+    /// reminder is then deleted only if it is still the one delivered, so a reclaim requested again after Remind
+    /// answered stays stored; any other is deleted.
     let internal deliverDueReminder (reminderId: ReminderId) (correlationId: CorrelationId) =
         task {
             let reminderActorProxy = Reminder.CreateActorProxy reminderId correlationId
@@ -61,9 +63,13 @@ module ReminderService =
                     reminderActorProxy.Remind correlationId
 
             match result with
-            | Ok () when reminderDto.ActorName = ActorName.UploadSession ->
-                // The Reminder grain was free while the session ran, so it may have been replaced under the same id; delete
-                // only what was delivered.
+            | Ok () when
+                reminderDto.ActorName = ActorName.UploadSession
+                || reminderDto.ActorName = ActorName.DirectoryVersion
+                ->
+                // The Reminder grain was free while the session ran, so it may have been replaced under the same id. A
+                // DirectoryVersion reclaim may be requested again between Remind and this delete, after an edge its
+                // delivery saw is gone (#1401). Delete only what was delivered.
                 let! _ = reminderActorProxy.DeleteIfUnchanged reminderDto correlationId
                 ()
             | Ok () -> do! reminderActorProxy.Delete correlationId
