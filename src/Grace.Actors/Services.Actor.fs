@@ -383,6 +383,61 @@ module Services =
         }
         :> Task
 
+    /// Lets a hosted test make Service Bus refuse a Branch delete's LogicalDeleted event, so the Branch's
+    /// physical-deletion reminder is tried against a delete whose event never reached the subscriber (#1405). It applies
+    /// only while GRACE_TESTING is "1", only to the one repository a test names, and only to that repository's first
+    /// `RefusedSends` such sends in this server process; later sends go through.
+    module BranchDeletionSendFault =
+
+        /// Names the test-only setting that picks the repository whose Branch LogicalDeleted sends are refused.
+        [<Literal>]
+        let RepositoryIdVariable = "GRACE_TEST_BRANCH_DELETION_SEND_FAULT_REPOSITORY_ID"
+
+        /// How many sends are refused: enough for one hosted test to refuse a delete it then undoes, a delete it keeps,
+        /// and that delete's first resend.
+        [<Literal>]
+        let RefusedSends = 3
+
+        /// The text logged for each refused send, so a hosted test can confirm the fault fired.
+        [<Literal>]
+        let RefusedMarker = "Branch deletion send fault: refused"
+
+        /// Returns the repository a hosted test named, if any.
+        let private faultRepositoryId =
+            lazy
+                (if Environment.GetEnvironmentVariable(Grace.Shared.Constants.EnvironmentVariables.GraceTesting) = "1" then
+                     match Guid.TryParse(Environment.GetEnvironmentVariable RepositoryIdVariable) with
+                     | true, repositoryId -> Some $"{repositoryId}"
+                     | _ -> None
+                 else
+                     None)
+
+        /// How many sends this process has refused.
+        let private refused = [| 0 |]
+
+        /// Throws what a send that Service Bus never accepted throws after the SDK's retries, for the named repository's
+        /// first `RefusedSends` Branch LogicalDeleted events. Does nothing for every other send.
+        let throwIfRefused (graceEvent: GraceEvent) (metadata: EventMetadata) =
+            match faultRepositoryId.Value, graceEvent with
+            | Some repositoryId, GraceEvent.BranchEvent { Event = BranchEventType.LogicalDeleted _ } ->
+                match metadata.Properties.TryGetValue(nameof RepositoryId) with
+                | true, value when String.Equals(value, repositoryId, StringComparison.OrdinalIgnoreCase) ->
+                    let attempt = Interlocked.Increment(&refused[0])
+
+                    if attempt <= RefusedSends then
+                        log.LogWarning(
+                            "{CurrentInstant}: {Marker} {Attempt} of {RefusedSends}; CorrelationId: {CorrelationId}.",
+                            getCurrentInstantExtended (),
+                            RefusedMarker,
+                            attempt,
+                            RefusedSends,
+                            metadata.CorrelationId
+                        )
+
+                        raise (ServiceBusException("Test fault: Service Bus refused the send.", ServiceBusFailureReason.ServiceCommunicationProblem))
+                | _ -> ()
+            | _ -> ()
+
     /// Publishes a GraceEvent to the configured pub-sub system.
     let publishGraceEvent (graceEvent: GraceEvent) (metadata: EventMetadata) =
         task {
@@ -402,6 +457,7 @@ module Services =
                         for kvp in metadata.Properties do
                             message.ApplicationProperties[ kvp.Key ] <- kvp.Value
 
+                        BranchDeletionSendFault.throwIfRefused graceEvent metadata
                         do! serviceBusSender.Value.SendMessageAsync(message)
 
                         log.LogInformation(

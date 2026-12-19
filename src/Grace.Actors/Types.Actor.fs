@@ -120,3 +120,85 @@ module Types =
             | global.Grace.Types.Repository.RepositoryEventType.Undeleted
             | global.Grace.Types.Repository.RepositoryEventType.PhysicalDeleted -> Some DeletionEnded
             | _ -> None
+
+    /// Plans the Reference cascade of a Branch's delete-related history (#1405). The subscriber carries the plan out when
+    /// Service Bus delivers a Branch LogicalDeleted or Undeleted event, and the Branch's physical-deletion reminder reads
+    /// it to tell whether the References still need the current delete's cascade.
+    module ReferenceCascade =
+
+        /// What the cascade does to one Reference of a deleted or undeleted Branch.
+        type Step =
+            /// Logically deletes the Reference with the given Branch LogicalDeleted event's CorrelationId and retention.
+            | DeleteWith of global.Grace.Types.Branch.BranchEvent
+            /// Undeletes the Reference with the given Branch Undeleted event's CorrelationId.
+            | RestoreWith of CorrelationId
+            /// Undeletes a Reference an undone delete deleted, with the undelete that undid it, then deletes it with the
+            /// current delete. Storing that undelete first makes the Reference refuse a stale restore that carries it.
+            | RedeleteWith of CorrelationId * global.Grace.Types.Branch.BranchEvent
+
+        /// Reads a Branch's LogicalDeleted and Undeleted events, in order, and returns each undone delete's CorrelationId
+        /// mapped to the undelete that undid it, and the deletes after the last undelete, which are current.
+        let deletionHistory (branchEvents: seq<global.Grace.Types.Branch.BranchEvent>) =
+            let undoneBy = Collections.Generic.Dictionary<CorrelationId, CorrelationId>()
+            let currentDeletes = Collections.Generic.List<global.Grace.Types.Branch.BranchEvent>()
+
+            for stored in branchEvents do
+                match stored.Event with
+                | global.Grace.Types.Branch.BranchEventType.LogicalDeleted _ -> currentDeletes.Add stored
+                | global.Grace.Types.Branch.BranchEventType.Undeleted ->
+                    for undone in currentDeletes do
+                        undoneBy[undone.Metadata.CorrelationId] <- stored.Metadata.CorrelationId
+
+                    currentDeletes.Clear()
+                | _ -> ()
+
+            undoneBy, List.ofSeq currentDeletes
+
+        /// Plans one step for each Reference of the Branch that isn't in line with `deletion`, the delete the References
+        /// follow, or with the Branch being live when `deletion` is None.
+        ///
+        /// - With a delete, every live Reference it hasn't already deleted is deleted, and every Reference an undone
+        ///   delete deleted is deleted again after storing the undelete that undid it.
+        /// - Without one, every Reference whose latest delete is an undone delete is restored with the undelete that
+        ///   undid it. A Reference deleted on its own keeps its own delete.
+        let plan
+            (deletion: global.Grace.Types.Branch.BranchEvent option)
+            (undoneBy: Collections.Generic.Dictionary<CorrelationId, CorrelationId>)
+            (histories: global.Grace.Types.Reference.ReferenceEvent array array)
+            =
+            histories
+            |> Array.choose (fun referenceEvents ->
+                let referenceDto =
+                    referenceEvents
+                    |> Array.fold
+                        (fun current referenceEvent ->
+                            current
+                            |> global.Grace.Types.Reference.ReferenceDto.UpdateDto referenceEvent)
+                        global.Grace.Types.Reference.ReferenceDto.Default
+
+                let deletedBy =
+                    match referenceEvents
+                          |> Seq.choose PhysicalDeletionGuard.referenceDeletionEvent
+                          |> Seq.tryLast
+                        with
+                    | Some (LogicalDeletion deletedBy) -> Some deletedBy
+                    | _ -> None
+
+                /// Reports whether the Reference already stored an event with the CorrelationId.
+                let stored (eventCorrelationId: CorrelationId) =
+                    referenceEvents
+                    |> Array.exists (fun referenceEvent -> referenceEvent.Metadata.CorrelationId = eventCorrelationId)
+
+                let step =
+                    match deletion, deletedBy with
+                    | Some deletion, None when not (stored deletion.Metadata.CorrelationId) -> Some(DeleteWith deletion)
+                    | Some deletion, Some deletedBy when
+                        undoneBy.ContainsKey deletedBy
+                        && not (stored deletion.Metadata.CorrelationId)
+                        ->
+                        Some(RedeleteWith(undoneBy[deletedBy], deletion))
+                    | None, Some deletedBy when undoneBy.ContainsKey deletedBy -> Some(RestoreWith undoneBy[deletedBy])
+                    | _ -> None
+
+                step
+                |> Option.map (fun step -> referenceDto.ReferenceId, step))
