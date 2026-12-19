@@ -27,6 +27,7 @@ open Grace.Shared.Validation.Library
 open Grace.Shared.Validation.Utilities
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
+open Microsoft.Extensions.Logging
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
@@ -67,155 +68,429 @@ module DirectoryVersion =
         | 1 -> UniqueMatch boundedMatches[0]
         | _ -> AmbiguousMatches boundedMatches
 
-    /// Finds the Reference a BranchActor.Get rebuild would take as the Branch's Rebase target: the BasedOn link of the
-    /// newest live Rebase among the Branch's References, newest by creation time and then ReferenceId, as the
-    /// latest-by-type read orders them. The rebuild reads Rebase References only while AutoRebase is enabled.
-    let internal selectedRebaseTargetId (branchDto: BranchDto) (branchReferences: ReferenceDto seq) =
-        if not branchDto.AutoRebaseEnabled then
-            None
-        else
-            branchReferences
-            |> Seq.filter (fun referenceDto ->
-                referenceDto.ReferenceType = ReferenceType.Rebase
-                && referenceDto.DeletedAt.IsNone)
-            |> Seq.sortByDescending (fun referenceDto -> referenceDto.CreatedAt, referenceDto.ReferenceId)
-            |> Seq.tryHead
-            |> Option.bind (fun rebase ->
-                rebase.Links
-                |> Seq.tryPick (fun link ->
-                    match link with
-                    | ReferenceLinkType.BasedOn referenceId -> Some referenceId
-                    | _ -> None))
+    /// How many DirectoryVersions one parent or Reference query names.
+    let internal reachabilityBatchSize = 32
 
-    /// Keeps the rejections the folded Branch events can't decide alone. A BranchActor.Get rebuild raises when the base
-    /// it takes isn't a real Reference and no Promotion replaces it as BasedOn. That base is the selected Rebase target
-    /// when there is one; otherwise it is the durable base folded from the Branch's events, which `branchDto` holds
-    /// exactly, such as the empty BasedOn Repository initialization records before its first Promotion. Every other
-    /// projection input is either a creation fact the fold already holds or can't make Get raise. So only the selected
-    /// target is read, and only when the base isn't real does the Branch go to the stock read, which then decides
-    /// exactly as it always has: it raises, or returns a Branch whose creation facts equal the fold's.
-    let internal requireStockProjectionWhenBaseMissing
-        (readReference: ReferenceId -> Task<ReferenceDto>)
-        (readBranchProjection: BranchId -> Task<unit>)
-        (branchDto: BranchDto)
-        (branchReferences: ReferenceDto seq)
-        =
-        task {
-            match selectedRebaseTargetId branchDto branchReferences with
-            | None ->
-                if not (BranchDto.IsRealPublicReference branchDto.BasedOn) then
-                    do! readBranchProjection branchDto.BranchId
-            | Some targetId ->
-                let! target = readReference targetId
+    /// The most Branch-scope candidates a Reference query names in its Branch filter. Above this the query reads every
+    /// Reference on the batch and the server keeps the candidates' rows. On Azure, a filter over up to 64 candidates cost
+    /// a fraction of the unfiltered query; near 256 it cost about the same, and at 4,096 more.
+    let internal maxFilteredBranchScopeCandidates = 64
 
-                if not (BranchDto.IsRealPublicReference target) then
-                    do! readBranchProjection branchDto.BranchId
+    /// The reads one request's DirectoryVersion visibility decisions use. Production binds them to Cosmos DB, the
+    /// actors and BranchAudience; tests bind them to fakes.
+    type ReachabilityReads =
+        {
+            /// The caller's Grace user id, when the request has one.
+            CallerUserId: UserId option
+            /// Lists the DirectoryVersions that name any of the given ones as a child.
+            ReadParents: DirectoryVersionId array -> Task<DirectoryVersionId array>
+            /// Reads the References rooted at the given DirectoryVersions with a filter, a page at a time, until the visitor
+            /// returns true, and reports whether it did.
+            ScanReferences: DirectoryVersionId array -> ReferenceRootFilter -> (ReferenceDto array -> Task<bool>) -> Task<bool>
+            /// Reports whether the caller has RepositoryAdmin over the Repository, checked once per request.
+            HasRepositoryAdministration: unit -> Task<bool>
+            /// Lists the Branches whose Branch-scope assignments may name the caller, read once per request.
+            BranchScopeCandidates: unit -> Task<Set<BranchId>>
+            /// Decides from the authoritative Branch, Reference and AccessControl state whether a Reference a query returned
+            /// is a live path the caller can observe.
+            ConfirmPath: ReferenceDto -> Task<bool>
         }
 
-    /// Gets references in the repository that the caller can observe at response time. The scan reads only the
-    /// Branch creation facts the visibility check uses, so it folds persisted Branch events instead of asking for the
-    /// latest-Reference projection; References come from getReferences and permissions from this request. The projection
-    /// rejections the fold can't decide alone, a missing base, are kept by requireStockProjectionWhenBaseMissing.
-    let private getObservableReferences
+    /// Decides whether the caller can observe DirectoryVersions in one Repository, for one request. A DirectoryVersion is
+    /// observable when a live Reference on a live Branch, both observable to the caller, has it as its root or as a
+    /// DirectoryVersion below that root. The walk goes up from the DirectoryVersion through the exact parent edges that
+    /// recursive reads follow down, a level at a time, and asks for the References rooted at what it reaches. It stops at
+    /// the first confirmed path and reads everything before it answers that none exists. Query rows only propose
+    /// candidates; the answer always comes from ConfirmPath. Its cost grows with the DirectoryVersion's ancestry and with
+    /// the References on it, not with the rest of the Repository.
+    type DirectoryVersionReachability(reads: ReachabilityReads) =
+        /// DirectoryVersions this request has shown observable. Anything below one of them is observable too.
+        let observable = HashSet<DirectoryVersionId>()
+        /// References this request has already decided, so a later query that returns them again costs no reads.
+        let decided = HashSet<ReferenceId>()
+
+        /// Confirms rows in order and returns the root of the first confirmed path. `isCandidate` skips rows that can't be
+        /// a path without deciding them.
+        let confirmFirst (isCandidate: ReferenceDto -> bool) (rows: ReferenceDto array) =
+            task {
+                let mutable found = None
+                let mutable index = 0
+
+                while found.IsNone && index < rows.Length do
+                    let row = rows[index]
+
+                    if row.DeletedAt.IsNone
+                       && isCandidate row
+                       && decided.Add row.ReferenceId then
+                        let! confirmed = reads.ConfirmPath row
+
+                        if confirmed then found <- Some row.DirectoryId
+
+                    index <- index + 1
+
+                return found
+            }
+
+        /// Reads one filtered query on the batch and returns the root of the first confirmed path.
+        let scanFor (batch: DirectoryVersionId array) filter isCandidate =
+            task {
+                let mutable found = None
+
+                let! _ =
+                    reads.ScanReferences batch filter (fun rows ->
+                        task {
+                            let! witness = confirmFirst isCandidate rows
+                            found <- witness
+                            return witness.IsSome
+                        })
+
+                return found
+            }
+
+        /// Finds a confirmed path rooted at one of the batch's DirectoryVersions among the References the caller might
+        /// observe without RepositoryAdmin or a Branch-scope role. It reads neither.
+        let findGrantFreePathRoot (batch: DirectoryVersionId array) = scanFor batch (ObservableWithoutBranchAuthority reads.CallerUserId) (fun _ -> true)
+
+        /// Finds a confirmed path rooted at one of the batch's DirectoryVersions that needs authority: with RepositoryAdmin
+        /// it reads every Reference on the batch; otherwise it reads the Branch-scope candidates and the References on them.
+        let findAuthorizedPathRoot (batch: DirectoryVersionId array) =
+            task {
+                match! reads.HasRepositoryAdministration() with
+                | true -> return! scanFor batch AllReferences (fun _ -> true)
+                | false ->
+                    let! candidates = reads.BranchScopeCandidates()
+
+                    if candidates.IsEmpty then
+                        return None
+                    elif candidates.Count
+                         <= maxFilteredBranchScopeCandidates then
+                        return! scanFor batch (OnBranches(Set.toArray candidates)) (fun _ -> true)
+                    else
+                        return! scanFor batch AllReferences (fun row -> candidates.Contains row.BranchId)
+            }
+
+        /// Returns the root of the first path `find` confirms over the DirectoryVersions, a batch at a time.
+        let firstPathRoot (find: DirectoryVersionId array -> Task<DirectoryVersionId option>) (directoryVersionIds: DirectoryVersionId array) =
+            task {
+                let batches =
+                    directoryVersionIds
+                    |> Array.chunkBySize reachabilityBatchSize
+
+                let mutable found = None
+                let mutable index = 0
+
+                while found.IsNone && index < batches.Length do
+                    let! batchRoot = find batches[index]
+                    found <- batchRoot
+                    index <- index + 1
+
+                return found
+            }
+
+        /// Counts the DirectoryVersions the walks visited.
+        member val Visited = 0 with get, set
+
+        /// Checks whether the caller can observe one DirectoryVersion. The first pass climbs the whole ancestry looking only
+        /// for paths that need no authority, so content reachable from public or the caller's own work never checks
+        /// RepositoryAdmin or reads Branch-scope candidates. Only when it finds none does the second pass look for paths that
+        /// need authority, over every DirectoryVersion the first pass reached.
+        member this.CanObserveAsync(directoryVersionId: DirectoryVersionId) =
+            task {
+                if observable.Contains directoryVersionId then
+                    return true
+                else
+                    let visited = HashSet<DirectoryVersionId>([ directoryVersionId ])
+                    let walked = List<DirectoryVersionId>()
+                    let mutable frontier = [| directoryVersionId |]
+                    let mutable pathRoot = None
+
+                    while pathRoot.IsNone && frontier.Length > 0 do
+                        this.Visited <- this.Visited + frontier.Length
+                        walked.AddRange frontier
+
+                        match frontier |> Array.tryFind observable.Contains with
+                        | Some known -> pathRoot <- Some known
+                        | None ->
+                            let! found = firstPathRoot findGrantFreePathRoot frontier
+                            pathRoot <- found
+
+                            if pathRoot.IsNone then
+                                let parents = List<DirectoryVersionId>()
+
+                                for batch in
+                                    frontier
+                                    |> Array.chunkBySize reachabilityBatchSize do
+                                    let! batchParents = reads.ReadParents batch
+
+                                    for parentId in batchParents do
+                                        if visited.Add parentId then parents.Add parentId
+
+                                frontier <- parents.ToArray()
+
+                    if pathRoot.IsNone then
+                        let! found = firstPathRoot findAuthorizedPathRoot (walked.ToArray())
+                        pathRoot <- found
+
+                    match pathRoot with
+                    | Some root ->
+                        observable.Add root |> ignore
+                        observable.Add directoryVersionId |> ignore
+                        return true
+                    | None -> return false
+            }
+
+        /// Checks whether the caller can observe every one of the DirectoryVersions, stopping at the first it can't.
+        member this.CanObserveAllAsync(directoryVersionIds: DirectoryVersionId seq) =
+            task {
+                let pending = Queue<DirectoryVersionId>(Seq.distinct directoryVersionIds)
+                let mutable allObservable = true
+
+                while allObservable && pending.Count > 0 do
+                    let! canObserve = this.CanObserveAsync(pending.Dequeue())
+                    allObservable <- canObserve
+
+                return allObservable
+            }
+
+        /// Resolves a hash prefix against the DirectoryVersions the caller can observe: `scan` reads every DirectoryVersion
+        /// that carries the prefix, and each is checked until two distinct observable ones settle the answer as ambiguous.
+        member this.ResolveHashPrefixAsync
+            (scan: (DirectoryVersion array -> Task<bool>) -> Task<unit>)
+            (hashPrefix: string)
+            (getHash: DirectoryVersion -> string)
+            =
+            task {
+                let checkedIds = HashSet<DirectoryVersionId>()
+                let observableMatches = List<DirectoryVersion>()
+
+                do!
+                    scan (fun page ->
+                        task {
+                            let mutable index = 0
+
+                            while observableMatches.Count < 2 && index < page.Length do
+                                let candidate = page[index]
+
+                                if hashMatchesPrefix hashPrefix (getHash candidate)
+                                   && checkedIds.Add candidate.DirectoryVersionId then
+                                    let! canObserve = this.CanObserveAsync(candidate.DirectoryVersionId)
+
+                                    if canObserve then observableMatches.Add candidate
+
+                                index <- index + 1
+
+                            return observableMatches.Count >= 2
+                        })
+
+                return resolveVisibleHashPrefix hashPrefix getHash observableMatches
+            }
+
+    /// The actor reads that confirm a candidate path. Production reads the Branch and Reference actors; tests supply them.
+    type internal PathConfirmationReads =
+        {
+            /// Reads a Branch's persisted events.
+            ReadBranchEvents: BranchId -> Task<IReadOnlyList<BranchEvent>>
+            /// Reads the stock Branch projection, BranchActor.Get, which raises when it can't return the Branch, such as
+            /// when its base is missing and nothing replaces it.
+            ReadBranchProjection: BranchId -> Task<BranchDto>
+            /// Reads a Reference's current state.
+            ReadReference: ReferenceId -> Task<ReferenceDto>
+        }
+
+    /// Decides from authoritative state whether a Reference a query returned is a live path the caller can observe, for
+    /// one request. Cheapest checks run first, and each Branch is read at most once per request:
+    ///
+    /// 1. The Branch, folded from its persisted events, is live and in this Repository.
+    /// 2. The caller can observe the Branch and the row under the Branch-scope rule.
+    /// 3. The Reference actor still holds the Reference, live, on the same Branch and root, and the caller can observe it.
+    /// 4. The stock Branch projection accepts the Branch, as every Branch read does. It raises when the Branch's base is
+    ///    missing and nothing replaces it; that raise fails the request, as it does on the epic's whole-Repository scan.
+    ///
+    /// The projection is read only when it is all that stands between the path and a grant.
+    type internal PathConfirmation
+        (
+            context: HttpContext,
+            ownerId: OwnerId,
+            organizationId: OrganizationId,
+            repositoryId: RepositoryId,
+            reads: PathConfirmationReads,
+            work: DirectoryVersionReachabilityWork
+        ) =
+        let folded = Dictionary<BranchId, BranchDto option>()
+        let accepted = Dictionary<BranchId, bool>()
+
+        /// Reports whether a Branch is live and belongs to this Repository.
+        let isLiveHere (branchId: BranchId) (branchDto: BranchDto) =
+            branchDto.BranchId = branchId
+            && branchDto.DeletedAt.IsNone
+            && branchDto.OwnerId = ownerId
+            && branchDto.OrganizationId = organizationId
+            && branchDto.RepositoryId = repositoryId
+            && not (String.IsNullOrEmpty branchDto.BranchName)
+
+        /// Returns the Branch folded from its persisted events when it is live here.
+        let liveBranch (branchId: BranchId) =
+            task {
+                match folded.TryGetValue branchId with
+                | true, branch -> return branch
+                | false, _ ->
+                    work.BranchReads <- work.BranchReads + 1
+                    let! branchEvents = reads.ReadBranchEvents branchId
+                    let branchDto = foldPersistedBranchEvents branchEvents
+                    let branch = if isLiveHere branchId branchDto then Some branchDto else None
+                    folded[branchId] <- branch
+                    return branch
+            }
+
+        /// Reports whether the stock Branch projection still returns the Branch, live here. A raise propagates.
+        let projectionAccepts (branchId: BranchId) =
+            task {
+                match accepted.TryGetValue branchId with
+                | true, answer -> return answer
+                | false, _ ->
+                    work.BranchProjectionReads <- work.BranchProjectionReads + 1
+                    let! projected = reads.ReadBranchProjection branchId
+                    let answer = isLiveHere branchId projected
+                    accepted[branchId] <- answer
+                    return answer
+            }
+
+        /// Decides whether `row` is a live path the caller can observe.
+        member _.ConfirmAsync(row: ReferenceDto) =
+            task {
+                match! liveBranch row.BranchId with
+                | None -> return false
+                | Some branchDto ->
+                    match! BranchAudience.canObserveReferenceInBranch context branchDto row with
+                    | false -> return false
+                    | true ->
+                        work.ReferenceReads <- work.ReferenceReads + 1
+                        let! current = reads.ReadReference row.ReferenceId
+
+                        if current.ReferenceId <> row.ReferenceId
+                           || current.DeletedAt.IsSome
+                           || current.BranchId <> row.BranchId
+                           || current.DirectoryId <> row.DirectoryId then
+                            return false
+                        else
+                            match! BranchAudience.canObserveReferenceInBranch context branchDto current with
+                            | false -> return false
+                            | true -> return! projectionAccepts row.BranchId
+            }
+
+    /// One request's reachability decisions for one Repository, with the work they did.
+    type private RequestReachability = { Reachability: DirectoryVersionReachability; Work: DirectoryVersionReachabilityWork }
+
+    /// Returns the request's reachability decisions for the Repository, creating them on first use, so every check in one
+    /// request shares what it has already read and shown.
+    let private getRequestReachability
         (context: HttpContext)
         (ownerId: OwnerId)
         (organizationId: OrganizationId)
         (repositoryId: RepositoryId)
         (correlationId: CorrelationId)
         =
-        task {
-            let! branches = getBranchesFromPersistedEvents ownerId organizationId repositoryId Int32.MaxValue false correlationId
-            let visibleReferences = List<ReferenceDto>()
-            // Branches rebased onto the same Reference share one authoritative read of it per request.
-            let rebaseTargets = Dictionary<ReferenceId, ReferenceDto>()
+        let key = $"Grace.Server.DirectoryVersion.Reachability:{repositoryId}"
 
-            let readRebaseTarget (referenceId: ReferenceId) =
-                task {
-                    match rebaseTargets.TryGetValue referenceId with
-                    | true, referenceDto -> return referenceDto
-                    | false, _ ->
-                        let referenceActorProxy = Reference.CreateActorProxy referenceId repositoryId correlationId
-                        let! referenceDto = referenceActorProxy.Get correlationId
-                        rebaseTargets[referenceId] <- referenceDto
-                        return referenceDto
+        match context.Items.TryGetValue key with
+        | true, (:? RequestReachability as existing) -> existing
+        | _ ->
+            let work = DirectoryVersionReachabilityWork()
+            let cancellationToken = context.RequestAborted
+
+            let confirmation =
+                PathConfirmation(
+                    context,
+                    ownerId,
+                    organizationId,
+                    repositoryId,
+                    {
+                        ReadBranchEvents =
+                            fun branchId ->
+                                let branchActorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
+                                branchActorProxy.GetEvents correlationId
+                        ReadBranchProjection =
+                            fun branchId ->
+                                let branchActorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
+                                branchActorProxy.Get correlationId
+                        ReadReference =
+                            fun referenceId ->
+                                let referenceActorProxy = Reference.CreateActorProxy referenceId repositoryId correlationId
+                                referenceActorProxy.Get correlationId
+                    },
+                    work
+                )
+
+            let reads =
+                {
+                    CallerUserId =
+                        PrincipalMapper.tryGetUserId context.User
+                        |> Option.map UserId
+                    ReadParents = fun childIds -> readParentDirectoryVersionIds repositoryId childIds work correlationId cancellationToken
+                    ScanReferences =
+                        fun directoryIds filter visit ->
+                            scanReferencesOnDirectoryVersions repositoryId directoryIds filter visit work correlationId cancellationToken
+                    HasRepositoryAdministration =
+                        fun () ->
+                            task {
+                                let! caller = BranchAudience.getRepositoryCallerAudience context ownerId organizationId repositoryId
+                                return caller.HasRepositoryAdministration
+                            }
+                    BranchScopeCandidates =
+                        fun () ->
+                            task {
+                                try
+                                    return! BranchAudience.readBranchScopeCandidates context repositoryId
+                                with
+                                | ex ->
+                                    return
+                                        AuthorizationMiddleware.failVisibilityCheck
+                                            context
+                                            Operation.BranchRead
+                                            (Resource.Repository(ownerId, organizationId, repositoryId))
+                                            ex
+                            }
+                    ConfirmPath = confirmation.ConfirmAsync
                 }
 
-            let readBranchProjection (branchId: BranchId) =
-                task {
-                    let branchActorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
-                    let! _ = branchActorProxy.Get correlationId
-                    return ()
-                }
+            let created = { Reachability = DirectoryVersionReachability(reads); Work = work }
+            context.Items[ key ] <- box created
+            created
 
-            for branchDto in branches do
-                let! branchReferences = getReferences repositoryId branchDto.BranchId Int32.MaxValue correlationId
-                do! requireStockProjectionWhenBaseMissing readRebaseTarget readBranchProjection branchDto branchReferences
-                let! observableReferences = BranchAudience.observableLiveReferencesInBranch context branchDto branchReferences
-                visibleReferences.AddRange(observableReferences)
-
-            return visibleReferences :> seq<ReferenceDto>
-        }
-
-    /// Collects the directory versions reachable from the given reference roots. References often share a root
-    /// directory version, so each distinct root is loaded once, in first-seen order; the result is the same set the
-    /// per-reference loads would give.
-    let internal collectReachableDirectoryVersions
-        (loadRecursiveDirectoryVersions: DirectoryVersionId -> Task<DirectoryVersionDto seq>)
-        (references: ReferenceDto seq)
-        =
-        task {
-            let directoryVersions = Dictionary<DirectoryVersionId, DirectoryVersion>()
-
-            for rootDirectoryId in
-                references
-                |> Seq.map (fun referenceDto -> referenceDto.DirectoryId)
-                |> Seq.distinct do
-                let! recursiveDirectories = loadRecursiveDirectoryVersions rootDirectoryId
-
-                for directoryVersionDto in recursiveDirectories do
-                    let directoryVersion = directoryVersionDto.DirectoryVersion
-                    directoryVersions[directoryVersion.DirectoryVersionId] <- directoryVersion
-
-            return directoryVersions.Values :> seq<DirectoryVersion>
-        }
-
-    /// Loads the unique directory versions reachable from the caller-observable reference roots.
-    let private getObservableDirectoryVersions
+    /// Records the work one visibility check did, so measurements and operators can see what each read cost.
+    let private logReachabilityWork
         (context: HttpContext)
-        (ownerId: OwnerId)
-        (organizationId: OrganizationId)
         (repositoryId: RepositoryId)
-        (correlationId: CorrelationId)
+        (check: string)
+        (outcome: string)
+        (requestReachability: RequestReachability)
         =
-        task {
-            let! references = getObservableReferences context ownerId organizationId repositoryId correlationId
+        let work = requestReachability.Work
+        let log = ApplicationContext.loggerFactory.CreateLogger("DirectoryVersion.Server")
 
-            let loadRecursiveDirectoryVersions rootDirectoryId =
-                task {
-                    let directoryVersionActorProxy = DirectoryVersion.CreateActorProxy rootDirectoryId repositoryId correlationId
-                    let! recursiveDirectories = directoryVersionActorProxy.GetRecursiveDirectoryVersions false correlationId
-                    return recursiveDirectories :> seq<DirectoryVersionDto>
-                }
-
-            return! collectReachableDirectoryVersions loadRecursiveDirectoryVersions references
-        }
-
-    /// Checks whether a directory version id is reachable from at least one caller-observable reference root.
-    let private canObserveDirectoryVersion
-        (context: HttpContext)
-        (ownerId: OwnerId)
-        (organizationId: OrganizationId)
-        (repositoryId: RepositoryId)
-        (directoryVersionId: DirectoryVersionId)
-        (correlationId: CorrelationId)
-        =
-        task {
-            let! directoryVersions = getObservableDirectoryVersions context ownerId organizationId repositoryId correlationId
-
-            return
-                directoryVersions
-                |> Seq.exists (fun directoryVersion -> directoryVersion.DirectoryVersionId = directoryVersionId)
-        }
+        log.LogInformation(
+            "DirectoryVersion visibility check. CorrelationId: {CorrelationId}; RepositoryId: {RepositoryId}; Check: {Check}; Outcome: {Outcome}; DirectoryVersionsVisited: {Visited}; ParentQueries: {ParentQueries}; ParentPages: {ParentPages}; ParentRows: {ParentRows}; ReferenceQueries: {ReferenceQueries}; ReferencePages: {ReferencePages}; ReferenceRows: {ReferenceRows}; HashQueries: {HashQueries}; HashPages: {HashPages}; HashRows: {HashRows}; BranchReads: {BranchReads}; BranchProjectionReads: {BranchProjectionReads}; ReferenceReads: {ReferenceReads}; RepositoryAdminChecked: {AdminChecked}; BranchScopeCandidatesRead: {CandidatesRead}; RequestCharge: {RequestCharge}",
+            getCorrelationId context,
+            repositoryId,
+            check,
+            outcome,
+            requestReachability.Reachability.Visited,
+            work.ParentQueries,
+            work.ParentPages,
+            work.ParentRows,
+            work.ReferenceQueries,
+            work.ReferencePages,
+            work.ReferenceRows,
+            work.HashQueries,
+            work.HashPages,
+            work.HashRows,
+            work.BranchReads,
+            work.BranchProjectionReads,
+            work.ReferenceReads,
+            context.Items.ContainsKey $"Grace.Server.BranchAudience.Caller:{repositoryId}",
+            context.Items.ContainsKey $"Grace.Server.BranchAudience.Candidates:{repositoryId}",
+            work.RequestCharge
+        )
 
     /// Implements directory-version reachability as an absent-candidate validation result.
     let private directoryIdIsObservable
@@ -230,7 +505,9 @@ module DirectoryVersion =
             task {
                 match Guid.TryParse repositoryIdText, Guid.TryParse directoryVersionIdText with
                 | (true, repositoryId), (true, directoryVersionId) ->
-                    let! isObservable = canObserveDirectoryVersion context ownerId organizationId repositoryId directoryVersionId correlationId
+                    let requestReachability = getRequestReachability context ownerId organizationId repositoryId correlationId
+                    let! isObservable = requestReachability.Reachability.CanObserveAsync directoryVersionId
+                    logReachabilityWork context repositoryId "id" (if isObservable then "observable" else "missing") requestReachability
 
                     return if isObservable then Ok() else Error DirectoryVersionError.DirectoryDoesNotExist
                 | _, (false, _) -> return Error DirectoryVersionError.InvalidDirectoryVersionId
@@ -252,16 +529,9 @@ module DirectoryVersion =
                 match Guid.TryParse repositoryIdText with
                 | false, _ -> return Error DirectoryVersionError.InvalidRepositoryId
                 | true, repositoryId ->
-                    let! directoryVersions = getObservableDirectoryVersions context ownerId organizationId repositoryId correlationId
-
-                    let observableDirectoryIds =
-                        directoryVersions
-                        |> Seq.map (fun directoryVersion -> directoryVersion.DirectoryVersionId)
-                        |> Set.ofSeq
-
-                    let allObservable =
-                        directoryVersionIds
-                        |> Seq.forall observableDirectoryIds.Contains
+                    let requestReachability = getRequestReachability context ownerId organizationId repositoryId correlationId
+                    let! allObservable = requestReachability.Reachability.CanObserveAllAsync directoryVersionIds
+                    logReachabilityWork context repositoryId "ids" (if allObservable then "observable" else "missing") requestReachability
 
                     return
                         if allObservable then
@@ -271,7 +541,38 @@ module DirectoryVersion =
             }
         )
 
-    /// Resolves a SHA-256 prefix only against directory versions reachable from caller-observable reference roots.
+    /// Resolves a hash prefix only against DirectoryVersions the caller can observe. Every DirectoryVersion carrying the
+    /// prefix is a candidate; hidden ones neither answer nor make the prefix ambiguous.
+    let private resolveObservableDirectoryVersionByHashPrefix
+        (context: HttpContext)
+        ownerId
+        organizationId
+        repositoryId
+        (hashFieldName: string)
+        (hashPrefix: string)
+        (getHash: DirectoryVersion -> string)
+        correlationId
+        =
+        task {
+            let requestReachability = getRequestReachability context ownerId organizationId repositoryId correlationId
+            let trimmedPrefix = hashPrefix.Trim()
+
+            let scan visit =
+                scanDirectoryVersionsByHashPrefix repositoryId hashFieldName trimmedPrefix visit requestReachability.Work correlationId context.RequestAborted
+
+            let! resolution = requestReachability.Reachability.ResolveHashPrefixAsync scan trimmedPrefix getHash
+
+            let outcome =
+                match resolution with
+                | NoMatches -> "missing"
+                | UniqueMatch _ -> "observable"
+                | AmbiguousMatches _ -> "ambiguous"
+
+            logReachabilityWork context repositoryId hashFieldName outcome requestReachability
+            return resolution
+        }
+
+    /// Resolves a SHA-256 prefix only against directory versions the caller can observe.
     let private resolveObservableDirectoryVersionBySha256Hash
         (context: HttpContext)
         ownerId
@@ -280,15 +581,17 @@ module DirectoryVersion =
         (sha256Hash: Sha256Hash)
         correlationId
         =
-        task {
-            let! directoryVersions = getObservableDirectoryVersions context ownerId organizationId repositoryId correlationId
+        resolveObservableDirectoryVersionByHashPrefix
+            context
+            ownerId
+            organizationId
+            repositoryId
+            (nameof DirectoryVersion.Default.Sha256Hash)
+            $"{sha256Hash}"
+            (fun directoryVersion -> $"{directoryVersion.Sha256Hash}")
+            correlationId
 
-            return
-                directoryVersions
-                |> resolveVisibleHashPrefix $"{sha256Hash}" (fun directoryVersion -> $"{directoryVersion.Sha256Hash}")
-        }
-
-    /// Resolves a BLAKE3 prefix only against directory versions reachable from caller-observable reference roots.
+    /// Resolves a BLAKE3 prefix only against directory versions the caller can observe.
     let private resolveObservableDirectoryVersionByBlake3Hash
         (context: HttpContext)
         ownerId
@@ -297,13 +600,15 @@ module DirectoryVersion =
         (blake3Hash: Blake3Hash)
         correlationId
         =
-        task {
-            let! directoryVersions = getObservableDirectoryVersions context ownerId organizationId repositoryId correlationId
-
-            return
-                directoryVersions
-                |> resolveVisibleHashPrefix $"{blake3Hash}" (fun directoryVersion -> $"{directoryVersion.Blake3Hash}")
-        }
+        resolveObservableDirectoryVersionByHashPrefix
+            context
+            ownerId
+            organizationId
+            repositoryId
+            (nameof DirectoryVersion.Default.Blake3Hash)
+            $"{blake3Hash}"
+            (fun directoryVersion -> $"{directoryVersion.Blake3Hash}")
+            correlationId
 
     /// Quotes caller text as a JSON string, escaping only quotes, backslashes, and control characters.
     let private relaxedJsonStringOptions = JsonSerializerOptions(Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping)
