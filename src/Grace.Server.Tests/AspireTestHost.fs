@@ -115,6 +115,31 @@ module AspireTestHost =
     /// instead of reusing a host that may be down.
     let mutable private sharedServerUnready: string option = None
 
+    /// Returns why the shared Grace.Server is unusable after a failed restart, if it is.
+    let internal currentSharedServerUnready () = sharedServerUnready
+
+    /// The failure later fixtures, tests and requests report once the shared Grace.Server is unusable.
+    let private unusableSharedServerMessage (reason: string) = $"The shared Grace.Server is not usable. {reason}"
+
+    /// Refuses every request once a restart has left the shared Grace.Server unready, so a client created earlier, such
+    /// as the namespace setup's cached Client, never sends to a host that may be down.
+    type SharedServerUnreadyGuard(isUnready: unit -> string option, inner: HttpMessageHandler) =
+        inherit DelegatingHandler(inner)
+
+        /// Fails the request with the recorded cause, or sends it when the shared host is usable.
+        override this.SendAsync(request, cancellationToken) =
+            match isUnready () with
+            | Some reason -> Task.FromException<HttpResponseMessage>(InvalidOperationException(unusableSharedServerMessage reason))
+            | None -> ``base``.SendAsync(request, cancellationToken)
+
+    /// Returns why a test must not run: only tests in the hosted namespace are refused, and only while the shared
+    /// Grace.Server is unusable.
+    let hostedTestRefusal (testFullName: string) (unready: string option) =
+        if testFullName.StartsWith("Grace.Server.Tests.", StringComparison.Ordinal) then
+            unready |> Option.map unusableSharedServerMessage
+        else
+            None
+
     /// The contributor-owned work setting Grace.Server reads at its next start. Hosted runs turn it on, so Visibility tests
     /// can create contributor-owned work; a gate-closed test restarts the server with it off (Issue #1248).
     let mutable private contributorOwnedWorkEnabledAtStart = true
@@ -1613,11 +1638,18 @@ module AspireTestHost =
                     | _ -> return app.GetEndpoint(graceServerResourceName, getEndpointName app graceServerResourceName)
                 }
 
+            // The factory's pooled handler, behind a guard that stops every request once a restart leaves the shared host unready.
             let client =
-                app
-                    .Services
-                    .GetRequiredService<IHttpClientFactory>()
-                    .CreateClient()
+                new HttpClient(
+                    new SharedServerUnreadyGuard(
+                        (fun () -> sharedServerUnready),
+                        app
+                            .Services
+                            .GetRequiredService<IHttpMessageHandlerFactory>()
+                            .CreateHandler()
+                    ),
+                    disposeHandler = false
+                )
 
             client.BaseAddress <- endpointUri
             client.Timeout <- getTimeout (TimeSpan.FromSeconds(100.0)) (TimeSpan.FromMinutes(5.0))
@@ -1727,7 +1759,7 @@ module AspireTestHost =
 
             try
                 match sharedState with
-                | Some _ when sharedServerUnready.IsSome -> return invalidOp $"The shared Grace.Server is not usable. {sharedServerUnready.Value}"
+                | Some _ when sharedServerUnready.IsSome -> return invalidOp (unusableSharedServerMessage sharedServerUnready.Value)
                 | Some state ->
                     ensureBootstrapCompatible bootstrapUserId
                     return state
@@ -2685,3 +2717,27 @@ module AspireTestHost =
 
     /// Waits up to 30 seconds until manifest contribution accounting records one canonical exact relationship.
     let waitForExactRelationshipAsync (state: TestHostState) relationship = waitForExactRelationshipWithinAsync state (TimeSpan.FromSeconds 30.0) relationship
+
+/// Refuses each hosted test before it runs once a restart has left the shared Grace.Server unready, covering tests that
+/// build their own clients or call the SDK instead of using the shared Client.
+[<AttributeUsage(AttributeTargets.Assembly)>]
+type SharedServerUnreadyTestAction() =
+    inherit Attribute()
+
+    interface ITestAction with
+        /// Runs around each test, after its fixture's setup.
+        member _.Targets = ActionTargets.Test
+
+        /// Fails the test with the recorded cause when the shared host is unusable.
+        member _.BeforeTest(test) =
+            match AspireTestHost.hostedTestRefusal test.FullName (AspireTestHost.currentSharedServerUnready ()) with
+            | Some refusal -> Assert.Fail(refusal)
+            | None -> ()
+
+        /// Nothing to undo after a test.
+        member _.AfterTest(_) = ()
+
+/// Applies the shared-host test action to every test in this assembly.
+module SharedServerUnreadyAssemblyAction =
+    [<assembly: SharedServerUnreadyTestAction>]
+    do ()

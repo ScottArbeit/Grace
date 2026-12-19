@@ -229,6 +229,46 @@ type AspireTestHostDiagnosticsTests() =
             Assert.That(recorded, Is.Empty)
         }
 
+    /// A client created while the shared host was healthy, like the namespace setup's cached Client, sends nothing once
+    /// a restart leaves the host unready, and reports the recorded cause instead.
+    [<Test>]
+    member _.CachedClientRefusesToSendAfterTheSharedHostBecomesUnready() =
+        task {
+            let mutable unready: string option = None
+            let mutable sent = 0
+
+            let inner =
+                { new Net.Http.HttpMessageHandler() with
+                    override _.SendAsync(_, _) =
+                        sent <- sent + 1
+                        Task.FromResult(new Net.Http.HttpResponseMessage(Net.HttpStatusCode.OK))
+                }
+
+            use client =
+                new Net.Http.HttpClient(new AspireTestHost.SharedServerUnreadyGuard((fun () -> unready), inner), BaseAddress = Uri("http://127.0.0.1:1"))
+
+            use! healthy = client.GetAsync("/healthz")
+            Assert.That(healthy.StatusCode, Is.EqualTo(Net.HttpStatusCode.OK))
+
+            unready <- Some "Grace.Server restart failed before HTTP readiness: phase=stop command."
+            let! refused = Assert.ThrowsAsync<InvalidOperationException>(fun () -> client.GetAsync("/healthz") :> Task)
+
+            Assert.That(refused.Message, Does.Contain("phase=stop command"))
+            Assert.That(sent, Is.EqualTo(1), "The request after the failure must not reach the server.")
+        }
+
+    /// Hosted tests are refused before they run once the shared host is unready; tests outside the hosted namespace, and
+    /// every test while the host is healthy, run normally.
+    [<TestCase("Grace.Server.Tests.AccessServerTests.SomeTest", true, true)>]
+    [<TestCase("Grace.Server.Tests.AccessServerTests.SomeTest", false, false)>]
+    [<TestCase("Grace.Server.TestDiagnostics.AspireTestHostDiagnosticsTests.SomeTest", true, false)>]
+    member _.HostedTestsAreRefusedOnlyWhileTheSharedHostIsUnready(fullName: string, unready: bool, refused: bool) =
+        let reason = if unready then Some "phase=stop command" else None
+        let refusal = AspireTestHost.hostedTestRefusal fullName reason
+        Assert.That(refusal.IsSome, Is.EqualTo(refused))
+
+        if refused then Assert.That(refusal.Value, Does.Contain("phase=stop command"))
+
     /// Resource state facts name only known Aspire states; any other state text is reported as "other".
     [<TestCase("Running", "state=Running")>]
     [<TestCase("Exited", "state=Exited")>]
