@@ -1360,6 +1360,246 @@ module private VisibilityDelivery =
             | None -> return ()
         }
 
+/// Records what each seat lists and reads immediately before private work and after its private Apply.
+module private VisibilityApplyCheckpoint =
+    /// Read one Branch's latest Reference, bounded history and queue without asserting a role rule.
+    let branchAsync (client: HttpClient) repositoryId (branchId: Guid) =
+        task {
+            let id = string branchId
+            let! response = getBranchResponseAsync client repositoryId id
+            let! branch = VisibilityBaseline.readAsync<Branch.BranchDto> "Get Branch" response
+            let! history = postBranchReferencesRouteAsync client "/branch/getReferences" repositoryId id
+            let! references = VisibilityBaseline.readAsync<Reference.ReferenceDto array> "Reference history" history
+
+            let status =
+                Parameters.Queue.QueueStatusParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    TargetBranchId = id,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            let! queueResponse = client.PostAsync("/queue/status", createJsonContent status)
+            let! queue = VisibilityBaseline.readAsync<Queue.PromotionQueue> "Queue status" queueResponse
+            let latest = branch.LatestReference
+
+            return
+                {|
+                    BranchId = branch.BranchId
+                    LatestReferenceId = latest.ReferenceId
+                    LatestReferenceType = string latest.ReferenceType
+                    LatestDirectoryId = latest.DirectoryId
+                    LatestSha256 = string latest.Sha256Hash
+                    LatestPromotionId = branch.LatestPromotion.ReferenceId
+                    ReferenceIds =
+                        references
+                        |> Array.map (fun item -> item.ReferenceId)
+                    QueueState = string queue.State
+                    QueueTargetBranchId = queue.TargetBranchId
+                    QueuePromotionSetIds = List.toArray queue.PromotionSetIds
+                    QueueHasRunningPromotionSet = queue.RunningPromotionSetId.IsSome
+                |}
+        }
+
+    /// One seat's normalized view: the ordered Branch listing plus main and the public sibling. No timestamps.
+    let observeAsync repositoryId (mainId: Guid) (siblingId: Guid) (seat: string, userId: string, client: HttpClient) =
+        task {
+            let caller =
+                client.DefaultRequestHeaders.GetValues("x-grace-user-id")
+                |> Seq.exactlyOne
+
+            Assert.That((caller = userId), Is.True, $"{seat} must observe through its own client.")
+
+            let parameters =
+                Parameters.Repository.GetBranchesParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    MaxCount = 100,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            let! response = client.PostAsync("/repository/getBranches", createJsonContent parameters)
+            let! branches = VisibilityBaseline.readAsync<Branch.BranchDto array> "/repository/getBranches" response
+            let! main = branchAsync client repositoryId mainId
+            let! sibling = branchAsync client repositoryId siblingId
+
+            return
+                {|
+                    Seat = seat
+                    Branches =
+                        branches
+                        |> Array.map (fun branch ->
+                            {|
+                                BranchId = branch.BranchId
+                                BranchName = string branch.BranchName
+                                Visibility = string branch.Visibility
+                                Ownership = string branch.Ownership
+                            |})
+                    Main = main
+                    PublicControl = sibling
+                |}
+        }
+
+    /// Reads the accepted role model already supports for the contributor and the RepositoryAdmin reviewer.
+    let supportedReadsAsync repositoryId (save: Reference.ReferenceDto) (setId: string) (seat: string, client: HttpClient) =
+        task {
+            let branchId = string save.BranchId
+            let! response = getBranchResponseAsync client repositoryId branchId
+            let! branch = VisibilityBaseline.readAsync<Branch.BranchDto> "Get private Branch" response
+            let! lookup = postBranchReferenceLookupAsync client repositoryId branchId (string save.ReferenceId)
+            let! reference = VisibilityBaseline.readAsync<Reference.ReferenceDto> "Private Save lookup" lookup
+            Assert.That((VisibilityBaseline.identify reference = VisibilityBaseline.identify save), Is.True, $"{seat} private Save identity")
+            let! directory = DirectoryVersionServerTestHelpers.getDirectoryVersionResponseAsync client repositoryId save.DirectoryId
+            let! dto = VisibilityBaseline.readAsync<DirectoryVersion.DirectoryVersionDto> "Private Save directory" directory
+            Assert.That((dto.DirectoryVersion.DirectoryVersionId = save.DirectoryId), Is.True, $"{seat} private Save directory")
+            Assert.That((dto.DirectoryVersion.Sha256Hash = save.Sha256Hash), Is.True, $"{seat} private Save SHA-256")
+
+            let get =
+                Parameters.PromotionSet.GetPromotionSetParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    PromotionSetId = setId,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            let! setResponse = client.PostAsync("/promotion-set/get", createJsonContent get)
+            let! set = VisibilityBaseline.readAsync<PromotionSet.PromotionSetDto> "Get private PromotionSet" setResponse
+            Assert.That((set.PromotionSetId = Guid.Parse setId), Is.True, $"{seat} PromotionSet ID")
+            Assert.That((set.Visibility = ResourceVisibility.Private), Is.True, $"{seat} PromotionSet visibility")
+
+            return
+                {|
+                    Seat = seat
+                    BranchId = branch.BranchId
+                    BranchVisibility = string branch.Visibility
+                    BranchOwnership = string branch.Ownership
+                    SaveReferenceId = reference.ReferenceId
+                    SaveVisibility = string reference.Visibility
+                    DirectoryId = dto.DirectoryVersion.DirectoryVersionId
+                    PromotionSetId = set.PromotionSetId
+                    PromotionSetVisibility = string set.Visibility
+                    PromotionSetStatus = string set.Status
+                |}
+        }
+
+    /// Public Save control, snapshot, private work and private Apply, snapshot. Only the reader is held to equality.
+    let recordAsync
+        (contributor: HttpClient)
+        contributorId
+        (reviewer: HttpClient)
+        reviewerId
+        (reader: HttpClient)
+        readerId
+        repositoryId
+        (main: Branch.BranchDto)
+        =
+        task {
+            let! siblingId = VisibilityBaseline.createBranchAsync contributor repositoryId main "PublicControl" "Public" "RepositoryOwned" []
+
+            let seats =
+                [|
+                    "contributor", contributorId, contributor
+                    "reviewer", reviewerId, reviewer
+                    "reader", readerId, reader
+                |]
+
+            // The public control finishes, and all three Watch connections see it, before the first snapshot.
+            // That keeps the control's Reference out of the before/after comparison instead of subtracting it.
+            let publicBytes = Guid.NewGuid().ToByteArray()
+            let! controlReferenceId, _, controlWatch = VisibilityBaseline.saveAsync seats contributor repositoryId siblingId publicBytes
+            let sibling = Guid.Parse siblingId
+            let observe = observeAsync repositoryId main.BranchId sibling
+
+            let! before = seats |> Array.map observe |> Task.WhenAll
+
+            for view in before do
+                Assert.That(
+                    (view.Branches
+                     |> Array.map (fun branch -> branch.BranchId)
+                     |> Array.sort = Array.sort [| main.BranchId; sibling |]),
+                    Is.True,
+                    $"{view.Seat} lists main and the public sibling before private work."
+                )
+
+                Assert.That((view.PublicControl.LatestReferenceId = controlReferenceId), Is.True, $"{view.Seat} sees the public control Save.")
+                Assert.That((view.Main = before[0].Main), Is.True, $"{view.Seat} main before private work")
+
+            let! setId, save =
+                VisibilityBaseline.protectAsync "Contributor work" (fun () ->
+                    VisibilityBaseline.contributorWorkAsync contributorId contributor reviewerId reviewer repositoryId main publicBytes)
+
+            let! appliedSetId, terminalId =
+                VisibilityBaseline.protectAsync "Private Apply" (fun () -> VisibilityDelivery.applyAsync reviewer repositoryId setId)
+
+            let! after = seats |> Array.map observe |> Task.WhenAll
+
+            for previous, current in Array.zip before after do
+                Assert.That(current.Seat, Is.EqualTo(previous.Seat))
+
+                // IDs here are the run's synthetic GUIDs. Nothing else from the responses is printed.
+                for moment, view in
+                    [
+                        "before", previous
+                        "after ", current
+                    ] do
+                    let privateListed =
+                        view.Branches
+                        |> Array.exists (fun branch -> branch.BranchId = save.BranchId)
+
+                    let terminalInHistory =
+                        view.Main.ReferenceIds
+                        |> Array.contains terminalId
+
+                    TestContext.Progress.WriteLine(
+                        $"{moment} {view.Seat}: branches={view.Branches.Length} privateListed={privateListed} mainLatest={view.Main.LatestReferenceId:D}/{view.Main.LatestReferenceType} mainHistory={view.Main.ReferenceIds.Length} terminalInMainHistory={terminalInHistory} mainQueue={view.Main.QueueState}/{view.Main.QueuePromotionSetIds.Length}"
+                    )
+
+            let readerBefore =
+                before
+                |> Array.find (fun view -> view.Seat = "reader")
+
+            let readerAfter =
+                after
+                |> Array.find (fun view -> view.Seat = "reader")
+
+            // Issue #1249: the reader's snapshot after private Apply equals the one before, counts and order included.
+            Assert.That((readerAfter.Branches = readerBefore.Branches), Is.True, "Reader Branch listing changed after private Apply.")
+            Assert.That((readerAfter.Main = readerBefore.Main), Is.True, "Reader main changed after private Apply.")
+            Assert.That((readerAfter.PublicControl = readerBefore.PublicControl), Is.True, "Reader public sibling changed after private Apply.")
+
+            // The public sibling had no activity between the snapshots, so every seat must see it unchanged.
+            for previous, current in Array.zip before after do
+                Assert.That((current.PublicControl = previous.PublicControl), Is.True, $"{current.Seat} public sibling changed.")
+
+            let! supported =
+                [|
+                    "contributor", contributor
+                    "reviewer", reviewer
+                |]
+                |> Array.map (supportedReadsAsync repositoryId save setId)
+                |> Task.WhenAll
+
+            VisibilityBaseline.attach
+                repositoryId
+                {|
+                    RepositoryId = repositoryId
+                    MainBranchId = main.BranchId
+                    PublicControlBranchId = sibling
+                    PublicControlReferenceId = controlReferenceId
+                    PublicControlWatch = controlWatch
+                    PrivateBranchId = save.BranchId
+                    PrivateSaveReferenceId = save.ReferenceId
+                    PrivatePromotionSetId = appliedSetId
+                    PrivateApplyTerminalReferenceId = terminalId
+                    BeforePrivateWork = before
+                    AfterPrivateApply = after
+                    SupportedReadsAfterPrivateApply = supported
+                |}
+        }
+
 /// Follows one repository through the public routes with three independent user identities.
 [<NonParallelizable>]
 type VisibilityServer() =
@@ -1544,3 +1784,8 @@ type VisibilityServer() =
     /// Verify the stored Save and policy, then require credit for the designated reviewer.
     [<Test; Explicit("Select separately for Issue #1249 reviewer checkpoint coverage.")>]
     member _.ThreeUserReviewerCheckpoint() = runAsync (VisibilityBaseline.checkpointAsync VisibilityBaseline.readCheckpointsAsync)
+
+    /// Record all three seats before private work and after private Apply. The reader's two snapshots must match.
+    [<Test; Explicit("Select separately for Issue #1249 after-private-Apply checkpoint coverage.")>]
+    member _.ThreeUserPrivateApplyCheckpoint() =
+        VisibilityBaseline.protectAsync "Private Apply checkpoint" (fun () -> withSeatsAsync VisibilityApplyCheckpoint.recordAsync)
