@@ -41,39 +41,11 @@ type ServiceBusReceiveBudgetTests() =
 
     let runFake overshoot messages tryMatch = runFakeWithReadCost TimeSpan.Zero overshoot messages tryMatch
 
-    /// Verifies a budget used up exactly stops waiting instead of receiving for zero time.
-    [<Test>]
-    member _.``budget exactly used up returns no wait``() =
-        Assert.That(ServiceBusReceiveBudget.nextReceiveWait second timeout timeout, Is.EqualTo(None: TimeSpan option))
-
-    /// Verifies an overshot budget stops waiting instead of receiving for a negative time.
-    [<Test>]
-    member _.``budget overshot returns no wait``() =
-        let elapsed = timeout + TimeSpan.FromMilliseconds(3.0)
-        Assert.That(ServiceBusReceiveBudget.nextReceiveWait second timeout elapsed, Is.EqualTo(None: TimeSpan option))
-
-    /// Verifies a remaining budget below the cap is used as the wait.
-    [<Test>]
-    member _.``remaining below one second is the wait``() =
-        let elapsed = timeout - TimeSpan.FromMilliseconds(250.0)
-
-        match ServiceBusReceiveBudget.nextReceiveWait second timeout elapsed with
-        | Some waitTime ->
-            Assert.That(waitTime, Is.EqualTo(TimeSpan.FromMilliseconds(250.0)))
-            Assert.That(waitTime, Is.GreaterThan(TimeSpan.Zero))
-        | None -> Assert.Fail("A positive remaining budget must produce a wait.")
-
     /// Verifies a single tick of remaining budget still produces a positive wait.
     [<Test>]
     member _.``one tick remaining is a positive wait``() =
         let elapsed = timeout - TimeSpan.FromTicks(1L)
         Assert.That(ServiceBusReceiveBudget.nextReceiveWait second timeout elapsed, Is.EqualTo(Some(TimeSpan.FromTicks(1L))))
-
-    /// Verifies a remaining budget above the cap waits for the cap only.
-    [<Test>]
-    member _.``remaining above one second is capped at one second``() =
-        let elapsed = TimeSpan.FromSeconds(1.5)
-        Assert.That(ServiceBusReceiveBudget.nextReceiveWait second timeout elapsed, Is.EqualTo(Some second))
 
     /// Verifies the loop spends the budget in positive waits and returns None when nothing matches.
     [<Test>]

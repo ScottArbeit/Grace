@@ -864,7 +864,20 @@ module ManifestContributionDiagnosis =
                                         1L
                                     | _ -> 0L)
 
-                            Some(validObservedCount + missingExpectedForTuple)
+                            let directoryCount = validObservedCount + missingExpectedForTuple
+
+                            match counterReadable, counterDto.LibraryHolderCount with
+                            // Preserve directory-only evidence when the counter cannot be used for comparison.
+                            | false, _ -> Some directoryCount
+                            | true, Some libraryCount -> Some(directoryCount + libraryCount)
+                            | true, None ->
+                                unknownFields.Add "RebuiltCount" |> ignore
+
+                                evidenceGaps.Add(
+                                    $"LibraryHolderCount is unknown for '{counterTuple.RepositoryId:D}|{counterTuple.StoragePoolId}|{counterTuple.ManifestAddress}'."
+                                )
+
+                                None
                         else
                             None
 
@@ -875,7 +888,11 @@ module ManifestContributionDiagnosis =
                             ManifestAddress = $"{counterTuple.ManifestAddress}"
                             StoredCount = if counterReadable then Some counterDto.Count else None
                             RebuiltCount = rebuiltCount
-                            Completeness = if sourceBacked && completeEvidence then "Complete" else "IncompleteRetain"
+                            Completeness =
+                                if counterReadable && rebuiltCount.IsSome then
+                                    "Complete"
+                                else
+                                    "IncompleteRetain"
                         }
                     )
 

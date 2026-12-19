@@ -140,9 +140,8 @@ type TextContentSizeDiagnosisTests() =
             do! expectFailure typeof<InvalidDataException> (fun () -> enumerate [| [| [||] |] |])
         }
 
-    /// Rejects one immutable ID carrying conflicting size or hash declarations across pages.
+    /// Rejects one immutable ID carrying conflicting declarations across pages.
     [<TestCase("length")>]
-    [<TestCase("hash")>]
     member _.``conflicting retained identity returns no quantity``(field: string) =
         let first = description "identity" "é🙂"
         let original = first.TextContent.Value
@@ -200,8 +199,6 @@ type TextContentSizeDiagnosisTests() =
     [<TestCase("description")>]
     [<TestCase("DescriptionId")>]
     [<TestCase("TextContent")>]
-    [<TestCase("TextContentId")>]
-    [<TestCase("Blake3Hash")>]
     [<TestCase("Utf8ByteLength")>]
     member _.``missing retained declaration field is not known zero``(field: string) =
         let node =

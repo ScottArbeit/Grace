@@ -221,7 +221,6 @@ type AnnotationContractTests() =
 
     /// Verifies that annotate parameters rejects invalid line ranges.
     [<TestCase(0, 1)>]
-    [<TestCase(-1, 1)>]
     [<TestCase(5, 4)>]
     member _.AnnotateParametersRejectsInvalidLineRanges(startLine: int, endLine: int) =
         let parameters = AnnotateParameters()

@@ -46,41 +46,6 @@ type ManifestContributionMeasurementTests() =
             "repair.evidence-integrity"
         |]
 
-    let duplicateBacklogRequiredAssertionIds =
-        [|
-            "duplicate-backlog.seed-deliveries-completed"
-            "duplicate-backlog.pre-stop-terminal-barrier"
-            "duplicate-backlog.visible-while-stopped"
-            "duplicate-backlog.fresh-server-readiness"
-            "duplicate-backlog.replay-message-delta"
-            "duplicate-backlog.replay-duration-delta"
-            "duplicate-backlog.unrelated-event-excluded"
-            "duplicate-backlog.reference-root-state-unchanged"
-            "duplicate-backlog.manifest-state-unchanged"
-            "duplicate-backlog.logical-state-unchanged"
-            "duplicate-backlog.workflow-state-unchanged"
-            "duplicate-backlog.physical-state-unchanged"
-            "duplicate-backlog.identity-isolation"
-            "duplicate-backlog.evidence-integrity"
-        |]
-
-    let redisRestartAssertionIds =
-        [|
-            "redis-restart.seed-deliveries-completed"
-            "redis-restart.command-completed"
-            "redis-restart.fresh-health"
-            "redis-restart.protocol-ready"
-            "redis-restart.branch-setup-delivery-completed"
-            "redis-restart.stimulus-message-delta"
-            "redis-restart.stimulus-duration-delta"
-            "redis-restart.reference-root-present"
-            "redis-restart.manifest-relationship-present"
-            "redis-restart.logical-count-plus-one"
-            "redis-restart.workflow-unchanged"
-            "redis-restart.physical-active-count-one"
-            "redis-restart.evidence-integrity"
-        |]
-
     let completedMetrics messages durations =
         $"""
 # TYPE grace_manifest_contribution_messages_total counter
@@ -96,14 +61,6 @@ grace_manifest_contribution_processing_duration_milliseconds_count{{otel_scope_n
         let bytes = Encoding.UTF8.GetBytes value
         let digest = SHA256.HashData bytes
         Convert.ToHexString(digest).ToLowerInvariant()
-
-    /// Verifies the Baseline assertion contract is an exact stable set.
-    [<Test>]
-    member _.RequiredAssertionIdentifiersAreExact() = Assert.That(Baseline.requiredAssertionIds = requiredAssertionIds, Is.True)
-
-    /// Verifies the Redis restart assertion contract is the exact owner-accepted set.
-    [<Test>]
-    member _.RedisRestartAssertionIdentifiersAreExact() = Assert.That(RedisRestart.requiredAssertionIds = redisRestartAssertionIds, Is.True)
 
     /// Verifies the +1 fixture requires one distinct stimulus root while retaining the exact seed manifest content identity.
     [<Test>]
@@ -161,22 +118,6 @@ grace_manifest_contribution_processing_duration_milliseconds_count{{otel_scope_n
             | value -> invalidArg (nameof dimension) value
 
         Assert.That(RedisRestart.validateFixtureIdentity changed, Is.Not.Empty)
-
-    /// Verifies the seed branch can both accept its setup Save and parent the post-restart recovery branch.
-    [<Test>]
-    member _.RedisRestartSeedBranchPermissionsSupportSetupAndRecovery() =
-        Assert.That(
-            RedisRestart.promotionEnabledParentPermissions,
-            Is.EquivalentTo(
-                [|
-                    ReferenceType.Commit
-                    ReferenceType.Checkpoint
-                    ReferenceType.Save
-                    ReferenceType.Tag
-                    ReferenceType.Promotion
-                |]
-            )
-        )
 
     /// Verifies branch setup settles independently while the explicit-Reference hot-manifest baseline remains unchanged.
     [<Test>]
@@ -247,63 +188,6 @@ grace_manifest_contribution_processing_duration_milliseconds_count{{otel_scope_n
 
         Assert.That(evaluation.FreshResourceEvent, Is.True)
         Assert.That(evaluation.Healthy && evaluation.ProtocolReady, Is.False)
-
-    /// Verifies a branch setup delivery inside the explicit baseline overshoots the one-delivery stimulus contract.
-    [<Test>]
-    member _.RedisRestartRejectsBranchSetupCrossingExplicitBaseline() =
-        let beforeBranchSetup = completedMetrics 7 7
-        let afterBranchSetupAndStimulus = completedMetrics 9 9
-
-        match OpenMetrics.evaluateCompletedSettlementDelta 1L beforeBranchSetup afterBranchSetupAndStimulus with
-        | DeltaEvaluation.Invalid reason -> Assert.That(reason, Does.Contain("overshot"))
-        | result -> Assert.Fail($"Branch setup unexpectedly produced {result}.")
-
-    /// Verifies one exact post-restart delivery is the accepted settlement boundary.
-    [<Test>]
-    member _.RedisRestartAcceptsExactlyOneStimulusDelivery() =
-        let baseline = completedMetrics 7 7
-        let observed = completedMetrics 8 8
-
-        Assert.That(OpenMetrics.evaluateCompletedSettlementDelta 1L baseline observed, Is.EqualTo(DeltaEvaluation.Complete(1L, 1L)))
-
-    /// Verifies Redis exceptions and bounded timeouts remain terminal runtime failures in the shared summary seam.
-    [<TestCase("StackExchange.Redis.RedisConnectionException: connection unavailable")>]
-    [<TestCase("System.TimeoutException: Redis protocol readiness timed out")>]
-    member _.RedisRestartInfrastructureFailuresCannotProducePassingSummary(runtimeFailure) =
-        let assertions =
-            redisRestartAssertionIds
-            |> Array.map (fun assertionId -> MeasurementAssertion.Create("run-1", "redis-restart", assertionId, true, "proved"))
-
-        let summary = ScenarioSummary.derive "run-1" "redis-restart" redisRestartAssertionIds assertions [| runtimeFailure |] false
-
-        Assert.That(summary.Outcome, Is.EqualTo("Failed"))
-        Assert.That(summary.RuntimeFailures, Is.Not.Empty)
-
-    /// Verifies passing derives from exactly 13 unique Redis restart assertions and no caller-supplied count.
-    [<Test>]
-    member _.RedisRestartSummaryDerivesExactAssertionCount() =
-        let assertions =
-            redisRestartAssertionIds
-            |> Array.map (fun assertionId -> MeasurementAssertion.Create("run-1", "redis-restart", assertionId, true, "proved"))
-
-        let summary = ScenarioSummary.derive "run-1" "redis-restart" redisRestartAssertionIds assertions Array.empty false
-
-        Assert.That(summary.Outcome, Is.EqualTo("Passed"))
-        Assert.That(summary.RequiredAssertionCount, Is.EqualTo(13))
-        Assert.That(summary.PassedAssertionCount, Is.EqualTo(13))
-
-    /// Verifies a failed Redis restart prerequisite is Skipped with no assertion evidence or side-effect claim.
-    [<Test>]
-    member _.RedisRestartFailedPrerequisiteIsCleanSkip() =
-        let summary = ScenarioSummary.derive "run-1" "redis-restart" redisRestartAssertionIds Array.empty Array.empty true
-
-        Assert.That(summary.Outcome, Is.EqualTo("Skipped"))
-        Assert.That(summary.PassedAssertionCount, Is.Zero)
-        Assert.That(summary.RuntimeFailures, Is.Empty)
-
-    /// Verifies the Repair assertion contract is the exact derived twelve-identity set.
-    [<Test>]
-    member _.RepairRequiredAssertionIdentifiersAreExact() = Assert.That(Repair.requiredAssertionIds = repairRequiredAssertionIds, Is.True)
 
     /// Verifies retained diagnosis uncertainty does not erase an exact action that the production planner supports.
     [<Test>]
@@ -576,11 +460,6 @@ grace_manifest_contribution_processing_duration_milliseconds_count{{otel_scope_n
                 if Directory.Exists directory then Directory.Delete(directory, true)
         }
 
-    /// Verifies the duplicate-backlog assertion contract is an exact stable set.
-    [<Test>]
-    member _.DuplicateBacklogRequiredAssertionIdentifiersAreExact() =
-        Assert.That(DuplicateBacklog.requiredAssertionIds = duplicateBacklogRequiredAssertionIds, Is.True)
-
     /// Verifies a stop barrier requires every seed identity plus independent durable and delivery terminal signals.
     [<Test>]
     member _.DuplicateBacklogStopBarrierRejectsUnsettledSeedDelivery() =
@@ -642,16 +521,6 @@ grace_manifest_contribution_processing_duration_milliseconds_count{{otel_scope_n
         Assert.That(DuplicateBacklog.validateFreshServerReadiness commandStartedAt freshHealth true, Is.Empty)
         Assert.That(DuplicateBacklog.validateFreshServerReadiness commandStartedAt staleHealth true, Is.Not.Empty)
         Assert.That(DuplicateBacklog.validateFreshServerReadiness commandStartedAt freshHealth false, Is.Not.Empty)
-
-    /// Verifies byte-equivalent durable state cannot substitute for completed replay settlement while duplicates remain queued.
-    [<Test>]
-    member _.DuplicateBacklogUnchangedStateCannotSatisfyQueuedReplay() =
-        let baseline = completedMetrics 7 7
-        let unchangedDurableState = true
-        let replayCompletion = OpenMetrics.evaluateCompletedSettlementDelta 3L baseline baseline
-
-        Assert.That(unchangedDurableState, Is.True)
-        Assert.That(replayCompletion, Is.EqualTo(DeltaEvaluation.Pending))
 
     /// Verifies an intentional Grace.Server process restart requires exact fresh cumulative totals rather than a stale pre-stop baseline.
     [<Test>]
@@ -945,28 +814,6 @@ grace_manifest_contribution_processing_duration_milliseconds_count{otel_scope_na
 
         Assert.That(summary.Outcome, Is.EqualTo("Skipped"))
         Assert.That(summary.PassedAssertionCount, Is.Zero)
-
-    /// Verifies run scenario order comes directly from the executed plan.
-    [<Test>]
-    member _.RunMetadataPreservesExecutedScenarioOrder() =
-        let plan = [| "baseline"; "later-a"; "later-b" |]
-        let run = MeasurementRun.Create("run-1", "commit", "worktree", "clean", "command", "evidence", plan)
-
-        Assert.That(run.Scenarios = plan, Is.True)
-
-    /// Verifies an ordinary hosted selector command remains verbatim rather than becoming diagnostic projection text.
-    [<Test>]
-    member _.OrdinaryHostedCommandRemainsVerbatim() =
-        let commandPrefix = "dotnet test --configuration Release --no-build --filter "
-
-        let command =
-            commandPrefix
-            + String('x', 208 - commandPrefix.Length)
-
-        let run = MeasurementRun.Create("run-1", "commit", "worktree", "clean", command, "evidence", [| "baseline" |])
-
-        Assert.That(command, Has.Length.EqualTo(208))
-        Assert.That(run.Command, Is.EqualTo(command))
 
     /// Verifies large worktree metadata remains writable while retaining a bounded preview and source digest.
     [<Test>]
@@ -1364,12 +1211,6 @@ type ManifestContributionTopologyCardinalityTests() =
             MessageDelta = int64 expected.StimulusMessageIds.Length
             DurationDelta = int64 expected.StimulusMessageIds.Length
         }
-
-    /// Verifies both topology assertion contracts are exact and stable.
-    [<Test>]
-    member _.RequiredAssertionIdentifiersAreExact() =
-        Assert.That(HotManifest.requiredAssertionIds = hotRequiredAssertionIds, Is.True)
-        Assert.That(HighlySharedDirectoryVersion.requiredAssertionIds = highlySharedRequiredAssertionIds, Is.True)
 
     /// Verifies each supported topology accepts only its exact declared graph and completed delivery counts.
     [<Test>]

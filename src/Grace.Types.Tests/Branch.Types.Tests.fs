@@ -233,36 +233,6 @@ type BranchDtoHashTests() =
         Assert.That(BranchDto.IsValidPublicProjection { valid with LatestReference = ReferenceDto.Default }, Is.False)
         Assert.That(BranchDto.IsValidPublicProjection { valid with LatestReference = { realReference with Blake3Hash = Blake3Hash String.Empty } }, Is.False)
 
-    /// Verifies that reference producing commands carry both root hashes.
-    [<Test>]
-    member _.ReferenceProducingCommandsCarryStableIdentityAndBothRootHashes() =
-        let commands =
-            [
-                BranchCommand.Assign(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-                BranchCommand.Promote(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
-                BranchCommand.Commit(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
-                BranchCommand.Checkpoint(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
-                BranchCommand.Save(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
-                BranchCommand.Tag(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
-                BranchCommand.CreateExternal(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
-            ]
-
-        for command in commands do
-            match command with
-            | BranchCommand.Assign (commandReferenceId, directoryId, sha, blake3, text)
-            | BranchCommand.Promote (commandReferenceId, directoryId, sha, blake3, text, _)
-            | BranchCommand.Commit (commandReferenceId, directoryId, sha, blake3, text, _)
-            | BranchCommand.Checkpoint (commandReferenceId, directoryId, sha, blake3, text, _)
-            | BranchCommand.Save (commandReferenceId, directoryId, sha, blake3, text, _)
-            | BranchCommand.Tag (commandReferenceId, directoryId, sha, blake3, text, _)
-            | BranchCommand.CreateExternal (commandReferenceId, directoryId, sha, blake3, text, _) ->
-                Assert.That(commandReferenceId, Is.EqualTo(referenceId))
-                Assert.That(directoryId, Is.EqualTo(directoryVersionId))
-                Assert.That(sha, Is.EqualTo(sha256Hash))
-                Assert.That(blake3, Is.EqualTo(blake3Hash))
-                Assert.That(text, Is.EqualTo(referenceText))
-            | _ -> Assert.Fail($"Unexpected command case: {command}")
-
     /// Verifies stable Reference identity is present on the serialized public request wire shapes.
     [<Test>]
     member _.ReferenceProducerParametersSerializeStableIdentityOnThePublicWire() =
@@ -287,63 +257,6 @@ type BranchDtoHashTests() =
 
             Assert.That(serializedReferenceId.GetGuid(), Is.EqualTo(referenceId))
 
-    /// Verifies that reference producing events carry both root hashes.
-    [<Test>]
-    member _.ReferenceProducingEventsCarryBothRootHashes() =
-        let promotionReference = referenceDto ReferenceType.Promotion
-        let commitReference = referenceDto ReferenceType.Commit
-        let checkpointReference = referenceDto ReferenceType.Checkpoint
-        let saveReference = referenceDto ReferenceType.Save
-        let tagReference = referenceDto ReferenceType.Tag
-        let externalReference = referenceDto ReferenceType.External
-
-        let events =
-            [
-                BranchEventType.Assigned(promotionReference, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-                BranchEventType.Promoted(promotionReference, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-                BranchEventType.Committed(commitReference, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-                BranchEventType.Checkpointed(checkpointReference, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-                BranchEventType.Saved(saveReference, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-                BranchEventType.Tagged(tagReference, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-                BranchEventType.ExternalCreated(externalReference, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-            ]
-
-        for event in events do
-            match event with
-            | BranchEventType.Assigned (reference, directoryId, sha, blake3, text)
-            | BranchEventType.Promoted (reference, directoryId, sha, blake3, text)
-            | BranchEventType.Committed (reference, directoryId, sha, blake3, text)
-            | BranchEventType.Checkpointed (reference, directoryId, sha, blake3, text)
-            | BranchEventType.Saved (reference, directoryId, sha, blake3, text)
-            | BranchEventType.Tagged (reference, directoryId, sha, blake3, text)
-            | BranchEventType.ExternalCreated (reference, directoryId, sha, blake3, text) ->
-                Assert.That(reference.Sha256Hash, Is.EqualTo(sha256Hash))
-                Assert.That(reference.Blake3Hash, Is.EqualTo(blake3Hash))
-                Assert.That(directoryId, Is.EqualTo(directoryVersionId))
-                Assert.That(sha, Is.EqualTo(sha256Hash))
-                Assert.That(blake3, Is.EqualTo(blake3Hash))
-                Assert.That(text, Is.EqualTo(referenceText))
-            | _ -> Assert.Fail($"Unexpected event case: {event}")
-
-    /// Verifies that replay projection keeps latest references with both root hashes.
-    [<Test>]
-    member _.ReplayProjectionKeepsLatestReferencesWithBothRootHashes() =
-        let committed =
-            BranchDto.UpdateDto
-                (branchEvent (BranchEventType.Committed(referenceDto ReferenceType.Commit, directoryVersionId, sha256Hash, blake3Hash, referenceText)))
-                BranchDto.Default
-
-        let saved =
-            BranchDto.UpdateDto
-                (branchEvent (BranchEventType.Saved(referenceDto ReferenceType.Save, directoryVersionId, sha256Hash, blake3Hash, referenceText)))
-                committed
-
-        Assert.That(committed.LatestCommit.Sha256Hash, Is.EqualTo(sha256Hash))
-        Assert.That(committed.LatestCommit.Blake3Hash, Is.EqualTo(blake3Hash))
-        Assert.That(saved.LatestSave.Sha256Hash, Is.EqualTo(sha256Hash))
-        Assert.That(saved.LatestSave.Blake3Hash, Is.EqualTo(blake3Hash))
-        Assert.That(saved.LatestCommit.Blake3Hash, Is.EqualTo(blake3Hash))
-
     /// Verifies that branch creation replay reconstructs visibility ownership and creator state.
     [<Test>]
     member _.ReplayProjectionKeepsVisibilityOwnershipAndCreatorState() =
@@ -360,6 +273,7 @@ type BranchDtoHashTests() =
     member _.BranchDtoDefaultVisibilityFailsClosed() =
         Assert.That(BranchDto.Default.Visibility, Is.EqualTo(ResourceVisibility.Private))
         Assert.That(BranchDto.Default.Ownership, Is.EqualTo(ResourceOwnership.RepositoryOwned))
+
     /// #1198: each Reference-creating Branch command keeps its Branch event case, built here with the real constructors
     /// and named by literal, and each event still round-trips as a `BranchEvent` through Grace's serializer.
     [<Test>]

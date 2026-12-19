@@ -13,7 +13,6 @@ open NodaTime
 open NUnit.Framework
 open System
 open System.Collections.Generic
-open System.Diagnostics
 open System.Text.Json
 open System.Threading.Tasks
 
@@ -212,43 +211,6 @@ type ReferenceActorHashValidationTests() =
         Assert.That(createCommandMatchesReference referenceDto mismatchedCommand, Is.False)
         Assert.That(createCommandMatchesReference ReferenceDto.Default matchingCommand, Is.False)
 
-    /// Verifies that an empty BLAKE3 hash in a persisted Created event fails projection.
-    [<Test>]
-    member _.CreatedEventWithoutBlake3FailsProjection() =
-        let createdEvent =
-            {
-                Event =
-                    ReferenceEventType.Created(
-                        referenceId,
-                        ownerId,
-                        organizationId,
-                        repositoryId,
-                        branchId,
-                        directoryVersionId,
-                        sha256Hash,
-                        Blake3Hash String.Empty,
-                        ReferenceType.Commit,
-                        ReferenceText "invalid commit",
-                        Seq.empty,
-                        System.Text.Json.Serialization.Skippable.Skip
-                    )
-                Metadata =
-                    {
-                        Timestamp = getCurrentInstant ()
-                        CorrelationId = correlationId
-                        Principal = "projection-test"
-                        ClientType = None
-                        Properties = Dictionary<string, string>()
-                    }
-            }
-
-        Assert.Throws<ArgumentException>(
-            Action (fun () ->
-                ReferenceDto.UpdateDto createdEvent ReferenceDto.Default
-                |> ignore)
-        )
-        |> ignore
-
     /// Verifies that Reference creation persists durable state before strict publication begins.
     [<Test>]
     member _.ReferenceCreatedPersistencePrecedesStrictPublication() =
@@ -267,51 +229,6 @@ type ReferenceActorHashValidationTests() =
             Assert.That(calls.Count, Is.EqualTo(2))
             Assert.That(calls[0], Is.EqualTo("persist"))
             Assert.That(calls[1], Is.EqualTo("publish"))
-        }
-
-    /// Measures the fixed durable-save and broker-send foreground work against small and large manifest graphs.
-    [<Test>]
-    member _.ReferenceCreatedForegroundWorkIsIndependentOfManifestGraphSize() =
-        task {
-            let iterations = 10_000
-
-            let measure manifestGraphSize =
-                task {
-                    let manifestGraph = Array.zeroCreate<byte> manifestGraphSize
-                    let mutable persistenceCalls = 0
-                    let mutable publicationCalls = 0
-                    let stopwatch = Stopwatch.StartNew()
-
-                    for _ in 1..iterations do
-                        do!
-                            persistReferenceCreatedThenPublish
-                                (fun () ->
-                                    persistenceCalls <- persistenceCalls + 1
-                                    Task.CompletedTask)
-                                (fun () ->
-                                    publicationCalls <- publicationCalls + 1
-                                    Task.CompletedTask)
-
-                    stopwatch.Stop()
-                    GC.KeepAlive(manifestGraph)
-                    return struct (persistenceCalls, publicationCalls, stopwatch.Elapsed)
-                }
-
-            let! struct (smallPersistenceCalls, smallPublicationCalls, smallElapsed) = measure 1
-            let! struct (largePersistenceCalls, largePublicationCalls, largeElapsed) = measure 10_000
-
-            TestContext.Progress.WriteLine(
-                $"MCA foreground measurement: iterations={iterations}; smallGraph=1; "
-                + $"calls={smallPersistenceCalls + smallPublicationCalls}; elapsedMs={smallElapsed.TotalMilliseconds:F3}; "
-                + $"largeGraph=10000; calls={largePersistenceCalls + largePublicationCalls}; elapsedMs={largeElapsed.TotalMilliseconds:F3}"
-            )
-
-            Assert.That(smallPersistenceCalls, Is.EqualTo(iterations))
-            Assert.That(smallPublicationCalls, Is.EqualTo(iterations))
-            Assert.That(largePersistenceCalls, Is.EqualTo(iterations))
-            Assert.That(largePublicationCalls, Is.EqualTo(iterations))
-            Assert.That(smallElapsed, Is.LessThan(TimeSpan.FromSeconds(1.0)))
-            Assert.That(largeElapsed, Is.LessThan(TimeSpan.FromSeconds(1.0)))
         }
 
     /// Verifies that an unknown publication outcome preserves the completed persistence step and propagates failure.

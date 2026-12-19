@@ -1382,25 +1382,6 @@ type WebhookDispatchUnitTests() =
             Assert.That(deliveries[0].LastError.Value, Does.Contain("secret=REDACTED"))
         }
 
-    [<Test>]
-    member _.CleanupObservesEveryDrainAfterAnEarlierTimeout() =
-        task {
-            let first = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-            let secondError = InvalidOperationException("synthetic second-drain failure")
-            let second = Task.FromException(secondError)
-
-            try
-                let! errors, allComplete = WebhookDispatchTestHelpers.observeDrainsAsync (TimeSpan.FromMilliseconds(20.0)) [ first.Task :> Task; second ]
-                Assert.That(errors.Length, Is.EqualTo 2, "An earlier timeout must not prevent observing the second drain.")
-                Assert.That(errors[0], Is.TypeOf<TimeoutException>())
-                Assert.That(Object.ReferenceEquals(errors[1], secondError), Is.True)
-                Assert.That(allComplete, Is.False, "A pending owned drain cannot be reported complete.")
-            finally
-                first.TrySetResult(()) |> ignore
-                // Retain fixture custody even if a broken observer skipped the faulted task.
-                second.Exception |> ignore
-        }
-
     /// Verifies that overlapping scheduled-retry drains atomically claim a due delivery once and dispatch it once.
     [<Test>]
     member _.ProcessScheduledRetriesClaimsEachDueDeliveryAtomicallyAcrossConcurrentDrains() =

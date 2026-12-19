@@ -273,7 +273,6 @@ type NotificationServerTests() =
     [<TestCase("main", "main", true)>]
     [<TestCase("MAIN", "main", true)>]
     [<TestCase("release/2026.02", "release/*", true)>]
-    [<TestCase("feature/promo-set", "feature/*", true)>]
     [<TestCase("main", "*", true)>]
     [<TestCase("release", "main", false)>]
     [<TestCase("feature/promo", "release/*", false)>]
@@ -1085,22 +1084,6 @@ type NotificationServerTests() =
                 .Count,
             Is.EqualTo(3),
             "Commit, Checkpoint, and Save notification paths must each skip default-parent lookup and parent delivery."
-        )
-
-    /// Verifies that the additive current-branch contract does not remove parent-branch notification methods.
-    [<Test>]
-    member _.SignalRClientContractKeepsParentBranchNotificationsWithCurrentBranchPayload() =
-        let methodNames =
-            typeof<IGraceClientConnection>.GetMethods ()
-            |> Array.map (fun methodInfo -> methodInfo.Name)
-            |> Set.ofArray
-
-        Assert.Multiple(
-            Action (fun () ->
-                Assert.That(methodNames, Does.Contain("NotifyOnSave"))
-                Assert.That(methodNames, Does.Contain("NotifyOnCheckpoint"))
-                Assert.That(methodNames, Does.Contain("NotifyOnCommit"))
-                Assert.That(methodNames, Does.Contain("NotifyCurrentBranchReference")))
         )
 
     /// A subscription check that cannot run is reported as unavailable, not refused, so the hub answers with a

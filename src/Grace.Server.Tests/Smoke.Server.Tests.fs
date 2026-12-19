@@ -5,7 +5,7 @@ open System.Net
 
 /// Covers smoke scenarios.
 [<TestFixture>]
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 type Smoke() =
     /// Verifies the healthz returns success scenario.
     [<Test; Category("Smoke")>]

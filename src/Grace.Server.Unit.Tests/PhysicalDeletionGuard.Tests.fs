@@ -1230,14 +1230,17 @@ module PhysicalDeletionActorChild =
             let original = $"branch-{id}"
             let renamed = "Feature"
 
-            let state =
-                PhysicalDeletionTestState<Branch.BranchEvent>(
-                    [
-                        created
-                        { Event = Branch.BranchEventType.NameSet renamed; Metadata = metadata "rename" }
-                    ],
-                    false
-                )
+            // A physical-deletion reminder erases a branch only when the deletion that scheduled it is stored (#1405).
+            let deletion: Branch.BranchEvent = { Event = Branch.BranchEventType.LogicalDeleted(false, "test", false, None); Metadata = metadata "erase" }
+            let renaming: Branch.BranchEvent = { Event = Branch.BranchEventType.NameSet renamed; Metadata = metadata "rename" }
+
+            let stored =
+                if scenario.StartsWith("reminder", StringComparison.Ordinal) then
+                    [ created; renaming; deletion ]
+                else
+                    [ created; renaming ]
+
+            let state = PhysicalDeletionTestState<Branch.BranchEvent>(stored, false)
 
             state.LoseClearReply <- scenario.EndsWith("-lost", StringComparison.Ordinal)
             let branch = Grace.Actors.Branch.BranchActor(state) :> Grain

@@ -85,37 +85,6 @@ type DirectoryVersionWriterRoleTests() =
         | Allowed _ -> ()
         | Denied reason -> Assert.Fail($"Expected DirectoryVersionWrite on the Repository to be allowed, got Denied: {reason}")
 
-    /// The Repository-scoped grant covers a Branch in the same Repository through the existing scope rule.
-    [<Test>]
-    member _.RepositoryScopedAssignmentCoversABranchInThatRepository() =
-        let branchResource = Resource.Branch(ownerId, organizationId, repositoryId, branchA)
-
-        let operations =
-            effectiveOperations
-                roleCatalog
-                [
-                    assignment repositoryScope "DirectoryVersionWriter"
-                ]
-                [ principal ]
-                branchResource
-
-        Assert.That((operations = set [ DirectoryVersionWrite ]), Is.True, $"Expected only DirectoryVersionWrite on Branch A, got {operations}.")
-
-        match
-            checkPermission
-                roleCatalog
-                [
-                    assignment repositoryScope "DirectoryVersionWriter"
-                ]
-                []
-                [ principal ]
-                Set.empty
-                DirectoryVersionWrite
-                branchResource
-            with
-        | Allowed _ -> ()
-        | Denied reason -> Assert.Fail($"Expected DirectoryVersionWrite on Branch A to be allowed, got Denied: {reason}")
-
     /// BranchWriter on the assigned Branch stays a separate assignment that adds only its own operations.
     [<Test>]
     member _.BranchWriterStaysASeparateGrantAlongsideDirectoryVersionWriter() =

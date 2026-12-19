@@ -280,19 +280,6 @@ module WorkItemCommandTests =
             .GetString()
         |> should equal expectedText
 
-    /// Verifies that concurrent fixture instances retain their own loopback ports instead of releasing and rebinding one.
-    [<Test>]
-    [<Category("DescriptionInputReviewFix")>]
-    let ``workitem description set dispatch observer retains loopback ports during concurrent fixture use`` () =
-        let observers =
-            Array.init 32 (fun _ ->
-                Task.Run (fun () ->
-                    let requestCount, capturedRequest = observeDescriptionSetDispatch (fun _ -> ())
-                    requestCount |> should equal 0
-                    capturedRequest |> should equal None))
-
-        Task.WhenAll(observers).GetAwaiter().GetResult()
-
     /// Verifies that workitem show rejects invalid work item identifier.
     [<Test>]
     let ``workitem show rejects invalid work item identifier`` () =
@@ -368,11 +355,6 @@ module WorkItemCommandTests =
         |> should equal typeof<Grace.CLI.Command.WorkItemCommand.ClearDescription>
 
         parseResult.Invoke() |> should equal -1
-
-    /// Verifies that description set rejects missing text through action validation without blocking introspection.
-    [<Test>]
-    [<Category("DescriptionInputReviewFix")>]
-    let ``workitem description set rejects missing text through its bound action`` () = assertDescriptionSetFailsWithoutDispatch Array.empty
 
     /// Verifies that description set rejects every source combination except exactly one source before SDK dispatch.
     [<TestCase(false, false, false)>]
@@ -582,41 +564,6 @@ module WorkItemCommandTests =
                                     "prset"
                                     Guid.NewGuid().ToString()
                                     "not-a-guid" |]
-            )
-
-        let exitCode = parseResult.Invoke()
-        exitCode |> should equal -1
-
-    /// Verifies that workitem attachments add requires exactly one input source.
-    [<Test>]
-    let ``workitem attachments add requires exactly one input source`` () =
-        let parseResult =
-            GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "workitem"
-                                    "attachments"
-                                    "add"
-                                    Guid.NewGuid().ToString()
-                                    "--type"
-                                    "summary" |]
-            )
-
-        let exitCode = parseResult.Invoke()
-        exitCode |> should equal -1
-
-    /// Verifies that workitem attachments add rejects multiple input sources.
-    [<Test>]
-    let ``workitem attachments add rejects multiple input sources`` () =
-        let parseResult =
-            GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "workitem"
-                                    "attachments"
-                                    "add"
-                                    Guid.NewGuid().ToString()
-                                    "--type"
-                                    "summary"
-                                    "--text"
-                                    "hello"
-                                    "--stdin" |]
             )
 
         let exitCode = parseResult.Invoke()

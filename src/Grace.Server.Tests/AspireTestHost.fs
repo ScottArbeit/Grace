@@ -700,12 +700,6 @@ module AspireTestHost =
 
     /// Groups shared helpers for fixture diagnostics.
     module FixtureDiagnostics =
-        /// Formats the progress message emitted before waiting for an Aspire resource to become healthy.
-        let formatResourceHealthWaitStartMessage resourceName restartContext = formatResourceHealthWaitStartProgress resourceName restartContext
-
-        /// Formats the progress message emitted after an Aspire resource reports healthy.
-        let formatResourceHealthWaitHealthyMessage resourceName restartContext = formatResourceHealthWaitHealthyProgress resourceName restartContext
-
         /// Defines redact connection string segments behavior for the surrounding tests used by the server integration aspire Test Host scenario.
         let private redactConnectionStringSegments (sensitivePrefixes: string list) (connectionString: string) =
             if String.IsNullOrWhiteSpace connectionString then
@@ -2145,14 +2139,15 @@ module AspireTestHost =
                 sharedStateLock.Release() |> ignore
         }
 
-    /// Builds a deterministic service bus receiver for integration setup fixture for the server integration aspire Test Host assertions.
+    /// Builds a receiver on the run's one Service Bus test subscription. It deletes each message it reads, so two
+    /// fixtures that receive at the same time can take each other's events; callers stay NonParallelizable.
     let private createServiceBusReceiver (state: TestHostState) =
         let options = ServiceBusReceiverOptions(ReceiveMode = ServiceBusReceiveMode.ReceiveAndDelete)
         let client = ServiceBusClient(state.ServiceBusConnectionString)
         let receiver = client.CreateReceiver(state.ServiceBusTopic, state.ServiceBusTestSubscription, options)
         client, receiver
 
-    /// Defines drain service bus behavior for the surrounding tests used by the server integration aspire Test Host scenario.
+    /// Deletes every message waiting on the run's test subscription and returns how many it deleted.
     let drainServiceBusAsync (state: TestHostState) =
         task {
             /// Defines client behavior for the surrounding tests used by the server integration aspire Test Host scenario.
@@ -2163,10 +2158,15 @@ module AspireTestHost =
             let mutable drainedCount = 0
             let mutable keepGoing = true
 
+            // The subscription holds every event the run has published since the last drain, so each receive takes a
+            // batch. The drain ends after one second with nothing to receive.
             while keepGoing do
-                let! message = receiver.ReceiveMessageAsync(TimeSpan.FromSeconds(1.0))
+                let! messages = receiver.ReceiveMessagesAsync(500, TimeSpan.FromSeconds(1.0))
 
-                if isNull message then keepGoing <- false else drainedCount <- drainedCount + 1
+                if messages.Count = 0 then
+                    keepGoing <- false
+                else
+                    drainedCount <- drainedCount + messages.Count
 
             return drainedCount
         }

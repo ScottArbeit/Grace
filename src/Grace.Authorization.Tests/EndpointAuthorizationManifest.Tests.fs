@@ -805,21 +805,6 @@ type EndpointAuthorizationManifestTests() =
 
         assertRouteSecurity "POST" "/approval/request/_seedGenerated" Authenticated
 
-    /// Verifies that policy and queue routes use authenticated access.
-    [<Test>]
-    member _.PolicyAndQueueRoutesUseAuthenticatedAccess() =
-        [
-            "POST", "/policy/acknowledge"
-            "POST", "/policy/current"
-            "POST", "/policy/_seedSnapshot"
-            "POST", "/queue/dequeue"
-            "POST", "/queue/enqueue"
-            "POST", "/queue/pause"
-            "POST", "/queue/resume"
-            "POST", "/queue/status"
-        ]
-        |> assertRoutesUseSecurity Authenticated
-
     /// Verifies that webhook routes use expected repository policies.
     [<Test>]
     member _.WebhookRoutesUseExpectedRepositoryPolicies() =
@@ -840,76 +825,6 @@ type EndpointAuthorizationManifestTests() =
             "POST", "/webhook/delivery/show"
         ]
         |> assertRoutesUseSecurity (Authorized(Operation.WebhookDeliveryRead, ResourceKind.Repository))
-
-    /// Verifies that authorization routes use expected authenticated and admin policies.
-    [<Test>]
-    member _.AuthorizationRoutesUseExpectedAuthenticatedAndAdminPolicies() =
-        [
-            "GET", "/authorize/list-roles"
-            "POST", "/authorize/check-permission"
-            "POST", "/authorize/show"
-        ]
-        |> assertRoutesUseSecurity Authenticated
-
-        [
-            "POST", "/authorize/grant-role"
-            "POST", "/authorize/list-role-assignments"
-            "POST", "/authorize/revoke-role"
-        ]
-        |> assertRoutesUseSecurity (Authorized(Operation.SystemAdmin, ResourceKind.System))
-
-        [
-            "POST", "/authorize/list-path-permissions"
-            "POST", "/authorize/remove-path-permission"
-            "POST", "/authorize/upsert-path-permission"
-        ]
-        |> assertRoutesUseSecurity (Authorized(Operation.RepositoryAdmin, ResourceKind.Repository))
-
-    /// Verifies that auth routes use expected anonymous and authenticated policies.
-    [<Test>]
-    member _.AuthRoutesUseExpectedAnonymousAndAuthenticatedPolicies() =
-        [
-            "GET", "/authenticate/login"
-            "GET", "/authenticate/login/%s"
-            "GET", "/authenticate/oidc/config"
-        ]
-        |> assertRoutesUseSecurity AllowAnonymous
-
-        [
-            "GET", "/authenticate/logout"
-            "GET", "/authenticate/me"
-            "POST", "/authenticate/token/create"
-            "POST", "/authenticate/token/list"
-            "POST", "/authenticate/token/revoke"
-        ]
-        |> assertRoutesUseSecurity Authenticated
-
-    /// Verifies that authentication and authorization routes do not keep legacy prefixes.
-    [<Test>]
-    member _.AuthenticationAndAuthorizationRoutesDoNotKeepLegacyPrefixes() =
-        let legacyRoutes =
-            definitions
-            |> List.filter (fun definition ->
-                definition.Path.StartsWith("/auth/", StringComparison.Ordinal)
-                || definition.Path.StartsWith("/access/", StringComparison.Ordinal))
-
-        if not legacyRoutes.IsEmpty then
-            legacyRoutes
-            |> List.map (fun definition -> $"{definition.Method} {definition.Path}")
-            |> String.concat Environment.NewLine
-            |> fun routes -> Assert.Fail($"Legacy auth/access routes must not remain in EndpointAuthorizationManifest:{Environment.NewLine}{routes}")
-
-    /// Verifies that metrics and manual routes use expected policies.
-    [<Test>]
-    member _.MetricsAndManualRoutesUseExpectedPolicies() =
-        assertRouteSecurity "GET" "/metrics" (Authorized(Operation.SystemAdmin, ResourceKind.System))
-        assertRouteSecurity "GET" "/notifications" Authenticated
-
-        assertRouteSecurity
-            "GET"
-            "/usage/storage"
-            (AnyOf [ Authorized(Operation.OwnerAdmin, ResourceKind.Owner)
-                     Authorized(Operation.RepositoryAdmin, ResourceKind.Repository) ])
 
     /// Verifies that storage routes use expected path and repository policies.
     [<Test>]

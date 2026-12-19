@@ -1018,7 +1018,7 @@ module private WorkItemIntegrationHelpers =
         }
 
 /// Covers work item number and links scenarios.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 type WorkItemNumberAndLinksIntegrationTests() =
 
     /// Verifies create, exact replay, separate set identity and clear preserve original evidence and old objects.
@@ -1121,7 +1121,7 @@ type WorkItemNumberAndLinksIntegrationTests() =
         }
 
     /// Retains uploaded evidence when the caller cancels before receiving a response, then converges to one accepted append on retry.
-    [<Test>]
+    [<Test; NonParallelizable>]
     member _.DescriptionCallerCancellationRetainsEvidenceForRetry() =
         task {
             let! repositoryId = WorkItemIntegrationHelpers.createRepositoryAsync "wi-text-evidence-uncertain"
@@ -1318,7 +1318,7 @@ type WorkItemNumberAndLinksIntegrationTests() =
         }
 
     /// Verifies two post-precheck clear requests force an actor duplicate and reclassify it from durable current state.
-    [<Test>]
+    [<Test; NonParallelizable>]
     member _.OverlappingExactDescriptionClearRetriesReturnSuccess() =
         task {
             let! repositoryId = WorkItemIntegrationHelpers.createRepositoryAsync "wi-description-clear-overlap"
@@ -1632,7 +1632,7 @@ type WorkItemNumberAndLinksIntegrationTests() =
         }
 
     /// Verifies a set request that creates immutable storage but reaches the actor second converges through exact replay without deleting the winner's object.
-    [<Test>]
+    [<Test; NonParallelizable>]
     member _.CreatorLosesExactDescriptionSetOverlapRetainsObjectAndHydrates() =
         task {
             let! repositoryId = WorkItemIntegrationHelpers.createRepositoryAsync "wi-description-set-creator-loses"
@@ -1859,7 +1859,7 @@ type WorkItemNumberAndLinksIntegrationTests() =
         }
 
 /// Covers work item add summary scenarios.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 type WorkItemAddSummaryIntegrationTests() =
     /// A replay must preserve both payloads and links, even when only the prompt changes or the length stays equal.
     [<Test>]
@@ -2137,7 +2137,7 @@ type WorkItemAddSummaryIntegrationTests() =
         }
 
 /// Covers work item attachment endpoints scenarios.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 type WorkItemAttachmentEndpointsIntegrationTests() =
 
     /// Verifies the attachment list supports guid and number and filters to reviewer attachment types scenario.

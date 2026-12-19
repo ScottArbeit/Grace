@@ -915,7 +915,7 @@ module Repository =
 
                     let! parameters = context |> parse<GetBranchesParameters>
                     context.Items.Add("IncludeDeleted", parameters.IncludeDeleted)
-                    let! result = processQuery context parameters validations 1000 query
+                    let! result = processQuery context parameters validations parameters.MaxCount query
 
                     let duration_ms = getDurationRightAligned_ms startTime
 

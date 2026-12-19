@@ -12,7 +12,7 @@ open Grace.Types.Library
 open NUnit.Framework
 
 /// Proves Library admission rules that need the real server: Cosmos queries, uploaded content and the broker.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 module LibraryAdmissionHttpTests =
 
     /// A Library root of 883 UTF-8 bytes, so a short name fits under the 1,024-byte limit and a long one doesn't.

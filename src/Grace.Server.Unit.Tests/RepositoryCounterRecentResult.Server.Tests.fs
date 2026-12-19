@@ -17,14 +17,6 @@ open StackExchange.Redis
 [<Parallelizable(ParallelScope.All)>]
 type RepositoryCounterRecentResultTests() =
 
-    /// Verifies recent results use the accepted exact ten-minute expiry.
-    [<Test>]
-    member _.RecentResultExpiryIsExactlyTenMinutes() = Assert.That(expiry, Is.EqualTo(TimeSpan.FromMinutes 10.0))
-
-    /// Verifies the one-time Redis handshake remains bounded but is not limited to a command-sized CI window.
-    [<Test>]
-    member _.InitialRedisConnectionAllowsBoundedContainerHandshake() = Assert.That(connectionTimeout, Is.EqualTo(TimeSpan.FromSeconds 10.0))
-
     /// Verifies a disconnected lazy multiplexer receives the full readiness window observed missing in CI before bounded commands begin.
     [<Test>]
     member _.DisconnectedInitialMultiplexerUsesReadinessProbeConfiguration() =

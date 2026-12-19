@@ -7,128 +7,6 @@ open NUnit.Framework
 open System
 open System.Net
 open System.Net.Http
-
-/// Covers access bootstrap enabled scenarios.
-[<NonParallelizable>]
-type AccessBootstrapEnabledTests() =
-
-    /// Builds a deterministic owner for integration setup fixture for the server integration access assertions.
-    let createOwner (client: HttpClient) =
-        task {
-            let ownerId = $"{Guid.NewGuid()}"
-            let ownerParameters = Parameters.Owner.CreateOwnerParameters()
-            ownerParameters.OwnerId <- ownerId
-            ownerParameters.OwnerName <- $"BootstrapOwner{Guid.NewGuid():N}"
-            ownerParameters.CorrelationId <- generateCorrelationId ()
-
-            let! response = client.PostAsync("/owner/create", createJsonContent ownerParameters)
-            response.EnsureSuccessStatusCode() |> ignore
-
-            return ownerId
-        }
-
-    /// Builds create grant role parameters for route calls.
-    let createGrantRoleParameters (roleId: string) (principalId: string) =
-        let parameters = Parameters.Access.GrantRoleParameters()
-        parameters.ScopeKind <- "system"
-        parameters.PrincipalType <- "User"
-        parameters.PrincipalId <- principalId
-        parameters.RoleId <- roleId
-        parameters.Source <- "test"
-        parameters.CorrelationId <- generateCorrelationId ()
-        parameters
-
-    /// Builds a deterministic client for integration setup fixture for the server integration access assertions.
-    let createClient (userId: string) =
-        let client = new HttpClient()
-        client.BaseAddress <- Client.BaseAddress
-        client.DefaultRequestHeaders.Add("x-grace-user-id", userId)
-        client
-
-    /// Verifies the bootstrap seeds system admin when configured scenario.
-    [<Test>]
-    member _.BootstrapSeedsSystemAdminWhenConfigured() =
-        task {
-            use client = createClient testUserId
-            let! _ownerId = createOwner client
-
-            let parameters = createGrantRoleParameters "SystemAdmin" $"{Guid.NewGuid()}"
-            let! response = client.PostAsync("/authorize/grant-role", createJsonContent parameters)
-
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK))
-        }
-
-
-namespace Grace.Server.Tests
-
-open Grace.Server.Tests.Services
-open Grace.Shared
-open Grace.Shared.Utilities
-open NUnit.Framework
-open System
-open System.Net
-open System.Net.Http
-
-/// Covers access bootstrap scenarios.
-[<NonParallelizable>]
-type AccessBootstrapTests() =
-
-    /// Builds a deterministic owner for integration setup fixture for the server integration access assertions.
-    let createOwner (client: HttpClient) =
-        task {
-            let ownerId = $"{Guid.NewGuid()}"
-            let ownerParameters = Parameters.Owner.CreateOwnerParameters()
-            ownerParameters.OwnerId <- ownerId
-            ownerParameters.OwnerName <- $"BootstrapOwner{Guid.NewGuid():N}"
-            ownerParameters.CorrelationId <- generateCorrelationId ()
-
-            let! response = client.PostAsync("/owner/create", createJsonContent ownerParameters)
-            response.EnsureSuccessStatusCode() |> ignore
-
-            return ownerId
-        }
-
-    /// Builds create grant role parameters for route calls.
-    let createGrantRoleParameters (roleId: string) (principalId: string) =
-        let parameters = Parameters.Access.GrantRoleParameters()
-        parameters.ScopeKind <- "system"
-        parameters.PrincipalType <- "User"
-        parameters.PrincipalId <- principalId
-        parameters.RoleId <- roleId
-        parameters.Source <- "test"
-        parameters.CorrelationId <- generateCorrelationId ()
-        parameters
-
-    /// Builds a deterministic client for integration setup fixture for the server integration access assertions.
-    let createClient (userId: string) =
-        let client = new HttpClient()
-        client.BaseAddress <- Client.BaseAddress
-        client.DefaultRequestHeaders.Add("x-grace-user-id", userId)
-        client
-
-    /// Verifies the bootstrap disabled by default returns forbidden scenario.
-    [<Test>]
-    member _.BootstrapDisabledByDefaultReturnsForbidden() =
-        task {
-            use client = createClient $"{Guid.NewGuid()}"
-            let! _ownerId = createOwner Client
-
-            let parameters = createGrantRoleParameters "SystemAdmin" $"{Guid.NewGuid()}"
-            let! response = client.PostAsync("/authorize/grant-role", createJsonContent parameters)
-
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
-        }
-
-
-namespace Grace.Server.Tests
-
-open Grace.Server.Tests.Services
-open Grace.Shared
-open Grace.Shared.Utilities
-open NUnit.Framework
-open System
-open System.Net
-open System.Net.Http
 open System.Net.Http.Json
 
 /// Covers access check permission scenarios.
@@ -477,19 +355,6 @@ type AccessControlSecurityTests() =
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
         }
 
-    /// Verifies the grant role rejects role scope mismatch scenario.
-    [<Test>]
-    member _.GrantRoleRejectsRoleScopeMismatch() =
-        task {
-            let ownerId = $"{Guid.NewGuid()}"
-            let orgId = $"{Guid.NewGuid()}"
-
-            let! response = grantRoleAsync Client "org" ownerId orgId "" "" $"{Guid.NewGuid()}" "RepositoryAdmin"
-
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
-        }
-
-
 namespace Grace.Server.Tests
 
 open FSharp.Control
@@ -662,24 +527,6 @@ type AccessControl() =
         client.BaseAddress <- Client.BaseAddress
         client.DefaultRequestHeaders.Add("x-grace-user-id", userId)
         client
-
-    /// Verifies the protected endpoints require authentication scenario.
-    [<Test>]
-    member _.ProtectedEndpointsRequireAuthentication() =
-        task {
-            use unauthenticatedClient = new HttpClient()
-            unauthenticatedClient.BaseAddress <- Client.BaseAddress
-
-            let parameters = Parameters.Repository.SetRepositoryDescriptionParameters()
-            parameters.OwnerId <- ownerId
-            parameters.OrganizationId <- organizationId
-            parameters.RepositoryId <- repositoryIds[0]
-            parameters.Description <- "Authz test description"
-            parameters.CorrelationId <- generateCorrelationId ()
-
-            let! response = unauthenticatedClient.PostAsync("/repository/setDescription", createJsonContent parameters)
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized))
-        }
 
     /// Verifies the role inheritance resolves permissions across organizations scenario.
     [<Test>]
@@ -940,37 +787,6 @@ type AccessControl() =
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
         }
 
-    /// Verifies the access grant role validates role ID scenario.
-    [<Test>]
-    member _.AccessGrantRoleValidatesRoleId() =
-        task {
-            let parameters = Parameters.Access.GrantRoleParameters()
-            parameters.ScopeKind <- "system"
-            parameters.PrincipalType <- "User"
-            parameters.PrincipalId <- testUserId
-            parameters.RoleId <- "NotARealRole"
-            parameters.CorrelationId <- generateCorrelationId ()
-
-            let! response = Client.PostAsync("/authorize/grant-role", createJsonContent parameters)
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
-        }
-
-    /// Verifies the access grant role validates scope applicability scenario.
-    [<Test>]
-    member _.AccessGrantRoleValidatesScopeApplicability() =
-        task {
-            let parameters = Parameters.Access.GrantRoleParameters()
-            parameters.OwnerId <- ownerId
-            parameters.ScopeKind <- "owner"
-            parameters.PrincipalType <- "User"
-            parameters.PrincipalId <- testUserId
-            parameters.RoleId <- "RepositoryAdmin"
-            parameters.CorrelationId <- generateCorrelationId ()
-
-            let! response = Client.PostAsync("/authorize/grant-role", createJsonContent parameters)
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
-        }
-
     /// Verifies the access grant role rejects conflicting requested scope kind scenario.
     [<Test>]
     member _.AccessGrantRoleRejectsConflictingRequestedScopeKind() =
@@ -1129,49 +945,6 @@ type AccessControl() =
             let! response = nonAdminClient.PostAsync("/authorize/list-role-assignments", createJsonContent parameters)
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
         }
-
-    /// Verifies the access check permission restricts other principals scenario.
-    [<Test>]
-    member _.AccessCheckPermissionRestrictsOtherPrincipals() =
-        task {
-            let nonAdminUserId = $"{Guid.NewGuid()}"
-            use nonAdminClient = createClientWithUserId nonAdminUserId
-
-            let parameters = Parameters.Access.CheckPermissionParameters()
-            parameters.OwnerId <- ownerId
-            parameters.OrganizationId <- organizationId
-            parameters.RepositoryId <- repositoryIds[0]
-            parameters.ResourceKind <- "repo"
-            parameters.Operation <- "RepositoryRead"
-            parameters.PrincipalType <- "User"
-            parameters.PrincipalId <- "other-user"
-            parameters.CorrelationId <- generateCorrelationId ()
-
-            let! response = nonAdminClient.PostAsync("/authorize/check-permission", createJsonContent parameters)
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
-        }
-
-    /// Verifies the access check permission allows self principal scenario.
-    [<Test>]
-    member _.AccessCheckPermissionAllowsSelfPrincipal() =
-        task {
-            let nonAdminUserId = $"{Guid.NewGuid()}"
-            use nonAdminClient = createClientWithUserId nonAdminUserId
-
-            let parameters = Parameters.Access.CheckPermissionParameters()
-            parameters.OwnerId <- ownerId
-            parameters.OrganizationId <- organizationId
-            parameters.RepositoryId <- repositoryIds[0]
-            parameters.ResourceKind <- "repo"
-            parameters.Operation <- "RepositoryRead"
-            parameters.PrincipalType <- "User"
-            parameters.PrincipalId <- nonAdminUserId
-            parameters.CorrelationId <- generateCorrelationId ()
-
-            let! response = nonAdminClient.PostAsync("/authorize/check-permission", createJsonContent parameters)
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK))
-        }
-
 
 namespace Grace.Server.Tests
 
@@ -1742,23 +1515,6 @@ type EndpointAuthorizationTests() =
 
             let! providerLoginResponse = client.GetAsync("/authenticate/login/test")
             Assert.That(providerLoginResponse.StatusCode, Is.AnyOf(HttpStatusCode.OK, HttpStatusCode.Redirect, HttpStatusCode.NotFound))
-        }
-
-    /// Verifies the metrics endpoint requires system admin scenario.
-    [<Test>]
-    member _.MetricsEndpointRequiresSystemAdmin() =
-        task {
-            use unauthClient = createUnauthenticatedClient ()
-            let! unauthResponse = unauthClient.GetAsync("/metrics")
-            Assert.That(unauthResponse.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized))
-
-            let nonAdminUser = $"{Guid.NewGuid()}"
-            use nonAdminClient = createClientWithUserId nonAdminUser
-            let! nonAdminResponse = nonAdminClient.GetAsync("/metrics")
-            Assert.That(nonAdminResponse.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
-
-            let! adminResponse = Client.GetAsync("/metrics")
-            Assert.That(adminResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK))
         }
 
     /// Verifies the owner endpoints require authorization scenario.

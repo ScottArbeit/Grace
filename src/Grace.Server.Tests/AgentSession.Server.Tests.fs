@@ -107,7 +107,7 @@ module private AgentSessionTestHelpers =
     let listActiveAsync parameters = postSessionAsync<AgentSessionListResult> "/agent/session/listActive" parameters
 
 /// Covers agent session server scenarios.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 type AgentSessionServerTests() =
 
     /// Verifies the agent session lifecycle preserves replay conflict wrong repository and stop idempotency scenario.

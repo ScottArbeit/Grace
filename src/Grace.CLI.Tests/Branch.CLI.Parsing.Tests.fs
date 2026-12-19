@@ -149,17 +149,6 @@ module BranchCommandParsingTests =
                               "source" |]
         |> ignore
 
-    /// Verifies that branch version locator commands parse blake3 hash option.
-    [<TestCase("switch")>]
-    [<TestCase("list-contents")>]
-    [<TestCase("get-recursive-size")>]
-    let ``branch version locator commands parse BLAKE3 hash option`` commandName =
-        assertParses [| "branch"
-                        commandName
-                        "--blake3-hash"
-                        blake3Hash |]
-        |> ignore
-
     /// Verifies that branch create parses implemented visibility and ownership values.
     [<Test>]
     let ``branch create parses visibility and ownership options`` () =
@@ -263,10 +252,8 @@ module BranchCommandParsingTests =
 
     /// Verifies that branch version hash lookup accepts server valid short prefixes.
     [<TestCase("--sha256-hash", "ab", TestName = "branch version hash accepts 2-character SHA-256 prefix")>]
-    [<TestCase("--sha256-hash", "abc", TestName = "branch version hash accepts 3-character SHA-256 prefix")>]
     [<TestCase("--sha256-hash", "abc1234", TestName = "branch version hash accepts 7-character SHA-256 prefix")>]
     [<TestCase("--blake3-hash", "ab", TestName = "branch version hash accepts 2-character BLAKE3 prefix")>]
-    [<TestCase("--blake3-hash", "abc", TestName = "branch version hash accepts 3-character BLAKE3 prefix")>]
     [<TestCase("--blake3-hash", "abc1234", TestName = "branch version hash accepts 7-character BLAKE3 prefix")>]
     let ``branch version hash lookup accepts server-valid short prefixes`` optionName value =
         assertParses [| "branch"

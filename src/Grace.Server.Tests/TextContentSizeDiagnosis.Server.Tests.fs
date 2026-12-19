@@ -19,6 +19,7 @@ open Microsoft.Azure.Cosmos
 open NUnit.Framework
 
 /// Exercises the TextContent admin boundary against real retained event documents in isolated Aspire repositories.
+[<Parallelizable(ParallelScope.Self)>]
 type TextContentSizeDiagnosisHttpTests() =
     let route = "/admin/text-content-size/diagnose"
 

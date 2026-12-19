@@ -124,15 +124,12 @@ module LibraryCommandTests =
                 correlationId
         )
 
-    /// Covers each omitted/explicit version and ID combination through both actual parsed command verbs.
+    /// Covers an omitted and an explicit version and ID, each through both actual parsed command verbs. The handler
+    /// resolves the version, the ID and the verb independently, so the cases pair every value with every other.
     [<TestCase("add", false, false)>]
-    [<TestCase("add", false, true)>]
-    [<TestCase("add", true, false)>]
     [<TestCase("add", true, true)>]
-    [<TestCase("remove", false, false)>]
     [<TestCase("remove", false, true)>]
     [<TestCase("remove", true, false)>]
-    [<TestCase("remove", true, true)>]
     let ``catalog mutation uses one selected version and one operation identity`` verb explicitVersion explicitId =
         task {
             let catalog = catalog ()
@@ -202,7 +199,6 @@ module LibraryCommandTests =
 
     /// A failed lookup must prevent both kinds of mutation and preserve the actual SDK error.
     [<TestCase("add")>]
-    [<TestCase("remove")>]
     let ``catalog lookup failure aborts before mutation`` verb =
         task {
             let error = GraceError.Create "lookup denied" correlationId
@@ -229,7 +225,6 @@ module LibraryCommandTests =
         }
 
     /// A catalog change between lookup and mutation stays visible as stale with no reread or retry.
-    [<TestCase("add")>]
     [<TestCase("remove")>]
     let ``stale catalog response returns unchanged without retrying the request`` verb =
         task {
@@ -273,7 +268,6 @@ module LibraryCommandTests =
 
     /// Explicit empty GUIDs retain server validation semantics rather than becoming implicit defaults.
     [<TestCase("add")>]
-    [<TestCase("remove")>]
     let ``explicit zero GUID values do not trigger lookup or identity generation`` verb =
         task {
             let mutable lookups, generated, mutations = 0, 0, 0

@@ -62,6 +62,16 @@ type StoredGrainDocument<'T>(save: 'T -> obj, load: obj -> 'T, createEmpty: unit
     /// How many clears were attempted, whether or not they succeeded.
     member val ClearAttempts = 0 with get, set
 
+    /// How many of the next `ReadStateAsync` reloads return the document as it was before the last committed write,
+    /// with that version's ETag, the way a read from a Cosmos replica that hasn't caught up does.
+    member val StaleReads = 0 with get, set
+
+    /// The document and version before the last committed write, which a stale read returns.
+    member val PreviousDocument: obj option = None with get, set
+
+    /// The version before the last committed write.
+    member val PreviousVersion = 0L with get, set
+
     /// The stored document's ETag, or null when nothing is stored.
     member this.CurrentEtag = if this.Document.IsSome then $"v{this.Version}" else null
 
@@ -95,13 +105,26 @@ type StoredGrainDocument<'T>(save: 'T -> obj, load: obj -> 'T, createEmpty: unit
                 try
                     this.BeforeRead()
 
-                    current.Value <-
-                        this.Document
-                        |> Option.map load
-                        |> Option.defaultWith createEmpty
+                    if this.StaleReads > 0 then
+                        this.StaleReads <- this.StaleReads - 1
 
-                    etag.Value <- this.CurrentEtag
-                    recordExists.Value <- this.Document.IsSome
+                        current.Value <-
+                            this.PreviousDocument
+                            |> Option.map load
+                            |> Option.defaultWith createEmpty
+
+                        etag.Value <- if this.PreviousDocument.IsSome then $"v{this.PreviousVersion}" else null
+
+                        recordExists.Value <- this.PreviousDocument.IsSome
+                    else
+                        current.Value <-
+                            this.Document
+                            |> Option.map load
+                            |> Option.defaultWith createEmpty
+
+                        etag.Value <- this.CurrentEtag
+                        recordExists.Value <- this.Document.IsSome
+
                     Task.CompletedTask
                 with
                 | ex -> Task.FromException ex
@@ -113,6 +136,8 @@ type StoredGrainDocument<'T>(save: 'T -> obj, load: obj -> 'T, createEmpty: unit
                         raise (staleEtag ())
 
                     this.BeforeCommit current.Value
+                    this.PreviousDocument <- this.Document
+                    this.PreviousVersion <- this.Version
                     this.Document <- Some(save current.Value)
                     this.Version <- this.Version + 1L
                     this.Writes <- this.Writes + 1

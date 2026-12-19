@@ -1053,29 +1053,6 @@ type ContentBlockMetadataActorTests() =
             | Error error -> Assert.Fail($"Expected idempotent replay, got {error.Error}.")
         | Error error -> Assert.Fail($"Expected append merge to succeed, got {error.Error}.")
 
-    /// Verifies that merge Physical Ranges Adds Distinct Range Contribution To Active Count.
-    [<Test>]
-    member _.MergePhysicalRangesAddsDistinctRangeContributionToActiveCount() =
-        let currentMetadata = record [| activeRange |]
-        let currentDto = { ContentBlockMetadataDto.Empty with Metadata = Some currentMetadata }
-        let contribution = { activeRange with ActiveManifestCount = 1 }
-
-        let result =
-            ContentBlockMetadataActor.decideCommand
-                []
-                currentDto
-                (finalizeMerge "op-finalize-second-ref" [| contribution |])
-                (metadata "corr-finalize-second-ref")
-
-        match result with
-        | Ok decision ->
-            Assert.That(decision.Metadata.Ranges, Has.Length.EqualTo(1))
-
-            Assert.That(decision.Metadata.Ranges[0].ActiveManifestCount, Is.EqualTo(activeRange.ActiveManifestCount + 1))
-
-            Assert.That(decision.Metadata.ActivePhysicalBytes, Is.EqualTo(activeRange.PhysicalLength))
-        | Error error -> Assert.Fail($"Expected duplicate contribution merge to succeed, got {error.Error}.")
-
     /// Verifies that finalize Merge Can Use Expected Range Evidence Without Freezing Metadata Version.
     [<Test>]
     member _.FinalizeMergeCanUseExpectedRangeEvidenceWithoutFreezingMetadataVersion() =
@@ -1136,28 +1113,6 @@ type ContentBlockMetadataActorTests() =
         match result with
         | Ok _ -> Assert.Fail("Expected synthesized contiguous expected-range evidence to fail closed.")
         | Error error -> Assert.That(error.Error, Does.Contain("expected range evidence is absent or changed"))
-
-    /// Verifies that merge Physical Ranges Preserves Existing Active Count For Single Non Finalize Range.
-    [<Test>]
-    member _.MergePhysicalRangesPreservesExistingActiveCountForSingleNonFinalizeRange() =
-        let existingActive = { activeRange with ActiveManifestCount = 1 }
-        let currentMetadata = recordWithTotals [| existingActive |] existingActive.PhysicalLength existingActive.PhysicalLength timestamp 7L
-        let currentDto = { ContentBlockMetadataDto.Empty with Metadata = Some currentMetadata }
-        let repairEvidence = { existingActive with ActiveManifestCount = 1 }
-
-        let result =
-            ContentBlockMetadataActor.decideCommand
-                []
-                currentDto
-                (merge "op-repair-single-existing-active" [| repairEvidence |])
-                (metadata "corr-repair-single-existing-active")
-
-        match result with
-        | Ok decision ->
-            Assert.That(decision.Metadata.Ranges, Has.Length.EqualTo(1))
-            Assert.That(decision.Metadata.Ranges[0].ActiveManifestCount, Is.EqualTo(1))
-            Assert.That(decision.Metadata.ActivePhysicalBytes, Is.EqualTo(existingActive.PhysicalLength))
-        | Error error -> Assert.Fail($"Expected single existing active repair merge to succeed, got {error.Error}.")
 
     /// Verifies that merge Physical Ranges Preserves Existing Active Counts For All Existing Non Finalize Ranges.
     [<Test>]

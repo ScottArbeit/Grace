@@ -174,12 +174,12 @@ module MissingDirectoryVersionRecoveryHelpers =
         }
 
     /// Checks that the branch's latest Save is the local root, and that the server's tree from that Save's Reference holds
-    /// every DirectoryVersion it names and every saved file. Returns the tree's DirectoryVersion ids.
+    /// every DirectoryVersion it names and every saved file. Returns local status and the tree.
     ///
     /// The tree is read through the Save's ReferenceId, not by root hashes: a recovery after a refused Reference leaves
     /// the refused attempt's root stored with the same hash pair as the recovered root, and a lookup by hash answers that
     /// two DirectoryVersions with one hash pair are ambiguous.
-    let assertLatestSaveIsCompleteAsync (saved: SavedRepository) =
+    let assertLatestSaveTreeIsCompleteAsync (saved: SavedRepository) =
         task {
             let! status = Grace.CLI.Services.readGraceStatusFile ()
             let! branch = BranchServerTestHelpers.getBranchAsync (string saved.RepositoryId) (string saved.BranchId)
@@ -224,7 +224,19 @@ module MissingDirectoryVersionRecoveryHelpers =
             for relativePath in savedFiles do
                 Assert.That(files, Does.Contain(relativePath))
 
-            return status, treeIds
+            return status, tree
+        }
+
+    /// `assertLatestSaveTreeIsCompleteAsync`, returning the tree's DirectoryVersion ids.
+    let assertLatestSaveIsCompleteAsync (saved: SavedRepository) =
+        task {
+            let! status, tree = assertLatestSaveTreeIsCompleteAsync saved
+
+            return
+                status,
+                tree
+                |> Array.map (fun directoryVersion -> directoryVersion.DirectoryVersionId)
+                |> Set.ofArray
         }
 
     /// Matches one id in its dashed or compact form, in either case.

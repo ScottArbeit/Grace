@@ -1068,6 +1068,8 @@ module Repository =
                     | Ok _ ->
                         let parameters =
                             Repository.GetBranchesParameters(
+                                // The table resolves parent names and promotions from the same listing.
+                                MaxCount = 1000,
                                 OwnerId = graceIds.OwnerIdString,
                                 OwnerName = graceIds.OwnerName,
                                 OrganizationId = graceIds.OrganizationIdString,

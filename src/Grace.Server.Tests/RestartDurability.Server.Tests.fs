@@ -707,6 +707,224 @@ module internal PendingRemovalRestartScenario =
                     })
         }
 
+/// Reads what the hosted silo stored, straight from the emulator's Cosmos container, and calls its grains through a real
+/// Orleans client. Shared by the physical-deletion restart scenarios and #1160's expiry checks.
+module HostedGrainProbes =
+    open Grace.Types.ManifestContributionAccounting
+    open Microsoft.Azure.Cosmos
+    open Orleans
+    open System.Text.Json
+    open System.Threading.Tasks
+
+    /// Bounds one read or call, so no single step can hang a test.
+    let bounded (work: Task<'T>) = work.WaitAsync(TimeSpan.FromSeconds(30.0))
+
+    /// Bounds one call that returns no value.
+    let boundedAction (work: Task) = work.WaitAsync(TimeSpan.FromSeconds(30.0))
+
+    /// Runs `useClient` with a real Orleans client connected to the hosted silo, and returns its result.
+    let withClusterClientAsync (state: TestHostState) (useClient: IClusterClient -> Task<'T>) =
+        task {
+            let result = ref Unchecked.defaultof<'T>
+
+            do!
+                AspireTestHost.OrleansClient.withClientAsync state (fun client ->
+                    task {
+                        let! value = useClient client
+                        result.Value <- value
+                    }
+                    :> Task)
+
+            return result.Value
+        }
+
+    /// Reads whether one exact relationship is stored, from the emulator's Cosmos container.
+    let relationshipPresentAsync (state: TestHostState) relationship =
+        task {
+            let key =
+                match ExactRelationshipKey.create relationship with
+                | Ok key -> key
+                | Error error -> invalidOp error
+
+            use client = AspireTestHost.createCosmosClient state
+            let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
+
+            try
+                let! _ =
+                    bounded (
+                        container.ReadItemAsync<JsonElement>(
+                            key.ItemId,
+                            PartitionKeyBuilder()
+                                .Add(key.PartitionKey)
+                                .Add("ExactRelationship")
+                                .Add(key.ItemId)
+                                .Build()
+                        )
+                    )
+
+                return true
+            with
+            | :? CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound -> return false
+        }
+
+    /// Waits up to `timeout` for one exact relationship to be present or absent, and reports whether it got there.
+    let waitForRelationshipAsync state relationship (expectedPresent: bool) (timeout: TimeSpan) =
+        task {
+            let deadline = DateTime.UtcNow + timeout
+            let! first = relationshipPresentAsync state relationship
+            let mutable present = first
+
+            while present <> expectedPresent
+                  && DateTime.UtcNow < deadline do
+                do! Task.Delay(TimeSpan.FromMilliseconds(250.0))
+                let! next = relationshipPresentAsync state relationship
+                present <- next
+
+            return present = expectedPresent
+        }
+
+    /// Holds the host's reminder-service lock while `work` runs, so its ReminderService delivers no Reminder until the
+    /// test has delivered its own (#1220). The service runs only while it holds this lock, and retries each second.
+    /// One client acquires, runs `work` and releases; once an acquire has been sent, release runs whatever happens, and
+    /// a failure of `work` wins over a failed release. Release is holder-checked, so it changes nothing unless this
+    /// holder holds the lock.
+    let withReminderServicePausedAsync (state: TestHostState) (work: unit -> Task) =
+        AspireTestHost.OrleansClient.withClientAsync state (fun client ->
+            task {
+                let reminderLock = client.GetGrain<Grace.Actors.Interfaces.IGlobalLockActor>(Grace.Actors.Constants.LockName.ReminderLock)
+                let holder = $"physical-deletion-test-{Guid.NewGuid():N}"
+                let acquireSent = ref false
+                let acquired = ref false
+                let failure = ref None
+
+                try
+                    let giveUpAt = DateTime.UtcNow.AddMinutes(2.0)
+
+                    while not acquired.Value && DateTime.UtcNow < giveUpAt do
+                        acquireSent.Value <- true
+                        let! locked = reminderLock.AcquireLock(holder)
+                        acquired.Value <- locked
+
+                        if not locked then do! Task.Delay(TimeSpan.FromSeconds(1.0))
+
+                    Assert.That(acquired.Value, Is.True, "The reminder service's lock was not acquired.")
+                    do! work ()
+                with
+                | ex -> failure.Value <- Some ex
+
+                // The finally: release on the same client, before withClientAsync stops and disposes it. The lock has no
+                // expiry, so release tries up to 3 times, 1 s apart, within 30 s in all. `releaseFailure` holds a fixed
+                // name for the last failure: an exception's type name, or "Error" for a confirmed holder's Error answer.
+                let releaseFailure = ref None
+
+                if acquireSent.Value then
+                    let releaseDeadline = DateTime.UtcNow.AddSeconds(30.0)
+                    let timeLeft () = max TimeSpan.Zero (releaseDeadline - DateTime.UtcNow)
+                    let attempts = ref 0
+                    let finished = ref false
+                    let faulted = ref false
+
+                    while not finished.Value
+                          && attempts.Value < 3
+                          && timeLeft () > TimeSpan.Zero do
+                        attempts.Value <- attempts.Value + 1
+
+                        try
+                            let! released =
+                                reminderLock
+                                    .ReleaseLock(holder)
+                                    .WaitAsync(timeLeft ())
+
+                            finished.Value <- true
+
+                            match released with
+                            | Ok () -> releaseFailure.Value <- None
+                            // An Error means this holder doesn't hold the lock (GlobalLock.Actor.fs:57-69). That's harmless
+                            // unless this holder's acquire confirmed and no earlier attempt may have released it.
+                            | Error _ when acquired.Value && not faulted.Value -> releaseFailure.Value <- Some "Error"
+                            | Error _ -> releaseFailure.Value <- None
+                        with
+                        | ex ->
+                            faulted.Value <- true
+                            releaseFailure.Value <- Some(ex.GetType().Name)
+
+                        if not finished.Value && attempts.Value < 3 then
+                            do! Task.Delay(min (TimeSpan.FromSeconds(1.0)) (timeLeft ()))
+
+                let releaseMessage = "The reminder service's lock was not released; later tests may see delayed Reminder processing."
+
+                match failure.Value, releaseFailure.Value with
+                | Some ex, releaseError ->
+                    if releaseError.IsSome then
+                        TestContext.Progress.WriteLine(releaseMessage)
+                        TestContext.Progress.Flush()
+
+                    System
+                        .Runtime
+                        .ExceptionServices
+                        .ExceptionDispatchInfo
+                        .Capture(ex)
+                        .Throw()
+                | None, Some failureName -> Assert.Fail($"{releaseMessage} ({failureName})")
+                | None, None -> ()
+            })
+
+    /// What Cosmos holds for one DirectoryVersion grain: its stored events, or no events (cleared or never written).
+    type StoredRecord =
+        | Events of count: int
+        | NoEvents of documents: int
+
+    /// Reports whether a stored DirectoryVersion record holds no events.
+    let isCleared record =
+        match record with
+        | NoEvents _ -> true
+        | Events _ -> false
+
+    /// Reads one DirectoryVersion grain's persisted record from its repository's partition, where DirectoryVersion state
+    /// is stored, and counts its events. Strict reads reject unexpected state shapes.
+    let readDirectoryVersionRecordAsync requireEventArray (state: TestHostState) (repositoryId: RepositoryId) (directoryVersionId: DirectoryVersionId) =
+        task {
+            use client = AspireTestHost.createCosmosClient state
+            let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
+
+            let query =
+                QueryDefinition("SELECT * FROM c WHERE c.PartitionKey = @scope AND c.PartitionKey2 = @grainType")
+                    .WithParameter("@scope", string repositoryId)
+                    .WithParameter("@grainType", Grace.Actors.Constants.StateName.DirectoryVersion)
+
+            use iterator = container.GetItemQueryIterator<JsonElement>(query)
+
+            let names =
+                [
+                    $"{directoryVersionId:N}"
+                    $"{directoryVersionId:D}"
+                ]
+
+            let counts = ResizeArray<int>()
+
+            while iterator.HasMoreResults do
+                let! page = bounded (iterator.ReadNextAsync())
+
+                page
+                |> Seq.filter (fun document ->
+                    let id = document.GetProperty("id").GetString()
+
+                    names
+                    |> List.exists (fun name -> id.Contains(name, StringComparison.OrdinalIgnoreCase)))
+                |> Seq.map (fun document ->
+                    match document.TryGetProperty "State" with
+                    | true, stored when stored.ValueKind = JsonValueKind.Array -> stored.GetArrayLength()
+                    | true, stored when stored.ValueKind = JsonValueKind.Null -> 0
+                    | false, _ -> 0
+                    | true, stored when requireEventArray ->
+                        invalidOp $"DirectoryVersion {directoryVersionId}'s stored record has a {stored.ValueKind} State, not an event array."
+                    | _ -> 0)
+                |> counts.AddRange
+
+            let events = Seq.sum counts
+            return if events > 0 then Events events else NoEvents counts.Count
+        }
+
 /// #1157 physical deletion delivered through the production Reminder grain, interrupted before the shared restart and
 /// retried after it by Grace.Server's own reminder service. Each scenario saves a root DirectoryVersion holding one
 /// manifest, removes its reference root through the Reference's own physical-deletion reminder, and schedules the
@@ -729,6 +947,7 @@ module internal PhysicalDeletionRestartScenarios =
     open Orleans
     open System.Text.Json
     open System.Threading.Tasks
+    open HostedGrainProbes
 
     /// How the first physical-deletion pass is interrupted before the shared restart.
     type Interruption =
@@ -768,12 +987,6 @@ module internal PhysicalDeletionRestartScenarios =
         | Kept of GraceError
         | ReplyLost
 
-    /// Bounds one read or call, so no single step can hang the scenario.
-    let private bounded (work: Task<'T>) = work.WaitAsync(TimeSpan.FromSeconds(30.0))
-
-    /// Bounds one call that returns no value.
-    let private boundedAction (work: Task) = work.WaitAsync(TimeSpan.FromSeconds(30.0))
-
     /// Delivers one reminder the way `ReminderService` does.
     let private deliverAsync (reminder: IReminderActor) (correlationId: CorrelationId) =
         task {
@@ -787,113 +1000,6 @@ module internal PhysicalDeletionRestartScenarios =
                 | Error error -> return Kept error
             with
             | ReminderReplyLost _ -> return ReplyLost
-        }
-
-    /// Runs `useClient` with a real Orleans client connected to the hosted silo, and returns its result.
-    let private withClusterClientAsync (state: TestHostState) (useClient: IClusterClient -> Task<'T>) =
-        task {
-            let result = ref Unchecked.defaultof<'T>
-
-            do!
-                AspireTestHost.OrleansClient.withClientAsync state (fun client ->
-                    task {
-                        let! value = useClient client
-                        result.Value <- value
-                    }
-                    :> Task)
-
-            return result.Value
-        }
-
-    /// Reads whether one exact relationship is stored, from the emulator's Cosmos container.
-    let private relationshipPresentAsync (state: TestHostState) relationship =
-        task {
-            let key =
-                match ExactRelationshipKey.create relationship with
-                | Ok key -> key
-                | Error error -> invalidOp error
-
-            use client = AspireTestHost.createCosmosClient state
-            let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
-
-            try
-                let! _ =
-                    bounded (
-                        container.ReadItemAsync<JsonElement>(
-                            key.ItemId,
-                            PartitionKeyBuilder()
-                                .Add(key.PartitionKey)
-                                .Add("ExactRelationship")
-                                .Add(key.ItemId)
-                                .Build()
-                        )
-                    )
-
-                return true
-            with
-            | :? CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound -> return false
-        }
-
-    /// Waits up to `timeout` for one exact relationship to be present or absent, and reports whether it got there.
-    let private waitForRelationshipAsync state relationship (expectedPresent: bool) (timeout: TimeSpan) =
-        task {
-            let deadline = DateTime.UtcNow + timeout
-            let! first = relationshipPresentAsync state relationship
-            let mutable present = first
-
-            while present <> expectedPresent
-                  && DateTime.UtcNow < deadline do
-                do! Task.Delay(TimeSpan.FromMilliseconds(250.0))
-                let! next = relationshipPresentAsync state relationship
-                present <- next
-
-            return present = expectedPresent
-        }
-
-    /// What Cosmos holds for one DirectoryVersion grain: its stored events, or no events (cleared or never written).
-    type StoredRecord =
-        | Events of count: int
-        | NoEvents of documents: int
-
-    /// Reads one DirectoryVersion grain's persisted record from its repository's partition, where DirectoryVersion state
-    /// is stored, and counts its events.
-    let private readDirectoryVersionRecordAsync (state: TestHostState) (repositoryId: RepositoryId) (directoryVersionId: DirectoryVersionId) =
-        task {
-            use client = AspireTestHost.createCosmosClient state
-            let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
-
-            let query =
-                QueryDefinition("SELECT * FROM c WHERE c.PartitionKey = @scope AND c.PartitionKey2 = @grainType")
-                    .WithParameter("@scope", string repositoryId)
-                    .WithParameter("@grainType", Grace.Actors.Constants.StateName.DirectoryVersion)
-
-            use iterator = container.GetItemQueryIterator<JsonElement>(query)
-
-            let names =
-                [
-                    $"{directoryVersionId:N}"
-                    $"{directoryVersionId:D}"
-                ]
-
-            let counts = ResizeArray<int>()
-
-            while iterator.HasMoreResults do
-                let! page = bounded (iterator.ReadNextAsync())
-
-                page
-                |> Seq.filter (fun document ->
-                    let id = document.GetProperty("id").GetString()
-
-                    names
-                    |> List.exists (fun name -> id.Contains(name, StringComparison.OrdinalIgnoreCase)))
-                |> Seq.map (fun document ->
-                    match document.TryGetProperty "State" with
-                    | true, stored when stored.ValueKind = JsonValueKind.Array -> stored.GetArrayLength()
-                    | _ -> 0)
-                |> counts.AddRange
-
-            let events = Seq.sum counts
-            return if events > 0 then Events events else NoEvents counts.Count
         }
 
     /// Fails preparation with a plain exception, so the shared restart fixture keeps running and the scenario's own
@@ -998,7 +1104,7 @@ module internal PhysicalDeletionRestartScenarios =
                 require rootWritten "The save did not write the reference-root edge within 60 seconds."
                 let! edgeWritten = waitForRelationshipAsync state (ExactRelationship.DirectoryVersionManifest edge) true (TimeSpan.FromSeconds(60.0))
                 require edgeWritten "The save did not write the manifest edge within 60 seconds."
-                let! recordBeforePass = readDirectoryVersionRecordAsync state repositoryGuid root.DirectoryVersionId
+                let! recordBeforePass = readDirectoryVersionRecordAsync false state repositoryGuid root.DirectoryVersionId
 
                 require
                     (match recordBeforePass with
@@ -1045,9 +1151,35 @@ module internal PhysicalDeletionRestartScenarios =
                             let! counterBeforePass = getCounterAsync ()
                             require (counterBeforePass.Count = 1L) $"The save should leave one holder; the counter has {counterBeforePass.Count}."
 
-                            // Reclaiming the reference runs through the Reference's own physical-deletion reminder, which
-                            // removes the reference-root edge, so nothing points at the root any more.
-                            let referenceReminderId = Guid.NewGuid()
+                            // The root's reclaim reminder, under the id the Save's expiry hands off to, due a day out so
+                            // only this test delivers it before the restart. The expiry's hand-off keeps a reminder
+                            // already stored under that id, so the scenario runs the DirectoryVersion's pass itself.
+                            let reminderId = Grace.Actors.DirectoryVersion.rootReclaimReminderId repositoryGuid referenceId root.DirectoryVersionId
+                            let correlationId = generateCorrelationId ()
+
+                            let reminder =
+                                ReminderDto.CreateWithId
+                                    reminderId
+                                    Grace.Actors.Constants.ActorName.DirectoryVersion
+                                    $"directoryversion/{root.DirectoryVersionId:N}"
+                                    (Guid.Parse ownerId)
+                                    (Guid.Parse organizationId)
+                                    repositoryGuid
+                                    ReminderTypes.PhysicalDeletion
+                                    farFuture
+                                    (ReminderState.DirectoryVersionPhysicalDeletion(
+                                        { DeleteReason = "restart-physical-deletion"; CorrelationId = correlationId }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
+                                    ))
+                                    correlationId
+
+                            let reminderActor = client.GetGrain<IReminderActor>(reminderId)
+                            do! boundedAction (reminderActor.Create reminder correlationId)
+
+                            // The Save's automatic expiry, fired now, deletes the Reference and its reference-root edge, so
+                            // nothing points at the root any more, and hands the root to reclaim. A physical-deletion
+                            // reminder under any other id comes only from a logical delete, and the Reference keeps itself
+                            // when that delete isn't stored.
+                            let referenceReminderId = Grace.Actors.Reference.automaticPhysicalDeletionReminderId repositoryGuid referenceId
                             let referenceCorrelationId = generateCorrelationId ()
 
                             let referenceReminder =
@@ -1115,29 +1247,14 @@ module internal PhysicalDeletionRestartScenarios =
                                         return Some stagedRecord
                                     }
 
-                            // The DirectoryVersion's physical-deletion reminder, as its logical delete schedules it, due a
-                            // day out so only this test delivers it before the restart.
-                            let reminderId = Guid.NewGuid()
-                            let correlationId = generateCorrelationId ()
-
-                            let reminder =
-                                ReminderDto.CreateWithId
-                                    reminderId
-                                    Grace.Actors.Constants.ActorName.DirectoryVersion
-                                    $"directoryversion/{root.DirectoryVersionId:N}"
-                                    (Guid.Parse ownerId)
-                                    (Guid.Parse organizationId)
-                                    repositoryGuid
-                                    ReminderTypes.PhysicalDeletion
-                                    farFuture
-                                    (ReminderState.DirectoryVersionPhysicalDeletion(
-                                        { DeleteReason = "restart-physical-deletion"; CorrelationId = correlationId }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
-                                    ))
-                                    correlationId
-
-                            let reminderActor = client.GetGrain<IReminderActor>(reminderId)
-                            do! boundedAction (reminderActor.Create reminder correlationId)
                             let! asCreated = bounded (reminderActor.Get correlationId)
+
+                            require
+                                (asCreated.ReminderId = reminderId
+                                 && asCreated.CorrelationId = correlationId
+                                 && asCreated.ReminderTime > getCurrentInstant ())
+                                $"The expiry's hand-off replaced the root's reclaim reminder: {serialize asCreated}."
+
                             let boundary = ReminderReplyLossBoundary(reminderActor)
 
                             let! outcome =
@@ -1148,7 +1265,7 @@ module internal PhysicalDeletionRestartScenarios =
                             let! counterAfterPass = getCounterAsync ()
                             let! edgePresentAfterPass = relationshipPresentAsync state (ExactRelationship.DirectoryVersionManifest edge)
                             let! workflowAfterPass = getWorkflowAsync ()
-                            let! recordAfterPass = readDirectoryVersionRecordAsync state repositoryGuid root.DirectoryVersionId
+                            let! recordAfterPass = readDirectoryVersionRecordAsync false state repositoryGuid root.DirectoryVersionId
                             let! reminderAfterPass = bounded (reminderActor.Get correlationId)
 
                             // A new holder reaches the same manifest between the interrupted pass and its retry.
@@ -1271,12 +1388,6 @@ module internal PhysicalDeletionRestartScenarios =
             $"{description}: the workflow carries the revision of the 1-to-0 crossing."
         )
 
-    /// Reports whether a stored DirectoryVersion record holds no events.
-    let private isCleared record =
-        match record with
-        | NoEvents _ -> true
-        | Events _ -> false
-
     /// Checks the interrupted pass, waits for Grace.Server's reminder service to retry it after the restart, and checks
     /// that the manifest was released exactly once, the intervening add kept, and the DirectoryVersion's record cleared.
     let verifyAfterRestartAsync (context: Context) =
@@ -1381,9 +1492,9 @@ module internal PhysicalDeletionRestartScenarios =
             | Some (Error ex) -> Assert.Fail($"The stopped-server edit failed: {ex}")
             | None -> Assert.Fail("The stopped-server edit did not run.")
 
-            // The retry is Grace.Server's own reminder service, which polls every minute and deletes a reminder only when
-            // its delivery answers Ok. Waits at most four minutes; each check is bounded by the time left, at least one
-            // second, so the wait can overrun by at most one poll delay plus one second.
+            // The retry is Grace.Server's own reminder service, which polls every five seconds in hosted runs and deletes a
+            // reminder only when its delivery answers Ok. Waits at most four minutes; each check is bounded by the time
+            // left, at least one second, so the wait can overrun by at most one poll delay plus one second.
             let! retryCompleted, counterFinal, workflowFinal =
                 withClusterClientAsync state (fun client ->
                     task {
@@ -1430,7 +1541,7 @@ module internal PhysicalDeletionRestartScenarios =
                     })
 
             let! edgePresentFinal = relationshipPresentAsync state (ExactRelationship.DirectoryVersionManifest prepared.Edge)
-            let! recordFinal = readDirectoryVersionRecordAsync state prepared.RepositoryId prepared.DirectoryVersionId
+            let! recordFinal = readDirectoryVersionRecordAsync false state prepared.RepositoryId prepared.DirectoryVersionId
 
             // After the retry: no second decrement, the intervening add kept, the pending entry confirmed, the edge gone,
             // the workflow the DirectoryVersion's release, the record cleared, and the reminder deleted.

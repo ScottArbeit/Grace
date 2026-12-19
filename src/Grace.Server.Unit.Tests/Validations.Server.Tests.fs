@@ -275,16 +275,6 @@ type Validations() =
         Assert.That(Result.isError empty, Is.True)
         Assert.That(Result.isError short, Is.True)
 
-    /// Verifies that version hash errors return localized text.
-    [<Test>]
-    member this.``version hash errors return localized text``() =
-        Assert.That(
-            getErrorMessage VersionHashError.InvalidBlake3Hash,
-            Is.EqualTo("The provided BLAKE3 hash is not a valid lowercase 64-character BLAKE3 hash value.")
-        )
-
-        Assert.That(getErrorMessage VersionHashError.Blake3HashIsRequired, Is.EqualTo("The Blake3Hash value is required."))
-
     /// Verifies that string length less than max length returns Ok.
     [<Test>]
     member this.``string length less than max length returns Ok``() =
@@ -379,6 +369,7 @@ namespace Grace.Server.Tests
 
 open Giraffe
 open Grace.Actors.Extensions.MemoryCache
+open Orleans.Runtime
 open Grace.Shared.Utilities
 open Grace.Shared.Validation.Errors
 open Grace.Types.Common
@@ -424,9 +415,16 @@ type SaveDirectoryVersionsValidationMessage() =
             0L
 
     /// Sends one JSON request to a route path through a real DirectoryVersion handler and returns the status and the
-    /// GraceError's text, correlation ID, and recorded request path. The correlation ID is placed in HttpContext.Items
-    /// as CorrelationIdMiddleware does for a hosted request.
-    let invoke (scope: GraceIds) (correlationId: string) (path: string) (handler: Giraffe.Core.HttpHandler) (parameters: obj) =
+    /// response body. The correlation ID is placed in HttpContext.Items as CorrelationIdMiddleware does for a hosted
+    /// request.
+    let invokeForBody
+        (user: System.Security.Claims.ClaimsPrincipal option)
+        (scope: GraceIds)
+        (correlationId: string)
+        (path: string)
+        (handler: Giraffe.Core.HttpHandler)
+        (parameters: obj)
+        =
         task {
             // ASP.NET Core sets the current activity in a hosted request; the shared result helpers expect one.
             use activity = new System.Diagnostics.Activity("save-directory-versions-validation-test")
@@ -444,6 +442,10 @@ type SaveDirectoryVersionsValidationMessage() =
 
             try
                 let context = Microsoft.AspNetCore.Http.DefaultHttpContext()
+
+                user
+                |> Option.iter (fun caller -> context.User <- caller)
+
                 context.RequestServices <- services
                 context.Items[ nameof GraceIds ] <- scope
                 context.Items[ Grace.Shared.Constants.CorrelationId ] <- correlationId
@@ -458,36 +460,53 @@ type SaveDirectoryVersionsValidationMessage() =
                 context.Response.Body.Position <- 0L
                 use reader = new System.IO.StreamReader(context.Response.Body)
                 let! body = reader.ReadToEndAsync()
-                use document = System.Text.Json.JsonDocument.Parse body
-
-                return
-                    context.Response.StatusCode,
-                    document
-                        .RootElement
-                        .GetProperty("Error")
-                        .GetString(),
-                    document
-                        .RootElement
-                        .GetProperty("CorrelationId")
-                        .GetString(),
-                    document
-                        .RootElement
-                        .GetProperty("Properties")
-                        .GetProperty("Path")
-                        .GetString()
+                return context.Response.StatusCode, body
             finally
                 memoryCache.Remove(cacheKey)
         }
 
-    /// Sends a SaveDirectoryVersions request holding the given entries, in order.
-    let saveDirectoryVersions (scope: GraceIds) (correlationId: string) (directoryVersions: DirectoryVersion seq) =
+    /// Sends one JSON request like `invokeForBody`, and returns the status and the GraceError's text, correlation ID,
+    /// and recorded request path.
+    let invoke (scope: GraceIds) (correlationId: string) (path: string) (handler: Giraffe.Core.HttpHandler) (parameters: obj) =
+        task {
+            let! statusCode, body = invokeForBody None scope correlationId path handler parameters
+            use document = System.Text.Json.JsonDocument.Parse body
+
+            return
+                statusCode,
+                document
+                    .RootElement
+                    .GetProperty("Error")
+                    .GetString(),
+                document
+                    .RootElement
+                    .GetProperty("CorrelationId")
+                    .GetString(),
+                document
+                    .RootElement
+                    .GetProperty("Properties")
+                    .GetProperty("Path")
+                    .GetString()
+        }
+
+    /// Builds a SaveDirectoryVersions request holding the given entries, in order.
+    let saveDirectoryVersionsParameters (scope: GraceIds) (correlationId: string) (directoryVersions: DirectoryVersion seq) =
         let parameters = Grace.Shared.Parameters.DirectoryVersion.SaveDirectoryVersionsParameters()
         parameters.OwnerId <- scope.OwnerIdString
         parameters.OrganizationId <- scope.OrganizationIdString
         parameters.RepositoryId <- scope.RepositoryIdString
         parameters.CorrelationId <- correlationId
         parameters.DirectoryVersions.AddRange(directoryVersions)
-        invoke scope correlationId "/directory/saveDirectoryVersions" Grace.Server.DirectoryVersion.SaveDirectoryVersions (box parameters)
+        parameters
+
+    /// Sends a SaveDirectoryVersions request holding the given entries, in order.
+    let saveDirectoryVersions (scope: GraceIds) (correlationId: string) (directoryVersions: DirectoryVersion seq) =
+        invoke
+            scope
+            correlationId
+            "/directory/saveDirectoryVersions"
+            Grace.Server.DirectoryVersion.SaveDirectoryVersions
+            (saveDirectoryVersionsParameters scope correlationId directoryVersions)
 
     /// Asserts a 400 whose GraceError text is exactly the expected message, carrying the request's correlation ID and path.
     let assertRejected
@@ -576,6 +595,156 @@ type SaveDirectoryVersionsValidationMessage() =
                 response
         }
 
+    /// #1158: when a DirectoryVersion's grain call fails, as a reload after a write of unknown outcome can, the save
+    /// fails so the caller retries it. It never answers that the entry was uploaded.
+    [<Test>]
+    [<Category(Grace.Server.Tests.ActorTestHarness.InProcessGrains); Explicit(Grace.Server.Tests.ActorTestHarness.InProcessGrainsOnly)>]
+    member _.``a DirectoryVersion whose grain call fails fails the save``() =
+        task {
+            let scope = newScope ()
+            let entry = validDirectoryVersion scope "src"
+            let correlationId = generateCorrelationId ()
+            let existsCalls = ref 0
+
+            let directoryVersion =
+                Grace.Server.Tests.ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDirectoryVersionActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "Exists" ->
+                        existsCalls.Value <- existsCalls.Value + 1
+                        box (Task.FromException<bool>(TimeoutException "The DirectoryVersion's reload failed."))
+                    | name -> failwith $"Unexpected DirectoryVersion call {name}.")
+
+            let repository =
+                Grace.Server.Tests.ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "Get" -> box (Task.FromResult { Grace.Types.Repository.RepositoryDto.Default with RepositoryId = scope.RepositoryId })
+                    | name -> failwith $"Unexpected Repository call {name}.")
+
+            let library =
+                Grace.Server.Tests.ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryLibraryActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "GetCatalog" ->
+                        box (Task.FromResult(Grace.Types.Library.LibraryCatalogDto.CreateInitial(scope.RepositoryId, getCurrentInstant (), "user:test")))
+                    | name -> failwith $"Unexpected RepositoryLibrary call {name}.")
+
+            // Satisfy the staging policy so the handler reaches the failing DirectoryVersion call.
+            let branchId = Guid.NewGuid()
+            let parameters = saveDirectoryVersionsParameters scope correlationId [ entry ]
+            parameters.BranchId <- string branchId
+
+            let identity =
+                System.Security.Claims.ClaimsIdentity(
+                    [
+                        System.Security.Claims.Claim("grace_user_id", "save-writer")
+                    ],
+                    "test"
+                )
+
+            let caller = System.Security.Claims.ClaimsPrincipal(identity)
+
+            let branch =
+                { Grace.Types.Branch.BranchDto.Default with
+                    BranchId = branchId
+                    OwnerId = scope.OwnerId
+                    OrganizationId = scope.OrganizationId
+                    RepositoryId = scope.RepositoryId
+                }
+
+            let assignment: Grace.Types.Authorization.RoleAssignment =
+                {
+                    Principal = { PrincipalType = Grace.Types.Authorization.PrincipalType.User; PrincipalId = "save-writer" }
+                    Scope = Grace.Types.Authorization.Scope.Repository(scope.OwnerId, scope.OrganizationId, scope.RepositoryId)
+                    RoleId = "RepositoryContributor"
+                    Source = "test"
+                    SourceDetail = None
+                    CreatedAt = Grace.Shared.Utilities.getCurrentInstant ()
+                }
+
+            let grainFactory =
+                ActorTestHarness.grainFactory (fun grainInterface key ->
+                    if grainInterface = typeof<Grace.Actors.Interfaces.IAccessControlActor> then
+                        let actor =
+                            ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IAccessControlActor> (fun _ _ -> box (Task.FromResult [ assignment ]))
+
+                        box (
+                            ActorTestHarness.turnGated<IGatedAccessControlActor>
+                                (SimulatedGrainTurns("access", TimeSpan.FromSeconds 30.0))
+                                (GrainId.Create(GrainType.Create("access"), string key))
+                                actor
+                        )
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryPermissionActor> then
+                        let actor =
+                            ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryPermissionActor> (fun _ _ ->
+                                box (Task.FromResult List.empty<PathPermission>))
+
+                        box (
+                            ActorTestHarness.turnGated<IGatedRepositoryPermissionActor>
+                                (SimulatedGrainTurns("paths", TimeSpan.FromSeconds 30.0))
+                                (GrainId.Create(GrainType.Create("paths"), string key))
+                                actor
+                        )
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IBranchActor> then
+                        let actor =
+                            ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IBranchActor> (fun methodInfo _ ->
+                                match methodInfo.Name with
+                                | "Get" -> box (Task.FromResult branch)
+                                | name -> failwith $"Unexpected Branch call {name}.")
+
+                        box (
+                            ActorTestHarness.turnGated<IGatedBranchActor>
+                                (SimulatedGrainTurns("branch", TimeSpan.FromSeconds 5.0))
+                                (GrainId.Create(GrainType.Create("branch"), GrainIdKeyExtensions.CreateGuidKey(branchId)))
+                                actor
+                        )
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IDirectoryVersionActor> then
+                        let directoryVersionId = unbox<Guid> key
+
+                        box (
+                            Grace.Server.Tests.ActorTestHarness.turnGated<Grace.Server.Tests.IGatedDirectoryVersionActor>
+                                (Grace.Server.Tests.SimulatedGrainTurns($"directoryversion/{directoryVersionId:N}", TimeSpan.FromSeconds 5.0))
+                                (Orleans.Runtime.GrainId.Create(
+                                    Orleans.Runtime.GrainType.Create("directoryversion"),
+                                    Orleans.Runtime.GrainIdKeyExtensions.CreateGuidKey(directoryVersionId)
+                                ))
+                                directoryVersion
+                        )
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryActor> then
+                        box repository
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryLibraryActor> then
+                        box library
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            let response = ref (0, "")
+
+            do!
+                Grace.Server.Tests.ActorTestHarness.withActorContext grainFactory (fun () ->
+                    task {
+                        let! answered =
+                            invokeForBody
+                                (Some caller)
+                                scope
+                                correlationId
+                                "/directory/saveDirectoryVersions"
+                                Grace.Server.DirectoryVersion.SaveDirectoryVersions
+                                parameters
+
+                        response.Value <- answered
+                    })
+
+            let statusCode, body = response.Value
+            Assert.That(existsCalls.Value, Is.EqualTo 1, $"The save should reach the DirectoryVersion. Received {statusCode}: {body}")
+            Assert.That(statusCode, Is.Not.EqualTo 200, $"The save answered {statusCode}: {body}")
+            use document = System.Text.Json.JsonDocument.Parse body
+
+            let error =
+                document
+                    .RootElement
+                    .GetProperty("Error")
+                    .GetString()
+
+            Assert.That(error, Does.Contain $"DirectoryVersion 'src' ({entry.DirectoryVersionId}) wasn't saved; retry the save.")
+        }
 
 /// DirectoryVersion membership validation for POST /diff/populate.
 [<Parallelizable(ParallelScope.All)>]

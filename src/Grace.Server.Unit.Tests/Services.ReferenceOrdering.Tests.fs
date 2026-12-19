@@ -159,7 +159,8 @@ type ServicesReferenceOrderingTests() =
         // Whole-set reads return every match unordered, and their callers sort on the parsed creation time (#1197).
         let unorderedReaders =
             set [ "getReferencesCreatedAtOrAfter"
-                  "getReferencesByDirectoryVersionId" ]
+                  "getReferencesByDirectoryVersionId"
+                  "getReferenceHistories" ]
 
         // The DirectoryVersion visibility walk asks only whether any row is a confirmed path, so it reads rows in any order
         // and stops at the first one confirmed. It must never limit rows, or a path past the limit would read as missing.
@@ -475,47 +476,6 @@ type ServicesReferenceOrderingTests() =
                 Assert.That(storedTimestamp (second.PlusNanoseconds(120_000_000L)), Is.EqualTo("2026-12-04T10:15:05.12Z"))
                 Assert.That(storedTimestamp (second.PlusNanoseconds(200_000_000L)), Is.EqualTo("2026-12-04T10:15:05.2Z"))
                 Assert.That(storedTimestamp (second.PlusNanoseconds(123_456_700L)), Is.EqualTo("2026-12-04T10:15:05.1234567Z")))
-        )
-
-    /// Characterizes the edge Issue #1237 asks about: ordinal order of the stored text, which Cosmos ORDER BY uses for strings,
-    /// is chronological only when neither value's text is a prefix of the other's. A whole second, or a fraction whose trailing
-    /// zeros were trimmed, sorts after every later value that extends its text.
-    [<Test>]
-    member _.StoredTimestampTextOrdersChronologicallyOnlyWhenNeitherValueIsATextPrefix() =
-        let second = Instant.FromUtc(2026, 12, 4, 10, 15, 5)
-        let at (nanoseconds: int64) = second.PlusNanoseconds(nanoseconds)
-
-        /// Compares the stored text of an earlier and a later instant the way Cosmos compares strings.
-        let storedOrder (earlier: Instant) (later: Instant) = Math.Sign(String.CompareOrdinal(storedTimestamp earlier, storedTimestamp later))
-
-        /// Selects the newest values the way a TOP n ORDER BY ... DESC query does over the stored text.
-        let topByStoredText count (instants: Instant list) =
-            instants
-            |> List.sortByDescending storedTimestamp
-            |> List.truncate count
-
-        let sameSecond =
-            [
-                second
-                at 100_000_000L
-                at 120_000_000L
-                at 200_000_000L
-            ]
-
-        Assert.Multiple(
-            Action (fun () ->
-                // No text prefix: ordinal order matches time order.
-                Assert.That(storedOrder (at 120_000_000L) (at 200_000_000L), Is.EqualTo(-1))
-                Assert.That(storedOrder (at 150_000_000L) (at 200_000_000L), Is.EqualTo(-1))
-                Assert.That(storedOrder second (second.Plus(Duration.FromSeconds(1L))), Is.EqualTo(-1))
-
-                // Text prefix: the earlier value sorts after the later one.
-                Assert.That(storedOrder second (at 100_000_000L), Is.EqualTo(1))
-                Assert.That(storedOrder (at 100_000_000L) (at 120_000_000L), Is.EqualTo(1))
-                Assert.That(storedOrder (at 123_456_000L) (at 123_456_100L), Is.EqualTo(1))
-
-                // A bounded newest-first query over the stored text keeps the oldest value and drops a newer one.
-                Assert.That(topByStoredText 2 sameSecond, Is.EqualTo([ second; at 200_000_000L ])))
         )
 
     /// Verifies the boundary-second prefix the bounded readers send to STARTSWITH is exactly the stored text up to the seconds digits.

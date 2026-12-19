@@ -22,7 +22,7 @@ open Microsoft.Azure.Cosmos
 open NUnit.Framework
 
 /// Uses accepted Library uploads and namespace operations to prove lifetime declaration membership over HTTP.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 module LibrarySizeDiagnosisHttpTests =
     let private route = "/admin/library-content-size/diagnose"
 

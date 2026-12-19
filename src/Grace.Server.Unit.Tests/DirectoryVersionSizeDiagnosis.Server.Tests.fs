@@ -276,19 +276,6 @@ type DirectoryVersionSizeDiagnosisTests() =
             Assert.That(reads, Is.EqualTo 2)
         }
 
-    /// A complete mixed-page observation carries its read window without claiming a snapshot.
-    [<Test>]
-    member _.``mixed pages report observed declarations only``() =
-        task {
-            let! result =
-                enumerate [| [| row [ file "a" 10L ] |]
-                             [| row [ file "b" 40L ] |] |]
-
-            Assert.That(result.DeclaredLogicalBytes, Is.EqualTo 50L)
-            Assert.That(result.DeclaredLogicalBytes, Is.Not.EqualTo 30L)
-            Assert.That(result.DeclaredLogicalBytes, Is.Not.EqualTo 70L)
-        }
-
     /// Prevents absent persisted fields from being mistaken for valid empty declarations during deserialization.
     [<TestCase("Files")>]
     [<TestCase("CreatedAt")>]

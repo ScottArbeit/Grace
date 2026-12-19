@@ -1339,6 +1339,210 @@ module Notification =
 
             }
 
+        /// What the Reference cascade does to one Reference of a deleted or undeleted Branch (#1405).
+        type internal ReferenceCascadeStep =
+            /// Logically deletes the Reference with the given Branch LogicalDeleted event's CorrelationId and retention.
+            | DeleteWith of Grace.Types.Branch.BranchEvent
+            /// Undeletes the Reference with the given Branch Undeleted event's CorrelationId.
+            | RestoreWith of CorrelationId
+            /// Undeletes a Reference an undone delete deleted, with the undelete that undid it, then deletes it with the
+            /// current delete. Storing that undelete first makes the Reference refuse a stale restore that carries it.
+            | RedeleteWith of CorrelationId * Grace.Types.Branch.BranchEvent
+
+        /// Brings a Branch's References in line with the Branch's current delete-related history when Service Bus delivers
+        /// its LogicalDeleted or Undeleted event (#1405). Each Reference delete and undelete reuses the CorrelationId of
+        /// the Branch event it carries out, and the Reference refuses a CorrelationId it already stored, so a late or
+        /// duplicate delivery repeats nothing.
+        ///
+        /// - While the Branch is deleted, its current delete deletes every live Reference it hasn't already deleted, and
+        ///   deletes again every Reference an undone delete of this Branch deleted, first storing the undelete that undid
+        ///   it, so that Reference's retention starts with the current delete and a stale restore can't undo it.
+        /// - While the Branch is live, every Reference whose latest delete is an undone delete of this Branch is restored
+        ///   with the undelete that undid it. A Reference deleted on its own keeps its own delete.
+        /// - Once the Branch is erased, a LogicalDeleted event deletes the live References with what the event carries,
+        ///   and an Undeleted event restores nothing.
+        ///
+        /// A Reference left out of line, or a Branch deleted or undeleted during the delivery, fails it, so Service Bus
+        /// redelivers it and the redelivery reads the Branch again.
+        let internal reconcileReferencesOfBranch (branchEvent: Grace.Types.Branch.BranchEvent) =
+            task {
+                match branchEvent.Event with
+                | Grace.Types.Branch.BranchEventType.LogicalDeleted _
+                | Grace.Types.Branch.BranchEventType.Undeleted ->
+                    let correlationId = branchEvent.Metadata.CorrelationId
+
+                    /// Reads a property the Branch recorded on one of its events.
+                    let recorded (recordedEvent: Grace.Types.Branch.BranchEvent) name =
+                        match recordedEvent.Metadata.Properties.TryGetValue name with
+                        | true, value when not (String.IsNullOrWhiteSpace value) -> value
+                        | _ ->
+                            invalidOp
+                                $"The Branch {getDiscriminatedUnionCaseName recordedEvent.Event} event {recordedEvent.Metadata.CorrelationId} doesn't record {name}, so its References can't be brought in line."
+
+                    let repositoryId = Guid.Parse(recorded branchEvent (nameof RepositoryId))
+                    let branchId = Guid.Parse(recorded branchEvent (nameof BranchId))
+
+                    /// Reads whether the Branch is stored, and its LogicalDeleted and Undeleted events in order.
+                    let readBranchHistory () =
+                        task {
+                            let branchActorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
+                            let! events = branchActorProxy.GetEvents correlationId
+
+                            let deletionEvents =
+                                events
+                                |> Seq.filter (fun stored ->
+                                    match stored.Event with
+                                    | Grace.Types.Branch.BranchEventType.LogicalDeleted _
+                                    | Grace.Types.Branch.BranchEventType.Undeleted -> true
+                                    | _ -> false)
+                                |> Seq.toArray
+
+                            return events.Count > 0, deletionEvents
+                        }
+
+                    let! branchIsStored, deletionEvents = readBranchHistory ()
+
+                    // Each undone delete maps to the undelete that undid it; the deletes after the last undelete are current.
+                    let undoneBy = Dictionary<CorrelationId, CorrelationId>()
+                    let currentDeletes = List<Grace.Types.Branch.BranchEvent>()
+
+                    for stored in deletionEvents do
+                        match stored.Event with
+                        | Grace.Types.Branch.BranchEventType.LogicalDeleted _ -> currentDeletes.Add stored
+                        | _ ->
+                            for undone in currentDeletes do
+                                undoneBy[undone.Metadata.CorrelationId] <- stored.Metadata.CorrelationId
+
+                            currentDeletes.Clear()
+
+                    // The delete the References follow: the Branch's current one, or, once the Branch is erased, the
+                    // delivered one.
+                    let deletion =
+                        if branchIsStored then
+                            Seq.tryLast currentDeletes
+                        else
+                            match branchEvent.Event with
+                            | Grace.Types.Branch.BranchEventType.LogicalDeleted _ -> Some branchEvent
+                            | _ -> None
+
+                    let! histories = getReferenceHistories repositoryId branchId correlationId
+
+                    let steps =
+                        histories
+                        |> Array.choose (fun referenceEvents ->
+                            let referenceDto =
+                                referenceEvents
+                                |> Array.fold (fun current referenceEvent -> current |> ReferenceDto.UpdateDto referenceEvent) ReferenceDto.Default
+
+                            let deletedBy =
+                                match referenceEvents
+                                      |> Seq.choose Grace.Actors.Types.PhysicalDeletionGuard.referenceDeletionEvent
+                                      |> Seq.tryLast
+                                    with
+                                | Some (Grace.Actors.Types.LogicalDeletion deletedBy) -> Some deletedBy
+                                | _ -> None
+
+                            /// Reports whether the Reference already stored an event with the CorrelationId.
+                            let stored (eventCorrelationId: CorrelationId) =
+                                referenceEvents
+                                |> Array.exists (fun referenceEvent -> referenceEvent.Metadata.CorrelationId = eventCorrelationId)
+
+                            let step =
+                                match deletion, deletedBy with
+                                | Some deletion, None when not (stored deletion.Metadata.CorrelationId) -> Some(DeleteWith deletion)
+                                | Some deletion, Some deletedBy when
+                                    undoneBy.ContainsKey deletedBy
+                                    && not (stored deletion.Metadata.CorrelationId)
+                                    ->
+                                    Some(RedeleteWith(undoneBy[deletedBy], deletion))
+                                | None, Some deletedBy when undoneBy.ContainsKey deletedBy -> Some(RestoreWith undoneBy[deletedBy])
+                                | _ -> None
+
+                            step
+                            |> Option.map (fun step -> referenceDto.ReferenceId, step))
+
+                    let failedReferenceIds = System.Collections.Concurrent.ConcurrentBag<ReferenceId>()
+
+                    do!
+                        Parallel.ForEachAsync(
+                            steps,
+                            Constants.ParallelOptions,
+                            (fun (referenceId, step) _ ->
+                                ValueTask(
+                                    task {
+                                        let referenceActorProxy = Reference.CreateActorProxy referenceId repositoryId correlationId
+
+                                        /// Sends one command with the Branch event's CorrelationId, and reports whether the
+                                        /// Reference reads as `shouldBeDeleted` afterward. A listing that hasn't caught up
+                                        /// shows a step this cascade already took, and the Reference refuses its
+                                        /// CorrelationId again.
+                                        let send command (stepCorrelationId: CorrelationId) (logicalDeleteDays: string option) shouldBeDeleted =
+                                            task {
+                                                let metadata = EventMetadata.New stepCorrelationId GraceSystemUser
+                                                metadata.Properties[ nameof RepositoryId ] <- $"{repositoryId}"
+
+                                                match logicalDeleteDays with
+                                                | Some days -> metadata.Properties[ "RepositoryLogicalDeleteDays" ] <- days
+                                                | None -> ()
+
+                                                match! referenceActorProxy.Handle command metadata with
+                                                | Ok _ -> return true
+                                                | Error error ->
+                                                    let! deleted = referenceActorProxy.IsDeleted correlationId
+
+                                                    if deleted <> shouldBeDeleted then
+                                                        log.LogWarning(
+                                                            "{CurrentInstant}: CorrelationId: {CorrelationId}; Reference {ReferenceId} of branch {BranchId} wasn't brought in line with the branch: {Error}",
+                                                            getCurrentInstantExtended (),
+                                                            correlationId,
+                                                            referenceId,
+                                                            branchId,
+                                                            error
+                                                        )
+
+                                                    return deleted = shouldBeDeleted
+                                            }
+
+                                        /// Deletes the Reference with the given Branch LogicalDeleted event.
+                                        let deleteWith (deletion: Grace.Types.Branch.BranchEvent) =
+                                            send
+                                                (ReferenceCommand.DeleteLogical(true, $"Branch {recorded deletion (nameof BranchName)} is being deleted."))
+                                                deletion.Metadata.CorrelationId
+                                                (Some(recorded deletion "RepositoryLogicalDeleteDays"))
+                                                true
+
+                                        let! inLine =
+                                            match step with
+                                            | DeleteWith deletion -> deleteWith deletion
+                                            | RestoreWith undeleteCorrelationId -> send ReferenceCommand.Undelete undeleteCorrelationId None false
+                                            | RedeleteWith (undeleteCorrelationId, deletion) ->
+                                                task {
+                                                    match! send ReferenceCommand.Undelete undeleteCorrelationId None false with
+                                                    | true -> return! deleteWith deletion
+                                                    | false -> return false
+                                                }
+
+                                        if not inLine then failedReferenceIds.Add referenceId
+                                    }
+                                    :> Task
+                                ))
+                        )
+
+                    if not failedReferenceIds.IsEmpty then
+                        invalidOp
+                            $"References {String.Join(',', failedReferenceIds)} of branch {branchId} weren't brought in line with it; the event is redelivered."
+
+                    // A delete or undelete stored during this delivery may have been carried out before this delivery's
+                    // own steps, so the References are read again on redelivery.
+                    let! _, deletionEventsAfter = readBranchHistory ()
+
+                    if deletionEventsAfter.Length
+                       <> deletionEvents.Length then
+                        invalidOp $"Branch {branchId} was deleted or undeleted while its References were brought in line; the event is redelivered."
+                | _ -> ()
+            }
+            :> Task
+
         let hubContext = lazy (serviceProvider.GetService<IHubContext<NotificationHub, IGraceClientConnection>>())
 
         //let private getHubContextOld () =
@@ -1377,6 +1581,8 @@ module Notification =
                         getMachineName,
                         correlationId
                     )
+
+                    do! reconcileReferencesOfBranch branchEvent
                 | DirectoryVersionEvent directoryVersionEvent ->
                     let correlationId = directoryVersionEvent.Metadata.CorrelationId
 

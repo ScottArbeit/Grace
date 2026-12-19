@@ -97,6 +97,22 @@ module Types =
             | global.Grace.Types.Organization.OrganizationEventType.PhysicalDeleted -> Some DeletionEnded
             | _ -> None
 
+        /// Classifies a Branch event for the physical-deletion guard and the Reference cascade (#1405).
+        let branchDeletionEvent (branchEvent: global.Grace.Types.Branch.BranchEvent) =
+            match branchEvent.Event with
+            | global.Grace.Types.Branch.BranchEventType.LogicalDeleted _ -> Some(LogicalDeletion branchEvent.Metadata.CorrelationId)
+            | global.Grace.Types.Branch.BranchEventType.Undeleted
+            | global.Grace.Types.Branch.BranchEventType.PhysicalDeleted -> Some DeletionEnded
+            | _ -> None
+
+        /// Classifies a Reference event for the physical-deletion guard and the Reference cascade (#1405).
+        let referenceDeletionEvent (referenceEvent: global.Grace.Types.Reference.ReferenceEvent) =
+            match referenceEvent.Event with
+            | global.Grace.Types.Reference.ReferenceEventType.LogicalDeleted _ -> Some(LogicalDeletion referenceEvent.Metadata.CorrelationId)
+            | global.Grace.Types.Reference.ReferenceEventType.Undeleted
+            | global.Grace.Types.Reference.ReferenceEventType.PhysicalDeleted -> Some DeletionEnded
+            | _ -> None
+
         /// Classifies a Repository event for the physical-deletion guard.
         let repositoryDeletionEvent (repositoryEvent: global.Grace.Types.Repository.RepositoryEvent) =
             match repositoryEvent.Event with

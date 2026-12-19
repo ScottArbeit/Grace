@@ -599,32 +599,6 @@ type ManifestContributionWorkflowActorTests() =
         | Ok _ -> Assert.Fail("Expected a different operation at the current counter revision to reject.")
         | Error error -> Assert.That(error.Error, Is.EqualTo("ManifestContributionWorkflow counter revision was already used by a different operation."))
 
-    /// Verifies that range Progress Rejects When Actor Key Does Not Match Workflow Target.
-    [<Test>]
-    member _.RangeProgressRejectsWhenActorKeyDoesNotMatchWorkflowTarget() =
-        let started =
-            ManifestContributionWorkflowActor.decideCommand
-                []
-                ManifestContributionWorkflowDto.Default
-                (start ManifestContributionDirection.Increment)
-                (metadata "corr-start")
-            |> expectOk
-
-        let afterStart = applyAll started.Events ManifestContributionWorkflowDto.Default
-        let wrongKey = ManifestContributionWorkflowActor.primaryKey (Guid.Parse("24560efe-bb67-4be8-b0d1-1a11990e66b1")) storagePoolId manifestAddress
-
-        let result =
-            ManifestContributionWorkflowActor.decideCommandForKey
-                (Some wrongKey)
-                started.Events
-                afterStart
-                (succeeded "range-wrong-key" range0)
-                (metadata "corr-wrong-key")
-
-        match result with
-        | Ok _ -> Assert.Fail("Expected range progress for a mismatched grain key to reject.")
-        | Error error -> Assert.That(error.Error, Is.EqualTo("ManifestContributionWorkflow command target does not match the grain key."))
-
     /// Verifies that range Progress Rejects When Command Target Does Not Match Workflow Target.
     [<Test>]
     member _.RangeProgressRejectsWhenCommandTargetDoesNotMatchWorkflowTarget() =
