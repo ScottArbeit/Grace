@@ -21,6 +21,11 @@ type IRecordedUploadSessionActor =
     inherit IUploadSessionActor
     inherit IGrainBase
 
+/// A DirectoryVersion grain reference that Orleans can identify, for a recording test double.
+type IRecordedDirectoryVersionActor =
+    inherit IDirectoryVersionActor
+    inherit IGrainBase
+
 /// Drives ReminderService.deliverDueReminder against a real UploadSession grain and real Reminder grains over stored
 /// documents, and records every call each grain receives, in order, with how many Reminder calls were still running
 /// when the UploadSession grain was entered.
@@ -38,6 +43,7 @@ type ReminderDeliveryFixture() =
     let calls = ResizeArray<string>()
     let mutable reminderCallsRunning = 0
     let mutable whileSessionHandles: unit -> Task = fun () -> Task.CompletedTask
+    let mutable afterReminderCall: string -> Task = fun _ -> Task.CompletedTask
     let reminderDocuments = Dictionary<ReminderId, StoredGrainDocument<ReminderWrapper>>()
     let reminderGrains = Dictionary<ReminderId, Grace.Actors.Reminder.ReminderActor>()
     let reminderReads = Dictionary<ReminderId, int>()
@@ -130,7 +136,32 @@ type ReminderDeliveryFixture() =
                     Interlocked.Decrement(&reminderCallsRunning)
                     |> ignore
 
-                result)
+                if methodInfo.Name = "Remind" then
+                    // The Reminder grain's turn has ended; a call queued behind it runs before the caller's next call.
+                    let remind = result :?> Task<Result<unit, GraceError>>
+
+                    box (
+                        task {
+                            let! answer = remind
+                            do! afterReminderCall methodInfo.Name
+                            return answer
+                        }
+                    )
+                else
+                    result)
+
+    /// The DirectoryVersion grain a DirectoryVersion Reminder is delivered to. It records the delivery and answers Ok,
+    /// as a reclaim that finds an incoming edge and keeps the DirectoryVersion does.
+    let directoryVersionReference (directoryVersionId: Guid) =
+        let context = grainContext (GrainId.Create(GrainType.Create("directoryversion"), GrainIdKeyExtensions.CreateGuidKey(directoryVersionId)))
+
+        ActorTestHarness.dispatchProxy<IRecordedDirectoryVersionActor> (fun methodInfo _ ->
+            match methodInfo.Name with
+            | "get_GrainContext" -> box context
+            | "ReceiveReminderAsync" ->
+                calls.Add "DirectoryVersion.ReceiveReminderAsync"
+                box (Task.FromResult(Ok(): Result<unit, GraceError>))
+            | name -> failwith $"Unexpected DirectoryVersion call {name}.")
 
     /// The UploadSession grain reference: records each call, and for a delivery, how many Reminder calls were running.
     let sessionReference =
@@ -163,6 +194,8 @@ type ReminderDeliveryFixture() =
                         failwith "The delivery addressed a different UploadSession."
 
                     box sessionReference
+                elif grainInterface = typeof<IDirectoryVersionActor> then
+                    box (directoryVersionReference (unbox<Guid> key))
                 else
                     failwith $"Unexpected grain {grainInterface.Name}.")
 
@@ -186,6 +219,11 @@ type ReminderDeliveryFixture() =
     /// Work that runs while the session handles a delivery, after it is entered and before it answers.
     member _.WhileSessionHandles
         with set (work: unit -> Task) = whileSessionHandles <- work
+
+    /// Work that runs when a Reminder grain's Remind has answered, before its caller makes its next call, as a call
+    /// queued on the Reminder grain while Remind ran does.
+    member _.AfterRemind
+        with set (work: unit -> Task) = afterReminderCall <- fun _ -> work ()
 
     /// The session the stored events hold.
     member _.StoredSession =
@@ -840,3 +878,142 @@ type ReminderDeliveryTests() =
                         Assert.That(fixture.StoredSession.LifecycleState, Is.EqualTo UploadSessionLifecycleState.StateDeleted, "The session cleanup itself ran"))
                 )
             })
+
+    /// #1401: a root reclaim is delivered while a late reference-root edge still reaches its DirectoryVersion, which
+    /// keeps the DirectoryVersion and answers Ok. Accounting then removes that edge and requests the reclaim again under
+    /// the same id, in the Reminder grain's next turn: after Remind answered and before the service deletes what it
+    /// delivered. That request must survive the delivery, or nothing reclaims the root once its last edge is gone. The
+    /// stored reminder was created either before the request's clock reading or after it (another node's clock). The
+    /// next delivery gets a repeated request the same way, and a delivery with no new request then deletes the reminder.
+    [<TestCase("stored-earlier")>]
+    [<TestCase("stored-later")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AReclaimRequestedAgainWhileItsReminderIsDeliveredStaysStored(storedCreatedAt: string) =
+        inActorContext (fun fixture ->
+            task {
+                let repositoryId = Guid.Parse "75ce5e36-25f6-4da0-afdd-ad4ad56540d5"
+                let referenceId = Guid.Parse "1d2c3b4a-5e6f-4a7b-8c9d-0e1f2a3b1401"
+                let rootId = Guid.Parse "6b5a4c3d-2e1f-4a0b-9c8d-7e6f5a4b1401"
+                let reminderId = Grace.Actors.DirectoryVersion.rootReclaimReminderId repositoryId referenceId rootId
+
+                do!
+                    Grace.Actors.DirectoryVersion.scheduleReclaimAsync
+                        reminderId
+                        rootId
+                        OwnerId.Empty
+                        OrganizationId.Empty
+                        repositoryId
+                        "The Reference was physically deleted."
+                        "handoff"
+
+                let document = fixture.ReminderDocuments[reminderId]
+
+                let stored () =
+                    document.Document
+                    |> Option.map (fun stored -> unbox<ReminderDto> stored)
+
+                if storedCreatedAt = "stored-later" then
+                    match stored () with
+                    | Some handoff ->
+                        let! _ = fixture.StoreReminder { handoff with CreatedAt = handoff.CreatedAt.Plus(Duration.FromHours 1.0) }
+                        ()
+                    | None -> failwith "The hand-off stored no reminder."
+
+                let requestAgain () =
+                    Grace.Actors.DirectoryVersion.replaceReclaimAsync
+                        reminderId
+                        rootId
+                        OwnerId.Empty
+                        OrganizationId.Empty
+                        repositoryId
+                        "Accounting removed a late reference-root edge."
+                        "accounting"
+
+                let deliverWithRequest () =
+                    task {
+                        let delivered = stored ()
+                        fixture.AfterRemind <- requestAgain
+                        fixture.ClearCalls()
+                        let! result = Grace.Server.ReminderService.deliverDueReminder reminderId "deliver"
+                        fixture.AfterRemind <- fun () -> Task.CompletedTask
+                        return delivered, result, fixture.Calls, stored ()
+                    }
+
+                let! firstDelivered, firstResult, firstCalls, afterFirst = deliverWithRequest ()
+                let! secondDelivered, secondResult, _, afterSecond = deliverWithRequest ()
+                fixture.ClearCalls()
+                let! lastResult = Grace.Server.ReminderService.deliverDueReminder reminderId "deliver"
+                let ok = sprintf "%A" (Ok(): Result<unit, GraceError>)
+
+                Assert.Multiple(
+                    Action (fun () ->
+                        Assert.That(sprintf "%A" firstResult, Is.EqualTo ok, "The DirectoryVersion keeps itself and answers Ok")
+
+                        Assert.That(firstCalls, Does.Contain "DirectoryVersion.ReceiveReminderAsync", "The reminder is delivered to its DirectoryVersion")
+
+                        Assert.That(afterFirst.IsSome, Is.True, "The reclaim requested again after the DirectoryVersion answered stays stored")
+                        Assert.That(afterFirst, Is.Not.EqualTo firstDelivered, "The stored request is not the reminder that was delivered")
+                        Assert.That(sprintf "%A" secondResult, Is.EqualTo ok, "The next delivery answers Ok")
+                        Assert.That(afterSecond.IsSome, Is.True, "A request repeated during the next delivery stays stored too")
+                        Assert.That(afterSecond, Is.Not.EqualTo secondDelivered, "The repeated request is not the reminder that was delivered")
+                        Assert.That(sprintf "%A" lastResult, Is.EqualTo ok, "A delivery with no new request answers Ok")
+                        Assert.That(stored (), Is.EqualTo(None: ReminderDto option), "and deletes the reminder it delivered"))
+                )
+            })
+
+    /// #1401: ReminderDto equality covers `CreatedAt`, and storage and grain calls keep an Instant to the nanosecond, so
+    /// a reclaim requested again never equals the reminder stored when it was chosen: not when the requester's clock
+    /// reads earlier (another node), not when it reads the same instant, and not when two requests choose from the same
+    /// stored reminder at once. Each value equals itself after a storage round trip.
+    [<TestCase("earlier")>]
+    [<TestCase("same-instant")>]
+    [<TestCase("later")>]
+    member _.AReclaimRequestedAgainNeverEqualsTheStoredReminder(requestClock: string) =
+        let storedAt = Instant.FromUtc(2026, 12, 19, 9, 0)
+
+        let stored =
+            { ReminderDto.Default with
+                ReminderId = Guid.Parse "0f1e2d3c-4b5a-4968-8776-a5b4c3d21401"
+                ActorName = ActorName.DirectoryVersion
+                ActorId = "directoryversion/6b5a4c3d2e1f4a0b9c8d7e6f5a4b1401"
+                RepositoryId = Guid.Parse "75ce5e36-25f6-4da0-afdd-ad4ad56540d5"
+                ReminderType = ReminderTypes.PhysicalDeletion
+                CreatedAt = storedAt
+                ReminderTime = storedAt
+                CorrelationId = "accounting"
+                State =
+                    ReminderState.DirectoryVersionPhysicalDeletion(
+                        { DeleteReason = "Accounting removed a late reference-root edge."; CorrelationId = "accounting" }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
+                    )
+            }
+
+        let requestedAt =
+            match requestClock with
+            | "earlier" -> storedAt.Minus(Duration.FromSeconds 1.0)
+            | "same-instant" -> storedAt
+            | _ -> storedAt.Plus(Duration.Epsilon)
+
+        // The same request a repeated delivery of the same event makes: only the clock reading can differ.
+        let requested = { stored with CreatedAt = requestedAt; ReminderTime = requestedAt }
+        let replacement = Grace.Actors.DirectoryVersion.reclaimReplacement stored requested
+        let concurrent = Grace.Actors.DirectoryVersion.reclaimReplacement stored { requested with CorrelationId = "redelivery" }
+
+        let roundTrip (reminder: ReminderDto) =
+            let wrapper = ReminderWrapper()
+            wrapper.Reminder <- reminder
+
+            (System.Text.Json.JsonSerializer.Deserialize<ReminderWrapper>(
+                System.Text.Json.JsonSerializer.Serialize(wrapper, Constants.JsonSerializerOptions),
+                Constants.JsonSerializerOptions
+            ))
+                .Reminder
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(roundTrip stored, Is.EqualTo stored, "The stored reminder equals itself after a round trip")
+                Assert.That(roundTrip replacement, Is.EqualTo replacement, "The replacement equals itself after a round trip")
+                Assert.That(roundTrip replacement, Is.Not.EqualTo(roundTrip stored), "The replacement never equals the stored reminder")
+                Assert.That(replacement.CreatedAt, Is.GreaterThan stored.CreatedAt, "It is created after the stored reminder")
+                Assert.That(replacement.ReminderTime, Is.EqualTo requestedAt, "It is due when it was requested")
+                Assert.That(roundTrip concurrent, Is.Not.EqualTo(roundTrip stored), "A request chosen at the same time never equals it either"))
+        )
