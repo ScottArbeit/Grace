@@ -132,7 +132,7 @@ module private ValidationSetIntegrationHelpers =
         }
 
 /// Covers validation set route scenarios.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 type ValidationSetRouteIntegrationTests() =
 
     /// Checks that actor reads preserve rules, requirements and logical deletion.

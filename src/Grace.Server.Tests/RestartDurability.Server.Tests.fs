@@ -1492,9 +1492,9 @@ module internal PhysicalDeletionRestartScenarios =
             | Some (Error ex) -> Assert.Fail($"The stopped-server edit failed: {ex}")
             | None -> Assert.Fail("The stopped-server edit did not run.")
 
-            // The retry is Grace.Server's own reminder service, which polls every minute and deletes a reminder only when
-            // its delivery answers Ok. Waits at most four minutes; each check is bounded by the time left, at least one
-            // second, so the wait can overrun by at most one poll delay plus one second.
+            // The retry is Grace.Server's own reminder service, which polls every five seconds in hosted runs and deletes a
+            // reminder only when its delivery answers Ok. Waits at most four minutes; each check is bounded by the time
+            // left, at least one second, so the wait can overrun by at most one poll delay plus one second.
             let! retryCompleted, counterFinal, workflowFinal =
                 withClusterClientAsync state (fun client ->
                     task {

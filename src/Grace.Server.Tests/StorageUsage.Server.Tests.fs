@@ -300,8 +300,8 @@ type StorageUsageAspireTests() =
     let convergenceDeadline = TimeSpan.FromSeconds 30.0
 
     /// How long physical deletion may take after a branch is deleted. With a zero-day logical-delete period, the
-    /// Reference's deletion, its root's reclaim, and each child's reclaim each wait for a reminder pass, about a minute
-    /// apart.
+    /// Reference's deletion, its root's reclaim, and each child's reclaim each wait for a reminder pass, five seconds
+    /// apart in hosted runs. The deadline leaves room for a slow host.
     let physicalDeletionDeadline = TimeSpan.FromMinutes 8.0
 
     /// Reads the public route until it shows `expected` or the deadline passes, the way a user who re-runs

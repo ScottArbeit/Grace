@@ -20,7 +20,7 @@ open System.Threading.Tasks
 /// Proves that Grace answers a request naming a repository only for the owner and organization it recorded for that
 /// repository. A request that sends another organization's ID gets the same answer as one naming a repository that
 /// doesn't exist, whether the repository's grain is loaded and whether the server's repository-ID cache is warm.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 type RepositoryScopeAspireTests() =
 
     /// A second organization under the shared test owner; the shared organization plays organization A.

@@ -142,6 +142,12 @@ module Services =
 open Services
 
 /// Defines the setup and teardown for all tests in the Grace.Server.Tests namespace.
+///
+/// Every fixture shares one Grace.Server. A fixture that works only through its own owners, repositories, and branches
+/// is `Parallelizable(ParallelScope.Self)`. A fixture or test stays `NonParallelizable` when it uses state the whole run
+/// shares: the Service Bus test subscription (its receivers delete what they read), a Grace.Server or Redis restart, the
+/// paused reminder service, the description-clear test gate, an injected storage fault, a toggle on a shared branch, or
+/// this process's SDK and CLI state (current directory, SDK configuration and token provider, Watch's registration).
 [<SetUpFixture>]
 type Setup() =
 

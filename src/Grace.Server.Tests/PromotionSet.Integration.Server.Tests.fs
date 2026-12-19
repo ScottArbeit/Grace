@@ -176,7 +176,7 @@ module private PromotionSetIntegrationHelpers =
         }
 
 /// Covers promotion set route scenarios.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 type PromotionSetRouteIntegrationTests() =
 
     /// Verifies the promotion set lifecycle preserves state events projection order and guarded mutations scenario.

@@ -203,7 +203,7 @@ module private ReviewIntegrationHelpers =
         postBadRequestContainsAsync<DeepenReviewParameters> "/review/deepen" parameters "Deepen is not implemented yet."
 
 /// Covers review route scenarios.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 type ReviewRouteIntegrationTests() =
 
     /// Verifies the review candidate routes preserve projection order checkpoint and current stub contract scenario.

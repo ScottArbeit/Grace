@@ -431,6 +431,8 @@ export grace__text_content__max_characters="65536"
 ### Reminders
 
 - `grace__reminder__batch__size`: batch size for reminder processing.
+- `grace__reminder__interval__seconds`: seconds between checks for due reminders; a positive whole number, default
+  `60`. Hosted test runs use `5`.
 
 ### Diagnostics
 

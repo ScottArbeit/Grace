@@ -146,7 +146,7 @@ module LibraryHttp =
         |> Array.map (fun chunk -> chunk.Offset, chunk.Length)
 
 /// #1177: identical Library bytes merge, and reuse the content already stored, whatever block layout each upload used.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 module LibraryContentReuseServerTests =
     open System.Collections.Generic
     open System.Diagnostics
@@ -703,7 +703,7 @@ module LibraryContentReuseServerTests =
 /// #1114: References created through routes that already read the Library catalog store the Library state they were
 /// created against, as internal metadata on their own Created event: the committed cursor and the catalog version, taken
 /// together from that one read.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 module ReferenceLibraryAnchorServerTests =
     open System.Collections.Generic
     open System.Text.Json

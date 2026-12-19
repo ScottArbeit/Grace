@@ -199,7 +199,7 @@ module DirectoryVersionServerTestHelpers =
         Assert.That(actual.HashesValidated, Is.True)
 
 /// Covers directory version server scenarios.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 type DirectoryVersionServer() =
 
     /// Verifies the create get get by SHA and recursive routes preserve directory DTO shape and identity scenario.

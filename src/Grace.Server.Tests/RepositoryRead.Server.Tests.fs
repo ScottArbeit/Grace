@@ -146,7 +146,7 @@ module private RepositoryReadHelpers =
 open RepositoryReadHelpers
 
 /// Exercise RepositoryRead with fresh test identities and the hosted fixture's isolated Repositories.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 type RepositoryReadRoutes() =
     /// An ungranted caller cannot see the Repository. A RepositoryReader sees the actual added file.
     [<TestCase("/diff/getDiff"); TestCase("/diff/getDiffBySha256Hash"); TestCase("/diff/getDiffByBlake3Hash"); TestCase("/diff/populate")>]
