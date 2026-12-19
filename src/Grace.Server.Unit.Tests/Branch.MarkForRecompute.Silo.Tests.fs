@@ -253,6 +253,19 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     member _.AppliedSetId = appliedSetId
     member _.OtherSetId = otherSetId
 
+    /// A newer terminal link alone cannot replace the earlier set's recorded Applied Reference.
+    member _.AddUnpublishedTerminals() =
+        references.Enqueue(promotion 11L earlierTerminal.Links)
+
+        references.Enqueue(
+            promotion
+                12L
+                [
+                    ReferenceLinkType.IncludedInPromotionSet appliedSetId
+                    ReferenceLinkType.PromotionSetTerminal appliedSetId
+                ]
+        )
+
     /// How many Reference queries the container answered.
     member _.Queries = container.Received.Length
 
@@ -714,6 +727,20 @@ type BranchMarkForRecomputeSiloTests() =
             let fixture = Fixture.Create(ownerId, organizationId, start)
             do! fixture.Run(responseTimeout, gateLimit, applyCorrelation, body)
         }
+
+    /// The newest links belong to an unconfirmed attempt and a superseded terminal. Neither can force a recompute.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ApplyIgnoresItsOwnUnpublishedTerminalAndSupersededTerminals() =
+        runFixture (fun fixture ->
+            task {
+                fixture.AddUnpublishedTerminals()
+                let! before = fixture.Branch("before").Get "before"
+                let! result = fixture.Apply()
+                Assert.That(Result.isOk result, Is.True, $"{result}")
+                let! after = fixture.Branch("after").Get "after"
+                Assert.That(after.LatestPromotion.ReferenceId, Is.Not.EqualTo(before.LatestPromotion.ReferenceId))
+                Assert.That(fixture.AppliedEvents().Length, Is.EqualTo(1))
+            })
 
     /// Apply finishes while a notification-side Branch.Get is suspended reading the applied set; the queued set leaves
     /// the queue, the suspended Get keeps its correlation, an ordinary Branch call still waits its turn, and the next Get
