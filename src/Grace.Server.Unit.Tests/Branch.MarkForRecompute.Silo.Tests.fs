@@ -183,6 +183,9 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     let mutable silo: InProcessSilo = Unchecked.defaultof<_>
     let mutable container: Grace.Server.Unit.Tests.RecordingReferenceContainer = Unchecked.defaultof<_>
     let mutable applyCorrelation = String.Empty
+    let bothEntered = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+    let mutable entered = 0
+    let mutable hideFromQuery = ReferenceId.Empty
 
     let promotion (seconds: int64) links =
         { ReferenceDto.Default with
@@ -256,6 +259,80 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     /// Simulate a query that has not caught up with the Branch's visible Promotion.
     member val EmptyReferenceQuery = false with get, set
 
+    /// Read back the actual attempt and base recorded by the set, independently of the returned success.
+    member _.AppliedSetState() =
+        storedSetEvents ()
+        |> Seq.fold (fun dto event -> PromotionSetDto.UpdateDto event dto) PromotionSetDto.Default
+
+    /// Seed a retry after a failed terminal acknowledgement left the Reference in storage.
+    member private this.SeedRetry(setId: PromotionSetId, head: ReferenceDto, seconds) =
+        let targetId = if head.BranchId = branchId then head.ReferenceId else ReferenceId.Empty
+        let template = this.AppliedSetState().Steps.Head
+        let step = { template with ComputedAgainstBaseDirectoryVersionId = head.DirectoryId }
+        let terminalId = Grace.Actors.PromotionSet.buildPromotionReferenceId setId step true
+
+        let terminal =
+            promotion
+                seconds
+                [
+                    ReferenceLinkType.IncludedInPromotionSet setId
+                    ReferenceLinkType.PromotionSetTerminal setId
+                ]
+
+        references.Enqueue({ terminal with ReferenceId = terminalId; DirectoryId = step.AppliedDirectoryVersionId })
+
+        let events =
+            [
+                PromotionSetEventType.Created(setId, ownerId, organizationId, repositoryId, branchId)
+                PromotionSetEventType.StepsUpdated([ step ], targetId)
+                PromotionSetEventType.ApplyStarted
+                PromotionSetEventType.ApplyFailed "terminal acknowledgement failed"
+            ]
+            |> List.map (fun event -> { Event = event; Metadata = EventMetadata.New (string (Guid.NewGuid())) "seed" }: PromotionSetEvent)
+
+        silo.Storage.Seed(
+            silo
+                .GrainFactory
+                .GetGrain<IPromotionSetActor>(setId)
+                .GetGrainId(),
+            List<PromotionSetEvent>(events)
+        )
+
+    /// Remove the prior set so the only possible starting root belongs to the parent.
+    member this.FirstRetry() =
+        references.Clear()
+        this.SeedRetry(appliedSetId, basedOn, 12L)
+        basedOn.DirectoryId
+
+    /// The Branch has seen the newer ordinary Promotion but the query still returns only the earlier terminal.
+    member this.LagBehindBranch() =
+        task {
+            let newer = promotion 11L []
+            references.Enqueue newer
+            let! warm = this.Branch("warm").Get "warm"
+            Assert.That(warm.LatestPromotion.ReferenceId, Is.EqualTo(newer.ReferenceId))
+            hideFromQuery <- newer.ReferenceId
+            this.SeedRetry(appliedSetId, newer, 12L)
+            return newer
+        }
+
+    /// Stop both Apply commands at the policy gate, before either can publish.
+    member val ConcurrentRetries = false with get, set
+
+    /// Send distinct commands to the two queued sets through their actual Orleans proxies.
+    member this.RetryBoth() =
+        this.ConcurrentRetries <- true
+        this.SeedRetry(appliedSetId, earlierTerminal, 11L)
+        this.SeedRetry(otherSetId, earlierTerminal, 12L)
+        let other = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy otherSetId repositoryId "other"
+
+        Task.WhenAll(
+            [|
+                this.Apply()
+                other.Handle (PromotionSetCommand.Apply []) (EventMetadata.New "other" "writer")
+            |]
+        )
+
     /// A newer terminal link alone cannot replace the earlier set's recorded Applied Reference.
     member _.AddUnpublishedTerminals() =
         references.Enqueue(promotion 11L earlierTerminal.Links)
@@ -279,7 +356,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     static member Create(ownerId, organizationId, start) = Fixture(ownerId, organizationId, start)
 
     /// A Branch proxy as Grace code makes one.
-    member _.Branch(correlationId: string) = Grace.Actors.Extensions.ActorProxy.Branch.CreateActorProxy branchId repositoryId correlationId
+    member _.Branch(correlationId: string) : IBranchActor = Grace.Actors.Extensions.ActorProxy.Branch.CreateActorProxy branchId repositoryId correlationId
 
     /// Sends Apply as the HTTP route does.
     member _.Apply() =
@@ -401,7 +478,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                     OriginalPromotion = { BranchId = Guid.NewGuid(); ReferenceId = Guid.NewGuid(); DirectoryVersionId = appliedDirectoryId }
                     OriginalBasePromotionReferenceId = earlierTerminal.ReferenceId
                     OriginalBaseDirectoryVersionId = Guid.NewGuid()
-                    ComputedAgainstBaseDirectoryVersionId = Guid.NewGuid()
+                    ComputedAgainstBaseDirectoryVersionId = earlierTerminal.DirectoryId
                     AppliedDirectoryVersionId = appliedDirectoryId
                     ConflictSummaryArtifactId = Option.None
                     ConflictStatus = StepConflictStatus.NoConflicts
@@ -467,6 +544,15 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
             InProcessSilo.Incoming <-
                 Func<_, _> (fun context ->
                     task {
+                        if this.ConcurrentRetries
+                           && context.MethodName = "Handle"
+                           && (isAppliedSet context.TargetId
+                               || context.TargetId = siloFactory
+                                   .GetGrain<IPromotionSetActor>(otherSetId)
+                                   .GetGrainId()) then
+                            if Interlocked.Increment(&entered) = 2 then bothEntered.TrySetResult() |> ignore
+                            do! bothEntered.Task.WaitAsync(gateLimit)
+
                         if isBranch context.TargetId
                            && context.MethodName = "MarkForRecompute"
                            && this.FailMark > 0
@@ -617,7 +703,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                    && key = branchId then
                     box (siloFactory.GetGrain(grainInterface, key))
                 elif grainInterface = typeof<IPromotionSetActor>
-                     && key = appliedSetId then
+                     && (key = appliedSetId || key = otherSetId) then
                     box (siloFactory.GetGrain(grainInterface, key))
                 elif grainInterface = typeof<IPromotionSetActor>
                      && key = earlierSetId then
@@ -653,7 +739,17 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
 
             let resolver =
                 { new Grace.Actors.IApprovalPolicySnapshotResolver with
-                    member _.GetCurrentApprovalPoliciesForPromotionApply(_, _, _, _, _) = Task.FromResult([]: PromotionSetApprovalPolicySnapshot list)
+                    member _.GetCurrentApprovalPoliciesForPromotionApply(_, _, _, _, _) =
+                        if this.ConcurrentRetries then
+                            Task.FromResult [ { PromotionSetApprovalPolicySnapshot.Default with
+                                                  OwnerId = ownerId
+                                                  OrganizationId = organizationId
+                                                  RepositoryId = repositoryId
+                                                  TargetBranchId = branchId
+                                                  Subject = "promotion"
+                                              } ]
+                        else
+                            Task.FromResult []
                 }
 
             let services =
@@ -669,7 +765,11 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                     then
                         [ Array.empty ]
                     else
-                        RecordedReferenceStorage.answer (references.ToArray()) query options)
+                        RecordedReferenceStorage.answer
+                            (references.ToArray()
+                             |> Array.filter (fun reference -> reference.ReferenceId <> hideFromQuery))
+                            query
+                            options)
 
             let previousProvider = Grace.Actors.Context.actorStateStorageProvider
             let previousContainer = Grace.Actors.Context.cosmosContainer
@@ -734,6 +834,60 @@ type BranchMarkForRecomputeSiloTests() =
             do! fixture.Run(responseTimeout, gateLimit, applyCorrelation, body)
         }
 
+    /// A cold Branch has no earlier eligible Promotion and rebuilding would ask this busy set for its own outcome.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.FirstRetryKeepsInheritedRootWithoutReenteringApply() =
+        runFixture (fun fixture ->
+            task {
+                let inherited = fixture.FirstRetry()
+                let! result = fixture.Apply()
+                Assert.That(Result.isOk result, Is.True, $"{result}")
+                Assert.That(fixture.WhenBranchAsksAppliedSet().IsCompleted, Is.False)
+                let state = fixture.AppliedSetState()
+                Assert.That(state.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some ReferenceId.Empty))
+                Assert.That(state.Steps.Head.ComputedAgainstBaseDirectoryVersionId, Is.EqualTo(inherited))
+                Assert.That(state.StepsComputationAttempt, Is.EqualTo(1))
+            })
+
+    /// A stale query containing a genuine earlier terminal must not replace a newer ordinary Promotion.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RetryKeepsNewerPromotionDespiteNonemptyLaggingQuery() =
+        runFixture (fun fixture ->
+            task {
+                let! newer = fixture.LagBehindBranch()
+                let! result = fixture.Apply()
+                Assert.That(Result.isOk result, Is.True, $"{result}")
+                let state = fixture.AppliedSetState()
+                Assert.That(state.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some newer.ReferenceId))
+                Assert.That(state.Steps.Head.ComputedAgainstBaseDirectoryVersionId, Is.EqualTo(newer.DirectoryId))
+                Assert.That(state.StepsComputationAttempt, Is.EqualTo(1))
+            })
+
+    /// Both sets must finish selecting a base and reach the gate without waiting on one another.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.QueuedRetriesCanBothReadUnconfirmedOutcomes() =
+        runFixture (fun fixture ->
+            task {
+                Assert.That(
+                    fixture.Queued(),
+                    Is.EqualTo(
+                        [
+                            fixture.AppliedSetId
+                            fixture.OtherSetId
+                        ]
+                    )
+                )
+
+                let! results = fixture.RetryBoth()
+
+                for result in results do
+                    match result with
+                    | Error error -> Assert.That(error.Error, Does.Contain("Approval policy is invalid"))
+                    | Ok _ -> Assert.Fail("Invalid policy permitted publication.")
+
+                Assert.That(fixture.MarkCount, Is.Zero)
+            })
+
     /// An empty query must not discard the identity of the Promotion returned by the fallback Branch read.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ApplyKeepsThePromotionFromTheFallbackBranchRead() =
@@ -744,6 +898,10 @@ type BranchMarkForRecomputeSiloTests() =
                 fixture.EmptyReferenceQuery <- true
                 let! result = fixture.Apply()
                 Assert.That(Result.isOk result, Is.True, $"{result}")
+                let state = fixture.AppliedSetState()
+                Assert.That(state.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some before.LatestPromotion.ReferenceId))
+                Assert.That(state.Steps.Head.ComputedAgainstBaseDirectoryVersionId, Is.EqualTo(before.LatestPromotion.DirectoryId))
+                Assert.That(state.StepsComputationAttempt, Is.EqualTo(1))
                 fixture.AssertDequeued()
             })
 
