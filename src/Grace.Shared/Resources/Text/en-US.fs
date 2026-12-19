@@ -29,6 +29,7 @@ module en_US =
         | BranchNameIsRequired -> "The BranchName must be provided."
         | CheckpointIsDisabled -> "This branch has disabled checkpoints."
         | CommitIsDisabled -> "This branch has disabled commits."
+        | ContributorOwnedWorkIsNotEnabled -> "Contributor-owned work isn't enabled on this server."
         | CreatingNewDirectoryVersions -> "Creating new directory versions, with updated SHA-256 hashes."
         | CreatingSaveReference -> "Creating a save reference to mark your current state before switching."
         | DeleteReasonIsRequired -> "The DeleteReason must be provided."

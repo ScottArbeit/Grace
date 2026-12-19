@@ -816,6 +816,12 @@ module Branch =
                 Error BranchError.InvalidReferenceType
         )
 
+    /// Refuses a contributor-owned Branch while this server's contributor-owned work setting is off (Issue #1248).
+    let internal contributorOwnedBranchRefusal (contributorOwnedWorkEnabled: bool) (ownership: string) =
+        match tryParseOwnershipInput ownership with
+        | Some ResourceOwnership.ContributorOwned when not contributorOwnedWorkEnabled -> Some BranchError.ContributorOwnedWorkIsNotEnabled
+        | _ -> None
+
     /// Resolves the branch visibility default from repository policy and explicit route input.
     let private resolveBranchVisibility (repositoryType: RepositoryType) (ownership: ResourceOwnership) (visibilityInput: string) =
         match tryParseVisibilityInput visibilityInput with
@@ -1949,8 +1955,8 @@ module Branch =
             task {
                 let graceIds = getGraceIds context
 
-                /// Implements validations for the server request pipeline.
-                let validations (parameters: CreateBranchParameters) =
+                /// The ordinary create checks, which read the parent Branch and the Branch name.
+                let createValidations (parameters: CreateBranchParameters) =
                     [|
                         validateReferenceId parameters.ReferenceId
                         Guid.isValidAndNotEmptyGuid parameters.ParentBranchId BranchError.InvalidBranchId
@@ -1981,6 +1987,16 @@ module Branch =
                         visibilityInputIsImplemented parameters.Visibility
                         ownershipInputIsImplemented parameters.Ownership
                     |]
+
+                /// Implements validations for the server request pipeline. A refused contributor-owned Branch is the only
+                /// check, so the refusal comes before any read.
+                let validations (parameters: CreateBranchParameters) =
+                    match contributorOwnedBranchRefusal (ApplicationContext.ContributorOwnedWorkEnabled()) parameters.Ownership with
+                    | Some refusal ->
+                        [|
+                            ValueTask<Result<unit, BranchError>>(Error refusal)
+                        |]
+                    | None -> createValidations parameters
 
                 /// Implements command for the server request pipeline.
                 let command (parameters: CreateBranchParameters) =

@@ -109,6 +109,10 @@ module AspireTestHost =
     let mutable private sharedDescriptionClearPreAppendTestGatePort: int option = None
     let mutable private sharedBootstrapUserId: string option = None
 
+    /// The contributor-owned work setting Grace.Server reads at its next start. Hosted runs turn it on, so Visibility tests
+    /// can create contributor-owned work; a gate-closed test restarts the server with it off (Issue #1248).
+    let mutable private contributorOwnedWorkEnabledAtStart = true
+
     /// Stops the active test-only description-clear listener before a subsequent test creates a fresh listener for the same run port.
     let private stopDescriptionClearPreAppendTestGate () =
         match sharedDescriptionClearPreAppendTestGate with
@@ -1484,6 +1488,10 @@ module AspireTestHost =
                 .WithEnvironment(Constants.EnvironmentVariables.AzureServiceBusTopic, serviceBusTopic)
                 .WithEnvironment(Constants.EnvironmentVariables.AzureServiceBusSubscription, serviceBusSubscription)
                 .WithEnvironment(descriptionClearPreAppendTestGatePortEnvironmentVariable, string descriptionClearPreAppendTestGatePort)
+                .WithEnvironment(
+                    Constants.EnvironmentVariables.GraceContributorOwnedWorkEnabled,
+                    Func<string>(fun () -> if contributorOwnedWorkEnabledAtStart then "true" else "false")
+                )
                 .WithEnvironment(Grace.Actors.LibraryWake.FaultRepositoryIdVariable, libraryWakeFaultRepositoryId.ToString("D"))
                 .WithEnvironment(Grace.Actors.LostStorageAcknowledgement.RepositoryIdVariable, lostStorageAcknowledgementRepositoryId.ToString("D"))
                 .WithEnvironment(
@@ -1984,6 +1992,13 @@ module AspireTestHost =
         task {
             let! _ = restartGraceServerWithEvidenceAsync state restartContext
             return ()
+        }
+
+    /// Restarts Grace.Server with the contributor-owned work setting on or off. The server reads it only at startup.
+    let restartGraceServerWithContributorOwnedWorkAsync (state: TestHostState) (enabled: bool) (restartContext: string) =
+        task {
+            contributorOwnedWorkEnabledAtStart <- enabled
+            do! restartGraceServerAsync state restartContext
         }
 
     /// Stops Grace.Server and does not return until Aspire observes a terminal non-running resource state.

@@ -27,6 +27,7 @@ module Errors =
         | CannotSpecifyBothForceAndReassignChildBranches
         | CheckpointIsDisabled
         | CommitIsDisabled
+        | ContributorOwnedWorkIsNotEnabled
         | DuplicateCorrelationId
         | EitherBranchIdOrBranchNameRequired
         | EitherDirectoryVersionIdOrSha256HashRequired
@@ -88,6 +89,7 @@ module Errors =
                 "You cannot specify both --force and --reassign-child-branches. Use --force to delete child branches, or --reassign-child-branches to move them to a new parent."
             | CheckpointIsDisabled -> getLocalizedString StringResourceName.CheckpointIsDisabled
             | CommitIsDisabled -> getLocalizedString StringResourceName.CommitIsDisabled
+            | ContributorOwnedWorkIsNotEnabled -> getLocalizedString StringResourceName.ContributorOwnedWorkIsNotEnabled
             | DuplicateCorrelationId -> getLocalizedString StringResourceName.DuplicateCorrelationId
             | EitherBranchIdOrBranchNameRequired -> getLocalizedString StringResourceName.EitherBranchIdOrBranchNameIsRequired
             | EitherDirectoryVersionIdOrSha256HashRequired -> getLocalizedString StringResourceName.EitherDirectoryVersionIdOrSha256HashRequired

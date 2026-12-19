@@ -46,6 +46,7 @@
     <Compile Include="LibrarySynchronization.Windows.Server.Tests.fs" />
     <Compile Include="DirectoryVersion.Server.Tests.fs" />
     <Compile Include="Visibility.Server.Tests.fs" />
+    <Compile Include="ContributorOwnedWorkGate.Server.Tests.fs" />
     <Compile Include="MissingDirectoryVersionRecovery.Server.Tests.fs" />
     <Compile Include="Cache.Server.Tests.fs" />
     <Compile Include="CacheConnect.Diagnostics.Tests.fs" />

@@ -246,6 +246,7 @@ module Application =
 
         do
             ApplicationContext.setConfiguration configuration
+            ApplicationContext.loadContributorOwnedWorkEnabled ()
 
             ApplicationContext.loadPubSubSettings ()
             |> ApplicationContext.setPubSubSettings
