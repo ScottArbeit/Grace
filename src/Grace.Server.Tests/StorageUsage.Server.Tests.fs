@@ -68,15 +68,28 @@ module ExpiredReferenceReclaimHelpers =
             return if reminder.ReminderTime = Instant.MinValue then None else Some reminder
         }
 
-    /// Delivers one stored reminder the way the reminder service does: `Remind`, then `Delete` when the answer is Ok.
-    /// Returns the answer and the reminder as stored afterwards, so a `Delete` that storage didn't apply shows.
+    /// After an Ok answer, deletes a delivered reminder the way the reminder service does: a DirectoryVersion's only
+    /// while it is still the one delivered, any other unconditionally.
+    let deleteDeliveredAsync (deadline: DateTime) (client: IClusterClient) (reminder: ReminderDto) =
+        task {
+            let actor = client.GetGrain<IReminderActor>(reminder.ReminderId)
+
+            if reminder.ActorName = Grace.Actors.Constants.ActorName.DirectoryVersion then
+                let! _ = within deadline (TimeSpan.FromSeconds 30.0) (actor.DeleteIfUnchanged reminder reminder.CorrelationId)
+                ()
+            else
+                do! withinAction deadline (TimeSpan.FromSeconds 30.0) (actor.Delete reminder.CorrelationId)
+        }
+
+    /// Delivers one stored reminder the way the reminder service does: `Remind`, then the delete when the answer is Ok.
+    /// Returns the answer and the reminder as stored afterwards, so a delete that storage didn't apply shows.
     let deliverOnceAsync (deadline: DateTime) (client: IClusterClient) (reminder: ReminderDto) =
         task {
             let actor = client.GetGrain<IReminderActor>(reminder.ReminderId)
             let! answer = within deadline (TimeSpan.FromMinutes 2.0) (actor.Remind reminder.CorrelationId)
 
             match answer with
-            | Ok () -> do! withinAction deadline (TimeSpan.FromSeconds 30.0) (actor.Delete reminder.CorrelationId)
+            | Ok () -> do! deleteDeliveredAsync deadline client reminder
             | Error _ -> ()
 
             let! after = tryGetReminderAsync client reminder.ReminderId
@@ -1280,7 +1293,9 @@ type StorageUsageAspireTests() =
     /// #1401: a Checkpoint's background accounting reads it live, and is held at its root-edge write while it and a
     /// Save of the same root are physically deleted. The held write then lands for a Reference that is gone. Each
     /// ordering ends with nothing counted for the deleted References: the late edge is removed and the root's reclaim is
-    /// requested again under its usual id. When the Save is still live it keeps the tree, its bytes, and its edge.
+    /// requested again under its usual id. When the Save is still live it keeps the tree, its bytes, and its edge. In
+    /// `request-during-reclaim` the request lands after the Checkpoint's reclaim answered and before its delivery
+    /// deletes it, and must survive that delete.
     ///
     /// Real: the Save and Checkpoint creates, their expiries and the reclaims they hand off, delivered through the Reminder
     /// grains, every edge read and write against the emulator's Cosmos container, and the production accounting
@@ -1290,6 +1305,7 @@ type StorageUsageAspireTests() =
     [<TestCase("write-then-reclaim")>]
     [<TestCase("reclaim-then-write")>]
     [<TestCase("save-still-holds-the-root")>]
+    [<TestCase("request-during-reclaim")>]
     member _.``a root edge written after its Reference is deleted is removed and the root reclaimed``(ordering: string) =
         task {
             let saveStaysLive = (ordering = "save-still-holds-the-root")
@@ -1519,7 +1535,7 @@ type StorageUsageAspireTests() =
                         fun _ _ _ _ ->
                             count "manifest-ensure"
                             Task.CompletedTask
-                    // The same reminder `DirectoryVersion.scheduleReclaimAsync` stores, through this test's client.
+                    // Production's request, `DirectoryVersion.replaceReclaimWithAsync`, through this test's client.
                     ScheduleRootReclaim =
                         fun repositoryId referenceId rootDirectoryVersionId reminderOwnerId reminderOrganizationId correlationId ->
                             task {
@@ -1531,33 +1547,18 @@ type StorageUsageAspireTests() =
                                         .GetGrain<IDirectoryVersionActor>(rootDirectoryVersionId)
                                         .GetGrainId()
 
-                                let reminder =
-                                    ReminderDto.CreateWithId
-                                        reminderId
-                                        Grace.Actors.Constants.ActorName.DirectoryVersion
-                                        $"{grainId}"
-                                        reminderOwnerId
-                                        reminderOrganizationId
-                                        repositoryId
-                                        ReminderTypes.PhysicalDeletion
-                                        (getCurrentInstant ())
-                                        (ReminderState.DirectoryVersionPhysicalDeletion(
-                                            { DeleteReason = "late root accounting"; CorrelationId = correlationId }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
-                                        ))
-                                        correlationId
-
-                                let! _ =
-                                    HostedGrainProbes.bounded (
-                                        client
-                                            .GetGrain<IReminderActor>(
-                                                reminderId
-                                            )
-                                            .GetOrAdd
-                                            reminder
+                                do!
+                                    HostedGrainProbes.boundedAction (
+                                        Grace.Actors.DirectoryVersion.replaceReclaimWithAsync
+                                            (client.GetGrain<IReminderActor>(reminderId))
+                                            $"{grainId}"
+                                            reminderId
+                                            reminderOwnerId
+                                            reminderOrganizationId
+                                            repositoryId
+                                            "late root accounting"
                                             correlationId
                                     )
-
-                                ()
                             }
                             :> Task
                 }
@@ -1674,17 +1675,52 @@ type StorageUsageAspireTests() =
                                         false
                                         "The Save's hand-off keeps the root the late edge reaches."
 
-                            do!
-                                ExpiredReferenceReclaimHelpers.deliverReclaimAsync
-                                    state
-                                    client
-                                    checkpointReclaim
-                                    repositoryGuid
-                                    root.DirectoryVersionId
-                                    false
-                                    "The Checkpoint's hand-off keeps the root the late edge reaches."
+                            if ordering = "request-during-reclaim" then
+                                // The service's own order: read, Remind, then the delete. Accounting finishes between them.
+                                let! delivered = ExpiredReferenceReclaimHelpers.tryGetReminderAsync client checkpointReclaim
 
-                            releaseAfterWrite.SetResult()
+                                match delivered with
+                                | None -> Assert.Fail "The Checkpoint's hand-off stored no reclaim reminder."
+                                | Some delivered ->
+                                    let deadline = DateTime.UtcNow + TimeSpan.FromMinutes 2.0
+
+                                    let! answer =
+                                        HostedGrainProbes.bounded (
+                                            client
+                                                .GetGrain<IReminderActor>(checkpointReclaim)
+                                                .Remind delivered.CorrelationId
+                                        )
+
+                                    Assert.That(
+                                        sprintf "%A" answer,
+                                        Is.EqualTo(sprintf "%A" (Ok(): Result<unit, GraceError>)),
+                                        "The Checkpoint's reclaim keeps the root the late edge reaches and answers Ok."
+                                    )
+
+                                    let! rootRecord = HostedGrainProbes.readDirectoryVersionRecordAsync true state repositoryGuid root.DirectoryVersionId
+                                    Assert.That(HostedGrainProbes.isCleared rootRecord, Is.False, "The reclaim kept the root.")
+                                    releaseAfterWrite.SetResult()
+                                    do! accounting.WaitAsync(TimeSpan.FromSeconds 60.0)
+                                    do! ExpiredReferenceReclaimHelpers.deleteDeliveredAsync deadline client delivered
+                                    let! requested = ExpiredReferenceReclaimHelpers.tryGetReminderAsync client checkpointReclaim
+
+                                    Assert.That(
+                                        requested.IsSome,
+                                        Is.True,
+                                        "The reclaim accounting requested again outlives the delete of the delivery it overlapped."
+                                    )
+                            else
+                                do!
+                                    ExpiredReferenceReclaimHelpers.deliverReclaimAsync
+                                        state
+                                        client
+                                        checkpointReclaim
+                                        repositoryGuid
+                                        root.DirectoryVersionId
+                                        false
+                                        "The Checkpoint's hand-off keeps the root the late edge reaches."
+
+                            releaseAfterWrite.TrySetResult() |> ignore
 
                         do! accounting.WaitAsync(TimeSpan.FromSeconds 60.0)
                         do! report "after the late write"
@@ -1703,7 +1739,8 @@ type StorageUsageAspireTests() =
                                 (not saveStaysLive)
                                 "Accounting asks again for the gone Checkpoint's root reclaim."
 
-                        if ordering = "write-then-reclaim" then
+                        if ordering = "write-then-reclaim"
+                           || ordering = "request-during-reclaim" then
                             do!
                                 ExpiredReferenceReclaimHelpers.deliverReclaimAsync
                                     state

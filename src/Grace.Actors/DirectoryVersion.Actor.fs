@@ -849,6 +849,65 @@ module DirectoryVersion =
         }
         :> Task
 
+    /// STUB (#1401 red): the reclaim reminder that replaces `stored`.
+    let reclaimReplacement (stored: ReminderDto) (requested: ReminderDto) =
+        ignore stored
+        requested
+
+    /// STUB (#1401 red): requests a reclaim again through `reminderActor`.
+    let replaceReclaimWithAsync
+        (reminderActor: IReminderActor)
+        (directoryVersionActorId: string)
+        (reminderId: ReminderId)
+        (ownerId: OwnerId)
+        (organizationId: OrganizationId)
+        (repositoryId: RepositoryId)
+        (deleteReason: DeleteReason)
+        (correlationId: CorrelationId)
+        =
+        task {
+            let reminder =
+                ReminderDto.CreateWithId
+                    reminderId
+                    ActorName.DirectoryVersion
+                    directoryVersionActorId
+                    ownerId
+                    organizationId
+                    repositoryId
+                    ReminderTypes.PhysicalDeletion
+                    (getCurrentInstant ())
+                    (ReminderState.DirectoryVersionPhysicalDeletion { DeleteReason = deleteReason; CorrelationId = correlationId })
+                    correlationId
+
+            let! _ = reminderActor.GetOrAdd reminder correlationId
+            ()
+        }
+        :> Task
+
+    /// STUB (#1401 red): requests a reclaim again under its stable id.
+    let replaceReclaimAsync
+        (reminderId: ReminderId)
+        (directoryVersionId: DirectoryVersionId)
+        (ownerId: OwnerId)
+        (organizationId: OrganizationId)
+        (repositoryId: RepositoryId)
+        (deleteReason: DeleteReason)
+        (correlationId: CorrelationId)
+        =
+        let directoryVersionGrainId =
+            (DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId)
+                .GetGrainId()
+
+        replaceReclaimWithAsync
+            (Reminder.CreateActorProxy reminderId correlationId)
+            $"{directoryVersionGrainId}"
+            reminderId
+            ownerId
+            organizationId
+            repositoryId
+            deleteReason
+            correlationId
+
     /// Implements the Orleans grain for directory version actor.
     type DirectoryVersionActor
         (

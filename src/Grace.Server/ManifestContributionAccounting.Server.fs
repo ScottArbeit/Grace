@@ -641,7 +641,7 @@ module ManifestContributionAccounting =
                         ensureDirectoryVersionManifest store relationship manifest metadata cancellationToken
                 ScheduleRootReclaim =
                     fun repositoryId referenceId rootDirectoryVersionId ownerId organizationId correlationId ->
-                        Grace.Actors.DirectoryVersion.scheduleReclaimAsync
+                        Grace.Actors.DirectoryVersion.replaceReclaimAsync
                             (Grace.Actors.DirectoryVersion.rootReclaimReminderId repositoryId referenceId rootDirectoryVersionId)
                             rootDirectoryVersionId
                             ownerId
