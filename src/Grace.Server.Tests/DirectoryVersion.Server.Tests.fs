@@ -772,7 +772,8 @@ type DirectoryVersionServer() =
     /// Verifies the Branch-scope audience rule (#1247) on the Branch, Repository and DirectoryVersion routes: a BranchReader
     /// at a private contributor-owned Branch's own scope sees it; a caller whose roles are at the Repository scope without
     /// RepositoryAdmin and at another Branch's scope gets the missing answer; revoking the role or deleting the Branch
-    /// hides it again on the next request.
+    /// hides it again on the next request. A Reference a caller finds in the Branch's list opens by ID for that caller,
+    /// and one hidden from the list answers by ID as a missing Reference does.
     [<Test>]
     member _.BranchScopeRoleRevealsPrivateBranchOnEveryRouteUntilRevokedOrDeleted() =
         task {
@@ -821,6 +822,43 @@ type DirectoryVersionServer() =
 
             do! BranchServerTestHelpers.assertOk saved
 
+            /// The References one caller finds in the private Branch's /branch/getReferences list, or none when the
+            /// Branch is hidden.
+            let listReferencesAsync (client: HttpClient) =
+                task {
+                    use! response = BranchServerTestHelpers.postBranchReferencesRouteAsync client "/branch/getReferences" repositoryId privateBranchId
+                    let! body = response.Content.ReadAsStringAsync()
+
+                    if response.IsSuccessStatusCode then
+                        return
+                            (deserialize<GraceReturnValue<Reference.ReferenceDto array>> body)
+                                .ReturnValue
+                    else
+                        return Array.empty
+                }
+
+            let! creatorReferences = listReferencesAsync creatorClient
+
+            let savedReferenceId =
+                creatorReferences
+                |> Array.filter (fun referenceDto -> referenceDto.DirectoryId = root.DirectoryVersionId)
+                |> Array.exactlyOne
+                |> fun referenceDto -> referenceDto.ReferenceId
+
+            /// The ReferenceId /branch/getReference returns for one ID, where a hidden or missing Reference is empty. The
+            /// lookup names the public parent Branch, so the route itself can answer and only the Reference is decided.
+            let openReferenceAsync (client: HttpClient) (referenceId: ReferenceId) =
+                task {
+                    use! response = BranchServerTestHelpers.postBranchReferenceLookupAsync client repositoryId $"{parentBranch.BranchId}" $"{referenceId}"
+                    let! body = response.Content.ReadAsStringAsync()
+                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+
+                    return
+                        (deserialize<GraceReturnValue<Reference.ReferenceDto>> body)
+                            .ReturnValue
+                            .ReferenceId
+                }
+
             /// Status and body of a response, with the correlation ID removed, so a hidden answer can be compared with
             /// the answer for something that never existed.
             let answerOf (response: HttpResponseMessage) =
@@ -856,10 +894,29 @@ type DirectoryVersionServer() =
                         listed
                         |> Array.exists (fun branchDto -> $"{branchDto.BranchId}" = privateBranchId)
 
+                    let! references = listReferencesAsync client
+                    let mutable listedThatOpen = 0
+
+                    for referenceDto in references do
+                        let! openedListed = openReferenceAsync client referenceDto.ReferenceId
+
+                        if openedListed = referenceDto.ReferenceId then
+                            listedThatOpen <- listedThatOpen + 1
+
+                    let! opened = openReferenceAsync client savedReferenceId
+                    let! openedMissing = openReferenceAsync client (Guid.NewGuid())
+
                     return
                         {|
                             Branch = branchAnswer
                             Listed = isListed
+                            ReferenceListed =
+                                references
+                                |> Array.exists (fun referenceDto -> referenceDto.ReferenceId = savedReferenceId)
+                            ListedCount = references.Length
+                            ListedThatOpen = listedThatOpen
+                            ReferenceOpened = opened
+                            MissingReferenceOpened = openedMissing
                             Directory = directoryAnswer
                             Hash = hashAnswer
                             MissingDirectory = missingDirectoryAnswer
@@ -871,6 +928,10 @@ type DirectoryVersionServer() =
                     let! seen = observeAsync client
                     Assert.That(fst seen.Branch, Is.EqualTo(HttpStatusCode.OK), $"{who}: /branch/get {snd seen.Branch}")
                     Assert.That(seen.Listed, Is.True, $"{who}: /repository/getBranches")
+                    // A Reference in the Branch's list opens by ID for the same caller.
+                    Assert.That(seen.ReferenceListed, Is.True, $"{who}: /branch/getReferences")
+                    Assert.That(seen.ReferenceOpened, Is.EqualTo(savedReferenceId), $"{who}: /branch/getReference")
+                    Assert.That(seen.ListedThatOpen, Is.EqualTo(seen.ListedCount), $"{who}: every listed Reference opens by ID")
                     Assert.That(fst seen.Directory, Is.EqualTo(HttpStatusCode.OK), $"{who}: /directory/get {snd seen.Directory}")
                     Assert.That(fst seen.Hash, Is.EqualTo(HttpStatusCode.OK), $"{who}: /directory/getBySha256Hash {snd seen.Hash}")
                 }
@@ -886,6 +947,8 @@ type DirectoryVersionServer() =
                     )
 
                     Assert.That(seen.Listed, Is.False, $"{who}: /repository/getBranches")
+                    Assert.That(seen.ReferenceListed, Is.False, $"{who}: /branch/getReferences")
+                    Assert.That(seen.ReferenceOpened, Is.EqualTo(seen.MissingReferenceOpened), $"{who}: /branch/getReference")
                     Assert.That(seen.Directory, Is.EqualTo(seen.MissingDirectory), $"{who}: /directory/get")
 
                     Assert.That(
