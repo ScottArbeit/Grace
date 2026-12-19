@@ -149,6 +149,140 @@ type ManifestContributionAccountingServerTests() =
             member _.VerifyAsync(_, _) = Task.FromResult ExactRelationshipPresence.Absent
         }
 
+    /// A Checkpoint whose root is the current DirectoryVersion, as its actor answers while it is retained.
+    let liveCheckpoint () =
+        { ReferenceDto.Default with
+            ReferenceId = referenceId
+            OwnerId = ownerId
+            OrganizationId = organizationId
+            RepositoryId = repositoryId
+            BranchId = branchId
+            DirectoryId = currentDirectoryVersionId
+            ReferenceType = ReferenceType.Checkpoint
+            UpdatedAt = Some(getCurrentInstant ())
+        }
+
+    /// The Created event the live Checkpoint published, naming its own root.
+    let checkpointCreatedEvent () =
+        {
+            Event =
+                ReferenceEventType.Created(
+                    referenceId,
+                    ownerId,
+                    organizationId,
+                    repositoryId,
+                    branchId,
+                    currentDirectoryVersionId,
+                    Sha256Hash "sha-current",
+                    Blake3Hash "b3-current",
+                    ReferenceType.Checkpoint,
+                    ReferenceText "late-root",
+                    [],
+                    System.Text.Json.Serialization.Skippable.Skip
+                )
+            Metadata = EventMetadata.New "late-root" "unit-test"
+        }
+
+    /// The Checkpoint's Reference-root edge.
+    let checkpointRootEdge =
+        ExactRelationship.ReferenceRoot { RepositoryId = repositoryId; RootDirectoryVersionId = currentDirectoryVersionId; ReferenceId = referenceId }
+
+    /// Wires accounting to an in-memory edge set and a Checkpoint whose actor answers live or physically deleted (the
+    /// default state) by the 1-based number of the Reference read, counted across deliveries. Every effect is recorded
+    /// in order. `failOnce` names one step that fails once: "after-root-write" stores the root edge and then loses the
+    /// reply, "recheck-read" fails the first Reference read after the root edge was written, and "reclaim-request" fails
+    /// the first reclaim request before it is stored.
+    let lateRootAccounting (edges: HashSet<ExactRelationship>) (isLive: int -> bool) (failOnce: string) =
+        let effects = ResizeArray<string>()
+        let reads = ref 0
+        let failed = ref false
+        let rootWritten = ref false
+
+        let failStep step =
+            if step = failOnce && not failed.Value then
+                failed.Value <- true
+                raise (TimeoutException $"{step} failed")
+
+        let store =
+            { new IExactRelationshipStore with
+                member _.EnsurePresentAsync(relationship, _) =
+                    effects.Add(
+                        match relationship with
+                        | ExactRelationship.ReferenceRoot _ -> "root-write"
+                        | _ -> "edge-write"
+                    )
+
+                    edges.Add relationship |> ignore
+
+                    match relationship with
+                    | ExactRelationship.ReferenceRoot _ ->
+                        rootWritten.Value <- true
+                        failStep "after-root-write"
+                    | _ -> ()
+
+                    Task.FromResult ExactRelationshipWriteOutcome.Changed
+
+                member _.EnsureAbsentAsync(relationship, _) =
+                    effects.Add "root-delete"
+                    edges.Remove relationship |> ignore
+                    Task.FromResult ExactRelationshipWriteOutcome.Changed
+
+                member _.EnumerateAsync(_, _, _, _) = Task.FromResult { Relationships = Array.empty; ContinuationToken = None }
+
+                member _.VerifyAsync(relationship, _) =
+                    effects.Add "edge-read"
+
+                    Task.FromResult(
+                        if edges.Contains relationship then
+                            ExactRelationshipPresence.Present
+                        else
+                            ExactRelationshipPresence.Absent
+                    )
+            }
+
+        let reclaims = ResizeArray<struct (RepositoryId * ReferenceId * DirectoryVersionId * OwnerId * OrganizationId)>()
+
+        let dependencies: ManifestContributionAccountingDependencies =
+            {
+                GetReference =
+                    fun _ _ _ ->
+                        effects.Add "reference-read"
+                        if rootWritten.Value then failStep "recheck-read"
+                        reads.Value <- reads.Value + 1
+
+                        Task.FromResult(if isLive reads.Value then liveCheckpoint () else ReferenceDto.Default)
+                GetDirectoryVersion =
+                    fun _ _ _ ->
+                        effects.Add "directory-read"
+                        Task.FromResult(currentDirectoryVersionDto ())
+                ExactRelationships = store
+                EnsureAutomaticPhysicalDeletionReminder =
+                    fun _ _ _ _ ->
+                        effects.Add "expiry-reminder"
+                        Task.CompletedTask
+                EnsureDirectoryVersionManifest =
+                    fun _ _ _ _ ->
+                        effects.Add "manifest"
+                        Task.CompletedTask
+                ScheduleRootReclaim =
+                    fun reclaimRepositoryId reclaimReferenceId rootDirectoryVersionId reclaimOwnerId reclaimOrganizationId _ ->
+                        failStep "reclaim-request"
+                        effects.Add "reclaim-request"
+                        reclaims.Add(struct (reclaimRepositoryId, reclaimReferenceId, rootDirectoryVersionId, reclaimOwnerId, reclaimOrganizationId))
+                        Task.CompletedTask
+            }
+
+        dependencies, effects, reclaims
+
+    /// The one reclaim the Checkpoint's root needs, under the identity of the existing root reclaim reminder.
+    let expectedCheckpointReclaim = struct (repositoryId, referenceId, currentDirectoryVersionId, ownerId, organizationId)
+
+    /// The effects a delivery made before its first DirectoryVersion read, or all of them when it read none.
+    let effectsBeforeTraversal (effects: ResizeArray<string>) =
+        effects
+        |> Seq.takeWhile (fun effect -> effect <> "directory-read")
+        |> Seq.toArray
+
     /// Names the exact manifest relationship the current DirectoryVersion holds.
     let currentManifestRelationship: DirectoryVersionManifestRelationship =
         { RepositoryId = repositoryId; StoragePoolId = storagePoolId; ManifestAddress = manifestAddress; DirectoryVersionId = currentDirectoryVersionId }
@@ -500,6 +634,7 @@ type ManifestContributionAccountingServerTests() =
 
                 let dependencies: ManifestContributionAccountingDependencies =
                     {
+                        ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
                         GetReference =
                             fun _ _ _ ->
                                 Task.FromResult
@@ -550,6 +685,7 @@ type ManifestContributionAccountingServerTests() =
 
             let dependencies: ManifestContributionAccountingDependencies =
                 {
+                    ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
                     GetReference =
                         fun _ _ _ ->
                             referenceReads <- referenceReads + 1
@@ -580,7 +716,12 @@ type ManifestContributionAccountingServerTests() =
 
             do! handleReferenceCreatedWith dependencies CancellationToken.None (staleCreatedEvent ReferenceType.Commit)
 
-            Assert.That(referenceReads, Is.EqualTo(4), "The Reference is reread before the root write, manifest mutation, and lifecycle convergence.")
+            Assert.That(
+                referenceReads,
+                Is.EqualTo(5),
+                "The Reference is reread before and after the root write, before the manifest mutation, and before lifecycle convergence."
+            )
+
             Assert.That(directoryReads, Is.EqualTo(2), "The current root is read to discover candidates and reread immediately before the manifest mutation.")
             Assert.That(exactWrites.Count, Is.EqualTo(1))
             Assert.That(effectOrder |> Seq.toArray, Is.EqualTo<string array>([| "exact-root"; "lifecycle" |]))
@@ -595,6 +736,186 @@ type ManifestContributionAccountingServerTests() =
             Assert.That(manifestWrites[0].DirectoryVersionId, Is.EqualTo(currentDirectoryVersionId))
             Assert.That(manifestWrites[0].StoragePoolId, Is.EqualTo(storagePoolId))
             Assert.That(manifestWrites[0].ManifestAddress, Is.EqualTo(manifestAddress))
+        }
+
+    /// #1401, normal path: a retained Reference costs one more Reference read after its root edge, and no extra write.
+    /// The first delivery writes the edge; a duplicate finds it present. Both then account the tree as before.
+    [<Test>]
+    member _.LiveReferenceRootCostsOneMoreReadAndNoWrite() =
+        task {
+            let edges = HashSet<ExactRelationship>()
+            let dependencies, effects, reclaims = lateRootAccounting edges (fun _ -> true) String.Empty
+
+            do! handleReferenceCreatedWith dependencies CancellationToken.None (checkpointCreatedEvent ())
+            let first = effects.ToArray()
+            effects.Clear()
+            do! handleReferenceCreatedWith dependencies CancellationToken.None (checkpointCreatedEvent ())
+
+            Assert.That(
+                effectsBeforeTraversal (ResizeArray first),
+                Is.EqualTo<string array>(
+                    [|
+                        "reference-read"
+                        "edge-read"
+                        "reference-read"
+                        "root-write"
+                        "reference-read"
+                    |]
+                ),
+                "A first delivery adds only the read after its root write."
+            )
+
+            Assert.That(
+                effectsBeforeTraversal effects,
+                Is.EqualTo<string array>(
+                    [|
+                        "reference-read"
+                        "edge-read"
+                        "reference-read"
+                    |]
+                ),
+                "A duplicate delivery adds only the read after it finds the root edge present."
+            )
+
+            Assert.That(first, Does.Contain "expiry-reminder")
+            Assert.That(first, Does.Not.Contain "root-delete")
+            Assert.That(effects, Does.Not.Contain "root-delete")
+            Assert.That(edges.Contains checkpointRootEdge, Is.True)
+            Assert.That(reclaims, Is.Empty)
+        }
+
+    /// #1401: the Reference is physically deleted between accounting's live reads and its root-edge write. The read
+    /// after the write finds it gone, so accounting removes that exact edge and asks again for the root's reclaim, then
+    /// stops. Replays of the same delivery write nothing and repeat only the request, which the stable reminder id
+    /// absorbs.
+    [<Test>]
+    member _.RootEdgeWrittenAfterItsReferenceIsDeletedIsRemovedAndTheRootReclaimed() =
+        task {
+            let edges = HashSet<ExactRelationship>()
+            let dependencies, effects, reclaims = lateRootAccounting edges (fun read -> read <= 2) String.Empty
+
+            do! handleReferenceCreatedWith dependencies CancellationToken.None (checkpointCreatedEvent ())
+
+            Assert.That(
+                effects.ToArray(),
+                Is.EqualTo<string array>(
+                    [|
+                        "reference-read"
+                        "edge-read"
+                        "reference-read"
+                        "root-write"
+                        "reference-read"
+                        "root-delete"
+                        "reference-read"
+                        "reclaim-request"
+                    |]
+                )
+            )
+
+            Assert.That(edges, Is.Empty)
+            Assert.That(reclaims.ToArray(), Is.EqualTo([| expectedCheckpointReclaim |]))
+
+            for _ in 1..2 do
+                effects.Clear()
+                do! handleReferenceCreatedWith dependencies CancellationToken.None (checkpointCreatedEvent ())
+
+                Assert.That(
+                    effects.ToArray(),
+                    Is.EqualTo<string array>(
+                        [|
+                            "reference-read"
+                            "edge-read"
+                            "reference-read"
+                            "reclaim-request"
+                        |]
+                    ),
+                    "A replay for a gone Reference writes no edge and repeats only the reclaim request."
+                )
+
+            Assert.That(edges, Is.Empty)
+            Assert.That(reclaims |> Seq.distinct |> Seq.toArray, Is.EqualTo([| expectedCheckpointReclaim |]))
+        }
+
+    /// #1401: a delivery that may still owe cleanup fails, so its message is abandoned rather than completed, and the
+    /// redelivery finishes the cleanup. "after-root-write" interrupts before the read after the write,
+    /// "recheck-read" fails that read, and "reclaim-request" interrupts after the edge is removed and before the reclaim
+    /// is stored, so the redelivery finds no edge and must still ask for the reclaim.
+    [<TestCase("after-root-write")>]
+    [<TestCase("recheck-read")>]
+    [<TestCase("reclaim-request")>]
+    member _.InterruptedLateRootCleanupFinishesOnRedelivery(failOnce: string) =
+        task {
+            let edges = HashSet<ExactRelationship>()
+            let dependencies, effects, reclaims = lateRootAccounting edges (fun read -> read <= 2) failOnce
+
+            let first = handleReferenceCreatedWith dependencies CancellationToken.None (checkpointCreatedEvent ())
+            let! _ = Assert.ThrowsAsync<TimeoutException>(Func<Task>(fun () -> first))
+            Assert.That(reclaims, Is.Empty, "The interrupted delivery stored no reclaim.")
+
+            if failOnce = "reclaim-request" then
+                Assert.That(edges, Is.Empty, "The interrupted delivery had already removed the late edge.")
+            else
+                Assert.That(edges.Contains checkpointRootEdge, Is.True, "The interrupted delivery left the late edge.")
+
+            effects.Clear()
+            do! handleReferenceCreatedWith dependencies CancellationToken.None (checkpointCreatedEvent ())
+
+            Assert.That(edges, Is.Empty)
+            Assert.That(reclaims.ToArray(), Is.EqualTo([| expectedCheckpointReclaim |]))
+            Assert.That(effects, Does.Not.Contain "root-write")
+            Assert.That(effects, Does.Not.Contain "directory-read")
+            Assert.That(effects |> Seq.last, Is.EqualTo "reclaim-request")
+        }
+
+    /// #1401: the Reference is deleted and then re-created under the same id and root, as a retried create may do,
+    /// while a late cleanup runs. The read after the removal sees the new Reference, so the edge is written back and no
+    /// reclaim is requested. "in-delivery" re-creates it during the delivery that wrote the late edge; "on-replay"
+    /// re-creates it while a redelivery removes the edge an interrupted delivery left.
+    [<TestCase("in-delivery")>]
+    [<TestCase("on-replay")>]
+    member _.LateRootCleanupKeepsTheEdgeOfAReferenceRecreatedUnderTheSameId(when': string) =
+        task {
+            let edges = HashSet<ExactRelationship>()
+
+            let isLive = if when' = "in-delivery" then fun read -> read <> 3 else fun read -> read >= 3
+
+            if when' = "on-replay" then edges.Add checkpointRootEdge |> ignore
+
+            let dependencies, effects, reclaims = lateRootAccounting edges isLive String.Empty
+            do! handleReferenceCreatedWith dependencies CancellationToken.None (checkpointCreatedEvent ())
+
+            Assert.That(edges.Contains checkpointRootEdge, Is.True, "The re-created Reference keeps its root edge.")
+            Assert.That(reclaims, Is.Empty, "Nothing asks to reclaim a root the re-created Reference holds.")
+
+            let deleteAt = effects.IndexOf "root-delete"
+            Assert.That(deleteAt, Is.GreaterThanOrEqualTo 0)
+            Assert.That(effects.LastIndexOf "root-write", Is.GreaterThan deleteAt, "The edge is written back after the removal.")
+            Assert.That(effects |> Seq.last, Is.Not.EqualTo "root-delete")
+        }
+
+    /// #1401: a Reference deleted before any of its accounting ran costs a replay two Reference reads, one edge read and
+    /// one reclaim request, and writes no edge.
+    [<Test>]
+    member _.ReplayForAReferenceDeletedBeforeAccountingWritesNoEdge() =
+        task {
+            let edges = HashSet<ExactRelationship>()
+            let dependencies, effects, reclaims = lateRootAccounting edges (fun _ -> false) String.Empty
+            do! handleReferenceCreatedWith dependencies CancellationToken.None (checkpointCreatedEvent ())
+
+            Assert.That(
+                effects.ToArray(),
+                Is.EqualTo<string array>(
+                    [|
+                        "reference-read"
+                        "edge-read"
+                        "reference-read"
+                        "reclaim-request"
+                    |]
+                )
+            )
+
+            Assert.That(edges, Is.Empty)
+            Assert.That(reclaims.ToArray(), Is.EqualTo([| expectedCheckpointReclaim |]))
         }
 
     /// Verifies a diamond DAG retains one shared manifest after traversing each newly retained parent.
@@ -668,6 +989,7 @@ type ManifestContributionAccountingServerTests() =
 
             let dependencies: ManifestContributionAccountingDependencies =
                 {
+                    ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
                     GetReference =
                         fun _ _ _ ->
                             Task.FromResult
@@ -852,6 +1174,7 @@ type ManifestContributionAccountingServerTests() =
 
             let dependencies: ManifestContributionAccountingDependencies =
                 {
+                    ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
                     GetReference =
                         fun _ _ _ ->
                             Task.FromResult
@@ -916,6 +1239,7 @@ type ManifestContributionAccountingServerTests() =
 
             let dependencies: ManifestContributionAccountingDependencies =
                 {
+                    ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
                     GetReference =
                         fun _ _ _ ->
                             Task.FromResult
@@ -966,6 +1290,7 @@ type ManifestContributionAccountingServerTests() =
 
             let dependencies: ManifestContributionAccountingDependencies =
                 {
+                    ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
                     GetReference =
                         fun _ _ _ ->
                             Task.FromResult
@@ -1027,6 +1352,7 @@ type ManifestContributionAccountingServerTests() =
 
             let dependencies: ManifestContributionAccountingDependencies =
                 {
+                    ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
                     GetReference =
                         fun _ _ _ ->
                             Task.FromResult
@@ -1100,6 +1426,7 @@ type ManifestContributionAccountingServerTests() =
 
             let dependencies: ManifestContributionAccountingDependencies =
                 {
+                    ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
                     GetReference =
                         fun _ _ _ ->
                             Task.FromResult
@@ -1493,6 +1820,7 @@ type ManifestContributionAccountingServerTests() =
 
             let dependencies: ManifestContributionAccountingDependencies =
                 {
+                    ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
                     GetReference =
                         fun _ _ _ ->
                             Task.FromResult

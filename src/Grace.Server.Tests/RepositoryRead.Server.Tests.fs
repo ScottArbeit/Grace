@@ -295,3 +295,144 @@ type RepositoryReadRoutes() =
             do! checkBatch reader repo [| foreign.ReferenceId |] [||]
             do! checkBatch reader repo [| missing |] [||]
         }
+
+    /// The DirectoryVersion reads require RepositoryRead on the requested Repository (#1253). A caller without it, or
+    /// with RepositoryReader only on another Repository, gets the hidden answer a missing DirectoryVersion gets. A direct
+    /// or group RepositoryReader reads the DirectoryVersion.
+    [<TestCase("/directory/get")>]
+    [<TestCase("/directory/getByDirectoryIds")>]
+    [<TestCase("/directory/getBySha256Hash")>]
+    [<TestCase("/directory/getByBlake3Hash")>]
+    [<TestCase("/directory/getDirectoryVersionsRecursive")>]
+    member _.DirectoryVersionReadsRequireRepositoryRead(route: string) =
+        task {
+            let repo = repositoryIds[0]
+            let childId = Guid.NewGuid()
+            let rootId = Guid.NewGuid()
+            let child = DirectoryVersionServerTestHelpers.createDirectoryVersion childId repo (RelativePath $"/read-{childId:N}/") []
+            let root = DirectoryVersionServerTestHelpers.createDirectoryVersion rootId repo Constants.RootDirectoryPath [ child ]
+            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync child
+            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync root
+
+            /// Ask for the given DirectoryVersion in the given Repository, through the route under test.
+            let post (client: HttpClient) repositoryId (directoryVersion: DirectoryVersionServerTestHelpers.DirectoryVersionModel) =
+                let id = directoryVersion.DirectoryVersionId
+
+                let content =
+                    match route with
+                    | "/directory/get"
+                    | "/directory/getDirectoryVersionsRecursive" -> createJsonContent (DirectoryVersionServerTestHelpers.getParameters repositoryId id)
+                    | "/directory/getByDirectoryIds" ->
+                        let parameters = Parameters.DirectoryVersion.GetByDirectoryIdsParameters()
+                        parameters.OwnerId <- ownerId
+                        parameters.OrganizationId <- organizationId
+                        parameters.RepositoryId <- repositoryId
+                        parameters.DirectoryVersionId <- $"{id}"
+                        parameters.DirectoryIds.Add(id)
+                        parameters.CorrelationId <- generateCorrelationId ()
+                        createJsonContent parameters
+                    | "/directory/getBySha256Hash" ->
+                        createJsonContent (DirectoryVersionServerTestHelpers.getBySha256HashParameters repositoryId id directoryVersion.Sha256Hash)
+                    | "/directory/getByBlake3Hash" ->
+                        createJsonContent (DirectoryVersionServerTestHelpers.getByBlake3HashParameters repositoryId directoryVersion.Blake3Hash)
+                    | _ -> invalidArg "route" "Unknown DirectoryVersion route."
+
+                client.PostAsync(route, content)
+
+            /// The DirectoryVersion ids an allowed read returned, whatever shape the route answers with.
+            let returnedIds (response: HttpResponseMessage) =
+                task {
+                    do! DirectoryVersionServerTestHelpers.assertOk response
+
+                    match route with
+                    | "/directory/get" ->
+                        let! result = deserializeContent<GraceReturnValue<Grace.Types.DirectoryVersion.DirectoryVersionDto>> response
+
+                        return
+                            [|
+                                result.ReturnValue.DirectoryVersion.DirectoryVersionId
+                            |]
+                    | "/directory/getBySha256Hash"
+                    | "/directory/getByBlake3Hash" ->
+                        let! result = deserializeContent<GraceReturnValue<DirectoryVersionServerTestHelpers.DirectoryVersionModel>> response
+
+                        return
+                            [|
+                                result.ReturnValue.DirectoryVersionId
+                            |]
+                    | _ ->
+                        let! result = deserializeContent<GraceReturnValue<Grace.Types.DirectoryVersion.DirectoryVersionDto array>> response
+
+                        return
+                            result.ReturnValue
+                            |> Array.map (fun dto -> dto.DirectoryVersion.DirectoryVersionId)
+                }
+
+            let expectedIds =
+                if route = "/directory/getDirectoryVersionsRecursive" then
+                    [| rootId; childId |]
+                else
+                    [| rootId |]
+
+            // A never-created DirectoryVersion with its own id and hashes, for the answer a missing one gets.
+            let missing = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repo (RelativePath $"/missing-{Guid.NewGuid():N}/") []
+
+            let outsiderId = string (Guid.NewGuid())
+            let otherReaderId = string (Guid.NewGuid())
+            let readerId = string (Guid.NewGuid())
+            let groupMemberId = string (Guid.NewGuid())
+            let groupId = string (Guid.NewGuid())
+            do! grant repositoryIds[1] "" otherReaderId "RepositoryReader"
+            do! grant repo "" readerId "RepositoryReader"
+
+            let groupGrant =
+                Parameters.Access.GrantRoleParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repo,
+                    ScopeKind = "repo",
+                    PrincipalType = "Group",
+                    PrincipalId = groupId,
+                    RoleId = "RepositoryReader",
+                    Source = "test",
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            use! groupGranted = Client.PostAsync("/authorize/grant-role", createJsonContent groupGrant)
+            Assert.That(groupGranted.StatusCode, Is.EqualTo(HttpStatusCode.OK), "Group RepositoryReader")
+
+            use outsider = clientFor outsiderId
+            use otherReader = clientFor otherReaderId
+            use reader = clientFor readerId
+            use groupMember = clientFor groupMemberId
+            groupMember.DefaultRequestHeaders.Add("x-grace-groups", groupId)
+
+            for client, name in
+                [
+                    outsider, "no grant"
+                    otherReader, "RepositoryReader on another Repository"
+                ] do
+                use! hidden = post client repo root
+                use! absent = post client repo missing
+                let! realAnswer = hiddenAnswer hidden
+                let! absentAnswer = hiddenAnswer absent
+                Assert.That(Text.Json.Nodes.JsonNode.DeepEquals(realAnswer, absentAnswer), Is.True, name)
+
+            // The other Repository's reader is effective there; the grant does not reach the requested Repository.
+            let other =
+                DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryIds[1] (RelativePath $"/other-{Guid.NewGuid():N}/") []
+
+            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync other
+            use! otherAllowed = post otherReader repositoryIds[1] other
+            let! otherIds = returnedIds otherAllowed
+            Assert.That(otherIds, Is.EquivalentTo([| other.DirectoryVersionId |]))
+
+            for client, name in
+                [
+                    reader, "direct RepositoryReader"
+                    groupMember, "group RepositoryReader"
+                ] do
+                use! allowed = post client repo root
+                let! ids = returnedIds allowed
+                Assert.That(ids, Is.EquivalentTo(expectedIds), name)
+        }
