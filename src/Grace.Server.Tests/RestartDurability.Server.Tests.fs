@@ -1934,6 +1934,7 @@ type SharedGraceServerRestartScenarios() =
     let mutable pendingRemovalContext: PendingRemovalRestartScenario.Context option = None
     let mutable lostOkContext: PhysicalDeletionRestartScenarios.Context option = None
     let mutable failedPassContext: PhysicalDeletionRestartScenarios.Context option = None
+    let mutable accessControlAfterRestart: (unit -> System.Threading.Tasks.Task<unit>) option = None
 
     /// Requires preparation state produced by this fixture's one-time setup.
     let requireContext scenarioName context =
@@ -1992,6 +1993,12 @@ type SharedGraceServerRestartScenarios() =
 
             failedPassContext <- Some preparedFailedPass
 
+            try
+                let! verifyAccessControl = AccessControlRepositoryPartitionScenario.prepareAsync ()
+                accessControlAfterRestart <- Some verifyAccessControl
+            with
+            | ex -> accessControlAfterRestart <- Some(fun () -> System.Threading.Tasks.Task.FromException<unit>(ex))
+
             // Captured before the restart: the restart holds the shared host lock while the stopped-server callback runs,
             // so the callback must not ask `AspireTestHost.startAsync` for it.
             let! hostState = AspireTestHost.startAsync testUserId
@@ -2019,6 +2026,10 @@ type SharedGraceServerRestartScenarios() =
 
             restartEvidence <- Some observedRestart
         }
+
+    /// Verifies persisted Branch grants and the paged query after the shared server restart.
+    [<Test>]
+    member _.PersistedScopesAndPagedBranchGrantQueryAgree() = (requireContext "AccessControl repository partition" accessControlAfterRestart) ()
 
     /// Reads the saved file and Reference and verifies full point routing against the retained store.
     [<Test>]

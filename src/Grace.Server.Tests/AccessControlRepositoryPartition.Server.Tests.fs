@@ -15,9 +15,8 @@ open System
 open System.Net
 open System.Threading
 
-/// Exercises the server-written AccessControl items and the production Branch grant query together.
-[<NonParallelizable>]
-type AccessControlRepositoryPartitionTests() =
+/// Prepares and verifies AccessControl grants around the shared server restart.
+module AccessControlRepositoryPartitionScenario =
     /// Posts a request through the hosted server and returns its success envelope.
     let postAsync (path: string) parameters =
         task {
@@ -44,9 +43,8 @@ type AccessControlRepositoryPartitionTests() =
             return Set.ofSeq keys
         }
 
-    /// Verifies every Scope key, principal-type matching, page completion, revocation, and state reactivation.
-    [<Test>]
-    member _.PersistedScopesAndPagedBranchGrantQueryAgree() =
+    /// Verifies key placement and query results, then returns the checks that require a server restart.
+    let prepareAsync () =
         task {
             let owner, organization, repository, otherRepository = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
             let user, group, unrelated = string (Guid.NewGuid()), string (Guid.NewGuid()), string (Guid.NewGuid())
@@ -155,33 +153,48 @@ type AccessControlRepositoryPartitionTests() =
 
             let! reactivated = listAssignmentsAsync ()
             Assert.That(reactivated, Is.EqualTo(assignments))
-            do! AspireTestHost.restartGraceServerAsync host "Issue1410AccessControlRepositoryPartition"
-            let! restarted = listAssignmentsAsync ()
-            Assert.That(restarted, Is.EqualTo(assignments))
 
-            let revoke =
-                Parameters.Access.RevokeRoleParameters(
-                    OwnerId = string owner,
-                    OrganizationId = string organization,
-                    RepositoryId = string repository,
-                    BranchId = string userBranch,
-                    ScopeKind = "branch",
-                    PrincipalType = "User",
-                    PrincipalId = user,
-                    RoleId = "BranchReader",
-                    CorrelationId = generateCorrelationId ()
-                )
+            return
+                fun () ->
+                    task {
+                        use cosmos = AspireTestHost.createCosmosClient host
+                        let container = cosmos.GetContainer(host.CosmosDatabaseName, host.CosmosContainerName)
 
-            let! _ = postAsync "/authorize/revoke-role" revoke
-            let! afterRevoke = readAsync CancellationToken.None
-            Assert.That(afterRevoke, Is.EqualTo(Set.singleton groupBranch))
+                        let readAsync cancellationToken =
+                            Grace.Actors.Services.readBranchIdsForPrincipalsWith
+                                container
+                                (QueryRequestOptions(MaxItemCount = 1))
+                                repository
+                                principals
+                                cancellationToken
 
-            use cancelled = new CancellationTokenSource()
-            cancelled.Cancel()
+                        let! restarted = listAssignmentsAsync ()
+                        Assert.That(restarted, Is.EqualTo(assignments))
 
-            try
-                let! _ = readAsync cancelled.Token
-                Assert.Fail("A cancelled query returned a BranchId set.")
-            with
-            | :? OperationCanceledException -> ()
+                        let revoke =
+                            Parameters.Access.RevokeRoleParameters(
+                                OwnerId = string owner,
+                                OrganizationId = string organization,
+                                RepositoryId = string repository,
+                                BranchId = string userBranch,
+                                ScopeKind = "branch",
+                                PrincipalType = "User",
+                                PrincipalId = user,
+                                RoleId = "BranchReader",
+                                CorrelationId = generateCorrelationId ()
+                            )
+
+                        let! _ = postAsync "/authorize/revoke-role" revoke
+                        let! afterRevoke = readAsync CancellationToken.None
+                        Assert.That(afterRevoke, Is.EqualTo(Set.singleton groupBranch))
+
+                        use cancelled = new CancellationTokenSource()
+                        cancelled.Cancel()
+
+                        try
+                            let! _ = readAsync cancelled.Token
+                            Assert.Fail("A cancelled query returned a BranchId set.")
+                        with
+                        | :? OperationCanceledException -> ()
+                    }
         }
