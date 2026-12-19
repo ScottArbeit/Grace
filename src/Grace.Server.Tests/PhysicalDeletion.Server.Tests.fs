@@ -1755,4 +1755,3 @@ type PhysicalDeletionAspireTests() =
             named "delivered-reminder-sends-nothing" (sent.Length = 1) $"messages={sent.Length}"
             named "delivered-references-unchanged-by-reminder" (after = expected) $"after={after}"
         }
-
