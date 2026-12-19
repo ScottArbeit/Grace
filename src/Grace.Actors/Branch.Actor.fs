@@ -861,8 +861,9 @@ module Branch =
 
                         // The References follow the current delete through its LogicalDeleted event (#1405). If that
                         // event never reached Service Bus, or its cascade hasn't finished, some References still need
-                        // it: send the stored event again and keep the Branch. The Error keeps this reminder stored,
-                        // so the reminder service delivers it again on a later pass and erases once the cascade is done.
+                        // it: try to send the stored event again and keep the Branch. The retryable error makes the
+                        // Reminder actor defer this same reminder by the usual delay, so other due reminders go first,
+                        // and a later delivery erases once the cascade is done.
                         let undoneBy, currentDeletes = ReferenceCascade.deletionHistory state.State
 
                         let deletion =
@@ -873,13 +874,15 @@ module Branch =
                         let pending = ReferenceCascade.plan (Some deletion) undoneBy histories
 
                         if pending.Length > 0 then
-                            do! publishGraceEvent (GraceEvent.BranchEvent deletion) deletion.Metadata
+                            let! accepted = tryPublishGraceEvent (GraceEvent.BranchEvent deletion) deletion.Metadata
+                            let outcome = if accepted then "Service Bus accepted it" else "Service Bus did not accept it"
 
                             log.LogInformation(
-                                "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Kept a deleted branch whose References still need its delete; sent its LogicalDeleted event again; RepositoryId: {repositoryId}; BranchId: {branchId}; References pending: {pendingCount}.",
+                                "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Kept a deleted branch whose References still need its delete; tried to send its LogicalDeleted event again and {Outcome}; RepositoryId: {repositoryId}; BranchId: {branchId}; References pending: {pendingCount}.",
                                 getCurrentInstantExtended (),
                                 getMachineName,
                                 physicalDeletionReminderState.CorrelationId,
+                                outcome,
                                 physicalDeletionReminderState.RepositoryId,
                                 physicalDeletionReminderState.BranchId,
                                 pending.Length
@@ -887,9 +890,10 @@ module Branch =
 
                             return
                                 Error(
-                                    GraceError.Create
-                                        $"Branch {branchDto.BranchId} is kept: {pending.Length} of its References still need its delete, so its LogicalDeleted event was sent again."
-                                        this.correlationId
+                                    (GraceError.Create
+                                        $"Branch {branchDto.BranchId} is kept: {pending.Length} of its References still need its delete. Tried to send its LogicalDeleted event again, and {outcome}."
+                                        this.correlationId)
+                                        .enhance ("IsRetryable", "true")
                                 )
                         else
                             do! this.EraseBranch this.correlationId

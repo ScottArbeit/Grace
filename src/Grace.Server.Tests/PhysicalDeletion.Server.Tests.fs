@@ -588,10 +588,10 @@ type PhysicalDeletionAspireTests() =
             do! createRepositoryPartiallyAsync state newOrganization repositoryId newName failedStep
         }
 
-    /// Polls `read` once a second for up to two minutes until `isDone` holds, requires it, and returns the last read.
-    let pollAsync (description: string) (read: unit -> Task<'T>) (isDone: 'T -> bool) =
+    /// Polls `read` once a second until `isDone` holds or `within` passes, requires it, and returns the last read.
+    let pollWithinAsync (within: TimeSpan) (description: string) (read: unit -> Task<'T>) (isDone: 'T -> bool) =
         task {
-            let deadline = DateTime.UtcNow.AddMinutes(2.0)
+            let deadline = DateTime.UtcNow.Add within
             let! first = read ()
             let mutable last = first
 
@@ -603,6 +603,9 @@ type PhysicalDeletionAspireTests() =
             Assert.That(isDone last, Is.True, $"Timed out waiting for {description}.")
             return last
         }
+
+    /// Polls `read` once a second for up to two minutes until `isDone` holds, requires it, and returns the last read.
+    let pollAsync (description: string) (read: unit -> Task<'T>) (isDone: 'T -> bool) = pollWithinAsync (TimeSpan.FromMinutes 2.0) description read isDone
 
     /// The IDs of the stored References created on a branch, deleted or not.
     let referenceIdsOfBranchAsync (state: TestHostState) (branchId: Guid) =
@@ -807,6 +810,44 @@ type PhysicalDeletionAspireTests() =
                 snapshot.Add((referenceId, correlations))
 
             return List.ofSeq snapshot
+        }
+
+    /// A stored reminder's due time, or None once no record holds it.
+    let reminderDueAsync (state: TestHostState) (reminderId: Guid) =
+        task {
+            let! rows =
+                QueryDefinition("SELECT VALUE c.State.Reminder.ReminderTime FROM c WHERE c.PartitionKey2 = @grainType AND c.State.Reminder.ReminderId = @id")
+                    .WithParameter("@grainType", StateName.Reminder)
+                    .WithParameter("@id", $"{reminderId}")
+                |> fun query -> (queryAsync state query: Task<string list>)
+
+            return
+                rows
+                |> List.tryHead
+                |> Option.map DateTimeOffset.Parse
+        }
+
+    /// The reminder IDs the reminder service's own due query returns now: the 1,000 due reminders stored longest ago.
+    let dueReminderIdsAsync (state: TestHostState) =
+        QueryDefinition(
+            "SELECT TOP @maxCount VALUE c.State.Reminder.ReminderId FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey AND c.State.Reminder.ReminderTime < GetCurrentDateTime() ORDER BY c._ts ASC"
+        )
+            .WithParameter("@maxCount", 1000)
+            .WithParameter("@grainType", StateName.Reminder)
+            .WithParameter("@partitionKey", StateName.Reminder)
+        |> fun query -> (queryAsync state query: Task<string list>)
+
+    /// How many refused sends of the event with the CorrelationId the running server process has logged.
+    let refusalsAsync (state: TestHostState) (correlationId: string) =
+        task {
+            let! lines = AspireTestHost.readGraceServerFileLogLinesAsync state
+
+            return
+                lines
+                |> List.filter (fun line ->
+                    line.Contains(Grace.Actors.Services.BranchDeletionSendFault.RefusedMarker)
+                    && line.Contains(correlationId))
+                |> List.length
         }
 
     /// Logs one named outcome for Issue #1405 and asserts it.
@@ -1408,19 +1449,6 @@ type PhysicalDeletionAspireTests() =
             Assert.That(undoneReferenceIds, Is.Not.Empty, "The undone branch holds References.")
             progress $"repository {repositoryId}; feature {feature.BranchId} with {referenceIds.Length} References; undone {undone.BranchId}."
 
-            /// The refusals the server logged for a CorrelationId.
-            let refusalsAsync (correlationId: string) =
-                task {
-                    let! lines = AspireTestHost.readGraceServerFileLogLinesAsync state
-
-                    return
-                        lines
-                        |> List.filter (fun line ->
-                            line.Contains(Grace.Actors.Services.BranchDeletionSendFault.RefusedMarker)
-                            && line.Contains(correlationId))
-                        |> List.length
-                }
-
             // A delete Service Bus refuses, then undone: its reminder keeps the Branch and sends nothing.
             let! undoneBefore = referenceSnapshotAsync state undoneReferenceIds
             let! undoneDelete = postOkAsync "/branch/delete" (withCorrelationId (this.DeleteBranchParameters repositoryId undone.BranchId))
@@ -1430,7 +1458,7 @@ type PhysicalDeletionAspireTests() =
             let! undoneCounts = this.StoredEventCountsAsync state StateName.Branch "branchId" undone.BranchId
             let! undoneSent = peekCorrelatedAsync state state.ServiceBusTestSubscription false undoneDelete
             let! undoneAfter = referenceSnapshotAsync state undoneReferenceIds
-            let! undoneRefusals = refusalsAsync undoneDelete
+            let! undoneRefusals = refusalsAsync state undoneDelete
             named "undone-delete-send-refused" (undoneRefusals = 1) $"refusals={undoneRefusals}"
             named "undone-reminder-answers-ok" (undoneAnswer = Ok()) $"answer=%A{undoneAnswer}"
             named "undone-branch-kept" (undoneCounts.Length = 1) $"stored counts={undoneCounts}"
@@ -1465,11 +1493,14 @@ type PhysicalDeletionAspireTests() =
             named "references-live-after-delete" (afterDelete = before) $"after={afterDelete}"
 
             // First delivery of the reminder: its resend is refused too.
+            let! dueBefore = reminderDueAsync state reminderId
             let! firstAnswer = remindAsync state reminderId
+            let! dueAfterFirst = reminderDueAsync state reminderId
+            let! dueIdsAfterFirst = dueReminderIdsAsync state
             let! countsAfterFirst = this.StoredEventCountsAsync state StateName.Branch "branchId" feature.BranchId
             let! sentAfterFirst = peekCorrelatedAsync state state.ServiceBusTestSubscription false deleteCorrelationId
             let! afterFirst = referenceSnapshotAsync state referenceIds
-            let! refusals = refusalsAsync deleteCorrelationId
+            let! refusals = refusalsAsync state deleteCorrelationId
 
             named
                 "reminder-1-keeps-reminder-and-branch"
@@ -1479,6 +1510,25 @@ type PhysicalDeletionAspireTests() =
 
             named "reminder-1-resend-refused" (refusals = 2 && sentAfterFirst.IsEmpty) $"refusals={refusals}; messages={sentAfterFirst.Length}"
             named "references-live-after-refused-resend" (afterFirst = before) $"after={afterFirst}"
+
+            // The kept reminder's record stays stored, deferred by the usual delay, and out of the service's due query, so
+            // other due reminders go first.
+            named
+                "reminder-record-kept-and-deferred"
+                (dueBefore.IsSome
+                 && dueAfterFirst.IsSome
+                 && dueAfterFirst.Value > DateTimeOffset.UtcNow
+                 && dueAfterFirst.Value
+                    <= DateTimeOffset.UtcNow.AddMinutes 1.0)
+                $"due before={dueBefore}; due after={dueAfterFirst}"
+
+            named
+                "deferred-reminder-not-in-due-query"
+                (not (
+                    dueIdsAfterFirst
+                    |> List.exists (fun id -> Guid.Parse id = reminderId)
+                ))
+                $"due reminders now={dueIdsAfterFirst.Length}"
 
             // The server's subscription holds what the topic delivers, so the cascade is delayed while two more deliveries
             // of the reminder find the References still pending and send the event again.
@@ -1612,7 +1662,7 @@ type PhysicalDeletionAspireTests() =
             named "nothing-dead-lettered" deadLettered.IsEmpty $"dead-lettered={deadLettered.Length}"
 
             progress
-                $"counts: refused sends={refusals}; accepted resends=2; test duplicates=1; Reference events added={referenceIds.Length}; Reference reminders added={retentions.Count}; reminder deliveries=5 (4 kept, 1 erased)."
+                $"counts: refused sends={refusals}; accepted resends=2; test duplicates=1; Reference events added={referenceIds.Length}; Reference reminders added={retentions.Count}; reminder deliveries=5 (4 kept and deferred, 1 erased)."
         }
 
     /// #1405: a Branch delete whose event Service Bus accepted. The subscriber deletes the References, and the delete's
@@ -1657,6 +1707,46 @@ type PhysicalDeletionAspireTests() =
 
             named "delivered-each-reference-deleted-once" (cascaded = expected) $"after={cascaded}"
             let! reminderId = branchReminderAsync state deleteCorrelationId
+
+            // What the reminder's Reference-history query reads on this path: the production query text, run once.
+            use cosmos = AspireTestHost.createCosmosClient state
+            let container = cosmos.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
+
+            let historyQuery =
+                QueryDefinition(
+                    "SELECT c.State FROM c WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true) AND c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey"
+                )
+                    .WithParameter("@branchId", feature.BranchId)
+                    .WithParameter("@grainType", StateName.Reference)
+                    .WithParameter("@partitionKey", Guid.Parse repositoryId)
+
+            use iterator = container.GetItemQueryStreamIterator(historyQuery)
+            let mutable documents = 0
+            let mutable bytes = 0L
+            let mutable charge = 0.0
+
+            while iterator.HasMoreResults do
+                use! page = iterator.ReadNextAsync()
+                use reader = new IO.StreamReader(page.Content)
+                let! body = reader.ReadToEndAsync()
+                use parsed = JsonDocument.Parse body
+
+                documents <-
+                    documents
+                    + parsed
+                        .RootElement
+                        .GetProperty("_count")
+                        .GetInt32()
+
+                bytes <-
+                    bytes
+                    + int64 (Text.Encoding.UTF8.GetByteCount body)
+
+                charge <- charge + page.Headers.RequestCharge
+
+            progress
+                $"normal reminder query reads {documents} Reference records ({referenceIds.Length} on the Branch), {bytes} bytes, {charge:F2} RU on the emulator."
+
             let! answer = remindAsync state reminderId
             let! counts = this.StoredEventCountsAsync state StateName.Branch "branchId" feature.BranchId
             let! sent = peekCorrelatedAsync state state.ServiceBusTestSubscription false deleteCorrelationId
@@ -1664,4 +1754,140 @@ type PhysicalDeletionAspireTests() =
             named "delivered-reminder-erases-on-first-delivery" (answer = Ok() && counts.IsEmpty) $"answer=%A{answer}; stored counts={counts}"
             named "delivered-reminder-sends-nothing" (sent.Length = 1) $"messages={sent.Length}"
             named "delivered-references-unchanged-by-reminder" (after = expected) $"after={after}"
+        }
+
+    /// #1405 restart: Service Bus refuses a Branch delete's event, and Grace.Server stops before any resend. The
+    /// reminder's record survives the stop. After the restart, the real reminder service delivers the reminder: the new
+    /// process refuses the first resend too, and the reminder is deferred while another repository's due Branch reminder
+    /// erases its Branch. A later delivery's resend is accepted, the References are deleted, and a later delivery erases
+    /// the Branch, after which the service deletes the reminder. Both repositories have no recovery period, so their
+    /// reminders are due at once.
+    [<Test>]
+    member this.``a refused branch delete event is resent by the reminder service after a server restart``() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let progress (message: string) = logToTestConsole $"Grace.Server.Tests progress: #1405 restart {message}"
+            let repositoryId = AspireTestHost.branchDeletionSendFaultRestartRepositoryId.ToString("D")
+            do! createRepositoryAsync organizationId repositoryId $"restart-{Guid.NewGuid():N}"
+            do! setNoRecoveryPeriodAsync repositoryId
+            let! otherRepositoryId = repository.Create()
+            do! setNoRecoveryPeriodAsync otherRepositoryId
+
+            /// The repository's initial branch.
+            let mainOf (repositoryId: string) =
+                task {
+                    let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
+
+                    return
+                        branches
+                        |> Array.find (fun branch -> branch.BranchName = Grace.Shared.Constants.InitialBranchName)
+                }
+
+            let! main = mainOf repositoryId
+            let! feature = BranchServerTestHelpers.createBranchAsync repositoryId main $"restart-{Guid.NewGuid():N}"
+            let! _ = BranchServerTestHelpers.saveBranchAsync repositoryId feature
+            let! _ = BranchServerTestHelpers.saveBranchAsync repositoryId feature
+            let! otherMain = mainOf otherRepositoryId
+            let! other = BranchServerTestHelpers.createBranchAsync otherRepositoryId otherMain $"other-{Guid.NewGuid():N}"
+            let! referenceIds = referenceIdsOfBranchAsync state feature.BranchId
+            let! before = referenceSnapshotAsync state referenceIds
+
+            let! deleteCorrelationId = postOkAsync "/branch/delete" (withCorrelationId (this.DeleteBranchParameters repositoryId feature.BranchId))
+            let! reminderId = branchReminderAsync state deleteCorrelationId
+            let! refusedBeforeStop = refusalsAsync state deleteCorrelationId
+            progress $"POST /branch/delete answered 200 with correlation {deleteCorrelationId}; {referenceIds.Length} References."
+            named "original-send-refused" (refusedBeforeStop = 1) $"refusals={refusedBeforeStop}"
+
+            // Stop before the reminder service can resend; nothing reads the reminder while the server is down.
+            do! AspireTestHost.stopGraceServerAsync state "#1405 restart before resend"
+            let! dueWhileStopped = reminderDueAsync state reminderId
+            let! countsWhileStopped = this.StoredEventCountsAsync state StateName.Branch "branchId" feature.BranchId
+            let! whileStopped = referenceSnapshotAsync state referenceIds
+            named "reminder-record-survives-stop" dueWhileStopped.IsSome $"due={dueWhileStopped}"
+            named "branch-kept-while-stopped" (countsWhileStopped.Length = 1) $"stored counts={countsWhileStopped}"
+            named "references-live-while-stopped" (whileStopped = before) $"after={whileStopped}"
+            let! _ = AspireTestHost.startGraceServerAsync state "#1405 restart before resend"
+
+            // Refusals are counted as a delta from here: the restarted process may append to the same log file.
+            let! refusalsAtStart = refusalsAsync state deleteCorrelationId
+
+            // Another repository's Branch reminder, due at once, which the real reminder service delivers.
+            let! otherDelete = postOkAsync "/branch/delete" (withCorrelationId (this.DeleteBranchParameters otherRepositoryId other.BranchId))
+            let! otherReminderId = branchReminderAsync state otherDelete
+
+            let! _ =
+                pollWithinAsync
+                    (TimeSpan.FromMinutes 4.0)
+                    "the reminder service to erase the other repository's Branch"
+                    (fun () -> this.StoredEventCountsAsync state StateName.Branch "branchId" other.BranchId)
+                    List.isEmpty
+
+            let! otherReminderAfter = reminderDueAsync state otherReminderId
+            let! countsWhenOtherErased = this.StoredEventCountsAsync state StateName.Branch "branchId" feature.BranchId
+            let! dueWhenOtherErased = reminderDueAsync state reminderId
+            let! refusedAfterRestart = refusalsAsync state deleteCorrelationId
+
+            named
+                "other-due-reminder-progresses-while-this-one-is-pending"
+                (otherReminderAfter.IsNone
+                 && countsWhenOtherErased.Length = 1
+                 && dueWhenOtherErased.IsSome)
+                $"other reminder={otherReminderAfter}; this Branch stored counts={countsWhenOtherErased}; this reminder due={dueWhenOtherErased}"
+
+            // The new process refuses its own first send of the event, and the service defers the reminder.
+            let! deferred =
+                pollWithinAsync
+                    (TimeSpan.FromMinutes 3.0)
+                    "the first resend after the restart"
+                    (fun () -> refusalsAsync state deleteCorrelationId)
+                    (fun count -> count >= refusalsAtStart + 1)
+
+            let! dueAfterRefusedResend = reminderDueAsync state reminderId
+
+            named
+                "first-resend-after-restart-refused-and-deferred"
+                (deferred - refusalsAtStart = 1
+                 && dueAfterRefusedResend.IsSome
+                 && dueAfterRefusedResend.Value > dueWhileStopped.Value)
+                $"refusals since restart={deferred - refusalsAtStart} (before restart: {refusedBeforeStop}); due={dueAfterRefusedResend}; refusals when other erased={refusedAfterRestart - refusalsAtStart}"
+
+            // A later delivery's resend is accepted, the subscriber deletes the References, and a later delivery erases.
+            let! _ =
+                pollWithinAsync
+                    (TimeSpan.FromMinutes 6.0)
+                    "the reminder service to erase the Branch"
+                    (fun () -> this.StoredEventCountsAsync state StateName.Branch "branchId" feature.BranchId)
+                    List.isEmpty
+
+            let! _ = pollWithinAsync (TimeSpan.FromMinutes 2.0) "the service to delete the reminder" (fun () -> reminderDueAsync state reminderId) Option.isNone
+
+            /// Each Reference's record, or an empty list once its own reminder erased it.
+            let correlationsOrErasedAsync (referenceId: string) =
+                QueryDefinition(
+                    "SELECT VALUE ARRAY(SELECT VALUE e.Metadata.CorrelationId FROM e IN c.State) FROM c WHERE c.PartitionKey2 = @grainType AND c.State[0].Event.created.ReferenceId = @id"
+                )
+                    .WithParameter("@grainType", StateName.Reference)
+                    .WithParameter("@id", referenceId)
+                |> fun query -> (queryAsync state query: Task<string [] list>)
+
+            let finals = ResizeArray<string * string list>()
+
+            for referenceId in referenceIds do
+                let! rows = correlationsOrErasedAsync referenceId
+                finals.Add((referenceId, rows |> List.collect List.ofArray))
+
+            let deletedOnceOrErased =
+                finals
+                |> Seq.forall (fun (_, correlations) ->
+                    correlations.IsEmpty
+                    || (correlations
+                        |> List.filter (fun c -> c = deleteCorrelationId)
+                        |> List.length) = 1)
+
+            let! refusedTotal = refusalsAsync state deleteCorrelationId
+            let! deadLettered = peekCorrelatedAsync state state.ServiceBusServerSubscription true deleteCorrelationId
+            named "branch-erased-and-reminder-deleted-by-service" true "Branch record and reminder record are gone."
+            named "each-reference-deleted-once-or-erased" deletedOnceOrErased $"References={String.Join(';', finals)}"
+            named "no-further-refusals-after-restart" (refusedTotal - refusalsAtStart = 1) $"refusals since restart={refusedTotal - refusalsAtStart}"
+            named "restart-nothing-dead-lettered" deadLettered.IsEmpty $"dead-lettered={deadLettered.Length}"
         }

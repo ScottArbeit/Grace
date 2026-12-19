@@ -92,6 +92,10 @@ module AspireTestHost =
     /// so a test can prove the Branch's physical-deletion reminder sends the event again (#1405). Each run picks its own.
     let branchDeletionSendFaultRepositoryId = Guid.NewGuid()
 
+    /// The one repository whose Branch LogicalDeleted events the hosted server refuses only on their first send, so a
+    /// restart test can let the real reminder service send the event again (#1405). Each run picks its own.
+    let branchDeletionSendFaultRestartRepositoryId = Guid.NewGuid()
+
     /// The one repository where the hosted server finds the first finished Library upload it checks past its window, so
     /// a test can prove an expired save is prepared again and syncs without waiting an hour (#1276).
     let libraryUploadExpiredRepositoryId = Guid.Parse("7d3a9e21-5c4b-4f86-b0d2-9e1f6a3c8b57")
@@ -1510,7 +1514,10 @@ module AspireTestHost =
                 .WithEnvironment(descriptionClearPreAppendTestGatePortEnvironmentVariable, string descriptionClearPreAppendTestGatePort)
                 .WithEnvironment(Grace.Actors.LibraryWake.FaultRepositoryIdVariable, libraryWakeFaultRepositoryId.ToString("D"))
                 .WithEnvironment(Grace.Actors.LostStorageAcknowledgement.RepositoryIdVariable, lostStorageAcknowledgementRepositoryId.ToString("D"))
-                .WithEnvironment(Grace.Actors.Services.BranchDeletionSendFault.RepositoryIdVariable, branchDeletionSendFaultRepositoryId.ToString("D"))
+                .WithEnvironment(
+                    Grace.Actors.Services.BranchDeletionSendFault.RepositoryIdVariable,
+                    $"{branchDeletionSendFaultRepositoryId:D};{branchDeletionSendFaultRestartRepositoryId:D}@1"
+                )
                 .WithEnvironment(
                     Grace.Actors.LibraryTransfer.ExpiredWindowRepositoryIdVariable,
                     $"{libraryUploadExpiredRepositoryId:D};{libraryUploadSecondExpiredRepositoryId:D}@2;{libraryUploadPreparedAgainRepositoryId:D};{libraryUploadRejectedAfterExpiryRepositoryId:D}"

@@ -385,61 +385,87 @@ module Services =
 
     /// Lets a hosted test make Service Bus refuse a Branch delete's LogicalDeleted event, so the Branch's
     /// physical-deletion reminder is tried against a delete whose event never reached the subscriber (#1405). It applies
-    /// only while GRACE_TESTING is "1", only to the one repository a test names, and only to that repository's first
-    /// `RefusedSends` such sends in this server process; later sends go through.
+    /// only while GRACE_TESTING is "1", only to the repositories a test names, and only to the first sends of each such
+    /// event in this server process; later sends of that event go through. Each delete counts separately, and a
+    /// restarted server counts from zero.
     module BranchDeletionSendFault =
 
-        /// Names the test-only setting that picks the repository whose Branch LogicalDeleted sends are refused.
+        /// Names the test-only setting that picks the repositories whose Branch LogicalDeleted sends are refused: IDs
+        /// separated by ";", each optionally followed by "@" and how many sends of each event to refuse.
         [<Literal>]
         let RepositoryIdVariable = "GRACE_TEST_BRANCH_DELETION_SEND_FAULT_REPOSITORY_ID"
 
-        /// How many sends are refused: enough for one hosted test to refuse a delete it then undoes, a delete it keeps,
-        /// and that delete's first resend.
+        /// How many sends of each event are refused when the setting names no count: the delete's own send and the first
+        /// resend.
         [<Literal>]
-        let RefusedSends = 3
+        let DefaultRefusedSends = 2
 
         /// The text logged for each refused send, so a hosted test can confirm the fault fired.
         [<Literal>]
         let RefusedMarker = "Branch deletion send fault: refused"
 
-        /// Returns the repository a hosted test named, if any.
-        let private faultRepositoryId =
+        /// The repositories a hosted test named, each with how many sends of each event to refuse.
+        let private faultRepositories =
             lazy
                 (if Environment.GetEnvironmentVariable(Grace.Shared.Constants.EnvironmentVariables.GraceTesting) = "1" then
-                     match Guid.TryParse(Environment.GetEnvironmentVariable RepositoryIdVariable) with
-                     | true, repositoryId -> Some $"{repositoryId}"
-                     | _ -> None
-                 else
-                     None)
+                     (Environment.GetEnvironmentVariable RepositoryIdVariable
+                      |> Option.ofObj
+                      |> Option.defaultValue String.Empty)
+                         .Split(';', StringSplitOptions.RemoveEmptyEntries ||| StringSplitOptions.TrimEntries)
+                     |> Array.choose (fun entry ->
+                         let parts = entry.Split('@')
 
-        /// How many sends this process has refused.
-        let private refused = [| 0 |]
+                         match Guid.TryParse parts[0] with
+                         | true, repositoryId ->
+                             let count =
+                                 if parts.Length > 1 then
+                                     Int32.Parse(parts[1], Globalization.CultureInfo.InvariantCulture)
+                                 else
+                                     DefaultRefusedSends
+
+                             Some($"{repositoryId}", count)
+                         | _ -> None)
+                     |> Map.ofArray
+                 else
+                     Map.empty)
+
+        /// How many sends of each event, by CorrelationId, this process has refused.
+        let private refused = ConcurrentDictionary<CorrelationId, int>()
 
         /// Throws what a send that Service Bus never accepted throws after the SDK's retries, for the named repository's
-        /// first `RefusedSends` Branch LogicalDeleted events. Does nothing for every other send.
+        /// Branch LogicalDeleted events, the first times each is sent. Does nothing for every other send.
         let throwIfRefused (graceEvent: GraceEvent) (metadata: EventMetadata) =
-            match faultRepositoryId.Value, graceEvent with
-            | Some repositoryId, GraceEvent.BranchEvent { Event = BranchEventType.LogicalDeleted _ } ->
-                match metadata.Properties.TryGetValue(nameof RepositoryId) with
-                | true, value when String.Equals(value, repositoryId, StringComparison.OrdinalIgnoreCase) ->
-                    let attempt = Interlocked.Increment(&refused[0])
+            match graceEvent with
+            | GraceEvent.BranchEvent { Event = BranchEventType.LogicalDeleted _ } when not faultRepositories.Value.IsEmpty ->
+                let refusedSends =
+                    match metadata.Properties.TryGetValue(nameof RepositoryId) with
+                    | true, value ->
+                        match Guid.TryParse value with
+                        | true, repositoryId -> faultRepositories.Value.TryFind $"{repositoryId}"
+                        | _ -> None
+                    | _ -> None
 
-                    if attempt <= RefusedSends then
+                match refusedSends with
+                | Some refusedSends ->
+                    let attempt = refused.AddOrUpdate(metadata.CorrelationId, 1, (fun _ count -> count + 1))
+
+                    if attempt <= refusedSends then
                         log.LogWarning(
                             "{CurrentInstant}: {Marker} {Attempt} of {RefusedSends}; CorrelationId: {CorrelationId}.",
                             getCurrentInstantExtended (),
                             RefusedMarker,
                             attempt,
-                            RefusedSends,
+                            refusedSends,
                             metadata.CorrelationId
                         )
 
                         raise (ServiceBusException("Test fault: Service Bus refused the send.", ServiceBusFailureReason.ServiceCommunicationProblem))
-                | _ -> ()
+                | None -> ()
             | _ -> ()
 
-    /// Publishes a GraceEvent to the configured pub-sub system.
-    let publishGraceEvent (graceEvent: GraceEvent) (metadata: EventMetadata) =
+    /// Publishes a GraceEvent to the configured pub-sub system and reports whether Azure Service Bus accepted it. A
+    /// failed or dropped publish is logged and answers false; it never throws.
+    let tryPublishGraceEvent (graceEvent: GraceEvent) (metadata: EventMetadata) =
         task {
             match pubSubSettings.System with
             | GracePubSubSystem.AzureServiceBus ->
@@ -466,6 +492,8 @@ module Services =
                             metadata.CorrelationId,
                             getDiscriminatedUnionCaseName graceEvent
                         )
+
+                        return true
                     with
                     | ex ->
                         log.LogError(
@@ -475,17 +503,23 @@ module Services =
                             metadata.CorrelationId,
                             getDiscriminatedUnionCaseName graceEvent
                         )
+
+                        return false
                 | None ->
                     log.LogWarning(
                         "Azure Service Bus selected but settings were not provided; dropping GraceEvent {EventType}.",
                         getDiscriminatedUnionCaseName graceEvent
                     )
+
+                    return false
             | GracePubSubSystem.UnknownPubSubProvider ->
                 log.LogDebug(
                     "Pub-sub system disabled; dropping GraceEvent {EventType} with CorrelationId: {CorrelationId}.",
                     getDiscriminatedUnionCaseName graceEvent,
                     metadata.CorrelationId
                 )
+
+                return false
             | otherSystem ->
                 log.LogWarning(
                     "Grace pub-sub system {System} not yet implemented; dropping GraceEvent {EventType} with CorrelationId: {CorrelationId}.",
@@ -493,6 +527,15 @@ module Services =
                     getDiscriminatedUnionCaseName graceEvent,
                     metadata.CorrelationId
                 )
+
+                return false
+        }
+
+    /// Publishes a GraceEvent to the configured pub-sub system. A failed or dropped publish is logged, not thrown.
+    let publishGraceEvent (graceEvent: GraceEvent) (metadata: EventMetadata) =
+        task {
+            let! _ = tryPublishGraceEvent graceEvent metadata
+            ()
         }
         :> Task
 
