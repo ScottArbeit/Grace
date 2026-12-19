@@ -383,6 +383,48 @@ module AccessStorageTestData =
             false
             1L
 
+/// Shares path rule changes and caller permission checks across hosted fixtures.
+module PathPermissionTestHelpers =
+    /// Defines upsert path permission behavior for the surrounding tests used by the server integration access scenario.
+    let upsertPathPermissionAsync (client: HttpClient) ownerId organizationId repositoryId path claimPermissions =
+        task {
+            let parameters = Parameters.Access.UpsertPathPermissionParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organizationId
+            parameters.RepositoryId <- repositoryId
+            parameters.Path <- path
+            parameters.CorrelationId <- generateCorrelationId ()
+
+            for (claim, permission) in claimPermissions do
+                let claimPermission = Parameters.Access.ClaimPermissionParameters()
+                claimPermission.Claim <- claim
+                claimPermission.DirectoryPermission <- permission
+                parameters.ClaimPermissions.Add(claimPermission)
+
+            let! response = client.PostAsync("/authorize/upsert-path-permission", createJsonContent parameters)
+            response.EnsureSuccessStatusCode() |> ignore
+        }
+
+    /// Defines check permission behavior for the surrounding tests used by the server integration access scenario.
+    let checkPermissionAsync (client: HttpClient) ownerId organizationId repositoryId resourceKind operation path =
+        task {
+            let parameters = Parameters.Access.CheckPermissionParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organizationId
+            parameters.RepositoryId <- repositoryId
+            parameters.ResourceKind <- resourceKind
+            parameters.Operation <- operation
+            parameters.Path <- path
+            parameters.CorrelationId <- generateCorrelationId ()
+
+            let! response = client.PostAsync("/authorize/check-permission", createJsonContent parameters)
+            response.EnsureSuccessStatusCode() |> ignore
+            let! returnValue = deserializeContent<GraceReturnValue<PermissionCheckResult>> response
+            return returnValue.ReturnValue
+        }
+
+open PathPermissionTestHelpers
+
 /// Covers access control scenarios.
 [<Parallelizable(ParallelScope.All)>]
 type AccessControl() =
@@ -436,44 +478,6 @@ type AccessControl() =
 
             let! response = client.PostAsync("/authorize/grant-role", createJsonContent parameters)
             response.EnsureSuccessStatusCode() |> ignore
-        }
-
-    /// Defines upsert path permission behavior for the surrounding tests used by the server integration access scenario.
-    let upsertPathPermissionAsync (client: HttpClient) ownerId organizationId repositoryId path claimPermissions =
-        task {
-            let parameters = Parameters.Access.UpsertPathPermissionParameters()
-            parameters.OwnerId <- ownerId
-            parameters.OrganizationId <- organizationId
-            parameters.RepositoryId <- repositoryId
-            parameters.Path <- path
-            parameters.CorrelationId <- generateCorrelationId ()
-
-            for (claim, permission) in claimPermissions do
-                let claimPermission = Parameters.Access.ClaimPermissionParameters()
-                claimPermission.Claim <- claim
-                claimPermission.DirectoryPermission <- permission
-                parameters.ClaimPermissions.Add(claimPermission)
-
-            let! response = client.PostAsync("/authorize/upsert-path-permission", createJsonContent parameters)
-            response.EnsureSuccessStatusCode() |> ignore
-        }
-
-    /// Defines check permission behavior for the surrounding tests used by the server integration access scenario.
-    let checkPermissionAsync (client: HttpClient) ownerId organizationId repositoryId resourceKind operation path =
-        task {
-            let parameters = Parameters.Access.CheckPermissionParameters()
-            parameters.OwnerId <- ownerId
-            parameters.OrganizationId <- organizationId
-            parameters.RepositoryId <- repositoryId
-            parameters.ResourceKind <- resourceKind
-            parameters.Operation <- operation
-            parameters.Path <- path
-            parameters.CorrelationId <- generateCorrelationId ()
-
-            let! response = client.PostAsync("/authorize/check-permission", createJsonContent parameters)
-            response.EnsureSuccessStatusCode() |> ignore
-            let! returnValue = deserializeContent<GraceReturnValue<PermissionCheckResult>> response
-            return returnValue.ReturnValue
         }
 
     /// Revokes role during authorization-sensitive tests.
@@ -1941,6 +1945,146 @@ type EndpointAuthorizationTests() =
             for before in [ branch; parent ] do
                 let! after = BranchServerTestHelpers.getBranchAsync repositoryId (string before.BranchId)
                 Assert.That(after.LatestReference.ReferenceId, Is.EqualTo before.LatestReference.ReferenceId)
+        }
+
+    /// A RepositoryReader whose claim has a NoAccess rule on a directory gets 403 and no link for a file two levels
+    /// below it, while a sibling file outside the rule downloads with its stored bytes. Denied bytes are never fetched.
+    [<Test>]
+    member _.DirectoryNoAccessDeniesDescendantDownloadButNotSibling() =
+        task {
+            // A run-owned Repository keeps this rule away from shared fixtures.
+            let repositoryId = string (Guid.NewGuid())
+
+            let create =
+                Parameters.Repository.CreateRepositoryParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    RepositoryName = $"DirectoryDeny{Guid.NewGuid():N}",
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            use! created = Client.PostAsync("/repository/create", createJsonContent create)
+            created.EnsureSuccessStatusCode() |> ignore
+
+            let user = string (Guid.NewGuid())
+            use reader = createClientWithUserId user
+            reader.DefaultRequestHeaders.Add("x-grace-claims", user)
+            use! granted = grantRoleAsync Client "repo" ownerId organizationId repositoryId "" user "RepositoryReader"
+            granted.EnsureSuccessStatusCode() |> ignore
+
+            let rule =
+                Parameters.Access.UpsertPathPermissionParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    Path = "docs/private",
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            rule.ClaimPermissions.Add(Parameters.Access.ClaimPermissionParameters(Claim = user, DirectoryPermission = "NoAccess"))
+            use! ruled = Client.PostAsync("/authorize/upsert-path-permission", createJsonContent rule)
+            ruled.EnsureSuccessStatusCode() |> ignore
+
+            /// Stores the payload as the setup user, so both files exist and only the rule separates them.
+            let storeAsync relativePath (payload: byte array) =
+                task {
+                    let file =
+                        FileVersion.CreateWithHashes
+                            relativePath
+                            (BranchServerTestHelpers.sha256Hex payload)
+                            (BranchServerTestHelpers.blake3Hex payload)
+                            String.Empty
+                            false
+                            (int64 payload.Length)
+
+                    do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId payload file
+                    return file
+                }
+
+            let! denied = storeAsync "docs/private/nested/secret.txt" (Text.Encoding.UTF8.GetBytes($"denied {Guid.NewGuid():N}"))
+            let expected = Text.Encoding.UTF8.GetBytes($"sibling {Guid.NewGuid():N}")
+            let! sibling = storeAsync "docs/private.txt" expected
+
+            /// Builds one DirectoryVersion holding `children` and `files`, sized as both together, with Grace's hashes.
+            let directoryAt (path: string) (children: Grace.Types.Common.DirectoryVersion list) (files: FileVersion list) =
+                let relativePath = RelativePath path
+
+                let entries =
+                    [|
+                        for child in children do
+                            Grace.Shared.Services.DirectoryVersionPreimageEntry.Directory child.RelativePath child.Size child.Blake3Hash child.Sha256Hash
+                        for file in files do
+                            Grace.Shared.Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash
+                    |]
+
+                Grace.Types.Common.DirectoryVersion.CreateWithHashes
+                    (Guid.NewGuid())
+                    (Guid.Parse ownerId)
+                    (Guid.Parse organizationId)
+                    (Guid.Parse repositoryId)
+                    relativePath
+                    (Grace.Shared.Services.computeSha256ForDirectoryEntries relativePath entries)
+                    (Grace.Shared.Services.computeBlake3ForDirectory relativePath entries)
+                    (Collections.Generic.List<DirectoryVersionId>(
+                        children
+                        |> List.map (fun child -> child.DirectoryVersionId)
+                    ))
+                    (Collections.Generic.List<FileVersion>(files))
+                    ((children |> List.sumBy (fun child -> child.Size))
+                     + (files |> List.sumBy (fun file -> file.Size)))
+
+            // Downloads prove the file through a saved Reference, so save one tree that reaches both files.
+            let nested = directoryAt "docs/private/nested" [] [ denied ]
+            let privateDirectory = directoryAt "docs/private" [ nested ] []
+            let docs = directoryAt "docs" [ privateDirectory ] [ sibling ]
+            let root = directoryAt Constants.RootDirectoryPath [ docs ] []
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ nested; privateDirectory; docs; root ]
+            let! parentBranchId = BranchServerTestHelpers.stagingBranchId repositoryId
+            let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId parentBranchId
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"DirectoryDeny{Guid.NewGuid():N}"
+            use! saved = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch root.DirectoryVersionId root.Sha256Hash
+            saved.EnsureSuccessStatusCode() |> ignore
+            let! savedBranch = BranchServerTestHelpers.getBranchAsync repositoryId $"{branch.BranchId}"
+
+            /// Asks for a download link as the reader, proving the file through the saved Reference.
+            let requestAsync (file: FileVersion) =
+                let download =
+                    Parameters.Storage.GetDownloadUriParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        ReferenceId = savedBranch.LatestSave.ReferenceId,
+                        RelativePath = file.RelativePath,
+                        Sha256Hash = file.Sha256Hash,
+                        Blake3Hash = file.Blake3Hash,
+                        CorrelationId = generateCorrelationId ()
+                    )
+
+                reader.PostAsync("/storage/getDownloadUri", createJsonContent download)
+
+            // Keep the refused body out of NUnit diagnostics; check only that it carries no link.
+            use! refused = requestAsync denied
+            Assert.That(refused.StatusCode, Is.EqualTo HttpStatusCode.Forbidden)
+            let! refusedBody = refused.Content.ReadAsStringAsync()
+
+            let containsUrl =
+                refusedBody
+                    .Replace("\\/", "/")
+                    .Contains("://", StringComparison.Ordinal)
+
+            Assert.That(containsUrl, Is.False)
+            Assert.That(refused.Headers.Location |> isNull, Is.True)
+
+            use! allowed = requestAsync sibling
+            allowed.EnsureSuccessStatusCode() |> ignore
+            let! uri = allowed.Content.ReadAsStringAsync()
+            use blob = new HttpClient()
+            use! compressed = blob.GetStreamAsync(uri)
+            use decoded = new GZipStream(compressed, CompressionMode.Decompress)
+            use actual = new MemoryStream()
+            do! decoded.CopyToAsync(actual)
+            Assert.That(actual.ToArray(), Is.EqualTo(expected))
         }
 
     /// Stage a nested change and prove the destination independently rejects reuse outside the grant.

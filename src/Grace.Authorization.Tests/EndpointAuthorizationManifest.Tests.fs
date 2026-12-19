@@ -858,8 +858,14 @@ type EndpointAuthorizationManifestTests() =
                                     Authorized(Operation.BranchWrite, ResourceKind.Branch) ] ] ]
         )
 
-    /// Verifies RepositoryRead for the batch Reference lookup and all Diff routes in the manifest and Startup.
+    /// Verifies RepositoryRead for the batch Reference lookup, all Diff routes and the DirectoryVersion reads in the
+    /// manifest and Startup.
     [<TestCase("/repository/getReferencesByReferenceId", "Repository.GetReferencesByReferenceId")>]
+    [<TestCase("/directory/get", "DirectoryVersion.Get")>]
+    [<TestCase("/directory/getByDirectoryIds", "DirectoryVersion.GetByDirectoryIds")>]
+    [<TestCase("/directory/getBySha256Hash", "DirectoryVersion.GetBySha256Hash")>]
+    [<TestCase("/directory/getByBlake3Hash", "DirectoryVersion.GetByBlake3Hash")>]
+    [<TestCase("/directory/getDirectoryVersionsRecursive", "DirectoryVersion.GetDirectoryVersionsRecursive")>]
     [<TestCase("/diff/getDiff", "Diff.GetDiff")>]
     [<TestCase("/diff/getDiffBySha256Hash", "Diff.GetDiffBySha256Hash")>]
     [<TestCase("/diff/getDiffByBlake3Hash", "Diff.GetDiffByBlake3Hash")>]

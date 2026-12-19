@@ -532,6 +532,9 @@ module Application =
         /// Handles the Grace Server require repository read request.
         let requireRepositoryRead: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.RepositoryRead repositoryResourceFromContext
 
+        /// Requires the whole-root ZIP rule on the Repository the request names.
+        let requireWholeRootRead: HttpHandler = AuthorizationMiddleware.requiresWholeRootRead repositoryResourceFromContext
+
         /// Handles the Grace Server require repository write request.
         let requireRepositoryWrite: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.RepositoryWrite repositoryResourceFromContext
 
@@ -1521,22 +1524,22 @@ module Application =
                         POST [ route "/create" (composeHandlers requireRepositoryRead DirectoryVersion.Create)
                                |> addMetadata typeof<DirectoryVersion.CreateParameters>
 
-                               route "/get" DirectoryVersion.Get
+                               route "/get" (composeHandlers requireRepositoryRead DirectoryVersion.Get)
                                |> addMetadata typeof<DirectoryVersion.GetParameters>
 
-                               route "/getByDirectoryIds" DirectoryVersion.GetByDirectoryIds
+                               route "/getByDirectoryIds" (composeHandlers requireRepositoryRead DirectoryVersion.GetByDirectoryIds)
                                |> addMetadata typeof<DirectoryVersion.GetByDirectoryIdsParameters>
 
-                               route "/getBySha256Hash" DirectoryVersion.GetBySha256Hash
+                               route "/getBySha256Hash" (composeHandlers requireRepositoryRead DirectoryVersion.GetBySha256Hash)
                                |> addMetadata typeof<DirectoryVersion.GetBySha256HashParameters>
 
-                               route "/getByBlake3Hash" DirectoryVersion.GetByBlake3Hash
+                               route "/getByBlake3Hash" (composeHandlers requireRepositoryRead DirectoryVersion.GetByBlake3Hash)
                                |> addMetadata typeof<DirectoryVersion.GetByBlake3HashParameters>
 
-                               route "/getDirectoryVersionsRecursive" DirectoryVersion.GetDirectoryVersionsRecursive
+                               route "/getDirectoryVersionsRecursive" (composeHandlers requireRepositoryRead DirectoryVersion.GetDirectoryVersionsRecursive)
                                |> addMetadata typeof<DirectoryVersion.GetParameters>
 
-                               route "/getZipFile" (composeHandlers requireRepositoryRead DirectoryVersion.GetZipFile)
+                               route "/getZipFile" (composeHandlers requireWholeRootRead DirectoryVersion.GetZipFile)
                                |> addMetadata typeof<DirectoryVersion.GetZipFileParameters>
 
                                route "/saveDirectoryVersions" (composeHandlers requireRepositoryRead DirectoryVersion.SaveDirectoryVersions)

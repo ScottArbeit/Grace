@@ -131,6 +131,8 @@ The lab profile creates these top-level billable resources in one disposable res
   `primaryContainerName` to an unused name such as `grace-events-hpk` in the lab or production template.
   Set `grace__azurecosmosdb__container_name` to that same name for local Aspire or a separately configured
   server. Leave scalar containers intact. Grace rejects them at startup and does not migrate their data.
+  The lab also creates the five `grace-library-*` containers with the partition-key paths the Aspire AppHost uses,
+  because Grace Server does not create them.
 - Service Bus Standard namespace with a partitioned Grace event topic and subscription
 - Azure SQL Database General Purpose serverless database with Microsoft Entra-only administration
 - Public TLS-only Azure Container Instances group running `redis:7.4-alpine`

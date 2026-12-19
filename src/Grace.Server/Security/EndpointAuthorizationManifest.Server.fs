@@ -216,11 +216,11 @@ module EndpointAuthorizationManifest =
                 (AllOf [ Authorized(RepositoryRead, Repository)
                          Authorized(BranchWrite, Branch)
                          Authorized(PathWrite, Path) ])
-            endpoint "POST" "/directory/get" Authenticated
-            endpoint "POST" "/directory/getByDirectoryIds" Authenticated
-            endpoint "POST" "/directory/getBySha256Hash" Authenticated
-            endpoint "POST" "/directory/getByBlake3Hash" Authenticated
-            endpoint "POST" "/directory/getDirectoryVersionsRecursive" Authenticated
+            endpoint "POST" "/directory/get" (Authorized(RepositoryRead, Repository))
+            endpoint "POST" "/directory/getByDirectoryIds" (Authorized(RepositoryRead, Repository))
+            endpoint "POST" "/directory/getBySha256Hash" (Authorized(RepositoryRead, Repository))
+            endpoint "POST" "/directory/getByBlake3Hash" (Authorized(RepositoryRead, Repository))
+            endpoint "POST" "/directory/getDirectoryVersionsRecursive" (Authorized(RepositoryRead, Repository))
             endpoint "POST" "/directory/getZipFile" (Authorized(RepositoryRead, Repository))
             endpoint
                 "POST"

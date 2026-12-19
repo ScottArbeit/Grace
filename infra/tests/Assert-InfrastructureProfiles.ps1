@@ -79,6 +79,19 @@ Assert-Pattern $labTemplate "skuName:\s*'GP_S_Gen5_1'" 'The lab profile must use
 Assert-Pattern $labTemplate "modules/redis-container\.bicep" 'The lab profile must use the disposable Redis container module.'
 Assert-PatternAbsent $labTemplate "modules/redis\.bicep" 'The lab profile must not deploy Azure Managed Redis.'
 
+$libraryContainerLayouts = [ordered]@{
+    'grace-library-control' = @('/PartitionKey')
+    'grace-library-changes' = @('/PartitionKey', '/PartitionKey2')
+    'grace-library-current' = @('/PartitionKey', '/PartitionKey2')
+    'grace-library-receipts' = @('/PartitionKey', '/PartitionKey2', '/PartitionKey3')
+    'grace-library-baselines' = @('/PartitionKey', '/PartitionKey2', '/PartitionKey3')
+}
+foreach ($libraryContainer in $libraryContainerLayouts.GetEnumerator()) {
+    $pathPattern = ($libraryContainer.Value | ForEach-Object { "'$([regex]::Escape($_))'" }) -join '\s*'
+    Assert-Pattern $labTemplate "name:\s*'$([regex]::Escape($libraryContainer.Key))'\s*paths:\s*\[\s*$pathPattern\s*\]" "The lab profile must create $($libraryContainer.Key) with its ordered Library partition-key paths."
+}
+Assert-Pattern $labTemplate "kind:\s*length\(libraryContainer\.paths\)\s*==\s*1\s*\?\s*'Hash'\s*:\s*'MultiHash'" 'Lab Library containers must use Hash for one path and MultiHash for more.'
+
 Assert-Pattern $productionTemplate 'serverless:\s*false' 'The production-shaped profile must use provisioned Cosmos throughput.'
 Assert-Pattern $productionTemplate 'param\s+cosmosProvisionedThroughput\s+int(\s|$)' 'The production-shaped profile must require Cosmos throughput.'
 Assert-Pattern $productionTemplate "skuName:\s*'GP_S_Gen5_1'" 'The production-shaped profile must use the approved General Purpose serverless SQL SKU.'

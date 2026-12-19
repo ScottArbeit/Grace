@@ -49,6 +49,47 @@ var cosmosName = take('grace-cosmos-lab-${normalizedSuffix}', 44)
 var serviceBusName = take('grace-sb-lab-${normalizedSuffix}', 50)
 var sqlServerName = take('grace-sql-lab-${normalizedSuffix}', 63)
 var redisContainerGroupName = take('grace-redis-lab-${normalizedSuffix}', 63)
+var cosmosDatabaseName = 'grace-lab'
+
+// Grace Server does not create these containers, so the lab provisions the same layouts as the AppHost.
+var libraryContainers = [
+  {
+    name: 'grace-library-control'
+    paths: [
+      '/PartitionKey'
+    ]
+  }
+  {
+    name: 'grace-library-changes'
+    paths: [
+      '/PartitionKey'
+      '/PartitionKey2'
+    ]
+  }
+  {
+    name: 'grace-library-current'
+    paths: [
+      '/PartitionKey'
+      '/PartitionKey2'
+    ]
+  }
+  {
+    name: 'grace-library-receipts'
+    paths: [
+      '/PartitionKey'
+      '/PartitionKey2'
+      '/PartitionKey3'
+    ]
+  }
+  {
+    name: 'grace-library-baselines'
+    paths: [
+      '/PartitionKey'
+      '/PartitionKey2'
+      '/PartitionKey3'
+    ]
+  }
+]
 
 module storage 'modules/storage.bicep' = {
   name: 'storage'
@@ -63,7 +104,7 @@ module storage 'modules/storage.bicep' = {
 module cosmos 'modules/cosmos.bicep' = {
   name: 'cosmos'
   params: {
-    databaseName: 'grace-lab'
+    databaseName: cosmosDatabaseName
     containerName: primaryContainerName
     developerPrincipalId: developerPrincipalId
     location: location
@@ -72,6 +113,44 @@ module cosmos 'modules/cosmos.bicep' = {
     tags: tags
   }
 }
+
+resource cosmosAccount 'Microsoft.DocumentDB/databaseAccounts@2024-05-15' existing = {
+  name: cosmosName
+}
+
+resource cosmosDatabase 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases@2024-05-15' existing = {
+  parent: cosmosAccount
+  name: cosmosDatabaseName
+}
+
+resource libraryContainerResources 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2024-05-15' = [
+  for libraryContainer in libraryContainers: {
+    parent: cosmosDatabase
+    name: libraryContainer.name
+    properties: {
+      resource: {
+        id: libraryContainer.name
+        indexingPolicy: {
+          automatic: true
+          indexingMode: 'consistent'
+          includedPaths: [
+            {
+              path: '/*'
+            }
+          ]
+        }
+        partitionKey: {
+          kind: length(libraryContainer.paths) == 1 ? 'Hash' : 'MultiHash'
+          paths: libraryContainer.paths
+          version: 2
+        }
+      }
+    }
+    dependsOn: [
+      cosmos
+    ]
+  }
+]
 
 module serviceBus 'modules/service-bus.bicep' = {
   name: 'service-bus'

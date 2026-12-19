@@ -539,6 +539,214 @@ type CacheServerIntegrationTests() =
         zipGets
         |> Array.sumBy (fun request -> request.ResponseBytes)
 
+    /// Creates a public Repository with two separately readable files in one root, saved under a visible Reference.
+    /// Returns the `docs` sibling's FileVersion, its bytes and that ReferenceId too, so a test can show that file stays
+    /// readable when `src` is denied.
+    let createZipRoot () =
+        task {
+            let repositoryId = string (Guid.NewGuid())
+            let create = Parameters.Repository.CreateRepositoryParameters()
+            create.OwnerId <- ownerId
+            create.OrganizationId <- organizationId
+            create.RepositoryId <- repositoryId
+            create.RepositoryName <- $"Zip{Guid.NewGuid():N}"
+            use! created = Client.PostAsync("/repository/create", createJsonContent create)
+            created.EnsureSuccessStatusCode() |> ignore
+            let visibility = Parameters.Repository.SetRepositoryVisibilityParameters()
+            visibility.OwnerId <- ownerId
+            visibility.OrganizationId <- organizationId
+            visibility.RepositoryId <- repositoryId
+            visibility.Visibility <- "Public"
+            use! visible = Client.PostAsync("/repository/setVisibility", createJsonContent visibility)
+            visible.EnsureSuccessStatusCode() |> ignore
+
+            /// Uploads distinct content for each sibling.
+            let upload (folder: string) =
+                task {
+                    let payload = Encoding.UTF8.GetBytes($"zip-{Guid.NewGuid():N}")
+
+                    let file =
+                        FileVersion.CreateWithHashes
+                            (RelativePath $"{folder}/sample.txt")
+                            (BranchServerTestHelpers.sha256Hex payload)
+                            (BranchServerTestHelpers.blake3Hex payload)
+                            String.Empty
+                            false
+                            (int64 payload.Length)
+
+                    do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId payload file
+                    return BranchServerTestHelpers.createDirectoryVersionWithFile repositoryId (RelativePath folder) file, file, payload
+                }
+
+            let! child, _, _ = upload "src"
+            let! sibling, siblingFile, siblingPayload = upload "docs"
+            let root = BranchServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId Constants.RootDirectoryPath [ child; sibling ]
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ child; sibling; root ]
+
+            // Direct ZIP reads and per-file downloads both prove the root through a visible Reference.
+            use! initial = BranchServerTestHelpers.getBranchByNameResponseAsync Client repositoryId Constants.InitialBranchName
+            initial.EnsureSuccessStatusCode() |> ignore
+            let! initialBranch = deserializeContent<GraceReturnValue<Grace.Types.Branch.BranchDto>> initial
+
+            let! rootBranchId =
+                BranchServerTestHelpers.createBranchWithVisibilityAsync
+                    Client
+                    repositoryId
+                    initialBranch.ReturnValue
+                    $"ZipRoot{Guid.NewGuid():N}"
+                    "Public"
+                    "RepositoryOwned"
+
+            let! rootBranch = BranchServerTestHelpers.waitForBranchAsync repositoryId rootBranchId
+            use! saved = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId rootBranch root.DirectoryVersionId root.Sha256Hash
+            saved.EnsureSuccessStatusCode() |> ignore
+            let! savedBranch = BranchServerTestHelpers.getBranchAsync repositoryId $"{rootBranch.BranchId}"
+            return repositoryId, child, root, (siblingFile, siblingPayload, savedBranch.LatestSave.ReferenceId)
+        }
+
+    /// Reads one permitted file's bytes through `/storage/getDownloadUri`, the per-file route Switch and Rebase use,
+    /// which checks PathRead on that one path.
+    let downloadPermittedFile (caller: HttpClient) repositoryId (referenceId: ReferenceId) (file: FileVersion) =
+        task {
+            let parameters = Parameters.Storage.GetDownloadUriParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organizationId
+            parameters.RepositoryId <- repositoryId
+            parameters.ReferenceId <- referenceId
+            parameters.RelativePath <- file.RelativePath
+            parameters.Sha256Hash <- file.Sha256Hash
+            parameters.Blake3Hash <- file.Blake3Hash
+            parameters.CorrelationId <- generateCorrelationId ()
+            use! response = caller.PostAsync("/storage/getDownloadUri", createJsonContent parameters)
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), "permitted file download URI")
+            let! downloadUri = response.Content.ReadAsStringAsync()
+
+            let! content =
+                Azure
+                    .Storage
+                    .Blobs
+                    .BlobClient(Uri(downloadUri))
+                    .DownloadContentAsync()
+
+            // The fixture stores files gzipped with `Content-Encoding: gzip`, as the CLI does.
+            use compressed = content.Value.Content.ToStream()
+            use gzip = new Compression.GZipStream(compressed, Compression.CompressionMode.Decompress)
+            use plain = new MemoryStream()
+            do! gzip.CopyToAsync(plain)
+            return plain.ToArray()
+        }
+
+    /// Builds a Cache preparation request, or a Direct ZIP request, for one root.
+    let createZipRequest key repo directoryId prepare =
+        let path, content =
+            if prepare then
+                let parameters = PrepareDirectoryVersionZipParameters()
+                parameters.RepositoryId <- repo
+                parameters.DirectoryVersionId <- string directoryId
+                parameters.CachePublicKey <- key
+                "/cache/prepareDirectoryVersionZip", createJsonContent parameters
+            else
+                let parameters = Parameters.DirectoryVersion.GetZipFileParameters()
+                parameters.OwnerId <- ownerId
+                parameters.OrganizationId <- organizationId
+                parameters.RepositoryId <- repo
+                parameters.DirectoryVersionId <- string directoryId
+                "/directory/getZipFile", createJsonContent parameters
+
+        new HttpRequestMessage(HttpMethod.Post, (path: string), Content = content)
+
+    /// Reads a ZIP answer's status and body without printing either. Direct denies with plain text.
+    let readZipAnswer prepare (response: HttpResponseMessage) =
+        task {
+            if not prepare
+               && response.StatusCode = HttpStatusCode.Forbidden then
+                Assert.That(response.Content.Headers.ContentType.MediaType, Is.EqualTo("text/plain"), "Direct denial")
+
+            let! body = response.Content.ReadAsStringAsync()
+            return response.StatusCode, body
+        }
+
+    /// Keep credentials out of assertion diagnostics even when an unexpected success occurs.
+    let probeZip key (caller: HttpClient) repo directoryId prepare =
+        task {
+            use request = createZipRequest key repo directoryId prepare
+            use! response = caller.SendAsync(request)
+            return! readZipAnswer prepare response
+        }
+
+    /// Distinguishes access changes from other Cache failures without printing response values.
+    let assertCacheDenial (label: string) (detail: string) (body: string) =
+        let problem = deserialize<CacheProblem> body
+        Assert.That(problem.Code = "CachePermitRedemptionFailed", Is.True, $"{label} code")
+        Assert.That(problem.Detail = detail, Is.True, $"{label} detail")
+
+    /// Inspect JSON property names only. Direct can also return plain text.
+    let hasPermitProperty (body: string) =
+        if body
+            .TrimStart()
+               .StartsWith("{", StringComparison.Ordinal) then
+            let mutable reader = Utf8JsonReader(ReadOnlySpan<byte>(Encoding.UTF8.GetBytes(body)))
+            let mutable found = false
+
+            while not found && reader.Read() do
+                found <-
+                    reader.TokenType = JsonTokenType.PropertyName
+                    && String.Equals(reader.GetString(), "permit", StringComparison.OrdinalIgnoreCase)
+
+            found
+        else
+            false
+
+    /// Checks for disclosure and verifies the ordinary hidden response when visibility is lost.
+    let assertZipRefusal (label: string) (expected: HttpStatusCode) (status: HttpStatusCode, body: string) =
+        Assert.That(status, Is.EqualTo(expected), label)
+
+        Assert.That(hasPermitProperty body, Is.False, $"{label} permit")
+
+        for marker in
+            [
+                "returnValue"
+                "artifactGrant"
+                "sourceUri"
+                "sig="
+            ] do
+            Assert.That(body.Contains(marker, StringComparison.OrdinalIgnoreCase), Is.False, $"{label} {marker}")
+
+        if status = HttpStatusCode.NotFound then
+            let error = deserialize<GraceError> body
+
+            Assert.That(
+                error.Error = Grace.Server.Security.EntityNotFound.Message
+                && error.Properties.Count = 0,
+                Is.True,
+                label
+            )
+
+    /// Applies one access change to a reader of `createZipRoot`'s Repository: `NoAccess` denies the caller's group one
+    /// file and leaves its sibling readable; `RevokeRole` removes the reader's role.
+    let changeZipAccess (change: string) (caller: HttpClient) userId groupId repositoryId =
+        task {
+            if change = "NoAccess" then
+                do! PathPermissionTestHelpers.upsertPathPermissionAsync Client ownerId organizationId repositoryId "src/sample.txt" [ groupId, "NoAccess" ]
+                let check = PathPermissionTestHelpers.checkPermissionAsync caller ownerId organizationId repositoryId "path" "PathRead"
+                let! restricted = check "src/sample.txt"
+                let! sibling = check "docs/sample.txt"
+
+                match restricted, sibling with
+                | Grace.Types.Authorization.Denied _, Grace.Types.Authorization.Allowed _ -> ()
+                | _ -> Assert.Fail("Expected only src/sample.txt to be denied.")
+            else
+                do! changeReaderRole false userId repositoryId
+        }
+
+    /// The refusal code names the permit, but only a permit property discloses it.
+    [<Test>]
+    member _.CacheRefusalDistinguishesPermitPropertyFromProblemCode() =
+        let problem = """{"code":"CachePermitRedemptionFailed","detail":"Repository access is required."}"""
+        let disclosure = """{"code":"CachePermitRedemptionFailed","detail":"Repository access is required.","permit":"synthetic"}"""
+        Assert.That(hasPermitProperty problem, Is.False, "ordinary Cache problem")
+        Assert.That(hasPermitProperty disclosure, Is.True, "permit field")
+
     /// Proves the real `grace connect` gets a repository's files through a real Grace Cache process and Server: a cold
     /// connect fills the Cache with one ZIP download from object storage, a warm one reads none, and both write the
     /// same files as a Direct connect. It also records what each mode costs, as the baseline for #1200.
@@ -858,37 +1066,7 @@ type CacheServerIntegrationTests() =
     [<Test>]
     member _.ZipRepositoryRead() =
         task {
-            let repositoryId = string (Guid.NewGuid())
-            let create = Parameters.Repository.CreateRepositoryParameters()
-            create.OwnerId <- ownerId
-            create.OrganizationId <- organizationId
-            create.RepositoryId <- repositoryId
-            create.RepositoryName <- $"Zip{Guid.NewGuid():N}"
-            use! created = Client.PostAsync("/repository/create", createJsonContent create)
-            created.EnsureSuccessStatusCode() |> ignore
-            let visibility = Parameters.Repository.SetRepositoryVisibilityParameters()
-            visibility.OwnerId <- ownerId
-            visibility.OrganizationId <- organizationId
-            visibility.RepositoryId <- repositoryId
-            visibility.Visibility <- "Public"
-            use! visible = Client.PostAsync("/repository/setVisibility", createJsonContent visibility)
-            visible.EnsureSuccessStatusCode() |> ignore
-
-            let payload = Encoding.UTF8.GetBytes($"zip-{Guid.NewGuid():N}")
-
-            let file =
-                FileVersion.CreateWithHashes
-                    (RelativePath "src/sample.txt")
-                    (BranchServerTestHelpers.sha256Hex payload)
-                    (BranchServerTestHelpers.blake3Hex payload)
-                    String.Empty
-                    false
-                    (int64 payload.Length)
-
-            let child = BranchServerTestHelpers.createDirectoryVersionWithFile repositoryId (RelativePath "src") file
-            let root = BranchServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId Constants.RootDirectoryPath [ child ]
-            do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId payload file
-            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ child; root ]
+            let! repositoryId, child, root, _ = createZipRoot ()
 
             // Direct ZIP reads require a visible Reference to the root.
             use! initial = BranchServerTestHelpers.getBranchByNameResponseAsync Client repositoryId Constants.InitialBranchName
@@ -918,29 +1096,7 @@ type CacheServerIntegrationTests() =
             use memberClient = createCallerClient memberId
             memberClient.DefaultRequestHeaders.Add("x-grace-groups", groupId)
             use denied = createCallerClient memberId
-            let key = createPublicJwk ()
-
-            /// Keep credentials out of assertion diagnostics even when an unexpected success occurs.
-            let probe (caller: HttpClient) repo directoryId prepare =
-                task {
-                    use! response =
-                        if prepare then
-                            let parameters = PrepareDirectoryVersionZipParameters()
-                            parameters.RepositoryId <- repo
-                            parameters.DirectoryVersionId <- string directoryId
-                            parameters.CachePublicKey <- key
-                            caller.PostAsync("/cache/prepareDirectoryVersionZip", createJsonContent parameters)
-                        else
-                            let parameters = Parameters.DirectoryVersion.GetZipFileParameters()
-                            parameters.OwnerId <- ownerId
-                            parameters.OrganizationId <- organizationId
-                            parameters.RepositoryId <- repo
-                            parameters.DirectoryVersionId <- string directoryId
-                            caller.PostAsync("/directory/getZipFile", createJsonContent parameters)
-
-                    let! body = response.Content.ReadAsStringAsync()
-                    return response.StatusCode, body
-                }
+            let probe = probeZip (createPublicJwk ())
 
             use _checks = Assert.EnterMultipleScope()
 
@@ -987,7 +1143,7 @@ type CacheServerIntegrationTests() =
                                 Is.True
                             )
 
-                for label, (status, body), expected in
+                for label, result, expected in
                     [
                         "hidden", hidden, HttpStatusCode.NotFound
                         "missing", missing, HttpStatusCode.NotFound
@@ -995,27 +1151,189 @@ type CacheServerIntegrationTests() =
                         "wrong repository", wrongRepository, HttpStatusCode.BadRequest
                         "child", nonRoot, HttpStatusCode.BadRequest
                     ] do
-                    Assert.That(status, Is.EqualTo(expected), $"{route} {label}")
+                    assertZipRefusal $"{route} {label}" expected result
+        }
 
-                    for marker in
-                        [
-                            "returnValue"
-                            "artifactGrant"
-                            "permit"
-                            "sourceUri"
-                            "sig="
-                        ] do
-                        Assert.That(body.Contains(marker, StringComparison.OrdinalIgnoreCase), Is.False, $"{route} {label} {marker}")
+    /// RevokeRole characterizes stock behavior. NoAccess specifies the intended whole-root regression check.
+    /// Fresh requests cannot exercise a change while Direct is already preparing a ZIP.
+    [<TestCase("NoAccess")>]
+    [<TestCase("RevokeRole")>]
+    member _.ZipAccessChangesBeforeDelivery(change: string) =
+        task {
+            let! repositoryId, _, root, (siblingFile, siblingPayload, siblingReferenceId) = createZipRoot ()
+            let userId = string (Guid.NewGuid())
+            let groupId = string (Guid.NewGuid())
+            do! changeReaderRole true userId repositoryId
+            use caller = createCallerClient userId
+            caller.DefaultRequestHeaders.Add("x-grace-groups", groupId)
+            use key = ECDsa.Create(ECCurve.NamedCurves.nistP256)
+            let probeRoot = probeZip (publicJwk key) caller repositoryId
+            let probe = probeRoot root.DirectoryVersionId
 
-                    if status = HttpStatusCode.NotFound then
-                        let error = deserialize<GraceError> body
+            let! directStatus, directBody = probe false
+            Assert.That(directStatus, Is.EqualTo(HttpStatusCode.OK))
 
-                        Assert.That(
-                            error.Error = Grace.Server.Security.EntityNotFound.Message
-                            && error.Properties.Count = 0,
-                            Is.True,
-                            $"{route} {label}"
-                        )
+            let uri =
+                (deserialize<GraceReturnValue<Uri>> directBody)
+                    .ReturnValue
+
+            Assert.That(
+                uri.IsAbsoluteUri
+                && uri.AbsolutePath.Contains(string root.DirectoryVersionId),
+                Is.True
+            )
+
+            let! prepareStatus, prepareBody = probe true
+            Assert.That(prepareStatus, Is.EqualTo(HttpStatusCode.OK))
+
+            let prepared =
+                (deserialize<GraceReturnValue<DirectoryVersionZipPreparation>> prepareBody)
+                    .ReturnValue
+
+            let redemption = RedeemDirectoryVersionZipFillParameters()
+            redemption.Permit <- prepared.Permit
+
+            redemption.Signature <-
+                key.SignData(Encoding.UTF8.GetBytes(prepared.Permit), HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation)
+                |> encode
+
+            do! changeZipAccess change caller userId groupId repositoryId
+
+            use! response = caller.PostAsync("/cache/redeemDirectoryVersionZipFill", createJsonContent redemption)
+            let! body = response.Content.ReadAsStringAsync()
+            use _checks = Assert.EnterMultipleScope()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden), "prepared fill")
+
+            // An expired permit or invalid signature also returns 403.
+            if response.StatusCode = HttpStatusCode.Forbidden then
+                assertCacheDenial "prepared fill" "Repository access changed." body
+                Assert.That(hasPermitProperty body, Is.False, "prepared fill permit")
+
+            for marker in
+                [
+                    "sourceUri"
+                    "sig="
+                    "SharedAccessSignature"
+                    "returnValue"
+                ] do
+                Assert.That(body.Contains(marker, StringComparison.OrdinalIgnoreCase), Is.False, $"prepared fill {marker}")
+
+            for prepare in [ false; true ] do
+                let route = if prepare then "prepare" else "Direct"
+                let! (status, body) = probe prepare
+
+                if change = "RevokeRole" then
+                    assertZipRefusal route HttpStatusCode.NotFound (status, body)
+                    let! unknown = probeRoot (Guid.NewGuid()) prepare
+                    assertZipRefusal $"{route} unknown root" HttpStatusCode.NotFound unknown
+                else
+                    assertZipRefusal route HttpStatusCode.Forbidden (status, body)
+
+                    if status = HttpStatusCode.Forbidden then
+                        if prepare then
+                            assertCacheDenial route "Repository access is required." body
+                        else
+                            // The hosted guard can include a reason in place of the default forbidden text.
+                            Assert.That(String.IsNullOrWhiteSpace body, Is.False, "Direct denial text")
+
+            // The ZIP refusal must not cost the caller a file it may still read: the permitted sibling's bytes still
+            // arrive, one file at a time.
+            if change = "NoAccess" then
+                let! permitted = downloadPermittedFile caller repositoryId siblingReferenceId siblingFile
+                Assert.That(permitted, Is.EqualTo(siblingPayload), "permitted sibling bytes")
+        }
+
+    /// Changes access while a request is paused after its early check and after the server holds the URL or artifact,
+    /// and proves the request refuses with the answer a fresh request gets. Direct and prepare must recheck before
+    /// issuing; redemption already rechecks after its descriptor.
+    [<TestCase("Direct", "NoAccess")>]
+    [<TestCase("Direct", "RevokeRole")>]
+    [<TestCase("prepare", "NoAccess")>]
+    [<TestCase("prepare", "RevokeRole")>]
+    [<TestCase("redeem", "NoAccess")>]
+    member _.ZipAccessChangesDuringIssue(route: string, change: string) =
+        task {
+            let! repositoryId, _, root, _ = createZipRoot ()
+            let userId = string (Guid.NewGuid())
+            let groupId = string (Guid.NewGuid())
+            do! changeReaderRole true userId repositoryId
+            use caller = createCallerClient userId
+            caller.DefaultRequestHeaders.Add("x-grace-groups", groupId)
+            use key = ECDsa.Create(ECCurve.NamedCurves.nistP256)
+            let jwk = publicJwk key
+
+            use! request =
+                task {
+                    match route with
+                    | "redeem" ->
+                        let! status, body = probeZip jwk caller repositoryId root.DirectoryVersionId true
+                        Assert.That(status, Is.EqualTo(HttpStatusCode.OK), "preparation before redemption")
+
+                        let prepared =
+                            (deserialize<GraceReturnValue<DirectoryVersionZipPreparation>> body)
+                                .ReturnValue
+
+                        let redemption = RedeemDirectoryVersionZipFillParameters()
+                        redemption.Permit <- prepared.Permit
+
+                        redemption.Signature <-
+                            key.SignData(Encoding.UTF8.GetBytes(prepared.Permit), HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation)
+                            |> encode
+
+                        let request = new HttpRequestMessage(HttpMethod.Post, "/cache/redeemDirectoryVersionZipFill")
+                        request.Content <- createJsonContent redemption
+                        return request
+                    | _ -> return createZipRequest jwk repositoryId root.DirectoryVersionId (route = "prepare")
+                }
+
+            let header, ready =
+                match route with
+                | "Direct" -> "X-Grace-Test-Direct-Zip-Gate-Port", "direct-zip-ready"
+                | "prepare" -> "X-Grace-Test-Cache-Preparation-Gate-Port", "cache-preparation-ready"
+                | _ -> "X-Grace-Test-Cache-Redemption-Gate-Port", "cache-descriptor-ready"
+
+            let gatePort, listener = AspireTestHost.getDescriptionClearPreAppendTestGate ()
+
+            try
+                request.Headers.Add(header, string gatePort)
+                let responseTask = caller.SendAsync(request)
+                use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20.0))
+                use! serverGate = listener.AcceptTcpClientAsync(timeout.Token)
+                use stream = serverGate.GetStream()
+                use reader = new StreamReader(stream, Encoding.UTF8, false, 1024, true)
+                use writer = new StreamWriter(stream, Encoding.UTF8, 1024, true)
+                let! paused = reader.ReadLineAsync(timeout.Token)
+                Assert.That(paused, Is.EqualTo(ready), "gate")
+                do! changeZipAccess change caller userId groupId repositoryId
+                do! writer.WriteLineAsync("release".AsMemory(), timeout.Token)
+                do! writer.FlushAsync(timeout.Token)
+                use! response = responseTask
+                let! status, body = readZipAnswer (route <> "Direct") response
+                use _checks = Assert.EnterMultipleScope()
+
+                match route, change with
+                | "redeem", _ ->
+                    assertZipRefusal route HttpStatusCode.Forbidden (status, body)
+
+                    if status = HttpStatusCode.Forbidden then
+                        assertCacheDenial route "Repository access changed." body
+                | _, "RevokeRole" -> assertZipRefusal route HttpStatusCode.NotFound (status, body)
+                | "prepare", _ ->
+                    assertZipRefusal route HttpStatusCode.Forbidden (status, body)
+
+                    if status = HttpStatusCode.Forbidden then
+                        assertCacheDenial route "Repository access is required." body
+                | _ ->
+                    assertZipRefusal route HttpStatusCode.Forbidden (status, body)
+
+                    if status = HttpStatusCode.Forbidden then
+                        Assert.That(String.IsNullOrWhiteSpace body, Is.False, "Direct denial text")
+
+                // A denial must not name the path a rule restricts.
+                for restricted in [ "src/"; "sample.txt" ] do
+                    Assert.That(body.Contains(restricted, StringComparison.OrdinalIgnoreCase), Is.False, $"{route} names {restricted}")
+            finally
+                AspireTestHost.releaseDescriptionClearPreAppendTestGate listener
         }
 
     /// Reads the fixture payload through a new Cache with one reader assignment.
