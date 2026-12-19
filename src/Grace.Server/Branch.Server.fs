@@ -803,6 +803,30 @@ module Branch =
                 return Error(hiddenBranchError context (callerSuppliedBranchId context parameters))
         }
 
+    /// Runs before the permission check on every command against an existing Branch (Issue #1251). A signed-in caller who
+    /// can't observe the Branch gets the not-found answer ValidateIds gives a Branch that doesn't exist (#1117), and the
+    /// command never runs, so nothing is written. The check comes first because a caller who can read the Repository would
+    /// otherwise get 403 from a denied BranchAdmin check, and 403 says the Branch exists. A caller who isn't signed in
+    /// goes on to the permission check's 401.
+    let HiddenBranchCommandAsMissing: HttpHandler =
+        fun (next: HttpFunc) (context: HttpContext) ->
+            task {
+                match PrincipalMapper.tryGetUserId context.User with
+                | None -> return! next context
+                | Some _ ->
+                    let graceIds = getGraceIds context
+                    let correlationId = getCorrelationId context
+                    let actorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId correlationId
+                    let! branchDto = actorProxy.Get correlationId
+
+                    if branchDto.BranchId = BranchId.Empty then
+                        return! next context
+                    else
+                        match! BranchAudience.canObserveBranch context branchDto with
+                        | true -> return! next context
+                        | false -> return! EntityNotFound.respond context
+            }
+
 
     /// Validates an optional visibility input without accepting deferred values.
     let private visibilityInputIsImplemented (visibility: string) =
