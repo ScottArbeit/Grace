@@ -596,8 +596,14 @@ module DirectoryVersion =
     [<Literal>]
     let DefaultReclaimBatchSize = 100
 
-    /// Stub until the limit is implemented: always the default.
-    let parseReclaimBatchSize (configured: string) : Result<int, string> = Ok DefaultReclaimBatchSize
+    /// Parses `grace__reclaim__batch_size`: unset or blank uses the default; anything but a positive integer is an error.
+    let parseReclaimBatchSize (configured: string) : Result<int, string> =
+        if String.IsNullOrWhiteSpace configured then
+            Ok DefaultReclaimBatchSize
+        else
+            match Int32.TryParse(configured.Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture) with
+            | true, value when value > 0 -> Ok value
+            | _ -> Error $"Configuration '{Grace.Shared.Constants.EnvironmentVariables.GraceReclaimBatchSize}' must be a positive integer."
 
     /// Builds the counter operation id for releasing one exact DirectoryVersion-manifest relationship. The release and
     /// its confirmation use the same id.
@@ -679,8 +685,14 @@ module DirectoryVersion =
 
         manifestEvidence, childEvidence
 
-    /// Releases each manifest and removes each outgoing edge from current exact evidence, then verifies they are all
-    /// gone. `afterChildEdgeRemoved` runs once a `ParentChild` edge is absent, so a retry repeats it.
+    /// Releases each manifest and removes each outgoing edge from current exact evidence, in one fixed order: the files'
+    /// manifests, then the child links. `afterChildEdgeRemoved` runs once a `ParentChild` edge is absent.
+    ///
+    /// One pass releases or unlinks at most `BatchLimit` files and child links and then answers `BatchLimitReached`, so
+    /// the reclaim reminder's next delivery continues. The edges are the progress: items an earlier pass finished read
+    /// as absent and cost one read, and the order means they come first. The last of them is the only one whose
+    /// confirmation or hand-off an interrupted pass may have lost, so each pass repeats that one effect, which is
+    /// idempotent, before it handles more. Edges this pass removed are read again before it answers `ReadyToClear`.
     let private releaseOutgoingWith
         (dependencies: PhysicalDeletionDependencies)
         (afterChildEdgeRemoved: ParentChildRelationship -> Task)
@@ -690,71 +702,79 @@ module DirectoryVersion =
         =
         task {
             let manifestEvidence, childEvidence = outgoingPhysicalDeletionEvidence directoryVersionDto metadata.CorrelationId
-            let mutable manifestIndex = 0
-            let mutable counterAtCapacity = false
 
-            while manifestIndex < manifestEvidence.Length
-                  && not counterAtCapacity do
+            let evidence =
+                Array.append
+                    (manifestEvidence
+                     |> Array.map (fun (relationship, manifest) -> relationship, Some manifest))
+                    (childEvidence
+                     |> Array.map (fun relationship -> relationship, None))
+
+            /// Repeats what follows an item's removal: the counter's confirmation, or the child's reclaim hand-off.
+            let finish relationship =
+                match relationship with
+                | ExactRelationship.DirectoryVersionManifest manifestRelationship ->
+                    dependencies.ConfirmManifestRelease manifestRelationship metadata cancellationToken
+                | ExactRelationship.ParentChild parentChild -> afterChildEdgeRemoved parentChild
+                | _ -> invalidOp "DirectoryVersion physical deletion expected manifest or child evidence."
+
+            let removed = ResizeArray<ExactRelationship>()
+            let mutable index = 0
+            let mutable lastFinished = None
+            let mutable repeatedLastFinished = false
+            let mutable stopped = None
+
+            while index < evidence.Length && stopped.IsNone do
                 cancellationToken.ThrowIfCancellationRequested()
-                let relationship, manifest = manifestEvidence[manifestIndex]
-
-                let manifestRelationship =
-                    match relationship with
-                    | ExactRelationship.DirectoryVersionManifest manifestRelationship -> manifestRelationship
-                    | _ -> invalidOp "DirectoryVersion physical deletion expected manifest evidence."
+                let relationship, manifest = evidence[index]
 
                 match! dependencies.Verify relationship cancellationToken with
-                | ExactRelationshipPresence.Absent ->
-                    // An earlier attempt may have released and removed the edge, then lost the confirmation.
-                    do! dependencies.ConfirmManifestRelease manifestRelationship metadata cancellationToken
+                | ExactRelationshipPresence.Absent -> if not repeatedLastFinished then lastFinished <- Some relationship
                 | ExactRelationshipPresence.Present ->
-                    match! dependencies.ReleaseManifest manifestRelationship manifest metadata cancellationToken with
-                    | CounterAtCapacity -> counterAtCapacity <- true
-                    | Released ->
-                        let! _ = dependencies.EnsureAbsent relationship cancellationToken
-                        do! dependencies.ConfirmManifestRelease manifestRelationship metadata cancellationToken
+                    if not repeatedLastFinished then
+                        repeatedLastFinished <- true
 
-                manifestIndex <- manifestIndex + 1
+                        match lastFinished with
+                        | Some finished -> do! finish finished
+                        | None -> ()
 
-            if counterAtCapacity then
-                return WaitingForManifestCounterCapacity
-            else
-                let mutable childIndex = 0
+                    if removed.Count >= dependencies.BatchLimit then
+                        stopped <- Some BatchLimitReached
+                    else
+                        match relationship, manifest with
+                        | ExactRelationship.DirectoryVersionManifest manifestRelationship, Some manifest ->
+                            match! dependencies.ReleaseManifest manifestRelationship manifest metadata cancellationToken with
+                            | CounterAtCapacity -> stopped <- Some WaitingForManifestCounterCapacity
+                            | Released ->
+                                let! _ = dependencies.EnsureAbsent relationship cancellationToken
+                                removed.Add relationship
+                                do! dependencies.ConfirmManifestRelease manifestRelationship metadata cancellationToken
+                        | ExactRelationship.ParentChild parentChild, None ->
+                            let! _ = dependencies.EnsureAbsent relationship cancellationToken
+                            removed.Add relationship
+                            do! afterChildEdgeRemoved parentChild
+                        | _ -> invalidOp "DirectoryVersion physical deletion expected manifest or child evidence."
 
-                while childIndex < childEvidence.Length do
-                    cancellationToken.ThrowIfCancellationRequested()
-                    let childEdge = childEvidence[childIndex]
-                    let! _ = dependencies.EnsureAbsent childEdge cancellationToken
+                index <- index + 1
 
-                    match childEdge with
-                    | ExactRelationship.ParentChild parentChild -> do! afterChildEdgeRemoved parentChild
-                    | _ -> invalidOp "DirectoryVersion physical deletion expected child evidence."
+            match stopped with
+            | Some disposition -> return disposition
+            | None ->
+                // Every item was already gone: the last one may still owe its confirmation or hand-off.
+                if not repeatedLastFinished then
+                    match lastFinished with
+                    | Some finished -> do! finish finished
+                    | None -> ()
 
-                    childIndex <- childIndex + 1
-
-                let finalManifestEvidence, finalChildEvidence = outgoingPhysicalDeletionEvidence directoryVersionDto metadata.CorrelationId
                 let mutable allAbsent = true
-                let mutable finalManifestIndex = 0
+                let mutable removedIndex = 0
 
-                while finalManifestIndex < finalManifestEvidence.Length
-                      && allAbsent do
-                    let relationship, _ = finalManifestEvidence[finalManifestIndex]
-
-                    match! dependencies.Verify relationship cancellationToken with
+                while removedIndex < removed.Count && allAbsent do
+                    match! dependencies.Verify removed[removedIndex] cancellationToken with
                     | ExactRelationshipPresence.Absent -> ()
                     | ExactRelationshipPresence.Present -> allAbsent <- false
 
-                    finalManifestIndex <- finalManifestIndex + 1
-
-                let mutable finalChildIndex = 0
-
-                while finalChildIndex < finalChildEvidence.Length
-                      && allAbsent do
-                    match! dependencies.Verify finalChildEvidence[finalChildIndex] cancellationToken with
-                    | ExactRelationshipPresence.Absent -> ()
-                    | ExactRelationshipPresence.Present -> allAbsent <- false
-
-                    finalChildIndex <- finalChildIndex + 1
+                    removedIndex <- removedIndex + 1
 
                 return if allAbsent then ReadyToClear else OutgoingRelationshipStillPresent
         }
@@ -1008,7 +1028,7 @@ module DirectoryVersion =
                     fun relationship manifest metadata cancellationToken ->
                         this.ReleaseManifestContribution(relationship, manifest, metadata, cancellationToken)
                 ConfirmManifestRelease = fun relationship metadata _ -> this.ConfirmManifestRelease(relationship, metadata)
-                BatchLimit = DefaultReclaimBatchSize
+                BatchLimit = reclaimBatchSize
             }
 
         /// Runs the paginated incoming check and restart-safe outgoing convergence for physical deletion.

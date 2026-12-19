@@ -73,6 +73,17 @@ module Context =
     /// Replaces the process-wide pub/sub settings used by actor helpers.
     let setPubSubSettings (settings: GracePubSubSettings) = pubSubSettings <- settings
 
+    /// The most files and child links one DirectoryVersion reclaim pass releases or unlinks, from
+    /// `grace__reclaim__batch_size`. Startup validates the setting and sets it; 100 until then.
+    let mutable internal reclaimBatchSize = 100
+
+    /// Sets the per-pass reclaim limit; Startup passes only a positive value it parsed from configuration.
+    let setReclaimBatchSize (batchSize: int) =
+        if batchSize <= 0 then
+            invalidArg (nameof batchSize) "The reclaim batch size must be positive."
+
+        reclaimBatchSize <- batchSize
+
     let mutable internal timings = ConcurrentDictionary<CorrelationId, List<Timing>>()
     /// Replaces the process-wide timing dictionary used to aggregate actor timings.
     let setTimings (timing: ConcurrentDictionary<CorrelationId, List<Timing>>) = timings <- timing

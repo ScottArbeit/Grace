@@ -2105,6 +2105,10 @@ module Application =
             | Ok _ -> ()
             | Error error -> invalidOp error
 
+            match Grace.Actors.DirectoryVersion.parseReclaimBatchSize configuration[getConfigKey Constants.EnvironmentVariables.GraceReclaimBatchSize] with
+            | Ok batchSize -> Grace.Actors.Context.setReclaimBatchSize batchSize
+            | Error error -> invalidOp error
+
             let azureMonitorConnectionString = resolveAzureMonitorConnectionString Environment.GetEnvironmentVariable configuration
 
             ApplicationContext.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
