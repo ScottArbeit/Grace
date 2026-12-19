@@ -86,6 +86,7 @@
     <Compile Include="ManifestContributionWorkflow.Actor.Tests.fs" />
     <Compile Include="Reminder.Actor.Tests.fs" />
     <Compile Include="CosmosTestContainer.fs" />
+    <Compile Include="AccessControlBranchRead.Tests.fs" />
     <Compile Include="PhysicalDeletionGuard.Tests.fs" />
     <Compile Include="OrganizationRecordedOwner.Unit.Tests.fs" />
     <Compile Include="ManifestContributionAccounting.Server.Tests.fs" />
