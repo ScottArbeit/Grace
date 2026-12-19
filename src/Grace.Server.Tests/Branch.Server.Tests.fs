@@ -1557,8 +1557,9 @@ type BranchServer() =
     [<Test>]
     member _.AssignWithShaOnlyRootPrefixIgnoresNewerChildDirectoryMatch() =
         task {
-            let repositoryId = repositoryIds[0]
-            let branchId = repositoryDefaultBranchIds[0]
+            // A fixture-owned Repository keeps other tests' roots from sharing the fixed 3-character prefix.
+            let repositoryId = repositoryIds[assignPrefixRepositoryIndex]
+            let branchId = repositoryDefaultBranchIds[assignPrefixRepositoryIndex]
             let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId branchId
             let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"AssignRootPrefix{Guid.NewGuid():N}"
 
@@ -1582,8 +1583,9 @@ type BranchServer() =
     [<Test>]
     member _.AssignWithBlake3OnlyRootPrefixIgnoresNewerChildDirectoryMatch() =
         task {
-            let repositoryId = repositoryIds[0]
-            let branchId = repositoryDefaultBranchIds[0]
+            // A fixture-owned Repository keeps other tests' roots from sharing the fixed 3-character prefix.
+            let repositoryId = repositoryIds[assignPrefixRepositoryIndex]
+            let branchId = repositoryDefaultBranchIds[assignPrefixRepositoryIndex]
             let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId branchId
             let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"AssignBlake3Prefix{Guid.NewGuid():N}"
 
