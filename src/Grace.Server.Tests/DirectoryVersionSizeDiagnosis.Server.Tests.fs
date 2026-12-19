@@ -16,6 +16,7 @@ open Microsoft.Azure.Cosmos
 open NUnit.Framework
 
 /// Covers the actual SystemAdmin route against the shared Aspire host and isolated repository event documents.
+[<Parallelizable(ParallelScope.Self)>]
 type DirectoryVersionSizeDiagnosisHttpTests() =
     let route = "/admin/directory-version-size/diagnose"
 

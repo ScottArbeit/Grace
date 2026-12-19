@@ -237,7 +237,7 @@ module CacheConnectTracerSummary =
         | _ -> ()
 
 /// Exercises the supported development topology through real Cache, Server, Actor, and Blob boundaries.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 [<TestFixture>]
 type CacheServerIntegrationTests() =
 
@@ -1240,7 +1240,7 @@ type CacheServerIntegrationTests() =
         }
 
     /// Proves access revoked after artifact preparation still prevents the prepared SAS from leaving Server.
-    [<Test>]
+    [<Test; NonParallelizable>]
     member _.``redemption rechecks access after artifact preparation before releasing source``() =
         task {
             let repositoryId = repositoryIds[2]
