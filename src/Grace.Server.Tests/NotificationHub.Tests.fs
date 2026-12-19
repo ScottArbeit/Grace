@@ -466,8 +466,8 @@ module private WatchWalkthroughHelpers =
         parameters.CorrelationId <- generateCorrelationId ()
         parameters
 
-    /// Applies one PromotionSet onto `targetBranch` as the bootstrap admin. Its single input carries the target's own base
-    /// directory, so the apply writes a terminal Promotion on the target without changing its content.
+    /// Applies one PromotionSet with a single input Promotion onto `targetBranch` as the bootstrap admin, which writes a
+    /// terminal Promotion on the target.
     let applyPromotionSetAsync repositoryId (targetBranch: Grace.Types.Branch.BranchDto) (input: Grace.Types.PromotionSet.PromotionPointer) =
         task {
             let promotionSetId = $"{Guid.NewGuid()}"
@@ -553,6 +553,11 @@ type WatchHostedWalkthroughTests() =
             let! firstBranch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"watch-first-{Guid.NewGuid():N}"
             let! secondBranch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"watch-second-{Guid.NewGuid():N}"
             let! sourceBranch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"watch-source-{Guid.NewGuid():N}"
+            // The PromotionSet input is a Promotion made the supported way, on a run-owned Branch outside the watched
+            // tree, so it records the base its work started from.
+            let! inputBaseFile = BranchServerTestHelpers.uploadTextFileAsync repositoryId "watch-base.txt" $"watch base {Guid.NewGuid():N}\n"
+            let! inputFile = BranchServerTestHelpers.uploadTextFileAsync repositoryId "watch-input.txt" $"watch input {Guid.NewGuid():N}\n"
+            let! input = BranchServerTestHelpers.createBasedPromotionAsync repositoryId "WatchInput" [ inputBaseFile ] [ inputFile ]
 
             do! WatchWalkthroughHelpers.grantRepositoryReaderAsync repositoryId readerUserId
             let! readerToken = WatchWalkthroughHelpers.createPersonalAccessTokenForUserAsync readerUserId
@@ -706,21 +711,15 @@ type WatchHostedWalkthroughTests() =
                             WatchWalkthroughHelpers.assertWatchTrustsParent secondBranch.BranchId parentBranch.BranchId "branch change"
 
                             // The admin promotes onto the parent; the terminal Promotion reaches Watch through Service Bus.
-                            let sourceReferenceId = Guid.NewGuid()
-
-                            do!
-                                NotificationHubTestHelpers.saveReferenceAsync
-                                    Client
-                                    repositoryId
-                                    sourceBranch
-                                    sourceReferenceId
-                                    "hosted Watch walkthrough promotion input"
-
                             let! promotionSetId =
                                 WatchWalkthroughHelpers.applyPromotionSetAsync
                                     repositoryId
                                     parentBranch
-                                    { BranchId = sourceBranch.BranchId; ReferenceId = sourceReferenceId; DirectoryVersionId = sourceBranch.BasedOn.DirectoryId }
+                                    {
+                                        BranchId = input.Receiving.BranchId
+                                        ReferenceId = input.PromotionReferenceId
+                                        DirectoryVersionId = input.PromotedRoot.DirectoryVersionId
+                                    }
 
                             let! envelope, watchedBranchId =
                                 WatchWalkthroughHelpers.waitForDeliveryAsync

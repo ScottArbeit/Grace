@@ -1043,7 +1043,7 @@ module Reference =
                                                             t2.StartTask()
 
                                                             let promotionParameters =
-                                                                Parameters.Branch.CreateReferenceParameters(
+                                                                Parameters.Branch.PromoteParameters(
                                                                     BranchId = $"{parentBranchDto.BranchId}",
                                                                     OwnerId = graceIds.OwnerIdString,
                                                                     OwnerName = graceIds.OwnerName,
@@ -1056,6 +1056,8 @@ module Reference =
                                                                     Sha256Hash = latestPromotableReference.Sha256Hash,
                                                                     Blake3Hash = latestPromotableReference.Blake3Hash,
                                                                     Message = message,
+                                                                    SourceBranchId = branchDto.BranchId,
+                                                                    BasedOn = branchDto.BasedOn.ReferenceId,
                                                                     CorrelationId = graceIds.CorrelationId
                                                                 )
 

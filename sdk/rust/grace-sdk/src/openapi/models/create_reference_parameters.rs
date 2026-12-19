@@ -11,7 +11,7 @@
 use crate::openapi::models;
 use serde::{Deserialize, Serialize};
 
-/// CreateReferenceParameters : Parameters for /branch/promote, /branch/commit, /branch/checkpoint, /branch/save, /branch/tag, and /branch/createExternal.
+/// CreateReferenceParameters : Parameters for /branch/commit, /branch/checkpoint, /branch/save, /branch/tag, and /branch/createExternal.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CreateReferenceParameters {
     /// Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.
@@ -51,7 +51,7 @@ pub struct CreateReferenceParameters {
 }
 
 impl CreateReferenceParameters {
-    /// Parameters for /branch/promote, /branch/commit, /branch/checkpoint, /branch/save, /branch/tag, and /branch/createExternal.
+    /// Parameters for /branch/commit, /branch/checkpoint, /branch/save, /branch/tag, and /branch/createExternal.
     pub fn new(reference_id: uuid::Uuid) -> CreateReferenceParameters {
         CreateReferenceParameters {
             correlation_id: None,

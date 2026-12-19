@@ -51,6 +51,11 @@ module Errors =
         | InvalidRepositoryName
         | InvalidBlake3Hash
         | InvalidSha256Hash
+        | PromoteSourceAndBaseAreRequired
+        | PromoteSourceIsNotAChild
+        | PromoteSourceIsNotBasedOnSuppliedPromotion
+        | PromotedWorkIsNotFromSuppliedBase
+        | PromotionAlreadyExistsWithDifferentContent
         | PromotionIsDisabled
         | PromotionNotAvailableBecauseThereAreNoPromotableReferences
         | MessageIsRequired
@@ -112,6 +117,13 @@ module Errors =
             | InvalidRepositoryName -> getLocalizedString StringResourceName.InvalidRepositoryName
             | InvalidBlake3Hash -> getLocalizedString StringResourceName.InvalidBlake3Hash
             | InvalidSha256Hash -> getLocalizedString StringResourceName.InvalidSha256Hash
+            | PromoteSourceAndBaseAreRequired ->
+                "Promote requires SourceBranchId, the child Branch whose work is promoted, and BasedOn, the receiving Branch's Promotion that work started from."
+            | PromoteSourceIsNotAChild -> "The source Branch is not a child of the receiving Branch."
+            | PromoteSourceIsNotBasedOnSuppliedPromotion -> "The source Branch is not based on the supplied BasedOn Promotion."
+            | PromotedWorkIsNotFromSuppliedBase ->
+                "The promoted root is not a Commit or Promotion the source Branch made since it was based on the supplied BasedOn Promotion."
+            | PromotionAlreadyExistsWithDifferentContent -> "A Promotion with this ReferenceId already exists with a different root, message, or base."
             | PromotionIsDisabled -> getLocalizedString StringResourceName.PromotionIsDisabled
             | PromotionNotAvailableBecauseThereAreNoPromotableReferences ->
                 getLocalizedString StringResourceName.PromotionNotAvailableBecauseThereAreNoPromotableReferences
