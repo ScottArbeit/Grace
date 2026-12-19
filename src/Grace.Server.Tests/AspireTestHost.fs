@@ -21,6 +21,7 @@ open System.Net
 open System.Net.Sockets
 open System.Net.Http
 open System.Net.Security
+open System.Runtime.InteropServices
 open System.Security.Cryptography.X509Certificates
 open System.Text
 open System.Text.Json
@@ -109,6 +110,10 @@ module AspireTestHost =
     let mutable private sharedDescriptionClearPreAppendTestGate: (int * TcpListener) option = None
     let mutable private sharedDescriptionClearPreAppendTestGatePort: int option = None
     let mutable private sharedBootstrapUserId: string option = None
+
+    /// Set when the shared Grace.Server could not be recovered after a failed stop, so later fixtures fail with the cause
+    /// instead of connection refusals.
+    let mutable private sharedServerUnrecoverable: string option = None
 
     /// The contributor-owned work setting Grace.Server reads at its next start. Hosted runs turn it on, so Visibility tests
     /// can create contributor-owned work; a gate-closed test restarts the server with it off (Issue #1248).
@@ -1722,6 +1727,8 @@ module AspireTestHost =
 
             try
                 match sharedState with
+                | Some _ when sharedServerUnrecoverable.IsSome ->
+                    return invalidOp $"The shared Grace.Server was not recovered after a failed stop: {sharedServerUnrecoverable.Value}"
                 | Some state ->
                     ensureBootstrapCompatible bootstrapUserId
                     return state
@@ -1811,6 +1818,329 @@ module AspireTestHost =
             return preparationError
         }
 
+    /// Captures a run-owned launcher process and its descendants, and proves when every one of them has exited. Aspire
+    /// launches Grace.Server through `dotnet run`, so the process id Aspire reports is the launcher, not Grace.Server.
+    module RunOwnedProcessTree =
+
+        /// One row of a Windows Toolhelp process snapshot.
+        [<Struct; StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)>]
+        type ProcessEntry32 =
+            val mutable Size: uint32
+            val mutable Usage: uint32
+            val mutable ProcessId: uint32
+            val mutable DefaultHeapId: unativeint
+            val mutable ModuleId: uint32
+            val mutable Threads: uint32
+            val mutable ParentProcessId: uint32
+            val mutable PriorityClassBase: int
+            val mutable Flags: uint32
+
+            [<MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)>]
+            val mutable ExeFile: string
+
+        [<DllImport("kernel32.dll", SetLastError = true)>]
+        extern nativeint CreateToolhelp32Snapshot(uint32 flags, uint32 processId)
+
+        [<DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)>]
+        extern bool Process32FirstW(nativeint snapshot, ProcessEntry32& entry)
+
+        [<DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)>]
+        extern bool Process32NextW(nativeint snapshot, ProcessEntry32& entry)
+
+        [<DllImport("kernel32.dll", SetLastError = true)>]
+        extern bool CloseHandle(nativeint handle)
+
+        /// A launcher and the descendants alive when it was captured, each pinned by an open handle so its id is never
+        /// reused while the capture lives.
+        type Capture =
+            {
+                Processes: Process list
+            }
+
+            /// The captured process ids, launcher first.
+            member this.ProcessIds = this.Processes |> List.map (fun p -> p.Id)
+
+        /// Lists (process id, parent process id) for every process, or None where Windows Toolhelp is unavailable.
+        let private tryListParentLinks () =
+            if not (OperatingSystem.IsWindows()) then
+                None
+            else
+                let snapshot = CreateToolhelp32Snapshot(0x2u, 0u)
+
+                if snapshot = nativeint -1 then
+                    None
+                else
+                    try
+                        let links = ResizeArray<int * int>()
+                        let mutable entry = ProcessEntry32()
+                        entry.Size <- uint32 (Marshal.SizeOf<ProcessEntry32>())
+                        let mutable more = Process32FirstW(snapshot, &entry)
+
+                        while more do
+                            links.Add((int entry.ProcessId, int entry.ParentProcessId))
+                            more <- Process32NextW(snapshot, &entry)
+
+                        Some(links.ToArray())
+                    finally
+                        CloseHandle(snapshot) |> ignore
+
+        /// Opens a running process and pins its handle, returning it with its start time.
+        let private tryOpen (processId: int) =
+            try
+                let p = Process.GetProcessById(processId)
+
+                try
+                    p.Handle |> ignore
+                    Some(p, p.StartTime)
+                with
+                | _ ->
+                    p.Dispose()
+                    None
+            with
+            | _ -> None
+
+        /// Releases every handle a capture holds.
+        let release (capture: Capture) =
+            for p in capture.Processes do
+                p.Dispose()
+
+        /// Captures the launcher and every live descendant. A parent link counts only when the child started no earlier
+        /// than its parent, so a link left behind by a reused process id is ignored.
+        let tryCapture (launcherProcessId: int) : Result<Capture, string> =
+            match tryListParentLinks () with
+            | None -> Error "this platform offers no process parent links"
+            | Some links ->
+                match tryOpen launcherProcessId with
+                | None -> Error $"launcher process {launcherProcessId} is not running"
+                | Some launcher ->
+                    let captured = ResizeArray<Process * DateTime>([ launcher ])
+                    let mutable next = 0
+
+                    while next < captured.Count do
+                        let parent, parentStart = captured[next]
+                        next <- next + 1
+
+                        for childId, parentId in links do
+                            if
+                                parentId = parent.Id && childId <> parent.Id
+                                && not
+                                    (
+                                        captured
+                                        |> Seq.exists (fun (p, _) -> p.Id = childId)
+                                    )
+                            then
+                                match tryOpen childId with
+                                | Some (child, childStart) when childStart >= parentStart -> captured.Add((child, childStart))
+                                | Some (child, _) -> child.Dispose()
+                                | None -> ()
+
+                    Ok { Processes = captured |> Seq.map fst |> Seq.toList }
+
+        /// Waits up to the window for every captured process to exit and returns the ids still running when it ends.
+        let waitForExitAsync (capture: Capture) (window: TimeSpan) =
+            task {
+                use cts = new CancellationTokenSource(window)
+
+                for p in capture.Processes do
+                    try
+                        do! p.WaitForExitAsync(cts.Token)
+                    with
+                    | :? OperationCanceledException -> ()
+
+                return
+                    capture.Processes
+                    |> List.filter (fun p -> not p.HasExited)
+                    |> List.map (fun p -> p.Id)
+            }
+
+    /// The Aspire and operating-system steps a failed-stop recovery takes, supplied as functions so its safety gates can
+    /// be tested without a host.
+    type FailedStopRecoveryPorts =
+        {
+            /// Waits for the captured run-owned processes to exit and returns the ids still running.
+            WaitForCapturedExitAsync: unit -> Task<int list>
+            /// Returns the launcher process id Aspire reports for Grace.Server now, if any.
+            CurrentLauncherProcessId: unit -> int option
+            /// Sends Start and waits for a Running, Healthy snapshot; returns the launcher process id it reports.
+            StartAndWaitHealthyAsync: unit -> Task<int option>
+            /// Waits for Grace.Server HTTP readiness.
+            WaitForHttpReadyAsync: unit -> Task<unit>
+        }
+
+    /// What recovery after a failed stop established.
+    type FailedStopRecoveryOutcome =
+        /// A fresh launcher, outside the exited capture, reached health and HTTP readiness.
+        | Recovered of launcherProcessId: int
+        /// Start was not sent, because the original process tree was not proven gone.
+        | NotAttempted of reason: string
+        /// Start was sent, but recovery was not established.
+        | RecoveryFailed of reason: string * error: exn option
+
+    /// How long recovery waits for the original run-owned processes to exit after Aspire gave up on a stop. Grace.Server
+    /// sets no host shutdown timeout, so .NET's 30-second default bounds its own shutdown.
+    let failedStopExitWindow = TimeSpan.FromSeconds(60.0)
+
+    /// Recovers Grace.Server after a failed stop only when that is proven safe: every captured run-owned process has
+    /// exited, Aspire reports no launcher outside the capture, and Start yields a fresh launcher that reaches health and
+    /// HTTP readiness.
+    let recoverAfterFailedStopAsync (captured: Result<int list, string>) (ports: FailedStopRecoveryPorts) =
+        task {
+            match captured with
+            | Error reason -> return NotAttempted $"run-owned process identity unproven: {reason}"
+            | Ok capturedIds ->
+                let exitWait = Stopwatch.StartNew()
+                let! stillRunning = ports.WaitForCapturedExitAsync()
+                let waited = exitWait.Elapsed.TotalSeconds
+
+                if not stillRunning.IsEmpty then
+                    let running = String.Join(",", stillRunning)
+                    return NotAttempted $"{stillRunning.Length} of {capturedIds.Length} captured process(es) still running after {waited:n1}s: {running}"
+                else
+                    match ports.CurrentLauncherProcessId() with
+                    | Some current when not (List.contains current capturedIds) ->
+                        return
+                            NotAttempted
+                                $"all {capturedIds.Length} captured process(es) exited in {waited:n1}s, but Aspire reports uncaptured launcher {current}"
+                    | _ ->
+                        try
+                            let! fresh = ports.StartAndWaitHealthyAsync()
+
+                            match fresh with
+                            | Some launcher when not (List.contains launcher capturedIds) ->
+                                do! ports.WaitForHttpReadyAsync()
+                                return Recovered launcher
+                            | other ->
+                                let reported =
+                                    other
+                                    |> Option.map string
+                                    |> Option.defaultValue "none"
+
+                                return RecoveryFailed($"Start reported no fresh launcher (reported {reported})", None)
+                        with
+                        | error -> return RecoveryFailed($"recovery after {waited:n1}s exit wait failed: {error.Message}", Some error)
+        }
+
+    /// Reads the launcher process id Aspire reports for Grace.Server.
+    let private tryGetLauncherProcessId (resourceEvent: ResourceEvent) =
+        resourceEvent.Snapshot.Properties
+        |> Seq.tryFind (fun property -> property.Name = "executable.pid")
+        |> Option.bind (fun property ->
+            match property.Value with
+            | :? int as pid -> Some pid
+            | :? int64 as pid -> Some(int pid)
+            | null -> None
+            | value ->
+                match Int32.TryParse(string value) with
+                | true, pid -> Some pid
+                | _ -> None)
+
+    /// Describes Grace.Server's current Aspire state with state fields only, never health reports or resource logs.
+    let private describeGraceServerStateFacts (notificationService: ResourceNotificationService) =
+        let mutable resourceEvent = Unchecked.defaultof<ResourceEvent>
+
+        if not (notificationService.TryGetCurrentState(graceServerResourceName, &resourceEvent)) then
+            "no Aspire state"
+        else
+            let snapshot = resourceEvent.Snapshot
+            let orNone (value: string) = if String.IsNullOrWhiteSpace value then "none" else value
+            let state = if isNull snapshot.State then "none" else orNone snapshot.State.Text
+
+            let health =
+                if snapshot.HealthStatus.HasValue then
+                    string snapshot.HealthStatus.Value
+                else
+                    "none"
+
+            let exitCode = if snapshot.ExitCode.HasValue then string snapshot.ExitCode.Value else "none"
+
+            let stopped =
+                if snapshot.StopTimeStamp.HasValue then
+                    snapshot.StopTimeStamp.Value.ToString("O")
+                else
+                    "none"
+
+            let launcher =
+                tryGetLauncherProcessId resourceEvent
+                |> Option.map string
+                |> Option.defaultValue "none"
+
+            $"state={state}; health={health}; exitCode={exitCode}; stopTimestamp={stopped}; launcherPid={launcher}"
+
+    /// Recovers a run's Grace.Server through Aspire after a stop or restart command failed, starting it only once the
+    /// process tree captured before the command has exited within the window. The caller holds the shared host lock.
+    let internal recoverGraceServerAfterFailedCommandAsync
+        (state: TestHostState)
+        (capture: Result<RunOwnedProcessTree.Capture, string>)
+        (exitWindow: TimeSpan)
+        =
+        task {
+            let commandService = state.App.Services.GetRequiredService<ResourceCommandService>()
+            let notificationService = state.App.Services.GetRequiredService<ResourceNotificationService>()
+            use recoveryCts = new CancellationTokenSource(defaultWaitTimeout)
+
+            let capturedIds =
+                capture
+                |> Result.map (fun captured -> captured.ProcessIds)
+
+            let ports =
+                {
+                    WaitForCapturedExitAsync =
+                        fun () ->
+                            match capture with
+                            | Ok captured -> RunOwnedProcessTree.waitForExitAsync captured exitWindow
+                            | Error _ -> Task.FromResult []
+                    CurrentLauncherProcessId =
+                        fun () ->
+                            let mutable current = Unchecked.defaultof<ResourceEvent>
+
+                            if notificationService.TryGetCurrentState(graceServerResourceName, &current) then
+                                tryGetLauncherProcessId current
+                            else
+                                None
+                    StartAndWaitHealthyAsync =
+                        fun () ->
+                            task {
+                                let! started =
+                                    commandService.ExecuteCommandAsync(graceServerResourceName, KnownResourceCommands.StartCommand, recoveryCts.Token)
+
+                                if not started.Success then invalidOp $"Start failed: {started.Message}"
+                                let exited = capturedIds |> Result.defaultValue []
+
+                                // Wait for a Running, Healthy snapshot from a launcher outside the exited capture.
+                                let! healthy =
+                                    notificationService.WaitForResourceAsync(
+                                        graceServerResourceName,
+                                        (fun (resourceEvent: ResourceEvent) ->
+                                            not (isNull resourceEvent.Snapshot.State)
+                                            && resourceEvent.Snapshot.State.Text = KnownResourceStates.Running
+                                            && resourceEvent.Snapshot.HealthStatus.HasValue
+                                            && resourceEvent.Snapshot.HealthStatus.Value = Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Healthy
+                                            && (match tryGetLauncherProcessId resourceEvent with
+                                                | Some launcher -> not (List.contains launcher exited)
+                                                | None -> false)),
+                                        recoveryCts.Token
+                                    )
+
+                                return tryGetLauncherProcessId healthy
+                            }
+                    WaitForHttpReadyAsync = fun () -> waitForGraceServerHttpReadyAsync state.Client recoveryCts.Token
+                }
+
+            return! recoverAfterFailedStopAsync capturedIds ports
+        }
+
+    /// Captures the launcher process tree Aspire reports for a run's Grace.Server, pinning each process.
+    let internal captureGraceServerProcessTree (state: TestHostState) =
+        let notificationService = state.App.Services.GetRequiredService<ResourceNotificationService>()
+        let mutable current = Unchecked.defaultof<ResourceEvent>
+
+        if notificationService.TryGetCurrentState(graceServerResourceName, &current) then
+            match tryGetLauncherProcessId current with
+            | Some launcher -> RunOwnedProcessTree.tryCapture launcher
+            | None -> Error "Aspire reported no launcher process id"
+        else
+            Error "Aspire reported no Grace.Server state"
+
     /// Observes restart transitions, optionally pausing at a terminal stopped state for offline test edits.
     let private restartGraceServerCoreAsync (state: TestHostState) (restartContext: string) (offlinePreparation: (unit -> Task<unit>) option) =
         task {
@@ -1840,6 +2170,13 @@ module AspireTestHost =
 
                 let mutable preparationError: exn option = None
 
+                // Pin the run-owned launcher and its descendants before the command, so a failed stop can prove they exited.
+                let capture = captureGraceServerProcessTree state
+
+                match capture with
+                | Ok captured -> logProgress $"Grace.Server process tree captured for '{normalizedRestartContext}': {String.Join(',', captured.ProcessIds)}."
+                | Error reason -> logProgress $"Grace.Server process tree not captured for '{normalizedRestartContext}': {reason}."
+
                 try
                     try
                         let commandStartedAt = DateTimeOffset.UtcNow
@@ -1859,7 +2196,44 @@ module AspireTestHost =
                                 elif result.Canceled then "Restart command was canceled."
                                 else "Restart command failed without details."
 
-                            raise (InvalidOperationException($"Grace.Server restart failed during {normalizedRestartContext}: {errorMessage}"))
+                            let commandFailure = $"Grace.Server restart failed during {normalizedRestartContext}: {errorMessage}"
+
+                            let commandSeconds =
+                                (DateTimeOffset.UtcNow - commandStartedAt)
+                                    .TotalSeconds
+
+                            logProgress
+                                $"Grace.Server {command} failed after {commandSeconds:n1}s for '{normalizedRestartContext}'; {describeGraceServerStateFacts notificationService}."
+
+                            // Offline preparation never runs here. Start only after the original process tree is proven gone.
+                            let! outcome = recoverGraceServerAfterFailedCommandAsync state capture failedStopExitWindow
+
+                            let isSharedState =
+                                sharedState
+                                |> Option.exists (fun shared -> Object.ReferenceEquals(shared, state))
+
+                            // The original command failure always fails the caller; the outcome only says what recovery established.
+                            match outcome with
+                            | Recovered launcher ->
+                                let recovered = $"Recovery: Grace.Server restarted as launcher {launcher} and reached HTTP readiness."
+                                logProgress recovered
+                                raise (InvalidOperationException($"{commandFailure} {recovered}"))
+                            | NotAttempted reason ->
+                                let notAttempted = $"Recovery not attempted: {reason}."
+                                logProgress notAttempted
+
+                                if isSharedState then
+                                    sharedServerUnrecoverable <- Some $"{commandFailure} {notAttempted}"
+
+                                raise (InvalidOperationException($"{commandFailure} {notAttempted}"))
+                            | RecoveryFailed (reason, error) ->
+                                let failed = $"Recovery failed: {reason}; {describeGraceServerStateFacts notificationService}."
+                                logProgress failed
+
+                                if isSharedState then
+                                    sharedServerUnrecoverable <- Some $"{commandFailure} {failed}"
+
+                                raise (InvalidOperationException($"{commandFailure} {failed}", Option.toObj error))
 
                         let commandCompletedAt = DateTimeOffset.UtcNow
                         logProgress $"Grace.Server {command} command completed for '{normalizedRestartContext}'."
@@ -1973,6 +2347,10 @@ module AspireTestHost =
                             return raise (AggregateException("Offline preparation failed and Grace.Server did not recover readiness.", error, recoveryError))
                         | None -> return raise recoveryError
                 finally
+                    match capture with
+                    | Ok captured -> RunOwnedProcessTree.release captured
+                    | Error _ -> ()
+
                     events
                         .DisposeAsync()
                         .AsTask()
