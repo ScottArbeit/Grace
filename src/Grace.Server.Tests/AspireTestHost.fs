@@ -84,8 +84,9 @@ module AspireTestHost =
     let libraryWakeFaultRepositoryId = Guid.Parse("5b1f0c3e-6a52-4d7e-9a0f-1c2b3d4e5f60")
 
     /// The one repository where the hosted server commits a storage meter write and then reports it as failed, so a
-    /// test can prove a lost acknowledgement is retried and the bytes are counted once (#1181).
-    let lostStorageAcknowledgementRepositoryId = Guid.Parse("0e6c2b7a-4f1d-4c39-8a5e-2d7b9f3c1a84")
+    /// test can prove a lost acknowledgement is retried and the bytes are counted once (#1181). Each test run picks its
+    /// own, because operations SQL can outlive a run and already hold storage changes for an earlier run's repository.
+    let lostStorageAcknowledgementRepositoryId = Guid.NewGuid()
 
     /// The one repository where the hosted server finds the first finished Library upload it checks past its window, so
     /// a test can prove an expired save is prepared again and syncs without waiting an hour (#1276).

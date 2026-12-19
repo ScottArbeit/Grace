@@ -68,7 +68,7 @@ module ExpiredReferenceReclaimHelpers =
 
     /// Delivers one stored reminder the way the reminder service does: `Remind`, then `Delete` when the answer is Ok.
     /// Returns the answer and the reminder as stored afterwards, so a `Delete` that storage didn't apply shows.
-    let private deliverOnceAsync (deadline: DateTime) (client: IClusterClient) (reminder: ReminderDto) =
+    let deliverOnceAsync (deadline: DateTime) (client: IClusterClient) (reminder: ReminderDto) =
         task {
             let actor = client.GetGrain<IReminderActor>(reminder.ReminderId)
             let! answer = within deadline (TimeSpan.FromMinutes 2.0) (actor.Remind reminder.CorrelationId)
@@ -535,6 +535,348 @@ type StorageUsageAspireTests() =
                     repositoryId
                     0L
                     "Deleting the last branch that holds the file reads zero, not missing."
+        }
+
+    /// #1401 full deletion replay below two levels, through the ordinary Branch delete. The doomed Branch's Save holds an
+    /// exclusive chain `a/b/c/d` (depth four, a manifest at `d`) and the subtree `a/b/s/t` (a manifest at `t`) that a kept
+    /// Branch's Save also reaches through its own `a` and `a/b`. With the reminder service paused, the test delivers each
+    /// reminder the delete and the reclaims handed off, parents first. Every exclusive level is cleared and its manifest
+    /// released; `s` is retained, `t` never gets a reclaim, and the kept tree and its bytes stay readable. The leaf `d`'s
+    /// reclaim is delivered twice before its reminder is deleted, the way the reminder service redelivers when a delete
+    /// after Ok is lost. Retention is simulated: a zero-day logical-delete period makes each reminder due now.
+    [<Test; NonParallelizable>]
+    member _.``deleting a branch reclaims an exclusive chain four levels deep and keeps a subtree another branch reaches``() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let! repositoryId = RestartDurabilityHelpers.createRepositoryAsync "deep-branch-reclaim"
+            let repositoryGuid = Guid.Parse repositoryId
+            do! WorkItemIntegrationHelpers.setLogicalDeleteDaysAsync Client repositoryId 0.0f
+            let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
+            let mainBranch = branches |> Seq.head
+            let! doomedBranch = BranchServerTestHelpers.createBranchAsync repositoryId mainBranch $"deep-doomed-{Guid.NewGuid():N}"
+            let! keptBranch = BranchServerTestHelpers.createBranchAsync repositoryId mainBranch $"deep-kept-{Guid.NewGuid():N}"
+            let! exclusiveManifest, exclusiveFile = createManifestFileStartingWith repositoryId 41uy
+            let! sharedManifest, sharedFile = createManifestFileStartingWith repositoryId 42uy
+
+            let directory (relativePath: string) children =
+                BranchServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId (RelativePath relativePath) children
+
+            // Doomed: root -> a -> a/b -> { a/b/c -> a/b/c/d [exclusive], a/b/s -> a/b/s/t [shared] }.
+            let d = BranchServerTestHelpers.createDirectoryVersionWithFile repositoryId (RelativePath "a/b/c/d") exclusiveFile
+            let c = directory "a/b/c" [ d ]
+            let t = BranchServerTestHelpers.createDirectoryVersionWithFile repositoryId (RelativePath "a/b/s/t") sharedFile
+            let s = directory "a/b/s" [ t ]
+            let doomedB = directory "a/b" [ c; s ]
+            let doomedA = directory "a" [ doomedB ]
+            let doomedRoot = directory (string Constants.RootDirectoryPath) [ doomedA ]
+            // Kept: root -> a -> a/b -> a/b/s, its own `a` and `a/b`, sharing `s` and `t`.
+            let keptB = directory "a/b" [ s ]
+            let keptA = directory "a" [ keptB ]
+            let keptRoot = directory (string Constants.RootDirectoryPath) [ keptA ]
+
+            do!
+                BranchServerTestHelpers.saveDirectoryVersionsAsync
+                    repositoryId
+                    [
+                        d
+                        c
+                        t
+                        s
+                        doomedB
+                        doomedA
+                        doomedRoot
+                        keptB
+                        keptA
+                        keptRoot
+                    ]
+
+            let save (branch: Branch.BranchDto) (root: Grace.Types.Common.DirectoryVersion) =
+                task {
+                    let enableSave = Parameters.Branch.EnableFeatureParameters()
+                    enableSave.OwnerId <- ownerId
+                    enableSave.OrganizationId <- organizationId
+                    enableSave.RepositoryId <- repositoryId
+                    enableSave.BranchId <- string branch.BranchId
+                    enableSave.Enabled <- true
+                    enableSave.CorrelationId <- generateCorrelationId ()
+                    use! enableResponse = Client.PostAsync("/branch/enableSave", createJsonContent enableSave)
+                    let! enableBody = enableResponse.Content.ReadAsStringAsync()
+                    Assert.That(enableResponse.StatusCode, Is.EqualTo HttpStatusCode.OK, enableBody)
+                    use! response = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch root.DirectoryVersionId root.Sha256Hash
+                    let! body = response.Content.ReadAsStringAsync()
+                    Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, body)
+                }
+
+            do! save doomedBranch doomedRoot
+            do! save keptBranch keptRoot
+
+            let parentChild (parent: Grace.Types.Common.DirectoryVersion) (child: Grace.Types.Common.DirectoryVersion) : ParentChildRelationship =
+                { RepositoryId = repositoryGuid; ParentDirectoryVersionId = parent.DirectoryVersionId; ChildDirectoryVersionId = child.DirectoryVersionId }
+
+            let manifestEdge (holder: Grace.Types.Common.DirectoryVersion) (manifest: FileManifest) =
+                ExactRelationship.DirectoryVersionManifest
+                    {
+                        RepositoryId = repositoryGuid
+                        StoragePoolId = manifest.StoragePoolId
+                        ManifestAddress = manifest.ManifestAddress
+                        DirectoryVersionId = holder.DirectoryVersionId
+                    }
+
+            // The doomed chain, parents first, the order reclaim walks it, with each child's depth.
+            let doomedEdges =
+                [
+                    1, parentChild doomedRoot doomedA
+                    2, parentChild doomedA doomedB
+                    3, parentChild doomedB c
+                    3, parentChild doomedB s
+                    4, parentChild c d
+                ]
+
+            let keptEdges =
+                [
+                    parentChild keptRoot keptA
+                    parentChild keptA keptB
+                    parentChild keptB s
+                    parentChild s t
+                ]
+
+            let exclusiveEdge = manifestEdge d exclusiveManifest
+            let sharedEdge = manifestEdge t sharedManifest
+
+            // Every absence checked later was first seen present.
+            for relationship in
+                (doomedEdges
+                 |> List.map (snd >> ExactRelationship.ParentChild))
+                @ (keptEdges
+                   |> List.map ExactRelationship.ParentChild)
+                  @ [ exclusiveEdge; sharedEdge ] do
+                do! AspireTestHost.waitForExactRelationshipAsync state relationship
+
+            let allDirectories =
+                [
+                    d
+                    c
+                    t
+                    s
+                    doomedB
+                    doomedA
+                    doomedRoot
+                    keptB
+                    keptA
+                    keptRoot
+                ]
+
+            do!
+                ExpiredReferenceReclaimHelpers.requireStoredAsync
+                    state
+                    repositoryGuid
+                    (allDirectories
+                     |> List.map (fun directory -> directory.DirectoryVersionId))
+
+            do! waitForManifestBytesThroughRetries repositoryId (exclusiveManifest.Size + sharedManifest.Size) "Both manifests are counted before the delete."
+
+            let! exclusiveBefore =
+                ManifestCounterFixtures.getCounterAsync state repositoryGuid exclusiveManifest.StoragePoolId exclusiveManifest.ManifestAddress
+
+            let! sharedBefore = ManifestCounterFixtures.getCounterAsync state repositoryGuid sharedManifest.StoragePoolId sharedManifest.ManifestAddress
+            let! doomedReferences = BranchServerTestHelpers.getBranchReferencesAsync repositoryId (string doomedBranch.BranchId)
+
+            let doomedSave =
+                doomedReferences
+                |> Array.filter (fun reference -> reference.DirectoryId = doomedRoot.DirectoryVersionId)
+                |> Array.exactlyOne
+
+            do!
+                AspireTestHost.waitForExactRelationshipAsync
+                    state
+                    (ExactRelationship.ReferenceRoot
+                        { RepositoryId = repositoryGuid; RootDirectoryVersionId = doomedRoot.DirectoryVersionId; ReferenceId = doomedSave.ReferenceId })
+
+            /// Finds the logical-delete reminder the Branch delete gave one Reference: not its automatic expiry.
+            let findDeletionReminderAsync (client: IClusterClient) (referenceId: ReferenceId) =
+                task {
+                    use cosmos = AspireTestHost.createCosmosClient state
+                    let container = cosmos.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
+                    let automatic = Grace.Actors.Reference.automaticPhysicalDeletionReminderId repositoryGuid referenceId
+                    let deadline = DateTime.UtcNow + TimeSpan.FromSeconds 60.0
+                    let mutable found = None
+
+                    while found.IsNone && DateTime.UtcNow < deadline do
+                        let query =
+                            Microsoft
+                                .Azure
+                                .Cosmos
+                                .QueryDefinition(
+                                    "SELECT VALUE c.State.Reminder.ReminderId FROM c WHERE c.PartitionKey2 = @grainType AND c.State.Reminder.ActorName = @actorName AND ENDSWITH(LOWER(c.State.Reminder.ActorId), @referenceId)"
+                                )
+                                .WithParameter("@grainType", Grace.Actors.Constants.StateName.Reminder)
+                                .WithParameter("@actorName", Grace.Actors.Constants.ActorName.Reference)
+                                .WithParameter("@referenceId", $"{referenceId:N}")
+
+                        use iterator = container.GetItemQueryIterator<string>(query)
+                        let ids = ResizeArray<Guid>()
+
+                        while iterator.HasMoreResults do
+                            let! page = iterator.ReadNextAsync()
+                            ids.AddRange(page |> Seq.map Guid.Parse)
+
+                        let candidates =
+                            ids
+                            |> Seq.filter (fun id -> id <> automatic)
+                            |> List.ofSeq
+
+                        Assert.That(candidates.Length, Is.LessThanOrEqualTo 1, $"Reference {referenceId} has one deletion reminder: {candidates}.")
+
+                        match candidates with
+                        | [ id ] ->
+                            let! reminder = ExpiredReferenceReclaimHelpers.tryGetReminderAsync client id
+                            found <- reminder
+                        | _ -> do! Task.Delay 500
+
+                    match found with
+                    | Some reminder -> return reminder
+                    | None -> return failwith $"The Branch delete stored no deletion reminder for Reference {referenceId} within 60 seconds."
+                }
+
+            /// Delivers one reminder through the module's immediate delivery helper, with the two-minute bound the
+            /// expiry caller uses, and requires Ok and the reminder deleted.
+            let deliverRequiredAsync (client: IClusterClient) (reminder: ReminderDto) (label: string) =
+                task {
+                    match! ExpiredReferenceReclaimHelpers.deliverOnceAsync (DateTime.UtcNow + TimeSpan.FromMinutes 2.0) client reminder with
+                    | Ok (), None -> ()
+                    | Ok (), Some _ -> Assert.Fail $"{label} answered Ok, and its reminder is still stored."
+                    | Error error, _ -> Assert.Fail $"{label} answered {error.Error}"
+                }
+
+            let present relationship = HostedGrainProbes.relationshipPresentAsync state relationship
+
+            do!
+                ExpiredReferenceReclaimHelpers.withPausedReminderServiceAsync state (fun client ->
+                    task {
+                        do! deleteBranch repositoryId doomedBranch
+
+                        // Each doomed Reference's deletion, then its root's reclaim. A root another Reference still
+                        // reaches is retained.
+                        for reference in doomedReferences do
+                            let! reminder = findDeletionReminderAsync client reference.ReferenceId
+
+                            match reminder.State with
+                            | ReminderState.ReferencePhysicalDeletion deletion ->
+                                Assert.That(deletion.BranchId, Is.EqualTo doomedBranch.BranchId)
+                                Assert.That(deletion.DirectoryVersionId, Is.EqualTo reference.DirectoryId)
+                            | other -> Assert.Fail $"Reference {reference.ReferenceId}'s deletion reminder holds {other}."
+
+                            do! deliverRequiredAsync client reminder $"Reference {reference.ReferenceId}'s physical deletion"
+
+                            do!
+                                ExpiredReferenceReclaimHelpers.deliverReclaimAsync
+                                    state
+                                    client
+                                    (Grace.Actors.DirectoryVersion.rootReclaimReminderId repositoryGuid reference.ReferenceId reference.DirectoryId)
+                                    repositoryGuid
+                                    reference.DirectoryId
+                                    (reference.DirectoryId = doomedRoot.DirectoryVersionId)
+                                    $"Depth 0: Reference {reference.ReferenceId}'s root."
+
+                        for depth, relationship in doomedEdges do
+                            let reminderId = Grace.Actors.DirectoryVersion.childReclaimReminderId relationship
+                            let retained = relationship.ChildDirectoryVersionId = s.DirectoryVersionId
+
+                            // One safe repeat: `d`'s reclaim is delivered once without deleting its reminder, proved cleared,
+                            // then the same stored reminder is delivered again and deleted.
+                            if relationship.ChildDirectoryVersionId = d.DirectoryVersionId then
+                                let! stored = ExpiredReferenceReclaimHelpers.tryGetReminderAsync client reminderId
+                                Assert.That(stored.IsSome, Is.True, "Depth 4: the reclaim of `d` was handed off.")
+
+                                let! first =
+                                    client
+                                        .GetGrain<IReminderActor>(reminderId)
+                                        .Remind stored.Value.CorrelationId
+
+                                match first with
+                                | Ok () -> ()
+                                | Error error -> Assert.Fail $"Depth 4: the first delivery of `d`'s reclaim answered {error.Error}"
+
+                                // The first delivery really reclaimed `d`, so the repeat below lands on a cleared leaf
+                                // through the same stored reminder.
+                                let! afterFirst = HostedGrainProbes.readDirectoryVersionRecordAsync true state repositoryGuid d.DirectoryVersionId
+                                Assert.That(HostedGrainProbes.isCleared afterFirst, Is.True, $"Depth 4: the first delivery cleared `d`: {afterFirst}.")
+                                let! exclusiveAfterFirst = present exclusiveEdge
+                                Assert.That(exclusiveAfterFirst, Is.False, "Depth 4: the first delivery released the exclusive manifest edge.")
+                                let! stillStored = ExpiredReferenceReclaimHelpers.tryGetReminderAsync client reminderId
+
+                                let identity (reminder: ReminderDto option) =
+                                    reminder
+                                    |> Option.map (fun r -> r.ReminderId, r.ReminderTime)
+
+                                Assert.That(identity stillStored, Is.EqualTo(identity stored), "Depth 4: the repeat delivers the same stored reminder.")
+
+                            do!
+                                ExpiredReferenceReclaimHelpers.deliverReclaimAsync
+                                    state
+                                    client
+                                    reminderId
+                                    repositoryGuid
+                                    relationship.ChildDirectoryVersionId
+                                    (not retained)
+                                    $"Depth {depth}: {relationship.ChildDirectoryVersionId}."
+
+                        // `s` is retained, so it hands `t` no reclaim.
+                        let! tReclaim =
+                            ExpiredReferenceReclaimHelpers.tryGetReminderAsync client (Grace.Actors.DirectoryVersion.childReclaimReminderId (parentChild s t))
+
+                        Assert.That(tReclaim.IsNone, Is.True, "A retained `s` hands its child no reclaim.")
+
+                        for _, relationship in doomedEdges do
+                            let! isPresent = present (ExactRelationship.ParentChild relationship)
+                            Assert.That(isPresent, Is.False, $"The reclaimed parent's edge {relationship} is gone.")
+
+                        for relationship in keptEdges do
+                            let! isPresent = present (ExactRelationship.ParentChild relationship)
+                            Assert.That(isPresent, Is.True, $"The kept tree's edge {relationship} remains.")
+
+                        let! exclusivePresent = present exclusiveEdge
+                        Assert.That(exclusivePresent, Is.False, "Reclaim at depth four releases the exclusive manifest.")
+                        let! sharedPresent = present sharedEdge
+                        Assert.That(sharedPresent, Is.True, "The retained subtree's manifest keeps its holder.")
+
+                        for directory in [ t; s; keptB; keptA; keptRoot ] do
+                            let! record = HostedGrainProbes.readDirectoryVersionRecordAsync true state repositoryGuid directory.DirectoryVersionId
+                            Assert.That(HostedGrainProbes.isCleared record, Is.False, $"Kept '{directory.RelativePath}' keeps its stored events.")
+
+                        return ()
+                    })
+
+            for directory in [ doomedRoot; doomedA; doomedB; c; d ] do
+                use! response = MissingDirectoryVersionRecoveryHelpers.getDirectoryVersionResponseAsync repositoryGuid directory.DirectoryVersionId
+                do! MissingDirectoryVersionRecoveryHelpers.assertTypedMissing [| directory.DirectoryVersionId |] response
+
+            for directory in [ keptRoot; keptA; keptB; s; t ] do
+                use! response = MissingDirectoryVersionRecoveryHelpers.getDirectoryVersionResponseAsync repositoryGuid directory.DirectoryVersionId
+                let! body = response.Content.ReadAsStringAsync()
+                Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, $"Kept '{directory.RelativePath}' reads: {body}")
+
+            let! exclusiveAfter = ManifestCounterFixtures.getCounterAsync state repositoryGuid exclusiveManifest.StoragePoolId exclusiveManifest.ManifestAddress
+
+            let! sharedAfter = ManifestCounterFixtures.getCounterAsync state repositoryGuid sharedManifest.StoragePoolId sharedManifest.ManifestAddress
+            Assert.That(exclusiveAfter.Count, Is.EqualTo 0L, "The exclusive manifest has no holder left.")
+            Assert.That(sharedAfter.Count, Is.EqualTo sharedBefore.Count, "The shared manifest keeps its holder count.")
+
+            do!
+                waitForManifestBytesThroughRetries
+                    repositoryId
+                    sharedManifest.Size
+                    "The reading falls by the exclusive manifest's bytes and keeps the shared one."
+
+            let receipt =
+                $"Grace.Server.Tests progress: #1401 receipt deep branch reclaim: depths 0-4 cleared, shared subtree retained, d redelivered safely; "
+                + $"counts exclusive {exclusiveBefore.Count}->{exclusiveAfter.Count}, shared {sharedBefore.Count}->{sharedAfter.Count}; "
+                + $"bytes {exclusiveManifest.Size + sharedManifest.Size}->{sharedManifest.Size}"
+
+            TestContext.Progress.WriteLine receipt
+            TestContext.Progress.Flush()
+            Console.Error.WriteLine receipt
+            Console.Error.Flush()
         }
 
     /// #1181: storage commits the storage meter's write that applies the second save, and the write's acknowledgement is
