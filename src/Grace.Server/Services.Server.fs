@@ -180,3 +180,34 @@ module Services =
             let! anchoredCatalog = actor.GetAnchoredCatalog correlationId
             return Grace.Shared.Validation.Library.tryFindOwnedPath anchoredCatalog.Catalog relativePaths, anchoredCatalog.Anchor
         }
+
+    /// Pauses one GRACE_TESTING request at a named point until a hosted test releases it, so the test can change state
+    /// mid-request. Only a request carrying `headerName` with the port the test host injected is paused; every other
+    /// request, and every request outside GRACE_TESTING, passes through at no cost beyond reading two values.
+    let enterRequestTestGate (context: HttpContext) (headerName: string) (readyMessage: string) =
+        task {
+            match Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTestDescriptionClearPreAppendPort),
+                  context.Request.Headers.TryGetValue(headerName)
+                with
+            | configuredPort, (true, requestedPort) when
+                String.Equals(Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting), "1", StringComparison.Ordinal)
+                && not (String.IsNullOrWhiteSpace configuredPort)
+                && String.Equals(configuredPort, string requestedPort, StringComparison.Ordinal)
+                ->
+                match Int32.TryParse configuredPort with
+                | true, port when port > 0 && port <= 65535 ->
+                    use client = new Sockets.TcpClient(Sockets.AddressFamily.InterNetwork)
+                    use timeout = new Threading.CancellationTokenSource(TimeSpan.FromSeconds(20.0))
+                    do! client.ConnectAsync("127.0.0.1", port, timeout.Token)
+                    use stream = client.GetStream()
+                    use reader = new IO.StreamReader(stream, Encoding.UTF8, false, 1024, true)
+                    use writer = new IO.StreamWriter(stream, Encoding.UTF8, 1024, true)
+                    do! writer.WriteLineAsync(readyMessage.AsMemory(), timeout.Token)
+                    do! writer.FlushAsync(timeout.Token)
+                    let! release = reader.ReadLineAsync(timeout.Token)
+
+                    if release <> "release" then
+                        invalidOp "The request test gate received an invalid release."
+                | _ -> ()
+            | _ -> ()
+        }

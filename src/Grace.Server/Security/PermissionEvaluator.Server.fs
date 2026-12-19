@@ -230,3 +230,38 @@ type GracePermissionEvaluator
         /// reads.
         member this.CheckWithCallerVisibilityAsync(principalSet, effectiveClaims, operation, resource, callerPrincipals) =
             this.Evaluate(principalSet, effectiveClaims, operation, resource, callerPrincipals)
+
+/// The whole-root ZIP rule from #1200, shared by `/directory/getZipFile` and the Grace Cache routes: RepositoryRead,
+/// directly or through a group, and no `NoAccess` path rule in the Repository that applies to the caller's claims. Every
+/// rule in the Repository counts, so the check needs no walk of the root's tree and can only refuse more.
+module WholeRootRead =
+
+    /// Checks the rule. A caller without RepositoryRead gets that check's answer and visibility, so hidden Repositories
+    /// stay hidden. Only a caller who can read the Repository costs one more read, of its in-memory path rules. A read
+    /// that fails is `CouldNotEvaluate`, never an allow. The denial names no path, since the caller may not see it.
+    let check (evaluator: IGracePermissionEvaluator) (principals: Principal list) (claims: Set<string>) (repository: Resource) =
+        task {
+            match! evaluator.CheckForRouteAsync(principals, claims, Operation.RepositoryRead, repository) with
+            | Decided (Allowed _), visibility ->
+                match repository with
+                | Resource.Repository (_, _, repositoryId) ->
+                    try
+                        let! rules = PermissionEvaluatorDefaults.getPathPermissionsForRepository (repositoryId, generateCorrelationId ())
+
+                        let denied =
+                            rules
+                            |> List.exists (fun rule ->
+                                rule.Permissions
+                                |> Seq.exists (fun permission ->
+                                    permission.DirectoryPermission = DirectoryPermission.NoAccess
+                                    && claims.Contains permission.Claim))
+
+                        if denied then
+                            return Decided(Denied "A whole-root ZIP requires access to every path in the Repository."), visibility
+                        else
+                            return Decided(Allowed "Allowed by role assignments and path permissions for a whole-root ZIP."), visibility
+                    with
+                    | ex -> return CouldNotEvaluate ex, visibility
+                | _ -> return CouldNotEvaluate(ArgumentException("A whole-root ZIP check needs a Repository resource.")), visibility
+            | answer -> return answer
+        }

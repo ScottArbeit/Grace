@@ -383,6 +383,48 @@ module AccessStorageTestData =
             false
             1L
 
+/// Shares path rule changes and caller permission checks across hosted fixtures.
+module PathPermissionTestHelpers =
+    /// Defines upsert path permission behavior for the surrounding tests used by the server integration access scenario.
+    let upsertPathPermissionAsync (client: HttpClient) ownerId organizationId repositoryId path claimPermissions =
+        task {
+            let parameters = Parameters.Access.UpsertPathPermissionParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organizationId
+            parameters.RepositoryId <- repositoryId
+            parameters.Path <- path
+            parameters.CorrelationId <- generateCorrelationId ()
+
+            for (claim, permission) in claimPermissions do
+                let claimPermission = Parameters.Access.ClaimPermissionParameters()
+                claimPermission.Claim <- claim
+                claimPermission.DirectoryPermission <- permission
+                parameters.ClaimPermissions.Add(claimPermission)
+
+            let! response = client.PostAsync("/authorize/upsert-path-permission", createJsonContent parameters)
+            response.EnsureSuccessStatusCode() |> ignore
+        }
+
+    /// Defines check permission behavior for the surrounding tests used by the server integration access scenario.
+    let checkPermissionAsync (client: HttpClient) ownerId organizationId repositoryId resourceKind operation path =
+        task {
+            let parameters = Parameters.Access.CheckPermissionParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organizationId
+            parameters.RepositoryId <- repositoryId
+            parameters.ResourceKind <- resourceKind
+            parameters.Operation <- operation
+            parameters.Path <- path
+            parameters.CorrelationId <- generateCorrelationId ()
+
+            let! response = client.PostAsync("/authorize/check-permission", createJsonContent parameters)
+            response.EnsureSuccessStatusCode() |> ignore
+            let! returnValue = deserializeContent<GraceReturnValue<PermissionCheckResult>> response
+            return returnValue.ReturnValue
+        }
+
+open PathPermissionTestHelpers
+
 /// Covers access control scenarios.
 [<Parallelizable(ParallelScope.All)>]
 type AccessControl() =
@@ -436,44 +478,6 @@ type AccessControl() =
 
             let! response = client.PostAsync("/authorize/grant-role", createJsonContent parameters)
             response.EnsureSuccessStatusCode() |> ignore
-        }
-
-    /// Defines upsert path permission behavior for the surrounding tests used by the server integration access scenario.
-    let upsertPathPermissionAsync (client: HttpClient) ownerId organizationId repositoryId path claimPermissions =
-        task {
-            let parameters = Parameters.Access.UpsertPathPermissionParameters()
-            parameters.OwnerId <- ownerId
-            parameters.OrganizationId <- organizationId
-            parameters.RepositoryId <- repositoryId
-            parameters.Path <- path
-            parameters.CorrelationId <- generateCorrelationId ()
-
-            for (claim, permission) in claimPermissions do
-                let claimPermission = Parameters.Access.ClaimPermissionParameters()
-                claimPermission.Claim <- claim
-                claimPermission.DirectoryPermission <- permission
-                parameters.ClaimPermissions.Add(claimPermission)
-
-            let! response = client.PostAsync("/authorize/upsert-path-permission", createJsonContent parameters)
-            response.EnsureSuccessStatusCode() |> ignore
-        }
-
-    /// Defines check permission behavior for the surrounding tests used by the server integration access scenario.
-    let checkPermissionAsync (client: HttpClient) ownerId organizationId repositoryId resourceKind operation path =
-        task {
-            let parameters = Parameters.Access.CheckPermissionParameters()
-            parameters.OwnerId <- ownerId
-            parameters.OrganizationId <- organizationId
-            parameters.RepositoryId <- repositoryId
-            parameters.ResourceKind <- resourceKind
-            parameters.Operation <- operation
-            parameters.Path <- path
-            parameters.CorrelationId <- generateCorrelationId ()
-
-            let! response = client.PostAsync("/authorize/check-permission", createJsonContent parameters)
-            response.EnsureSuccessStatusCode() |> ignore
-            let! returnValue = deserializeContent<GraceReturnValue<PermissionCheckResult>> response
-            return returnValue.ReturnValue
         }
 
     /// Revokes role during authorization-sensitive tests.

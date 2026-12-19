@@ -151,8 +151,14 @@ module AuthorizationMiddleware =
 
         ServerErrors.SERVICE_UNAVAILABLE(GraceError.Create PermissionEvaluation.UnavailableMessage (getCorrelationId context))
 
-    /// Handles the Grace Server requires permission request.
-    let requiresPermission (operation: Operation) (resourceFromContext: HttpContext -> Task<Resource>) : HttpHandler =
+    /// Answers a route from `evaluate`'s decision as a permission guard does: 401 without a user, next on allow, the
+    /// denial answer on deny, and 503 when the check could not run. `operation` names the check in logs.
+    let private requiresEvaluation
+        (operation: Operation)
+        (resourceFromContext: HttpContext -> Task<Resource>)
+        (evaluate: IGracePermissionEvaluator -> Principal list -> Set<string> -> Resource -> Task<PermissionEvaluation * EntityVisibility>)
+        : HttpHandler
+        =
         fun next context ->
             task {
                 match PrincipalMapper.tryGetUserId context.User with
@@ -169,7 +175,7 @@ module AuthorizationMiddleware =
                     let claims = PrincipalMapper.getEffectiveClaims context.User
                     let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
                     let! resource = resourceFromContext context
-                    let! decision, visibility = evaluator.CheckForRouteAsync(principals, claims, operation, resource)
+                    let! decision, visibility = evaluate evaluator principals claims resource
 
                     match decision with
                     | Decided (Allowed _) -> return! next context
@@ -178,6 +184,15 @@ module AuthorizationMiddleware =
                         return! answerDenial visibility reason next context
                     | CouldNotEvaluate ex -> return! permissionUnavailable context operation resource ex next context
             }
+
+    /// Handles the Grace Server requires permission request.
+    let requiresPermission (operation: Operation) (resourceFromContext: HttpContext -> Task<Resource>) : HttpHandler =
+        requiresEvaluation operation resourceFromContext (fun evaluator principals claims resource ->
+            evaluator.CheckForRouteAsync(principals, claims, operation, resource))
+
+    /// Requires the whole-root ZIP rule (`WholeRootRead`) on the Repository the request names.
+    let requiresWholeRootRead (resourceFromContext: HttpContext -> Task<Resource>) : HttpHandler =
+        requiresEvaluation Operation.RepositoryRead resourceFromContext WholeRootRead.check
 
     /// Checks `operation` on the resource the request names, once `confirmRecordedScope` shows the request's IDs name
     /// that resource where Grace recorded it. A request whose IDs don't is refused exactly as a role check refuses a
