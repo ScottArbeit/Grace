@@ -411,7 +411,11 @@ module Services =
                      (Environment.GetEnvironmentVariable RepositoryIdVariable
                       |> Option.ofObj
                       |> Option.defaultValue String.Empty)
-                         .Split(';', StringSplitOptions.RemoveEmptyEntries ||| StringSplitOptions.TrimEntries)
+                         .Split(
+                             ';',
+                             StringSplitOptions.RemoveEmptyEntries
+                             ||| StringSplitOptions.TrimEntries
+                         )
                      |> Array.choose (fun entry ->
                          let parts = entry.Split('@')
 
