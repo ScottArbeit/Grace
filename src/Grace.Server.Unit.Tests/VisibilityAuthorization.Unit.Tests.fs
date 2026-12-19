@@ -176,7 +176,8 @@ type VisibilityAuthorizationUnitTests() =
 
 /// The Branch-scope audience rule (#1247) and the directory-version hash lookup's observable-root scan (#1246): a
 /// Branch-scope role reveals a contributor-owned private Branch only after its AccessControl actor confirms it, each
-/// request checks RepositoryAdmin and runs the candidate query at most once, and each distinct root is loaded once.
+/// request checks RepositoryAdmin and runs the candidate query at most once, and the DirectoryVersion walk finds a path
+/// only through rows its authoritative check confirms.
 [<NonParallelizable>]
 type DirectoryVersionObservableRootScanTests() =
 
@@ -325,97 +326,97 @@ type DirectoryVersionObservableRootScanTests() =
         elif branchDto.UserId = otherUserId then []
         else idsOf [ references[0]; references[2] ]
 
-    /// A real Reference with both root hashes, as a Rebase target or BasedOn.
-    let realReference (referenceId: ReferenceId) createdAt =
-        { ReferenceDto.Default with
-            ReferenceId = referenceId
-            OwnerId = ownerId
-            OrganizationId = organizationId
-            RepositoryId = repositoryId
-            ReferenceType = ReferenceType.Promotion
-            Sha256Hash = Sha256Hash $"sha256-{referenceId:N}"
-            Blake3Hash = Blake3Hash $"blake3-{referenceId:N}"
-            CreatedAt = Instant.FromUnixTimeSeconds createdAt
-            UpdatedAt = Some(Instant.FromUnixTimeSeconds createdAt)
-        }
+    /// Fake storage for the DirectoryVersion walk: `parentsOf` maps a child to its parents, `rows` are the stored
+    /// References, `confirm` stands in for the authoritative path check, and `failAt` names one read that raises.
+    /// References come back two per page, filtered as the Cosmos DB query filters them, and every read is logged.
+    let walkReads (parentsOf: Map<DirectoryVersionId, DirectoryVersionId list>) (rows: ReferenceDto list) confirm admin (candidates: Set<BranchId>) failAt =
+        let log = List<string>()
+        let unavailable name = TimeoutException($"{name} store detail")
 
-    /// A Rebase Reference on the Branch, created at the given second, optionally linked BasedOn a target.
-    let rebase (branchDto: BranchDto) (referenceId: ReferenceId) createdAt deleted (target: ReferenceId option) =
-        { realReference referenceId createdAt with
-            BranchId = branchDto.BranchId
-            ReferenceType = ReferenceType.Rebase
-            Links =
-                target
-                |> Option.map ReferenceLinkType.BasedOn
-                |> Option.toArray
-            DeletedAt = if deleted then Some(Instant.FromUnixTimeSeconds(createdAt + 1L)) else None
-        }
+        let failIf name = if failAt = Some name then raise (unavailable name)
 
-    /// Folds a Branch the way the scan does, from a Created event BasedOn `basedOn` (ReferenceDto.Default with an empty
-    /// BasedOn id, as Repository initialization records its initial Branch) with the given permissions, AutoRebase as
-    /// given, then the later events `laterEvents` makes for the Branch id.
-    let foldedBranchFrom (basedOn: ReferenceDto) permissions autoRebase (laterEvents: BranchId -> BranchEventType list) =
-        let branchId = Guid.NewGuid()
-        let metadata = EventMetadata.New "rebase-target-scan" Grace.Shared.Constants.GraceSystemUser
-        metadata.Properties[ "basedOnReferenceDto" ] <- Grace.Shared.Utilities.serialize basedOn
+        let passes filter (row: ReferenceDto) =
+            match filter with
+            | Grace.Actors.Services.AllReferences -> true
+            | Grace.Actors.Services.ObservableWithoutBranchAuthority caller ->
+                not (
+                    row.Ownership = ResourceOwnership.ContributorOwned
+                    && row.Visibility = ResourceVisibility.Private
+                    && row.CreatorUserId <> caller
+                )
+            | Grace.Actors.Services.OnBranches branchIds -> branchIds |> Array.contains row.BranchId
 
-        let created =
-            BranchEventType.Created(
-                branchId,
-                BranchName $"rebase-target-{branchId:N}",
-                Grace.Shared.Constants.DefaultParentBranchId,
-                basedOn.ReferenceId,
-                ownerId,
-                organizationId,
-                repositoryId,
-                permissions,
-                ResourceVisibility.Public,
-                ResourceOwnership.RepositoryOwned,
-                String.Empty
-            )
+        let filterName filter =
+            match filter with
+            | Grace.Actors.Services.AllReferences -> "all"
+            | Grace.Actors.Services.ObservableWithoutBranchAuthority _ -> "grant-free"
+            | Grace.Actors.Services.OnBranches branchIds -> $"branches:{branchIds.Length}"
 
-        let later eventType : BranchEvent = { Event = eventType; Metadata = EventMetadata.New "rebase-target-scan" Grace.Shared.Constants.GraceSystemUser }
+        // Production reads RepositoryAdmin and the candidates once per request; the fakes do the same.
+        let adminRead =
+            lazy
+                (log.Add "admin"
+                 failIf "admin"
+                 Task.FromResult admin)
 
-        let events: BranchEvent list =
-            [
-                { Event = created; Metadata = metadata }
-            ]
-            @ (BranchEventType.EnabledAutoRebase autoRebase
-               :: laterEvents branchId
-               |> List.map later)
+        let candidatesRead =
+            lazy
+                (log.Add "candidates"
+                 failIf "candidates"
+                 Task.FromResult candidates)
 
-        events, Grace.Actors.Services.foldListedBranchEvents branchId events
+        let reads: DirectoryVersion.ReachabilityReads =
+            {
+                CallerUserId = Some callerUserId
+                ReadParents =
+                    fun children ->
+                        log.Add "parents"
+                        failIf "parents"
 
-    /// Folds a Branch the way the scan does, from a Created event BasedOn a real Reference, with AutoRebase as given.
-    let foldedBranch autoRebase = foldedBranchFrom (realReference (Guid.NewGuid()) 1L) [ ReferenceType.Save ] autoRebase (fun _ -> [])
+                        children
+                        |> Array.collect (fun child ->
+                            parentsOf
+                            |> Map.tryFind child
+                            |> Option.defaultValue []
+                            |> List.toArray)
+                        |> Task.FromResult
+                ScanReferences =
+                    fun batch filter visit ->
+                        task {
+                            log.Add $"references:{filterName filter}"
 
-    /// Runs the scan's check with counting readers: the target read answers from `targets` (Default when absent, as
-    /// Reference.Get answers for a Reference with no state) and the stock Branch read raises as BranchActor.Get does.
-    let runRebaseTargetCheck (targets: IDictionary<ReferenceId, ReferenceDto>) (branchDto: BranchDto) (branchReferences: ReferenceDto seq) =
-        task {
-            let targetReads = List<ReferenceId>()
-            let branchReads = List<BranchId>()
+                            let pages =
+                                rows
+                                |> List.filter (fun row ->
+                                    batch |> Array.contains row.DirectoryId
+                                    && passes filter row)
+                                |> List.chunkBySize 2
 
-            let readReference referenceId =
-                targetReads.Add(referenceId)
+                            let mutable stopped = false
+                            let mutable remaining = pages
 
-                match targets.TryGetValue referenceId with
-                | true, referenceDto -> Task.FromResult referenceDto
-                | false, _ -> Task.FromResult ReferenceDto.Default
+                            while not stopped && not remaining.IsEmpty do
+                                failIf "reference page"
+                                let! visited = visit (List.toArray remaining.Head)
+                                stopped <- visited
+                                remaining <- remaining.Tail
 
-            let readBranchProjection (branchId: BranchId) : Task<unit> =
-                branchReads.Add(branchId)
-                raise (InvalidOperationException $"Branch '{branchId}' cannot be returned with incomplete or mismatched References.")
+                            return stopped
+                        }
+                HasRepositoryAdministration = fun () -> adminRead.Force()
+                BranchScopeCandidates = fun () -> candidatesRead.Force()
+                ConfirmPath =
+                    fun row ->
+                        log.Add $"confirm:{row.ReferenceId}"
+                        failIf "confirm"
+                        Task.FromResult(confirm row)
+            }
 
-            let mutable failure: InvalidOperationException option = None
+        reads, log
 
-            try
-                do! DirectoryVersion.requireStockProjectionWhenBaseMissing readReference readBranchProjection branchDto branchReferences
-            with
-            | :? InvalidOperationException as ex -> failure <- Some ex
-
-            return targetReads.ToArray(), branchReads.ToArray(), failure
-        }
+    /// A live Reference rooted at `root` on the Branch, with the Branch's visibility facts.
+    let rootedReference (branchDto: BranchDto) index root =
+        reference branchDto index branchDto.Visibility branchDto.Ownership (Some branchDto.UserId) false root
 
     /// A failed read is recorded and answered through the server's logging and configuration, which need the local
     /// environment and a logger.
@@ -624,61 +625,6 @@ type DirectoryVersionObservableRootScanTests() =
                     )
         }
 
-    /// Verifies the measured gap for root loads: 101 live references over 30 distinct roots load 30 roots, once each,
-    /// in first-seen order, and reach every root and the child they share, each exactly once.
-    [<Test>]
-    member _.``reachable directory versions load each distinct root once``() =
-        task {
-            let branchDto = branch 1 ResourceVisibility.Public ResourceOwnership.RepositoryOwned String.Empty
-            let roots = [| for _ in 1..30 -> Guid.NewGuid() |]
-            // A subdirectory every root shares, as unchanged subdirectories are shared between versions. It is not a root.
-            let sharedChild = Guid.NewGuid()
-
-            let references =
-                [|
-                    for index in 0..100 do
-                        { reference branchDto 0 ResourceVisibility.Public ResourceOwnership.RepositoryOwned None false roots[index % roots.Length] with
-                            ReferenceId = Guid.NewGuid()
-                        }
-                |]
-
-            let directoryVersionsUnder (rootDirectoryId: DirectoryVersionId) =
-                [|
-                    { DirectoryVersionDto.Default with DirectoryVersion = Grace.Types.Common.DirectoryVersion(DirectoryVersionId = rootDirectoryId) }
-                    { DirectoryVersionDto.Default with DirectoryVersion = Grace.Types.Common.DirectoryVersion(DirectoryVersionId = sharedChild) }
-                |]
-
-            let loads = List<DirectoryVersionId>()
-
-            let load rootDirectoryId =
-                loads.Add rootDirectoryId
-                Task.FromResult(directoryVersionsUnder rootDirectoryId :> seq<DirectoryVersionDto>)
-
-            let! reachable = DirectoryVersion.collectReachableDirectoryVersions load references
-
-            let reachableIds =
-                reachable
-                |> Seq.map (fun directoryVersion -> directoryVersion.DirectoryVersionId)
-                |> Seq.toList
-
-            Assert.That(references.Length, Is.EqualTo 101)
-
-            Assert.That(
-                references
-                |> Seq.map (fun referenceDto -> referenceDto.ReferenceId)
-                |> Seq.distinct
-                |> Seq.length,
-                Is.EqualTo 101
-            )
-
-            Assert.That(roots, Does.Not.Contain sharedChild)
-            Assert.That(loads.Count, Is.EqualTo 30)
-            Assert.That(loads, Is.EqualTo(roots), "Each distinct root loads once, in first-seen order.")
-            Assert.That(reachableIds.Length, Is.EqualTo 31, "Every root and the shared child, each exactly once.")
-            Assert.That(reachableIds, Is.Unique)
-            Assert.That(Set.ofList reachableIds, Is.EqualTo(Set.ofArray (Array.append roots [| sharedChild |])))
-        }
-
     /// Verifies the SHA and BLAKE3 scans can fold a Branch's persisted events instead of asking BranchActor.Get, which
     /// may first rebuild the latest-Reference projection: for every branch shape and evaluator answer, the folded Branch
     /// keeps exactly the references the rebuilt Branch keeps.
@@ -727,7 +673,7 @@ type DirectoryVersionObservableRootScanTests() =
                         branchEvent (BranchEventType.NameSet(BranchName $"renamed-{fixture.BranchId:N}"))
                     ]
 
-                let persisted = Grace.Actors.Services.foldListedBranchEvents fixture.BranchId persistedEvents
+                let persisted = Grace.Actors.Services.foldPersistedBranchEvents persistedEvents
                 let queried = Dictionary<ReferenceType, ReferenceDto>()
                 queried[ReferenceType.Save] <- save
 
@@ -751,219 +697,266 @@ type DirectoryVersionObservableRootScanTests() =
                     Assert.That(idsOf actual, Is.EqualTo(idsOf fromFixture), $"{scenario}; branch {fixture.BranchId}")
         }
 
-    /// Verifies a listed Branch with no persisted events fails the scan, as BranchActor.Get fails on a Branch with no state,
-    /// instead of being skipped or decided as a default Branch.
+
+
+    /// Verifies the walk climbs every level of a diamond, visits each DirectoryVersion once, and reads the private path's
+    /// Branch-scope candidates only after the grant-free pass up the whole ancestry found no path.
     [<Test>]
-    member _.``listed branch with no persisted events fails the scan``() =
-        let branchId = Guid.NewGuid()
-
-        let failure =
-            Assert.Throws<InvalidOperationException> (fun () ->
-                Grace.Actors.Services.foldListedBranchEvents branchId Seq.empty
-                |> ignore)
-
-        Assert.That(failure.Message, Does.Contain($"{branchId}"))
-
-    /// Verifies the scan rejects exactly when the stock BranchActor.Get rebuild rejects for the base it selects: the
-    /// rebuild runs with the real projection rules and the real latest-by-type selection over the same References and
-    /// target reads, for each shape a Rebase target can have and for a Branch with no real durable base. Only the selected
-    /// target is read, and the stock Branch read happens only when the base the rebuild would take is missing.
-    [<Test>]
-    member _.``scan rejects a missing Branch base exactly as the stock Branch rebuild does``() =
+    member _.``walk climbs a diamond once per DirectoryVersion and finds a granted path at the top``() =
         task {
-            let newestTarget = Guid.Parse("00000000-0000-0000-0000-0000000000b2")
-            let olderTarget = Guid.Parse("00000000-0000-0000-0000-0000000000b1")
-            let deletedRebaseTarget = Guid.Parse("00000000-0000-0000-0000-0000000000b3")
-            let tiedLowerTarget = Guid.Parse("00000000-0000-0000-0000-0000000000b4")
-            let tiedLowerRebaseId = Guid.Parse("00000000-0000-0000-0000-0000000000a1")
-            let tiedHigherRebaseId = Guid.Parse("00000000-0000-0000-0000-0000000000a2")
+            let leaf, left, right, root = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
 
-            let real id = realReference id 5L
-            let logicallyDeleted id = { real id with DeletedAt = Some(Instant.FromUnixTimeSeconds 6L) }
+            let parentsOf =
+                Map.ofList [ leaf, [ left; right ]
+                             left, [ root ]
+                             right, [ root ] ]
 
-            let olderAndNewest b =
-                [
-                    rebase b (Guid.NewGuid()) 20L false (Some olderTarget)
-                    rebase b (Guid.NewGuid()) 30L false (Some newestTarget)
-                ]
+            let hidden = branch 2 ResourceVisibility.Private ResourceOwnership.ContributorOwned otherUserId
+            let path = rootedReference hidden 1 root
 
-            let tied b =
-                [
-                    rebase b tiedLowerRebaseId 30L false (Some tiedLowerTarget)
-                    rebase b tiedHigherRebaseId 30L false (Some newestTarget)
-                ]
+            let reads, log = walkReads parentsOf [ path ] (fun _ -> true) false (Set.singleton hidden.BranchId) None
+            let reachability = DirectoryVersion.DirectoryVersionReachability(reads)
+            let! observable = reachability.CanObserveAsync leaf
 
-            // name, AutoRebase, the Branch's Rebase References, the targets that exist, the target the check must read.
-            let scenarios: (string * bool * (BranchDto -> ReferenceDto list) * (ReferenceId * ReferenceDto) list * ReferenceId option) list =
-                [
-                    "newest target real", true, olderAndNewest, [ newestTarget, real newestTarget ], Some newestTarget
-                    "newest target logically deleted",
-                    true,
-                    olderAndNewest,
+            Assert.That(observable, Is.True)
+            Assert.That(reachability.Visited, Is.EqualTo 4, "leaf, two parents and the shared root, each once")
+
+            Assert.That(
+                List.ofSeq log,
+                Is.EqualTo(
                     [
-                        newestTarget, logicallyDeleted newestTarget
-                    ],
-                    Some newestTarget
-                    "newest target physically missing", true, olderAndNewest, [ olderTarget, real olderTarget ], Some newestTarget
-                    "newest Rebase deleted, its target missing",
-                    true,
-                    (fun b ->
-                        [
-                            rebase b (Guid.NewGuid()) 30L false (Some newestTarget)
-                            rebase b (Guid.NewGuid()) 40L true (Some deletedRebaseTarget)
-                        ]),
-                    [ newestTarget, real newestTarget ],
-                    Some newestTarget
-                    "tie on creation time, higher ReferenceId missing",
-                    true,
-                    tied,
-                    [
-                        tiedLowerTarget, real tiedLowerTarget
-                    ],
-                    Some newestTarget
-                    "tie on creation time, lower ReferenceId missing", true, tied, [ newestTarget, real newestTarget ], Some newestTarget
-                    "newest Rebase has no BasedOn link",
-                    true,
-                    (fun b ->
-                        [
-                            rebase b (Guid.NewGuid()) 20L false (Some olderTarget)
-                            rebase b (Guid.NewGuid()) 30L false None
-                        ]),
-                    [],
-                    None
-                    "AutoRebase disabled, target missing", false, olderAndNewest, [], None
-                    "no Rebase References", true, (fun _ -> []), [], None
-                ]
-
-            // Repository initialization creates its initial Branch with an empty BasedOn, Promotion, Tag, and External
-            // permissions, and no Rebase Reference, then promotes it.
-            let initialBranch autoRebase laterEvents =
-                foldedBranchFrom
-                    ReferenceDto.Default
-                    [
-                        ReferenceType.Promotion
-                        ReferenceType.Tag
-                        ReferenceType.External
+                        "references:grant-free"
+                        "parents"
+                        "references:grant-free"
+                        "parents"
+                        "references:grant-free"
+                        "parents"
+                        "admin"
+                        "candidates"
+                        "references:branches:1"
+                        $"confirm:{path.ReferenceId}"
                     ]
-                    autoRebase
-                    laterEvents
+                )
+            )
 
-            let firstPromotion branchId =
-                let promotion = { realReference (Guid.NewGuid()) 2L with BranchId = branchId }
-
-                [
-                    BranchEventType.Promoted(promotion, Guid.NewGuid(), promotion.Sha256Hash, promotion.Blake3Hash, ReferenceText "initial promotion")
-                ]
-
-            let noLink b =
-                [
-                    rebase b (Guid.NewGuid()) 20L false (Some olderTarget)
-                    rebase b (Guid.NewGuid()) 30L false None
-                ]
-
-            // name, the folded Branch and its events, its Rebase References, the targets that exist, the target the
-            // check must read. These Branches have no real durable base until a Promotion gives them one.
-            let baseScenarios: (string * (BranchEvent list * BranchDto) * (BranchDto -> ReferenceDto list) * (ReferenceId * ReferenceDto) list * ReferenceId option) list =
-                [
-                    "initial Branch before its first Promotion", initialBranch true (fun _ -> []), (fun _ -> []), [], None
-                    "initial Branch after its first Promotion", initialBranch true firstPromotion, (fun _ -> []), [], None
-                    "AutoRebase disabled, durable base missing", initialBranch false (fun _ -> []), olderAndNewest, [], None
-                    "newest Rebase has no BasedOn link, durable base missing", initialBranch true (fun _ -> []), noLink, [], None
-                ]
-
-            let mutable rejections = 0
-
-            let allScenarios =
-                (scenarios
-                 |> List.map (fun (name, autoRebase, rebasesFor, existing, expectedTargetRead) ->
-                     name, foldedBranch autoRebase, rebasesFor, existing, expectedTargetRead))
-                @ baseScenarios
-
-            for (name, (events, folded), rebasesFor, existing, expectedTargetRead) in allScenarios do
-
-                // The References getReferences returns: oldest first, live and logically deleted alike.
-                let branchReferences =
-                    rebasesFor folded
-                    |> List.sortBy (fun referenceDto -> referenceDto.CreatedAt, referenceDto.ReferenceId)
-                    |> List.toArray
-
-                let targets = Dictionary<ReferenceId, ReferenceDto>()
-
-                for (id, referenceDto) in existing do
-                    targets[id] <- referenceDto
-
-                // The stock rebuild: the latest-by-type read selects the newest live Rebase from a newest-first query, then
-                // the real projection rules read its target and decide BasedOn.
-                let referenceTypes = Grace.Actors.Branch.projectionReconstructionReferenceTypes events folded
-                let queried = Dictionary<ReferenceType, ReferenceDto>()
-
-                if referenceTypes
-                   |> Array.contains ReferenceType.Rebase then
-                    let mutable served = false
-
-                    let source: Grace.Actors.Services.ReferencePageSource =
-                        {
-                            HasMoreResults = fun () -> not served
-                            ReadNextAsync =
-                                fun () ->
-                                    served <- true
-                                    Task.FromResult(Grace.Actors.Services.sortNewestFirst branchReferences)
-                        }
-
-                    let! latestRebase = Grace.Actors.Services.findNewestQualifyingReferenceAsync Grace.Actors.Services.isNotDeletedReference source
-
-                    match latestRebase with
-                    | Some referenceDto -> queried[ReferenceType.Rebase] <- referenceDto
-                    | None -> ()
-
-                // A Promotion the Branch's events record is the projectable Promotion the stock read finds.
-                let latestProjectablePromotion =
-                    if folded.LatestPromotion.ReferenceId = ReferenceId.Empty then
-                        None
-                    else
-                        Some folded.LatestPromotion
-
-                let! rebuilt =
-                    Grace.Actors.Branch.projectLatestReferences folded folded referenceTypes queried latestProjectablePromotion (fun referenceId ->
-                        match targets.TryGetValue referenceId with
-                        | true, referenceDto -> Task.FromResult referenceDto
-                        | false, _ -> Task.FromResult ReferenceDto.Default)
-
-                let stockRejects = not (BranchDto.IsValidPublicProjection rebuilt)
-                let! targetReads, branchReads, failure = runRebaseTargetCheck targets folded branchReferences
-
-                if stockRejects then rejections <- rejections + 1
-
-                Assert.That(failure.IsSome, Is.EqualTo(stockRejects), $"{name}: the scan must reject exactly when the stock rebuild rejects")
-                Assert.That(targetReads, Is.EqualTo(Option.toArray expectedTargetRead), $"{name}: only the selected Rebase target is read")
-                Assert.That(branchReads.Length, Is.EqualTo(if stockRejects then 1 else 0), $"{name}: the stock Branch read happens only for a missing base")
-
-            // The scenarios must hold both answers, or the comparison would prove nothing.
-            Assert.That(rejections, Is.EqualTo 5)
+            // The root and the leaf are now known observable, so a second read costs nothing.
+            log.Clear()
+            let! again = reachability.CanObserveAsync leaf
+            Assert.That((again, log.Count), Is.EqualTo((true, 0)))
         }
 
-    /// Verifies a Branch whose selected Rebase target is missing goes to the stock Branch read, and the scan goes on when
-    /// that read accepts it, as it does when a newer Promotion replaces the target as BasedOn.
+    /// Verifies a public path is found with no RepositoryAdmin check and no candidate read, even when the caller holds
+    /// Branch-scope roles elsewhere, and that a missing DirectoryVersion's walk ends without a path.
     [<Test>]
-    member _.``missing Rebase target defers to the stock Branch read and continues when it accepts``() =
+    member _.``public path needs no authority read and an unreachable DirectoryVersion answers missing``() =
         task {
-            let _, folded = foldedBranch true
+            let leaf, root, orphan = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+            let publicBranch = branch 1 ResourceVisibility.Public ResourceOwnership.RepositoryOwned String.Empty
+            let elsewhere = branch 2 ResourceVisibility.Private ResourceOwnership.ContributorOwned otherUserId
+            let path = rootedReference publicBranch 1 root
+            let reads, log = walkReads (Map.ofList [ leaf, [ root ] ]) [ path ] (fun _ -> true) false (Set.singleton elsewhere.BranchId) None
+            let reachability = DirectoryVersion.DirectoryVersionReachability(reads)
 
-            let branchReferences =
-                [|
-                    rebase folded (Guid.NewGuid()) 30L false (Some(Guid.NewGuid()))
-                |]
+            let! observable = reachability.CanObserveAsync leaf
+            Assert.That(observable, Is.True)
+            Assert.That(log, Does.Not.Contain "admin")
+            Assert.That(log, Does.Not.Contain "candidates")
 
-            let branchReads = List<BranchId>()
+            let! missing = reachability.CanObserveAsync orphan
+            Assert.That(missing, Is.False)
+        }
 
-            do!
-                DirectoryVersion.requireStockProjectionWhenBaseMissing
-                    (fun _ -> Task.FromResult ReferenceDto.Default)
-                    (fun branchId ->
-                        branchReads.Add(branchId)
-                        Task.FromResult())
-                    folded
-                    branchReferences
+    /// Verifies a shared subdirectory under more roots than one query names finds the only granted path in the last batch,
+    /// confirms only rows the queries return, and answers missing when that path's confirmation fails.
+    [<Test>]
+    member _.``shared subdirectory finds the only path among many hidden roots in a later batch``() =
+        task {
+            let leaf = Guid.NewGuid()
+            let roots = List.init 40 (fun _ -> Guid.NewGuid())
+            let hidden = branch 2 ResourceVisibility.Private ResourceOwnership.ContributorOwned otherUserId
+            let granted = branch 4 ResourceVisibility.Private ResourceOwnership.ContributorOwned otherUserId
 
-            Assert.That(branchReads, Is.EqualTo([| folded.BranchId |]))
+            let rows =
+                (roots
+                 |> List.take 39
+                 |> List.mapi (fun index root -> rootedReference hidden (index + 1) root))
+                @ [
+                    rootedReference granted 50 (List.last roots)
+                ]
+
+            let pathId = (List.last rows).ReferenceId
+
+            for confirmed in [ true; false ] do
+                let confirm (row: ReferenceDto) = confirmed && row.ReferenceId = pathId
+                let reads, log = walkReads (Map.ofList [ leaf, roots ]) rows confirm false (Set.singleton granted.BranchId) None
+                let reachability = DirectoryVersion.DirectoryVersionReachability(reads)
+                let! observable = reachability.CanObserveAsync leaf
+
+                Assert.That(observable, Is.EqualTo confirmed)
+                Assert.That(reachability.Visited, Is.EqualTo 41)
+
+                Assert.That(
+                    log
+                    |> Seq.filter (fun entry -> entry.StartsWith "confirm:")
+                    |> Seq.toList,
+                    Is.EqualTo([ $"confirm:{pathId}" ]),
+                    "Only the granted Branch's row is confirmed."
+                )
+        }
+
+    /// Verifies RepositoryAdmin reads every Reference without the candidate query, still needs a confirmed live path, and
+    /// that more candidates than the Branch filter names give the same answer from the unfiltered query.
+    [<Test>]
+    member _.``RepositoryAdmin and many candidates read unfiltered and keep the same answers``() =
+        task {
+            let leaf, root = Guid.NewGuid(), Guid.NewGuid()
+            let hidden = branch 2 ResourceVisibility.Private ResourceOwnership.ContributorOwned otherUserId
+            let path = rootedReference hidden 1 root
+            let parentsOf = Map.ofList [ leaf, [ root ] ]
+
+            for live in [ true; false ] do
+                let reads, log = walkReads parentsOf [ path ] (fun _ -> live) true Set.empty None
+
+                let! observable =
+                    DirectoryVersion
+                        .DirectoryVersionReachability(reads)
+                        .CanObserveAsync leaf
+
+                Assert.That(observable, Is.EqualTo live, $"RepositoryAdmin, live path {live}")
+                Assert.That(log, Does.Contain "references:all")
+                Assert.That(log, Does.Not.Contain "candidates")
+
+            let manyCandidates count =
+                Set.ofList (
+                    hidden.BranchId
+                    :: List.init (count - 1) (fun _ -> Guid.NewGuid())
+                )
+
+            for count in
+                [
+                    DirectoryVersion.maxFilteredBranchScopeCandidates
+                    DirectoryVersion.maxFilteredBranchScopeCandidates
+                    + 1
+                ] do
+                let reads, log = walkReads parentsOf [ path ] (fun _ -> true) false (manyCandidates count) None
+
+                let! observable =
+                    DirectoryVersion
+                        .DirectoryVersionReachability(reads)
+                        .CanObserveAsync leaf
+
+                Assert.That(observable, Is.True, $"{count} candidates")
+
+                let expectedQuery =
+                    if count > DirectoryVersion.maxFilteredBranchScopeCandidates then
+                        "references:all"
+                    else
+                        $"references:branches:{count}"
+
+                Assert.That(log, Does.Contain expectedQuery, $"{count} candidates")
+        }
+
+    /// Verifies a read that fails at any stage fails the whole decision, before or after part of the walk said no path,
+    /// instead of answering missing or observable from what it read so far.
+    [<Test>]
+    member _.``a failed read at any stage fails the decision instead of answering from part of the walk``() =
+        task {
+            let leaf, root = Guid.NewGuid(), Guid.NewGuid()
+            let hidden = branch 2 ResourceVisibility.Private ResourceOwnership.ContributorOwned otherUserId
+
+            let rows =
+                [
+                    rootedReference hidden 1 root
+                    rootedReference hidden 2 root
+                    rootedReference hidden 3 root
+                ]
+
+            for stage in
+                [
+                    "parents"
+                    "reference page"
+                    "admin"
+                    "candidates"
+                    "confirm"
+                ] do
+                let reads, _ = walkReads (Map.ofList [ leaf, [ root ] ]) rows (fun _ -> false) false (Set.singleton hidden.BranchId) (Some stage)
+                let reachability = DirectoryVersion.DirectoryVersionReachability(reads)
+
+                let! failure =
+                    task {
+                        try
+                            let! answer = reachability.CanObserveAsync leaf
+                            return Error answer
+                        with
+                        | ex -> return Ok ex.Message
+                    }
+
+                Assert.That(failure, Is.EqualTo(Ok $"{stage} store detail": Result<string, bool>), stage)
+        }
+
+    /// Verifies a hash prefix resolves against observable DirectoryVersions only: hidden matches neither answer nor make
+    /// the prefix ambiguous, and the candidate read stops at the second observable match.
+    [<Test>]
+    member _.``hash prefix ignores hidden matches and stops at the second observable one``() =
+        task {
+            let directory (hash: string) = Grace.Types.Common.DirectoryVersion(DirectoryVersionId = Guid.NewGuid(), Sha256Hash = Sha256Hash hash)
+            let hiddenMatches = List.init 5 (fun index -> directory $"abc{index}")
+            let visibleA, visibleB, unrelated = directory "abcA", directory "abcB", directory "xyz"
+            let publicBranch = branch 1 ResourceVisibility.Public ResourceOwnership.RepositoryOwned String.Empty
+            let hidden = branch 2 ResourceVisibility.Private ResourceOwnership.ContributorOwned otherUserId
+
+            let rootedAt (branchDto: BranchDto) (directoryVersion: Grace.Types.Common.DirectoryVersion) index =
+                rootedReference branchDto index directoryVersion.DirectoryVersionId
+
+            let rows =
+                (hiddenMatches
+                 |> List.mapi (fun index directoryVersion -> rootedAt hidden directoryVersion (index + 1)))
+                @ [
+                    rootedAt publicBranch visibleA 20
+                    rootedAt publicBranch visibleB 21
+                ]
+
+            let resolve (candidates: Grace.Types.Common.DirectoryVersion list) =
+                task {
+                    let reads, _ = walkReads Map.empty rows (fun _ -> true) false Set.empty None
+                    let reachability = DirectoryVersion.DirectoryVersionReachability(reads)
+                    let pagesRead = ref 0
+
+                    let scan (visit: Grace.Types.Common.DirectoryVersion array -> Task<bool>) =
+                        task {
+                            let mutable stopped = false
+
+                            for page in candidates |> List.chunkBySize 2 do
+                                if not stopped then
+                                    pagesRead.Value <- pagesRead.Value + 1
+                                    let! visited = visit (List.toArray page)
+                                    stopped <- visited
+                        }
+
+                    let! resolution = reachability.ResolveHashPrefixAsync scan "abc" (fun directoryVersion -> $"{directoryVersion.Sha256Hash}")
+                    return resolution, pagesRead.Value
+                }
+
+            let idOf resolution =
+                match resolution with
+                | Grace.Actors.Services.UniqueMatch (directoryVersion: Grace.Types.Common.DirectoryVersion) -> Some directoryVersion.DirectoryVersionId
+                | _ -> None
+
+            let! hiddenOnly, _ = resolve (unrelated :: hiddenMatches)
+
+            Assert.That(
+                hiddenOnly,
+                Is.EqualTo(Grace.Actors.Services.NoMatches: Grace.Actors.Services.VersionHashPrefixResolution<Grace.Types.Common.DirectoryVersion>)
+            )
+
+            let! unique, _ = resolve (hiddenMatches @ [ visibleA ])
+            Assert.That(idOf unique, Is.EqualTo(Some visibleA.DirectoryVersionId))
+
+            let! ambiguous, pages = resolve ([ visibleA; visibleB ] @ hiddenMatches)
+
+            match ambiguous with
+            | Grace.Actors.Services.AmbiguousMatches matches -> Assert.That(matches.Length, Is.EqualTo 2)
+            | other -> Assert.Fail $"Expected ambiguity, got {other}."
+
+            Assert.That(pages, Is.EqualTo 1, "The read stops once two observable matches settle the answer.")
         }

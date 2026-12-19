@@ -61,15 +61,15 @@ module BranchAudience =
             CreatorUserId = referenceDto.CreatorUserId
         }
 
-    /// Checks RepositoryAdmin over the Branch's Repository once per request and returns the caller's audience facts.
-    let getCallerAudience (context: HttpContext) (branchDto: BranchDto) =
-        once context $"Grace.Server.BranchAudience.Caller:{branchDto.RepositoryId}" (fun () ->
+    /// Checks RepositoryAdmin over the Repository once per request and returns the caller's audience facts.
+    let getRepositoryCallerAudience (context: HttpContext) (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryId: RepositoryId) =
+        once context $"Grace.Server.BranchAudience.Caller:{repositoryId}" (fun () ->
             task {
                 let callerUserId =
                     PrincipalMapper.tryGetUserId context.User
                     |> Option.map UserId
 
-                let resource = Resource.Repository(branchDto.OwnerId, branchDto.OrganizationId, branchDto.RepositoryId)
+                let resource = Resource.Repository(ownerId, organizationId, repositoryId)
                 let principals = PrincipalMapper.getPrincipals context.User
                 let claims = PrincipalMapper.getEffectiveClaims context.User
                 let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
@@ -85,6 +85,18 @@ module BranchAudience =
                 return { VisibilityCallerAudience.Anonymous with UserId = callerUserId; HasRepositoryAdministration = hasRepositoryAdministration }
             })
 
+    /// Checks RepositoryAdmin over the Branch's Repository once per request and returns the caller's audience facts.
+    let getCallerAudience (context: HttpContext) (branchDto: BranchDto) =
+        getRepositoryCallerAudience context branchDto.OwnerId branchDto.OrganizationId branchDto.RepositoryId
+
+    /// Reads, once per request, the Branches in the Repository whose Branch-scope assignments name one of the caller's
+    /// principals. The list comes from a query that can lag a grant or revoke, so it only proposes candidates: a caller
+    /// still needs the AccessControl actor's confirmation for each Branch.
+    let readBranchScopeCandidates (context: HttpContext) (repositoryId: RepositoryId) =
+        once context $"Grace.Server.BranchAudience.Candidates:{repositoryId}" (fun () ->
+            let reader = context.RequestServices.GetRequiredService<IBranchScopeRoleReader>()
+            reader.ReadCandidatesAsync(repositoryId, PrincipalMapper.getPrincipals context.User, context.RequestAborted))
+
     /// Checks whether the caller holds any role at the Branch's own scope. The candidate query runs once per request;
     /// a Branch it proposes is confirmed from the AccessControl actor, so a revoke that the query has not yet reflected
     /// never reveals the Branch. A request reads one actor per proposed Branch it decides, so actor reads grow with the
@@ -99,9 +111,7 @@ module BranchAudience =
                     let reader = context.RequestServices.GetRequiredService<IBranchScopeRoleReader>()
                     let principals = PrincipalMapper.getPrincipals context.User
 
-                    let! candidates =
-                        once context $"Grace.Server.BranchAudience.Candidates:{branchDto.RepositoryId}" (fun () ->
-                            reader.ReadCandidatesAsync(branchDto.RepositoryId, principals, context.RequestAborted))
+                    let! candidates = readBranchScopeCandidates context branchDto.RepositoryId
 
                     if not (candidates.Contains branchDto.BranchId) then
                         return false

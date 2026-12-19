@@ -4034,6 +4034,283 @@ module Services =
 
         queryReferenceDtos repositoryId queryDefinition "getReferencesByDirectoryVersionId" correlationId
 
+    /// Counts the storage work one request's DirectoryVersion visibility check does, so the request can log it. The
+    /// storage helpers below add their queries, pages, rows and request charge; the server adds its actor reads.
+    type DirectoryVersionReachabilityWork() =
+        /// DirectoryVersions the walk visited, the requested ones included.
+        member val DirectoryVersionsVisited = 0 with get, set
+        /// Parent queries run while walking up from the requested DirectoryVersions.
+        member val ParentQueries = 0 with get, set
+        /// Pages those parent queries read.
+        member val ParentPages = 0 with get, set
+        /// Parent ids those pages returned.
+        member val ParentRows = 0 with get, set
+        /// Reference queries run on the walked DirectoryVersions.
+        member val ReferenceQueries = 0 with get, set
+        /// Pages those Reference queries read.
+        member val ReferencePages = 0 with get, set
+        /// References those pages returned.
+        member val ReferenceRows = 0 with get, set
+        /// Hash-prefix candidate queries run.
+        member val HashQueries = 0 with get, set
+        /// Pages those hash queries read.
+        member val HashPages = 0 with get, set
+        /// DirectoryVersions those pages returned.
+        member val HashRows = 0 with get, set
+        /// Branch actor reads made to confirm a candidate.
+        member val BranchReads = 0 with get, set
+        /// Reference actor reads made to confirm a candidate.
+        member val ReferenceReads = 0 with get, set
+        /// Request units Cosmos DB reported for the queries above. The emulator charges a flat amount per operation.
+        member val RequestCharge = 0.0 with get, set
+
+    /// Selects which References on the walked DirectoryVersions a Reference query returns.
+    type ReferenceRootFilter =
+        /// Every Reference.
+        | AllReferences
+        /// Every Reference except those whose stored facts say exactly ContributorOwned and Private, that were never
+        /// revealed and whose creator is not the caller. Those are the only References a caller can't observe without
+        /// RepositoryAdmin or a Branch-scope role. A fact stored in any other form keeps the Reference, so the filter
+        /// only ever returns more rows than it needs, never fewer.
+        | ObservableWithoutBranchAuthority of callerUserId: UserId option
+        /// References created on one of the Branches.
+        | OnBranches of branchIds: BranchId array
+
+    /// Builds a query routed to one Repository-scoped state partition by the two leading key components, which every
+    /// Repository-scoped actor document carries.
+    let private routeToRepositoryState (repositoryId: RepositoryId) (stateName: string) =
+        let routed = queryRequestOptions.ShallowCopy() :?> QueryRequestOptions
+
+        routed.PartitionKey <-
+            PartitionKeyBuilder()
+                .Add(string repositoryId)
+                .Add(stateName)
+                .Build()
+
+        routed
+
+    /// Names one query parameter per value, as `@prefix0, @prefix1, ...`, and adds the values to the query.
+    let private addListParameters (queryDefinition: QueryDefinition) (prefix: string) (values: string array) =
+        values
+        |> Array.iteri (fun index value ->
+            queryDefinition.WithParameter($"@{prefix}{index}", value)
+            |> ignore)
+
+    /// The parameter list text `addListParameters` fills.
+    let private parameterList (prefix: string) (count: int) = String.Join(", ", Array.init count (fun index -> $"@{prefix}{index}"))
+
+    /// Lists the DirectoryVersions whose Directories name any of `childIds`: the exact parent edges that
+    /// GetRecursiveDirectoryVersions follows downward. It reads every page. A failed page raises, so no caller decides on
+    /// part of the parents.
+    let readParentDirectoryVersionIds
+        (repositoryId: RepositoryId)
+        (childIds: DirectoryVersionId array)
+        (work: DirectoryVersionReachabilityWork)
+        (correlationId: CorrelationId)
+        =
+        task {
+            match actorStateStorageProvider with
+            | AzureCosmosDb ->
+                let arms =
+                    childIds
+                    |> Array.mapi (fun index _ -> $"ARRAY_CONTAINS(c.State[0].Event.created.Directories, @child{index})")
+                    |> String.concat " OR "
+
+                let queryDefinition =
+                    QueryDefinition(
+                        $"""
+                        SELECT VALUE c.State[0].Event.created.DirectoryVersionId
+                        FROM c
+                        WHERE c.PartitionKey = @partitionKey
+                            AND c.PartitionKey2 = @grainType
+                            AND ({arms})
+                        """
+                    )
+                        .WithParameter("@partitionKey", repositoryId)
+                        .WithParameter("@grainType", StateName.DirectoryVersion)
+
+                addListParameters queryDefinition "child" (childIds |> Array.map string)
+                work.ParentQueries <- work.ParentQueries + 1
+                let parents = List<DirectoryVersionId>()
+
+                use iterator =
+                    cosmosContainer.GetItemQueryIterator<string>(
+                        queryDefinition,
+                        requestOptions = routeToRepositoryState repositoryId StateName.DirectoryVersion
+                    )
+
+                while iterator.HasMoreResults do
+                    addTiming TimingFlag.BeforeStorageQuery "readParentDirectoryVersionIds" correlationId
+                    let! page = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
+                    addTiming TimingFlag.AfterStorageQuery "readParentDirectoryVersionIds" correlationId
+                    work.ParentPages <- work.ParentPages + 1
+                    work.ParentRows <- work.ParentRows + page.Count
+                    work.RequestCharge <- work.RequestCharge + page.RequestCharge
+
+                    for text in page.Resource do
+                        match Guid.TryParse text with
+                        | true, parentId -> parents.Add parentId
+                        | _ -> invalidOp "A DirectoryVersion query returned a row without a DirectoryVersionId."
+
+                return parents.ToArray()
+            | storageProvider -> return invalidOp $"Can't walk DirectoryVersion parents with actor state storage provider {storageProvider}."
+        }
+
+    /// Reads the References whose root is one of `directoryIds`, a page at a time, handing each projected page to `visit`
+    /// until `visit` returns true. Deleted References are included, so the caller decides what a deletion means. A failed
+    /// page raises. Returns whether `visit` stopped the read.
+    let scanReferencesOnDirectoryVersions
+        (repositoryId: RepositoryId)
+        (directoryIds: DirectoryVersionId array)
+        (filter: ReferenceRootFilter)
+        (visit: ReferenceDto array -> Task<bool>)
+        (work: DirectoryVersionReachabilityWork)
+        (correlationId: CorrelationId)
+        =
+        task {
+            match actorStateStorageProvider with
+            | AzureCosmosDb ->
+                let properties = "c.State[0].Metadata.Properties"
+
+                let filterText =
+                    match filter with
+                    | AllReferences -> String.Empty
+                    | ObservableWithoutBranchAuthority callerUserId ->
+                        let notCallers =
+                            match callerUserId with
+                            | Some _ -> $"AND NOT (IS_STRING({properties}.InheritedCreatorUserId) AND {properties}.InheritedCreatorUserId = @callerUserId)"
+                            | None -> String.Empty
+
+                        $"""
+                        AND NOT (
+                            IS_STRING({properties}.InheritedOwnership)
+                            AND STRINGEQUALS({properties}.InheritedOwnership, 'ContributorOwned', true)
+                            AND IS_STRING({properties}.InheritedVisibility)
+                            AND STRINGEQUALS({properties}.InheritedVisibility, 'Private', true)
+                            AND NOT EXISTS (SELECT VALUE e FROM e IN c.State WHERE IS_DEFINED(e.Event.revealed))
+                            {notCallers}
+                        )
+                        """
+                    | OnBranches branchIds ->
+                        let branchParameters = parameterList "branch" branchIds.Length
+                        $"AND c.State[0].Event.created.BranchId IN ({branchParameters})"
+
+                let queryDefinition =
+                    QueryDefinition(
+                        $"""
+                        SELECT c.State
+                        FROM c
+                        WHERE c.PartitionKey = @partitionKey
+                            AND c.PartitionKey2 = @grainType
+                            AND c.State[0].Event.created.DirectoryId IN ({parameterList "directory" directoryIds.Length})
+                            {filterText}
+                        """
+                    )
+                        .WithParameter("@partitionKey", repositoryId)
+                        .WithParameter("@grainType", StateName.Reference)
+
+                addListParameters queryDefinition "directory" (directoryIds |> Array.map string)
+
+                match filter with
+                | ObservableWithoutBranchAuthority (Some callerUserId) ->
+                    queryDefinition.WithParameter("@callerUserId", callerUserId)
+                    |> ignore
+                | OnBranches branchIds -> addListParameters queryDefinition "branch" (branchIds |> Array.map string)
+                | _ -> ()
+
+                work.ReferenceQueries <- work.ReferenceQueries + 1
+
+                use iterator =
+                    cosmosContainer.GetItemQueryIterator<ReferenceEventValue>(
+                        queryDefinition,
+                        requestOptions = routeToRepositoryPartition queryRequestOptions repositoryId
+                    )
+
+                let mutable stopped = false
+
+                while not stopped && iterator.HasMoreResults do
+                    addTiming TimingFlag.BeforeStorageQuery "scanReferencesOnDirectoryVersions" correlationId
+                    let! page = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
+                    addTiming TimingFlag.AfterStorageQuery "scanReferencesOnDirectoryVersions" correlationId
+                    work.ReferencePages <- work.ReferencePages + 1
+                    work.ReferenceRows <- work.ReferenceRows + page.Count
+                    work.RequestCharge <- work.RequestCharge + page.RequestCharge
+                    let rows = page.Resource |> Seq.toArray
+                    let references = Array.zeroCreate<ReferenceDto> rows.Length
+
+                    for index in 0 .. rows.Length - 1 do
+                        let! referenceDto = projectReferenceEvents rows[index].State
+                        references[index] <- referenceDto
+
+                    let! visited = visit references
+                    stopped <- visited
+
+                return stopped
+            | storageProvider -> return invalidOp $"Can't read References by root with actor state storage provider {storageProvider}."
+        }
+
+    /// Reads every DirectoryVersion whose hash field starts with `hashPrefix`, case-insensitively, a page at a time, handing
+    /// each page to `visit` until `visit` returns true. A failed page raises.
+    let scanDirectoryVersionsByHashPrefix
+        (repositoryId: RepositoryId)
+        (hashFieldName: string)
+        (hashPrefix: string)
+        (visit: DirectoryVersion array -> Task<bool>)
+        (work: DirectoryVersionReachabilityWork)
+        (correlationId: CorrelationId)
+        =
+        task {
+            match actorStateStorageProvider with
+            | AzureCosmosDb ->
+                let queryDefinition =
+                    QueryDefinition(
+                        $"""
+                        SELECT c.State
+                        FROM c
+                        WHERE c.PartitionKey = @partitionKey
+                            AND c.PartitionKey2 = @grainType
+                            AND STARTSWITH(c.State[0].Event.created.{hashFieldName}, @hashPrefix, true)
+                        """
+                    )
+                        .WithParameter("@partitionKey", repositoryId)
+                        .WithParameter("@grainType", StateName.DirectoryVersion)
+                        .WithParameter("@hashPrefix", hashPrefix)
+
+                work.HashQueries <- work.HashQueries + 1
+
+                use iterator =
+                    cosmosContainer.GetItemQueryIterator<DirectoryVersionEventValue>(
+                        queryDefinition,
+                        requestOptions = routeToRepositoryState repositoryId StateName.DirectoryVersion
+                    )
+
+                let mutable stopped = false
+
+                while not stopped && iterator.HasMoreResults do
+                    addTiming TimingFlag.BeforeStorageQuery "scanDirectoryVersionsByHashPrefix" correlationId
+                    let! page = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
+                    addTiming TimingFlag.AfterStorageQuery "scanDirectoryVersionsByHashPrefix" correlationId
+                    work.HashPages <- work.HashPages + 1
+                    work.HashRows <- work.HashRows + page.Count
+                    work.RequestCharge <- work.RequestCharge + page.RequestCharge
+
+                    let directoryVersions =
+                        page.Resource
+                        |> Seq.map (fun row ->
+                            (row.State
+                             |> Array.fold
+                                 (fun dto directoryEvent ->
+                                     dto
+                                     |> DirectoryVersionDto.UpdateDto directoryEvent)
+                                 DirectoryVersionDto.Default)
+                                .DirectoryVersion)
+                        |> Seq.toArray
+
+                    let! visited = visit directoryVersions
+                    stopped <- visited
+            | storageProvider -> return invalidOp $"Can't read DirectoryVersions by hash with actor state storage provider {storageProvider}."
+        }
+
     /// Resolves persisted branch identities through BranchActor.Get so every public query uses the normalized projection contract.
     let private getPublicBranchDtos (repositoryId: RepositoryId) (branchIds: IEnumerable<BranchId>) correlationId =
         task {
@@ -4058,41 +4335,9 @@ module Services =
     /// Folds a Branch's persisted events as BranchActor activation does, without the latest-Reference rebuild that
     /// BranchActor.Get may run first. Ids, creator, Visibility, and Ownership come only from Created, so they match Get;
     /// the latest-Reference slots and UpdatedAt can lag Get and must not be read.
-    let internal foldPersistedBranchEvents (branchEvents: BranchEvent seq) =
+    let foldPersistedBranchEvents (branchEvents: BranchEvent seq) =
         branchEvents
         |> Seq.fold (fun branchDto branchEvent -> branchDto |> BranchDto.UpdateDto branchEvent) BranchDto.Default
-
-    /// Folds a listed Branch's persisted events, raising when they give it no identity, as BranchActor.Get raises on a
-    /// Branch with no state instead of returning it.
-    let internal foldListedBranchEvents (branchId: BranchId) (branchEvents: BranchEvent seq) =
-        let branchDto = foldPersistedBranchEvents branchEvents
-
-        if branchDto.BranchId = BranchId.Empty then
-            raise (InvalidOperationException $"Branch '{branchId}' was listed but has no persisted events.")
-
-        branchDto
-
-    /// Reads each Branch's persisted events through BranchActor.GetEvents and folds them.
-    let private getPersistedBranchDtos (repositoryId: RepositoryId) (branchIds: IEnumerable<BranchId>) correlationId =
-        task {
-            let branches = ConcurrentDictionary<BranchId, BranchDto>()
-
-            do!
-                Parallel.ForEachAsync(
-                    branchIds,
-                    (fun branchId ct ->
-                        ValueTask(
-                            task {
-                                let actorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
-                                let! branchEvents = actorProxy.GetEvents correlationId
-                                let branchDto = foldListedBranchEvents branchId branchEvents
-                                branches[branchDto.BranchId] <- branchDto
-                            }
-                        ))
-                )
-
-            return branches.Values.ToArray()
-        }
 
     /// Reports whether a repository has a branch that isn't deleted, reading at most one document from the repository's
     /// partition. Unlike getBranches, a failed read raises instead of answering "none", so a caller that permits something
@@ -4214,21 +4459,6 @@ module Services =
                 branches
                     .OrderBy(fun branchDto -> branchDto.UpdatedAt)
                     .ToArray()
-        }
-
-    /// Gets a repository's branches folded from their persisted events, for callers that read only creation facts
-    /// (ids, creator, Visibility, Ownership). It skips the latest-Reference rebuild a cold BranchActor.Get may run.
-    let getBranchesFromPersistedEvents
-        (ownerId: OwnerId)
-        (organizationId: OrganizationId)
-        (repositoryId: RepositoryId)
-        (maxCount: int)
-        includeDeleted
-        correlationId
-        =
-        task {
-            let! branchIds = getBranchIds ownerId organizationId repositoryId maxCount includeDeleted correlationId
-            return! getPersistedBranchDtos repositoryId branchIds correlationId
         }
 
     let private getDirectoryVersionResolutionByHashPrefix
