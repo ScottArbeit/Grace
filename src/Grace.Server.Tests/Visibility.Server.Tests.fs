@@ -1448,6 +1448,7 @@ module private VisibilityApplyCheckpoint =
             let branchId = string save.BranchId
             let! response = getBranchResponseAsync client repositoryId branchId
             let! branch = VisibilityBaseline.readAsync<Branch.BranchDto> "Get private Branch" response
+            Assert.That((branch.BranchId = save.BranchId), Is.True, $"{seat} private Branch identity")
             let! lookup = postBranchReferenceLookupAsync client repositoryId branchId (string save.ReferenceId)
             let! reference = VisibilityBaseline.readAsync<Reference.ReferenceDto> "Private Save lookup" lookup
             Assert.That((VisibilityBaseline.identify reference = VisibilityBaseline.identify save), Is.True, $"{seat} private Save identity")
@@ -1566,9 +1567,9 @@ module private VisibilityApplyCheckpoint =
                 |> Array.find (fun view -> view.Seat = "reader")
 
             // Issue #1249: the reader's snapshot after private Apply equals the one before, counts and order included.
+            // The loop below checks PublicControl for every seat, the reader included.
             Assert.That((readerAfter.Branches = readerBefore.Branches), Is.True, "Reader Branch listing changed after private Apply.")
             Assert.That((readerAfter.Main = readerBefore.Main), Is.True, "Reader main changed after private Apply.")
-            Assert.That((readerAfter.PublicControl = readerBefore.PublicControl), Is.True, "Reader public sibling changed after private Apply.")
 
             // The public sibling had no activity between the snapshots, so every seat must see it unchanged.
             for previous, current in Array.zip before after do
