@@ -15,7 +15,8 @@ open System.Runtime.Serialization
 module DirectoryVersion =
 
     /// The state held in the database when creating a physical deletion reminder for a DirectoryVersion.
-    type PhysicalDeletionReminderState = { DeleteReason: DeleteReason; CorrelationId: CorrelationId }
+    /// `ReclaimPosition` is where a reclaim continues on the reminder's next delivery; every other use leaves it 0.
+    type PhysicalDeletionReminderState = { DeleteReason: DeleteReason; CorrelationId: CorrelationId; ReclaimPosition: int }
 
     /// Represents directory version command.
     [<KnownType("GetKnownTypes")>]

@@ -1789,16 +1789,17 @@ type StorageUsageAspireTests() =
                 do! waitForManifestBytesThroughRetries repositoryId 0L "Nothing stays counted once both References are gone."
         }
 
-    /// #1401 7A on the Aspire host, at the default limit of 100 files and child links per reclaim pass. A Save's tree has
-    /// a `wide` directory holding one file and 100 child links, one more than a pass may handle. One child, `shared`, is
-    /// also reached by a live Checkpoint. After the Save expires, the first delivery of `wide`'s reclaim reminder releases
-    /// its file and unlinks 99 children, then answers retryable, and the reminder stays stored and deferred. The same
-    /// reminder's next delivery unlinks the last child and clears `wide`. Every child is handed its reclaim; `shared` is
-    /// kept, with its edge, its bytes, and the Checkpoint's read of it.
+    /// #1401 7A and 15A on the Aspire host, at the default limit of 100 files and child links per reclaim delivery. A
+    /// Save's tree has a `wide` directory holding one file and 100 child links, one more than a delivery may handle. One
+    /// child, `shared`, is also reached by a live Checkpoint. After the Save expires, the first delivery of `wide`'s
+    /// reclaim reminder releases its file and unlinks 99 children, then answers retryable, and the reminder stays stored,
+    /// deferred, holding position 100 for its next delivery. The same reminder's later deliveries unlink the last child,
+    /// verify all 101 edges are gone, and clear `wide`: three deliveries in all. Every child is handed its reclaim;
+    /// `shared` is kept, with its edge, its bytes, and the Checkpoint's read of it.
     ///
-    /// The continuation needs nothing held in memory: each pass reads its progress from the edges in Cosmos, so the
-    /// second delivery is the same as a delivery to a fresh activation after a restart. The unit tests force interrupted
-    /// passes.
+    /// The continuation needs nothing held in memory: the position is stored in the reminder, so a later delivery is the
+    /// same as a delivery to a fresh activation after a restart; the shared restart scenarios restart the Server between
+    /// them. The unit tests force interrupted deliveries.
     [<Test; NonParallelizable>]
     member _.``a directory with more files and child links than one reclaim pass is reclaimed over several deliveries``() =
         task {
@@ -2004,8 +2005,16 @@ type StorageUsageAspireTests() =
                             | Ok () -> "Ok"
                             | Error error -> $"Error ({error.Error})"
 
+                        let savedPosition =
+                            match after with
+                            | Some reminder ->
+                                match reminder.State with
+                                | ReminderState.DirectoryVersionPhysicalDeletion deletion -> deletion.ReclaimPosition
+                                | _ -> -1
+                            | None -> -1
+
                         TestContext.Out.WriteLine(
-                            $"#1401 7A first pass: answer={answerText}; reminder-stored={after.IsSome}; wide-file-edge={wideManifestPresent}; child-links-left={childLinksLeft}/100; wide-cleared={HostedGrainProbes.isCleared wideRecord}"
+                            $"#1401 15A first delivery: answer={answerText}; reminder-stored={after.IsSome}; saved-position={savedPosition}; wide-file-edge={wideManifestPresent}; child-links-left={childLinksLeft}/100; wide-cleared={HostedGrainProbes.isCleared wideRecord}"
                         )
 
                         match answer with
@@ -2015,6 +2024,7 @@ type StorageUsageAspireTests() =
                         | Ok () -> Assert.Fail "A pass over 101 files and child links answered Ok; it may handle 100."
 
                         Assert.That(after.IsSome, Is.True, "The reclaim reminder stays stored to continue.")
+                        Assert.That(savedPosition, Is.EqualTo 100, "It saves the position its next delivery continues from.")
 
                         Assert.That(
                             after.Value.ReminderTime,
@@ -2026,7 +2036,7 @@ type StorageUsageAspireTests() =
                         Assert.That(childLinksLeft, Is.EqualTo 1, "The first pass unlinks 99 children and stops at the limit.")
                         Assert.That(HostedGrainProbes.isCleared wideRecord, Is.False, "`wide` is kept until its last link is gone.")
 
-                        // The same reminder's next delivery, once due, finishes and clears `wide`.
+                        // The same reminder's next deliveries, each once due, finish and clear `wide`.
                         do!
                             ExpiredReferenceReclaimHelpers.deliverReclaimAsync
                                 state
@@ -2035,7 +2045,7 @@ type StorageUsageAspireTests() =
                                 repositoryGuid
                                 wide.DirectoryVersionId
                                 true
-                                "The deferred reminder's next delivery unlinks the last child and clears `wide`."
+                                "The deferred reminder's next deliveries unlink the last child, verify, and clear `wide`."
 
                         let! childLinksAfter = presentCount wideChildEdges
                         Assert.That(childLinksAfter, Is.Zero)

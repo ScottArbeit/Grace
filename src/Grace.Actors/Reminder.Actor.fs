@@ -65,6 +65,11 @@ module Reminder =
         | Ok _
         | Error _ -> false
 
+    /// STUB (#1401 15A red): the reminder a deferred physical deletion saves.
+    let deferredReminder (reminder: ReminderDto) (result: Result<unit, GraceError>) =
+        ignore result
+        { reminder with ReminderTime = getFutureInstant Grace.Types.RepositoryContentCounter.CounterCapacityRetryDelay }
+
     /// Orleans implementation of the ReminderActor.
     type ReminderActor([<PersistentState(StateName.Reminder, Constants.GraceActorStorage)>] reminderState: IPersistentState<ReminderWrapper>) =
         inherit Grain()
@@ -152,9 +157,9 @@ module Reminder =
         /// previous time and propagates; the reminder then stays stored, due at whichever time storage kept. Because a
         /// failed save may still have committed, this activation then reloads the persisted reminder and its ETag before
         /// any later write or clear.
-        member private this.DeferAsync(reminder: ReminderDto, correlationId: CorrelationId) =
+        member private this.DeferAsync(reminder: ReminderDto, result: Result<unit, GraceError>, correlationId: CorrelationId) =
             task {
-                let deferred = { reminder with ReminderTime = getFutureInstant Grace.Types.RepositoryContentCounter.CounterCapacityRetryDelay }
+                let deferred = deferredReminder reminder result
 
                 let! _ =
                     this.PersistStrictly(
@@ -414,7 +419,7 @@ module Reminder =
                             // DirectoryVersion has answered. The error still goes back, so the reminder service keeps
                             // the reminder; it is due again only once the saved time passes.
                             if defersPhysicalDeletion reminderDto result then
-                                do! this.DeferAsync(reminderDto, correlationId)
+                                do! this.DeferAsync(reminderDto, result, correlationId)
 
                             return result
                         | ActorName.Reference ->

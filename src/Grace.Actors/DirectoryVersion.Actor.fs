@@ -574,6 +574,13 @@ module DirectoryVersion =
         | BatchLimitReached
         | ReadyToClear
 
+    /// STUB (#1401 15A red): what one reclaim delivery decided, and the position its next delivery continues from.
+    type ReclaimOutcome = { Disposition: PhysicalDeletionDisposition; NextPosition: int }
+
+    /// The GraceError property that carries a reclaim's next position back to its reminder.
+    [<Literal>]
+    let ReclaimPositionProperty = "ReclaimPosition"
+
     /// Reports whether the counter applied a manifest release or refused it because its pending list is full.
     type ManifestReleaseOutcome =
         | Released
@@ -809,9 +816,11 @@ module DirectoryVersion =
         (scheduleChildReclaim: ParentChildRelationship -> Task)
         (directoryVersionDto: DirectoryVersionDto)
         (metadata: EventMetadata)
+        (position: int)
         cancellationToken
         =
         task {
+            ignore position
             let directoryVersion = directoryVersionDto.DirectoryVersion
             let condemned = directoryVersionDto.DeletedAt.IsSome
 
@@ -822,11 +831,29 @@ module DirectoryVersion =
                     dependencies.EnumerateIncoming directoryVersion.RepositoryId directoryVersion.DirectoryVersionId cancellationToken
 
             if incoming.Length > 0 then
-                return BlockedByIncomingRelationship
+                return { Disposition = BlockedByIncomingRelationship; NextPosition = 0 }
             else
                 if not condemned then do! condemn ()
-                return! releaseOutgoingWith dependencies scheduleChildReclaim directoryVersionDto metadata cancellationToken
+                let! disposition = releaseOutgoingWith dependencies scheduleChildReclaim directoryVersionDto metadata cancellationToken
+                return { Disposition = disposition; NextPosition = 0 }
         }
+
+    /// Converts a retained physical-deletion disposition into a retryable actor error.
+    let physicalDeletionError disposition correlationId =
+        let message =
+            match disposition with
+            | BlockedByIncomingRelationship -> "DirectoryVersion physical deletion is blocked by a current incoming relationship."
+            | OutgoingRelationshipStillPresent -> "DirectoryVersion physical deletion retained state because outgoing exact evidence is still present."
+            | WaitingForManifestCounterCapacity ->
+                "DirectoryVersion physical deletion is waiting for a manifest counter to confirm earlier removals; retry later."
+            | BatchLimitReached -> "DirectoryVersion reclaim reached its limit of files and child links for one pass; it continues on its next delivery."
+            | ReadyToClear -> invalidArg (nameof disposition) "Ready-to-clear physical deletion is not an error."
+
+        (GraceError.Create message correlationId)
+            .enhance ("IsRetryable", "true")
+
+    /// STUB (#1401 15A red): the retryable error a reclaim delivery answers when it hasn't finished.
+    let reclaimError (outcome: ReclaimOutcome) correlationId = physicalDeletionError outcome.Disposition correlationId
 
     /// Derives a stable reminder id from a seed, so scheduling the same reclaim twice addresses one reminder.
     let private deterministicReminderId (seed: string) =
@@ -871,7 +898,7 @@ module DirectoryVersion =
                     repositoryId
                     ReminderTypes.PhysicalDeletion
                     (getCurrentInstant ())
-                    (ReminderState.DirectoryVersionPhysicalDeletion { DeleteReason = deleteReason; CorrelationId = correlationId })
+                    (ReminderState.DirectoryVersionPhysicalDeletion { DeleteReason = deleteReason; CorrelationId = correlationId; ReclaimPosition = 0 })
                     correlationId
 
             let reminderActor = Reminder.CreateActorProxy reminderId correlationId
@@ -919,7 +946,7 @@ module DirectoryVersion =
                     repositoryId
                     ReminderTypes.PhysicalDeletion
                     (getCurrentInstant ())
-                    (ReminderState.DirectoryVersionPhysicalDeletion { DeleteReason = deleteReason; CorrelationId = correlationId })
+                    (ReminderState.DirectoryVersionPhysicalDeletion { DeleteReason = deleteReason; CorrelationId = correlationId; ReclaimPosition = 0 })
                     correlationId
 
             do! reminderActor.Create (reclaimReplacement stored requested) correlationId
@@ -1107,7 +1134,7 @@ module DirectoryVersion =
 
         /// Reclaims this DirectoryVersion if no retained Reference reaches it. Condemning persists `LogicalDeleted`, and
         /// each removed child edge hands that child its own reclaim reminder.
-        member private this.Reclaim(metadata: EventMetadata, cancellationToken: CancellationToken) =
+        member private this.Reclaim(metadata: EventMetadata, position: int, cancellationToken: CancellationToken) =
             let directoryVersion = directoryVersionDto.DirectoryVersion
 
             let condemn () =
@@ -1133,21 +1160,10 @@ module DirectoryVersion =
                     $"Parent DirectoryVersion {relationship.ParentDirectoryVersionId} was reclaimed."
                     metadata.CorrelationId
 
-            reclaimWith (this.PhysicalDeletionDependencies()) condemn scheduleChildReclaim directoryVersionDto metadata cancellationToken
+            reclaimWith (this.PhysicalDeletionDependencies()) condemn scheduleChildReclaim directoryVersionDto metadata position cancellationToken
 
         /// Converts a retained physical-deletion disposition into a retryable actor error.
-        member private this.PhysicalDeletionError(disposition, correlationId) =
-            let message =
-                match disposition with
-                | BlockedByIncomingRelationship -> "DirectoryVersion physical deletion is blocked by a current incoming relationship."
-                | OutgoingRelationshipStillPresent -> "DirectoryVersion physical deletion retained state because outgoing exact evidence is still present."
-                | WaitingForManifestCounterCapacity ->
-                    "DirectoryVersion physical deletion is waiting for a manifest counter to confirm earlier removals; retry later."
-                | BatchLimitReached -> "DirectoryVersion reclaim reached its limit of files and child links for one pass; it continues on its next delivery."
-                | ReadyToClear -> invalidArg (nameof disposition) "Ready-to-clear physical deletion is not an error."
-
-            (GraceError.Create message correlationId)
-                .enhance ("IsRetryable", "true")
+        member private this.PhysicalDeletionError(disposition, correlationId) = physicalDeletionError disposition correlationId
 
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
@@ -1295,7 +1311,9 @@ module DirectoryVersion =
 
                             return Ok()
                         else
-                            match! this.Reclaim(metadata, CancellationToken.None) with
+                            let! outcome = this.Reclaim(metadata, reminderState.ReclaimPosition, CancellationToken.None)
+
+                            match outcome.Disposition with
                             | BlockedByIncomingRelationship ->
                                 // A retained Reference still reaches this DirectoryVersion, so this reminder is done.
                                 // Whichever deletion makes it unreachable schedules the next one.
@@ -1341,7 +1359,7 @@ module DirectoryVersion =
                                 // grain calls no other reminder from its turn: the delivering reminder itself defers its
                                 // next attempt once this answer reaches it, so a reminder that is waiting on this grain
                                 // can never also be waited on by it.
-                                return Error(this.PhysicalDeletionError(disposition, reminderState.CorrelationId))
+                                return Error(reclaimError { outcome with Disposition = disposition } reminderState.CorrelationId)
                     | reminderType, state ->
                         return
                             Error(
@@ -1713,7 +1731,11 @@ module DirectoryVersion =
 
                                 // Create a reminder to delete the cached state after the configured number of cache days.
                                 let deletionReminderState: PhysicalDeletionReminderState =
-                                    { DeleteReason = getDiscriminatedUnionCaseName ReminderTypes.DeleteCachedState; CorrelationId = correlationId }
+                                    {
+                                        DeleteReason = getDiscriminatedUnionCaseName ReminderTypes.DeleteCachedState
+                                        CorrelationId = correlationId
+                                        ReclaimPosition = 0
+                                    }
 
                                 do!
                                     (this :> IGraceReminderWithGuidKey)
@@ -2017,7 +2039,11 @@ module DirectoryVersion =
                                         let! repositoryDto = repositoryActorProxy.Get metadata.CorrelationId
 
                                         let physicalDeletionReminderState =
-                                            { DeleteReason = getDiscriminatedUnionCaseName deleteReason; CorrelationId = metadata.CorrelationId }
+                                            {
+                                                DeleteReason = getDiscriminatedUnionCaseName deleteReason
+                                                CorrelationId = metadata.CorrelationId
+                                                ReclaimPosition = 0
+                                            }
 
                                         do!
                                             (this :> IGraceReminderWithGuidKey)
@@ -2240,7 +2266,7 @@ module DirectoryVersion =
 
                         // Schedule a reminder to delete the .zip file after the cache days have passed.
                         let deletionReminderState: PhysicalDeletionReminderState =
-                            { DeleteReason = getDiscriminatedUnionCaseName DeleteZipFile; CorrelationId = correlationId }
+                            { DeleteReason = getDiscriminatedUnionCaseName DeleteZipFile; CorrelationId = correlationId; ReclaimPosition = 0 }
 
                         do!
                             (this :> IGraceReminderWithGuidKey)

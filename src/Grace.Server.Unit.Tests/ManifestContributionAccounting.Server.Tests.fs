@@ -29,7 +29,7 @@ type IGatedBranchActor =
     inherit IBranchActor
     inherit Orleans.IGrainBase
 
-/// Reclaim effects recorded by `batchedReclaim`, counted overall and for the current pass.
+/// Reclaim effects recorded by `batchedReclaim`, counted overall and for the current delivery, and logged in order.
 type BatchedReclaim =
     {
         Dependencies: Grace.Actors.DirectoryVersion.PhysicalDeletionDependencies
@@ -38,7 +38,12 @@ type BatchedReclaim =
         Confirmed: Dictionary<ExactRelationship, int>
         Scheduled: Dictionary<DirectoryVersionId, int>
         Pass: Dictionary<string, int>
+        /// Every edge read, removal, release, confirmation and hand-off in order, with the edge it was for.
+        Log: ResizeArray<string * ExactRelationship>
     }
+
+/// One delivery of a reclaim reminder: what it answered and the logical I/O it made.
+type ReclaimDelivery = { Disposition: string; Counts: Dictionary<string, int> }
 
 /// Covers the narrow Reference-created manifest contribution tracer without starting Aspire resources.
 [<Parallelizable(ParallelScope.All)>]
@@ -494,16 +499,33 @@ type ManifestContributionAccountingServerTests() =
 
         nestedDirectoryVersionDto currentDirectoryVersionId (RelativePath ".") children files, edges
 
-    /// Wires reclaim to an in-memory edge set with a batch limit, counting per pass the effects that cost a counter call
-    /// or a reminder write and the reads of edges. `failOnce` names one effect that fails once, after it took effect:
-    /// "confirm" loses a confirmation, "schedule-child" loses a child's hand-off; `failAt` is the 1-based count of that
-    /// effect at which it fails.
+    /// The physical-deletion reminder a reclaim hand-off delivers to one DirectoryVersion.
+    let reclaimReminder (directoryVersionId: DirectoryVersionId) correlationId =
+        ReminderDto.CreateWithId
+            (Guid.NewGuid())
+            Grace.Actors.Constants.ActorName.DirectoryVersion
+            $"directoryversion/{directoryVersionId:N}"
+            ownerId
+            organizationId
+            repositoryId
+            ReminderTypes.PhysicalDeletion
+            (getCurrentInstant ())
+            (ReminderState.DirectoryVersionPhysicalDeletion(
+                { DeleteReason = "unit-test"; CorrelationId = correlationId; ReclaimPosition = 0 }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
+            ))
+            correlationId
+
+    /// Wires reclaim to an in-memory edge set with a batch limit, counting per delivery the edge reads, removals,
+    /// releases, confirmations and child hand-offs, and logging them in order. `failOnce` names one effect that fails
+    /// once, after it took effect, the `failAt`th time it happens: "edge-read", "edge-delete", "release", "confirm" or
+    /// "schedule-child".
     let batchedReclaim (present: HashSet<ExactRelationship>) batchLimit (failOnce: string) (failAt: int) =
         let released = Dictionary<ExactRelationship, int>()
         let confirmed = Dictionary<ExactRelationship, int>()
         let scheduled = Dictionary<DirectoryVersionId, int>()
         let pass = Dictionary<string, int>()
         let seen = Dictionary<string, int>()
+        let log = ResizeArray<string * ExactRelationship>()
         let failed = ref false
 
         let bump (counts: Dictionary<'K, int>) key =
@@ -512,9 +534,10 @@ type ManifestContributionAccountingServerTests() =
                             | _ -> 0)
                            + 1
 
-        let effect name =
+        let effect name relationship =
             bump pass name
             bump seen name
+            log.Add((name, relationship))
 
             if name = failOnce
                && seen[name] = failAt
@@ -527,38 +550,48 @@ type ManifestContributionAccountingServerTests() =
                 EnumerateIncoming = fun _ _ _ -> Task.FromResult Array.empty
                 Verify =
                     fun relationship _ ->
-                        bump pass "edge-read"
-
-                        Task.FromResult(
+                        let presence =
                             if present.Contains relationship then
                                 ExactRelationshipPresence.Present
                             else
                                 ExactRelationshipPresence.Absent
-                        )
+
+                        effect "edge-read" relationship
+                        Task.FromResult presence
                 EnsureAbsent =
                     fun relationship _ ->
-                        bump pass "edge-delete"
                         present.Remove relationship |> ignore
+                        effect "edge-delete" relationship
                         Task.FromResult ExactRelationshipWriteOutcome.Changed
                 ReleaseManifest =
                     fun relationship _ _ _ ->
-                        bump released (ExactRelationship.DirectoryVersionManifest relationship)
-                        effect "release"
+                        let edge = ExactRelationship.DirectoryVersionManifest relationship
+                        bump released edge
+                        effect "release" edge
                         Task.FromResult DirectoryVersionActor.Released
                 BatchLimit = batchLimit
                 ConfirmManifestRelease =
                     fun relationship _ _ ->
-                        bump confirmed (ExactRelationship.DirectoryVersionManifest relationship)
-                        effect "confirm"
+                        let edge = ExactRelationship.DirectoryVersionManifest relationship
+                        bump confirmed edge
+                        effect "confirm" edge
                         Task.CompletedTask
             }
 
         let scheduleChild (relationship: ParentChildRelationship) =
             bump scheduled relationship.ChildDirectoryVersionId
-            effect "schedule-child"
+            effect "schedule-child" (ExactRelationship.ParentChild relationship)
             Task.CompletedTask
 
-        { Dependencies = dependencies; ScheduleChild = scheduleChild; Released = released; Confirmed = confirmed; Scheduled = scheduled; Pass = pass }
+        {
+            Dependencies = dependencies
+            ScheduleChild = scheduleChild
+            Released = released
+            Confirmed = confirmed
+            Scheduled = scheduled
+            Pass = pass
+            Log = log
+        }
 
     /// How many confirmations and child hand-offs were made again for an item that already had one.
     let repeatedEffects (reclaim: BatchedReclaim) =
@@ -567,11 +600,107 @@ type ManifestContributionAccountingServerTests() =
         + (reclaim.Scheduled.Values
            |> Seq.sumBy (fun count -> count - 1))
 
-    /// One pass's count of an effect, zero when it didn't happen.
-    let passCount (reclaim: BatchedReclaim) name =
-        match reclaim.Pass.TryGetValue name with
+    /// A delivery's count of an effect, zero when it didn't happen.
+    let deliveryCount (delivery: ReclaimDelivery) name =
+        match delivery.Counts.TryGetValue name with
         | true, value -> value
         | _ -> 0
+
+    /// The position a DirectoryVersion reclaim reminder holds.
+    let savedPosition (reminder: ReminderDto) =
+        match reminder.State with
+        | ReminderState.DirectoryVersionPhysicalDeletion state -> state.ReclaimPosition
+        | other -> failwith $"Not a DirectoryVersion reclaim reminder: {other}."
+
+    /// A reminder as a Server reads it back after a restart: saved and loaded through its stored JSON.
+    let afterRestart (reminder: ReminderDto) =
+        let wrapper = ReminderWrapper()
+        wrapper.Reminder <- reminder
+
+        (Text.Json.JsonSerializer.Deserialize<ReminderWrapper>(
+            Text.Json.JsonSerializer.Serialize(wrapper, Constants.JsonSerializerOptions),
+            Constants.JsonSerializerOptions
+        ))
+            .Reminder
+
+    /// Delivers a reclaim reminder as the Reminder grain does until the DirectoryVersion clears: each delivery reclaims
+    /// from the reminder's saved position, and a delivery that hasn't finished answers the DirectoryVersion's retryable
+    /// error, which the Reminder turns into its deferral. A delivery that throws saves nothing and is delivered again.
+    /// `beforeDelivery` runs before each delivery with its 0-based number; `restart` reads the reminder back through
+    /// storage after every deferral, as a restarted Server does.
+    let deliverReclaimUntilClear (reclaim: BatchedReclaim) (dto: DirectoryVersionDto) (restart: bool) (beforeDelivery: int -> unit) =
+        task {
+            let metadata = EventMetadata.New "reclaim-batched" "unit-test"
+            let condemned = { dto with DeletedAt = Some(getCurrentInstant ()) }
+            let deliveries = ResizeArray<ReclaimDelivery>()
+            let mutable reminder = reclaimReminder currentDirectoryVersionId "reclaim-batched"
+            let mutable isCondemned = false
+            let mutable finished = false
+
+            while not finished && deliveries.Count < 200 do
+                beforeDelivery deliveries.Count
+                reclaim.Pass.Clear()
+
+                try
+                    let! outcome =
+                        DirectoryVersionActor.reclaimWith
+                            reclaim.Dependencies
+                            (fun () ->
+                                isCondemned <- true
+                                Task.CompletedTask)
+                            reclaim.ScheduleChild
+                            (if isCondemned then condemned else dto)
+                            metadata
+                            (savedPosition reminder)
+                            CancellationToken.None
+
+                    deliveries.Add { Disposition = getDiscriminatedUnionCaseName outcome.Disposition; Counts = Dictionary(reclaim.Pass) }
+
+                    match outcome.Disposition with
+                    | DirectoryVersionActor.PhysicalDeletionDisposition.ReadyToClear -> finished <- true
+                    | DirectoryVersionActor.PhysicalDeletionDisposition.BlockedByIncomingRelationship -> failwith "Nothing reaches this DirectoryVersion."
+                    | _ ->
+                        let answer = Error(DirectoryVersionActor.reclaimError outcome metadata.CorrelationId)
+                        let deferred = Grace.Actors.Reminder.deferredReminder reminder answer
+                        reminder <- if restart then afterRestart deferred else deferred
+                with
+                | :? TimeoutException -> deliveries.Add { Disposition = "Interrupted"; Counts = Dictionary(reclaim.Pass) }
+
+            Assert.That(finished, Is.True, "The reclaim clears.")
+            return deliveries
+        }
+
+    /// Asserts the bound every delivery keeps: at most the limit of edge reads, removals, releases, and confirmations
+    /// and hand-offs together.
+    let assertEachDeliveryWithinTheLimit (deliveries: ResizeArray<ReclaimDelivery>) =
+        let limit = DirectoryVersionActor.DefaultReclaimBatchSize
+
+        for delivery in deliveries do
+            Assert.That(deliveryCount delivery "edge-read", Is.LessThanOrEqualTo limit, "A delivery reads at most the limit of edges.")
+            Assert.That(deliveryCount delivery "edge-delete", Is.LessThanOrEqualTo limit, "A delivery removes at most the limit of edges.")
+            Assert.That(deliveryCount delivery "release", Is.LessThanOrEqualTo limit, "A delivery releases at most the limit of manifests.")
+
+            Assert.That(
+                deliveryCount delivery "confirm"
+                + deliveryCount delivery "schedule-child",
+                Is.LessThanOrEqualTo limit,
+                "A delivery makes at most the limit of confirmations and hand-offs."
+            )
+
+    /// Asserts no follow-up was lost: every manifest edge's last removal is followed by its confirmation, every child
+    /// link's by its hand-off, and every child, its link written or not, is handed its reclaim.
+    let assertEveryFollowUpAfterItsRemoval (reclaim: BatchedReclaim) (edges: ResizeArray<ExactRelationship>) =
+        let lastIndex name edge = reclaim.Log.FindLastIndex(fun (entry, relationship) -> entry = name && relationship = edge)
+
+        for edge in edges do
+            let followUp =
+                match edge with
+                | ExactRelationship.DirectoryVersionManifest _ -> "confirm"
+                | _ -> "schedule-child"
+
+            let last = lastIndex followUp edge
+            Assert.That(last, Is.GreaterThanOrEqualTo 0, $"{edge} gets its {followUp}.")
+            Assert.That(last, Is.GreaterThan(lastIndex "edge-delete" edge), $"{edge}'s {followUp} follows its last removal.")
 
     /// An in-memory exact relationship store that answers each partition from its edges, as the Cosmos store does.
     let inMemoryExactStore (present: HashSet<ExactRelationship>) =
@@ -660,22 +789,6 @@ type ManifestContributionAccountingServerTests() =
             methodInfo.Invoke(target, arguments)
         with
         | :? System.Reflection.TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException
-
-    /// The physical-deletion reminder a reclaim hand-off delivers to one DirectoryVersion.
-    let reclaimReminder (directoryVersionId: DirectoryVersionId) correlationId =
-        ReminderDto.CreateWithId
-            (Guid.NewGuid())
-            Grace.Actors.Constants.ActorName.DirectoryVersion
-            $"directoryversion/{directoryVersionId:N}"
-            ownerId
-            organizationId
-            repositoryId
-            ReminderTypes.PhysicalDeletion
-            (getCurrentInstant ())
-            (ReminderState.DirectoryVersionPhysicalDeletion(
-                { DeleteReason = "unit-test"; CorrelationId = correlationId }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
-            ))
-            correlationId
 
     /// A manifest contribution workflow that accepts every start.
     let acceptingWorkflow correlationId =
@@ -2031,16 +2144,17 @@ type ManifestContributionAccountingServerTests() =
             let calls = ResizeArray<string>()
             let dependencies, condemn, scheduleChild = recordingReclaim present [| incoming |] calls
 
-            let! disposition =
+            let! outcome =
                 DirectoryVersionActor.reclaimWith
                     dependencies
                     condemn
                     scheduleChild
                     dto
                     (EventMetadata.New "reclaim-reachable" "unit-test")
+                    0
                     CancellationToken.None
 
-            Assert.That(disposition, Is.EqualTo(DirectoryVersionActor.PhysicalDeletionDisposition.BlockedByIncomingRelationship))
+            Assert.That(outcome.Disposition, Is.EqualTo(DirectoryVersionActor.PhysicalDeletionDisposition.BlockedByIncomingRelationship))
             Assert.That(calls, Is.EqualTo<string array>([| "check-incoming" |]), "A reachable DirectoryVersion is only looked at.")
             Assert.That(present.Contains manifestEdge, Is.True)
         }
@@ -2088,16 +2202,17 @@ type ManifestContributionAccountingServerTests() =
                             DirectoryVersionActor.readIncomingRelationship store repository directoryVersion cancellationToken
                 }
 
-            let! disposition =
+            let! outcome =
                 DirectoryVersionActor.reclaimWith
                     dependencies
                     condemn
                     scheduleChild
                     dto
                     (EventMetadata.New "reclaim-cosmos-rows" "unit-test")
+                    0
                     CancellationToken.None
 
-            Assert.That(disposition, Is.EqualTo(DirectoryVersionActor.PhysicalDeletionDisposition.BlockedByIncomingRelationship))
+            Assert.That(outcome.Disposition, Is.EqualTo(DirectoryVersionActor.PhysicalDeletionDisposition.BlockedByIncomingRelationship))
             Assert.That(calls, Is.EqualTo<string array>([| "check-incoming" |]), "A held root is never condemned or released.")
         }
 
@@ -2231,9 +2346,9 @@ type ManifestContributionAccountingServerTests() =
             let dependencies, condemn, scheduleChild = recordingReclaim present Array.empty calls
             let metadata = EventMetadata.New "reclaim-unreachable" "unit-test"
 
-            let! disposition = DirectoryVersionActor.reclaimWith dependencies condemn scheduleChild dto metadata CancellationToken.None
+            let! outcome = DirectoryVersionActor.reclaimWith dependencies condemn scheduleChild dto metadata 0 CancellationToken.None
 
-            Assert.That(disposition, Is.EqualTo(DirectoryVersionActor.PhysicalDeletionDisposition.ReadyToClear))
+            Assert.That(outcome.Disposition, Is.EqualTo(DirectoryVersionActor.PhysicalDeletionDisposition.ReadyToClear))
 
             Assert.That(
                 calls,
@@ -2258,127 +2373,182 @@ type ManifestContributionAccountingServerTests() =
             let dependencies, condemn, scheduleChild = recordingReclaim present [| lateIncoming |] retryCalls
             let condemned = { dto with DeletedAt = Some(getCurrentInstant ()) }
 
-            let! retried = DirectoryVersionActor.reclaimWith dependencies condemn scheduleChild condemned metadata CancellationToken.None
+            let! retried = DirectoryVersionActor.reclaimWith dependencies condemn scheduleChild condemned metadata 0 CancellationToken.None
 
-            Assert.That(retried, Is.EqualTo(DirectoryVersionActor.PhysicalDeletionDisposition.ReadyToClear))
+            Assert.That(retried.Disposition, Is.EqualTo(DirectoryVersionActor.PhysicalDeletionDisposition.ReadyToClear))
 
             Assert.That(
                 retryCalls,
                 Is.EqualTo<string array>(
                     [|
+                        "confirm"
                         $"schedule-child:{childDirectoryVersionId}"
                     |]
                 ),
-                "A condemned retry skips the check and the condemn, and repeats only the last effect, the child's hand-off."
+                "A condemned retry skips the check and the condemn, and repeats each confirmation and hand-off, which are idempotent."
             )
         }
 
-    /// #1401 7A: a directory with more files and child links than one pass may handle is reclaimed over several
-    /// deliveries of its reminder. Each pass releases or unlinks at most the batch limit, repeats no counter call or
-    /// reminder write for work an earlier pass finished except that pass's last one, and the last pass clears it. A
-    /// directory with exactly the limit clears in one pass; one more file or child link takes a second pass.
-    [<TestCase(30, 70, ExpectedResult = "ReadyToClear:100")>]
-    [<TestCase(30, 71, ExpectedResult = "BatchLimitReached:100;ReadyToClear:1")>]
-    [<TestCase(40, 210, ExpectedResult = "BatchLimitReached:100;BatchLimitReached:100;ReadyToClear:50")>]
-    member _.ReclaimHandlesAtMostTheBatchLimitPerPass(fileCount: int, childCount: int) =
+    /// #1401 15A: a directory with more files and child links than one delivery may handle is reclaimed over several
+    /// deliveries of its reminder, each continuing from the position the one before it saved. The walk reads each edge
+    /// once, then reads them all once more to verify nothing came back: 2n reads over ceil(2n / 100) deliveries, at
+    /// most 100 of each kind of I/O per delivery, and no confirmation or hand-off made twice. After a restart the next
+    /// delivery reads from where the last one stopped, not from the start.
+    [<TestCase(30, 70, false, ExpectedResult = "deliveries=2 reads=200 repeats=0")>]
+    [<TestCase(30, 71, false, ExpectedResult = "deliveries=3 reads=202 repeats=0")>]
+    [<TestCase(0, 101, false, ExpectedResult = "deliveries=3 reads=202 repeats=0")>]
+    [<TestCase(101, 0, false, ExpectedResult = "deliveries=3 reads=202 repeats=0")>]
+    [<TestCase(40, 210, false, ExpectedResult = "deliveries=5 reads=500 repeats=0")>]
+    [<TestCase(40, 210, true, ExpectedResult = "deliveries=5 reads=500 repeats=0")>]
+    [<TestCase(0, 1000, false, ExpectedResult = "deliveries=20 reads=2000 repeats=0")>]
+    [<TestCase(0, 1000, true, ExpectedResult = "deliveries=20 reads=2000 repeats=0")>]
+    member _.ReclaimDeliveriesStayWithinTheLimitAndContinueWhereTheyStopped(fileCount: int, childCount: int, restart: bool) =
         task {
             let dto, edges = wideDirectoryVersion fileCount childCount
             let present = HashSet<ExactRelationship>(edges)
             let reclaim = batchedReclaim present DirectoryVersionActor.DefaultReclaimBatchSize String.Empty 0
-            let metadata = EventMetadata.New "reclaim-batched" "unit-test"
-            let condemned = { dto with DeletedAt = Some(getCurrentInstant ()) }
-            let passes = ResizeArray<string>()
-            let mutable finished = false
-            let mutable first = true
+            let! deliveries = deliverReclaimUntilClear reclaim dto restart ignore
 
-            while not finished && passes.Count < 10 do
-                reclaim.Pass.Clear()
+            assertEachDeliveryWithinTheLimit deliveries
 
-                let! disposition =
-                    DirectoryVersionActor.reclaimWith
-                        reclaim.Dependencies
-                        (fun () -> Task.CompletedTask)
-                        reclaim.ScheduleChild
-                        (if first then dto else condemned)
-                        metadata
-                        CancellationToken.None
+            let reads =
+                reclaim.Log
+                |> Seq.filter (fun (name, _) -> name = "edge-read")
+                |> Seq.map snd
+                |> Seq.toArray
 
-                first <- false
-                let work = passCount reclaim "edge-delete"
+            Assert.That(reads, Is.EqualTo(Array.append (edges.ToArray()) (edges.ToArray())), "Each edge is read once to work and once to verify.")
 
-                Assert.That(work, Is.LessThanOrEqualTo DirectoryVersionActor.DefaultReclaimBatchSize, "A pass unlinks at most the limit.")
-
-                Assert.That(
-                    passCount reclaim "release"
-                    + passCount reclaim "confirm"
-                    + passCount reclaim "schedule-child",
-                    Is.LessThanOrEqualTo(2 * DirectoryVersionActor.DefaultReclaimBatchSize),
-                    "A pass makes at most one release and one confirm per file it handles, or one hand-off per child link."
-                )
-
-                match disposition with
-                | DirectoryVersionActor.PhysicalDeletionDisposition.ReadyToClear ->
-                    finished <- true
-                    passes.Add $"ReadyToClear:{work}"
-                | DirectoryVersionActor.PhysicalDeletionDisposition.BatchLimitReached -> passes.Add $"BatchLimitReached:{work}"
-                | other -> Assert.Fail $"Unexpected disposition {other}."
+            Assert.That(
+                deliveries
+                |> Seq.map (fun delivery -> delivery.Disposition)
+                |> Seq.toArray,
+                Is.EqualTo(Array.append (Array.create (deliveries.Count - 1) "BatchLimitReached") [| "ReadyToClear" |])
+            )
 
             Assert.That(present, Is.Empty, "Every file and child link is gone once the directory is clear.")
             Assert.That(reclaim.Released.Values |> Seq.forall ((=) 1), Is.True, "Each manifest is released once.")
             Assert.That(reclaim.Released.Count, Is.EqualTo fileCount)
             Assert.That(reclaim.Confirmed.Count, Is.EqualTo fileCount, "Each release is confirmed.")
             Assert.That(reclaim.Scheduled.Count, Is.EqualTo childCount, "Each child is handed its reclaim.")
-
-            // A pass can't tell whether the one before it stopped at the limit or was interrupted, so it repeats the
-            // confirmation or hand-off of the last item that pass finished, once. Both are idempotent.
-            Assert.That(repeatedEffects reclaim, Is.EqualTo(passes.Count - 1), "Each later pass repeats one earlier effect.")
-            return String.Join(";", passes)
+            assertEveryFollowUpAfterItsRemoval reclaim edges
+            return $"deliveries={deliveries.Count} reads={reads.Length} repeats={repeatedEffects reclaim}"
         }
 
-    /// #1401 7A: a pass interrupted after a confirmation or a child hand-off took effect but before it answered (the
-    /// reminder then redelivers it). Each later pass repeats only the last effect before it, then carries on, so no
-    /// release is unconfirmed and no child misses its reclaim.
-    [<TestCase("confirm", 25)>]
-    [<TestCase("schedule-child", 40)>]
-    [<TestCase("schedule-child", 70)>]
-    member _.InterruptedReclaimPassRepeatsOnlyItsLastEffect(failOnce: string, failAt: int) =
+    /// #1401 15A: a child link whose edge was never written (accounting hasn't run, or stopped) is still a child of the
+    /// directory, so it is handed its reclaim like every other child: absent links before, between and after written
+    /// ones, and in a list long enough to take many deliveries.
+    [<TestCase(0, 5, "1,2")>]
+    [<TestCase(2, 3, "3")>]
+    [<TestCase(30, 71, "1,30,31,50,71")>]
+    [<TestCase(0, 1000, "1,150,499,500,999,1000")>]
+    member _.ReclaimHandsOffChildLinksWhoseEdgesWereNeverWritten(fileCount: int, childCount: int, neverWritten: string) =
         task {
-            let fileCount, childCount = 30, 150
             let dto, edges = wideDirectoryVersion fileCount childCount
             let present = HashSet<ExactRelationship>(edges)
-            let reclaim = batchedReclaim present DirectoryVersionActor.DefaultReclaimBatchSize failOnce failAt
-            let metadata = EventMetadata.New "reclaim-interrupted" "unit-test"
-            let condemned = { dto with DeletedAt = Some(getCurrentInstant ()) }
 
-            let interrupted =
-                DirectoryVersionActor.reclaimWith reclaim.Dependencies (fun () -> Task.CompletedTask) reclaim.ScheduleChild dto metadata CancellationToken.None
+            for child in neverWritten.Split(',') |> Array.map int do
+                present.Remove edges[fileCount + child - 1]
+                |> ignore
 
-            let! _ = Assert.ThrowsAsync<TimeoutException>(Func<Task>(fun () -> interrupted))
-            let mutable finished = false
-            let mutable passes = 0
+            let reclaim = batchedReclaim present DirectoryVersionActor.DefaultReclaimBatchSize String.Empty 0
+            let! deliveries = deliverReclaimUntilClear reclaim dto false ignore
 
-            while not finished && passes < 10 do
-                passes <- passes + 1
-
-                match!
-                    DirectoryVersionActor.reclaimWith
-                        reclaim.Dependencies
-                        (fun () -> Task.CompletedTask)
-                        reclaim.ScheduleChild
-                        condemned
-                        metadata
-                        CancellationToken.None
-                    with
-                | DirectoryVersionActor.PhysicalDeletionDisposition.ReadyToClear -> finished <- true
-                | DirectoryVersionActor.PhysicalDeletionDisposition.BatchLimitReached -> ()
-                | other -> Assert.Fail $"Unexpected disposition {other}."
-
+            assertEachDeliveryWithinTheLimit deliveries
             Assert.That(present, Is.Empty)
-            Assert.That(reclaim.Released.Values |> Seq.forall ((=) 1), Is.True, "Each manifest is released once.")
-            Assert.That(reclaim.Confirmed.Count, Is.EqualTo fileCount, "Every release is confirmed.")
-            Assert.That(reclaim.Scheduled.Count, Is.EqualTo childCount, "Every child is handed its reclaim.")
+            Assert.That(reclaim.Scheduled.Count, Is.EqualTo childCount, "Every child, its link written or not, is handed its reclaim.")
+            Assert.That(reclaim.Confirmed.Count, Is.EqualTo fileCount)
+            assertEveryFollowUpAfterItsRemoval reclaim edges
+        }
 
-            Assert.That(repeatedEffects reclaim, Is.EqualTo passes, "Each pass after the interrupted one repeats only the last effect before it.")
+    /// #1401 15A: a delivery interrupted at any point (after any edge read, removal, release, confirmation or hand-off
+    /// took effect, before it answered) saves nothing, so the reminder's next delivery redoes that delivery's positions.
+    /// No confirmation or hand-off is lost, including for child links never written next to the interruption, and no
+    /// delivery goes over the limit.
+    [<TestCase("edge-read")>]
+    [<TestCase("edge-delete")>]
+    [<TestCase("release")>]
+    [<TestCase("confirm")>]
+    [<TestCase("schedule-child")>]
+    member _.AnInterruptedReclaimDeliveryLosesNoFollowUp(failOnce: string) =
+        task {
+            let fileCount, childCount = 30, 171
+            let neverWritten = [| 3; 70; 71; 100 |]
+            let mutable windows = 0
+            let mutable failAt = 1
+            let mutable interrupted = true
+
+            // Every occurrence of the effect, one interruption per run, until a run has none left to interrupt.
+            while interrupted do
+                let dto, edges = wideDirectoryVersion fileCount childCount
+                let present = HashSet<ExactRelationship>(edges)
+
+                for child in neverWritten do
+                    present.Remove edges[fileCount + child - 1]
+                    |> ignore
+
+                let reclaim = batchedReclaim present DirectoryVersionActor.DefaultReclaimBatchSize failOnce failAt
+                let! deliveries = deliverReclaimUntilClear reclaim dto false ignore
+
+                interrupted <-
+                    deliveries
+                    |> Seq.exists (fun delivery -> delivery.Disposition = "Interrupted")
+
+                if interrupted then windows <- windows + 1
+                assertEachDeliveryWithinTheLimit deliveries
+                Assert.That(present, Is.Empty, $"Interrupted at {failOnce} #{failAt}.")
+                Assert.That(reclaim.Scheduled.Count, Is.EqualTo childCount, $"Interrupted at {failOnce} #{failAt}: every child is handed its reclaim.")
+                Assert.That(reclaim.Confirmed.Count, Is.EqualTo fileCount, $"Interrupted at {failOnce} #{failAt}: every release is confirmed.")
+                assertEveryFollowUpAfterItsRemoval reclaim edges
+                failAt <- failAt + 1
+
+            Assert.That(windows, Is.GreaterThan 0)
+        }
+
+    /// #1401 15A: an edge written again behind the walk (accounting that read a retained Reference just before it
+    /// was deleted) is found when the verifying read reaches it. The walk goes back to that item, removes the edge and
+    /// hands off or confirms again, and verifies every edge again from the start before the directory clears, as the
+    /// old final read did. An edge written ahead of the walk is simply handled when the walk reaches it.
+    /// Positions of this 201-item directory: 0-200 work, 201-401 verify; each delivery handles 100.
+    [<TestCase(1,
+               34,
+               true,
+               ExpectedResult = "BatchLimitReached;BatchLimitReached;OutgoingRelationshipStillPresent;BatchLimitReached;BatchLimitReached;BatchLimitReached;ReadyToClear")>]
+    [<TestCase(3,
+               150,
+               true,
+               ExpectedResult = "BatchLimitReached;BatchLimitReached;BatchLimitReached;OutgoingRelationshipStillPresent;BatchLimitReached;BatchLimitReached;ReadyToClear")>]
+    [<TestCase(1, 150, false, ExpectedResult = "BatchLimitReached;BatchLimitReached;BatchLimitReached;BatchLimitReached;ReadyToClear")>]
+    member _.AnEdgeWrittenAgainDuringReclaimIsFoundBeforeTheDirectoryClears(afterDelivery: int, item: int, writtenAtStart: bool) =
+        task {
+            let fileCount, childCount = 30, 171
+            let dto, edges = wideDirectoryVersion fileCount childCount
+            let present = HashSet<ExactRelationship>(edges)
+            if not writtenAtStart then present.Remove edges[item] |> ignore
+            let reclaim = batchedReclaim present DirectoryVersionActor.DefaultReclaimBatchSize String.Empty 0
+            let returning = edges[item]
+
+            let! deliveries = deliverReclaimUntilClear reclaim dto false (fun delivery -> if delivery = afterDelivery then present.Add returning |> ignore)
+
+            assertEachDeliveryWithinTheLimit deliveries
+            Assert.That(present, Is.Empty, "The edge written again is gone before the directory clears.")
+            assertEveryFollowUpAfterItsRemoval reclaim edges
+
+            let lastSweep =
+                reclaim.Log
+                |> Seq.filter (fun (name, _) -> name = "edge-read")
+                |> Seq.map snd
+                |> Seq.toArray
+                |> fun reads -> reads[reads.Length - edges.Count ..]
+
+            Assert.That(lastSweep, Is.EqualTo(edges.ToArray()), "Every edge is verified, in order, after the last one is removed.")
+
+            return
+                String.Join(
+                    ";",
+                    deliveries
+                    |> Seq.map (fun delivery -> delivery.Disposition)
+                )
         }
 
     /// #1401 7A: the batch limit is a Server setting. Unset or blank uses 100; anything but a positive integer is a
@@ -3280,7 +3450,7 @@ type ManifestContributionAccountingServerTests() =
                     ReminderTypes.PhysicalDeletion
                     metadata.Timestamp
                     (ReminderState.DirectoryVersionPhysicalDeletion(
-                        { DeleteReason = "unit-test"; CorrelationId = correlationId }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
+                        { DeleteReason = "unit-test"; CorrelationId = correlationId; ReclaimPosition = 0 }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
                     ))
                     correlationId
 
@@ -4023,7 +4193,7 @@ type ManifestContributionAccountingServerTests() =
                                 ReminderTypes.PhysicalDeletion
                                 metadata.Timestamp
                                 (ReminderState.DirectoryVersionPhysicalDeletion(
-                                    { DeleteReason = "unit-test"; CorrelationId = correlationId }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
+                                    { DeleteReason = "unit-test"; CorrelationId = correlationId; ReclaimPosition = 0 }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
                                 ))
                                 correlationId
 
