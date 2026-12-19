@@ -29,6 +29,17 @@ type IGatedBranchActor =
     inherit IBranchActor
     inherit Orleans.IGrainBase
 
+/// Reclaim effects recorded by `batchedReclaim`, counted overall and for the current pass.
+type BatchedReclaim =
+    {
+        Dependencies: Grace.Actors.DirectoryVersion.PhysicalDeletionDependencies
+        ScheduleChild: ParentChildRelationship -> Task
+        Released: Dictionary<ExactRelationship, int>
+        Confirmed: Dictionary<ExactRelationship, int>
+        Scheduled: Dictionary<DirectoryVersionId, int>
+        Pass: Dictionary<string, int>
+    }
+
 /// Covers the narrow Reference-created manifest contribution tracer without starting Aspire resources.
 [<Parallelizable(ParallelScope.All)>]
 type ManifestContributionAccountingServerTests() =
@@ -235,6 +246,7 @@ type ManifestContributionAccountingServerTests() =
                             loseOnce "remove"
                             return DirectoryVersionActor.Released
                     }
+            BatchLimit = 100
             ConfirmManifestRelease =
                 fun relationship metadata _ ->
                     task {
@@ -278,6 +290,7 @@ type ManifestContributionAccountingServerTests() =
                     fun _ _ _ _ ->
                         calls.Add "release"
                         Task.FromResult DirectoryVersionActor.Released
+                BatchLimit = 100
                 ConfirmManifestRelease =
                     fun _ _ _ ->
                         calls.Add "confirm"
@@ -293,6 +306,138 @@ type ManifestContributionAccountingServerTests() =
             Task.CompletedTask
 
         dependencies, condemn, scheduleChild
+
+    /// A finalized manifest whose content hash and only block are numbered `index`, so every file has its own manifest.
+    let numberedManifest (index: int) =
+        let manifest =
+            FileManifest.Create(
+                ManifestAddress String.Empty,
+                ChunkingSuiteId "fixed-v1",
+                FileContentHash(index.ToString("x64")),
+                4L,
+                storagePoolId,
+                [
+                    ContentBlock.Create(ContentBlockAddress((index + 0x100000).ToString("x64")), 0L, 4L)
+                ]
+            )
+
+        { manifest with ManifestAddress = ContentAddress.computeManifestAddressForManifest manifest }
+
+    /// A DirectoryVersion with `fileCount` manifest-backed files and `childCount` child directories, and the outgoing
+    /// edges it holds: each file's manifest edge first, then each child link, the order reclaim walks them.
+    let wideDirectoryVersion fileCount childCount =
+        let files = List<FileVersion>()
+        let children = List<DirectoryVersionId>()
+        let edges = ResizeArray<ExactRelationship>()
+
+        for index in 1..fileCount do
+            let manifest = numberedManifest index
+
+            let file =
+                FileVersion.CreateWithHashes (RelativePath $"file-{index}.bin") (Sha256Hash $"sha-{index}") (Blake3Hash(index.ToString("x64"))) "" true 4L
+
+            file.ContentReference <- FileContentReference.FileManifest manifest
+            files.Add file
+
+            edges.Add(
+                ExactRelationship.DirectoryVersionManifest
+                    {
+                        RepositoryId = repositoryId
+                        StoragePoolId = storagePoolId
+                        ManifestAddress = manifest.ManifestAddress
+                        DirectoryVersionId = currentDirectoryVersionId
+                    }
+            )
+
+        for index in 1..childCount do
+            let childId = Guid($"{index:D8}-7a7a-4000-8000-7a7a7a7a7a7a")
+            children.Add childId
+
+            edges.Add(
+                ExactRelationship.ParentChild
+                    { RepositoryId = repositoryId; ParentDirectoryVersionId = currentDirectoryVersionId; ChildDirectoryVersionId = childId }
+            )
+
+        nestedDirectoryVersionDto currentDirectoryVersionId (RelativePath ".") children files, edges
+
+    /// Wires reclaim to an in-memory edge set with a batch limit, counting per pass the effects that cost a counter call
+    /// or a reminder write and the reads of edges. `failOnce` names one effect that fails once, after it took effect:
+    /// "confirm" loses a confirmation, "schedule-child" loses a child's hand-off; `failAt` is the 1-based count of that
+    /// effect at which it fails.
+    let batchedReclaim (present: HashSet<ExactRelationship>) batchLimit (failOnce: string) (failAt: int) =
+        let released = Dictionary<ExactRelationship, int>()
+        let confirmed = Dictionary<ExactRelationship, int>()
+        let scheduled = Dictionary<DirectoryVersionId, int>()
+        let pass = Dictionary<string, int>()
+        let seen = Dictionary<string, int>()
+        let failed = ref false
+
+        let bump (counts: Dictionary<'K, int>) key =
+            counts[key] <- (match counts.TryGetValue key with
+                            | true, value -> value
+                            | _ -> 0)
+                           + 1
+
+        let effect name =
+            bump pass name
+            bump seen name
+
+            if name = failOnce
+               && seen[name] = failAt
+               && not failed.Value then
+                failed.Value <- true
+                raise (TimeoutException $"{name} reply lost")
+
+        let dependencies: DirectoryVersionActor.PhysicalDeletionDependencies =
+            {
+                EnumerateIncoming = fun _ _ _ -> Task.FromResult Array.empty
+                Verify =
+                    fun relationship _ ->
+                        bump pass "edge-read"
+
+                        Task.FromResult(
+                            if present.Contains relationship then
+                                ExactRelationshipPresence.Present
+                            else
+                                ExactRelationshipPresence.Absent
+                        )
+                EnsureAbsent =
+                    fun relationship _ ->
+                        bump pass "edge-delete"
+                        present.Remove relationship |> ignore
+                        Task.FromResult ExactRelationshipWriteOutcome.Changed
+                ReleaseManifest =
+                    fun relationship _ _ _ ->
+                        bump released (ExactRelationship.DirectoryVersionManifest relationship)
+                        effect "release"
+                        Task.FromResult DirectoryVersionActor.Released
+                BatchLimit = batchLimit
+                ConfirmManifestRelease =
+                    fun relationship _ _ ->
+                        bump confirmed (ExactRelationship.DirectoryVersionManifest relationship)
+                        effect "confirm"
+                        Task.CompletedTask
+            }
+
+        let scheduleChild (relationship: ParentChildRelationship) =
+            bump scheduled relationship.ChildDirectoryVersionId
+            effect "schedule-child"
+            Task.CompletedTask
+
+        { Dependencies = dependencies; ScheduleChild = scheduleChild; Released = released; Confirmed = confirmed; Scheduled = scheduled; Pass = pass }
+
+    /// How many confirmations and child hand-offs were made again for an item that already had one.
+    let repeatedEffects (reclaim: BatchedReclaim) =
+        (reclaim.Confirmed.Values
+         |> Seq.sumBy (fun count -> count - 1))
+        + (reclaim.Scheduled.Values
+           |> Seq.sumBy (fun count -> count - 1))
+
+    /// One pass's count of an effect, zero when it didn't happen.
+    let passCount (reclaim: BatchedReclaim) name =
+        match reclaim.Pass.TryGetValue name with
+        | true, value -> value
+        | _ -> 0
 
     /// An in-memory exact relationship store that answers each partition from its edges, as the Cosmos store does.
     let inMemoryExactStore (present: HashSet<ExactRelationship>) =
@@ -1265,6 +1410,7 @@ type ManifestContributionAccountingServerTests() =
                         fun _ _ _ _ ->
                             releaseCalls <- releaseCalls + 1
                             Task.FromResult Grace.Actors.DirectoryVersion.Released
+                    BatchLimit = 100
                     ConfirmManifestRelease = fun _ _ _ -> Task.CompletedTask
                 }
 
@@ -1343,6 +1489,7 @@ type ManifestContributionAccountingServerTests() =
                                 Task.FromException<Grace.Actors.DirectoryVersion.ManifestReleaseOutcome>(TimeoutException("counter response lost"))
                             else
                                 Task.FromResult Grace.Actors.DirectoryVersion.Released
+                    BatchLimit = 100
                     ConfirmManifestRelease = fun _ _ _ -> Task.CompletedTask
                 }
 
@@ -1380,6 +1527,7 @@ type ManifestContributionAccountingServerTests() =
                             Task.FromResult ExactRelationshipPresence.Present
                     EnsureAbsent = fun _ _ -> Task.FromResult ExactRelationshipWriteOutcome.Changed
                     ReleaseManifest = fun _ _ _ _ -> Task.FromResult Grace.Actors.DirectoryVersion.Released
+                    BatchLimit = 100
                     ConfirmManifestRelease = fun _ _ _ -> Task.CompletedTask
                 }
 
@@ -1417,6 +1565,7 @@ type ManifestContributionAccountingServerTests() =
                         fun _ _ _ _ ->
                             releaseCalls <- releaseCalls + 1
                             Task.FromResult Grace.Actors.DirectoryVersion.Released
+                    BatchLimit = 100
                     ConfirmManifestRelease = fun _ _ _ -> Task.CompletedTask
                 }
 
@@ -1461,6 +1610,7 @@ type ManifestContributionAccountingServerTests() =
                         fun _ _ _ _ ->
                             outgoingCalls <- outgoingCalls + 1
                             Task.FromResult Grace.Actors.DirectoryVersion.Released
+                    BatchLimit = 100
                     ConfirmManifestRelease =
                         fun _ _ _ ->
                             outgoingCalls <- outgoingCalls + 1
@@ -1788,14 +1938,137 @@ type ManifestContributionAccountingServerTests() =
                 retryCalls,
                 Is.EqualTo<string array>(
                     [|
-                        "confirm"
-                        "remove:ParentChild"
                         $"schedule-child:{childDirectoryVersionId}"
                     |]
                 ),
-                "A condemned retry skips the check and the condemn, confirms the gone manifest edge, and repeats the hand-off."
+                "A condemned retry skips the check and the condemn, and repeats only the last effect, the child's hand-off."
             )
         }
+
+    /// #1401 7A: a directory with more files and child links than one pass may handle is reclaimed over several
+    /// deliveries of its reminder. Each pass releases or unlinks at most the batch limit, repeats no counter call or
+    /// reminder write for work an earlier pass finished except that pass's last one, and the last pass clears it. A
+    /// directory with exactly the limit clears in one pass; one more file or child link takes a second pass.
+    [<TestCase(30, 70, ExpectedResult = "ReadyToClear:100")>]
+    [<TestCase(30, 71, ExpectedResult = "BatchLimitReached:100;ReadyToClear:1")>]
+    [<TestCase(40, 210, ExpectedResult = "BatchLimitReached:100;BatchLimitReached:100;ReadyToClear:50")>]
+    member _.ReclaimHandlesAtMostTheBatchLimitPerPass(fileCount: int, childCount: int) =
+        task {
+            let dto, edges = wideDirectoryVersion fileCount childCount
+            let present = HashSet<ExactRelationship>(edges)
+            let reclaim = batchedReclaim present DirectoryVersionActor.DefaultReclaimBatchSize String.Empty 0
+            let metadata = EventMetadata.New "reclaim-batched" "unit-test"
+            let condemned = { dto with DeletedAt = Some(getCurrentInstant ()) }
+            let passes = ResizeArray<string>()
+            let mutable finished = false
+            let mutable first = true
+
+            while not finished && passes.Count < 10 do
+                reclaim.Pass.Clear()
+
+                let! disposition =
+                    DirectoryVersionActor.reclaimWith
+                        reclaim.Dependencies
+                        (fun () -> Task.CompletedTask)
+                        reclaim.ScheduleChild
+                        (if first then dto else condemned)
+                        metadata
+                        CancellationToken.None
+
+                first <- false
+                let work = passCount reclaim "edge-delete"
+
+                Assert.That(work, Is.LessThanOrEqualTo DirectoryVersionActor.DefaultReclaimBatchSize, "A pass unlinks at most the limit.")
+
+                Assert.That(
+                    passCount reclaim "release"
+                    + passCount reclaim "confirm"
+                    + passCount reclaim "schedule-child",
+                    Is.LessThanOrEqualTo(2 * DirectoryVersionActor.DefaultReclaimBatchSize),
+                    "A pass makes at most one release and one confirm per file it handles, or one hand-off per child link."
+                )
+
+                match disposition with
+                | DirectoryVersionActor.PhysicalDeletionDisposition.ReadyToClear ->
+                    finished <- true
+                    passes.Add $"ReadyToClear:{work}"
+                | DirectoryVersionActor.PhysicalDeletionDisposition.BatchLimitReached -> passes.Add $"BatchLimitReached:{work}"
+                | other -> Assert.Fail $"Unexpected disposition {other}."
+
+            Assert.That(present, Is.Empty, "Every file and child link is gone once the directory is clear.")
+            Assert.That(reclaim.Released.Values |> Seq.forall ((=) 1), Is.True, "Each manifest is released once.")
+            Assert.That(reclaim.Released.Count, Is.EqualTo fileCount)
+            Assert.That(reclaim.Confirmed.Count, Is.EqualTo fileCount, "Each release is confirmed.")
+            Assert.That(reclaim.Scheduled.Count, Is.EqualTo childCount, "Each child is handed its reclaim.")
+
+            // A pass can't tell whether the one before it stopped at the limit or was interrupted, so it repeats the
+            // confirmation or hand-off of the last item that pass finished, once. Both are idempotent.
+            Assert.That(repeatedEffects reclaim, Is.EqualTo(passes.Count - 1), "Each later pass repeats one earlier effect.")
+            return String.Join(";", passes)
+        }
+
+    /// #1401 7A: a pass interrupted after a confirmation or a child hand-off took effect but before it answered (the
+    /// reminder then redelivers it). Each later pass repeats only the last effect before it, then carries on, so no
+    /// release is unconfirmed and no child misses its reclaim.
+    [<TestCase("confirm", 25)>]
+    [<TestCase("schedule-child", 40)>]
+    [<TestCase("schedule-child", 70)>]
+    member _.InterruptedReclaimPassRepeatsOnlyItsLastEffect(failOnce: string, failAt: int) =
+        task {
+            let fileCount, childCount = 30, 150
+            let dto, edges = wideDirectoryVersion fileCount childCount
+            let present = HashSet<ExactRelationship>(edges)
+            let reclaim = batchedReclaim present DirectoryVersionActor.DefaultReclaimBatchSize failOnce failAt
+            let metadata = EventMetadata.New "reclaim-interrupted" "unit-test"
+            let condemned = { dto with DeletedAt = Some(getCurrentInstant ()) }
+
+            let interrupted =
+                DirectoryVersionActor.reclaimWith reclaim.Dependencies (fun () -> Task.CompletedTask) reclaim.ScheduleChild dto metadata CancellationToken.None
+
+            let! _ = Assert.ThrowsAsync<TimeoutException>(Func<Task>(fun () -> interrupted))
+            let mutable finished = false
+            let mutable passes = 0
+
+            while not finished && passes < 10 do
+                passes <- passes + 1
+
+                match!
+                    DirectoryVersionActor.reclaimWith
+                        reclaim.Dependencies
+                        (fun () -> Task.CompletedTask)
+                        reclaim.ScheduleChild
+                        condemned
+                        metadata
+                        CancellationToken.None
+                    with
+                | DirectoryVersionActor.PhysicalDeletionDisposition.ReadyToClear -> finished <- true
+                | DirectoryVersionActor.PhysicalDeletionDisposition.BatchLimitReached -> ()
+                | other -> Assert.Fail $"Unexpected disposition {other}."
+
+            Assert.That(present, Is.Empty)
+            Assert.That(reclaim.Released.Values |> Seq.forall ((=) 1), Is.True, "Each manifest is released once.")
+            Assert.That(reclaim.Confirmed.Count, Is.EqualTo fileCount, "Every release is confirmed.")
+            Assert.That(reclaim.Scheduled.Count, Is.EqualTo childCount, "Every child is handed its reclaim.")
+
+            Assert.That(repeatedEffects reclaim, Is.EqualTo passes, "Each pass after the interrupted one repeats only the last effect before it.")
+        }
+
+    /// #1401 7A: the batch limit is a Server setting. Unset or blank uses 100; anything but a positive integer is a
+    /// configuration error that stops the Server from starting.
+    [<TestCase(null, ExpectedResult = "Ok 100")>]
+    [<TestCase("  ", ExpectedResult = "Ok 100")>]
+    [<TestCase("250", ExpectedResult = "Ok 250")>]
+    [<TestCase(" 1 ", ExpectedResult = "Ok 1")>]
+    [<TestCase("0", ExpectedResult = "Error")>]
+    [<TestCase("-5", ExpectedResult = "Error")>]
+    [<TestCase("ten", ExpectedResult = "Error")>]
+    [<TestCase("1.5", ExpectedResult = "Error")>]
+    member _.ReclaimBatchSizeSettingMustBePositive(configured: string) =
+        match DirectoryVersionActor.parseReclaimBatchSize configured with
+        | Ok value -> $"Ok {value}"
+        | Error error ->
+            Assert.That(error, Does.Contain Grace.Shared.Constants.EnvironmentVariables.GraceReclaimBatchSize)
+            "Error"
 
     /// Reference creation leaves the root relationship to background accounting. A root already reclaimed or
     /// marked for deletion must still fail validation, including after interrupted writes and stale reads.

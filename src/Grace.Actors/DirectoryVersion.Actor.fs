@@ -570,6 +570,8 @@ module DirectoryVersion =
         /// A manifest's counter already holds its maximum unconfirmed removals; deletion stopped before releasing it
         /// and retries later.
         | WaitingForManifestCounterCapacity
+        /// This pass released or unlinked as many files and child links as it may; the next delivery continues.
+        | BatchLimitReached
         | ReadyToClear
 
     /// Reports whether the counter applied a manifest release or refused it because its pending list is full.
@@ -586,7 +588,16 @@ module DirectoryVersion =
             ReleaseManifest: DirectoryVersionManifestRelationship -> FileManifest -> EventMetadata -> CancellationToken -> Task<ManifestReleaseOutcome>
             /// Tells the counter the manifest edge is gone, so it can drop the release's pending entry.
             ConfirmManifestRelease: DirectoryVersionManifestRelationship -> EventMetadata -> CancellationToken -> Task
+            /// The most files and child links one pass releases or unlinks; a positive number.
+            BatchLimit: int
         }
+
+    /// How many files and child links one reclaim pass releases or unlinks when `grace__reclaim__batch_size` is unset.
+    [<Literal>]
+    let DefaultReclaimBatchSize = 100
+
+    /// Stub until the limit is implemented: always the default.
+    let parseReclaimBatchSize (configured: string) : Result<int, string> = Ok DefaultReclaimBatchSize
 
     /// Builds the counter operation id for releasing one exact DirectoryVersion-manifest relationship. The release and
     /// its confirmation use the same id.
@@ -997,6 +1008,7 @@ module DirectoryVersion =
                     fun relationship manifest metadata cancellationToken ->
                         this.ReleaseManifestContribution(relationship, manifest, metadata, cancellationToken)
                 ConfirmManifestRelease = fun relationship metadata _ -> this.ConfirmManifestRelease(relationship, metadata)
+                BatchLimit = DefaultReclaimBatchSize
             }
 
         /// Runs the paginated incoming check and restart-safe outgoing convergence for physical deletion.
@@ -1041,6 +1053,7 @@ module DirectoryVersion =
                 | OutgoingRelationshipStillPresent -> "DirectoryVersion physical deletion retained state because outgoing exact evidence is still present."
                 | WaitingForManifestCounterCapacity ->
                     "DirectoryVersion physical deletion is waiting for a manifest counter to confirm earlier removals; retry later."
+                | BatchLimitReached -> "DirectoryVersion reclaim reached its limit of files and child links for one pass; it continues on its next delivery."
                 | ReadyToClear -> invalidArg (nameof disposition) "Ready-to-clear physical deletion is not an error."
 
             (GraceError.Create message correlationId)
