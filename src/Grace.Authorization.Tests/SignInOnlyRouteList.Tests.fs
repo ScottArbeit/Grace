@@ -212,15 +212,6 @@ type SignInOnlyRouteListTests() =
                               "listContents"
                           ]
                       gaps
-                          "/directory"
-                          [
-                              "get"
-                              "getByDirectoryIds"
-                              "getBySha256Hash"
-                              "getByBlake3Hash"
-                              "getDirectoryVersionsRecursive"
-                          ]
-                      gaps
                           "/promotion-set"
                           [
                               "get"

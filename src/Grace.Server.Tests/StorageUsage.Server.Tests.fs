@@ -68,15 +68,28 @@ module ExpiredReferenceReclaimHelpers =
             return if reminder.ReminderTime = Instant.MinValue then None else Some reminder
         }
 
-    /// Delivers one stored reminder the way the reminder service does: `Remind`, then `Delete` when the answer is Ok.
-    /// Returns the answer and the reminder as stored afterwards, so a `Delete` that storage didn't apply shows.
+    /// After an Ok answer, deletes a delivered reminder the way the reminder service does: a DirectoryVersion's only
+    /// while it is still the one delivered, any other unconditionally.
+    let deleteDeliveredAsync (deadline: DateTime) (client: IClusterClient) (reminder: ReminderDto) =
+        task {
+            let actor = client.GetGrain<IReminderActor>(reminder.ReminderId)
+
+            if reminder.ActorName = Grace.Actors.Constants.ActorName.DirectoryVersion then
+                let! _ = within deadline (TimeSpan.FromSeconds 30.0) (actor.DeleteIfUnchanged reminder reminder.CorrelationId)
+                ()
+            else
+                do! withinAction deadline (TimeSpan.FromSeconds 30.0) (actor.Delete reminder.CorrelationId)
+        }
+
+    /// Delivers one stored reminder the way the reminder service does: `Remind`, then the delete when the answer is Ok.
+    /// Returns the answer and the reminder as stored afterwards, so a delete that storage didn't apply shows.
     let deliverOnceAsync (deadline: DateTime) (client: IClusterClient) (reminder: ReminderDto) =
         task {
             let actor = client.GetGrain<IReminderActor>(reminder.ReminderId)
             let! answer = within deadline (TimeSpan.FromMinutes 2.0) (actor.Remind reminder.CorrelationId)
 
             match answer with
-            | Ok () -> do! withinAction deadline (TimeSpan.FromSeconds 30.0) (actor.Delete reminder.CorrelationId)
+            | Ok () -> do! deleteDeliveredAsync deadline client reminder
             | Error _ -> ()
 
             let! after = tryGetReminderAsync client reminder.ReminderId
@@ -1275,6 +1288,505 @@ type StorageUsageAspireTests() =
                     })
 
             do! waitForManifestBytesThroughRetries repositoryId 0L "After the last holder expires the reading is zero, not missing."
+        }
+
+    /// #1401: a Checkpoint's background accounting reads it live, and is held at its root-edge write while it and a
+    /// Save of the same root are physically deleted. The held write then lands for a Reference that is gone. Each
+    /// ordering ends with nothing counted for the deleted References: the late edge is removed and the root's reclaim is
+    /// requested again under its usual id. When the Save is still live it keeps the tree, its bytes, and its edge. In
+    /// `request-during-reclaim` the request lands after the Checkpoint's reclaim answered and before its delivery
+    /// deletes it, and must survive that delete.
+    ///
+    /// Real: the Save and Checkpoint creates, their expiries and the reclaims they hand off, delivered through the Reminder
+    /// grains, every edge read and write against the emulator's Cosmos container, and the production accounting
+    /// function. Forced: the Checkpoint's root edge is removed first to restore the state before its first accounting
+    /// write, the accounting is held around that write, and its Reference reads go through `/branch/getReference`.
+    [<NonParallelizable>]
+    [<TestCase("write-then-reclaim")>]
+    [<TestCase("reclaim-then-write")>]
+    [<TestCase("save-still-holds-the-root")>]
+    [<TestCase("request-during-reclaim")>]
+    member _.``a root edge written after its Reference is deleted is removed and the root reclaimed``(ordering: string) =
+        task {
+            let saveStaysLive = (ordering = "save-still-holds-the-root")
+            let! state = AspireTestHost.startAsync testUserId
+            let! repositoryId = RestartDurabilityHelpers.createRepositoryAsync "late-root"
+            let repositoryGuid = Guid.Parse repositoryId
+            let! repository = ExpiredReferenceReclaimHelpers.getRepositoryAsync repositoryGuid
+            let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
+            let branch = branches |> Seq.head
+
+            for route in
+                [
+                    "/branch/enableSave"
+                    "/branch/enableCheckpoint"
+                ] do
+                let enable = Parameters.Branch.EnableFeatureParameters()
+                enable.OwnerId <- ownerId
+                enable.OrganizationId <- organizationId
+                enable.RepositoryId <- repositoryId
+                enable.BranchId <- string branch.BranchId
+                enable.Enabled <- true
+                enable.CorrelationId <- generateCorrelationId ()
+                use! response = Client.PostAsync(route, createJsonContent enable)
+                let! body = response.Content.ReadAsStringAsync()
+                Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, body)
+
+            let! manifest, file = createManifestFileStartingWith repositoryId 41uy
+            let leaf = BranchServerTestHelpers.createDirectoryVersionWithFile repositoryId (RelativePath "late-root") file
+            let root = BranchServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId Constants.RootDirectoryPath [ leaf ]
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ leaf; root ]
+
+            let createReference (route: string) =
+                task {
+                    let referenceId = Guid.NewGuid()
+                    let parameters = Parameters.Branch.CreateReferenceParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- organizationId
+                    parameters.RepositoryId <- repositoryId
+                    parameters.BranchId <- string branch.BranchId
+                    parameters.ReferenceId <- referenceId
+                    parameters.DirectoryVersionId <- root.DirectoryVersionId
+                    parameters.Sha256Hash <- root.Sha256Hash
+                    parameters.Blake3Hash <- root.Blake3Hash
+                    parameters.Message <- "#1401 late root accounting"
+                    parameters.CorrelationId <- generateCorrelationId ()
+                    use! response = Client.PostAsync(route, createJsonContent parameters)
+                    let! body = response.Content.ReadAsStringAsync()
+                    Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, body)
+                    return referenceId
+                }
+
+            let saveCreatedNoEarlierThan = getCurrentInstant ()
+            let! saveReferenceId = createReference "/branch/save"
+            let checkpointCreatedNoEarlierThan = getCurrentInstant ()
+            let! checkpointReferenceId = createReference "/branch/checkpoint"
+
+            let referenceRoot referenceId =
+                ExactRelationship.ReferenceRoot { RepositoryId = repositoryGuid; RootDirectoryVersionId = root.DirectoryVersionId; ReferenceId = referenceId }
+
+            let rootToLeaf: ParentChildRelationship =
+                { RepositoryId = repositoryGuid; ParentDirectoryVersionId = root.DirectoryVersionId; ChildDirectoryVersionId = leaf.DirectoryVersionId }
+
+            let saveRootEdge = referenceRoot saveReferenceId
+            let checkpointRootEdge = referenceRoot checkpointReferenceId
+
+            let manifestEdge =
+                ExactRelationship.DirectoryVersionManifest
+                    {
+                        RepositoryId = repositoryGuid
+                        StoragePoolId = manifest.StoragePoolId
+                        ManifestAddress = manifest.ManifestAddress
+                        DirectoryVersionId = leaf.DirectoryVersionId
+                    }
+
+            for relationship in
+                [
+                    saveRootEdge
+                    checkpointRootEdge
+                    ExactRelationship.ParentChild rootToLeaf
+                    manifestEdge
+                ] do
+                do! AspireTestHost.waitForExactRelationshipAsync state relationship
+
+            do!
+                ExpiredReferenceReclaimHelpers.requireStoredAsync
+                    state
+                    repositoryGuid
+                    [
+                        root.DirectoryVersionId
+                        leaf.DirectoryVersionId
+                    ]
+
+            do! waitForManifestBytesThroughRetries repositoryId manifest.Size "Both References reach one manifest, counted once."
+
+            let getReference (referenceId: ReferenceId) =
+                task {
+                    let parameters = Parameters.Branch.GetReferenceParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- organizationId
+                    parameters.RepositoryId <- repositoryId
+                    parameters.BranchId <- string branch.BranchId
+                    parameters.ReferenceId <- string referenceId
+                    parameters.CorrelationId <- generateCorrelationId ()
+                    use! response = Client.PostAsync("/branch/getReference", createJsonContent parameters)
+                    let! body = response.Content.ReadAsStringAsync()
+
+                    if response.StatusCode <> HttpStatusCode.OK then
+                        invalidOp $"/branch/getReference answered {response.StatusCode}: {body}"
+
+                    return
+                        (deserialize<GraceReturnValue<Grace.Types.Reference.ReferenceDto>> body)
+                            .ReturnValue
+                }
+
+            let getDirectoryVersion (directoryVersionId: DirectoryVersionId) =
+                task {
+                    use! response =
+                        Client.PostAsync("/directory/get", createJsonContent (DirectoryVersionServerTestHelpers.getParameters repositoryId directoryVersionId))
+
+                    let! body = response.Content.ReadAsStringAsync()
+
+                    if response.StatusCode = HttpStatusCode.OK then
+                        return
+                            (deserialize<GraceReturnValue<Grace.Types.DirectoryVersion.DirectoryVersionDto>> body)
+                                .ReturnValue
+                    else
+                        return Grace.Types.DirectoryVersion.DirectoryVersionDto.Default
+                }
+
+            let! checkpoint = getReference checkpointReferenceId
+            Assert.That(checkpoint.ReferenceId, Is.EqualTo checkpointReferenceId, "The Checkpoint is readable before the scenario.")
+
+            let checkpointCreated: Grace.Types.Reference.ReferenceEvent =
+                {
+                    Event =
+                        Grace.Types.Reference.ReferenceEventType.Created(
+                            checkpoint.ReferenceId,
+                            checkpoint.OwnerId,
+                            checkpoint.OrganizationId,
+                            checkpoint.RepositoryId,
+                            checkpoint.BranchId,
+                            checkpoint.DirectoryId,
+                            checkpoint.Sha256Hash,
+                            checkpoint.Blake3Hash,
+                            checkpoint.ReferenceType,
+                            checkpoint.ReferenceText,
+                            checkpoint.Links,
+                            System.Text.Json.Serialization.Skippable.Skip
+                        )
+                    Metadata = EventMetadata.New (generateCorrelationId ()) "late-root-accounting"
+                }
+
+            use cosmos = AspireTestHost.createCosmosClient state
+
+            let store =
+                Grace.Server.ManifestContributionAccounting.CosmosExactRelationshipStore(
+                    cosmos.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
+                )
+                :> IExactRelationshipStore
+
+            // Restore the state before the Checkpoint's first accounting write: its root edge is not yet recorded.
+            let! _ = store.EnsureAbsentAsync(checkpointRootEdge, CancellationToken.None)
+            do! Task.Delay(TimeSpan.FromSeconds 3.0)
+            let! stillAbsent = HostedGrainProbes.relationshipPresentAsync state checkpointRootEdge
+            Assert.That(stillAbsent, Is.False, "Nothing rewrites the Checkpoint's root edge once its accounting has finished.")
+
+            let reachedBeforeWrite = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            let releaseBeforeWrite = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            let reachedAfterWrite = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            let releaseAfterWrite = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            let held = ref true
+            let io = Dictionary<string, int>()
+
+            let count name =
+                lock io (fun () ->
+                    match io.TryGetValue name with
+                    | true, value -> io[name] <- value + 1
+                    | _ -> io[name] <- 1)
+
+            let measuredStore =
+                { new IExactRelationshipStore with
+                    member _.EnsurePresentAsync(relationship, cancellationToken) =
+                        task {
+                            count "edge-write"
+
+                            if held.Value && relationship = checkpointRootEdge then
+                                held.Value <- false
+                                reachedBeforeWrite.SetResult()
+                                do! releaseBeforeWrite.Task
+                                let! outcome = store.EnsurePresentAsync(relationship, cancellationToken)
+                                reachedAfterWrite.SetResult()
+                                do! releaseAfterWrite.Task
+                                return outcome
+                            else
+                                return! store.EnsurePresentAsync(relationship, cancellationToken)
+                        }
+
+                    member _.EnsureAbsentAsync(relationship, cancellationToken) =
+                        count "edge-delete"
+                        store.EnsureAbsentAsync(relationship, cancellationToken)
+
+                    member _.EnumerateAsync(partition, bound, continuationToken, cancellationToken) =
+                        count "edge-enumerate"
+                        store.EnumerateAsync(partition, bound, continuationToken, cancellationToken)
+
+                    member _.VerifyAsync(relationship, cancellationToken) =
+                        count "edge-read"
+                        store.VerifyAsync(relationship, cancellationToken)
+                }
+
+            let dependencies (client: IClusterClient) : Grace.Server.ManifestContributionAccounting.ManifestContributionAccountingDependencies =
+                {
+                    GetReference =
+                        fun _ referenceId _ ->
+                            count "reference-read"
+                            getReference referenceId
+                    GetDirectoryVersion =
+                        fun _ directoryVersionId _ ->
+                            count "directory-read"
+                            getDirectoryVersion directoryVersionId
+                    ExactRelationships = measuredStore
+                    EnsureAutomaticPhysicalDeletionReminder =
+                        fun _ _ _ _ ->
+                            count "expiry-reminder"
+                            Task.CompletedTask
+                    EnsureDirectoryVersionManifest =
+                        fun _ _ _ _ ->
+                            count "manifest-ensure"
+                            Task.CompletedTask
+                    // Production's request, `DirectoryVersion.replaceReclaimWithAsync`, through this test's client.
+                    ScheduleRootReclaim =
+                        fun repositoryId referenceId rootDirectoryVersionId reminderOwnerId reminderOrganizationId correlationId ->
+                            task {
+                                count "reclaim-request"
+                                let reminderId = Grace.Actors.DirectoryVersion.rootReclaimReminderId repositoryId referenceId rootDirectoryVersionId
+
+                                let grainId =
+                                    client
+                                        .GetGrain<IDirectoryVersionActor>(rootDirectoryVersionId)
+                                        .GetGrainId()
+
+                                do!
+                                    HostedGrainProbes.boundedAction (
+                                        Grace.Actors.DirectoryVersion.replaceReclaimWithAsync
+                                            (client.GetGrain<IReminderActor>(reminderId))
+                                            $"{grainId}"
+                                            reminderId
+                                            reminderOwnerId
+                                            reminderOrganizationId
+                                            repositoryId
+                                            "late root accounting"
+                                            correlationId
+                                    )
+                            }
+                            :> Task
+                }
+
+            let checkpointReclaim = Grace.Actors.DirectoryVersion.rootReclaimReminderId repositoryGuid checkpointReferenceId root.DirectoryVersionId
+
+            let saveReclaim = Grace.Actors.DirectoryVersion.rootReclaimReminderId repositoryGuid saveReferenceId root.DirectoryVersionId
+            let leafReclaim = Grace.Actors.DirectoryVersion.childReclaimReminderId rootToLeaf
+
+            let report stage =
+                task {
+                    let! edge = HostedGrainProbes.relationshipPresentAsync state checkpointRootEdge
+                    let! rootRecord = HostedGrainProbes.readDirectoryVersionRecordAsync true state repositoryGuid root.DirectoryVersionId
+                    let! bytes = tryReadManifestBytes repositoryId
+
+                    let ioText =
+                        lock io (fun () ->
+                            io
+                            |> Seq.sortBy (fun pair -> pair.Key)
+                            |> Seq.map (fun pair -> $"{pair.Key}={pair.Value}")
+                            |> String.concat " ")
+
+                    TestContext.Out.WriteLine(
+                        $"#1401 {ordering} {stage}: checkpoint-root-edge={edge}; root-cleared={HostedGrainProbes.isCleared rootRecord}; usage=%A{bytes}; io: {ioText}"
+                    )
+
+                    lock io (fun () -> io.Clear())
+                }
+
+            do!
+                ExpiredReferenceReclaimHelpers.withPausedReminderServiceAsync state (fun client ->
+                    task {
+                        let accounting =
+                            Task.Run<unit> (fun () ->
+                                task {
+                                    do!
+                                        Grace.Server.ManifestContributionAccounting.handleReferenceCreatedWith
+                                            (dependencies client)
+                                            CancellationToken.None
+                                            checkpointCreated
+                                })
+
+                        do! reachedBeforeWrite.Task.WaitAsync(TimeSpan.FromSeconds 60.0)
+
+                        if not saveStaysLive then
+                            do!
+                                ExpiredReferenceReclaimHelpers.expireReferenceAsync
+                                    client
+                                    repositoryGuid
+                                    saveReferenceId
+                                    root.DirectoryVersionId
+                                    "Save"
+                                    repository.SaveDays
+                                    saveCreatedNoEarlierThan
+
+                        do!
+                            ExpiredReferenceReclaimHelpers.expireReferenceAsync
+                                client
+                                repositoryGuid
+                                checkpointReferenceId
+                                root.DirectoryVersionId
+                                "Checkpoint"
+                                repository.CheckpointDays
+                                checkpointCreatedNoEarlierThan
+
+                        match ordering with
+                        | "reclaim-then-write" ->
+                            // Nothing reaches the root any more, so its reclaim clears the tree before the held write lands.
+                            do!
+                                ExpiredReferenceReclaimHelpers.deliverReclaimAsync
+                                    state
+                                    client
+                                    saveReclaim
+                                    repositoryGuid
+                                    root.DirectoryVersionId
+                                    true
+                                    "The Save's hand-off reclaims the root nothing reaches."
+
+                            do!
+                                ExpiredReferenceReclaimHelpers.deliverReclaimAsync
+                                    state
+                                    client
+                                    checkpointReclaim
+                                    repositoryGuid
+                                    root.DirectoryVersionId
+                                    true
+                                    "The Checkpoint's hand-off finds the root already reclaimed."
+
+                            do!
+                                ExpiredReferenceReclaimHelpers.deliverReclaimAsync
+                                    state
+                                    client
+                                    leafReclaim
+                                    repositoryGuid
+                                    leaf.DirectoryVersionId
+                                    true
+                                    "The leaf is reclaimed with its parent."
+
+                            releaseBeforeWrite.SetResult()
+                            releaseAfterWrite.SetResult()
+                        | _ ->
+                            // The held write lands, then each hand-off's reclaim finds the late edge and keeps the root.
+                            releaseBeforeWrite.SetResult()
+                            do! reachedAfterWrite.Task.WaitAsync(TimeSpan.FromSeconds 60.0)
+
+                            if not saveStaysLive then
+                                do!
+                                    ExpiredReferenceReclaimHelpers.deliverReclaimAsync
+                                        state
+                                        client
+                                        saveReclaim
+                                        repositoryGuid
+                                        root.DirectoryVersionId
+                                        false
+                                        "The Save's hand-off keeps the root the late edge reaches."
+
+                            if ordering = "request-during-reclaim" then
+                                // The service's own order: read, Remind, then the delete. Accounting finishes between them.
+                                let! delivered = ExpiredReferenceReclaimHelpers.tryGetReminderAsync client checkpointReclaim
+
+                                match delivered with
+                                | None -> Assert.Fail "The Checkpoint's hand-off stored no reclaim reminder."
+                                | Some delivered ->
+                                    let deadline = DateTime.UtcNow + TimeSpan.FromMinutes 2.0
+
+                                    let! answer =
+                                        HostedGrainProbes.bounded (
+                                            client
+                                                .GetGrain<IReminderActor>(checkpointReclaim)
+                                                .Remind delivered.CorrelationId
+                                        )
+
+                                    Assert.That(
+                                        sprintf "%A" answer,
+                                        Is.EqualTo(sprintf "%A" (Ok(): Result<unit, GraceError>)),
+                                        "The Checkpoint's reclaim keeps the root the late edge reaches and answers Ok."
+                                    )
+
+                                    let! rootRecord = HostedGrainProbes.readDirectoryVersionRecordAsync true state repositoryGuid root.DirectoryVersionId
+                                    Assert.That(HostedGrainProbes.isCleared rootRecord, Is.False, "The reclaim kept the root.")
+                                    releaseAfterWrite.SetResult()
+                                    do! accounting.WaitAsync(TimeSpan.FromSeconds 60.0)
+                                    do! ExpiredReferenceReclaimHelpers.deleteDeliveredAsync deadline client delivered
+                                    let! requested = ExpiredReferenceReclaimHelpers.tryGetReminderAsync client checkpointReclaim
+
+                                    Assert.That(
+                                        requested.IsSome,
+                                        Is.True,
+                                        "The reclaim accounting requested again outlives the delete of the delivery it overlapped."
+                                    )
+                            else
+                                do!
+                                    ExpiredReferenceReclaimHelpers.deliverReclaimAsync
+                                        state
+                                        client
+                                        checkpointReclaim
+                                        repositoryGuid
+                                        root.DirectoryVersionId
+                                        false
+                                        "The Checkpoint's hand-off keeps the root the late edge reaches."
+
+                            releaseAfterWrite.TrySetResult() |> ignore
+
+                        do! accounting.WaitAsync(TimeSpan.FromSeconds 60.0)
+                        do! report "after the late write"
+
+                        let! lateEdge = HostedGrainProbes.relationshipPresentAsync state checkpointRootEdge
+                        Assert.That(lateEdge, Is.False, "Accounting removes the root edge it wrote for a Reference that is gone.")
+
+                        // The reclaim requested again under the Checkpoint's root reclaim id.
+                        do!
+                            ExpiredReferenceReclaimHelpers.deliverReclaimAsync
+                                state
+                                client
+                                checkpointReclaim
+                                repositoryGuid
+                                root.DirectoryVersionId
+                                (not saveStaysLive)
+                                "Accounting asks again for the gone Checkpoint's root reclaim."
+
+                        if ordering = "write-then-reclaim"
+                           || ordering = "request-during-reclaim" then
+                            do!
+                                ExpiredReferenceReclaimHelpers.deliverReclaimAsync
+                                    state
+                                    client
+                                    leafReclaim
+                                    repositoryGuid
+                                    leaf.DirectoryVersionId
+                                    true
+                                    "The leaf is reclaimed once the root's edge to it is gone."
+
+                        // A redelivery of the same Created event finds the Checkpoint gone and repeats only the request.
+                        do!
+                            Grace.Server.ManifestContributionAccounting.handleReferenceCreatedWith
+                                (dependencies client)
+                                CancellationToken.None
+                                checkpointCreated
+
+                        do! report "after a replay"
+                        let! replayedEdge = HostedGrainProbes.relationshipPresentAsync state checkpointRootEdge
+                        Assert.That(replayedEdge, Is.False, "A replay writes no root edge for a gone Reference.")
+
+                        do!
+                            ExpiredReferenceReclaimHelpers.deliverReclaimAsync
+                                state
+                                client
+                                checkpointReclaim
+                                repositoryGuid
+                                root.DirectoryVersionId
+                                (not saveStaysLive)
+                                "A replay's repeated reclaim request changes nothing."
+                    })
+
+            if saveStaysLive then
+                let! saveEdge = HostedGrainProbes.relationshipPresentAsync state saveRootEdge
+                Assert.That(saveEdge, Is.True, "The live Save keeps its root edge.")
+                let! save = getReference saveReferenceId
+                Assert.That(save.ReferenceId, Is.EqualTo saveReferenceId, "The Save is still live.")
+                let! rootDto = getDirectoryVersion root.DirectoryVersionId
+                Assert.That(rootDto.DirectoryVersion.Directories, Does.Contain leaf.DirectoryVersionId, "The Save can still read its root.")
+                let! leafDto = getDirectoryVersion leaf.DirectoryVersionId
+                Assert.That(leafDto.DirectoryVersion.DirectoryVersionId, Is.EqualTo leaf.DirectoryVersionId, "The Save can still read its leaf.")
+                let! manifestPresent = HostedGrainProbes.relationshipPresentAsync state manifestEdge
+                Assert.That(manifestPresent, Is.True, "The live Save's manifest stays counted.")
+                do! waitForManifestBytesThroughRetries repositoryId manifest.Size "The live Save's bytes stay counted once."
+            else
+                do! waitForManifestBytesThroughRetries repositoryId 0L "Nothing stays counted once both References are gone."
         }
 
     /// #1401 7A on the Aspire host, at the default limit of 100 files and child links per reclaim pass. A Save's tree has

@@ -1519,19 +1519,19 @@ module Application =
                         POST [ route "/create" (composeHandlers requireRepositoryRead DirectoryVersion.Create)
                                |> addMetadata typeof<DirectoryVersion.CreateParameters>
 
-                               route "/get" DirectoryVersion.Get
+                               route "/get" (composeHandlers requireRepositoryRead DirectoryVersion.Get)
                                |> addMetadata typeof<DirectoryVersion.GetParameters>
 
-                               route "/getByDirectoryIds" DirectoryVersion.GetByDirectoryIds
+                               route "/getByDirectoryIds" (composeHandlers requireRepositoryRead DirectoryVersion.GetByDirectoryIds)
                                |> addMetadata typeof<DirectoryVersion.GetByDirectoryIdsParameters>
 
-                               route "/getBySha256Hash" DirectoryVersion.GetBySha256Hash
+                               route "/getBySha256Hash" (composeHandlers requireRepositoryRead DirectoryVersion.GetBySha256Hash)
                                |> addMetadata typeof<DirectoryVersion.GetBySha256HashParameters>
 
-                               route "/getByBlake3Hash" DirectoryVersion.GetByBlake3Hash
+                               route "/getByBlake3Hash" (composeHandlers requireRepositoryRead DirectoryVersion.GetByBlake3Hash)
                                |> addMetadata typeof<DirectoryVersion.GetByBlake3HashParameters>
 
-                               route "/getDirectoryVersionsRecursive" DirectoryVersion.GetDirectoryVersionsRecursive
+                               route "/getDirectoryVersionsRecursive" (composeHandlers requireRepositoryRead DirectoryVersion.GetDirectoryVersionsRecursive)
                                |> addMetadata typeof<DirectoryVersion.GetParameters>
 
                                route "/getZipFile" (composeHandlers requireWholeRootRead DirectoryVersion.GetZipFile)
