@@ -1519,6 +1519,47 @@ type StorageUsageAspireTests() =
                         fun _ _ _ _ ->
                             count "manifest-ensure"
                             Task.CompletedTask
+                    // The same reminder `DirectoryVersion.scheduleReclaimAsync` stores, through this test's client.
+                    ScheduleRootReclaim =
+                        fun repositoryId referenceId rootDirectoryVersionId reminderOwnerId reminderOrganizationId correlationId ->
+                            task {
+                                count "reclaim-request"
+                                let reminderId = Grace.Actors.DirectoryVersion.rootReclaimReminderId repositoryId referenceId rootDirectoryVersionId
+
+                                let grainId =
+                                    client
+                                        .GetGrain<IDirectoryVersionActor>(rootDirectoryVersionId)
+                                        .GetGrainId()
+
+                                let reminder =
+                                    ReminderDto.CreateWithId
+                                        reminderId
+                                        Grace.Actors.Constants.ActorName.DirectoryVersion
+                                        $"{grainId}"
+                                        reminderOwnerId
+                                        reminderOrganizationId
+                                        repositoryId
+                                        ReminderTypes.PhysicalDeletion
+                                        (getCurrentInstant ())
+                                        (ReminderState.DirectoryVersionPhysicalDeletion(
+                                            { DeleteReason = "late root accounting"; CorrelationId = correlationId }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
+                                        ))
+                                        correlationId
+
+                                let! _ =
+                                    HostedGrainProbes.bounded (
+                                        client
+                                            .GetGrain<IReminderActor>(
+                                                reminderId
+                                            )
+                                            .GetOrAdd
+                                            reminder
+                                            correlationId
+                                    )
+
+                                ()
+                            }
+                            :> Task
                 }
 
             let checkpointReclaim = Grace.Actors.DirectoryVersion.rootReclaimReminderId repositoryGuid checkpointReferenceId root.DirectoryVersionId
