@@ -92,8 +92,8 @@ module AspireTestHost =
     /// so a test can prove the Branch's physical-deletion reminder sends the event again (#1405). Each run picks its own.
     let branchDeletionSendFaultRepositoryId = Guid.NewGuid()
 
-    /// The one repository whose Branch LogicalDeleted events the hosted server refuses only on their first send, so a
-    /// restart test can let the real reminder service send the event again (#1405). Each run picks its own.
+    /// The one repository whose Branch LogicalDeleted events each server process refuses only on its first send, so the
+    /// shared restart scenario can let the real reminder service send the event again (#1405). Each run picks its own.
     let branchDeletionSendFaultRestartRepositoryId = Guid.NewGuid()
 
     /// The one repository where the hosted server finds the first finished Library upload it checks past its window, so
