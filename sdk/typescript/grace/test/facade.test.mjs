@@ -567,8 +567,9 @@ async function downloadManifestFile({ content, isBinary, transferBody, transferH
         referenceId: "11111111-1111-4111-8111-111111111111",
         fileVersion: {
           Blake3Hash: "b".repeat(64),
-          ContentReference: { ReferenceType: "FileManifest", Manifest: { ManifestAddress: "unused-by-download" } },
-          IsBinary: isBinary,
+          // Grace's serialized shape: camelCase ReferenceType, and IsBinary omitted when false.
+          ContentReference: { ReferenceType: "fileManifest", Manifest: { ManifestAddress: "unused-by-download" } },
+          ...(isBinary ? { IsBinary: true } : {}),
           RelativePath: "docs/hello.txt",
           Sha256Hash: sha256Hash ?? sha256Hex(content),
           Size: content.byteLength,

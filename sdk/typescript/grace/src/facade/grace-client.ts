@@ -305,10 +305,9 @@ export class GraceClient {
     }
 
     const transferredBytes = transfer.bytes ?? new Uint8Array();
-    const bytes =
-      normalizedFileVersion.ContentReference?.ReferenceType === "FileManifest"
-        ? await decodeAssembledFile(normalizedFileVersion, transferredBytes, response.headers)
-        : transferredBytes;
+    const bytes = isFileManifestReference(normalizedFileVersion.ContentReference)
+      ? await decodeAssembledFile(request.fileVersion.IsBinary === true, normalizedFileVersion.Sha256Hash, transferredBytes, response.headers)
+      : transferredBytes;
     await writeFile(request.outputPath, bytes);
     await emitProgress(request.onProgress, {
       bytesTransferred: bytes.byteLength,
@@ -466,15 +465,24 @@ function normalizeFileVersion(fileVersion: GraceFileVersion): GraceFileVersion {
 }
 
 /**
+ * Reports whether a FileVersion's bytes come from a FileManifest. Grace serializes ReferenceType in camelCase
+ * ("fileManifest"), so the comparison ignores case.
+ */
+function isFileManifestReference(reference: GraceFileContentReference | undefined): boolean {
+  return (reference?.ReferenceType ?? "").toLowerCase() === "filemanifest";
+}
+
+/**
  * Turns the file Grace assembled from a manifest-backed FileVersion into the file's own bytes. Grace stores a text
  * file's assembled object gzip-compressed without a Content-Encoding header, so it is decompressed here unless the
- * HTTP stack already decoded it. The result must match the FileVersion's SHA-256 hash before anything is written.
+ * HTTP stack already decoded it. Grace omits IsBinary when it is false, so only an explicit true marks a binary file.
+ * The result must match the FileVersion's SHA-256 hash before anything is written.
  */
-async function decodeAssembledFile(fileVersion: GraceFileVersion, transferred: Uint8Array, headers: Headers): Promise<Uint8Array> {
+async function decodeAssembledFile(isBinary: boolean, sha256Hash: string, transferred: Uint8Array, headers: Headers): Promise<Uint8Array> {
   const alreadyDecoded = (headers.get("Content-Encoding") ?? "").toLowerCase().includes("gzip");
   let bytes = transferred;
 
-  if (fileVersion.IsBinary === false && !alreadyDecoded) {
+  if (!isBinary && !alreadyDecoded) {
     try {
       bytes = new Uint8Array(await gunzipAsync(transferred));
     } catch {
@@ -482,7 +490,7 @@ async function decodeAssembledFile(fileVersion: GraceFileVersion, transferred: U
     }
   }
 
-  if (createHash("sha256").update(bytes).digest("hex") !== fileVersion.Sha256Hash.toLowerCase()) {
+  if (createHash("sha256").update(bytes).digest("hex") !== sha256Hash.toLowerCase()) {
     throw new Error("The downloaded file does not match its SHA-256 hash.");
   }
 
