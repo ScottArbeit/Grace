@@ -255,7 +255,7 @@ module ExpiredReferenceReclaimHelpers =
 
 /// Proves `GET /usage/storage` end to end on the Aspire host: a real save moves the storage meter, the same content on
 /// another branch does not, and deleting the last branch that holds it returns the reading to zero.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 type StorageUsageAspireTests() =
 
     /// Reads the manifest-backed bytes for one repository through the public route as the default test caller. A 503
@@ -625,7 +625,7 @@ type StorageUsageAspireTests() =
     /// reminder service may deliver it before the test reads it. The unit test
     /// `ReclaimCondemnsFirstAndHandsEachChildItsReminderAfterItsEdgeIsGone` covers that every removed child edge hands
     /// its child a reclaim.
-    [<Test>]
+    [<Test; NonParallelizable>]
     member _.``an expired Save and Checkpoint free the storage only they held and keep what they share``() =
         task {
             let! state = AspireTestHost.startAsync testUserId

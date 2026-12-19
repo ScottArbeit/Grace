@@ -18,6 +18,7 @@ open Microsoft.Azure.Cosmos
 open NUnit.Framework
 
 /// Exercises public Artifact creation and the internal diagnostic against actual hosted actor persistence.
+[<Parallelizable(ParallelScope.Self)>]
 type ArtifactSizeDiagnosisHttpTests() =
     let route = "/admin/artifact-size/diagnose"
 

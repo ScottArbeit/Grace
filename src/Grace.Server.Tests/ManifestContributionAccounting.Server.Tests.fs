@@ -411,7 +411,7 @@ type ManifestContributionAccountingAspireTests() =
 /// on purpose through the counter's own grain operations (see `ManifestCounterFixtures`). No route sends a
 /// DirectoryVersion its logical delete, and `/reminder/create` cannot schedule a physical deletion, so the
 /// DirectoryVersion reminder's own deferral is not driven here; the in-process child-grain tests cover it.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 type ManifestCounterCapacityAspireTests() =
 
     /// Waits up to one minute for the counter to satisfy `isReady`, and returns the last state read.
