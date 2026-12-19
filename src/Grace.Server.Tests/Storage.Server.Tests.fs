@@ -1995,7 +1995,8 @@ module private StorageManifestUploadHelpers =
 
             do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ root ]
 
-            let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! parentBranchId = BranchServerTestHelpers.stagingBranchId repositoryId
+            let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId parentBranchId
             let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"StorageManifestDownload{Guid.NewGuid():N}"
             let! saveResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch root.DirectoryVersionId root.Sha256Hash
             let! saveBody = saveResponse.Content.ReadAsStringAsync()
