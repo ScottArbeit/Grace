@@ -339,8 +339,12 @@ type ContributorOwnedWorkGateServer() =
                                                                  "--do-not-switch" |]
                     })
 
-            // Spectre can wrap a long line, so compare with whitespace runs collapsed.
-            let shown = String.Join(" ", output.Split((null: char array), StringSplitOptions.RemoveEmptyEntries))
+            // The CLI prints the GraceError as JSON, which escapes the apostrophe, and Spectre can wrap a long line.
+            let shown =
+                String
+                    .Join(" ", output.Split((null: char array), StringSplitOptions.RemoveEmptyEntries))
+                    .Replace("\\u0027", "'")
+
             Assert.That(exitCode, Is.Not.Zero, output)
             Assert.That(shown, Does.Contain(refusal), output)
         }
