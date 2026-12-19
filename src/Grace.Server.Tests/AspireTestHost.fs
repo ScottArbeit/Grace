@@ -2166,7 +2166,7 @@ module AspireTestHost =
         let receiver = client.CreateReceiver(state.ServiceBusTopic, state.ServiceBusTestSubscription, options)
         client, receiver
 
-    /// Defines drain service bus behavior for the surrounding tests used by the server integration aspire Test Host scenario.
+    /// Deletes every message waiting on the run's test subscription and returns how many it deleted.
     let drainServiceBusAsync (state: TestHostState) =
         task {
             /// Defines client behavior for the surrounding tests used by the server integration aspire Test Host scenario.
@@ -2177,10 +2177,15 @@ module AspireTestHost =
             let mutable drainedCount = 0
             let mutable keepGoing = true
 
+            // The subscription holds every event the run has published since the last drain, so each receive takes a
+            // batch. The drain ends after one second with nothing to receive.
             while keepGoing do
-                let! message = receiver.ReceiveMessageAsync(TimeSpan.FromSeconds(1.0))
+                let! messages = receiver.ReceiveMessagesAsync(500, TimeSpan.FromSeconds(1.0))
 
-                if isNull message then keepGoing <- false else drainedCount <- drainedCount + 1
+                if messages.Count = 0 then
+                    keepGoing <- false
+                else
+                    drainedCount <- drainedCount + messages.Count
 
             return drainedCount
         }
