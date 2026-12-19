@@ -769,6 +769,243 @@ type DirectoryVersionServer() =
             do! PrivateDirectorySave.verifyAsync saved
         }
 
+    /// Verifies the Branch-scope audience rule (#1247) on the Branch, Repository and DirectoryVersion routes: a BranchReader
+    /// at a private contributor-owned Branch's own scope sees it; a caller whose roles are at the Repository scope without
+    /// RepositoryAdmin and at another Branch's scope gets the missing answer; revoking the role or deleting the Branch
+    /// hides it again on the next request. A Reference a caller finds in the Branch's list opens by ID for that caller,
+    /// and one hidden from the list answers by ID as a missing Reference does.
+    [<Test>]
+    member _.BranchScopeRoleRevealsPrivateBranchOnEveryRouteUntilRevokedOrDeleted() =
+        task {
+            let creatorUserId = $"{Guid.NewGuid()}"
+            let reviewerUserId = $"{Guid.NewGuid()}"
+            let outsiderUserId = $"{Guid.NewGuid()}"
+            let! repositoryId = BranchServerTestHelpers.createRepositoryAsync "BranchScopeAudience"
+
+            do! BranchServerTestHelpers.setRepositoryVisibilityAsync repositoryId "Public"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId creatorUserId "RepositoryContributor"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId reviewerUserId "RepositoryReader"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId outsiderUserId "RepositoryContributor"
+
+            use creatorClient = BranchServerTestHelpers.createClientWithUserId creatorUserId
+            use reviewerClient = BranchServerTestHelpers.createClientWithUserId reviewerUserId
+            use outsiderClient = BranchServerTestHelpers.createClientWithUserId outsiderUserId
+
+            let! initialBranches = BranchServerTestHelpers.getRepositoryBranchesWithClientAsync creatorClient repositoryId
+            let parentBranch = initialBranches |> Array.exactlyOne
+            do! BranchServerTestHelpers.grantBranchRoleAsync repositoryId $"{parentBranch.BranchId}" outsiderUserId "BranchAdmin"
+
+            let! privateBranchId =
+                BranchServerTestHelpers.createBranchWithVisibilityAsync
+                    creatorClient
+                    repositoryId
+                    parentBranch
+                    $"BranchScopeAudience{Guid.NewGuid():N}"
+                    "Private"
+                    "ContributorOwned"
+
+            let! privateBranchResponse = BranchServerTestHelpers.getBranchResponseAsync creatorClient repositoryId privateBranchId
+            do! BranchServerTestHelpers.assertOk privateBranchResponse
+            let! privateBranch = deserializeContent<GraceReturnValue<Branch.BranchDto>> privateBranchResponse
+
+            let child = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId $"/audience/{Guid.NewGuid():N}/" []
+            let root = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ child ]
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ child; root ]
+
+            let! saved =
+                BranchServerTestHelpers.saveReferenceWithClientResponseAsync
+                    creatorClient
+                    repositoryId
+                    privateBranch.ReturnValue
+                    root.DirectoryVersionId
+                    root.Sha256Hash
+
+            do! BranchServerTestHelpers.assertOk saved
+
+            /// The References one caller finds in the private Branch's /branch/getReferences list, or none when the
+            /// Branch is hidden.
+            let listReferencesAsync (client: HttpClient) =
+                task {
+                    use! response = BranchServerTestHelpers.postBranchReferencesRouteAsync client "/branch/getReferences" repositoryId privateBranchId
+                    let! body = response.Content.ReadAsStringAsync()
+
+                    if response.IsSuccessStatusCode then
+                        return
+                            (deserialize<GraceReturnValue<Reference.ReferenceDto array>> body)
+                                .ReturnValue
+                    else
+                        return Array.empty
+                }
+
+            let! creatorReferences = listReferencesAsync creatorClient
+
+            let savedReferenceId =
+                creatorReferences
+                |> Array.filter (fun referenceDto -> referenceDto.DirectoryId = root.DirectoryVersionId)
+                |> Array.exactlyOne
+                |> fun referenceDto -> referenceDto.ReferenceId
+
+            /// The ReferenceId /branch/getReference returns for one ID, where a hidden or missing Reference is empty. The
+            /// lookup names the public parent Branch, so the route itself can answer and only the Reference is decided.
+            let openReferenceAsync (client: HttpClient) (referenceId: ReferenceId) =
+                task {
+                    use! response = BranchServerTestHelpers.postBranchReferenceLookupAsync client repositoryId $"{parentBranch.BranchId}" $"{referenceId}"
+                    let! body = response.Content.ReadAsStringAsync()
+                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+
+                    return
+                        (deserialize<GraceReturnValue<Reference.ReferenceDto>> body)
+                            .ReturnValue
+                            .ReferenceId
+                }
+
+            /// Status and body of a response, with the correlation ID removed, so a hidden answer can be compared with
+            /// the answer for something that never existed.
+            let answerOf (response: HttpResponseMessage) =
+                task {
+                    let! body = response.Content.ReadAsStringAsync()
+
+                    let error =
+                        if response.IsSuccessStatusCode then
+                            body
+                        else
+                            (deserialize<GraceError> body).Error
+
+                    return response.StatusCode, error
+                }
+
+            /// What one caller observes of the private Branch through each route, next to the answer for a
+            /// DirectoryVersion that never existed.
+            let observeAsync (client: HttpClient) =
+                task {
+                    use! branch = BranchServerTestHelpers.getBranchResponseAsync client repositoryId privateBranchId
+                    let! listed = BranchServerTestHelpers.getRepositoryBranchesWithClientAsync client repositoryId
+                    use! directory = DirectoryVersionServerTestHelpers.getDirectoryVersionResponseAsync client repositoryId root.DirectoryVersionId
+                    use! missingDirectory = DirectoryVersionServerTestHelpers.getDirectoryVersionResponseAsync client repositoryId (Guid.NewGuid())
+
+                    use! hash = DirectoryVersionServerTestHelpers.getBySha256HashResponseAsync client repositoryId root.DirectoryVersionId root.Sha256Hash
+
+                    let! branchAnswer = answerOf branch
+                    let! directoryAnswer = answerOf directory
+                    let! missingDirectoryAnswer = answerOf missingDirectory
+                    let! hashAnswer = answerOf hash
+
+                    let isListed =
+                        listed
+                        |> Array.exists (fun branchDto -> $"{branchDto.BranchId}" = privateBranchId)
+
+                    let! references = listReferencesAsync client
+                    let mutable listedThatOpen = 0
+
+                    for referenceDto in references do
+                        let! openedListed = openReferenceAsync client referenceDto.ReferenceId
+
+                        if openedListed = referenceDto.ReferenceId then
+                            listedThatOpen <- listedThatOpen + 1
+
+                    let! opened = openReferenceAsync client savedReferenceId
+                    let! openedMissing = openReferenceAsync client (Guid.NewGuid())
+
+                    return
+                        {|
+                            Branch = branchAnswer
+                            Listed = isListed
+                            ReferenceListed =
+                                references
+                                |> Array.exists (fun referenceDto -> referenceDto.ReferenceId = savedReferenceId)
+                            ListedCount = references.Length
+                            ListedThatOpen = listedThatOpen
+                            ReferenceOpened = opened
+                            MissingReferenceOpened = openedMissing
+                            Directory = directoryAnswer
+                            Hash = hashAnswer
+                            MissingDirectory = missingDirectoryAnswer
+                        |}
+                }
+
+            let assertObserves (who: string) (client: HttpClient) =
+                task {
+                    let! seen = observeAsync client
+                    Assert.That(fst seen.Branch, Is.EqualTo(HttpStatusCode.OK), $"{who}: /branch/get {snd seen.Branch}")
+                    Assert.That(seen.Listed, Is.True, $"{who}: /repository/getBranches")
+                    // A Reference in the Branch's list opens by ID for the same caller.
+                    Assert.That(seen.ReferenceListed, Is.True, $"{who}: /branch/getReferences")
+                    Assert.That(seen.ReferenceOpened, Is.EqualTo(savedReferenceId), $"{who}: /branch/getReference")
+                    Assert.That(seen.ListedThatOpen, Is.EqualTo(seen.ListedCount), $"{who}: every listed Reference opens by ID")
+                    Assert.That(fst seen.Directory, Is.EqualTo(HttpStatusCode.OK), $"{who}: /directory/get {snd seen.Directory}")
+                    Assert.That(fst seen.Hash, Is.EqualTo(HttpStatusCode.OK), $"{who}: /directory/getBySha256Hash {snd seen.Hash}")
+                }
+
+            let assertMissing (who: string) (client: HttpClient) =
+                task {
+                    let! seen = observeAsync client
+                    // The hidden-Branch answer /branch/get already gives; a never-created BranchId gets 404 from ValidateIds.
+                    Assert.That(
+                        seen.Branch,
+                        Is.EqualTo((HttpStatusCode.BadRequest, BranchError.getErrorMessage BranchError.BranchIdDoesNotExist)),
+                        $"{who}: /branch/get"
+                    )
+
+                    Assert.That(seen.Listed, Is.False, $"{who}: /repository/getBranches")
+                    Assert.That(seen.ReferenceListed, Is.False, $"{who}: /branch/getReferences")
+                    Assert.That(seen.ReferenceOpened, Is.EqualTo(seen.MissingReferenceOpened), $"{who}: /branch/getReference")
+                    Assert.That(seen.Directory, Is.EqualTo(seen.MissingDirectory), $"{who}: /directory/get")
+
+                    Assert.That(
+                        seen.Hash,
+                        Is.EqualTo((HttpStatusCode.BadRequest, DirectoryVersionError.getErrorMessage DirectoryVersionError.DirectoryDoesNotExist)),
+                        $"{who}: /directory/getBySha256Hash"
+                    )
+                }
+
+            // Before any Branch-scope grant, only the creator sees the Branch.
+            do! assertObserves "creator" creatorClient
+            do! assertMissing "reviewer before the grant" reviewerClient
+            do! assertMissing "outsider" outsiderClient
+
+            do! BranchServerTestHelpers.grantBranchRoleAsync repositoryId privateBranchId reviewerUserId "BranchReader"
+            do! assertObserves "reviewer" reviewerClient
+            do! assertMissing "outsider after the reviewer's grant" outsiderClient
+
+            let revoke = Parameters.Access.RevokeRoleParameters()
+            revoke.OwnerId <- ownerId
+            revoke.OrganizationId <- organizationId
+            revoke.RepositoryId <- repositoryId
+            revoke.BranchId <- privateBranchId
+            revoke.ScopeKind <- "branch"
+            revoke.PrincipalType <- "User"
+            revoke.PrincipalId <- reviewerUserId
+            revoke.RoleId <- "BranchReader"
+            revoke.CorrelationId <- generateCorrelationId ()
+            use! revoked = Client.PostAsync("/authorize/revoke-role", createJsonContent revoke)
+            do! BranchServerTestHelpers.assertOk revoked
+            do! assertMissing "reviewer after the revoke" reviewerClient
+
+            do! BranchServerTestHelpers.grantBranchRoleAsync repositoryId privateBranchId reviewerUserId "BranchReader"
+            do! assertObserves "reviewer after the second grant" reviewerClient
+
+            let delete = Parameters.Branch.DeleteBranchParameters()
+            delete.OwnerId <- ownerId
+            delete.OrganizationId <- organizationId
+            delete.RepositoryId <- repositoryId
+            delete.BranchId <- privateBranchId
+            delete.DeleteReason <- "Branch-scope audience test"
+            delete.CorrelationId <- generateCorrelationId ()
+            use! deleted = Client.PostAsync("/branch/delete", createJsonContent delete)
+            do! BranchServerTestHelpers.assertOk deleted
+
+            // Deleting the Branch hides its content from everyone at once, whatever their role; /branch/get keeps
+            // returning the deleted Branch, as it does for any caller who could see it.
+            for who, client in
+                [
+                    "creator", creatorClient
+                    "reviewer", reviewerClient
+                ] do
+                let! seen = observeAsync client
+                Assert.That(seen.Listed, Is.False, $"{who} after the Branch is deleted: /repository/getBranches")
+                Assert.That(seen.Directory, Is.EqualTo(seen.MissingDirectory), $"{who} after the Branch is deleted: /directory/get")
+        }
+
     /// Verifies deleted references do not authorize directory id, hash, recursive, or zip reads.
     [<Test>]
     member _.DeletedReferenceDirectoryReadsBehaveAsAbsentForRepositoryReader() =

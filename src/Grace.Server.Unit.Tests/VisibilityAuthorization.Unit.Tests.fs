@@ -47,7 +47,7 @@ type VisibilityAuthorizationUnitTests() =
 
         let maintainerAudience _ = { VisibilityResourceAudience.None with IsExplicitMaintainer = true }
 
-        let branchAdminAudience _ = { VisibilityResourceAudience.None with HasBranchAdministration = true }
+        let branchAdminAudience _ = { VisibilityResourceAudience.None with HasBranchScopeRole = true }
 
         let repositoryAdminCaller = { caller (userId "repo-admin") with HasRepositoryAdministration = true }
 
@@ -72,7 +72,7 @@ type VisibilityAuthorizationUnitTests() =
     [<Test>]
     member _.``canObserveBranchReference allows branch administration while generic helpers ignore it``() =
         let hiddenResource = resource "reference-1" ResourceVisibility.Private ResourceOwnership.ContributorOwned (Some(userId "creator"))
-        let branchAdminAudience _ = { VisibilityResourceAudience.None with HasBranchAdministration = true }
+        let branchAdminAudience _ = { VisibilityResourceAudience.None with HasBranchScopeRole = true }
 
         let branchAdminCaller = caller (userId "branch-admin")
 
@@ -174,9 +174,9 @@ type VisibilityAuthorizationUnitTests() =
         Assert.That(canObserveReference anonymous noResourceAudience hidden, Is.False)
         Assert.That(canObservePromotionSet anonymous noResourceAudience hidden, Is.False)
 
-/// The directory-version hash lookup's observable-root scan (#1246, pulled forward from #1247): each branch's two
-/// permission checks run once for the branch, each distinct root is loaded once, and every answer stays the one the
-/// per-reference checks give.
+/// The Branch-scope audience rule (#1247) and the directory-version hash lookup's observable-root scan (#1246): a
+/// Branch-scope role reveals a contributor-owned private Branch only after its AccessControl actor confirms it, each
+/// request checks RepositoryAdmin and runs the candidate query at most once, and each distinct root is loaded once.
 [<NonParallelizable>]
 type DirectoryVersionObservableRootScanTests() =
 
@@ -185,6 +185,12 @@ type DirectoryVersionObservableRootScanTests() =
     let repositoryId = Guid.Parse("4b6f2c1e-1f0a-4c55-9d1e-7a1b2c3d4e03")
     let callerUserId = "observable-root-scan-caller"
     let otherUserId = "observable-root-scan-other"
+    let callerPrincipal = { PrincipalType = PrincipalType.User; PrincipalId = callerUserId }
+    let originalEnvironment = Environment.GetEnvironmentVariable(Grace.Shared.Constants.EnvironmentVariables.DebugEnvironment)
+    let mutable originalLogger: Microsoft.Extensions.Logging.ILoggerFactory = null
+
+    /// Counts the reads one request makes while deciding visibility.
+    let newCounts () = {| Checks = ref 0; Queries = ref 0; ActorReads = ref 0 |}
 
     /// A permission evaluator that counts its checks and answers each operation as the scenario says.
     let countingEvaluator (decide: Operation -> PermissionEvaluation) (checks: int ref) =
@@ -197,8 +203,27 @@ type DirectoryVersionObservableRootScanTests() =
                 Task.FromResult(decide operation)
         }
 
-    /// An authenticated request whose services hold the given evaluator.
-    let createContext (evaluator: IGracePermissionEvaluator) =
+    /// A Branch-scope role reader that counts its reads. The query proposes `candidates`; every Branch scope's
+    /// AccessControl actor holds a BranchReader assignment for `holder`, when there is one.
+    let countingRoleReader (candidates: Set<BranchId>) (holder: Principal option) (queries: int ref) (actorReads: int ref) =
+        { new IBranchScopeRoleReader with
+            member _.ReadCandidatesAsync(_, _, _) =
+                Interlocked.Increment(&queries.contents) |> ignore
+                Task.FromResult candidates
+
+            member _.ReadAssignmentsAsync(scope, _) =
+                Interlocked.Increment(&actorReads.contents)
+                |> ignore
+
+                holder
+                |> Option.map (fun principal ->
+                    { Principal = principal; Scope = scope; RoleId = "BranchReader"; Source = "test"; SourceDetail = None; CreatedAt = Instant.MinValue })
+                |> Option.toList
+                |> Task.FromResult
+        }
+
+    /// An authenticated request whose services hold the given evaluator and Branch-scope role reader.
+    let createContext (evaluator: IGracePermissionEvaluator) (roleReader: IBranchScopeRoleReader) =
         let context = DefaultHttpContext()
 
         context.User <-
@@ -214,21 +239,13 @@ type DirectoryVersionObservableRootScanTests() =
         context.RequestServices <-
             ServiceCollection()
                 .AddSingleton<IGracePermissionEvaluator>(evaluator)
+                .AddSingleton<IBranchScopeRoleReader>(roleReader)
                 .BuildServiceProvider()
 
         context
 
     let allowed = Decided(Allowed "Granted by the test.")
     let denied = Decided(Denied "Not granted by the test.")
-
-    /// The evaluator answers the scenarios cover: nothing granted, everything granted, or only one of the two checks.
-    let decisionScenarios: (string * (Operation -> PermissionEvaluation)) list =
-        [
-            "nothing granted", (fun _ -> denied)
-            "everything granted", (fun _ -> allowed)
-            "repository administration only", (fun operation -> if operation = Operation.RepositoryAdmin then allowed else denied)
-            "branch administration only", (fun operation -> if operation = Operation.BranchAdmin then allowed else denied)
-        ]
 
     let branch index visibility ownership creator =
         { BranchDto.Default with
@@ -281,6 +298,32 @@ type DirectoryVersionObservableRootScanTests() =
         references
         |> Seq.map (fun referenceDto -> referenceDto.ReferenceId)
         |> Seq.toList
+
+    /// The caller facts each scenario sets up: the evaluator's answers, the Branches the candidate query lists, the
+    /// principal each listed Branch's actor holds, and whether these let the caller see every live Reference.
+    let roleScenarios () =
+        let allBranches =
+            branches ()
+            |> List.map (fun branchDto -> branchDto.BranchId)
+            |> Set.ofList
+
+        [
+            "nothing granted", (fun _ -> denied), Set.empty, None, false
+            "RepositoryAdmin", (fun operation -> if operation = Operation.RepositoryAdmin then allowed else denied), Set.empty, None, true
+            "Branch-scope role confirmed by the actor", (fun _ -> denied), allBranches, Some callerPrincipal, true
+            "revoked role the query still lists", (fun _ -> denied), allBranches, None, false
+            "role the query does not list yet", (fun _ -> denied), Set.empty, Some callerPrincipal, false
+            "Group with the caller's ID", (fun _ -> denied), allBranches, Some { PrincipalType = PrincipalType.Group; PrincipalId = callerUserId }, false
+        ]
+
+    /// The live References a caller sees on a Branch from `referencesFor`: all three when widened, none on another
+    /// contributor's hidden Branch, otherwise the public one and the caller's own private one.
+    let expectedVisible widened (branchDto: BranchDto) =
+        let references = referencesFor branchDto
+
+        if widened then idsOf references[0..2]
+        elif branchDto.UserId = otherUserId then []
+        else idsOf [ references[0]; references[2] ]
 
     /// A real Reference with both root hashes, as a Rebase target or BasedOn.
     let realReference (referenceId: ReferenceId) createdAt =
@@ -374,69 +417,129 @@ type DirectoryVersionObservableRootScanTests() =
             return targetReads.ToArray(), branchReads.ToArray(), failure
         }
 
-    /// Verifies that the per-branch scan keeps exactly the references the per-reference check keeps, for every branch
-    /// shape and every evaluator answer.
+    /// A failed read is recorded and answered through the server's logging and configuration, which need the local
+    /// environment and a logger.
+    [<OneTimeSetUp>]
+    member _.SetUp() =
+        Environment.SetEnvironmentVariable(Grace.Shared.Constants.EnvironmentVariables.DebugEnvironment, "Local")
+        originalLogger <- ApplicationContext.loggerFactory
+        ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
+
+    /// Restores the environment and logger this fixture changed.
+    [<OneTimeTearDown>]
+    member _.TearDown() =
+        ApplicationContext.loggerFactory <- originalLogger
+        Environment.SetEnvironmentVariable(Grace.Shared.Constants.EnvironmentVariables.DebugEnvironment, originalEnvironment)
+
+    /// Verifies the Branch-scope rule for every caller fact and Branch shape: RepositoryAdmin or a Branch-scope role the
+    /// AccessControl actor confirms reveals everything live; a role only the query still lists, a role the query does
+    /// not list yet, or a Group with the caller's ID reveals nothing beyond the caller's own work and public content.
     [<Test>]
-    member _.``branch scan keeps exactly the references the per-reference check keeps``() =
+    member _.``Branch-scope role reveals contributor-owned content only when the AccessControl actor confirms it``() =
         task {
-            for (scenario, decide) in decisionScenarios do
+            for (scenario, decide, candidates, holder, widened) in roleScenarios () do
                 for branchDto in branches () do
-                    let references = referencesFor branchDto
-                    let perReferenceChecks = ref 0
-                    let perReferenceContext = createContext (countingEvaluator decide perReferenceChecks)
-                    let expected = List<ReferenceDto>()
+                    let counts = newCounts ()
 
-                    for referenceDto in
-                        references
-                        |> Array.filter (fun referenceDto -> referenceDto.DeletedAt.IsNone) do
-                        let! visible = DirectoryVersion.canObserveReferenceInBranch perReferenceContext branchDto referenceDto
+                    let context = createContext (countingEvaluator decide counts.Checks) (countingRoleReader candidates holder counts.Queries counts.ActorReads)
 
-                        if visible then expected.Add referenceDto
+                    let! visible = BranchAudience.observableLiveReferencesInBranch context branchDto (referencesFor branchDto)
+                    let! branchVisible = BranchAudience.canObserveBranch context branchDto
+                    let expected = expectedVisible widened branchDto
 
-                    let branchChecks = ref 0
-                    let branchContext = createContext (countingEvaluator decide branchChecks)
-                    let! actual = DirectoryVersion.getObservableLiveReferencesInBranch branchContext branchDto references
+                    Assert.That(idsOf visible, Is.EqualTo(expected), $"{scenario}; branch {branchDto.BranchId}")
+                    Assert.That(branchVisible, Is.EqualTo(not expected.IsEmpty), $"{scenario}; branch {branchDto.BranchId}")
+                    Assert.That(counts.Checks.Value, Is.AtMost 1, $"{scenario}: RepositoryAdmin is checked once per request.")
+                    Assert.That(counts.Queries.Value, Is.AtMost 1, $"{scenario}: the candidate query runs once per request.")
 
-                    Assert.That(idsOf actual, Is.EqualTo(idsOf expected), $"{scenario}; branch {branchDto.BranchId}")
+                    if candidates.IsEmpty then
+                        Assert.That(counts.ActorReads.Value, Is.EqualTo 0, $"{scenario}: a Branch the query does not list is not read.")
         }
 
-    /// Verifies the measured gap: the per-reference check spends two permission checks on every live reference, and
-    /// the per-branch scan spends two for the whole branch.
+    /// Verifies the read budget: deciding many hidden Branches and their References in one request checks RepositoryAdmin
+    /// once, runs the candidate query once and reads only the AccessControl actors of the Branches the query lists. Actor
+    /// reads therefore grow with the Branches the caller holds a role on, which are the Branches revealed, and not with
+    /// the Branches the caller cannot see.
     [<Test>]
-    member _.``branch scan runs the two branch permission checks once per branch``() =
+    member _.``a request reads one AccessControl actor per Branch it reveals, however many Branches are hidden``() =
         task {
-            let branchDto = branch 1 ResourceVisibility.Public ResourceOwnership.RepositoryOwned String.Empty
-            let rootDirectoryId = Guid.NewGuid()
+            let readsFor branchCount listedCount =
+                task {
+                    let hidden =
+                        [
+                            for index in 1..branchCount do
+                                { branch 2 ResourceVisibility.Private ResourceOwnership.ContributorOwned otherUserId with BranchId = Guid.NewGuid() }
+                        ]
 
-            let references =
+                    let listed =
+                        hidden
+                        |> List.take listedCount
+                        |> List.map (fun branchDto -> branchDto.BranchId)
+                        |> Set.ofList
+
+                    let counts = newCounts ()
+
+                    let context =
+                        createContext
+                            (countingEvaluator (fun _ -> denied) counts.Checks)
+                            (countingRoleReader listed (Some callerPrincipal) counts.Queries counts.ActorReads)
+
+                    let mutable visibleBranches = 0
+
+                    let template = referencesFor (branch 2 ResourceVisibility.Private ResourceOwnership.ContributorOwned otherUserId)
+
+                    for branchDto in hidden do
+                        let references =
+                            template
+                            |> Array.map (fun referenceDto -> { referenceDto with BranchId = branchDto.BranchId })
+
+                        let! observable = BranchAudience.canObserveBranch context branchDto
+                        let! _ = BranchAudience.observableLiveReferencesInBranch context branchDto references
+                        if observable then visibleBranches <- visibleBranches + 1
+
+                    return visibleBranches, counts.Checks.Value, counts.Queries.Value, counts.ActorReads.Value
+                }
+
+            let! small = readsFor 10 2
+            let! large = readsFor 200 2
+            let! manyListed = readsFor 200 20
+
+            Assert.That(small, Is.EqualTo((2, 1, 1, 2)))
+            Assert.That(large, Is.EqualTo small)
+            Assert.That(manyListed, Is.EqualTo((20, 1, 1, 20)))
+        }
+
+    /// Verifies that public and Repository-owned content, and the caller's own work, need no permission check or query,
+    /// so a Repository without other contributors' hidden content keeps the reads it had before visibility.
+    [<Test>]
+    member _.``content the caller can see without authority needs no read``() =
+        task {
+            let publicBranch = branch 1 ResourceVisibility.Public ResourceOwnership.RepositoryOwned String.Empty
+            let ownBranch = branch 3 ResourceVisibility.Private ResourceOwnership.ContributorOwned callerUserId
+
+            let references (branchDto: BranchDto) =
                 [|
-                    for index in 1..10 do
-                        reference branchDto index ResourceVisibility.Public ResourceOwnership.RepositoryOwned None false rootDirectoryId
-                    for index in 11..12 do
-                        reference branchDto index ResourceVisibility.Public ResourceOwnership.RepositoryOwned None true rootDirectoryId
+                    reference branchDto 1 ResourceVisibility.Public ResourceOwnership.RepositoryOwned None false (Guid.NewGuid())
+                    reference branchDto 3 ResourceVisibility.Private ResourceOwnership.ContributorOwned (Some callerUserId) false (Guid.NewGuid())
                 |]
 
-            let perReferenceChecks = ref 0
-            let perReferenceContext = createContext (countingEvaluator (fun _ -> denied) perReferenceChecks)
+            for branchDto in [ publicBranch; ownBranch ] do
+                let counts = newCounts ()
 
-            for referenceDto in
-                references
-                |> Array.filter (fun referenceDto -> referenceDto.DeletedAt.IsNone) do
-                let! _ = DirectoryVersion.canObserveReferenceInBranch perReferenceContext branchDto referenceDto
-                ()
+                let context =
+                    createContext (countingEvaluator (fun _ -> denied) counts.Checks) (countingRoleReader Set.empty None counts.Queries counts.ActorReads)
 
-            let branchChecks = ref 0
-            let branchContext = createContext (countingEvaluator (fun _ -> denied) branchChecks)
-            let! visible = DirectoryVersion.getObservableLiveReferencesInBranch branchContext branchDto references
+                let! observable = BranchAudience.canObserveBranch context branchDto
+                let! visible = BranchAudience.observableLiveReferencesInBranch context branchDto (references branchDto)
 
-            Assert.That(perReferenceChecks.Value, Is.EqualTo 20)
-            Assert.That(branchChecks.Value, Is.EqualTo 2)
-            Assert.That(visible.Length, Is.EqualTo 10)
+                Assert.That(observable, Is.True)
+                Assert.That(visible.Length, Is.EqualTo 2)
+                Assert.That((counts.Checks.Value, counts.Queries.Value, counts.ActorReads.Value), Is.EqualTo((0, 0, 0)))
         }
 
-    /// Verifies a branch with no live reference costs no permission check and contributes nothing.
+    /// Verifies a Branch with no live reference costs no read and contributes nothing.
     [<Test>]
-    member _.``branch scan skips permission checks for a branch with no live reference``() =
+    member _.``branch scan skips reads for a branch with no live reference``() =
         task {
             let branchDto = branch 2 ResourceVisibility.Private ResourceOwnership.ContributorOwned otherUserId
 
@@ -446,47 +549,79 @@ type DirectoryVersionObservableRootScanTests() =
                 |]
 
             for candidate in [ references; Array.empty ] do
-                let checks = ref 0
-                let context = createContext (countingEvaluator (fun _ -> allowed) checks)
-                let! visible = DirectoryVersion.getObservableLiveReferencesInBranch context branchDto candidate
+                let counts = newCounts ()
+
+                let context =
+                    createContext
+                        (countingEvaluator (fun _ -> allowed) counts.Checks)
+                        (countingRoleReader (Set.singleton branchDto.BranchId) (Some callerPrincipal) counts.Queries counts.ActorReads)
+
+                let! visible = BranchAudience.observableLiveReferencesInBranch context branchDto candidate
                 Assert.That(visible, Is.Empty)
-                Assert.That(checks.Value, Is.EqualTo 0)
+                Assert.That((counts.Checks.Value, counts.Queries.Value, counts.ActorReads.Value), Is.EqualTo((0, 0, 0)))
         }
 
-    /// Verifies a permission check that can't run fails the branch scan as it fails the per-reference check, so the
-    /// lookup still answers unavailable rather than a shortened list.
+    /// Verifies that a RepositoryAdmin check, candidate query or AccessControl actor read that can't run fails the
+    /// decision and records it for the retryable answer, instead of answering hidden or returning a shortened list.
     [<Test>]
-    member _.``branch scan fails like the per-reference check when a permission check cannot run``() =
+    member _.``a Branch-scope read that cannot run fails the decision``() =
         task {
-            let unavailable = TimeoutException("observable-root-scan permission store detail")
-            let branchDto = branch 1 ResourceVisibility.Public ResourceOwnership.RepositoryOwned String.Empty
-            let references = referencesFor branchDto
+            let branchDto = branch 2 ResourceVisibility.Private ResourceOwnership.ContributorOwned otherUserId
+            let unavailable = TimeoutException("branch-scope role store detail")
+            let listed = Set.singleton branchDto.BranchId
 
-            let perReferenceContext = createContext (countingEvaluator (fun _ -> CouldNotEvaluate unavailable) (ref 0))
-
-            let! perReferenceFailure =
-                task {
-                    try
-                        let! _ = DirectoryVersion.canObserveReferenceInBranch perReferenceContext branchDto references[0]
-                        return None
-                    with
-                    | ex -> return Some ex
+            let failingQuery =
+                { new IBranchScopeRoleReader with
+                    member _.ReadCandidatesAsync(_, _, _) = Task.FromException<Set<BranchId>>(unavailable)
+                    member _.ReadAssignmentsAsync(_, _) = failwith "No actor read follows a failed query."
                 }
 
-            let branchContext = createContext (countingEvaluator (fun _ -> CouldNotEvaluate unavailable) (ref 0))
-
-            let! branchFailure =
-                task {
-                    try
-                        let! _ = DirectoryVersion.getObservableLiveReferencesInBranch branchContext branchDto references
-                        return None
-                    with
-                    | ex -> return Some ex
+            let failingActor =
+                { new IBranchScopeRoleReader with
+                    member _.ReadCandidatesAsync(_, _, _) = Task.FromResult listed
+                    member _.ReadAssignmentsAsync(_, _) = Task.FromException<RoleAssignment list>(unavailable)
                 }
 
-            Assert.That(perReferenceFailure, Is.EqualTo(Some(unavailable :> exn)))
-            Assert.That(branchFailure, Is.EqualTo(Some(unavailable :> exn)))
-            Assert.That(perReferenceContext.Items.Count, Is.EqualTo branchContext.Items.Count)
+            let cases =
+                [
+                    "RepositoryAdmin check", countingEvaluator (fun _ -> CouldNotEvaluate unavailable) (ref 0), countingRoleReader listed None (ref 0) (ref 0)
+                    "candidate query", countingEvaluator (fun _ -> denied) (ref 0), failingQuery
+                    "AccessControl actor read", countingEvaluator (fun _ -> denied) (ref 0), failingActor
+                ]
+
+            for (name, evaluator, roleReader) in cases do
+                for decide in
+                    [
+                        fun context ->
+                            task {
+                                let! _ = BranchAudience.canObserveBranch context branchDto
+                                return ()
+                            }
+                        fun context ->
+                            task {
+                                let! _ = BranchAudience.observableLiveReferencesInBranch context branchDto (referencesFor branchDto)
+                                return ()
+                            }
+                    ] do
+                    let context = createContext evaluator roleReader
+
+                    let! failure =
+                        task {
+                            try
+                                do! decide context
+                                return None
+                            with
+                            | ex -> return Some ex
+                        }
+
+                    Assert.That(failure, Is.EqualTo(Some(unavailable :> exn)), name)
+
+                    Assert.That(
+                        (AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context unavailable)
+                            .IsSome,
+                        Is.True,
+                        name
+                    )
         }
 
     /// Verifies the measured gap for root loads: 101 live references over 30 distinct roots load 30 roots, once each,
@@ -605,13 +740,12 @@ type DirectoryVersionObservableRootScanTests() =
                 Assert.That(rebuilt.LatestSave.ReferenceId, Is.EqualTo save.ReferenceId)
                 Assert.That(persisted.LatestSave.ReferenceId, Is.Not.EqualTo save.ReferenceId)
 
-                for (scenario, decide) in decisionScenarios do
+                for (scenario, decide, candidates, holder, _) in roleScenarios () do
                     let references = referencesFor fixture
-                    let! expected = DirectoryVersion.getObservableLiveReferencesInBranch (createContext (countingEvaluator decide (ref 0))) rebuilt references
-                    let! actual = DirectoryVersion.getObservableLiveReferencesInBranch (createContext (countingEvaluator decide (ref 0))) persisted references
-
-                    let! fromFixture =
-                        DirectoryVersion.getObservableLiveReferencesInBranch (createContext (countingEvaluator decide (ref 0))) fixture references
+                    let contextFor () = createContext (countingEvaluator decide (ref 0)) (countingRoleReader candidates holder (ref 0) (ref 0))
+                    let! expected = BranchAudience.observableLiveReferencesInBranch (contextFor ()) rebuilt references
+                    let! actual = BranchAudience.observableLiveReferencesInBranch (contextFor ()) persisted references
+                    let! fromFixture = BranchAudience.observableLiveReferencesInBranch (contextFor ()) fixture references
 
                     Assert.That(idsOf actual, Is.EqualTo(idsOf expected), $"{scenario}; branch {fixture.BranchId}")
                     Assert.That(idsOf actual, Is.EqualTo(idsOf fromFixture), $"{scenario}; branch {fixture.BranchId}")

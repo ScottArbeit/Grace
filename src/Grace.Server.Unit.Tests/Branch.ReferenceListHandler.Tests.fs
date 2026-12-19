@@ -461,11 +461,11 @@ module BranchReferenceListHandlerChild =
     [<Literal>]
     let DecidedChecks = "decided"
 
-    /// Every permission check fails to run, starting with the two that decide whether the branch is observable.
+    /// Every permission check fails to run, on another contributor's private Branch, so the first is the one that decides whether the Branch is observable.
     [<Literal>]
     let UnavailableBranchChecks = "unavailable-branch"
 
-    /// The two branch checks are decided; every check after them, for the Reference window, fails to run.
+    /// Every permission check fails to run on a Repository-owned Branch, which is observable without one, so the first is for the Reference window.
     [<Literal>]
     let UnavailableReferenceChecks = "unavailable-references"
 
@@ -481,9 +481,9 @@ module BranchReferenceListHandlerChild =
             let correlationId = "branch-reference-list-handler"
             let checks = ref 0
 
-            // #638's visible-Reference filter asks whether the caller administers the branch; this caller does not. The
-            // References here carry no inherited visibility, so they stay public and the filter keeps every one.
-            let denied = Decided(Authorization.Denied "The test caller has no branch administration.")
+            // #638's visible-Reference filter asks whether the caller has RepositoryAdmin or a Branch-scope role; this
+            // caller has neither. References with no inherited visibility stay public and the filter keeps every one.
+            let denied = Decided(Authorization.Denied "The test caller has no Repository administration.")
 
             let evaluator =
                 { new IGracePermissionEvaluator with
@@ -491,12 +491,11 @@ module BranchReferenceListHandlerChild =
                     member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Unexpected caller visibility check in direct handler."
 
                     member _.CheckAsync(_, _, _, _) =
-                        let check = Interlocked.Increment(&checks.contents)
+                        Interlocked.Increment(&checks.contents) |> ignore
 
                         match evaluation with
                         | DecidedChecks -> Task.FromResult denied
-                        | UnavailableBranchChecks -> Task.FromResult(CouldNotEvaluate unavailableCheck)
-                        | UnavailableReferenceChecks when check <= 2 -> Task.FromResult denied
+                        | UnavailableBranchChecks
                         | UnavailableReferenceChecks -> Task.FromResult(CouldNotEvaluate unavailableCheck)
                         | other -> failwith $"Unknown evaluation {other}."
                 }
@@ -506,6 +505,12 @@ module BranchReferenceListHandlerChild =
                     .AddGiraffe()
                     .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
                     .AddSingleton<IGracePermissionEvaluator>(evaluator)
+                    .AddSingleton<IBranchScopeRoleReader>(
+                        { new IBranchScopeRoleReader with
+                            member _.ReadCandidatesAsync(_, _, _) = Task.FromResult Set.empty
+                            member _.ReadAssignmentsAsync(_, _) = Task.FromResult []
+                        }
+                    )
                     .BuildServiceProvider()
 
             let parameters = Parameters.Branch.GetReferencesParameters()
@@ -581,6 +586,17 @@ module BranchReferenceListHandlerChild =
 
             let branchDto =
                 { Branch.BranchDto.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId; BranchId = branchId }
+
+            // The Branch-check failure needs a Branch whose visibility takes a check: another contributor's private one.
+            let branchDto =
+                if evaluation = UnavailableBranchChecks then
+                    { branchDto with
+                        Visibility = Grace.Types.Visibility.ResourceVisibility.Private
+                        Ownership = Grace.Types.Visibility.ResourceOwnership.ContributorOwned
+                        UserId = Grace.Types.Common.UserId "another-contributor"
+                    }
+                else
+                    branchDto
 
             let grainContext = DispatchProxy.Create<IGrainContext, PhysicalDeletionTestGrainProxy>()
             let factory = DispatchProxy.Create<IGrainFactory, FixedBranchGrainFactory>()

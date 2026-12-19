@@ -62,11 +62,24 @@ type PermissionUnavailableTests() =
 
         let evaluator = GracePermissionEvaluator(loader loaderFails, (fun _ -> Task.FromResult [])) :> IGracePermissionEvaluator
 
+        // The Branch-scope role reader fails or answers with no roles, as the loader does.
+        let roleReader =
+            { new IBranchScopeRoleReader with
+                member _.ReadCandidatesAsync(_, _, _) =
+                    if loaderFails then
+                        Task.FromException<Set<Guid>>(TimeoutException privateDetail)
+                    else
+                        Task.FromResult Set.empty
+
+                member _.ReadAssignmentsAsync(scope, correlationId) = loader loaderFails (scope, correlationId)
+            }
+
         context.RequestServices <-
             ServiceCollection()
                 .AddGiraffe()
                 .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
                 .AddSingleton<IGracePermissionEvaluator>(evaluator)
+                .AddSingleton<IBranchScopeRoleReader>(roleReader)
                 .BuildServiceProvider()
 
         context
@@ -371,7 +384,7 @@ type PermissionUnavailableTests() =
 
             let decide context =
                 task {
-                    let! visible = Repository.canObserveBranch context branchDto
+                    let! visible = BranchAudience.canObserveBranch context branchDto
                     return if visible then $"{branchDto.BranchId}" else "hidden"
                 }
 
@@ -386,7 +399,8 @@ type PermissionUnavailableTests() =
     [<Test>]
     member this.``Branch reference visibility answers 503 when its check cannot run``() =
         task {
-            let branchDto = { this.ContributorBranch() with UserId = Grace.Types.Common.UserId principal.PrincipalId }
+            // Another contributor's Branch, so deciding the window needs a check; the caller's own would need none.
+            let branchDto = this.ContributorBranch()
             let referenceDto = this.PublicReference()
 
             let decide context =
@@ -406,7 +420,7 @@ type PermissionUnavailableTests() =
             Assert.That(snd unavailable, Does.Not.Contain $"{referenceDto.ReferenceId}")
 
             let! decided = run (this.CatchingHandler decide) (createContext false None)
-            this.AssertDecided $"{referenceDto.ReferenceId}" decided
+            this.AssertDecided "" decided
         }
 
     /// DirectoryVersion's observable-root check: a check that can't run answers 503 with no Reference, never hidden.
@@ -418,8 +432,8 @@ type PermissionUnavailableTests() =
 
             let decide context =
                 task {
-                    let! visible = DirectoryVersion.canObserveReferenceInBranch context branchDto referenceDto
-                    return if visible then $"{referenceDto.ReferenceId}" else "hidden"
+                    let! visible = BranchAudience.observableLiveReferencesInBranch context branchDto [ referenceDto ]
+                    return if visible.Length = 1 then $"{referenceDto.ReferenceId}" else "hidden"
                 }
 
             let! unavailable = run (this.CatchingHandler decide) (createContext true None)
@@ -494,7 +508,7 @@ type PermissionUnavailableTests() =
             let failLater context =
                 task {
                     try
-                        let! _ = Repository.canObserveBranch context branchDto
+                        let! _ = BranchAudience.canObserveBranch context branchDto
                         ()
                     with
                     | :? TimeoutException -> ()
@@ -522,7 +536,7 @@ type PermissionUnavailableTests() =
             let mutable recorded: exn = null
 
             try
-                let! _ = Repository.canObserveBranch context branchDto
+                let! _ = BranchAudience.canObserveBranch context branchDto
                 Assert.Fail("The check should not have answered.")
             with
             | ex -> recorded <- ex

@@ -67,103 +67,6 @@ module DirectoryVersion =
         | 1 -> UniqueMatch boundedMatches[0]
         | _ -> AmbiguousMatches boundedMatches
 
-    /// Checks whether RBAC grants the requested operation over an authoritative Grace resource.
-    let private canPerformOperation (context: HttpContext) operation resource =
-        task {
-            let principals = PrincipalMapper.getPrincipals context.User
-            let claims = PrincipalMapper.getEffectiveClaims context.User
-            let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
-
-            match! evaluator.CheckAsync(principals, claims, operation, resource) with
-            | Decided (Allowed _) -> return true
-            | Decided (Denied _) -> return false
-            | CouldNotEvaluate ex -> return AuthorizationMiddleware.failVisibilityCheck context operation resource ex
-        }
-
-    /// Checks whether RBAC already grants the caller elevated authority over the branch.
-    let private canAdministerBranch (context: HttpContext) (branchDto: BranchDto) =
-        let resource = Resource.Branch(branchDto.OwnerId, branchDto.OrganizationId, branchDto.RepositoryId, branchDto.BranchId)
-        canPerformOperation context Operation.BranchAdmin resource
-
-    /// Converts the authenticated HTTP principal into the reusable visibility audience facts.
-    let private getVisibilityCallerAudience (context: HttpContext) (branchDto: BranchDto) =
-        task {
-            let callerUserId =
-                PrincipalMapper.tryGetUserId context.User
-                |> Option.map UserId
-
-            let resource = Resource.Repository(branchDto.OwnerId, branchDto.OrganizationId, branchDto.RepositoryId)
-            let! hasRepositoryAdministration = canPerformOperation context Operation.RepositoryAdmin resource
-
-            return { VisibilityCallerAudience.Anonymous with UserId = callerUserId; HasRepositoryAdministration = hasRepositoryAdministration }
-        }
-
-    /// Projects branch durable visibility facts into the shared visibility helper resource shape.
-    let private branchVisibilityResource (branchDto: BranchDto) =
-        let creatorUserId = if branchDto.UserId = UserId String.Empty then None else Some branchDto.UserId
-
-        { AuthorityKey = branchDto.BranchId; Visibility = branchDto.Visibility; Ownership = branchDto.Ownership; CreatorUserId = creatorUserId }
-
-    /// Builds branch-scoped authority only after checking the exact branch resource being considered.
-    let private getBranchResourceAudience (context: HttpContext) (branchDto: BranchDto) =
-        task {
-            let! hasBranchAdministration = canAdministerBranch context branchDto
-
-            return { VisibilityResourceAudience.None with HasBranchAdministration = hasBranchAdministration }
-        }
-
-    /// Projects reference durable visibility facts into the shared visibility helper resource shape.
-    let private referenceVisibilityResource (referenceDto: ReferenceDto) =
-        {
-            AuthorityKey = referenceDto.ReferenceId
-            Visibility = referenceDto.Visibility
-            Ownership = referenceDto.Ownership
-            CreatorUserId = referenceDto.CreatorUserId
-        }
-
-    /// Checks branch and reference visibility before a reference can reach directory read, hash, recursive, or zip surfaces.
-    let internal canObserveReferenceInBranch (context: HttpContext) (branchDto: BranchDto) (referenceDto: ReferenceDto) =
-        task {
-            let! caller = getVisibilityCallerAudience context branchDto
-            let! branchAudience = getBranchResourceAudience context branchDto
-            let branchResource = branchVisibilityResource branchDto
-
-            let branchObservable = VisibilityAuthorization.canObserveBranch caller (fun _ -> branchAudience) branchResource
-
-            if not branchObservable then
-                return false
-            else
-                let resource = referenceVisibilityResource referenceDto
-                return VisibilityAuthorization.canObserveBranchReference caller (fun _ -> branchAudience) resource
-        }
-
-    /// Returns the live references of one branch that the caller can observe, deciding each exactly as
-    /// canObserveReferenceInBranch does. The caller's repository authority and branch authority depend only on the
-    /// branch, so they are checked once for the branch, and only when it has a live reference, instead of once per
-    /// reference.
-    let internal getObservableLiveReferencesInBranch (context: HttpContext) (branchDto: BranchDto) (branchReferences: ReferenceDto seq) =
-        task {
-            let liveReferences =
-                branchReferences
-                |> Seq.filter (fun referenceDto -> referenceDto.DeletedAt.IsNone)
-                |> Seq.toArray
-
-            if liveReferences.Length = 0 then
-                return Array.empty<ReferenceDto>
-            else
-                let! caller = getVisibilityCallerAudience context branchDto
-                let! branchAudience = getBranchResourceAudience context branchDto
-                let branchResource = branchVisibilityResource branchDto
-
-                if not (VisibilityAuthorization.canObserveBranch caller (fun _ -> branchAudience) branchResource) then
-                    return Array.empty<ReferenceDto>
-                else
-                    return
-                        liveReferences
-                        |> Array.filter (fun referenceDto ->
-                            VisibilityAuthorization.canObserveBranchReference caller (fun _ -> branchAudience) (referenceVisibilityResource referenceDto))
-        }
-
     /// Finds the Reference a BranchActor.Get rebuild would take as the Branch's Rebase target: the BasedOn link of the
     /// newest live Rebase among the Branch's References, newest by creation time and then ReferenceId, as the
     /// latest-by-type read orders them. The rebuild reads Rebase References only while AutoRebase is enabled.
@@ -247,7 +150,7 @@ module DirectoryVersion =
             for branchDto in branches do
                 let! branchReferences = getReferences repositoryId branchDto.BranchId Int32.MaxValue correlationId
                 do! requireStockProjectionWhenBaseMissing readRebaseTarget readBranchProjection branchDto branchReferences
-                let! observableReferences = getObservableLiveReferencesInBranch context branchDto branchReferences
+                let! observableReferences = BranchAudience.observableLiveReferencesInBranch context branchDto branchReferences
                 visibleReferences.AddRange(observableReferences)
 
             return visibleReferences :> seq<ReferenceDto>
