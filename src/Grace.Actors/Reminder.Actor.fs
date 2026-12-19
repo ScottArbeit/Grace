@@ -65,10 +65,26 @@ module Reminder =
         | Ok _
         | Error _ -> false
 
-    /// STUB (#1401 15A red): the reminder a deferred physical deletion saves.
+    /// The GraceError property a DirectoryVersion's reclaim answer carries its next position in, which the deferral saves.
+    [<Literal>]
+    let ReclaimPositionProperty = "ReclaimPosition"
+
+    /// The reminder a deferred physical deletion saves: due `CounterCapacityRetryDelay` from now and, when the
+    /// DirectoryVersion's answer carries the position its reclaim continues from, holding that position. One write saves
+    /// both, so a reclaim's progress costs no write of its own.
     let deferredReminder (reminder: ReminderDto) (result: Result<unit, GraceError>) =
-        ignore result
-        { reminder with ReminderTime = getFutureInstant Grace.Types.RepositoryContentCounter.CounterCapacityRetryDelay }
+        let state =
+            match reminder.State, result with
+            | ReminderState.DirectoryVersionPhysicalDeletion deletion, Error error ->
+                match error.Properties.TryGetValue ReclaimPositionProperty with
+                | true, value ->
+                    match Int32.TryParse(string value, Globalization.NumberStyles.None, Globalization.CultureInfo.InvariantCulture) with
+                    | true, position -> ReminderState.DirectoryVersionPhysicalDeletion { deletion with ReclaimPosition = position }
+                    | _ -> reminder.State
+                | _ -> reminder.State
+            | state, _ -> state
+
+        { reminder with ReminderTime = getFutureInstant Grace.Types.RepositoryContentCounter.CounterCapacityRetryDelay; State = state }
 
     /// Orleans implementation of the ReminderActor.
     type ReminderActor([<PersistentState(StateName.Reminder, Constants.GraceActorStorage)>] reminderState: IPersistentState<ReminderWrapper>) =

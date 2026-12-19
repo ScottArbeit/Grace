@@ -433,10 +433,12 @@ export grace__text_content__max_characters="65536"
 - `grace__reminder__batch__size`: batch size for reminder processing.
 - `grace__reminder__interval__seconds`: seconds between checks for due reminders; a whole number from `1` to
   `4294967`, default `60`. Any other value uses `60`. Hosted test runs use `5`.
-- `grace__reclaim__batch_size` (configuration key `grace:reclaim:batch_size`): the most files and child links one
-  DirectoryVersion reclaim pass releases or unlinks, default `100`. A directory with more is finished by later
-  deliveries of the same reclaim reminder, each deferred one minute. An absent or whitespace value uses the default; a
-  malformed, zero, or negative value prevents the server from starting.
+- `grace__reclaim__batch_size` (configuration key `grace:reclaim:batch_size`): how many steps one delivery of a
+  DirectoryVersion's reclaim reminder takes, default `100`. A step handles one file or child link (release or unlink),
+  or verifies one stays gone, so a delivery reads, changes and follows up at most this many. A directory with n files
+  and child links takes about 2n divided by this value deliveries, each deferred one minute; the reminder stores where
+  the next delivery continues. An absent or whitespace value uses the default; a malformed, zero, or negative value
+  prevents the server from starting.
 
 ### Diagnostics
 

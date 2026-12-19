@@ -384,7 +384,7 @@ module Constants =
         [<Literal>]
         let GraceReminderIntervalSeconds = "grace__reminder__interval__seconds"
 
-        /// The most files and child links one DirectoryVersion reclaim pass releases or unlinks; a positive integer.
+        /// The most steps (one file or child link handled or verified) one DirectoryVersion reclaim delivery takes; positive.
         [<Literal>]
         let GraceReclaimBatchSize = "grace__reclaim__batch_size"
 
