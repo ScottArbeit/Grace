@@ -463,8 +463,9 @@ public partial class Program
                 }
 
                 // Hosted tests wait on physical deletion and attachment cleanup, which take one reminder pass per step.
-                // A five-second pass keeps those waits short; DebugLocal and deployments keep the 60-second default.
-                if (testRunId is not null)
+                // A five-second pass keeps those waits short. DebugLocal, its isolated stacks, and deployments keep the
+                // 60-second default.
+                if (testRunId is not null && isolatedRunId is null)
                 {
                     graceServer.WithEnvironment(EnvironmentVariables.GraceReminderIntervalSeconds, "5");
                 }

@@ -80,17 +80,19 @@ module ReminderService =
         let defaultReminderIntervalSeconds = 60
         let log = loggerFactory.CreateLogger("ReminderService.Server")
 
-        /// How often the service looks for due reminders: `grace__reminder__interval__seconds` when it holds a positive
-        /// whole number of seconds, otherwise 60 seconds.
+        /// The longest interval PeriodicTimer accepts, in whole seconds (its limit is 4,294,967,294 milliseconds).
+        let maximumReminderIntervalSeconds = 4294967
+
+        /// How often the service looks for due reminders: `grace__reminder__interval__seconds` when it holds a whole
+        /// number of seconds from 1 to 4,294,967, otherwise 60 seconds.
         let timer =
             let mutable seconds = 0
 
             let environmentValue = Configuration()[getConfigKey EnvironmentVariables.GraceReminderIntervalSeconds]
 
-            if
-                Int32.TryParse(environmentValue, &seconds)
-                && seconds > 0
-            then
+            if Int32.TryParse(environmentValue, &seconds)
+               && seconds >= 1
+               && seconds <= maximumReminderIntervalSeconds then
                 TimeSpan.FromSeconds(float seconds)
             else
                 TimeSpan.FromSeconds(float defaultReminderIntervalSeconds)

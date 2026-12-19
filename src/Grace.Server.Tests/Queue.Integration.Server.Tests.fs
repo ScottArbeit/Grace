@@ -251,7 +251,7 @@ module private QueueIntegrationTestHelpers =
         }
 
 /// Covers queue API scenarios.
-[<Parallelizable(ParallelScope.Self)>]
+[<NonParallelizable>]
 type QueueApiIntegrationTests() =
 
     /// Verifies the queue status enqueue pause resume and dequeue follow hosted lifecycle scenario.

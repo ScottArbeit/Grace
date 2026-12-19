@@ -247,7 +247,7 @@ module private ApprovalTestHelpers =
         Assert.That(policy.RequiredResponder, Is.EqualTo("role:ApprovalResponder"))
 
 /// Covers approval API scenarios.
-[<Parallelizable(ParallelScope.Self)>]
+[<NonParallelizable>]
 type ApprovalApiIntegrationTests() =
 
     /// Resets shared test state before each integration test.
@@ -333,7 +333,7 @@ type ApprovalApiIntegrationTests() =
         }
 
     /// Verifies every Grace.SDK ApprovalPolicy method reads the running server's GraceReturnValue envelopes.
-    [<Test; NonParallelizable>]
+    [<Test>]
     member _.SdkRoundTripsApprovalPolicyEnvelopes() =
         task {
             let repositoryId = repositoryIds[0]
@@ -418,7 +418,7 @@ type ApprovalApiIntegrationTests() =
         }
 
     /// Verifies every Grace.SDK ApprovalRequest method reads the running server's GraceReturnValue envelopes.
-    [<Test; NonParallelizable>]
+    [<Test>]
     member _.SdkRoundTripsApprovalRequestEnvelopes() =
         task {
             let! repositoryId, branchId = ApprovalTestHelpers.createRepositoryScopeAsync ()
