@@ -126,6 +126,27 @@ module Types =
     /// it to tell whether the References still need the current delete's cascade.
     module ReferenceCascade =
 
+        /// The metadata property a Branch LogicalDeleted event carries only when the Branch's physical-deletion reminder
+        /// sends it again because the References never followed it (#1405, decision 13A): the original delete's time, in
+        /// extended ISO form. The cascade passes it to each Reference's delete, whose physical-deletion reminder then
+        /// counts the retention from that time. A normally delivered event never carries it.
+        [<Literal>]
+        let RetentionStartsAt = "RetentionStartsAt"
+
+        /// The time left of `retention` counted from the `RetentionStartsAt` value in `properties`, or none left once it
+        /// has passed. Without that value, or with one that doesn't parse, the whole retention counts from `now`.
+        let remainingRetention (properties: System.Collections.Generic.IDictionary<string, string>) (retention: NodaTime.Duration) (now: NodaTime.Instant) =
+            match properties.TryGetValue RetentionStartsAt with
+            | true, value ->
+                let parsed = NodaTime.Text.InstantPattern.ExtendedIso.Parse value
+
+                if parsed.Success then
+                    let remaining = retention - (now - parsed.Value)
+                    if remaining > NodaTime.Duration.Zero then remaining else NodaTime.Duration.Zero
+                else
+                    retention
+            | _ -> retention
+
         /// What the cascade does to one Reference of a deleted or undeleted Branch.
         type Step =
             /// Logically deletes the Reference with the given Branch LogicalDeleted event's CorrelationId and retention.

@@ -77,20 +77,23 @@ type PhysicalDeletionAspireTests() =
             .DeactivateOnIdle()
             .AsTask()
 
-    /// Sets the repository's logical-delete days to 0: a committed deletion's reminder erases only after the deletion's
-    /// recorded recovery deadline, and these tests deliver that reminder right away (#1220).
-    let setNoRecoveryPeriodAsync (repositoryId: string) =
+    /// Sets the repository's logical-delete days.
+    let setLogicalDeleteDaysAsync (repositoryId: string) (days: float32) =
         task {
             let parameters =
                 dict [ "OwnerId", box ownerId
                        "OrganizationId", box organizationId
                        "RepositoryId", box repositoryId
-                       "LogicalDeleteDays", box 0.0f
+                       "LogicalDeleteDays", box days
                        "CorrelationId", box (generateCorrelationId ()) ]
 
             use! response = Client.PostAsync("/repository/setLogicalDeleteDays", createJsonContent parameters)
-            Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, "Setting the repository's logical-delete days to 0 failed.")
+            Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, $"Setting the repository's logical-delete days to {days} failed.")
         }
+
+    /// Sets the repository's logical-delete days to 0: a committed deletion's reminder erases only after the deletion's
+    /// recorded recovery deadline, and these tests deliver that reminder right away (#1220).
+    let setNoRecoveryPeriodAsync (repositoryId: string) = setLogicalDeleteDaysAsync repositoryId 0.0f
 
     let owner =
         {
@@ -631,8 +634,8 @@ type PhysicalDeletionAspireTests() =
             return List.ofArray rows.Head
         }
 
-    /// A Reference's stored reminders that carry the CorrelationId, each as the time from its creation to when it is due.
-    let referenceRetentionsAsync (state: TestHostState) (referenceId: string) (correlationId: string) =
+    /// A Reference's stored reminders that carry the CorrelationId, each as when it was created and when it is due.
+    let referenceReminderTimesAsync (state: TestHostState) (referenceId: string) (correlationId: string) =
         task {
             let! rows =
                 QueryDefinition(
@@ -645,9 +648,7 @@ type PhysicalDeletionAspireTests() =
 
             return
                 rows
-                |> List.map (fun row ->
-                    DateTimeOffset.Parse(row[1])
-                    - DateTimeOffset.Parse(row[0]))
+                |> List.map (fun row -> DateTimeOffset.Parse(row[0]), DateTimeOffset.Parse(row[1]))
         }
 
     /// Each stored Reference of the repository on any other branch, as "ReferenceId:event count", sorted.
@@ -706,6 +707,39 @@ type PhysicalDeletionAspireTests() =
                     if isBranchEvent
                        && message.CorrelationId = correlationId then
                         found.Add message.MessageId
+
+                more <- batch.Count > 0
+
+            do! receiver.DisposeAsync()
+            return List.ofSeq found
+        }
+
+    /// The RetentionStartsAt property each Branch event with the CorrelationId carries on a subscription of the run's
+    /// topic, or None where it carries none (#1405, decision 13A).
+    let peekRetentionStartsAsync (state: TestHostState) (subscription: string) (correlationId: string) =
+        task {
+            use client = new Azure.Messaging.ServiceBus.ServiceBusClient(state.ServiceBusConnectionString)
+            let receiver = client.CreateReceiver(state.ServiceBusTopic, subscription)
+            let found = ResizeArray<string option>()
+            let mutable more = true
+
+            while more do
+                let! batch = receiver.PeekMessagesAsync(250)
+
+                for message in batch do
+                    match message.ApplicationProperties.TryGetValue "graceEventType" with
+                    | true, eventType when
+                        (string eventType).Contains("BranchEvent")
+                        && message.CorrelationId = correlationId
+                        ->
+                        let property =
+                            Text.RegularExpressions.Regex.Match(
+                                message.Body.ToString(),
+                                $"\"{Grace.Actors.Types.ReferenceCascade.RetentionStartsAt}\"\s*:\s*\"([^\"]+)\""
+                            )
+
+                        found.Add(if property.Success then Some property.Groups[1].Value else None)
+                    | _ -> ()
 
                 more <- batch.Count > 0
 
@@ -1598,20 +1632,34 @@ type PhysicalDeletionAspireTests() =
                  && cascadedAfterDrain = expected)
                 $"after={cascadedAfterDrain}"
 
-            let retentions = ResizeArray<TimeSpan>()
+            // Decision 13A: the recovered delete's References count their retention from the Branch delete, not from
+            // when the resend reached them, through the one reminder each would have had anyway.
+            let deletedAt = deletion.Metadata.Timestamp.ToDateTimeOffset()
+            let retentionEnds = deletedAt + TimeSpan.FromDays logicalDeleteDays
+            let reminderTimes = ResizeArray<DateTimeOffset * DateTimeOffset>()
 
             for referenceId in referenceIds do
-                let! spans = referenceRetentionsAsync state referenceId deleteCorrelationId
-                retentions.AddRange spans
+                let! times = referenceReminderTimesAsync state referenceId deleteCorrelationId
+                reminderTimes.AddRange times
 
             named
-                "reference-retention-unchanged"
-                (retentions.Count = referenceIds.Length
-                 && retentions
-                    |> Seq.forall (fun span ->
-                        (span - TimeSpan.FromDays logicalDeleteDays)
-                            .Duration() < TimeSpan.FromSeconds 1.0))
-                $"days={logicalDeleteDays}; retentions={String.Join(',', retentions)}"
+                "recovered-reference-retention-counts-from-branch-delete"
+                (reminderTimes.Count = referenceIds.Length
+                 && reminderTimes
+                    |> Seq.forall (fun (createdAt, due) ->
+                        (due - retentionEnds).Duration() < TimeSpan.FromSeconds 1.0
+                        && createdAt - deletedAt > TimeSpan.FromSeconds 2.0))
+                $"deleted at {deletedAt:o}; days={logicalDeleteDays}; reminders (created, due)={String.Join(',', reminderTimes)}"
+
+            let! resentStarts = peekRetentionStartsAsync state state.ServiceBusTestSubscription deleteCorrelationId
+            let deletedAtText = formatInstantExtended deletion.Metadata.Timestamp
+
+            named
+                "resends-carry-the-branch-delete-time"
+                (resentStarts.Length = 2
+                 && resentStarts
+                    |> List.forall (fun start -> start = Some deletedAtText))
+                $"delete time={deletedAtText}; carried={resentStarts}"
 
             let! otherAfter = otherReferencesAsync state repositoryId feature.BranchId
             let! directoryVersionsAfter = directoryVersionCountAsync state repositoryId
@@ -1645,24 +1693,24 @@ type PhysicalDeletionAspireTests() =
                     List.isEmpty
 
             let! afterLate = referenceSnapshotAsync state referenceIds
-            let lateRetentions = ResizeArray<TimeSpan>()
+            let lateReminderTimes = ResizeArray<DateTimeOffset * DateTimeOffset>()
 
             for referenceId in referenceIds do
-                let! spans = referenceRetentionsAsync state referenceId deleteCorrelationId
-                lateRetentions.AddRange spans
+                let! times = referenceReminderTimesAsync state referenceId deleteCorrelationId
+                lateReminderTimes.AddRange times
 
             let! deadLettered = peekCorrelatedAsync state state.ServiceBusServerSubscription true deleteCorrelationId
 
             named
                 "late-duplicate-changes-nothing"
                 (afterLate = expected
-                 && lateRetentions.Count = retentions.Count)
+                 && List.ofSeq lateReminderTimes = List.ofSeq reminderTimes)
                 $"after={afterLate}"
 
             named "nothing-dead-lettered" deadLettered.IsEmpty $"dead-lettered={deadLettered.Length}"
 
             progress
-                $"counts: refused sends={refusals}; accepted resends=2; test duplicates=1; Reference events added={referenceIds.Length}; Reference reminders added={retentions.Count}; reminder deliveries=5 (4 kept and deferred, 1 erased)."
+                $"counts: refused sends={refusals}; accepted resends=2; test duplicates=1; Reference events added={referenceIds.Length}; Reference reminders added={reminderTimes.Count}; reminder deliveries=5 (4 kept and deferred, 1 erased)."
         }
 
     /// #1405: a Branch delete whose event Service Bus accepted. The subscriber deletes the References, and the delete's
@@ -1672,7 +1720,9 @@ type PhysicalDeletionAspireTests() =
         task {
             let! state = AspireTestHost.startAsync testUserId
             let progress (message: string) = logToTestConsole $"Grace.Server.Tests progress: #1405 delivered {message}"
-            let! repositoryId = repository.Create()
+            // The repository keeps its default retention, so the References' retention is measurable.
+            let repositoryId = $"{Guid.NewGuid()}"
+            do! createRepositoryAsync organizationId repositoryId $"delivered-{Guid.NewGuid():N}"
             let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
 
             let main =
@@ -1707,6 +1757,38 @@ type PhysicalDeletionAspireTests() =
 
             named "delivered-each-reference-deleted-once" (cascaded = expected) $"after={cascaded}"
             let! reminderId = branchReminderAsync state deleteCorrelationId
+
+            // Decision 13A changes nothing here: the delivered event carries no retention start, and each Reference's
+            // one reminder counts the whole retention from its own delete.
+            let! branchEvents = branchEventsAsync state feature.BranchId
+
+            let logicalDeleteDays =
+                branchEvents
+                |> List.pick (fun branchEvent ->
+                    match branchEvent.Event with
+                    | Grace.Types.Branch.BranchEventType.LogicalDeleted _ when branchEvent.Metadata.CorrelationId = deleteCorrelationId ->
+                        Some(Double.Parse(branchEvent.Metadata.Properties["RepositoryLogicalDeleteDays"], Globalization.CultureInfo.InvariantCulture))
+                    | _ -> None)
+
+            let! deliveredStarts = peekRetentionStartsAsync state state.ServiceBusTestSubscription deleteCorrelationId
+            named "delivered-event-carries-no-retention-start" (deliveredStarts = [ None ]) $"carried={deliveredStarts}"
+            let reminderTimes = ResizeArray<DateTimeOffset * DateTimeOffset>()
+
+            for referenceId in referenceIds do
+                let! times = referenceReminderTimesAsync state referenceId deleteCorrelationId
+                reminderTimes.AddRange times
+
+            named
+                "delivered-reference-retention-counts-from-its-delete"
+                (logicalDeleteDays > 0.0
+                 && reminderTimes.Count = referenceIds.Length
+                 && reminderTimes
+                    |> Seq.forall (fun (createdAt, due) ->
+                        (due
+                         - createdAt
+                         - TimeSpan.FromDays logicalDeleteDays)
+                            .Duration() < TimeSpan.FromSeconds 1.0))
+                $"days={logicalDeleteDays}; reminders (created, due)={String.Join(',', reminderTimes)}"
 
             // What the reminder's Reference-history query reads on this path: the production query text, run once.
             use cosmos = AspireTestHost.createCosmosClient state
@@ -1754,4 +1836,108 @@ type PhysicalDeletionAspireTests() =
             named "delivered-reminder-erases-on-first-delivery" (answer = Ok() && counts.IsEmpty) $"answer=%A{answer}; stored counts={counts}"
             named "delivered-reminder-sends-nothing" (sent.Length = 1) $"messages={sent.Length}"
             named "delivered-references-unchanged-by-reminder" (after = expected) $"after={after}"
+        }
+
+    /// #1405, decision 13A: Service Bus misses a Branch delete's event, and the real reminder service recovers it only
+    /// after the References' retention, counted from the Branch delete, has run out. Each Reference's one reminder is
+    /// then due at once, so the References are erased on a following pass of the reminder service rather than a whole
+    /// retention after the resend, and the content the main Branch still holds stays.
+    [<Test>]
+    member this.``a branch delete recovered after its References' retention ran out erases them without waiting a new retention``() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let progress (message: string) = logToTestConsole $"Grace.Server.Tests progress: #1405 expired {message}"
+            let repositoryId = AspireTestHost.branchDeletionSendFaultExpiredRetentionRepositoryId.ToString("D")
+            do! createRepositoryAsync organizationId repositoryId $"expired-{Guid.NewGuid():N}"
+
+            // About three minutes: longer than a reminder pass, shorter than the test.
+            let logicalDeleteDays = 0.002f
+            do! setLogicalDeleteDaysAsync repositoryId logicalDeleteDays
+            let retention = TimeSpan.FromDays(float logicalDeleteDays)
+            let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
+
+            let main =
+                branches
+                |> Array.find (fun branch -> branch.BranchName = Grace.Shared.Constants.InitialBranchName)
+
+            let! feature = BranchServerTestHelpers.createBranchAsync repositoryId main $"expired-{Guid.NewGuid():N}"
+            let! _ = BranchServerTestHelpers.saveBranchAsync repositoryId feature
+            let! _ = BranchServerTestHelpers.saveBranchAsync repositoryId feature
+            let! referenceIds = referenceIdsOfBranchAsync state feature.BranchId
+            let! otherBefore = otherReferencesAsync state repositoryId feature.BranchId
+            let! directoryVersionsBefore = directoryVersionCountAsync state repositoryId
+            Assert.That(referenceIds.Length, Is.GreaterThanOrEqualTo 2, "The feature branch holds References.")
+            let! deleteCorrelationId = postOkAsync "/branch/delete" (withCorrelationId (this.DeleteBranchParameters repositoryId feature.BranchId))
+            let! branchEvents = branchEventsAsync state feature.BranchId
+
+            let deletedAt =
+                branchEvents
+                |> List.pick (fun branchEvent ->
+                    match branchEvent.Event with
+                    | Grace.Types.Branch.BranchEventType.LogicalDeleted _ when branchEvent.Metadata.CorrelationId = deleteCorrelationId ->
+                        Some(branchEvent.Metadata.Timestamp.ToDateTimeOffset())
+                    | _ -> None)
+
+            progress
+                $"POST /branch/delete answered 200 with correlation {deleteCorrelationId} at {deletedAt:o}; {referenceIds.Length} References; retention {retention}."
+
+            let! _ =
+                pollWithinAsync
+                    (TimeSpan.FromMinutes 8.0)
+                    "the reminder service to erase the Branch"
+                    (fun () -> this.StoredEventCountsAsync state StateName.Branch "branchId" feature.BranchId)
+                    List.isEmpty
+
+            let! remaining = pollAsync "the References to be erased" (fun () -> referenceIdsOfBranchAsync state feature.BranchId) List.isEmpty
+            let! lines = AspireTestHost.readGraceServerFileLogLinesAsync state
+
+            /// The logged time of each line holding every fragment, in order.
+            let timesOf (fragments: string list) =
+                lines
+                |> List.filter (fun line ->
+                    fragments
+                    |> List.forall (fun (fragment: string) -> line.Contains fragment))
+                |> List.map (fun line -> DateTimeOffset.Parse(line.Substring(0, line.IndexOf ' ')))
+                |> List.sort
+
+            let refused =
+                timesOf [ deleteCorrelationId
+                          Grace.Actors.Services.BranchDeletionSendFault.RefusedMarker ]
+
+            let accepted =
+                timesOf [ deleteCorrelationId
+                          "tried to send its LogicalDeleted event again and Service Bus accepted it" ]
+
+            let referencesErased =
+                timesOf [ deleteCorrelationId
+                          "Deleted physical state for reference" ]
+
+            let! otherAfter = otherReferencesAsync state repositoryId feature.BranchId
+            let! directoryVersionsAfter = directoryVersionCountAsync state repositoryId
+            named "expired-original-send-refused" (refused.Length = 1) $"refusals={refused}"
+
+            named
+                "expired-resent-after-the-retention-ran-out"
+                (not accepted.IsEmpty
+                 && accepted.Head >= deletedAt + retention)
+                $"deleted at {deletedAt:o}; retention ends {deletedAt + retention:o}; accepted resends at {accepted}"
+
+            named
+                "expired-references-erased-without-a-new-retention"
+                (remaining.IsEmpty
+                 && not accepted.IsEmpty
+                 && referencesErased.Length = referenceIds.Length
+                 && referencesErased
+                    |> List.forall (fun erased ->
+                        erased > accepted.Head
+                        && erased - accepted.Head < retention))
+                $"accepted at {accepted}; References erased at {referencesErased}; a new retention would end at {(List.tryHead accepted
+                                                                                                                  |> Option.map (fun time -> time + retention))}"
+
+            named "expired-other-references-unchanged" (otherAfter = otherBefore) $"before={otherBefore.Length}; after={otherAfter.Length}"
+
+            named
+                "expired-live-holder-content-kept"
+                (directoryVersionsAfter = directoryVersionsBefore)
+                $"DirectoryVersions before={directoryVersionsBefore}; after={directoryVersionsAfter}"
         }

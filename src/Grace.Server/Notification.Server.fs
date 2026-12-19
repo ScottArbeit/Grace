@@ -1417,18 +1417,17 @@ module Notification =
                                     task {
                                         let referenceActorProxy = Reference.CreateActorProxy referenceId repositoryId correlationId
 
-                                        /// Sends one command with the Branch event's CorrelationId, and reports whether the
-                                        /// Reference reads as `shouldBeDeleted` afterward. A listing that hasn't caught up
-                                        /// shows a step this cascade already took, and the Reference refuses its
-                                        /// CorrelationId again.
-                                        let send command (stepCorrelationId: CorrelationId) (logicalDeleteDays: string option) shouldBeDeleted =
+                                        /// Sends one command with the Branch event's CorrelationId and the given metadata
+                                        /// properties, and reports whether the Reference reads as `shouldBeDeleted`
+                                        /// afterward. A listing that hasn't caught up shows a step this cascade already
+                                        /// took, and the Reference refuses its CorrelationId again.
+                                        let send command (stepCorrelationId: CorrelationId) (properties: (string * string) list) shouldBeDeleted =
                                             task {
                                                 let metadata = EventMetadata.New stepCorrelationId GraceSystemUser
                                                 metadata.Properties[ nameof RepositoryId ] <- $"{repositoryId}"
 
-                                                match logicalDeleteDays with
-                                                | Some days -> metadata.Properties[ "RepositoryLogicalDeleteDays" ] <- days
-                                                | None -> ()
+                                                for name, value in properties do
+                                                    metadata.Properties[ name ] <- value
 
                                                 match! referenceActorProxy.Handle command metadata with
                                                 | Ok _ -> return true
@@ -1448,22 +1447,35 @@ module Notification =
                                                     return deleted = shouldBeDeleted
                                             }
 
-                                        /// Deletes the Reference with the given Branch LogicalDeleted event.
+                                        /// Deletes the Reference with the given Branch LogicalDeleted event. A resend of that
+                                        /// same delete from the Branch's physical-deletion reminder carries the delete's own
+                                        /// time, and the Reference's retention counts from it (#1405, decision 13A).
                                         let deleteWith (deletion: Grace.Types.Branch.BranchEvent) =
+                                            let retentionStart =
+                                                match branchEvent.Metadata.Properties.TryGetValue Grace.Actors.Types.ReferenceCascade.RetentionStartsAt with
+                                                | true, value when branchEvent.Metadata.CorrelationId = deletion.Metadata.CorrelationId ->
+                                                    [
+                                                        Grace.Actors.Types.ReferenceCascade.RetentionStartsAt, value
+                                                    ]
+                                                | _ -> []
+
                                             send
                                                 (ReferenceCommand.DeleteLogical(true, $"Branch {recorded deletion (nameof BranchName)} is being deleted."))
                                                 deletion.Metadata.CorrelationId
-                                                (Some(recorded deletion "RepositoryLogicalDeleteDays"))
+                                                ([
+                                                    "RepositoryLogicalDeleteDays", recorded deletion "RepositoryLogicalDeleteDays"
+                                                 ]
+                                                 @ retentionStart)
                                                 true
 
                                         let! inLine =
                                             match step with
                                             | Grace.Actors.Types.ReferenceCascade.DeleteWith deletion -> deleteWith deletion
                                             | Grace.Actors.Types.ReferenceCascade.RestoreWith undeleteCorrelationId ->
-                                                send ReferenceCommand.Undelete undeleteCorrelationId None false
+                                                send ReferenceCommand.Undelete undeleteCorrelationId [] false
                                             | Grace.Actors.Types.ReferenceCascade.RedeleteWith (undeleteCorrelationId, deletion) ->
                                                 task {
-                                                    match! send ReferenceCommand.Undelete undeleteCorrelationId None false with
+                                                    match! send ReferenceCommand.Undelete undeleteCorrelationId [] false with
                                                     | true -> return! deleteWith deletion
                                                     | false -> return false
                                                 }
