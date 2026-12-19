@@ -68,7 +68,7 @@ module ExpiredReferenceReclaimHelpers =
 
     /// Delivers one stored reminder the way the reminder service does: `Remind`, then `Delete` when the answer is Ok.
     /// Returns the answer and the reminder as stored afterwards, so a `Delete` that storage didn't apply shows.
-    let private deliverOnceAsync (deadline: DateTime) (client: IClusterClient) (reminder: ReminderDto) =
+    let deliverOnceAsync (deadline: DateTime) (client: IClusterClient) (reminder: ReminderDto) =
         task {
             let actor = client.GetGrain<IReminderActor>(reminder.ReminderId)
             let! answer = within deadline (TimeSpan.FromMinutes 2.0) (actor.Remind reminder.CorrelationId)
@@ -738,18 +738,14 @@ type StorageUsageAspireTests() =
                     | None -> return failwith $"The Branch delete stored no deletion reminder for Reference {referenceId} within 60 seconds."
                 }
 
-            /// Delivers one reminder the way the reminder service does, and requires Ok and the reminder deleted.
+            /// Delivers one reminder through the module's immediate delivery helper, with the two-minute bound the
+            /// expiry caller uses, and requires Ok and the reminder deleted.
             let deliverRequiredAsync (client: IClusterClient) (reminder: ReminderDto) (label: string) =
                 task {
-                    let actor = client.GetGrain<IReminderActor>(reminder.ReminderId)
-                    let! answer = actor.Remind reminder.CorrelationId
-
-                    match answer with
-                    | Ok () -> do! actor.Delete reminder.CorrelationId
-                    | Error error -> Assert.Fail $"{label} answered {error.Error}"
-
-                    let! after = ExpiredReferenceReclaimHelpers.tryGetReminderAsync client reminder.ReminderId
-                    Assert.That(after.IsNone, Is.True, $"{label}: the delivered reminder is still stored.")
+                    match! ExpiredReferenceReclaimHelpers.deliverOnceAsync (DateTime.UtcNow + TimeSpan.FromMinutes 2.0) client reminder with
+                    | Ok (), None -> ()
+                    | Ok (), Some _ -> Assert.Fail $"{label} answered Ok, and its reminder is still stored."
+                    | Error error, _ -> Assert.Fail $"{label} answered {error.Error}"
                 }
 
             let present relationship = HostedGrainProbes.relationshipPresentAsync state relationship
@@ -786,8 +782,8 @@ type StorageUsageAspireTests() =
                             let reminderId = Grace.Actors.DirectoryVersion.childReclaimReminderId relationship
                             let retained = relationship.ChildDirectoryVersionId = s.DirectoryVersionId
 
-                            // One safe repeat: `d`'s reclaim is delivered once without deleting its reminder, then
-                            // delivered again and deleted.
+                            // One safe repeat: `d`'s reclaim is delivered once without deleting its reminder, proved cleared,
+                            // then the same stored reminder is delivered again and deleted.
                             if relationship.ChildDirectoryVersionId = d.DirectoryVersionId then
                                 let! stored = ExpiredReferenceReclaimHelpers.tryGetReminderAsync client reminderId
                                 Assert.That(stored.IsSome, Is.True, "Depth 4: the reclaim of `d` was handed off.")
@@ -800,6 +796,20 @@ type StorageUsageAspireTests() =
                                 match first with
                                 | Ok () -> ()
                                 | Error error -> Assert.Fail $"Depth 4: the first delivery of `d`'s reclaim answered {error.Error}"
+
+                                // The first delivery really reclaimed `d`, so the repeat below lands on a cleared leaf
+                                // through the same stored reminder.
+                                let! afterFirst = HostedGrainProbes.readDirectoryVersionRecordAsync true state repositoryGuid d.DirectoryVersionId
+                                Assert.That(HostedGrainProbes.isCleared afterFirst, Is.True, $"Depth 4: the first delivery cleared `d`: {afterFirst}.")
+                                let! exclusiveAfterFirst = present exclusiveEdge
+                                Assert.That(exclusiveAfterFirst, Is.False, "Depth 4: the first delivery released the exclusive manifest edge.")
+                                let! stillStored = ExpiredReferenceReclaimHelpers.tryGetReminderAsync client reminderId
+
+                                let identity (reminder: ReminderDto option) =
+                                    reminder
+                                    |> Option.map (fun r -> r.ReminderId, r.ReminderTime)
+
+                                Assert.That(identity stillStored, Is.EqualTo(identity stored), "Depth 4: the repeat delivers the same stored reminder.")
 
                             do!
                                 ExpiredReferenceReclaimHelpers.deliverReclaimAsync
