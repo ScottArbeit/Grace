@@ -253,6 +253,9 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     member _.AppliedSetId = appliedSetId
     member _.OtherSetId = otherSetId
 
+    /// Simulate a query that has not caught up with the Branch's visible Promotion.
+    member val EmptyReferenceQuery = false with get, set
+
     /// A newer terminal link alone cannot replace the earlier set's recorded Applied Reference.
     member _.AddUnpublishedTerminals() =
         references.Enqueue(promotion 11L earlierTerminal.Links)
@@ -289,12 +292,12 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     /// Records Get completion and GetLatestCommit admission inside the Branch activation.
     member _.BranchReads = branchReads.ToArray()
 
-    /// Holds the earlier set's GetEvents from now on; completes when one is held.
-    member _.HoldEarlierSetEvents() =
+    /// Suspend the Save's next outcome read. Apply has its own read of the same earlier set.
+    member _.HoldNextEarlierSetEvents() =
         holdEarlierSetEvents <- true
         earlierSetAsked.Task
 
-    /// Releases held GetEvents calls.
+    /// Releases the suspended GetEvents call.
     member _.ReleaseEarlierSetEvents() = earlierSetRelease.TrySetResult() |> ignore
 
     /// Holds reminder creation from now on; completes when one is held.
@@ -584,8 +587,8 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
 
                         box (
                             task {
-                                if holdEarlierSetEvents then
-                                    earlierSetAsked.TrySetResult() |> ignore
+                                if holdEarlierSetEvents
+                                   && earlierSetAsked.TrySetResult() then
                                     do! earlierSetRelease.Task.WaitAsync(gateLimit)
 
                                 return List<PromotionSetEvent>([ applied ]) :> IReadOnlyList<_>
@@ -660,7 +663,10 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
 
             container <-
                 Grace.Server.Unit.Tests.RecordingReferenceContainer (fun query options ->
-                    if query.QueryText.Contains("@parentBranchId") then
+                    if
+                        this.EmptyReferenceQuery
+                        || query.QueryText.Contains("@parentBranchId")
+                    then
                         [ Array.empty ]
                     else
                         RecordedReferenceStorage.answer (references.ToArray()) query options)
@@ -727,6 +733,19 @@ type BranchMarkForRecomputeSiloTests() =
             let fixture = Fixture.Create(ownerId, organizationId, start)
             do! fixture.Run(responseTimeout, gateLimit, applyCorrelation, body)
         }
+
+    /// An empty query must not discard the identity of the Promotion returned by the fallback Branch read.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ApplyKeepsThePromotionFromTheFallbackBranchRead() =
+        runFixture (fun fixture ->
+            task {
+                let! before = fixture.Branch("warm").Get "warm"
+                Assert.That(before.LatestPromotion.ReferenceId, Is.Not.EqualTo(ReferenceId.Empty))
+                fixture.EmptyReferenceQuery <- true
+                let! result = fixture.Apply()
+                Assert.That(Result.isOk result, Is.True, $"{result}")
+                fixture.AssertDequeued()
+            })
 
     /// The newest links belong to an unconfirmed attempt and a superseded terminal. Neither can force a recompute.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
@@ -860,7 +879,7 @@ type BranchMarkForRecomputeSiloTests() =
         runFixture (fun fixture ->
             task {
                 let! _ = fixture.Branch("warm").Get "warm"
-                let held = fixture.HoldEarlierSetEvents()
+                let held = fixture.HoldNextEarlierSetEvents()
 
                 let save =
                     outside (fun () ->

@@ -284,6 +284,15 @@ module Branch =
             && promotionSetStatus = Some Grace.Types.PromotionSet.PromotionSetStatus.Succeeded
             && expectedTerminalReferenceId = Some referenceDto.ReferenceId
 
+    /// The latest Applied event identifies the one terminal that can represent a succeeded set.
+    let internal appliedTerminalReferenceId (events: seq<Grace.Types.PromotionSet.PromotionSetEvent>) =
+        events
+        |> Seq.rev
+        |> Seq.tryPick (fun promotionSetEvent ->
+            match promotionSetEvent.Event with
+            | Grace.Types.PromotionSet.PromotionSetEventType.Applied terminalReferenceId -> Some terminalReferenceId
+            | _ -> None)
+
     /// Reads one PromotionSet's status and the terminal ReferenceId its newest Applied event names.
     let readPromotionSetOutcome repositoryId correlationId (promotionSetId: PromotionSetId) =
         task {
@@ -292,15 +301,7 @@ module Branch =
             let! promotionSetDto = promotionSetActorProxy.Get correlationId
             let! promotionSetEvents = promotionSetActorProxy.GetEvents correlationId
 
-            let expectedTerminalReferenceId =
-                promotionSetEvents
-                |> Seq.rev
-                |> Seq.tryPick (fun promotionSetEvent ->
-                    match promotionSetEvent.Event with
-                    | Grace.Types.PromotionSet.PromotionSetEventType.Applied terminalReferenceId -> Some terminalReferenceId
-                    | _ -> None)
-
-            return promotionSetDto.Status, expectedTerminalReferenceId
+            return promotionSetDto.Status, appliedTerminalReferenceId promotionSetEvents
         }
 
     /// Returns the first of the newest-first Promotions that may advance the public Branch projection: a live ordinary

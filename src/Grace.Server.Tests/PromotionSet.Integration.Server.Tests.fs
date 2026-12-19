@@ -213,7 +213,7 @@ type PromotionSetRouteIntegrationTests() =
             do! BranchServerTestHelpers.enablePromotionAsync repositoryId target
 
             // Start with an ordinary Promotion. Use a no-change input so only the intervening writer changes the tree.
-            let! initial, _, _ =
+            let! initial, initialFile, _ =
                 BranchServerTestHelpers.createAnnotatableReferenceWithContentAsync repositoryId target "initial.txt" $"initial {Guid.NewGuid():N}"
 
             use! assigned =
@@ -226,10 +226,12 @@ type PromotionSetRouteIntegrationTests() =
             let input = { BranchId = target.BranchId; ReferenceId = start.ReferenceId; DirectoryVersionId = start.DirectoryId }
             let! computed = PromotionSetIntegrationHelpers.computeAsync repositoryId targetId input
 
+            let mutable expectedFile = initialFile
+
             match writer with
             | "Assign"
             | "Promote" ->
-                let! later, _, _ =
+                let! later, laterFile, _ =
                     BranchServerTestHelpers.createAnnotatableReferenceWithContentAsync repositoryId target "target-later.txt" $"later {Guid.NewGuid():N}"
 
                 use! response =
@@ -241,6 +243,7 @@ type PromotionSetRouteIntegrationTests() =
                 do! DirectoryVersionServerTestHelpers.assertOk response
                 let! moved = BranchServerTestHelpers.getBranchAsync repositoryId targetId
                 Assert.That(moved.LatestPromotion.DirectoryId, Is.EqualTo(later.LatestSave.DirectoryId))
+                expectedFile <- laterFile
             | "PromotionSet" ->
                 let! other = PromotionSetIntegrationHelpers.computeAsync repositoryId targetId input
                 let! _ = PromotionSetIntegrationHelpers.applyAsync repositoryId other
@@ -256,34 +259,22 @@ type PromotionSetRouteIntegrationTests() =
             let terminal = after.LatestPromotion
             let! result = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repositoryId terminal.DirectoryId
 
-            let expectedPath =
-                if writer = "Assign" || writer = "Promote" then
-                    "target-later.txt"
-                else
-                    "initial.txt"
+            let file = result.DirectoryVersion.Files |> Seq.exactlyOne
 
-            let paths =
-                result.DirectoryVersion.Files
-                |> Seq.map (fun file -> string file.RelativePath)
-                |> Seq.toArray
+            let expectedAttempt =
+                computed.StepsComputationAttempt
+                + (if moved then 1 else 0)
 
             TestContext.Out.WriteLine(
-                $"writer={writer} initial={start.ReferenceId} receiving={current.ReferenceId} terminal={terminal.ReferenceId} attempts={computed.StepsComputationAttempt}/{applied.StepsComputationAttempt}"
+                $"writer={writer} initial={start.ReferenceId} receiving={current.ReferenceId} root={current.DirectoryId} terminal={terminal.ReferenceId} file={file.RelativePath} attempts={computed.StepsComputationAttempt}/{applied.StepsComputationAttempt}"
             )
 
             Assert.Multiple (fun () ->
                 Assert.That(applied.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
                 Assert.That(terminal.ReferenceId, Is.Not.EqualTo(current.ReferenceId))
-                Assert.That(paths, Is.EqualTo([| expectedPath |]))
-
-                Assert.That(
-                    applied.StepsComputationAttempt,
-                    Is.EqualTo(
-                        computed.StepsComputationAttempt
-                        + (if moved then 1 else 0)
-                    )
-                )
-
+                Assert.That(file.RelativePath, Is.EqualTo(expectedFile.RelativePath))
+                Assert.That(file.Sha256Hash, Is.EqualTo(expectedFile.Sha256Hash))
+                Assert.That(applied.StepsComputationAttempt, Is.EqualTo(expectedAttempt))
                 Assert.That(applied.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some current.ReferenceId))
                 Assert.That(applied.Steps.Head.ComputedAgainstBaseDirectoryVersionId, Is.EqualTo(current.DirectoryId))
                 Assert.That(computed.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some start.ReferenceId)))
