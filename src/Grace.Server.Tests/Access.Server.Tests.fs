@@ -1936,6 +1936,102 @@ type EndpointAuthorizationTests() =
                 Assert.That(after.LatestReference.ReferenceId, Is.EqualTo before.LatestReference.ReferenceId)
         }
 
+    /// A RepositoryReader whose claim has a NoAccess rule on a directory gets 403 and no link for a file two levels
+    /// below it, while a sibling file outside the rule downloads with its stored bytes. Denied bytes are never fetched.
+    [<Test>]
+    member _.DirectoryNoAccessDeniesDescendantDownloadButNotSibling() =
+        task {
+            // A run-owned Repository keeps this rule away from shared fixtures.
+            let repositoryId = string (Guid.NewGuid())
+
+            let create =
+                Parameters.Repository.CreateRepositoryParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    RepositoryName = $"DirectoryDeny{Guid.NewGuid():N}",
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            use! created = Client.PostAsync("/repository/create", createJsonContent create)
+            created.EnsureSuccessStatusCode() |> ignore
+
+            let user = string (Guid.NewGuid())
+            use reader = createClientWithUserId user
+            reader.DefaultRequestHeaders.Add("x-grace-claims", user)
+            use! granted = grantRoleAsync Client "repo" ownerId organizationId repositoryId "" user "RepositoryReader"
+            granted.EnsureSuccessStatusCode() |> ignore
+
+            let rule =
+                Parameters.Access.UpsertPathPermissionParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    Path = "docs/private",
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            rule.ClaimPermissions.Add(Parameters.Access.ClaimPermissionParameters(Claim = user, DirectoryPermission = "NoAccess"))
+            use! ruled = Client.PostAsync("/authorize/upsert-path-permission", createJsonContent rule)
+            ruled.EnsureSuccessStatusCode() |> ignore
+
+            /// Stores the payload as the setup user, so both files exist and only the rule separates them.
+            let storeAsync relativePath (payload: byte array) =
+                task {
+                    let file =
+                        FileVersion.CreateWithHashes
+                            relativePath
+                            (BranchServerTestHelpers.sha256Hex payload)
+                            (BranchServerTestHelpers.blake3Hex payload)
+                            String.Empty
+                            false
+                            (int64 payload.Length)
+
+                    do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId payload file
+                    return file
+                }
+
+            /// Asks for a download link as the reader.
+            let requestAsync (file: FileVersion) =
+                let download =
+                    Parameters.Storage.GetDownloadUriParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        FileVersion = file,
+                        CorrelationId = generateCorrelationId ()
+                    )
+
+                reader.PostAsync("/storage/getDownloadUri", createJsonContent download)
+
+            let! denied = storeAsync "docs/private/nested/secret.txt" (Text.Encoding.UTF8.GetBytes($"denied {Guid.NewGuid():N}"))
+            let expected = Text.Encoding.UTF8.GetBytes($"sibling {Guid.NewGuid():N}")
+            let! sibling = storeAsync "docs/private.txt" expected
+
+            // Keep the refused body out of NUnit diagnostics; check only that it carries no link.
+            use! refused = requestAsync denied
+            Assert.That(refused.StatusCode, Is.EqualTo HttpStatusCode.Forbidden)
+            let! refusedBody = refused.Content.ReadAsStringAsync()
+
+            let containsUrl =
+                refusedBody
+                    .Replace("\\/", "/")
+                    .Contains("://", StringComparison.Ordinal)
+
+            Assert.That(containsUrl, Is.False)
+            Assert.That(refused.Headers.Location |> isNull, Is.True)
+
+            use! allowed = requestAsync sibling
+            allowed.EnsureSuccessStatusCode() |> ignore
+            let! uri = allowed.Content.ReadAsStringAsync()
+            use blob = new HttpClient()
+            use! compressed = blob.GetStreamAsync(uri)
+            use decoded = new GZipStream(compressed, CompressionMode.Decompress)
+            use actual = new MemoryStream()
+            do! decoded.CopyToAsync(actual)
+            Assert.That(actual.ToArray(), Is.EqualTo(expected))
+        }
+
     /// Stage a nested change and prove the destination independently rejects reuse outside the grant.
     [<Test; NonParallelizable>]
     member _.AssignedBranchDirectoryWritesAndReferenceChanges() =
