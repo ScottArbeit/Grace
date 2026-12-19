@@ -31,8 +31,10 @@ module ExpiredReferenceReclaimHelpers =
 
     /// Delivers test reminders under the same host lock used by the physical-deletion fixture.
     let withPausedReminderServiceAsync state work = withReminderServicePausedAsync state (fun () -> withClusterClientAsync state work :> Task)
-    /// How long a save's background accounting may take to store its expiry.
-    let private accountingDeadline = TimeSpan.FromSeconds 60.0
+
+    /// How long a save's background accounting may take to store its expiry or count its content. It starts when the
+    /// save returns and runs through the hosted subscriber, which every parallel test in the run shares.
+    let accountingDeadline = TimeSpan.FromSeconds 60.0
 
     /// How long one reclaim may take to finish. A retryable answer defers its reminder `CounterCapacityRetryDelay`, and
     /// the test waits for that due time, as the reminder service would, so this allows two deferrals.
@@ -912,18 +914,49 @@ type StorageUsageAspireTests() =
                         Assert.That(pending, Is.Empty, $"The meter should release the change it applied from {manifest.ManifestAddress}.")
                     })
 
+            /// Saves one file, then waits for the save's background accounting to add it to its counter, so the
+            /// meter's own deadline below starts once the counter holds the change. Returns how long the accounting took.
+            let saveAndAccount (directoryName: string) (fileVersion: FileVersion) (manifest: FileManifest) =
+                task {
+                    let! directory = saveManifestFile state repositoryId mainBranch directoryName fileVersion manifest false
+                    let timer = Diagnostics.Stopwatch.StartNew()
+
+                    // The relationship is written after the counter applied the add.
+                    do!
+                        AspireTestHost.waitForExactRelationshipWithinAsync
+                            state
+                            ExpiredReferenceReclaimHelpers.accountingDeadline
+                            (ExactRelationship.DirectoryVersionManifest
+                                {
+                                    RepositoryId = Guid.Parse repositoryId
+                                    StoragePoolId = manifest.StoragePoolId
+                                    ManifestAddress = manifest.ManifestAddress
+                                    DirectoryVersionId = directory.DirectoryVersionId
+                                })
+
+                    return timer.Elapsed
+                }
+
+            /// Waits for the reading to show `expected`, returning how long the meter took.
+            let counted (expected: int64) (message: string) =
+                task {
+                    let timer = Diagnostics.Stopwatch.StartNew()
+                    do! waitForManifestBytesThroughRetries repositoryId expected message
+                    return timer.Elapsed
+                }
+
             // The first save creates the meter's document, so the second save's apply replaces it.
             let! firstManifest, firstFile = createManifestFileStartingWith repositoryId 21uy
-            let! _ = saveManifestFile state repositoryId mainBranch "first" firstFile firstManifest false
-            do! waitForManifestBytesThroughRetries repositoryId firstManifest.Size "The first save is counted once."
+            let! firstAccounted = saveAndAccount "first" firstFile firstManifest
+            let! firstCounted = counted firstManifest.Size "The first save is counted once."
             do! waitForCounterReleased firstManifest
 
             // The second save's change is applied by a write that replaces the meter's document.
             let! secondManifest, secondFile = createManifestFileStartingWith repositoryId 22uy
             Assert.That(secondManifest.ManifestAddress, Is.Not.EqualTo firstManifest.ManifestAddress)
-            let! _ = saveManifestFile state repositoryId mainBranch "second" secondFile secondManifest false
+            let! secondAccounted = saveAndAccount "second" secondFile secondManifest
             let expected = firstManifest.Size + secondManifest.Size
-            do! waitForManifestBytesThroughRetries repositoryId expected "Both saves are counted once."
+            let! secondCounted = counted expected "Both saves are counted once."
             do! waitForCounterReleased firstManifest
             do! waitForCounterReleased secondManifest
 
@@ -953,6 +986,17 @@ type StorageUsageAspireTests() =
                 fired <- next
 
             Assert.That(fired, Has.Length.EqualTo 1, "Storage should commit the meter write whose acknowledgement is lost exactly once.")
+
+            let receipt =
+                $"Grace.Server.Tests progress: #1181 receipt lost storage acknowledgement: "
+                + $"first save accounted in {firstAccounted.TotalSeconds:n1}s, counted {firstCounted.TotalSeconds:n1}s later; "
+                + $"second save accounted in {secondAccounted.TotalSeconds:n1}s, counted {secondCounted.TotalSeconds:n1}s later; "
+                + $"bytes {settled}, fault fired {fired.Length}"
+
+            TestContext.Progress.WriteLine receipt
+            TestContext.Progress.Flush()
+            Console.Error.WriteLine receipt
+            Console.Error.Flush()
         }
 
     /// Done-when checks for #1160 on the Aspire host. A Save and a Checkpoint on one branch share the directory `shared`,

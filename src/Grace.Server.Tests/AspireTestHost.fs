@@ -2577,8 +2577,8 @@ module AspireTestHost =
             return $"Active:{Environment.NewLine}{describe active}{Environment.NewLine}DeadLetter:{Environment.NewLine}{describe deadLetter}"
         }
 
-    /// Waits until manifest contribution accounting records one canonical exact relationship.
-    let waitForExactRelationshipAsync (state: TestHostState) relationship =
+    /// Waits up to `within` until manifest contribution accounting records one canonical exact relationship.
+    let waitForExactRelationshipWithinAsync (state: TestHostState) (within: TimeSpan) relationship =
         task {
             let key =
                 match ExactRelationshipKey.create relationship with
@@ -2587,7 +2587,7 @@ module AspireTestHost =
 
             use client = createCosmosClient state
             let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
-            let timeoutAt = DateTime.UtcNow.AddSeconds(30.0)
+            let timeoutAt = DateTime.UtcNow + within
             let mutable found = false
 
             while not found && DateTime.UtcNow < timeoutAt do
@@ -2613,6 +2613,9 @@ module AspireTestHost =
                 let! subscription = describeGraceServerSubscriptionAsync state
 
                 Assert.Fail(
-                    $"Timed out waiting for exact relationship {key.PartitionKey}/{key.ItemId}.{Environment.NewLine}Grace.Server logs:{Environment.NewLine}{logs}{Environment.NewLine}Grace.Server file log:{Environment.NewLine}{fileLog}{Environment.NewLine}{subscription}"
+                    $"Timed out after {within} waiting for exact relationship {key.PartitionKey}/{key.ItemId}.{Environment.NewLine}Grace.Server logs:{Environment.NewLine}{logs}{Environment.NewLine}Grace.Server file log:{Environment.NewLine}{fileLog}{Environment.NewLine}{subscription}"
                 )
         }
+
+    /// Waits up to 30 seconds until manifest contribution accounting records one canonical exact relationship.
+    let waitForExactRelationshipAsync (state: TestHostState) relationship = waitForExactRelationshipWithinAsync state (TimeSpan.FromSeconds 30.0) relationship
