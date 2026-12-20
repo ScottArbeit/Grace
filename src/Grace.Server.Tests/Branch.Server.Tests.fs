@@ -4370,9 +4370,14 @@ type BranchServer() =
 
             let! parentEventsAfterRetry = BranchServerTestHelpers.getBranchEventsAsync repositoryId parent.BranchId
 
+            // /branch/getEvents returns each event as JSON, so the count reads the union case, not the text.
             Assert.That(
                 parentEventsAfterRetry
-                |> Array.filter (fun event -> event.Contains(nameof Branch.BranchEventType.LogicalDeleted))
+                |> Array.map deserialize<Branch.BranchEvent>
+                |> Array.filter (fun branchEvent ->
+                    match branchEvent.Event with
+                    | Branch.BranchEventType.LogicalDeleted _ -> true
+                    | _ -> false)
                 |> Array.length,
                 Is.EqualTo(1),
                 "The Branch records one deletion."
