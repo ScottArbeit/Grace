@@ -51,12 +51,14 @@ module Reminder =
     let internal persistGetOrAddWith recordExists (writeState: unit -> Task) (reminderState: ReminderWrapper) (requestedReminder: ReminderDto) =
         persistReminderWith false recordExists writeState reminderState requestedReminder
 
-    /// Reports whether a DirectoryVersion answered a physical-deletion reminder with its typed retryable error, so the
-    /// reminder should wait `CounterCapacityRetryDelay` before its next attempt.
+    /// Reports whether a DirectoryVersion or Branch answered a physical-deletion reminder with its typed retryable
+    /// error, so the reminder should wait `CounterCapacityRetryDelay` before its next attempt. A Branch answers that way
+    /// while its References still need its delete (#1405).
     let internal defersPhysicalDeletion (reminder: ReminderDto) (result: Result<unit, GraceError>) =
         match result with
         | Error error when
-            reminder.ActorName = ActorName.DirectoryVersion
+            (reminder.ActorName = ActorName.DirectoryVersion
+             || reminder.ActorName = ActorName.Branch)
             && reminder.ReminderType = ReminderTypes.PhysicalDeletion
             ->
             match error.Properties.TryGetValue "IsRetryable" with
@@ -425,7 +427,14 @@ module Reminder =
                             return! repositoryActorProxy.ReceiveReminderAsync reminderDto
                         | ActorName.Branch ->
                             let branchActorProxy = Branch.CreateActorProxy actorId reminderDto.RepositoryId correlationId
-                            return! branchActorProxy.ReceiveReminderAsync reminderDto
+                            let! result = branchActorProxy.ReceiveReminderAsync reminderDto
+
+                            // A Branch whose References still need its delete defers this reminder the same way, so
+                            // other due reminders go first and the next attempt waits the usual delay (#1405).
+                            if defersPhysicalDeletion reminderDto result then
+                                do! this.DeferAsync(reminderDto, result, correlationId)
+
+                            return result
                         | ActorName.DirectoryVersion ->
                             let directoryVersionActorProxy = DirectoryVersion.CreateActorProxy actorId reminderDto.RepositoryId correlationId
 
