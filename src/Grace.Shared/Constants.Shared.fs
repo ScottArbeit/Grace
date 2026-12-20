@@ -384,6 +384,10 @@ module Constants =
         [<Literal>]
         let GraceReminderIntervalSeconds = "grace__reminder__interval__seconds"
 
+        /// The most steps (one file or child link handled or verified) one DirectoryVersion reclaim delivery takes; positive.
+        [<Literal>]
+        let GraceReclaimBatchSize = "grace__reclaim__batch_size"
+
         /// Limits Unicode scalar values accepted for one immutable work-item text object.
         [<Literal>]
         let GraceTextContentMaxCharacters = "grace__text_content__max_characters"

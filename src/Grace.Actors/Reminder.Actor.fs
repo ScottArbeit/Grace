@@ -67,6 +67,27 @@ module Reminder =
         | Ok _
         | Error _ -> false
 
+    /// The GraceError property a DirectoryVersion's reclaim answer carries its next position in, which the deferral saves.
+    [<Literal>]
+    let ReclaimPositionProperty = "ReclaimPosition"
+
+    /// The reminder a deferred physical deletion saves: due `CounterCapacityRetryDelay` from now and, when the
+    /// DirectoryVersion's answer carries the position its reclaim continues from, holding that position. One write saves
+    /// both, so a reclaim's progress costs no write of its own.
+    let deferredReminder (reminder: ReminderDto) (result: Result<unit, GraceError>) =
+        let state =
+            match reminder.State, result with
+            | ReminderState.DirectoryVersionPhysicalDeletion deletion, Error error ->
+                match error.Properties.TryGetValue ReclaimPositionProperty with
+                | true, value ->
+                    match Int32.TryParse(string value, Globalization.NumberStyles.None, Globalization.CultureInfo.InvariantCulture) with
+                    | true, position -> ReminderState.DirectoryVersionPhysicalDeletion { deletion with ReclaimPosition = position }
+                    | _ -> reminder.State
+                | _ -> reminder.State
+            | state, _ -> state
+
+        { reminder with ReminderTime = getFutureInstant Grace.Types.RepositoryContentCounter.CounterCapacityRetryDelay; State = state }
+
     /// Orleans implementation of the ReminderActor.
     type ReminderActor([<PersistentState(StateName.Reminder, Constants.GraceActorStorage)>] reminderState: IPersistentState<ReminderWrapper>) =
         inherit Grain()
@@ -154,9 +175,9 @@ module Reminder =
         /// previous time and propagates; the reminder then stays stored, due at whichever time storage kept. Because a
         /// failed save may still have committed, this activation then reloads the persisted reminder and its ETag before
         /// any later write or clear.
-        member private this.DeferAsync(reminder: ReminderDto, correlationId: CorrelationId) =
+        member private this.DeferAsync(reminder: ReminderDto, result: Result<unit, GraceError>, correlationId: CorrelationId) =
             task {
-                let deferred = { reminder with ReminderTime = getFutureInstant Grace.Types.RepositoryContentCounter.CounterCapacityRetryDelay }
+                let deferred = deferredReminder reminder result
 
                 let! _ =
                     this.PersistStrictly(
@@ -411,7 +432,7 @@ module Reminder =
                             // A Branch whose References still need its delete defers this reminder the same way, so
                             // other due reminders go first and the next attempt waits the usual delay (#1405).
                             if defersPhysicalDeletion reminderDto result then
-                                do! this.DeferAsync(reminderDto, correlationId)
+                                do! this.DeferAsync(reminderDto, result, correlationId)
 
                             return result
                         | ActorName.DirectoryVersion ->
@@ -423,7 +444,7 @@ module Reminder =
                             // DirectoryVersion has answered. The error still goes back, so the reminder service keeps
                             // the reminder; it is due again only once the saved time passes.
                             if defersPhysicalDeletion reminderDto result then
-                                do! this.DeferAsync(reminderDto, correlationId)
+                                do! this.DeferAsync(reminderDto, result, correlationId)
 
                             return result
                         | ActorName.Reference ->

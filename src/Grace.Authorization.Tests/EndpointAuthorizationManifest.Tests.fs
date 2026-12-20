@@ -489,13 +489,13 @@ type EndpointAuthorizationManifestTests() =
         active
 
     /// The Branch guards Startup.Server.fs defines: guard name to the middleware helper it calls and the operations it
-    /// checks, in order.
+    /// checks, in order. A guard may run the hidden-Branch check (Issue #1251) before its permission check.
     let parseBranchGuards () =
         let _, code, _ = tokenizeSource (File.ReadAllText(startupPath))
 
         Regex.Matches(
             code,
-            "\\blet\\s+(?<name>require\\w+)\\s*:\\s*HttpHandler\\s*=\\s*AuthorizationMiddleware\\.(?<helper>requiresPermission|requiresAnyPermission)\\s+(?:Operation\\.(?<op>\\w+)|\\[(?<ops>[^\\]]*)\\])\\s+branchResourceFromContext\\b"
+            "\\blet\\s+(?<name>require\\w+)\\s*:\\s*HttpHandler\\s*=\\s*(?:composeHandlers\\s+Branch\\.HiddenBranchCommandAsMissing\\s+\\(\\s*)?AuthorizationMiddleware\\.(?<helper>requiresPermission|requiresAnyPermission)\\s+(?:Operation\\.(?<op>\\w+)|\\[(?<ops>[^\\]]*)\\])\\s+branchResourceFromContext\\b"
         )
         |> Seq.map (fun guard ->
             let operations =

@@ -1789,6 +1789,303 @@ type StorageUsageAspireTests() =
                 do! waitForManifestBytesThroughRetries repositoryId 0L "Nothing stays counted once both References are gone."
         }
 
+    /// #1401 7A and 15A on the Aspire host, at the default limit of 100 files and child links per reclaim delivery. A
+    /// Save's tree has a `wide` directory holding one file and 100 child links, one more than a delivery may handle. One
+    /// child, `shared`, is also reached by a live Checkpoint. After the Save expires, the first delivery of `wide`'s
+    /// reclaim reminder releases its file and unlinks 99 children, then answers retryable, and the reminder stays stored,
+    /// deferred, holding position 100 for its next delivery. The same reminder's later deliveries unlink the last child,
+    /// verify all 101 edges are gone, and clear `wide`: three deliveries in all. Every child is handed its reclaim;
+    /// `shared` is kept, with its edge, its bytes, and the Checkpoint's read of it.
+    ///
+    /// The continuation needs nothing held in memory: the position is stored in the reminder, so a later delivery is the
+    /// same as a delivery to a fresh activation after a restart; the shared restart scenarios restart the Server between
+    /// them. The unit tests force interrupted deliveries.
+    [<Test; NonParallelizable>]
+    member _.``a directory with more files and child links than one reclaim pass is reclaimed over several deliveries``() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let! repositoryId = RestartDurabilityHelpers.createRepositoryAsync "wide-reclaim"
+            let repositoryGuid = Guid.Parse repositoryId
+            let! repository = ExpiredReferenceReclaimHelpers.getRepositoryAsync repositoryGuid
+            let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
+            let branch = branches |> Seq.head
+
+            for route in
+                [
+                    "/branch/enableSave"
+                    "/branch/enableCheckpoint"
+                ] do
+                let enable = Parameters.Branch.EnableFeatureParameters()
+                enable.OwnerId <- ownerId
+                enable.OrganizationId <- organizationId
+                enable.RepositoryId <- repositoryId
+                enable.BranchId <- string branch.BranchId
+                enable.Enabled <- true
+                enable.CorrelationId <- generateCorrelationId ()
+                use! response = Client.PostAsync(route, createJsonContent enable)
+                let! body = response.Content.ReadAsStringAsync()
+                Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, body)
+
+            let! wideManifest, wideFile = createManifestFileStartingWith repositoryId 51uy
+            let! sharedManifest, sharedFile = createManifestFileStartingWith repositoryId 52uy
+
+            /// A directory holding `files` and `children`, hashed the way the server checks it.
+            let directoryWith (relativePath: RelativePath) (files: FileVersion list) (children: Grace.Types.Common.DirectoryVersion list) =
+                let entries =
+                    Seq.append
+                        (children
+                         |> Seq.map (fun child ->
+                             Services.DirectoryVersionPreimageEntry.Directory
+                                 child.RelativePath
+                                 (if child.Size = Constants.InitialDirectorySize then 0L else child.Size)
+                                 child.Blake3Hash
+                                 child.Sha256Hash))
+                        (files
+                         |> Seq.map (fun file -> Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash))
+                    |> Seq.toArray
+
+                Grace.Types.Common.DirectoryVersion.CreateWithHashes
+                    (Guid.NewGuid())
+                    (Guid.Parse ownerId)
+                    (Guid.Parse organizationId)
+                    repositoryGuid
+                    relativePath
+                    (Services.computeSha256ForDirectoryEntries relativePath entries)
+                    (Services.computeBlake3ForDirectory relativePath entries)
+                    (List<DirectoryVersionId>(
+                        children
+                        |> Seq.map (fun child -> child.DirectoryVersionId)
+                    ))
+                    (List<FileVersion>(files))
+                    (if files.IsEmpty then
+                         Constants.InitialDirectorySize
+                     else
+                         files |> List.sumBy (fun file -> file.Size))
+
+            let shared = BranchServerTestHelpers.createDirectoryVersionWithFile repositoryId (RelativePath "wide/shared") sharedFile
+
+            let emptyChildren =
+                [
+                    for index in 1..99 -> directoryWith (RelativePath $"wide/empty-{index:D3}") [] []
+                ]
+
+            let wideChildren = emptyChildren @ [ shared ]
+            let wide = directoryWith (RelativePath "wide") [ wideFile ] wideChildren
+            let saveRoot = directoryWith (RelativePath Constants.RootDirectoryPath) [] [ wide ]
+            let checkpointWide = directoryWith (RelativePath "wide") [] [ shared ]
+            let checkpointRoot = directoryWith (RelativePath Constants.RootDirectoryPath) [] [ checkpointWide ]
+
+            do!
+                BranchServerTestHelpers.saveDirectoryVersionsAsync
+                    repositoryId
+                    (wideChildren
+                     @ [
+                         wide
+                         saveRoot
+                         checkpointWide
+                         checkpointRoot
+                     ])
+
+            let createReference (route: string) (root: Grace.Types.Common.DirectoryVersion) =
+                task {
+                    let referenceId = Guid.NewGuid()
+                    let parameters = Parameters.Branch.CreateReferenceParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- organizationId
+                    parameters.RepositoryId <- repositoryId
+                    parameters.BranchId <- string branch.BranchId
+                    parameters.ReferenceId <- referenceId
+                    parameters.DirectoryVersionId <- root.DirectoryVersionId
+                    parameters.Sha256Hash <- root.Sha256Hash
+                    parameters.Blake3Hash <- root.Blake3Hash
+                    parameters.Message <- "#1401 wide reclaim"
+                    parameters.CorrelationId <- generateCorrelationId ()
+                    use! response = Client.PostAsync(route, createJsonContent parameters)
+                    let! body = response.Content.ReadAsStringAsync()
+                    Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, body)
+                    return referenceId
+                }
+
+            let saveCreatedNoEarlierThan = getCurrentInstant ()
+            let! saveReferenceId = createReference "/branch/save" saveRoot
+            let! checkpointReferenceId = createReference "/branch/checkpoint" checkpointRoot
+
+            let parentChild (parent: Grace.Types.Common.DirectoryVersion) (child: Grace.Types.Common.DirectoryVersion) : ParentChildRelationship =
+                { RepositoryId = repositoryGuid; ParentDirectoryVersionId = parent.DirectoryVersionId; ChildDirectoryVersionId = child.DirectoryVersionId }
+
+            let manifestEdge (directory: Grace.Types.Common.DirectoryVersion) (manifest: FileManifest) =
+                ExactRelationship.DirectoryVersionManifest
+                    {
+                        RepositoryId = repositoryGuid
+                        StoragePoolId = manifest.StoragePoolId
+                        ManifestAddress = manifest.ManifestAddress
+                        DirectoryVersionId = directory.DirectoryVersionId
+                    }
+
+            let wideManifestEdge = manifestEdge wide wideManifest
+            let sharedManifestEdge = manifestEdge shared sharedManifest
+
+            let wideChildEdges =
+                wideChildren
+                |> List.map (fun child -> ExactRelationship.ParentChild(parentChild wide child))
+
+            let checkpointToShared = ExactRelationship.ParentChild(parentChild checkpointWide shared)
+
+            let checkpointRootEdge =
+                ExactRelationship.ReferenceRoot
+                    { RepositoryId = repositoryGuid; RootDirectoryVersionId = checkpointRoot.DirectoryVersionId; ReferenceId = checkpointReferenceId }
+
+            for relationship in
+                [
+                    wideManifestEdge
+                    sharedManifestEdge
+                    checkpointToShared
+                    checkpointRootEdge
+                    ExactRelationship.ParentChild(parentChild saveRoot wide)
+                ]
+                @ wideChildEdges do
+                do! AspireTestHost.waitForExactRelationshipAsync state relationship
+
+            do!
+                ExpiredReferenceReclaimHelpers.requireStoredAsync
+                    state
+                    repositoryGuid
+                    (wide :: saveRoot :: wideChildren
+                     |> List.map (fun directory -> directory.DirectoryVersionId))
+
+            do! waitForManifestBytesThroughRetries repositoryId (wideManifest.Size + sharedManifest.Size) "Both files are counted once."
+
+            let presentCount (relationships: ExactRelationship list) =
+                task {
+                    let mutable count = 0
+
+                    for relationship in relationships do
+                        let! present = HostedGrainProbes.relationshipPresentAsync state relationship
+                        if present then count <- count + 1
+
+                    return count
+                }
+
+            do!
+                ExpiredReferenceReclaimHelpers.withPausedReminderServiceAsync state (fun client ->
+                    task {
+                        do!
+                            ExpiredReferenceReclaimHelpers.expireReferenceAsync
+                                client
+                                repositoryGuid
+                                saveReferenceId
+                                saveRoot.DirectoryVersionId
+                                "Save"
+                                repository.SaveDays
+                                saveCreatedNoEarlierThan
+
+                        do!
+                            ExpiredReferenceReclaimHelpers.deliverReclaimAsync
+                                state
+                                client
+                                (Grace.Actors.DirectoryVersion.rootReclaimReminderId repositoryGuid saveReferenceId saveRoot.DirectoryVersionId)
+                                repositoryGuid
+                                saveRoot.DirectoryVersionId
+                                true
+                                "The expired Save's root is reclaimed and hands `wide` its reclaim."
+
+                        let wideReclaim = Grace.Actors.DirectoryVersion.childReclaimReminderId (parentChild saveRoot wide)
+                        let! stored = ExpiredReferenceReclaimHelpers.tryGetReminderAsync client wideReclaim
+                        Assert.That(stored.IsSome, Is.True, "The root's reclaim handed `wide` its reclaim reminder.")
+
+                        // First pass: one file and 99 child links, the limit, then a retryable answer.
+                        let! answer, after = ExpiredReferenceReclaimHelpers.deliverOnceAsync (DateTime.UtcNow.AddMinutes 2.0) client stored.Value
+
+                        let! wideManifestPresent = HostedGrainProbes.relationshipPresentAsync state wideManifestEdge
+                        let! childLinksLeft = presentCount wideChildEdges
+                        let! wideRecord = HostedGrainProbes.readDirectoryVersionRecordAsync true state repositoryGuid wide.DirectoryVersionId
+
+                        let answerText =
+                            match answer with
+                            | Ok () -> "Ok"
+                            | Error error -> $"Error ({error.Error})"
+
+                        let savedPosition =
+                            match after with
+                            | Some reminder ->
+                                match reminder.State with
+                                | ReminderState.DirectoryVersionPhysicalDeletion deletion -> deletion.ReclaimPosition
+                                | _ -> -1
+                            | None -> -1
+
+                        TestContext.Out.WriteLine(
+                            $"#1401 15A first delivery: answer={answerText}; reminder-stored={after.IsSome}; saved-position={savedPosition}; wide-file-edge={wideManifestPresent}; child-links-left={childLinksLeft}/100; wide-cleared={HostedGrainProbes.isCleared wideRecord}"
+                        )
+
+                        match answer with
+                        | Error error ->
+                            Assert.That(string error.Properties["IsRetryable"], Is.EqualTo("true").IgnoreCase, error.Error)
+                            Assert.That(error.Error, Does.Contain "limit of files and child links")
+                        | Ok () -> Assert.Fail "A pass over 101 files and child links answered Ok; it may handle 100."
+
+                        Assert.That(after.IsSome, Is.True, "The reclaim reminder stays stored to continue.")
+                        Assert.That(savedPosition, Is.EqualTo 100, "It saves the position its next delivery continues from.")
+
+                        Assert.That(
+                            after.Value.ReminderTime,
+                            Is.GreaterThan stored.Value.ReminderTime,
+                            "The reminder is deferred, not left at the head of the queue."
+                        )
+
+                        Assert.That(wideManifestPresent, Is.False, "The first pass releases the file.")
+                        Assert.That(childLinksLeft, Is.EqualTo 1, "The first pass unlinks 99 children and stops at the limit.")
+                        Assert.That(HostedGrainProbes.isCleared wideRecord, Is.False, "`wide` is kept until its last link is gone.")
+
+                        // The same reminder's next deliveries, each once due, finish and clear `wide`.
+                        do!
+                            ExpiredReferenceReclaimHelpers.deliverReclaimAsync
+                                state
+                                client
+                                wideReclaim
+                                repositoryGuid
+                                wide.DirectoryVersionId
+                                true
+                                "The deferred reminder's next deliveries unlink the last child, verify, and clear `wide`."
+
+                        let! childLinksAfter = presentCount wideChildEdges
+                        Assert.That(childLinksAfter, Is.Zero)
+
+                        for child in emptyChildren do
+                            do!
+                                ExpiredReferenceReclaimHelpers.deliverReclaimAsync
+                                    state
+                                    client
+                                    (Grace.Actors.DirectoryVersion.childReclaimReminderId (parentChild wide child))
+                                    repositoryGuid
+                                    child.DirectoryVersionId
+                                    true
+                                    $"'{child.RelativePath}' is reclaimed."
+
+                        do!
+                            ExpiredReferenceReclaimHelpers.deliverReclaimAsync
+                                state
+                                client
+                                (Grace.Actors.DirectoryVersion.childReclaimReminderId (parentChild wide shared))
+                                repositoryGuid
+                                shared.DirectoryVersionId
+                                false
+                                "`shared` is kept: the live Checkpoint still reaches it."
+                    })
+
+            let! sharedEdgePresent = HostedGrainProbes.relationshipPresentAsync state sharedManifestEdge
+            let! checkpointEdgePresent = HostedGrainProbes.relationshipPresentAsync state checkpointToShared
+            Assert.That(sharedEdgePresent, Is.True, "The shared file stays counted.")
+            Assert.That(checkpointEdgePresent, Is.True, "The Checkpoint still reaches `shared`.")
+
+            use! sharedResponse =
+                Client.PostAsync("/directory/get", createJsonContent (DirectoryVersionServerTestHelpers.getParameters repositoryId shared.DirectoryVersionId))
+
+            let! sharedBody = sharedResponse.Content.ReadAsStringAsync()
+            Assert.That(sharedResponse.StatusCode, Is.EqualTo HttpStatusCode.OK, $"The Checkpoint's `shared` directory is still readable: {sharedBody}")
+
+            do! waitForManifestBytesThroughRetries repositoryId sharedManifest.Size "Only the shared file stays counted."
+        }
+
 /// #1160's last done-when, composed with #1161's hosted CLI fixture: a working copy whose only Save expired and was
 /// reclaimed saves again through #1161's recovery. The Save's retention period is simulated by delivering its expiry
 /// now; nothing waits `SaveDays`.

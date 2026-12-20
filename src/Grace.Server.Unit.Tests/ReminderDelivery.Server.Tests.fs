@@ -44,6 +44,7 @@ type ReminderDeliveryFixture() =
     let mutable reminderCallsRunning = 0
     let mutable whileSessionHandles: unit -> Task = fun () -> Task.CompletedTask
     let mutable afterReminderCall: string -> Task = fun _ -> Task.CompletedTask
+    let mutable directoryVersionAnswer: ReminderDto -> Result<unit, GraceError> = fun _ -> Ok()
     let reminderDocuments = Dictionary<ReminderId, StoredGrainDocument<ReminderWrapper>>()
     let reminderGrains = Dictionary<ReminderId, Grace.Actors.Reminder.ReminderActor>()
     let reminderReads = Dictionary<ReminderId, int>()
@@ -150,17 +151,22 @@ type ReminderDeliveryFixture() =
                 else
                     result)
 
-    /// The DirectoryVersion grain a DirectoryVersion Reminder is delivered to. It records the delivery and answers Ok,
-    /// as a reclaim that finds an incoming edge and keeps the DirectoryVersion does.
+    /// The DirectoryVersion grain a DirectoryVersion Reminder is delivered to. It records the delivery and answers
+    /// `directoryVersionAnswer`, by default Ok, as a reclaim that finds an incoming edge and keeps the DirectoryVersion does.
     let directoryVersionReference (directoryVersionId: Guid) =
         let context = grainContext (GrainId.Create(GrainType.Create("directoryversion"), GrainIdKeyExtensions.CreateGuidKey(directoryVersionId)))
 
-        ActorTestHarness.dispatchProxy<IRecordedDirectoryVersionActor> (fun methodInfo _ ->
+        ActorTestHarness.dispatchProxy<IRecordedDirectoryVersionActor> (fun methodInfo arguments ->
             match methodInfo.Name with
             | "get_GrainContext" -> box context
             | "ReceiveReminderAsync" ->
-                calls.Add "DirectoryVersion.ReceiveReminderAsync"
-                box (Task.FromResult(Ok(): Result<unit, GraceError>))
+                let reminder = unbox<ReminderDto> arguments[0]
+
+                match reminder.State with
+                | ReminderState.DirectoryVersionPhysicalDeletion state -> calls.Add $"DirectoryVersion.ReceiveReminderAsync (position {state.ReclaimPosition})"
+                | _ -> calls.Add "DirectoryVersion.ReceiveReminderAsync"
+
+                box (Task.FromResult(directoryVersionAnswer reminder))
             | name -> failwith $"Unexpected DirectoryVersion call {name}.")
 
     /// The UploadSession grain reference: records each call, and for a delivery, how many Reminder calls were running.
@@ -224,6 +230,10 @@ type ReminderDeliveryFixture() =
     /// queued on the Reminder grain while Remind ran does.
     member _.AfterRemind
         with set (work: unit -> Task) = afterReminderCall <- fun _ -> work ()
+
+    /// How the DirectoryVersion answers each delivery.
+    member _.DirectoryVersionAnswers
+        with set (answer: ReminderDto -> Result<unit, GraceError>) = directoryVersionAnswer <- answer
 
     /// The session the stored events hold.
     member _.StoredSession =
@@ -949,7 +959,11 @@ type ReminderDeliveryTests() =
                     Action (fun () ->
                         Assert.That(sprintf "%A" firstResult, Is.EqualTo ok, "The DirectoryVersion keeps itself and answers Ok")
 
-                        Assert.That(firstCalls, Does.Contain "DirectoryVersion.ReceiveReminderAsync", "The reminder is delivered to its DirectoryVersion")
+                        Assert.That(
+                            firstCalls,
+                            Does.Contain "DirectoryVersion.ReceiveReminderAsync (position 0)",
+                            "The reminder is delivered to its DirectoryVersion"
+                        )
 
                         Assert.That(afterFirst.IsSome, Is.True, "The reclaim requested again after the DirectoryVersion answered stays stored")
                         Assert.That(afterFirst, Is.Not.EqualTo firstDelivered, "The stored request is not the reminder that was delivered")
@@ -983,7 +997,7 @@ type ReminderDeliveryTests() =
                 CorrelationId = "accounting"
                 State =
                     ReminderState.DirectoryVersionPhysicalDeletion(
-                        { DeleteReason = "Accounting removed a late reference-root edge."; CorrelationId = "accounting" }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
+                        { DeleteReason = "Accounting removed a late reference-root edge."; CorrelationId = "accounting"; ReclaimPosition = 0 }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
                     )
             }
 
@@ -1017,3 +1031,100 @@ type ReminderDeliveryTests() =
                 Assert.That(replacement.ReminderTime, Is.EqualTo requestedAt, "It is due when it was requested")
                 Assert.That(roundTrip concurrent, Is.Not.EqualTo(roundTrip stored), "A request chosen at the same time never equals it either"))
         )
+
+    /// #1401 15A: a reclaim that stops at its limit answers with the position its next delivery continues from, and the
+    /// Reminder saves that position in the deferral it already writes: one write per delivery, the same reminder, and
+    /// the position survives a restart. A reclaim requested again while a delivery runs starts the walk over, so an
+    /// edge accounting wrote behind the saved position is read again.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AReclaimThatStopsAtItsLimitSavesItsNextPositionInItsDeferral() =
+        inActorContext (fun fixture ->
+            task {
+                let repositoryId = Guid.Parse "75ce5e36-25f6-4da0-afdd-ad4ad56540d5"
+                let referenceId = Guid.Parse "1d2c3b4a-5e6f-4a7b-8c9d-0e1f2a3b15a0"
+                let rootId = Guid.Parse "6b5a4c3d-2e1f-4a0b-9c8d-7e6f5a4b15a0"
+                let reminderId = Grace.Actors.DirectoryVersion.rootReclaimReminderId repositoryId referenceId rootId
+
+                do!
+                    Grace.Actors.DirectoryVersion.scheduleReclaimAsync
+                        reminderId
+                        rootId
+                        OwnerId.Empty
+                        OrganizationId.Empty
+                        repositoryId
+                        "The Reference was physically deleted."
+                        "handoff"
+
+                let document = fixture.ReminderDocuments[reminderId]
+
+                let stored () =
+                    match document.Document with
+                    | Some stored -> unbox<ReminderDto> stored
+                    | None -> ReminderDto.Default
+
+                let position (reminder: ReminderDto) =
+                    match reminder.State with
+                    | ReminderState.DirectoryVersionPhysicalDeletion state -> state.ReclaimPosition
+                    | _ -> -1
+
+                // Each delivery handles 100 positions of a 600-position walk and answers as the DirectoryVersion does.
+                fixture.DirectoryVersionAnswers <-
+                    fun reminder ->
+                        let outcome: Grace.Actors.DirectoryVersion.ReclaimOutcome =
+                            { Disposition = Grace.Actors.DirectoryVersion.BatchLimitReached; NextPosition = position reminder + 100 }
+
+                        Error(Grace.Actors.DirectoryVersion.reclaimError outcome "deliver")
+
+                let deliver () =
+                    task {
+                        let writes = document.Writes
+                        let delivered = stored ()
+                        fixture.ClearCalls()
+                        let! result = Grace.Server.ReminderService.deliverDueReminder reminderId "deliver"
+                        return delivered, result, fixture.Calls, stored (), document.Writes - writes
+                    }
+
+                let! firstDelivered, firstResult, firstCalls, afterFirst, firstWrites = deliver ()
+                do! fixture.Restart()
+                let! _, _, secondCalls, afterSecond, secondWrites = deliver ()
+
+                let requestAgain () =
+                    Grace.Actors.DirectoryVersion.replaceReclaimAsync
+                        reminderId
+                        rootId
+                        OwnerId.Empty
+                        OrganizationId.Empty
+                        repositoryId
+                        "Accounting removed a late reference-root edge."
+                        "accounting"
+
+                fixture.AfterRemind <- requestAgain
+                let! _, _, thirdCalls, afterThird, _ = deliver ()
+                fixture.AfterRemind <- fun () -> Task.CompletedTask
+                let! _, _, fourthCalls, afterFourth, _ = deliver ()
+
+                Assert.Multiple(
+                    Action (fun () ->
+                        Assert.That(Result.isError firstResult, Is.True, "A reclaim that stops at its limit answers a retryable error")
+                        Assert.That(firstCalls, Does.Contain "DirectoryVersion.ReceiveReminderAsync (position 0)", "The first delivery starts at 0")
+                        Assert.That(position afterFirst, Is.EqualTo 100, "The deferral saves the next position")
+                        Assert.That(firstWrites, Is.EqualTo 1, "in the one write the deferral already makes")
+                        Assert.That(afterFirst.ReminderId, Is.EqualTo firstDelivered.ReminderId, "to the same reminder")
+                        Assert.That(afterFirst.ReminderTime, Is.GreaterThan firstDelivered.ReminderTime, "which is due again later")
+
+                        Assert.That(
+                            secondCalls,
+                            Does.Contain "DirectoryVersion.ReceiveReminderAsync (position 100)",
+                            "After a restart the next delivery continues from the saved position"
+                        )
+
+                        Assert.That(position afterSecond, Is.EqualTo 200)
+                        Assert.That(secondWrites, Is.EqualTo 1)
+                        Assert.That(thirdCalls, Does.Contain "DirectoryVersion.ReceiveReminderAsync (position 200)")
+                        Assert.That(position afterThird, Is.EqualTo 0, "A reclaim requested again during a delivery starts the walk over")
+                        Assert.That(fourthCalls, Does.Contain "DirectoryVersion.ReceiveReminderAsync (position 0)", "and its next delivery reads from 0"))
+                )
+
+                ignore afterFourth
+            })

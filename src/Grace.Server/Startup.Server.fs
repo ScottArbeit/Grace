@@ -547,23 +547,28 @@ module Application =
         /// Handles the Grace Server require artifact repository read request.
         let requireArtifactRepositoryRead: HttpHandler = AuthorizationMiddleware.requiresPermissionResolved artifactRepositoryPermissionFromQuery
 
-        /// Handles the Grace Server require branch admin request.
-        let requireBranchAdmin: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.BranchAdmin branchResourceFromContext
+        /// Requires BranchAdmin for a command on a Branch the caller can observe; a hidden Branch answers as missing (#1251).
+        let requireBranchAdmin: HttpHandler =
+            composeHandlers Branch.HiddenBranchCommandAsMissing (AuthorizationMiddleware.requiresPermission Operation.BranchAdmin branchResourceFromContext)
 
-        /// Handles the Grace Server require branch write or admin request.
+        /// Requires BranchWrite or BranchAdmin for a command on a Branch the caller can observe; a hidden Branch answers as
+        /// missing (#1251).
         let requireBranchWriteOrAdmin: HttpHandler =
-            AuthorizationMiddleware.requiresAnyPermission
-                [
-                    Operation.BranchAdmin
-                    Operation.BranchWrite
-                ]
-                branchResourceFromContext
+            composeHandlers
+                Branch.HiddenBranchCommandAsMissing
+                (AuthorizationMiddleware.requiresAnyPermission
+                    [
+                        Operation.BranchAdmin
+                        Operation.BranchWrite
+                    ]
+                    branchResourceFromContext)
 
         /// Handles the Grace Server require branch read request.
         let requireBranchRead: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.BranchRead branchResourceFromContext
 
-        /// Handles the Grace Server require branch write request.
-        let requireBranchWrite: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.BranchWrite branchResourceFromContext
+        /// Requires BranchWrite for a command on a Branch the caller can observe; a hidden Branch answers as missing (#1251).
+        let requireBranchWrite: HttpHandler =
+            composeHandlers Branch.HiddenBranchCommandAsMissing (AuthorizationMiddleware.requiresPermission Operation.BranchWrite branchResourceFromContext)
 
         /// Implements approval policy resource from context for the server request pipeline.
         let approvalPolicyResourceFromContext (context: HttpContext) =
@@ -2108,6 +2113,10 @@ module Application =
 
             match TextContentStorage.getMaximumCharacters () with
             | Ok _ -> ()
+            | Error error -> invalidOp error
+
+            match Grace.Actors.DirectoryVersion.parseReclaimBatchSize configuration[getConfigKey Constants.EnvironmentVariables.GraceReclaimBatchSize] with
+            | Ok batchSize -> Grace.Actors.Context.setReclaimBatchSize batchSize
             | Error error -> invalidOp error
 
             let azureMonitorConnectionString = resolveAzureMonitorConnectionString Environment.GetEnvironmentVariable configuration
