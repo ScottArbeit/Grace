@@ -2496,7 +2496,71 @@ module WorkItem =
                 return! processCommand context validations command
             }
 
-    /// Logically deletes one exact owned attachment while retaining bytes and the work-item link for recovery.
+    /// The attachment lifecycle routes' missing response, shared by unknown, ineligible and hidden attachments.
+    let private attachmentUnavailableError correlationId = GraceError.Create "Attachment is unavailable for this work item." correlationId
+
+    /// Finds the PromotionSets that an add-summary request linked to the WorkItem in the same request that created this
+    /// attachment. AddSummary derives each attachment ID from its request correlation ID, and records the PromotionSet link
+    /// under that correlation ID, so the WorkItem's own events identify an attachment's source work without new state.
+    let private findAttachmentSourcePromotionSetIds
+        (repositoryId: RepositoryId)
+        (workItemId: WorkItemId)
+        (artifactId: ArtifactId)
+        (events: IReadOnlyList<WorkItemEvent>)
+        =
+        let linkSuffix = addSummaryCorrelationId String.Empty "promotion-set-link"
+
+        events
+        |> Seq.choose (fun workItemEvent ->
+            match workItemEvent.Event with
+            | PromotionSetLinked promotionSetId when
+                not (isNull workItemEvent.Metadata.CorrelationId)
+                && workItemEvent.Metadata.CorrelationId.EndsWith(linkSuffix, StringComparison.Ordinal)
+                ->
+                let requestCorrelationId =
+                    workItemEvent.Metadata.CorrelationId.Substring(
+                        0,
+                        workItemEvent.Metadata.CorrelationId.Length
+                        - linkSuffix.Length
+                    )
+
+                let createdBySameRequest =
+                    [
+                        "summary-artifact"
+                        "prompt-artifact"
+                    ]
+                    |> List.exists (fun segment ->
+                        buildDeterministicAddSummaryArtifactId repositoryId workItemId (addSummaryCorrelationId requestCorrelationId segment) = artifactId)
+
+                if createdBySameRequest then Some promotionSetId else Option.None
+            | _ -> Option.None)
+        |> Seq.distinct
+        |> Seq.toList
+
+    /// Reports whether the caller may observe every PromotionSet an attachment came from. An attachment with no source
+    /// PromotionSet is repository work, and a source that can't be loaded is treated as hidden, like the WorkItem link list.
+    let private canObserveAttachmentSource
+        (context: HttpContext)
+        (repositoryId: RepositoryId)
+        (workItemId: WorkItemId)
+        (artifactId: ArtifactId)
+        (workItemActorProxy: IWorkItemActor)
+        (correlationId: CorrelationId)
+        =
+        task {
+            let! events = workItemActorProxy.GetEvents correlationId
+            let mutable observable = true
+
+            for promotionSetId in findAttachmentSourcePromotionSetIds repositoryId workItemId artifactId events do
+                if observable then
+                    let! promotionSet = tryGetObservablePromotionSet context repositoryId correlationId promotionSetId
+                    observable <- promotionSet.IsSome
+
+            return observable
+        }
+
+    /// Logically deletes one exact owned attachment while retaining bytes and the work-item link for recovery. A caller
+    /// outside the audience of the attachment's source PromotionSet gets the missing response and changes nothing.
     let DeleteAttachment: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
@@ -2516,30 +2580,43 @@ module WorkItem =
                     | None ->
                         return!
                             context
-                            |> result400BadRequest (GraceError.Create "Attachment is unavailable for this work item." correlationId)
+                            |> result400BadRequest (attachmentUnavailableError correlationId)
                     | Some artifactId ->
                         match! resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId with
                         | Error _ ->
                             return!
                                 context
-                                |> result400BadRequest (GraceError.Create "Attachment is unavailable for this work item." correlationId)
+                                |> result400BadRequest (attachmentUnavailableError correlationId)
                         | Ok workItemId ->
                             let workItemActorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
                             let artifactActorProxy = Artifact.CreateActorProxy artifactId graceIds.RepositoryId correlationId
                             let! workItemDto = workItemActorProxy.Get correlationId
                             let! artifactMetadata = artifactActorProxy.Get correlationId
 
-                            match artifactMetadata with
-                            | Some artifact when
-                                artifact.OwnerId = graceIds.OwnerId
-                                && artifact.OrganizationId = graceIds.OrganizationId
-                                && artifact.RepositoryId = graceIds.RepositoryId
-                                && artifact.WorkItemId = Some workItemId
-                                && (workItemDto.ArtifactIds
-                                    |> List.contains artifactId)
-                                && tryGetReviewerAttachmentTypeName artifact.ArtifactType
-                                   |> Option.isSome
-                                ->
+                            let isEligible =
+                                match artifactMetadata with
+                                | Some artifact ->
+                                    artifact.OwnerId = graceIds.OwnerId
+                                    && artifact.OrganizationId = graceIds.OrganizationId
+                                    && artifact.RepositoryId = graceIds.RepositoryId
+                                    && artifact.WorkItemId = Some workItemId
+                                    && (workItemDto.ArtifactIds
+                                        |> List.contains artifactId)
+                                    && tryGetReviewerAttachmentTypeName artifact.ArtifactType
+                                       |> Option.isSome
+                                | None -> false
+
+                            let! isObservable =
+                                if isEligible then
+                                    canObserveAttachmentSource context graceIds.RepositoryId workItemId artifactId workItemActorProxy correlationId
+                                else
+                                    Task.FromResult false
+
+                            if not (isEligible && isObservable) then
+                                return!
+                                    context
+                                    |> result400BadRequest (attachmentUnavailableError correlationId)
+                            else
                                 let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
                                 let! repositoryDto = repositoryActorProxy.Get correlationId
                                 let deletedAt = getCurrentInstant ()
@@ -2581,13 +2658,10 @@ module WorkItem =
                                         return!
                                             context
                                             |> result500ServerError (GraceError.Create "Attachment deletion state was not persisted." correlationId)
-                            | _ ->
-                                return!
-                                    context
-                                    |> result400BadRequest (GraceError.Create "Attachment is unavailable for this work item." correlationId)
             }
 
-    /// Recovers one exact logically deleted attachment before its stored retention deadline.
+    /// Recovers one exact logically deleted attachment before its stored retention deadline. A caller outside the audience
+    /// of the attachment's source PromotionSet gets the missing response and changes nothing.
     let UndeleteAttachment: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
@@ -2602,38 +2676,47 @@ module WorkItem =
                 | None ->
                     return!
                         context
-                        |> result400BadRequest (GraceError.Create "Attachment is unavailable for this work item." correlationId)
+                        |> result400BadRequest (attachmentUnavailableError correlationId)
                 | Some artifactId ->
                     match! resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId with
                     | Error _ ->
                         return!
                             context
-                            |> result400BadRequest (GraceError.Create "Attachment is unavailable for this work item." correlationId)
+                            |> result400BadRequest (attachmentUnavailableError correlationId)
                     | Ok workItemId ->
                         let workItemActorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
                         let artifactActorProxy = Artifact.CreateActorProxy artifactId graceIds.RepositoryId correlationId
                         let! workItemDto = workItemActorProxy.Get correlationId
                         let! artifactMetadata = artifactActorProxy.Get correlationId
 
-                        match artifactMetadata with
-                        | Some artifact when
-                            artifact.OwnerId = graceIds.OwnerId
-                            && artifact.OrganizationId = graceIds.OrganizationId
-                            && artifact.RepositoryId = graceIds.RepositoryId
-                            && artifact.WorkItemId = Some workItemId
-                            && artifact.IsDeleted
-                            && (workItemDto.ArtifactIds
-                                |> List.contains artifactId)
-                            && tryGetReviewerAttachmentTypeName artifact.ArtifactType
-                               |> Option.isSome
-                            ->
+                        let isEligible =
+                            match artifactMetadata with
+                            | Some artifact ->
+                                artifact.OwnerId = graceIds.OwnerId
+                                && artifact.OrganizationId = graceIds.OrganizationId
+                                && artifact.RepositoryId = graceIds.RepositoryId
+                                && artifact.WorkItemId = Some workItemId
+                                && artifact.IsDeleted
+                                && (workItemDto.ArtifactIds
+                                    |> List.contains artifactId)
+                                && tryGetReviewerAttachmentTypeName artifact.ArtifactType
+                                   |> Option.isSome
+                            | None -> false
+
+                        let! isObservable =
+                            if isEligible then
+                                canObserveAttachmentSource context graceIds.RepositoryId workItemId artifactId workItemActorProxy correlationId
+                            else
+                                Task.FromResult false
+
+                        if isEligible && isObservable then
                             match! artifactActorProxy.Handle (ArtifactCommand.Undelete workItemId) (createMetadata context) with
                             | Error graceError -> return! context |> result400BadRequest graceError
                             | Ok graceReturnValue -> return! context |> result200Ok graceReturnValue
-                        | _ ->
+                        else
                             return!
                                 context
-                                |> result400BadRequest (GraceError.Create "Attachment is unavailable for this work item." correlationId)
+                                |> result400BadRequest (attachmentUnavailableError correlationId)
             }
 
     /// Removes an artifact link from a work item.

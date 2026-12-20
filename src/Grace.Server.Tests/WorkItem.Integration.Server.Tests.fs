@@ -135,6 +135,31 @@ module private WorkItemIntegrationHelpers =
             return count > 0
         }
 
+    /// Counts the exact Artifact actor's persisted events, so a refused lifecycle request can be shown to have appended none.
+    let getArtifactEventCountAsync (repositoryId: string) (artifactId: Guid) =
+        task {
+            let hostState = getSharedHostState ()
+            use client = AspireTestHost.createCosmosClient hostState
+            let container = client.GetContainer(hostState.CosmosDatabaseName, hostState.CosmosContainerName)
+
+            let query =
+                QueryDefinition(
+                    "SELECT VALUE ARRAY_LENGTH(c.State) FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey AND CONTAINS(c.id, @artifactId, true)"
+                )
+                    .WithParameter("@grainType", "Artifact")
+                    .WithParameter("@partitionKey", Guid.Parse repositoryId)
+                    .WithParameter("@artifactId", artifactId.ToString("N"))
+
+            use iterator = container.GetItemQueryIterator<int>(query)
+            let mutable count = 0
+
+            while iterator.HasMoreResults do
+                let! response = iterator.ReadNextAsync()
+                count <- count + (response.Resource |> Seq.sum)
+
+            return count
+        }
+
     /// Reads the exact WorkItem event stream directly from the hosted Cosmos container for durable no-effect assertions.
     let getWorkItemEventsAsync (repositoryId: string) (workItemId: Guid) =
         task {
@@ -407,6 +432,26 @@ module private WorkItemIntegrationHelpers =
             return promotionSetId
         }
 
+    /// Creates a Private, ContributorOwned PromotionSet whose audience is the calling contributor and repository admins.
+    let createPrivatePromotionSetAsync (client: HttpClient) (repositoryId: string) =
+        task {
+            let promotionSetId = Guid.NewGuid()
+            let parameters = Grace.Shared.Parameters.PromotionSet.CreatePromotionSetParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organizationId
+            parameters.RepositoryId <- repositoryId
+            parameters.PromotionSetId <- promotionSetId.ToString()
+            parameters.TargetBranchId <- Guid.NewGuid().ToString()
+            parameters.Visibility <- "Private"
+            parameters.Ownership <- "ContributorOwned"
+            parameters.CorrelationId <- generateCorrelationId ()
+
+            let! response = client.PostAsync("/promotion-set/create", createJsonContent parameters)
+            let! body = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+            return promotionSetId
+        }
+
     /// Defines update work item response behavior for the surrounding tests used by the server integration work Item Integration scenario.
     let updateWorkItemResponseAsync (client: HttpClient) (repositoryId: string) (workItemIdentifier: string) =
         task {
@@ -635,8 +680,8 @@ module private WorkItemIntegrationHelpers =
                 return returnValue.ReturnValue
         }
 
-    /// Requests logical deletion for one exact owned work-item attachment.
-    let deleteWorkItemAttachmentAsync (client: HttpClient) (repositoryId: string) (workItemIdentifier: string) (artifactId: Guid) deleteReason =
+    /// Posts a logical deletion request for one work-item attachment and returns the raw response.
+    let deleteWorkItemAttachmentResponseAsync (client: HttpClient) (repositoryId: string) (workItemIdentifier: string) (artifactId: Guid) deleteReason =
         task {
             let parameters = Parameters.WorkItem.DeleteWorkItemAttachmentParameters()
             parameters.OwnerId <- ownerId
@@ -646,14 +691,20 @@ module private WorkItemIntegrationHelpers =
             parameters.ArtifactId <- artifactId.ToString()
             parameters.DeleteReason <- deleteReason
             parameters.CorrelationId <- generateCorrelationId ()
-            let! response = client.PostAsync("/work/attachments/delete", createJsonContent parameters)
+            return! client.PostAsync("/work/attachments/delete", createJsonContent parameters)
+        }
+
+    /// Requests logical deletion for one exact owned work-item attachment.
+    let deleteWorkItemAttachmentAsync (client: HttpClient) (repositoryId: string) (workItemIdentifier: string) (artifactId: Guid) deleteReason =
+        task {
+            let! response = deleteWorkItemAttachmentResponseAsync client repositoryId workItemIdentifier artifactId deleteReason
             let! body = response.Content.ReadAsStringAsync()
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
             return deserialize<GraceReturnValue<ArtifactDeletionResult>> body
         }
 
-    /// Requests recovery for one exact owned work-item attachment.
-    let undeleteWorkItemAttachmentAsync (client: HttpClient) (repositoryId: string) (workItemIdentifier: string) (artifactId: Guid) =
+    /// Posts a recovery request for one work-item attachment and returns the raw response.
+    let undeleteWorkItemAttachmentResponseAsync (client: HttpClient) (repositoryId: string) (workItemIdentifier: string) (artifactId: Guid) =
         task {
             let parameters = Parameters.WorkItem.UndeleteWorkItemAttachmentParameters()
             parameters.OwnerId <- ownerId
@@ -662,7 +713,13 @@ module private WorkItemIntegrationHelpers =
             parameters.WorkItemId <- workItemIdentifier
             parameters.ArtifactId <- artifactId.ToString()
             parameters.CorrelationId <- generateCorrelationId ()
-            let! response = client.PostAsync("/work/attachments/undelete", createJsonContent parameters)
+            return! client.PostAsync("/work/attachments/undelete", createJsonContent parameters)
+        }
+
+    /// Requests recovery for one exact owned work-item attachment.
+    let undeleteWorkItemAttachmentAsync (client: HttpClient) (repositoryId: string) (workItemIdentifier: string) (artifactId: Guid) =
+        task {
+            let! response = undeleteWorkItemAttachmentResponseAsync client repositoryId workItemIdentifier artifactId
             let! body = response.Content.ReadAsStringAsync()
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
         }
@@ -734,6 +791,31 @@ module private WorkItemIntegrationHelpers =
             else
                 let! returnValue = deserializeContent<GraceReturnValue<Parameters.WorkItem.AddSummaryResult>> response
                 return returnValue.ReturnValue
+        }
+
+    /// Adds a summary and prompt whose source work is the named PromotionSet, as one add-summary request.
+    let addSummaryForPromotionSetAsync (client: HttpClient) (repositoryId: string) (workItemIdentifier: string) (promotionSetId: Guid) =
+        task {
+            let correlationId = generateCorrelationId ()
+            let parameters = Parameters.WorkItem.AddSummaryParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organizationId
+            parameters.RepositoryId <- repositoryId
+            parameters.WorkItemId <- workItemIdentifier
+            parameters.SummaryContent <- "# Summary\nPrivate source work"
+            parameters.SummaryMimeType <- "text/markdown"
+            parameters.PromptContent <- "# Prompt\nPrivate source work"
+            parameters.PromptMimeType <- "text/markdown"
+            parameters.PromotionSetId <- promotionSetId.ToString()
+            parameters.CorrelationId <- correlationId
+            use request = new HttpRequestMessage(HttpMethod.Post, "/work/add-summary")
+            request.Headers.Add(Constants.CorrelationIdHeaderKey, correlationId)
+            request.Content <- createJsonContent parameters
+            let! response = client.SendAsync(request)
+            let! body = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+            let returnValue = deserialize<GraceReturnValue<Parameters.WorkItem.AddSummaryResult>> body
+            return returnValue.ReturnValue
         }
 
     /// Gets artifact download URI from the running test server.
@@ -2511,6 +2593,164 @@ type WorkItemLinksAuthorizationIntegrationTests() =
 
             let! downloadedBytes = WorkItemIntegrationHelpers.downloadBytesWithSasAsync downloadUri.AbsoluteUri
             Assert.That(Convert.ToHexString(downloadedBytes), Is.EqualTo(Convert.ToHexString(payload)))
+        }
+
+    /// Issue #1378: attachment delete and undelete follow the audience of the private PromotionSet that the add-summary
+    /// request named. It fails if a writer outside the audience changes the attachment, gets a refusal that differs from
+    /// the route's missing response, appends an Artifact event or loses the WorkItem link; if the creator or a repository
+    /// admin is refused; if a public attachment on the same WorkItem is refused too; if the prompt escapes the check; or
+    /// if removing the WorkItem's PromotionSet link makes the attachment public.
+    [<Test>]
+    member _.AttachmentLifecycleFollowsPrivateSourcePromotionSetAudience() =
+        task {
+            let! repositoryId = WorkItemIntegrationHelpers.createRepositoryAsync "wi-attachment-private-source"
+            let creator = $"{Guid.NewGuid()}"
+            let outsider = $"{Guid.NewGuid()}"
+            let repoAdmin = $"{Guid.NewGuid()}"
+            do! WorkItemIntegrationHelpers.grantRepoRoleAsync repositoryId creator "RepositoryContributor"
+            do! WorkItemIntegrationHelpers.grantRepoRoleAsync repositoryId outsider "RepositoryContributor"
+            do! WorkItemIntegrationHelpers.grantRepoRoleAsync repositoryId repoAdmin "RepositoryAdmin"
+            use creatorClient = WorkItemIntegrationHelpers.createAuthenticatedClient creator
+            use outsiderClient = WorkItemIntegrationHelpers.createAuthenticatedClient outsider
+            use adminClient = WorkItemIntegrationHelpers.createAuthenticatedClient repoAdmin
+            let observations = ResizeArray<{| Step: string; Status: int; Error: string |}>()
+
+            /// Records one lifecycle response for the evidence file and returns its status and error text.
+            let observeAsync step (response: HttpResponseMessage) =
+                task {
+                    let! body = response.Content.ReadAsStringAsync()
+
+                    let error =
+                        if response.IsSuccessStatusCode then
+                            String.Empty
+                        else
+                            (deserialize<GraceError> body).Error
+
+                    observations.Add({| Step = step; Status = int response.StatusCode; Error = error |})
+                    return response.StatusCode, error
+                }
+
+            let! workItemId, createdWorkItem =
+                WorkItemIntegrationHelpers.createWorkItemWithIdResponseAsync creatorClient repositoryId "private source attachment"
+
+            Assert.That(createdWorkItem.StatusCode, Is.EqualTo(HttpStatusCode.OK))
+
+            let! promotionSetId = WorkItemIntegrationHelpers.createPrivatePromotionSetAsync creatorClient repositoryId
+            let! privateSource = WorkItemIntegrationHelpers.addSummaryForPromotionSetAsync creatorClient repositoryId workItemId promotionSetId
+            let privateSummaryId = Guid.Parse privateSource.SummaryArtifactId
+            let privatePromptId = Guid.Parse privateSource.PromptArtifactId
+
+            let! publicSource =
+                WorkItemIntegrationHelpers.addSummaryAsync creatorClient repositoryId workItemId "# Summary\nPublic source" None None (generateCorrelationId ())
+
+            let publicSummaryId = Guid.Parse publicSource.SummaryArtifactId
+
+            /// Asserts the WorkItem still links an attachment and reports whether the creator's list shows it as not deleted.
+            let isLinkedAndListedAsync (artifactId: Guid) =
+                task {
+                    let! workItem = WorkItemIntegrationHelpers.getWorkItemDtoAsync creatorClient repositoryId workItemId
+                    Assert.That(workItem.ArtifactIds, Has.Member artifactId, "The WorkItem link must not change.")
+                    let! listed = WorkItemIntegrationHelpers.listWorkItemAttachmentsAsync creatorClient repositoryId workItemId
+
+                    return
+                        listed.Attachments
+                        |> Seq.exists (fun attachment -> attachment.ArtifactId = artifactId.ToString())
+                }
+
+            // The route's missing response, from an attachment ID that was never created.
+            let! unknownDelete =
+                WorkItemIntegrationHelpers.deleteWorkItemAttachmentResponseAsync outsiderClient repositoryId workItemId (Guid.NewGuid()) "unknown"
+
+            let! missingDeleteStatus, missingDeleteError = observeAsync "outsider deletes an unknown attachment" unknownDelete
+            let! unknownUndelete = WorkItemIntegrationHelpers.undeleteWorkItemAttachmentResponseAsync outsiderClient repositoryId workItemId (Guid.NewGuid())
+            let! missingUndeleteStatus, missingUndeleteError = observeAsync "outsider undeletes an unknown attachment" unknownUndelete
+            Assert.That(missingDeleteStatus, Is.EqualTo(HttpStatusCode.BadRequest))
+            Assert.That(missingUndeleteStatus, Is.EqualTo(HttpStatusCode.BadRequest))
+
+            for artifactId, name in
+                [
+                    privateSummaryId, "summary"
+                    privatePromptId, "prompt"
+                ] do
+                let! eventsBefore = WorkItemIntegrationHelpers.getArtifactEventCountAsync repositoryId artifactId
+                let! response = WorkItemIntegrationHelpers.deleteWorkItemAttachmentResponseAsync outsiderClient repositoryId workItemId artifactId "outsider"
+                let! status, error = observeAsync $"outsider deletes the private {name}" response
+                Assert.That(status, Is.EqualTo(missingDeleteStatus), $"Outsider delete of the private {name}")
+                Assert.That(error, Is.EqualTo(missingDeleteError), $"Outsider delete of the private {name}")
+                let! eventsAfter = WorkItemIntegrationHelpers.getArtifactEventCountAsync repositoryId artifactId
+                Assert.That(eventsAfter, Is.EqualTo(eventsBefore), $"The refused delete of the private {name} must append no Artifact event.")
+                let! listed = isLinkedAndListedAsync artifactId
+                Assert.That(listed, Is.True, $"The private {name} must stay undeleted.")
+
+            // An attachment on the same WorkItem without private source work stays manageable by any writer.
+            let! publicDelete =
+                WorkItemIntegrationHelpers.deleteWorkItemAttachmentResponseAsync outsiderClient repositoryId workItemId publicSummaryId "outsider"
+
+            let! publicDeleteStatus, _ = observeAsync "outsider deletes the public summary" publicDelete
+            Assert.That(publicDeleteStatus, Is.EqualTo(HttpStatusCode.OK))
+            let! publicUndelete = WorkItemIntegrationHelpers.undeleteWorkItemAttachmentResponseAsync outsiderClient repositoryId workItemId publicSummaryId
+            let! publicUndeleteStatus, _ = observeAsync "outsider undeletes the public summary" publicUndelete
+            Assert.That(publicUndeleteStatus, Is.EqualTo(HttpStatusCode.OK))
+
+            // The creator is in the audience; the outsider cannot recover what the creator deleted.
+            let! creatorDelete =
+                WorkItemIntegrationHelpers.deleteWorkItemAttachmentResponseAsync creatorClient repositoryId workItemId privateSummaryId "creator"
+
+            let! creatorDeleteStatus, _ = observeAsync "creator deletes the private summary" creatorDelete
+            Assert.That(creatorDeleteStatus, Is.EqualTo(HttpStatusCode.OK))
+            let! deletedEvents = WorkItemIntegrationHelpers.getArtifactEventCountAsync repositoryId privateSummaryId
+            let! outsiderUndelete = WorkItemIntegrationHelpers.undeleteWorkItemAttachmentResponseAsync outsiderClient repositoryId workItemId privateSummaryId
+            let! outsiderUndeleteStatus, outsiderUndeleteError = observeAsync "outsider undeletes the private summary" outsiderUndelete
+            Assert.That(outsiderUndeleteStatus, Is.EqualTo(missingUndeleteStatus))
+            Assert.That(outsiderUndeleteError, Is.EqualTo(missingUndeleteError))
+            let! eventsAfterOutsiderUndelete = WorkItemIntegrationHelpers.getArtifactEventCountAsync repositoryId privateSummaryId
+            Assert.That(eventsAfterOutsiderUndelete, Is.EqualTo(deletedEvents), "The refused undelete must append no Artifact event.")
+            let! listedWhileDeleted = isLinkedAndListedAsync privateSummaryId
+            Assert.That(listedWhileDeleted, Is.False, "The private summary must stay deleted.")
+            let! creatorUndelete = WorkItemIntegrationHelpers.undeleteWorkItemAttachmentResponseAsync creatorClient repositoryId workItemId privateSummaryId
+            let! creatorUndeleteStatus, _ = observeAsync "creator undeletes the private summary" creatorUndelete
+            Assert.That(creatorUndeleteStatus, Is.EqualTo(HttpStatusCode.OK))
+            let! listedAfterRecovery = isLinkedAndListedAsync privateSummaryId
+            Assert.That(listedAfterRecovery, Is.True)
+
+            // A repository admin is in every PromotionSet audience.
+            let! adminDelete = WorkItemIntegrationHelpers.deleteWorkItemAttachmentResponseAsync adminClient repositoryId workItemId privatePromptId "admin"
+            let! adminDeleteStatus, _ = observeAsync "repository admin deletes the private prompt" adminDelete
+            Assert.That(adminDeleteStatus, Is.EqualTo(HttpStatusCode.OK))
+            let! adminUndelete = WorkItemIntegrationHelpers.undeleteWorkItemAttachmentResponseAsync adminClient repositoryId workItemId privatePromptId
+            let! adminUndeleteStatus, _ = observeAsync "repository admin undeletes the private prompt" adminUndelete
+            Assert.That(adminUndeleteStatus, Is.EqualTo(HttpStatusCode.OK))
+
+            // The source is the add-summary request's PromotionSet, so removing the WorkItem's link does not reveal it.
+            let! unlink = WorkItemIntegrationHelpers.removePromotionSetLinkAsync creatorClient repositoryId workItemId promotionSetId
+            let! unlinkStatus, _ = observeAsync "creator removes the WorkItem's PromotionSet link" unlink
+            Assert.That(unlinkStatus, Is.EqualTo(HttpStatusCode.OK))
+
+            let! unlinkedDelete =
+                WorkItemIntegrationHelpers.deleteWorkItemAttachmentResponseAsync outsiderClient repositoryId workItemId privateSummaryId "outsider"
+
+            let! unlinkedDeleteStatus, unlinkedDeleteError = observeAsync "outsider deletes the private summary after unlink" unlinkedDelete
+            Assert.That(unlinkedDeleteStatus, Is.EqualTo(missingDeleteStatus))
+            Assert.That(unlinkedDeleteError, Is.EqualTo(missingDeleteError))
+            let! listedAfterUnlink = isLinkedAndListedAsync privateSummaryId
+            Assert.That(listedAfterUnlink, Is.True)
+
+            let evidencePath = Path.Combine(TestContext.CurrentContext.WorkDirectory, $"issue-1378-attachment-visibility-{repositoryId}.json")
+
+            let evidence =
+                {|
+                    Issue = 1378
+                    RepositoryId = repositoryId
+                    WorkItemId = workItemId
+                    PromotionSetId = promotionSetId
+                    PrivateSummaryId = privateSummaryId
+                    PrivatePromptId = privatePromptId
+                    PublicSummaryId = publicSummaryId
+                    Observations = observations
+                |}
+
+            do! File.WriteAllTextAsync(evidencePath, JsonSerializer.Serialize(evidence, JsonSerializerOptions(WriteIndented = true)))
+            TestContext.AddTestAttachment(evidencePath, "Issue #1378 attachment lifecycle responses")
         }
 
 /// Covers work item SDK smoke scenarios.
