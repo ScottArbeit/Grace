@@ -461,4 +461,43 @@ type RepositoryReadRoutes() =
                 use! allowed = post client repo root
                 let! ids = returnedIds allowed
                 Assert.That(ids, Is.EquivalentTo(expectedIds), name)
+
+            // A reader whose own claim denies this child gets the same answer as a missing child.
+            reader.DefaultRequestHeaders.Add("x-grace-claims", readerId)
+            do! PathPermissionTestHelpers.upsertPathPermissionAsync Client ownerId organizationId repo $"/read-{childId:N}/" [ readerId, "NoAccess" ]
+            // Compare the route's missing error, allowing only the supplied locator and per-request values to vary.
+            let missingResult (version: DirectoryVersionServerTestHelpers.DirectoryVersionModel) =
+                task {
+                    use! response = post reader repo version
+                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), route)
+                    let! body = response.Content.ReadAsStringAsync()
+                    let error = deserialize<GraceError> body
+
+                    let normalize (value: string) =
+                        value
+                            .Replace(string version.DirectoryVersionId, "ID")
+                            .Replace(string version.Blake3Hash, "HASH")
+
+                    return normalize error.Error, normalize (serialize error.Properties)
+                }
+
+            let! absent = missingResult missing
+
+            for version in [ child; root ] do
+                let! denied = missingResult version
+                Assert.That(denied, Is.EqualTo(absent), route)
+
+            let permitted = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repo (RelativePath $"/public-{childId:N}/") []
+            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync permitted
+
+            // Publish permitted under its own root, so a visible Reference reaches it outside the denied path.
+            let permittedRoot = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repo Constants.RootDirectoryPath [ permitted ]
+            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync permittedRoot
+            do! publishAsync 0 permittedRoot
+            use! visible = post reader repo permitted
+            let! visibleIds = returnedIds visible
+            Assert.That(visibleIds, Is.EquivalentTo([| permitted.DirectoryVersionId |]))
+            use! stillAllowed = post groupMember repo root
+            let! remainingIds = returnedIds stillAllowed
+            Assert.That(remainingIds, Is.EquivalentTo(expectedIds))
         }

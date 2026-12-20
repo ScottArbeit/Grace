@@ -75,7 +75,7 @@ module internal StorageAuthorizationResources =
         pathResource ownerId organizationId repositoryId path
 
     /// Builds the authorization resource for downloading a content block.
-    let private contentBlockDownloadResource ownerId organizationId repositoryId (parameters: Storage.GetContentBlockDownloadUriParameters) =
+    let internal contentBlockDownloadResource ownerId organizationId repositoryId (parameters: Storage.GetContentBlockDownloadUriParameters) =
         pathResource ownerId organizationId repositoryId parameters.AuthorizedScope
 
     /// Attempts to content block download resource and returns an option or result instead of throwing.

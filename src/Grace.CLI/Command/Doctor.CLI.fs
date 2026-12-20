@@ -1430,6 +1430,10 @@ module Doctor =
         task {
             cancellationToken.ThrowIfCancellationRequested()
             let current = Current()
+
+            if current.FilteredReferenceId <> Guid.Empty then
+                invalidOp "This filtered working directory is read-only. Doctor cannot repair local state."
+
             let operationalConfiguration = Grace.CLI.Services.captureOperationalConfigurationSnapshot "Doctor" current
             let! watchInspection = Grace.CLI.Services.inspectGraceWatchStatusForOperationalConfiguration operationalConfiguration
 

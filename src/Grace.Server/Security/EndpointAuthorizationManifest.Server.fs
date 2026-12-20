@@ -141,6 +141,11 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/branch/getCommits" Authenticated
             endpoint "POST" "/branch/getDiffsForReferenceType" Authenticated
             endpoint "POST" "/branch/getEvents" Authenticated
+            endpoint
+                "POST"
+                "/branch/getConnect"
+                (AllOf [ Authorized(RepositoryRead, Repository)
+                         Authorized(BranchRead, Branch) ])
             endpoint "POST" "/branch/getReferenceMaterializationBoundary" (Authorized(BranchRead, Branch))
             endpoint "POST" "/branch/resolveReferenceEventBoundary" (Authorized(BranchRead, Branch))
             endpoint "POST" "/branch/replayReferenceEvents" (Authorized(BranchRead, Branch))

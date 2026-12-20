@@ -66,6 +66,9 @@ from grace_sdk._generated.openapi.models.clear_work_item_description_parameters 
 from grace_sdk._generated.openapi.models.common_parameters import CommonParameters
 from grace_sdk._generated.openapi.models.confirm_content_block_upload_parameters import ConfirmContentBlockUploadParameters
 from grace_sdk._generated.openapi.models.confirmed_block_upload import ConfirmedBlockUpload
+from grace_sdk._generated.openapi.models.connect_read_dto import ConnectReadDto
+from grace_sdk._generated.openapi.models.connect_read_dto_boundary import ConnectReadDtoBoundary
+from grace_sdk._generated.openapi.models.connect_read_return_value import ConnectReadReturnValue
 from grace_sdk._generated.openapi.models.content_block import ContentBlock
 from grace_sdk._generated.openapi.models.content_block_discovery_candidate import ContentBlockDiscoveryCandidate
 from grace_sdk._generated.openapi.models.content_block_discovery_policy import ContentBlockDiscoveryPolicy

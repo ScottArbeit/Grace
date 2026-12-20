@@ -32,9 +32,10 @@ open NUnit.Framework
 type ForwardedRequest = { Method: string; Path: string; Status: int; ResponseBytes: int64; RangeStart: int64 option }
 
 /// Forwards loopback HTTP to one upstream and records every request, so the Connect tracer can count what each hop
-/// sent. `rewrite` changes JSON response bodies; the tracer uses it to send object-storage URIs through another
+/// sent. `rewrite` changes JSON and download URI response bodies; the tracer uses it to send object-storage URIs through another
 /// counting proxy, so every ZIP byte read from object storage is counted against the process that read it.
 type CountingProxy(upstream: Uri, rewrite: string -> string) =
+    let mutable beforeRequest: string -> Task<unit> = fun _ -> Task.FromResult()
     let client = new HttpClient(new SocketsHttpHandler(AllowAutoRedirect = false, AutomaticDecompression = DecompressionMethods.None), true)
     let requests = ConcurrentQueue<ForwardedRequest>()
     let builder = WebApplication.CreateBuilder()
@@ -120,6 +121,7 @@ type CountingProxy(upstream: Uri, rewrite: string -> string) =
                 request.Content <- new ByteArrayContent(buffer.ToArray())
 
             copyRequestHeaders context request
+            do! beforeRequest (string context.Request.Path)
             use! response = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead)
             context.Response.StatusCode <- int response.StatusCode
 
@@ -128,10 +130,16 @@ type CountingProxy(upstream: Uri, rewrite: string -> string) =
                 && not (isNull response.Content.Headers.ContentType)
                 && response.Content.Headers.ContentType.MediaType.Contains("json", StringComparison.OrdinalIgnoreCase)
 
-            copyResponseHeaders response context isJson
+            // File downloads return a plain URI. Count them through the same proxy as ZIP downloads.
+            let rewriteBody =
+                isJson
+                || (response.IsSuccessStatusCode
+                    && context.Request.Path.Value.EndsWith("DownloadUri", StringComparison.OrdinalIgnoreCase))
+
+            copyResponseHeaders response context rewriteBody
             let mutable total = 0L
 
-            if isJson then
+            if rewriteBody then
                 let! body = response.Content.ReadAsStringAsync()
                 let bytes = Encoding.UTF8.GetBytes(rewrite body)
                 do! context.Response.Body.WriteAsync(bytes, 0, bytes.Length)
@@ -189,6 +197,10 @@ type CountingProxy(upstream: Uri, rewrite: string -> string) =
 
     /// Every request forwarded since the last Clear, in arrival order.
     member _.Requests = requests.ToArray()
+
+    /// Lets a hosted test change its own permissions at a selected request.
+    member _.BeforeRequest
+        with set callback = beforeRequest <- callback
 
     /// Forgets the recorded requests, so the next measurement starts from zero.
     member _.Clear() = requests.Clear()
@@ -839,7 +851,16 @@ type CacheServerIntegrationTests() =
                 use cacheObjectStorage = new CountingProxy(objectStorage, id)
                 do! cliObjectStorage.StartAsync()
                 do! cacheObjectStorage.StartAsync()
-                use cliServer = new CountingProxy(Uri(graceServerBaseAddress), throughProxy cliObjectStorage)
+                let mutable observe = ignore<string>
+
+                use cliServer =
+                    new CountingProxy(
+                        Uri(graceServerBaseAddress),
+                        fun body ->
+                            observe body
+                            throughProxy cliObjectStorage body
+                    )
+
                 use cacheServer = new CountingProxy(Uri(graceServerBaseAddress), throughProxy cacheObjectStorage)
                 do! cliServer.StartAsync()
                 do! cacheServer.StartAsync()
@@ -861,7 +882,7 @@ type CacheServerIntegrationTests() =
                     ]
 
                 /// Runs one connect into a fresh directory and returns its measurement and the files it wrote.
-                let connect mode (cacheArguments: string array) =
+                let connectAs token mode (cacheArguments: string array) =
                     task {
                         proxies |> List.iter (fun proxy -> proxy.Clear())
                         let workingDirectory = Path.Combine(root, mode)
@@ -916,9 +937,19 @@ type CacheServerIntegrationTests() =
                         string cliCache.BaseAddress
                     |]
 
+                let connect = connectAs token
                 let! direct, directFiles = connect "direct" [||]
                 let! cold, coldFiles = connect "cold" cacheArguments
                 let! warm, warmFiles = connect "warm" cacheArguments
+
+                Assert.That(
+                    [
+                        direct.CliServerRequests
+                        cold.CliServerRequests
+                        warm.CliServerRequests
+                    ],
+                    Is.EqualTo([ 7; 7; 7 ])
+                )
 
                 let row (measurement: ConnectMeasurement) =
                     let downloads =
@@ -1010,7 +1041,253 @@ type CacheServerIntegrationTests() =
                         )
 
                         Assert.That(warm.CliCacheRequests, Is.GreaterThan(0), "Warm: the CLI gets the ZIP from the Cache."))
+
                 )
+                // A separate principal has only RepositoryReader and a denied subtree, with no parent grants.
+                let user = string (Guid.NewGuid())
+                use reader = createCallerClient user
+                reader.DefaultRequestHeaders.Add("x-grace-claims", user)
+                do! changeReaderRole true user (string repositoryId)
+                do! PathPermissionTestHelpers.upsertPathPermissionAsync Client ownerId organizationId (string repositoryId) "src/App" [ user, "NoAccess" ]
+                let request = Parameters.Auth.CreatePersonalAccessTokenParameters(TokenName = $"filtered-{user}", CorrelationId = generateCorrelationId ())
+                use! issued = reader.PostAsync("/authenticate/token/create", createJsonContent request)
+                issued.EnsureSuccessStatusCode() |> ignore
+                let! credentials = deserializeContent<GraceReturnValue<Grace.Types.PersonalAccessToken.PersonalAccessTokenCreated>> issued
+                let readerToken = credentials.ReturnValue.Token
+
+                // A required Cache never falls back to direct downloads for a filtered result.
+                proxies |> List.iter (fun proxy -> proxy.Clear())
+
+                let required =
+                    Directory
+                        .CreateDirectory(
+                            Path.Combine(root, "required")
+                        )
+                        .FullName
+
+                let! refused, reason, _ =
+                    runGrace
+                        readerToken
+                        cliServer.Authority
+                        required
+                        (Array.append
+                            [|
+                                "connect"
+                                "--owner-id"
+                                ownerId
+                                "--organization-id"
+                                organizationId
+                                "--repository-id"
+                                string repositoryId
+                                "--server-address"
+                                cliServer.Authority
+                                "--reference-id"
+                                savedReferenceId
+                            |]
+                            cacheArguments)
+
+                Assert.That(refused, Is.Not.Zero)
+                Assert.That(reason, Does.Contain("--cache-required"))
+
+                for proxy in
+                    [
+                        cliCache
+                        cacheServer
+                        cliObjectStorage
+                        cacheObjectStorage
+                    ] do
+                    Assert.That(proxy.Requests, Is.Empty)
+
+                Assert.That(
+                    cliServer.Requests
+                    |> Array.exists (fun r -> r.Path.EndsWith("DownloadUri", StringComparison.OrdinalIgnoreCase)),
+                    Is.False
+                )
+
+                TestContext.Progress.WriteLine($"Filtered --cache-required: {cliServer.Requests.Length} Server requests, no Cache or object storage requests.")
+
+                let visible =
+                    sourceHashes
+                    |> Map.filter (fun path _ -> not (path.StartsWith("src/App/", StringComparison.Ordinal)))
+
+                Assert.That(visible.Count, Is.LessThan(sourceHashes.Count))
+                let mutable disclosed = false
+
+                observe <-
+                    fun body ->
+                        if
+                            body.Contains("src/App", StringComparison.OrdinalIgnoreCase)
+                            || body.Contains(string rootDirectoryId)
+                        then
+                            disclosed <- true
+
+                let! filtered, files = connectAs readerToken "filtered" [||]
+                Assert.That(disclosed, Is.False, "Filtered responses must omit hidden paths and the stored root identity.")
+                Assert.That(files, Is.EqualTo(visible))
+
+                Assert.That(
+                    filtered.CliCacheRequests
+                    + filtered.CacheServerRequests
+                    + filtered.CliZipDownloads,
+                    Is.Zero
+                )
+
+                let fileUris =
+                    cliServer.Requests
+                    |> Array.filter (fun r -> r.Path.EndsWith("DownloadUri", StringComparison.OrdinalIgnoreCase))
+
+                let storageMethods =
+                    cliObjectStorage.Requests
+                    |> Array.countBy (fun r -> r.Method)
+                    |> Array.map (fun (methodName, count) -> $"{count} {methodName}")
+                    |> String.concat ", "
+
+                TestContext.Progress.WriteLine(
+                    $"Filtered Connect: {visible.Count} files, {filtered.CliServerRequests} Server requests, {fileUris.Length} URI requests, {filtered.CliZipDownloads} ZIPs, object storage {storageMethods}."
+                )
+
+                Assert.That(
+                    cliServer.Requests
+                    |> Array.exists (fun r -> r.Path.Contains("/directory/", StringComparison.OrdinalIgnoreCase)),
+                    Is.False
+                )
+
+                let working = Path.Combine(root, "filtered")
+                let! status, report, _ = runGrace readerToken cliServer.Authority working [| "status" |]
+                Assert.That(status, Is.Zero, report)
+                Assert.That(report, Does.Contain("No differences"))
+                Assert.That(report, Does.Not.Contain("src/App"))
+                File.WriteAllText(Path.Combine(working, "change.txt"), "visible edit")
+                let! changed, changes, _ = runGrace readerToken cliServer.Authority working [| "status" |]
+                Assert.That(changed, Is.Zero, changes)
+                Assert.That(changes, Does.Contain("change.txt"))
+                cliServer.Clear()
+
+                for command in
+                    [
+                        [| "branch"; "save" |]
+                        [| "watch" |]
+                    ] do
+                    let! exitCode, message, _ = runGrace readerToken cliServer.Authority working command
+                    Assert.That(exitCode, Is.Not.Zero)
+                    Assert.That(message, Does.Contain("read-only"))
+
+                // Both Branch reads must withhold a mixed root without changing the full reader's result.
+                let readBranch (client: HttpClient) (route: string) =
+                    task {
+                        let parameters =
+                            Parameters.Branch.ListContentsParameters(
+                                OwnerId = ownerId,
+                                OrganizationId = organizationId,
+                                RepositoryId = string repositoryId,
+                                BranchId = string branchEnvelope.ReturnValue.BranchId,
+                                ReferenceId = savedReferenceId,
+                                CorrelationId = generateCorrelationId ()
+                            )
+
+                        use! response = client.PostAsync(route, createJsonContent parameters)
+                        response.EnsureSuccessStatusCode() |> ignore
+                        return! response.Content.ReadAsStringAsync()
+                    }
+
+                let! fullContents = readBranch Client "/branch/listContents"
+                let! fullSize = readBranch Client "/branch/getRecursiveSize"
+                let! hiddenContents = readBranch reader "/branch/listContents"
+                let! hiddenSize = readBranch reader "/branch/getRecursiveSize"
+
+                let contents body =
+                    (deserialize<GraceReturnValue<Grace.Types.DirectoryVersion.DirectoryVersionDto array>> body)
+                        .ReturnValue
+
+                let size body =
+                    (deserialize<GraceReturnValue<int64>> body)
+                        .ReturnValue
+
+                Assert.That(
+                    contents fullContents
+                    |> Array.exists (fun item -> item.DirectoryVersion.DirectoryVersionId = rootDirectoryId),
+                    Is.True
+                )
+
+                Assert.That(size fullSize, Is.GreaterThan(0L))
+
+                Assert.Multiple (fun () ->
+                    Assert.That(contents hiddenContents |> Array.length, Is.Zero)
+                    Assert.That(size hiddenSize, Is.EqualTo(Constants.InitialDirectorySize)))
+
+                Assert.That(
+                    cliServer.Requests
+                    |> Array.exists (fun r -> r.Path.Contains("/branch/save", StringComparison.OrdinalIgnoreCase)),
+                    Is.False
+                )
+                // First narrow access after staging. Then revoke the role before the first file request.
+                for late in [ true; false ] do
+                    let mutable changedAccess = false
+                    let mutable reads = 0
+                    let mutable uriRequests = 0
+
+                    cliServer.BeforeRequest <-
+                        fun path ->
+                            task {
+                                if path.Equals("/branch/getConnect", StringComparison.OrdinalIgnoreCase) then
+                                    reads <- reads + 1
+
+                                if path.EndsWith("DownloadUri", StringComparison.OrdinalIgnoreCase) then
+                                    uriRequests <- uriRequests + 1
+
+                                if late && reads = 2 && not changedAccess then
+                                    do!
+                                        PathPermissionTestHelpers.upsertPathPermissionAsync
+                                            Client
+                                            ownerId
+                                            organizationId
+                                            (string repositoryId)
+                                            "docs"
+                                            [ user, "NoAccess" ]
+
+                                    changedAccess <- true
+                                elif not late && uriRequests = 1 && not changedAccess then
+                                    do! changeReaderRole false user (string repositoryId)
+                                    changedAccess <- true
+                            }
+
+                    let revoked = Path.Combine(root, $"revoked-{late}")
+                    Directory.CreateDirectory revoked |> ignore
+                    cliServer.Clear()
+
+                    let! result, _, _ =
+                        runGrace
+                            readerToken
+                            cliServer.Authority
+                            revoked
+                            [|
+                                "connect"
+                                "--owner-id"
+                                ownerId
+                                "--organization-id"
+                                organizationId
+                                "--repository-id"
+                                string repositoryId
+                                "--server-address"
+                                cliServer.Authority
+                                "--reference-id"
+                                savedReferenceId
+                            |]
+
+                    Assert.That(changedAccess, Is.True)
+                    Assert.That(result, Is.Not.Zero)
+                    Assert.That(workingDirectoryHashes revoked, Is.Empty)
+
+                    if late then
+                        Assert.That(uriRequests, Is.GreaterThan(0))
+                    else
+                        Assert.That(
+                            cliServer.Requests
+                            |> Array.exists (fun r ->
+                                r.Path.EndsWith("DownloadUri", StringComparison.OrdinalIgnoreCase)
+                                && r.Status = 200),
+                            Is.False
+                        )
             finally
                 stopProcess cacheProcess.Value
                 deleteTree root

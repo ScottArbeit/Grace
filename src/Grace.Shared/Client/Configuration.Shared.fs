@@ -35,6 +35,8 @@ module Configuration =
         member val public RepositoryName = RepositoryName String.Empty with get, set
         /// The BranchId of the current branch.
         member val public BranchId: BranchId = BranchId.Empty with get, set
+        /// A filtered working directory can be inspected but cannot supply a complete root for a Reference.
+        member val public FilteredReferenceId: ReferenceId = ReferenceId.Empty with get, set
         /// The BranchName of the current branch.
         member val public BranchName = BranchName String.Empty with get, set
         /// The name of the default branch in the current repository.

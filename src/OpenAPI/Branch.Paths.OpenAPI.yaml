@@ -638,6 +638,43 @@
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
+  /branch/getConnect:
+    post:
+      tags:
+        - Branches
+      summary: Select a Reference for Connect.
+      description: >-
+        Requires RepositoryRead and BranchRead. The same selection as getReferenceMaterializationBoundary
+        returns a whole root for ZIP retrieval or a filtered list for per-file retrieval. Repeat the read
+        before applying a filtered result. Discard staged files if the selection or visibility changed.
+      operationId: GetConnect
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './Branch.Components.OpenAPI.yaml#/GetReferenceMaterializationBoundaryParameters'
+            examples:
+              defaultBranch:
+                summary: Select the default Reference
+                value: *getBranchExample
+      responses:
+        '200':
+          $ref: './Branch.Components.OpenAPI.yaml#/ConnectReadResponse'
+        '400':
+          $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
+        '500':
+          $ref: './Responses.OpenAPI.yaml#/500'
+        '503':
+          description: Grace could not check access. Retry the entire read.
+          content:
+            application/json:
+              schema:
+                $ref: './Shared.Components.OpenAPI.yaml#/components/schemas/GraceError'
   /branch/getReferenceMaterializationBoundary:
     post:
       tags:
