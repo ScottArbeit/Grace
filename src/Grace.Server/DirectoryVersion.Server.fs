@@ -34,6 +34,7 @@ open System.Collections.Generic
 open System.Diagnostics
 open System.Text
 open System.Text.Json
+open System.Security.Claims
 open System.Threading.Tasks
 open Giraffe.ViewEngine.HtmlElements
 open System.IO
@@ -492,6 +493,15 @@ module DirectoryVersion =
             work.RequestCharge
         )
 
+    /// Decide reachability for a single DirectoryVersion and record the work for this check.
+    let private canObserveDirectoryId context ownerId organizationId repositoryId directoryVersionId correlationId =
+        task {
+            let requestReachability = getRequestReachability context ownerId organizationId repositoryId correlationId
+            let! isObservable = requestReachability.Reachability.CanObserveAsync directoryVersionId
+            logReachabilityWork context repositoryId "id" (if isObservable then "observable" else "missing") requestReachability
+            return isObservable
+        }
+
     /// Implements directory-version reachability as an absent-candidate validation result.
     let private directoryIdIsObservable
         (context: HttpContext)
@@ -505,15 +515,43 @@ module DirectoryVersion =
             task {
                 match Guid.TryParse repositoryIdText, Guid.TryParse directoryVersionIdText with
                 | (true, repositoryId), (true, directoryVersionId) ->
-                    let requestReachability = getRequestReachability context ownerId organizationId repositoryId correlationId
-                    let! isObservable = requestReachability.Reachability.CanObserveAsync directoryVersionId
-                    logReachabilityWork context repositoryId "id" (if isObservable then "observable" else "missing") requestReachability
-
+                    let! isObservable = canObserveDirectoryId context ownerId organizationId repositoryId directoryVersionId correlationId
                     return if isObservable then Ok() else Error DirectoryVersionError.DirectoryDoesNotExist
                 | _, (false, _) -> return Error DirectoryVersionError.InvalidDirectoryVersionId
                 | (false, _), _ -> return Error DirectoryVersionError.InvalidRepositoryId
             }
         )
+
+    /// Give each ZIP check its own reachability and Branch audience reads. Cache redeems on behalf of the
+    /// preparing user, so use only the mapped principals and effective claims supplied by the caller of this check.
+    let internal zipVisibilityContext (context: HttpContext) (principals: Principal list) (claims: Set<string>) =
+        let identity = ClaimsIdentity()
+
+        for principal in principals do
+            match principal.PrincipalType with
+            | PrincipalType.User -> identity.AddClaim(Claim(PrincipalMapper.GraceUserIdClaim, principal.PrincipalId))
+            | PrincipalType.Group -> identity.AddClaim(Claim(PrincipalMapper.GraceGroupIdClaim, principal.PrincipalId))
+            | PrincipalType.Service -> ()
+
+        for claim in claims do
+            identity.AddClaim(Claim(PrincipalMapper.GraceClaim, claim))
+
+        let fresh = DefaultHttpContext(RequestServices = context.RequestServices, RequestAborted = context.RequestAborted, User = ClaimsPrincipal(identity))
+        fresh.Items[ Constants.CorrelationId ] <- getCorrelationId context
+        fresh
+
+    /// Reuse the DirectoryVersion reader for Direct and Cache without carrying an earlier allow across ZIP creation.
+    let internal zipRootIsObservable context principals claims ownerId organizationId repositoryId directoryVersionId =
+        task {
+            let fresh = zipVisibilityContext context principals claims
+
+            try
+                return! canObserveDirectoryId fresh ownerId organizationId repositoryId directoryVersionId (getCorrelationId context)
+            with
+            | ex ->
+                return
+                    AuthorizationMiddleware.failVisibilityCheck context Operation.RepositoryRead (Resource.Repository(ownerId, organizationId, repositoryId)) ex
+        }
 
     /// Implements batch directory-version reachability as an absent-candidate validation result.
     let private directoryIdsAreObservable
@@ -1249,18 +1287,41 @@ module DirectoryVersion =
                 let repositoryResource (_: HttpContext) =
                     Task.FromResult(Grace.Types.Authorization.Resource.Repository(graceIds.OwnerId, graceIds.OrganizationId, graceIds.RepositoryId))
 
-                /// #1200: checks whole-root ZIP access again just before the URI is issued, so a change made while it was
-                /// prepared is honored, with the route guard's answers: 403, the not-found answer for a hidden
-                /// Repository, or 503 when the check can't run.
+                let! parameters = context |> parse<GetZipFileParameters>
+
+                /// A Save can stop being visible while the ZIP is built. Return the same missing answer as validation.
                 let respond (context: HttpContext) (graceReturnValue: GraceReturnValue<Uri>) =
                     task {
                         do! enterRequestTestGate context "X-Grace-Test-Direct-Zip-Gate-Port" "direct-zip-ready"
 
-                        return!
-                            AuthorizationMiddleware.requiresWholeRootRead repositoryResource (fun context -> context |> result200Ok graceReturnValue) context
+                        let issue (context: HttpContext) =
+                            task {
+                                let! visible =
+                                    zipRootIsObservable
+                                        context
+                                        (PrincipalMapper.getPrincipals context.User)
+                                        (PrincipalMapper.getEffectiveClaims context.User)
+                                        graceIds.OwnerId
+                                        graceIds.OrganizationId
+                                        repositoryId
+                                        (Guid.Parse parameters.DirectoryVersionId)
+
+                                if visible then
+                                    return! context |> result200Ok graceReturnValue
+                                else
+                                    let error =
+                                        directoryVersionQueryValidationError
+                                            (getCorrelationId context)
+                                            (Some DirectoryVersionError.DirectoryDoesNotExist)
+                                            Seq.empty
+
+                                    error.Properties.Add("Path", context.Request.Path.Value)
+                                    return! context |> result400BadRequest error
+                            }
+
+                        return! AuthorizationMiddleware.requiresWholeRootRead repositoryResource issue context
                     }
 
-                let! parameters = context |> parse<GetZipFileParameters>
                 context.Items[ nameof GetZipFileParameters ] <- parameters
                 return! processQueryResponding context parameters validations 1 query (fun _ -> Seq.empty) (fun _ _ result -> Ok result) respond
             }

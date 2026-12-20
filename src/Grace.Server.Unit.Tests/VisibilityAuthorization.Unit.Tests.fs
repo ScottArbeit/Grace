@@ -621,6 +621,54 @@ type DirectoryVersionObservableRootScanTests() =
             Assert.That(manyListed, Is.EqualTo((20, 1, 1, 20)))
         }
 
+    /// A Cache fill uses the preparing caller's Group and observes a revoke before the source URI is released.
+    [<Test>]
+    member _.ZipVisibilityUsesThePreparingCallerAndRechecksBranchAccess() =
+        task {
+            let group = { PrincipalType = PrincipalType.Group; PrincipalId = "zip-readers" }
+            let branchDto = branch 2 ResourceVisibility.Private ResourceOwnership.ContributorOwned callerUserId
+            let counts = newCounts ()
+            let mutable granted = true
+
+            let reader =
+                { new IBranchScopeRoleReader with
+                    member _.ReadCandidatesAsync(_, principals, _) =
+                        Task.FromResult(
+                            if List.contains group principals then
+                                Set.singleton branchDto.BranchId
+                            else
+                                Set.empty
+                        )
+
+                    member _.ReadAssignmentsAsync(scope, correlationId) =
+                        let holder = if granted then Some group else None
+
+                        (countingRoleReader Set.empty holder counts.Queries counts.ActorReads)
+                            .ReadAssignmentsAsync(scope, correlationId)
+                }
+
+            let request = createContext (countingEvaluator (fun _ -> denied) counts.Checks) reader
+            request.Items[ Grace.Shared.Constants.CorrelationId ] <- "zip-visibility"
+
+            let principals =
+                [
+                    { callerPrincipal with PrincipalId = otherUserId }
+                    group
+                ]
+
+            let check () =
+                let fresh = DirectoryVersion.zipVisibilityContext request principals (Set.singleton group.PrincipalId)
+                BranchAudience.canObserveBranch fresh branchDto
+
+            let! before = check ()
+            Assert.That(before, Is.True)
+            granted <- false
+            let! after = check ()
+            Assert.That(after, Is.False)
+            Assert.That(counts.ActorReads.Value, Is.EqualTo(2))
+            Assert.That(PrincipalMapper.tryGetUserId request.User, Is.EqualTo(Some callerUserId))
+        }
+
     /// Verifies that public and Repository-owned content, and the caller's own work, need no permission check or query,
     /// so a Repository without other contributors' hidden content keeps the reads it had before visibility.
     [<Test>]

@@ -153,15 +153,6 @@ module Cache =
     /// The repository resource a cache permit is checked against.
     let private repositoryResource (repository: RepositoryDto) = Resource.Repository(repository.OwnerId, repository.OrganizationId, repository.RepositoryId)
 
-    /// Rechecks the whole-root ZIP rule against current role assignments and path rules, for the principals and claims
-    /// the permit recorded. A check that cannot run is answered as a retryable 503 by the caller, never as changed access.
-    let private revalidateUserAccess (context: HttpContext) (payload: PermitPayload) (repository: RepositoryDto) =
-        task {
-            let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
-            let! evaluation, _visibility = WholeRootRead.check evaluator payload.Principals (Set.ofList payload.Claims) (repositoryResource repository)
-            return evaluation
-        }
-
     /// Answers a RepositoryRead recheck that could not run.
     let private permissionUnavailable (context: HttpContext) (repository: RepositoryDto) ex : HttpHandler =
         AuthorizationMiddleware.permissionUnavailable context Operation.RepositoryRead (repositoryResource repository) ex
@@ -170,6 +161,31 @@ module Cache =
     let private forbidden detail : HttpHandler =
         setStatusCode StatusCodes.Status403Forbidden
         >=> json { Code = "CachePermitRedemptionFailed"; Detail = detail }
+
+    /// A hidden root has the same answer as a missing root on this route.
+    let private missingPreparationRoot: HttpHandler =
+        fun _ context ->
+            context
+            |> result400BadRequest (GraceError.Create artifactNotFoundMessage (getCorrelationId context))
+
+    /// Both Cache stages use Direct's visible-Reference decision for the original caller.
+    let private visibleRoot context (repository: RepositoryDto) directoryVersionId principals claims =
+        DirectoryVersion.zipRootIsObservable context principals claims repository.OwnerId repository.OrganizationId repository.RepositoryId directoryVersionId
+
+    /// Recheck both rules for the permit's caller before reading and again before releasing the source.
+    let private revalidateUserAccess (context: HttpContext) (payload: PermitPayload) (repository: RepositoryDto) directoryVersionId =
+        task {
+            let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
+            let claims = Set.ofList payload.Claims
+            let! evaluation, _ = WholeRootRead.check evaluator payload.Principals claims (repositoryResource repository)
+
+            match evaluation with
+            | CouldNotEvaluate ex -> return Error(permissionUnavailable context repository ex)
+            | Decided (Denied _) -> return Error(forbidden "Repository access changed.")
+            | Decided (Allowed _) ->
+                let! visible = visibleRoot context repository directoryVersionId payload.Principals claims
+                return if visible then Ok() else Error(forbidden "Permit binding failed.")
+        }
 
     /// Checks the caller's whole-root ZIP access (`WholeRootRead`) against current role assignments and path rules for a
     /// preparation. A denial on a Repository the caller can't see gets the not-found answer a missing one gets (#1117).
@@ -205,14 +221,24 @@ module Cache =
                 | Error refusal -> return Error refusal
                 | Ok (principals, claims) ->
                     match! Validations.DirectoryVersion.loadZipRoot repositoryId directoryVersionId correlationId with
-                    | None ->
-                        let invalidDirectoryVersion: HttpHandler =
-                            fun _ context ->
-                                context
-                                |> result400BadRequest (GraceError.Create artifactNotFoundMessage correlationId)
+                    | None -> return Error missingPreparationRoot
+                    | Some directoryProxy ->
+                        let! visible = visibleRoot context repository directoryVersionId principals claims
 
-                        return Error invalidDirectoryVersion
-                    | Some directoryProxy -> return Ok(repository, directoryProxy, principals, claims)
+                        if visible then
+                            return Ok(repository, directoryProxy, principals, claims)
+                        else
+                            return Error missingPreparationRoot
+        }
+
+    /// Repeat the checks after reading metadata, before issuing either credential.
+    let private recheckPreparation context repository directoryVersionId =
+        task {
+            match! checkPreparationAccess context repository with
+            | Error refusal -> return Error refusal
+            | Ok (principals, claims) ->
+                let! visible = visibleRoot context repository directoryVersionId principals claims
+                return if visible then Ok() else Error missingPreparationRoot
         }
 
     /// Pauses only a selected GRACE_TESTING redemption after descriptor preparation and before final access revalidation.
@@ -281,7 +307,7 @@ module Cache =
 
                                 // #1200: check access again just before the permit and grant are issued, so a change
                                 // made while the artifact was read is honored. The answers match the first check's.
-                                match! checkPreparationAccess context repository with
+                                match! recheckPreparation context repository directoryVersionId with
                                 | Error refusal -> return! refusal next context
                                 | Ok _ ->
                                     let issuedAt = DateTimeOffset.UtcNow
@@ -329,7 +355,9 @@ module Cache =
                 | ex ->
                     return!
                         context
-                        |> result500ServerError (GraceError.Create "Cache preparation failed." (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create "Cache preparation failed." (getCorrelationId context))
             }
 
     /// Redeems one permit only after signature, expiry, artifact binding, and current access all revalidate.
@@ -368,20 +396,18 @@ module Cache =
                                 match! loadArtifact repositoryId directoryVersionId (getCorrelationId context) with
                                 | Error _ -> return! forbidden "Permit binding failed." next context
                                 | Ok (repository, directoryProxy) ->
-                                    match! revalidateUserAccess context payload repository with
-                                    | CouldNotEvaluate ex -> return! permissionUnavailable context repository ex next context
-                                    | Decided (Denied _) -> return! forbidden "Repository access changed." next context
-                                    | Decided (Allowed _) ->
+                                    match! revalidateUserAccess context payload repository directoryVersionId with
+                                    | Error refusal -> return! refusal next context
+                                    | Ok () ->
                                         let! sourceUri = directoryProxy.GetZipFileUri(getCorrelationId context)
 
                                         match! readArtifact repositoryId directoryVersionId sourceUri with
                                         | Ok current when current = payload.Artifact ->
                                             do! enterPostDescriptorTestGate context
 
-                                            match! revalidateUserAccess context payload repository with
-                                            | CouldNotEvaluate ex -> return! permissionUnavailable context repository ex next context
-                                            | Decided (Denied _) -> return! forbidden "Repository access changed." next context
-                                            | Decided (Allowed _) ->
+                                            match! revalidateUserAccess context payload repository directoryVersionId with
+                                            | Error refusal -> return! refusal next context
+                                            | Ok () ->
                                                 let source =
                                                     {
                                                         Artifact = current
@@ -395,5 +421,8 @@ module Cache =
                                         | _ -> return! forbidden "Artifact binding changed." next context
                     | _ -> return! forbidden "Permit validation failed." next context
                 with
-                | _ -> return! forbidden "Permit validation failed." next context
+                | ex ->
+                    match AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context ex with
+                    | Some unavailable -> return! unavailable next context
+                    | None -> return! forbidden "Permit validation failed." next context
             }
