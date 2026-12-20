@@ -1243,6 +1243,104 @@ type BranchActorReferenceRetryTests() =
             Assert.That(projected.LatestPromotion, Is.EqualTo(promotionAfter))
         }
 
+    /// Two Rebases, then an exact retry of the first after its response was lost: the retry neither becomes the
+    /// activation's Rebase nor reconciles, so BasedOn stays on the second base, and so does a later recompute whose query
+    /// still returns the first Rebase (#1189).
+    [<Test>]
+    member _.ExactRetryOfAnOlderRebaseKeepsTheNewerBase() =
+        task {
+            let durable =
+                [
+                    firstBase
+                    secondBase
+                    firstRebase
+                    secondRebase
+                ]
+
+            let afterFirst = currentRebaseAfterRebaseWrite ReferenceId.Empty firstRebase.ReferenceId (Some ReferenceOperationDisposition.NewReference)
+            let afterSecond = currentRebaseAfterRebaseWrite afterFirst secondRebase.ReferenceId (Some ReferenceOperationDisposition.NewReference)
+            let afterRetry = currentRebaseAfterRebaseWrite afterSecond firstRebase.ReferenceId (Some ReferenceOperationDisposition.MatchingRetry)
+
+            Assert.That(afterRetry, Is.EqualTo(secondRebase.ReferenceId))
+
+            // Rebased never advances LatestReference, so the Branch still names its creation base there.
+            let rebasedTwice = { createdOnFirstBase with BasedOn = secondBase; LatestReference = firstBase }
+            let reads = List<ReferenceId>()
+
+            let readReference referenceId =
+                reads.Add(referenceId)
+
+                durable
+                |> List.tryFind (fun referenceDto -> referenceDto.ReferenceId = referenceId)
+                |> Option.defaultValue ReferenceDto.Default
+                |> Task.FromResult
+
+            let! retryIsCurrent = isRetriedRebaseCurrent rebasedTwice afterRetry firstRebase readReference
+
+            Assert.That(retryIsCurrent, Is.False)
+            Assert.That(reads, Is.EqualTo([ secondRebase.ReferenceId ]))
+
+            let lateRebaseCurrent =
+                durable
+                |> List.find (fun referenceDto -> referenceDto.ReferenceId = afterRetry)
+
+            let! projected, _ = projectRebase rebasedTwice lateRebaseCurrent None firstRebase durable
+
+            Assert.That(projected.BasedOn, Is.EqualTo(secondBase))
+        }
+
+    /// Only a new Rebase Reference becomes the activation's Rebase on write. An exact retry reconciles when the
+    /// activation has no Rebase, already names it, or names one that is older or unusable, and reads only in the last case.
+    [<Test>]
+    member _.RebaseRetryReconcilesOnlyWhenProvenCurrent() =
+        task {
+            for disposition in
+                [
+                    Some ReferenceOperationDisposition.MatchingRetry
+                    Some ReferenceOperationDisposition.ConflictingReference
+                    None
+                ] do
+                Assert.That(currentRebaseAfterRebaseWrite firstRebase.ReferenceId secondRebase.ReferenceId disposition, Is.EqualTo(firstRebase.ReferenceId))
+
+            Assert.That(
+                currentRebaseAfterRebaseWrite firstRebase.ReferenceId secondRebase.ReferenceId (Some ReferenceOperationDisposition.NewReference),
+                Is.EqualTo(secondRebase.ReferenceId)
+            )
+
+            let check currentRebaseId (stored: ReferenceDto list) =
+                task {
+                    let reads = List<ReferenceId>()
+
+                    let readReference referenceId =
+                        reads.Add(referenceId)
+
+                        stored
+                        |> List.tryFind (fun referenceDto -> referenceDto.ReferenceId = referenceId)
+                        |> Option.defaultValue ReferenceDto.Default
+                        |> Task.FromResult
+
+                    let! current = isRetriedRebaseCurrent createdOnFirstBase currentRebaseId secondRebase readReference
+                    return current, List.ofSeq reads
+                }
+
+            let! current, reads = check ReferenceId.Empty []
+            Assert.That((current, reads), Is.EqualTo((true, List.empty<ReferenceId>)), "No Rebase in this activation.")
+
+            let! current, reads = check secondRebase.ReferenceId []
+            Assert.That((current, reads), Is.EqualTo((true, List.empty<ReferenceId>)), "The retried Rebase is the activation's.")
+
+            let! current, reads = check firstRebase.ReferenceId [ firstRebase ]
+            Assert.That((current, reads), Is.EqualTo((true, [ firstRebase.ReferenceId ])), "The activation's Rebase is older.")
+
+            let newerElsewhere = { rebaseAt "c4c4c4c4-1189-4000-8000-c4c4c4c4c4c4" secondBase 6L with BranchId = Guid.NewGuid() }
+            let! current, _ = check newerElsewhere.ReferenceId [ newerElsewhere ]
+            Assert.That(current, Is.True, "The activation's Rebase is on another Branch.")
+
+            let newerDeleted = { rebaseAt "c5c5c5c5-1189-4000-8000-c5c5c5c5c5c5" secondBase 6L with DeletedAt = Some later }
+            let! current, _ = check newerDeleted.ReferenceId [ newerDeleted ]
+            Assert.That(current, Is.True, "The activation's Rebase is deleted.")
+        }
+
     /// When the query already returns each slot's own Reference, or a type wasn't queried, recomputation reads no durable
     /// Reference and projects the query result.
     [<Test>]

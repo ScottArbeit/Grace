@@ -517,6 +517,36 @@ module Branch =
             | _ -> return queriedReference
         }
 
+    /// Returns the Rebase that sets this activation's BasedOn after a Rebase command writes its Reference. Only a new
+    /// Rebase Reference becomes it; an exact retry of an existing one leaves it until `isRetriedRebaseCurrent` proves the
+    /// retry current, so a retry of an older Rebase can't replace a newer one.
+    let internal currentRebaseAfterRebaseWrite currentRebaseId (referenceId: ReferenceId) referenceDisposition =
+        if referenceDisposition = Some NewReference then
+            referenceId
+        else
+            currentRebaseId
+
+    /// Reports whether an exact Rebase retry may reconcile into this activation's projection: the activation has no
+    /// Rebase of its own, already names the retried one, or names one that `selectTypedSlotReference` wouldn't keep over
+    /// it (missing, deleted, from another repository or Branch, or not newer). Only that last case reads a Reference.
+    let internal isRetriedRebaseCurrent
+        (branchDto: BranchDto)
+        (currentRebaseId: ReferenceId)
+        (retriedRebase: ReferenceDto)
+        (readReference: ReferenceId -> Task<ReferenceDto>)
+        =
+        task {
+            if currentRebaseId = ReferenceId.Empty
+               || currentRebaseId = retriedRebase.ReferenceId then
+                return true
+            else
+                let! currentRebase = readReference currentRebaseId
+
+                return
+                    selectTypedSlotReference branchDto ReferenceType.Rebase (Some retriedRebase) currentRebase
+                    |> Option.exists (fun selected -> selected.ReferenceId = retriedRebase.ReferenceId)
+        }
+
     /// Selects BasedOn from the newest projectable Promotion or Rebase transition while leaving typed slots independent.
     let internal selectBasedOnProjection
         (durableBase: ReferenceDto)
@@ -1491,7 +1521,7 @@ module Branch =
                                                 None
                                             with
                                         | Ok _ ->
-                                            currentRebaseId <- referenceId
+                                            currentRebaseId <- currentRebaseAfterRebaseWrite currentRebaseId referenceId referenceDisposition
                                             return Ok(Rebased basedOn)
                                         | Error error ->
                                             log.LogError(
@@ -1829,11 +1859,21 @@ module Branch =
                                     let basedOnActor = Reference.CreateActorProxy basedOn branchDto.RepositoryId metadata.CorrelationId
                                     let! referenceDto = referenceActor.Get metadata.CorrelationId
                                     let! basedOnReferenceDto = basedOnActor.Get metadata.CorrelationId
-                                    let recoveredBranchDto, changed = reconcileRebaseProjection branchDto referenceDto basedOnReferenceDto
 
-                                    if changed then currentRebaseId <- referenceDto.ReferenceId
+                                    let readReference referenceId =
+                                        let referenceActorProxy = Reference.CreateActorProxy referenceId branchDto.RepositoryId metadata.CorrelationId
+                                        referenceActorProxy.Get metadata.CorrelationId
 
-                                    branchDto <- recoveredBranchDto
+                                    // A retry of a Rebase older than this activation's own must not move BasedOn back.
+                                    match! isRetriedRebaseCurrent branchDto currentRebaseId referenceDto readReference with
+                                    | true ->
+                                        let recoveredBranchDto, changed = reconcileRebaseProjection branchDto referenceDto basedOnReferenceDto
+
+                                        if changed then currentRebaseId <- referenceDto.ReferenceId
+
+                                        branchDto <- recoveredBranchDto
+                                    | false -> ()
+
                                     return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
                                 | _ -> return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
                             | Ok event, Some MatchingRetry ->
