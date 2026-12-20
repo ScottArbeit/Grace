@@ -240,9 +240,16 @@ module ManifestContributionAccounting =
         directoryVersionDto.DirectoryVersion.RepositoryId = repositoryId
         && directoryVersionDto.DirectoryVersion.DirectoryVersionId = directoryVersionId
 
-    /// Confirms the current immutable parent still directly names the candidate child.
+    /// Confirms a DirectoryVersion read may gain edges out of it: physical deletion hasn't set its DeletedAt. Deletion
+    /// sets it before removing those edges over several deliveries, and an edge written after deletion checked it would
+    /// outlast the deletion and keep its storage counted.
+    let private acceptsOutgoingEdges repositoryId directoryVersionId (directoryVersionDto: DirectoryVersionDto) =
+        isCurrentDirectoryVersion repositoryId directoryVersionId directoryVersionDto
+        && directoryVersionDto.DeletedAt.IsNone
+
+    /// Confirms the current immutable parent still directly names the candidate child and may gain the link to it.
     let private isCurrentDirectChild repositoryId parentDirectoryVersionId childDirectoryVersionId (parentDto: DirectoryVersionDto) =
-        isCurrentDirectoryVersion repositoryId parentDirectoryVersionId parentDto
+        acceptsOutgoingEdges repositoryId parentDirectoryVersionId parentDto
         && parentDto.DirectoryVersion.Directories.Contains childDirectoryVersionId
 
     /// Brings one Reference-root edge into line with a Reference read taken after the edge last changed, and returns
@@ -369,7 +376,7 @@ module ManifestContributionAccounting =
 
                                         let currentManifest =
                                             if referenceStillRetained
-                                               && isCurrentDirectoryVersion currentReference.RepositoryId directoryVersionId currentDirectoryVersion then
+                                               && acceptsOutgoingEdges currentReference.RepositoryId directoryVersionId currentDirectoryVersion then
                                                 directManifests correlationId currentDirectoryVersion
                                                 |> Array.tryFind (fun manifest ->
                                                     manifest.StoragePoolId = candidate.StoragePoolId
