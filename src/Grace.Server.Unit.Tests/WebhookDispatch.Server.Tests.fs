@@ -1940,6 +1940,99 @@ type WebhookDispatchUnitTests() =
                 Assert.That(transport.Requests, Has.Length.EqualTo(2)))
         }
 
+    /// Verifies that cancellation arriving while a scheduled retry's source recheck runs propagates even when the
+    /// recheck then fails with an ordinary exception: the stored retry keeps its due time, error and attempts, nothing is
+    /// sent, and the retry claim is released so a later pass delivers it.
+    [<Test>]
+    member _.ScheduledRetryCanceledDuringFailingSourceRecheckLeavesRetryUnchanged() =
+        task {
+            let ownerId = Guid.NewGuid()
+            let organizationId = Guid.NewGuid()
+            let repositoryId = Guid.NewGuid()
+            let targetBranchId = Guid.NewGuid()
+            let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
+            WebhookStore.upsertRule rule |> ignore
+
+            let transport =
+                WebhookDispatchTestHelpers.RecordingTransport(
+                    [
+                        OutboundWebhookResult.TransientFailure(Option.Some 503, "service unavailable")
+                    ]
+                )
+
+            let! _ =
+                WebhookDispatchTestHelpers.dispatch
+                    transport
+                    (WebhookDispatchTestHelpers.appliedEvent ownerId organizationId repositoryId targetBranchId (Guid.NewGuid()) (Guid.NewGuid()))
+
+            let scheduledDelivery = (WebhookStore.listDeliveries rule.Scope rule.WebhookRuleId true)[0]
+            let dueAt = scheduledDelivery.NextAttemptAt.Value.Plus(Duration.FromSeconds(1.0))
+
+            use cancellationTokenSource = new CancellationTokenSource()
+
+            // The read is canceled while it runs, then fails with an ordinary exception rather than a cancellation.
+            let canceledThenFails: DeliverySourceRecheck =
+                fun _ _ ->
+                    cancellationTokenSource.Cancel()
+                    Task.FromException<bool>(InvalidOperationException("source read unavailable"))
+
+            // Capture the outcome instead of asserting it first, so the stored state is checked in every case.
+            let! thrown =
+                task {
+                    try
+                        let! _ =
+                            WebhookDispatch.processScheduledRetriesAsync
+                                WebhookDispatchTestHelpers.logger
+                                WebhookDispatchTestHelpers.configuration
+                                WebhookDispatchTestHelpers.hostEnvironment
+                                transport
+                                canceledThenFails
+                                dueAt
+                                10
+                                cancellationTokenSource.Token
+
+                        return Option<exn>.None
+                    with
+                    | ex -> return Option.Some ex
+                }
+
+            let unchanged =
+                WebhookStore.tryGetDelivery scheduledDelivery.WebhookDeliveryId
+                |> Option.get
+
+            Assert.Multiple (fun () ->
+                Assert.That(unchanged.Status, Is.EqualTo(scheduledDelivery.Status))
+                Assert.That(unchanged.AttemptCount, Is.EqualTo(scheduledDelivery.AttemptCount))
+                Assert.That(unchanged.LastAttemptAt, Is.EqualTo(scheduledDelivery.LastAttemptAt))
+                Assert.That(unchanged.LastError, Is.EqualTo(scheduledDelivery.LastError))
+                Assert.That(unchanged.NextAttemptAt, Is.EqualTo(scheduledDelivery.NextAttemptAt))
+                Assert.That(transport.Requests, Has.Length.EqualTo(1), "Only the original attempt was sent.")
+
+                Assert.That(
+                    (match thrown with
+                     | Option.Some (:? OperationCanceledException) -> true
+                     | _ -> false),
+                    Is.True,
+                    "Cancellation propagates to the caller."
+                ))
+
+            // The claim was released: an ordinary pass at the same due time delivers the retry.
+            let! delivered =
+                WebhookDispatch.processScheduledRetriesAsync
+                    WebhookDispatchTestHelpers.logger
+                    WebhookDispatchTestHelpers.configuration
+                    WebhookDispatchTestHelpers.hostEnvironment
+                    transport
+                    WebhookDispatchTestHelpers.sourceVisible
+                    dueAt
+                    10
+                    CancellationToken.None
+
+            Assert.Multiple (fun () ->
+                Assert.That(delivered.DeliveredCount, Is.EqualTo(1))
+                Assert.That(transport.Requests, Has.Length.EqualTo(2)))
+        }
+
     /// Verifies that a full default batch of overdue retries whose source checks are unavailable cannot hold back a later
     /// eligible retry. Each unavailable retry moves past the pass's due time by the existing retry delay, even when that
     /// delay is zero, without an attempt, an outbound request or a dead letter, and each pass checks at most the default

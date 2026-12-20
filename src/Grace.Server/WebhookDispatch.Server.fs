@@ -667,7 +667,8 @@ module WebhookDispatch =
     /// Attempts up to `maxDeliveries` due scheduled retries, oldest first. Each retry rechecks its source first: a
     /// hidden, deleted or unestablished source dead-letters the delivery without an outbound attempt. A recheck that
     /// cannot run defers the retry past `dueAt` by its existing retry delay, without consuming an attempt or sending,
-    /// so unavailable sources cannot hold every pass's batch and later due retries still proceed.
+    /// so unavailable sources cannot hold every pass's batch and later due retries still proceed. Cancellation, including
+    /// a recheck that fails after cancellation arrived, propagates without changing the retry.
     let processScheduledRetriesAsync
         (logger: ILogger)
         (configuration: IConfiguration)
@@ -703,6 +704,9 @@ module WebhookDispatch =
                                         return Ok sourceAllowsDelivery
                                     with
                                     | :? OperationCanceledException as ex when cancellationToken.IsCancellationRequested -> return raise ex
+                                    // A read that fails after cancellation arrived is a cancellation, not an unavailable
+                                    // source, so the pass stops without deferring or otherwise changing the retry.
+                                    | _ when cancellationToken.IsCancellationRequested -> return raise (OperationCanceledException(cancellationToken))
                                     | ex -> return Error ex
                                 }
 
