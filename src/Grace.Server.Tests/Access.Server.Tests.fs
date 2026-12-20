@@ -1750,7 +1750,7 @@ type EndpointAuthorizationTests() =
             use! save = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId parent root.DirectoryVersionId root.Sha256Hash
             save.EnsureSuccessStatusCode() |> ignore
             let! saved = BranchServerTestHelpers.getBranchAsync repositoryId (string parent.BranchId)
-            let! promoted = BranchServerTestHelpers.promoteLatestSaveAsync repositoryId saved
+            let! promoted = BranchServerTestHelpers.assignLatestSaveAsync repositoryId saved
             let! child = BranchServerTestHelpers.createBranchAsync repositoryId promoted $"Child{Guid.NewGuid():N}"
 
             let parameters =
