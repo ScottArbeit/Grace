@@ -576,6 +576,119 @@ module private VisibilityBaseline =
             return save.ReferenceId, root, notifications
         }
 
+    /// What promotedWorkAsync made: the receiving Branch, its source child, the source's Save and root, and the Promotion.
+    type PromotedWork =
+        {
+            Receiving: Branch.BranchDto
+            SourceId: string
+            Save: Parameters.Branch.CreateReferenceParameters
+            Root: DirectoryVersion
+            BaseId: ReferenceId
+            Promotion: Reference.ReferenceDto
+        }
+
+    /// Make `payload` a supported PromotionSet input through ordinary routes and `client`'s own identity. A receiving
+    /// Branch under `parent` gets a base Promotion of the parent's current root through Assign. A source child starts
+    /// from that base, Saves and Commits the file, and Promote names the source and the expected base. The Promotion's
+    /// change is then exactly the new file. `afterSave` runs between the Save and the Commit, while the Save is the
+    /// source's latest Reference.
+    let promotedWorkAsync
+        (client: HttpClient)
+        repositoryId
+        (parent: Branch.BranchDto)
+        name
+        visibility
+        ownership
+        path
+        message
+        (payload: byte array)
+        (afterSave: Branch.BranchDto -> string -> Parameters.Branch.CreateReferenceParameters -> DirectoryVersion -> Task<unit>)
+        =
+        task {
+            let! receivingId = createBranchAsync client repositoryId parent name visibility ownership [ ReferenceType.Promotion ]
+
+            /// Scope one Branch request to the fixture and `branchId`.
+            let scope (parameters: Parameters.Branch.BranchParameters) branchId =
+                parameters.OwnerId <- ownerId
+                parameters.OrganizationId <- organizationId
+                parameters.RepositoryId <- repositoryId
+                parameters.BranchId <- branchId
+                parameters.CorrelationId <- generateCorrelationId ()
+
+            let enable = Parameters.Branch.EnableFeatureParameters(Enabled = true)
+            scope enable receivingId
+            do! postAsync client "/branch/enableAssign" enable
+
+            let baseRoot = parent.LatestReference
+            let baseId = Guid.NewGuid()
+
+            let assign =
+                Parameters.Branch.AssignParameters(
+                    ReferenceId = baseId,
+                    DirectoryVersionId = baseRoot.DirectoryId,
+                    Sha256Hash = baseRoot.Sha256Hash,
+                    Message = $"{message} base"
+                )
+
+            scope assign receivingId
+            do! postAsync client "/branch/assign" assign
+            let! receivingResponse = getBranchResponseAsync client repositoryId receivingId
+            let! receiving = readAsync<Branch.BranchDto> "Get receiving Branch" receivingResponse
+            Assert.That((receiving.LatestPromotion.ReferenceId = baseId), Is.True, $"{name} base Promotion")
+
+            let! sourceId = createBranchAsync client repositoryId receiving $"{name}Source" visibility ownership []
+            let! sourceResponse = getBranchResponseAsync client repositoryId sourceId
+            let! source = readAsync<Branch.BranchDto> "Get source Branch" sourceResponse
+            Assert.That((source.BasedOn.ReferenceId = baseId), Is.True, $"{name} source starts from the base Promotion")
+
+            let! save, root = prepareSaveAsync client repositoryId sourceId path message payload
+            do! postAsync client "/branch/save" save
+            do! afterSave receiving sourceId save root
+
+            let commit =
+                Parameters.Branch.CommitReferenceParameters(
+                    ReferenceId = Guid.NewGuid(),
+                    DirectoryVersionId = root.DirectoryVersionId,
+                    Sha256Hash = root.Sha256Hash,
+                    Message = message
+                )
+
+            scope commit sourceId
+            do! postAsync client "/branch/commit" commit
+            let promotionId = Guid.NewGuid()
+
+            let promote =
+                Parameters.Branch.PromoteParameters(
+                    ReferenceId = promotionId,
+                    DirectoryVersionId = root.DirectoryVersionId,
+                    Sha256Hash = root.Sha256Hash,
+                    Message = message,
+                    SourceBranchId = source.BranchId,
+                    BasedOn = baseId
+                )
+
+            scope promote receivingId
+            do! postAsync client "/branch/promote" promote
+            let! lookup = postBranchReferenceLookupAsync client repositoryId receivingId (string promotionId)
+            let! promotion = readAsync<Reference.ReferenceDto> "Promotion lookup" lookup
+
+            Assert.That(
+                (promotion.ReferenceType = ReferenceType.Promotion
+                 && promotion.DirectoryId = root.DirectoryVersionId),
+                Is.True,
+                $"{name} Promotion root"
+            )
+
+            Assert.That(
+                promotion.Links
+                |> Seq.contains (ReferenceLinkType.BasedOn baseId),
+                Is.True,
+                $"{name} Promotion records its base"
+            )
+
+            return { Receiving = receiving; SourceId = sourceId; Save = save; Root = root; BaseId = baseId; Promotion = promotion }
+        }
+
     /// Keep both byte arrays out of NUnit failure messages.
     let checkBytes (seat: string) (expected: byte array) (bytes: byte array) =
         Assert.That((bytes = expected), Is.True, $"{seat} downloaded bytes must match the original Save.")
@@ -628,7 +741,7 @@ module private VisibilityBaseline =
     let checkContributorSave
         (seat: string)
         userId
-        (main: Branch.BranchDto)
+        (parent: Branch.BranchDto)
         branchId
         referenceId
         (root: DirectoryVersion)
@@ -638,10 +751,10 @@ module private VisibilityBaseline =
         =
         Assert.That(
             (branch.BranchId = branchId
-             && branch.ParentBranchId = main.BranchId
-             && branch.OwnerId = main.OwnerId
-             && branch.OrganizationId = main.OrganizationId
-             && branch.RepositoryId = main.RepositoryId),
+             && branch.ParentBranchId = parent.BranchId
+             && branch.OwnerId = parent.OwnerId
+             && branch.OrganizationId = parent.OrganizationId
+             && branch.RepositoryId = parent.RepositoryId),
             Is.True,
             $"{seat} Branch scope"
         )
@@ -662,9 +775,9 @@ module private VisibilityBaseline =
 
         let expected =
             referenceId,
-            main.OwnerId,
-            main.OrganizationId,
-            main.RepositoryId,
+            parent.OwnerId,
+            parent.OrganizationId,
+            parent.RepositoryId,
             branchId,
             string ReferenceType.Save,
             root.DirectoryVersionId,
@@ -924,7 +1037,7 @@ module private VisibilityBaseline =
         (seat: string, readerId: string, client: HttpClient)
         contributorId
         repositoryId
-        main
+        parent
         branchId
         (save: Parameters.Branch.CreateReferenceParameters)
         (root: DirectoryVersion)
@@ -938,7 +1051,7 @@ module private VisibilityBaseline =
             let! history = readAsync<Reference.ReferenceDto array> "Reference history" historyResponse
             let! lookup = postBranchReferenceLookupAsync client repositoryId branchId (string save.ReferenceId)
             let! reference = readAsync<Reference.ReferenceDto> "Reference lookup" lookup
-            checkContributorSave seat contributorId main (Guid.Parse branchId) save.ReferenceId root branch history reference
+            checkContributorSave seat contributorId parent (Guid.Parse branchId) save.ReferenceId root branch history reference
             let! directory = DirectoryVersionServerTestHelpers.getDirectoryVersionResponseAsync client repositoryId reference.DirectoryId
             let! dto = readAsync<DirectoryVersion.DirectoryVersionDto> "Get directory" directory
             let observed = dto.DirectoryVersion
@@ -950,24 +1063,45 @@ module private VisibilityBaseline =
         }
 
     /// Verify the contributor's saved bytes, both users' reads of the set, then the reviewer's own read of the Save.
-    let contributorWorkAsync userId (client: HttpClient) reviewerId reviewer repositoryId main (publicBytes: byte array) =
+    let contributorWorkWithPayloadAsync userId (client: HttpClient) reviewerId reviewer repositoryId (main: Branch.BranchDto) (publicBytes: byte array) =
         task {
             let caller =
                 client.DefaultRequestHeaders.GetValues("x-grace-user-id")
                 |> Seq.exactlyOne
 
             Assert.That((caller = userId), Is.True, "Contributor must use their own client.")
-            let! branchId = createBranchAsync client repositoryId main "ContributorWork" "Private" "ContributorOwned" []
             let payload = Guid.NewGuid().ToByteArray()
             Assert.That((payload <> publicBytes), Is.True, "The contributor must Save distinct bytes.")
             let path = "work.bin"
-            let! save, root = prepareSaveAsync client repositoryId branchId path "Contributor work" payload
-            use! saved = client.PostAsync("/branch/save", createJsonContent save)
-            Assert.That(saved.StatusCode, Is.EqualTo(HttpStatusCode.OK), "Contributor Save")
-            let read seat readerId reader = readContributorSaveAsync (seat, readerId, reader) userId repositoryId main branchId save root path payload
-            let! branch, reference = read "Contributor" userId client
-            let! setId = openPromotionSetAsync client reviewerId reviewer branch reference
-            let! _ = read "Reviewer" reviewerId reviewer
+            let saved = ref None
+
+            /// Both users read the Save while it is still the source's latest Reference, before the Commit.
+            let readSaveAsync (receiving: Branch.BranchDto) sourceId save root =
+                task {
+                    let read seat readerId reader =
+                        readContributorSaveAsync (seat, readerId, reader) userId repositoryId receiving sourceId save root path payload
+
+                    let! _, reference = read "Contributor" userId client
+                    let! _ = read "Reviewer" reviewerId reviewer
+                    saved.Value <- Some reference
+                }
+
+            // PromotionSets take only Promotions, so the work goes through Save, Commit and Promote on a private
+            // receiving Branch under main.
+            let! work = promotedWorkAsync client repositoryId main "ContributorWork" "Private" "ContributorOwned" path "Contributor work" payload readSaveAsync
+
+            let reference =
+                saved.Value
+                |> Option.defaultWith (fun () -> raise (AssertionException("The Save was not read.")))
+
+            let! setId = openPromotionSetAsync client reviewerId reviewer work.Receiving work.Promotion
+            return setId, reference, payload
+        }
+
+    /// The same contributor work for callers that do not need the saved bytes.
+    let contributorWorkAsync userId client reviewerId reviewer repositoryId main publicBytes =
+        task {
+            let! setId, reference, _ = contributorWorkWithPayloadAsync userId client reviewerId reviewer repositoryId main publicBytes
             return setId, reference
         }
 
@@ -1293,10 +1427,22 @@ module private VisibilityDelivery =
 
                         let! response = getBranchResponseAsync contributor repositoryId branchId
                         let! sibling = VisibilityBaseline.readAsync<Branch.BranchDto> "Public sibling" response
-                        let! sourceId = VisibilityBaseline.createBranchAsync contributor repositoryId sibling "PublicInput" "Public" "RepositoryOwned" []
                         let payload = Guid.NewGuid().ToByteArray()
-                        let! save, root = VisibilityBaseline.prepareSaveAsync contributor repositoryId sourceId "control.bin" "Public input" payload
-                        do! VisibilityBaseline.postAsync contributor "/branch/save" save
+
+                        // PromotionSets take only Promotions, so the public input is promoted from a source child.
+                        let! work =
+                            VisibilityBaseline.promotedWorkAsync
+                                contributor
+                                repositoryId
+                                sibling
+                                "PublicInput"
+                                "Public"
+                                "RepositoryOwned"
+                                "control.bin"
+                                "Public input"
+                                payload
+                                (fun _ _ _ _ -> Task.FromResult(()))
+
                         let publicId = string (Guid.NewGuid())
 
                         let create =
@@ -1324,7 +1470,11 @@ module private VisibilityDelivery =
 
                         update.PromotionPointers <-
                             [
-                                { BranchId = Guid.Parse sourceId; ReferenceId = save.ReferenceId; DirectoryVersionId = root.DirectoryVersionId }
+                                {
+                                    BranchId = work.Receiving.BranchId
+                                    ReferenceId = work.Promotion.ReferenceId
+                                    DirectoryVersionId = work.Root.DirectoryVersionId
+                                }
                             ]
 
                         do! VisibilityBaseline.postAsync reviewer "/promotion-set/update-input-promotions" update
@@ -1528,9 +1678,9 @@ module private VisibilityApplyCheckpoint =
                 Assert.That((view.PublicControl.LatestReferenceId = controlReferenceId), Is.True, $"{view.Seat} sees the public control Save.")
                 Assert.That((view.Main = before[0].Main), Is.True, $"{view.Seat} main before private work")
 
-            let! setId, save =
+            let! setId, save, privateBytes =
                 VisibilityBaseline.protectAsync "Contributor work" (fun () ->
-                    VisibilityBaseline.contributorWorkAsync contributorId contributor reviewerId reviewer repositoryId main publicBytes)
+                    VisibilityBaseline.contributorWorkWithPayloadAsync contributorId contributor reviewerId reviewer repositoryId main publicBytes)
 
             let! appliedSetId, terminalId =
                 VisibilityBaseline.protectAsync "Private Apply" (fun () -> VisibilityDelivery.applyAsync reviewer repositoryId setId)
@@ -1583,6 +1733,22 @@ module private VisibilityApplyCheckpoint =
                 |> Array.map (supportedReadsAsync repositoryId save setId)
                 |> Task.WhenAll
 
+            // The private Apply carries the contributor's file into main. Before Reveal, the RepositoryAdmin reviewer
+            // reads the terminal Reference and downloads the file byte-for-byte.
+            let! terminalLookup = postBranchReferenceLookupAsync reviewer repositoryId (string main.BranchId) (string terminalId)
+            let! terminal = VisibilityBaseline.readAsync<Reference.ReferenceDto> "Reviewer terminal Reference" terminalLookup
+            Assert.That((terminal.ReferenceId = terminalId), Is.True, "Reviewer terminal Reference identity")
+            VisibilityBaseline.checkReferenceScope main "reviewer" terminal
+            let! terminalDirectory = DirectoryVersionServerTestHelpers.getDirectoryVersionResponseAsync reviewer repositoryId terminal.DirectoryId
+            let! terminalDto = VisibilityBaseline.readAsync<DirectoryVersion.DirectoryVersionDto> "Reviewer terminal directory" terminalDirectory
+            let terminalRoot = terminalDto.DirectoryVersion
+            VisibilityBaseline.checkDirectory main "reviewer" terminal terminalRoot
+            TestContext.Progress.WriteLine($"terminal reviewer directory: files={terminalRoot.Files.Count} directories={terminalRoot.Directories.Count}")
+            Assert.That(terminalRoot.Files.Count, Is.EqualTo(1), "Terminal directory file count")
+
+            let! _, terminalContent =
+                VisibilityBaseline.verifyContentAsync ("reviewer", reviewerId, reviewer) repositoryId terminalId terminalRoot "work.bin" privateBytes
+
             VisibilityBaseline.attach
                 repositoryId
                 {|
@@ -1598,6 +1764,7 @@ module private VisibilityApplyCheckpoint =
                     BeforePrivateWork = before
                     AfterPrivateApply = after
                     SupportedReadsAfterPrivateApply = supported
+                    TerminalContentBeforeReveal = terminalContent
                 |}
         }
 

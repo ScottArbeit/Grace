@@ -244,14 +244,17 @@ module private PromotionSetIntegrationHelpers =
 /// Builds run-owned Branches and synthetic content for the PromotionSet input and base tests. Every Branch is new, so
 /// the fixture's shared `main` never changes.
 module private PromotionBaseHelpers =
-    /// Reads one file's bytes through `/storage/getDownloadUri`. The fixture stores files gzipped, as the CLI does.
-    let downloadFileAsync (repositoryId: string) (file: FileVersion) =
+    /// Reads one file's bytes in `referenceId` through `/storage/getDownloadUri`. The fixture stores files gzipped, as the CLI does.
+    let downloadFileAsync (repositoryId: string) (referenceId: ReferenceId) (file: FileVersion) =
         task {
             let parameters = Parameters.Storage.GetDownloadUriParameters()
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
-            parameters.FileVersion <- file
+            parameters.ReferenceId <- referenceId
+            parameters.RelativePath <- file.RelativePath
+            parameters.Sha256Hash <- file.Sha256Hash
+            parameters.Blake3Hash <- file.Blake3Hash
             parameters.CorrelationId <- generateCorrelationId ()
             use! response = Client.PostAsync("/storage/getDownloadUri", createJsonContent parameters)
             let! downloadUri = response.Content.ReadAsStringAsync()
@@ -354,12 +357,19 @@ module private PromotionBaseHelpers =
         }
 
     /// Asserts a refused input: 400 with `expectedMessage`, the set not applied, and Apply refused with the same message.
-    let assertRefusedAsync (repositoryId: string) (promotionSetId: string) (status: HttpStatusCode) (body: string) (expectedMessage: string) =
+    let assertRefusedAsync
+        (repositoryId: string)
+        (targetBranch: Branch.BranchDto)
+        (promotionSetId: string)
+        (status: HttpStatusCode)
+        (body: string)
+        (expectedMessage: string)
+        =
         task {
             Assert.That(status, Is.EqualTo(HttpStatusCode.BadRequest), body)
             Assert.That((deserialize<GraceError> body).Error, Is.EqualTo(expectedMessage), body)
 
-            let! promotionSet = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId
+            let! promotionSet = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId $"{targetBranch.BranchId}"
             Assert.That(promotionSet.Status, Is.Not.EqualTo(PromotionSetStatus.Succeeded))
 
             let! _ = PromotionSetIntegrationHelpers.applyBadRequestAsync repositoryId promotionSetId expectedMessage
@@ -481,7 +491,14 @@ type PromotionSetRouteIntegrationTests() =
                         { BranchId = receiving.BranchId; ReferenceId = saveId; DirectoryVersionId = root.DirectoryVersionId }
                     ]
 
-            do! PromotionBaseHelpers.assertRefusedAsync repositoryId saveSetId saveStatus saveBody Grace.Actors.PromotionSet.InputPromotionNotFoundMessage
+            do!
+                PromotionBaseHelpers.assertRefusedAsync
+                    repositoryId
+                    target
+                    saveSetId
+                    saveStatus
+                    saveBody
+                    Grace.Actors.PromotionSet.InputPromotionNotFoundMessage
 
             // An Assign Promotion records no base, so its change can't be computed.
             let! assignedId = PromotionBaseHelpers.createReferenceAsync repositoryId "/branch/assign" receiving root
@@ -497,6 +514,7 @@ type PromotionSetRouteIntegrationTests() =
             do!
                 PromotionBaseHelpers.assertRefusedAsync
                     repositoryId
+                    target
                     baselessSetId
                     baselessStatus
                     baselessBody
@@ -523,6 +541,7 @@ type PromotionSetRouteIntegrationTests() =
             do!
                 PromotionBaseHelpers.assertRefusedAsync
                     repositoryId
+                    target
                     mismatchedSetId
                     mismatchedStatus
                     mismatchedBody
@@ -531,6 +550,7 @@ type PromotionSetRouteIntegrationTests() =
             do!
                 PromotionBaseHelpers.assertRefusedAsync
                     repositoryId
+                    target
                     unknownSetId
                     unknownStatus
                     unknownBody
@@ -621,7 +641,7 @@ type PromotionSetRouteIntegrationTests() =
                     ]
 
             Assert.That(status, Is.EqualTo(HttpStatusCode.OK), body)
-            let! computed = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId
+            let! computed = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId $"{target.BranchId}"
             Assert.That(computed.Steps[0].OriginalBasePromotionReferenceId, Is.EqualTo(promotion.BaseReferenceId))
             Assert.That(computed.Steps[0].OriginalBaseDirectoryVersionId, Is.EqualTo(promotion.BaseRoot.DirectoryVersionId))
 
@@ -651,7 +671,7 @@ type PromotionSetRouteIntegrationTests() =
             // Apply recomputes the first set against the target's newer Promotion.
             do! PromotionBaseHelpers.applyOkAsync repositoryId promotionSetId
 
-            let! applied = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId
+            let! applied = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId $"{target.BranchId}"
             let! targetAfter = BranchServerTestHelpers.getBranchAsync repositoryId $"{target.BranchId}"
             let terminal = targetAfter.LatestPromotion
             let! terminalRoot = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repositoryId terminal.DirectoryId
@@ -689,7 +709,7 @@ type PromotionSetRouteIntegrationTests() =
                     Assert.That(filesByPath["target-later.txt"].Sha256Hash, Is.EqualTo(targetLaterFile.Sha256Hash)))
             )
 
-            let! appliedBytes = PromotionBaseHelpers.downloadFileAsync repositoryId filesByPath["expected-1249.txt"]
+            let! appliedBytes = PromotionBaseHelpers.downloadFileAsync repositoryId terminal.ReferenceId filesByPath["expected-1249.txt"]
             Assert.That(Text.Encoding.UTF8.GetString(appliedBytes), Is.EqualTo(expectedContent))
         }
 
