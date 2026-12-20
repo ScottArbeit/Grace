@@ -638,6 +638,7 @@ module internal WorkingDirectoryUpdate =
             | BeforeMutation
             | AfterObjectPublication
             | DuringApplication
+            | BeforeTargetVerification
             | BeforeCommit
             | AfterCommit
             | MarkerCleanup
@@ -1170,7 +1171,10 @@ module internal WorkingDirectoryUpdate =
 
                                 do! applyPlan root preparedContent freshStatus failureInjection beginMutation plan
 
+                                failureInjection.ThrowAt BeforeTargetVerification
+
                                 match! verifyTarget root manifest with
+                                | Some verifyError when not mutationStarted -> return! rejectAndClean scope attemptToken verifyError
                                 | Some verifyError -> return UpdateIncomplete(failure verifyError)
                                 | None ->
                                     if not mutationStarted then persistFilteredConnect operation

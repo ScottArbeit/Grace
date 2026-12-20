@@ -791,6 +791,14 @@ module Connect =
             GraceError.Create (WorkingDirectoryUpdateContracts.Failure.reason failure) correlationId
             |> renderConfiguredUpdateFailure parseResult configuration "FinalizationIncomplete"
 
+    /// A rejected filtered update has not saved the selected configuration.
+    let internal renderFilteredWorkingDirectoryOutcome parseResult configuration correlationId outcome =
+        match outcome with
+        | WorkingDirectoryUpdateContracts.Outcome.Rejected failure ->
+            GraceError.Create (WorkingDirectoryUpdateContracts.Failure.reason failure) correlationId
+            |> renderUpdateFailure parseResult configuration "Rejected"
+        | _ -> renderWorkingDirectoryOutcome parseResult configuration correlationId outcome
+
     /// Identifies the one selected ZIP stream source before shared staging and WDU execution.
     type internal SelectedZipSource =
         | DirectZip of UriWithSharedAccessSignature
@@ -1046,12 +1054,7 @@ module Connect =
                                             ct
                                             WorkingDirectoryUpdate.Connect.none
 
-                                    match outcome with
-                                    | WorkingDirectoryUpdateContracts.Outcome.Rejected failure ->
-                                        return
-                                            GraceError.Create (WorkingDirectoryUpdateContracts.Failure.reason failure) correlationId
-                                            |> renderUpdateFailure parseResult configurationOutput "Rejected"
-                                    | _ -> return renderWorkingDirectoryOutcome parseResult configurationOutput correlationId outcome
+                                    return renderFilteredWorkingDirectoryOutcome parseResult configurationOutput correlationId outcome
                         finally
                             WorkingDirectoryUpdateContracts.PreparedContent.dispose content
         }

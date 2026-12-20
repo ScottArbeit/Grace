@@ -1116,6 +1116,81 @@ module ConnectTests =
             RetrievedDefaultBranch = false
         }
 
+    /// Change the file between the final plan check and target verification, with and without a prior Connect write.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``filtered Connect final verification reports only durable configuration and preserves local edits`` (writesFile: bool) =
+        withConfiguredTempDir (fun configuration ->
+            task {
+                let path = "selected.txt"
+                let fullPath = Path.Combine(configuration.RootDirectory, path)
+                let selected = Encoding.UTF8.GetBytes "selected"
+                let original = if writesFile then Encoding.UTF8.GetBytes "previous" else selected
+                let edited = Encoding.UTF8.GetBytes "local edit"
+                File.WriteAllBytes(fullPath, original)
+                let previous, _, _ = oneFileStatus configuration path original
+                let! _ = LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile previous
+                let! status, _, target, prepared = createConnectInput configuration path selected
+
+                let scope =
+                    WorkingDirectoryUpdateCoordination.Scope.create configuration.RepositoryId configuration.RootDirectory
+                    |> required
+
+                let marker = WorkingDirectoryUpdateCoordination.Scope.markerPath scope
+                let configPath = getGraceConfigPath configuration.RootDirectory
+                let saved = File.ReadAllBytes configPath
+                let referenceId = Guid.NewGuid()
+                configuration.FilteredReferenceId <- referenceId
+
+                let injection =
+                    { WorkingDirectoryUpdate.Connect.none with
+                        ThrowAt =
+                            fun point ->
+                                if point = WorkingDirectoryUpdate.LocalApplication.BeforeTargetVerification then
+                                    File.WriteAllBytes(fullPath, edited)
+                    }
+
+                let! outcome =
+                    WorkingDirectoryUpdate.Connect.run target previous status prepared "branch-event-v1:1201" false "verify" CancellationToken.None injection
+
+                use writer = new StringWriter()
+                let originalOut = Console.Out
+
+                try
+                    Console.SetOut writer
+                    setAnsiConsoleOutput writer
+                    let parsed = GraceCommand.fullRootCommand.Value.Parse([| "--output"; "Json"; "connect" |])
+                    let output = outputConfiguration configuration.RepositoryId configuration.BranchId
+
+                    Connect.renderFilteredWorkingDirectoryOutcome parsed output "verify" outcome
+                    |> should equal -1
+                finally
+                    Console.SetOut originalOut
+                    setAnsiConsoleOutput originalOut
+
+                let error = deserialize<GraceError> (writer.ToString())
+                let! persisted = LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
+                let! boundary = LocalStateDb.readRemoteReferenceBoundary configuration.GraceStatusFile configuration.RepositoryId configuration.BranchId
+                resetConfiguration ()
+                Assert.That(error.Error, Does.Contain "failed final BLAKE3 verification")
+                Assert.That(File.ReadAllBytes fullPath, Is.EqualTo edited)
+                Assert.That(persisted.RootDirectoryId, Is.EqualTo previous.RootDirectoryId)
+                boundary |> should equal None
+
+                Assert.Multiple (fun () ->
+                    Assert.That(File.Exists marker, Is.EqualTo writesFile)
+
+                    if writesFile then
+                        Assert.That(string error.Properties[Connect.updateOutcomeProperty], Is.EqualTo "UpdateIncomplete")
+                        Assert.That(string error.Properties[Connect.configurationOutcomeProperty], Is.EqualTo "Configured")
+                        Assert.That((Current()).FilteredReferenceId, Is.EqualTo referenceId)
+                    else
+                        Assert.That(string error.Properties[Connect.updateOutcomeProperty], Is.EqualTo "Rejected")
+                        Assert.That(error.Properties.ContainsKey Connect.configurationOutcomeProperty, Is.False)
+                        Assert.That(File.ReadAllBytes configPath, Is.EqualTo saved)
+                        Assert.That((Current()).FilteredReferenceId, Is.EqualTo Guid.Empty))
+            })
+
     /// Reads one named Connect fact from the common JSON envelope properties.
     let private jsonPropertyValue (root: JsonElement) (name: string) =
         let properties = root.GetProperty("Properties")
