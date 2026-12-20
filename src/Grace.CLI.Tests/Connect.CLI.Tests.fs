@@ -853,8 +853,9 @@ module ConnectTests =
     let private getGraceConfigPath root = Path.Combine(root, ".grace", "graceconfig.json")
 
     /// Exercise the CLI, real SDK error decoding, staging and retry with only run-owned loopback responses.
-    [<Test>]
-    let ``filtered Connect preserves a permission outage and retries in the same directory`` () =
+    [<TestCase(false, TestName = "filtered Connect preserves a permission outage and retries in the same directory")>]
+    [<TestCase(true, TestName = "filtered Connect preserves an untracked conflict and retries in the same directory")>]
+    let ``filtered Connect retries in the same directory`` (conflict: bool) =
         withTempDir (fun root ->
             let repo =
                 { Grace.Types.Repository.RepositoryDto.Default with
@@ -923,7 +924,7 @@ module ConnectTests =
                                 | "/storage/getdownloaduri" ->
                                     downloads <- downloads + 1
 
-                                    if downloads = 2 then
+                                    if not conflict && downloads = 2 then
                                         response.StatusCode <- 503
                                         Encoding.UTF8.GetBytes(serialize (GraceError.Create message "permission-check"))
                                     else
@@ -974,20 +975,35 @@ module ConnectTests =
                                              "--reference-id"
                                              string view.ReferenceId |]
 
+                let conflictPath = Path.Combine(root, "two.bin")
+                let localBytes = Encoding.UTF8.GetBytes "untracked local work"
+
+                if conflict then File.WriteAllBytes(conflictPath, localBytes)
+
                 let failed, error = connect ()
                 Assert.That(failed, Is.Not.Zero)
                 Assert.That(downloads, Is.EqualTo 2, error)
-                Assert.That(Directory.GetFiles(root), Is.Empty)
                 let failure = deserialize<GraceError> error
 
-                Assert.Multiple (fun () ->
-                    Assert.That(failure.Error, Is.EqualTo message)
-                    Assert.That(failure.CorrelationId, Is.EqualTo "permission-check")
-                    Assert.That(string failure.Properties["StatusCode"], Is.EqualTo "ServiceUnavailable")
-                    Assert.That((Current()).FilteredReferenceId, Is.EqualTo Guid.Empty))
+                if conflict then
+                    Assert.That(failure.Error, Does.Contain "two.bin", error)
+                    Assert.That(failure.Error, Does.Contain "Untracked", error)
+                    Assert.That(string failure.Properties[Connect.updateOutcomeProperty], Is.EqualTo "Rejected")
+                    Assert.That(Directory.GetFiles(root), Is.EqualTo [| conflictPath |])
+                    Assert.That(File.ReadAllBytes(conflictPath), Is.EqualTo localBytes)
+                    File.Delete conflictPath
+                else
+                    Assert.That(Directory.GetFiles(root), Is.Empty)
+
+                    Assert.Multiple (fun () ->
+                        Assert.That(failure.Error, Is.EqualTo message)
+                        Assert.That(failure.CorrelationId, Is.EqualTo "permission-check")
+                        Assert.That(string failure.Properties["StatusCode"], Is.EqualTo "ServiceUnavailable")
+                        Assert.That((Current()).FilteredReferenceId, Is.EqualTo Guid.Empty))
 
                 let retried, output = connect ()
                 Assert.That(retried, Is.Zero, output)
+                Assert.That(failure.Properties.ContainsKey Connect.configurationOutcomeProperty, Is.False)
 
                 for file in view.Files do
                     Assert.That(File.ReadAllBytes(Path.Combine(root, file.RelativePath)), Is.EqualTo bytes)

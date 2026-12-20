@@ -670,13 +670,8 @@ module Connect =
     /// Names the Connect error property that reports the optional working-directory update outcome.
     let internal updateOutcomeProperty = "Connect.UpdateOutcome"
 
-    /// Renders a failed optional update while preserving the successful configuration result in human and JSON output.
-    let internal renderConfiguredUpdateFailure (parseResult: ParseResult) (configuration: LocalOutputDto.ConnectDto) updateOutcome (error: GraceError) =
-        writeHumanLine parseResult $"[{Colors.Important}]Grace repository configuration remains saved.[/]"
-
-        error.enhance (configurationOutcomeProperty, "Configured")
-        |> ignore
-
+    /// Report the selected target and failure even when planning rejected the update before configuration was saved.
+    let private renderUpdateFailure (parseResult: ParseResult) (configuration: LocalOutputDto.ConnectDto) updateOutcome (error: GraceError) =
         error.enhance ("Connect.RepositoryId", configuration.RepositoryId)
         |> ignore
 
@@ -687,6 +682,15 @@ module Connect =
         |> ignore
 
         Error error |> renderOutput parseResult
+
+    /// Renders a failed optional update while preserving the successful configuration result in human and JSON output.
+    let internal renderConfiguredUpdateFailure (parseResult: ParseResult) configuration updateOutcome (error: GraceError) =
+        writeHumanLine parseResult $"[{Colors.Important}]Grace repository configuration remains saved.[/]"
+
+        error.enhance (configurationOutcomeProperty, "Configured")
+        |> ignore
+
+        renderUpdateFailure parseResult configuration updateOutcome error
 
     /// Renders a successful optional update with configuration and update outcomes as separate envelope facts.
     let internal renderConfiguredUpdateSuccess (parseResult: ParseResult) (configuration: LocalOutputDto.ConnectDto) updateOutcome correlationId =
@@ -1029,10 +1033,7 @@ module Connect =
                                     with
                                 | Error error -> return reject error
                                 | Ok target ->
-                                    // Persist the read-only boundary only after staging and reauthorization, before any file can be installed.
-                                    updateConfigurationForCommand (Current())
-                                    reloadConfiguration ()
-
+                                    // WDU saves the filtered configuration only once it can apply the plan.
                                     let! outcome =
                                         WorkingDirectoryUpdate.Connect.run
                                             target
@@ -1045,7 +1046,12 @@ module Connect =
                                             ct
                                             WorkingDirectoryUpdate.Connect.none
 
-                                    return renderWorkingDirectoryOutcome parseResult configurationOutput correlationId outcome
+                                    match outcome with
+                                    | WorkingDirectoryUpdateContracts.Outcome.Rejected failure ->
+                                        return
+                                            GraceError.Create (WorkingDirectoryUpdateContracts.Failure.reason failure) correlationId
+                                            |> renderUpdateFailure parseResult configurationOutput "Rejected"
+                                    | _ -> return renderWorkingDirectoryOutcome parseResult configurationOutput correlationId outcome
                         finally
                             WorkingDirectoryUpdateContracts.PreparedContent.dispose content
         }

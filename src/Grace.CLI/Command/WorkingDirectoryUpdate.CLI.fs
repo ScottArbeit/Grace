@@ -1073,6 +1073,14 @@ module internal WorkingDirectoryUpdate =
                 return Rejected(failure reason)
             }
 
+        /// Save the filtered read-only marker before the first working-tree write, or before committing an already matching tree.
+        let private persistFilteredConnect operation =
+            if WorkingDirectoryUpdateContracts.Operation.callerKind operation = WorkingDirectoryUpdateContracts.CallerKind.Connect then
+                let configuration = Current()
+
+                if configuration.FilteredReferenceId <> Guid.Empty then
+                    updateConfiguration configuration
+
         /// Performs final admission and application from only facts reread after object publication.
         let run
             request
@@ -1154,11 +1162,19 @@ module internal WorkingDirectoryUpdate =
                             | Topology.Planned plan ->
                                 failureInjection.ThrowAt BeforeMutation
                                 cancellationToken.ThrowIfCancellationRequested()
-                                do! applyPlan root preparedContent freshStatus failureInjection (fun () -> mutationStarted <- true) plan
+
+                                let beginMutation () =
+                                    if not mutationStarted then
+                                        persistFilteredConnect operation
+                                        mutationStarted <- true
+
+                                do! applyPlan root preparedContent freshStatus failureInjection beginMutation plan
 
                                 match! verifyTarget root manifest with
                                 | Some verifyError -> return UpdateIncomplete(failure verifyError)
                                 | None ->
+                                    if not mutationStarted then persistFilteredConnect operation
+
                                     let changed =
                                         exactAdoption
                                         || not (Topology.Plan.actions plan |> List.isEmpty)
