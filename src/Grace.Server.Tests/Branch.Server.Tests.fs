@@ -2347,6 +2347,192 @@ type BranchServer() =
                 Assert.That(childReturnValue.ReturnValue.ParentBranchId, Is.EqualTo(Guid.Parse(parentBranchId)), name)
         }
 
+    /// Verifies Issue #1251 for a named new parent: a Repository contributor outside a private Branch's audience who moves
+    /// their own Branch under it, or deletes their own Branch reassigning its child to it, gets the answer a missing new
+    /// parent gets, by NewParentBranchId and by NewParentBranchName, and nothing moves or is deleted, while the creator, a
+    /// Branch admin and a Repository admin move and reassign to that Branch.
+    [<Test>]
+    member _.HiddenNewParentAnswersAsMissingParentForMoveAndDelete() =
+        task {
+            let creatorUserId = $"{Guid.NewGuid()}"
+            let writerUserId = $"{Guid.NewGuid()}"
+            let branchAdminUserId = $"{Guid.NewGuid()}"
+            let repositoryAdminUserId = $"{Guid.NewGuid()}"
+            let! repositoryId = BranchServerTestHelpers.createRepositoryAsync "HiddenNewParent"
+
+            do! BranchServerTestHelpers.setRepositoryVisibilityAsync repositoryId "Public"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId creatorUserId "RepositoryContributor"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId writerUserId "RepositoryContributor"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId branchAdminUserId "RepositoryContributor"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId repositoryAdminUserId "RepositoryAdmin"
+
+            use creatorClient = BranchServerTestHelpers.createClientWithUserId creatorUserId
+            use writerClient = BranchServerTestHelpers.createClientWithUserId writerUserId
+            use branchAdminClient = BranchServerTestHelpers.createClientWithUserId branchAdminUserId
+            use repositoryAdminClient = BranchServerTestHelpers.createClientWithUserId repositoryAdminUserId
+
+            let! branches = BranchServerTestHelpers.getRepositoryBranchesWithClientAsync writerClient repositoryId
+            let rootBranch = branches |> Array.exactlyOne
+
+            /// Enables promotions on a Branch, so it can be a parent at create and on a move.
+            let enablePromotionAsync (client: HttpClient) (branchId: string) =
+                task {
+                    let parameters = Parameters.Branch.EnableFeatureParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- organizationId
+                    parameters.RepositoryId <- repositoryId
+                    parameters.BranchId <- branchId
+                    parameters.Enabled <- true
+                    parameters.CorrelationId <- generateCorrelationId ()
+                    let! response = client.PostAsync("/branch/enablePromotion", createJsonContent parameters)
+                    do! BranchServerTestHelpers.assertOk response
+                }
+
+            /// Reads a Branch, deleted or not, as the Repository admin.
+            let getBranchAsync (branchId: string) =
+                task {
+                    let parameters = BranchServerTestHelpers.getBranchParameters repositoryId branchId
+                    parameters.IncludeDeleted <- true
+                    let! response = repositoryAdminClient.PostAsync("/branch/get", createJsonContent parameters)
+                    do! BranchServerTestHelpers.assertOk response
+                    let! returnValue = deserializeContent<GraceReturnValue<Branch.BranchDto>> response
+                    return returnValue.ReturnValue
+                }
+
+            let targetName = $"HiddenTarget{Guid.NewGuid():N}"
+
+            let! targetBranchId =
+                BranchServerTestHelpers.createBranchWithVisibilityAsync creatorClient repositoryId rootBranch targetName "Private" "ContributorOwned"
+
+            do! BranchServerTestHelpers.grantBranchRoleAsync repositoryId targetBranchId branchAdminUserId "BranchAdmin"
+            // A move needs a new parent that allows promotions; enabling it leaves visibility as the only check a hidden
+            // new parent fails.
+            do! enablePromotionAsync creatorClient targetBranchId
+
+            /// Creates, as the client, a Branch to move and a Branch with one child to delete; returns their BranchIds.
+            let createOwnBranchesAsync (client: HttpClient) =
+                task {
+                    let! moverId =
+                        BranchServerTestHelpers.createBranchWithVisibilityAsync
+                            client
+                            repositoryId
+                            rootBranch
+                            $"Mover{Guid.NewGuid():N}"
+                            "Private"
+                            "ContributorOwned"
+
+                    let! doomedId =
+                        BranchServerTestHelpers.createBranchWithVisibilityAsync
+                            client
+                            repositoryId
+                            rootBranch
+                            $"Doomed{Guid.NewGuid():N}"
+                            "Private"
+                            "ContributorOwned"
+
+                    do! enablePromotionAsync client doomedId
+                    let! doomed = getBranchAsync doomedId
+
+                    let! childId =
+                        BranchServerTestHelpers.createBranchWithVisibilityAsync
+                            client
+                            repositoryId
+                            doomed
+                            $"DoomedChild{Guid.NewGuid():N}"
+                            "Private"
+                            "ContributorOwned"
+
+                    return moverId, doomedId, childId
+                }
+
+            /// Posts a move of the Branch under a new parent named by ID, by name, or both.
+            let postMoveAsync (client: HttpClient) (branchId: string) newParentBranchId newParentBranchName =
+                let parameters = Parameters.Branch.UpdateParentBranchParameters()
+                parameters.OwnerId <- ownerId
+                parameters.OrganizationId <- organizationId
+                parameters.RepositoryId <- repositoryId
+                parameters.BranchId <- branchId
+                parameters.NewParentBranchId <- newParentBranchId
+                parameters.NewParentBranchName <- newParentBranchName
+                parameters.CorrelationId <- generateCorrelationId ()
+                client.PostAsync("/branch/updateParentBranch", createJsonContent parameters)
+
+            /// Posts a delete of the Branch that reassigns its children to a new parent named by ID, by name, or both.
+            let postDeleteAsync (client: HttpClient) (branchId: string) newParentBranchId newParentBranchName =
+                let parameters = Parameters.Branch.DeleteBranchParameters()
+                parameters.OwnerId <- ownerId
+                parameters.OrganizationId <- organizationId
+                parameters.RepositoryId <- repositoryId
+                parameters.BranchId <- branchId
+                parameters.DeleteReason <- "Hidden new parent test"
+                parameters.ReassignChildBranches <- true
+                parameters.NewParentBranchId <- newParentBranchId
+                parameters.NewParentBranchName <- newParentBranchName
+                parameters.CorrelationId <- generateCorrelationId ()
+                client.PostAsync("/branch/delete", createJsonContent parameters)
+
+            let! writerMoverId, writerDoomedId, writerChildId = createOwnBranchesAsync writerClient
+
+            let cases =
+                [
+                    "by NewParentBranchId", (targetBranchId, String.Empty), ($"{Guid.NewGuid()}", String.Empty)
+                    "by NewParentBranchName", (String.Empty, targetName), (String.Empty, $"MissingParent{Guid.NewGuid():N}")
+                ]
+
+            let routes =
+                [
+                    "/branch/updateParentBranch", postMoveAsync writerClient writerMoverId
+                    "/branch/delete", postDeleteAsync writerClient writerDoomedId
+                ]
+
+            for route, post in routes do
+                for name, (hiddenId, hiddenName), (missingId, missingName) in cases do
+                    let! hidden = post hiddenId hiddenName
+                    let! missing = post missingId missingName
+                    let! hiddenBody = hidden.Content.ReadAsStringAsync()
+                    let! missingBody = missing.Content.ReadAsStringAsync()
+
+                    Assert.That(missing.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), $"{route} {name}: {missingBody}")
+                    Assert.That(hidden.StatusCode, Is.EqualTo(missing.StatusCode), $"{route} {name}: {hiddenBody}")
+
+                    let hiddenError = deserialize<GraceError> hiddenBody
+                    let missingError = deserialize<GraceError> missingBody
+
+                    Assert.That(missingError.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.ParentBranchDoesNotExist), $"{route} {name}")
+                    Assert.That(hiddenError.Error, Is.EqualTo(missingError.Error), $"{route} {name}")
+                    Assert.That(hiddenError.Properties.Keys, Is.EquivalentTo(missingError.Properties.Keys), $"{route} {name}")
+
+            let! writerMover = getBranchAsync writerMoverId
+            let! writerDoomed = getBranchAsync writerDoomedId
+            let! writerChild = getBranchAsync writerChildId
+            Assert.That(writerMover.ParentBranchId, Is.EqualTo(rootBranch.BranchId), "The writer's Branch did not move.")
+            Assert.That(writerDoomed.DeletedAt, Is.EqualTo(None), "The writer's Branch stays live.")
+            Assert.That(writerChild.ParentBranchId, Is.EqualTo(Guid.Parse(writerDoomedId)), "The writer's child did not move.")
+
+            for name, client, (newParentBranchId, newParentBranchName) in
+                [
+                    "creator", creatorClient, (targetBranchId, String.Empty)
+                    "branch admin", branchAdminClient, (String.Empty, targetName)
+                    "repository admin", repositoryAdminClient, (targetBranchId, targetName)
+                ] do
+                let! moverId, doomedId, childId = createOwnBranchesAsync client
+
+                let! moved = postMoveAsync client moverId newParentBranchId newParentBranchName
+                let! movedBody = moved.Content.ReadAsStringAsync()
+                Assert.That(moved.StatusCode, Is.EqualTo(HttpStatusCode.OK), $"{name}: {movedBody}")
+
+                let! deleted = postDeleteAsync client doomedId newParentBranchId newParentBranchName
+                let! deletedBody = deleted.Content.ReadAsStringAsync()
+                Assert.That(deleted.StatusCode, Is.EqualTo(HttpStatusCode.OK), $"{name}: {deletedBody}")
+
+                let! mover = getBranchAsync moverId
+                let! doomed = getBranchAsync doomedId
+                let! child = getBranchAsync childId
+                Assert.That(mover.ParentBranchId, Is.EqualTo(Guid.Parse(targetBranchId)), name)
+                Assert.That(doomed.DeletedAt.IsSome, Is.True, name)
+                Assert.That(child.ParentBranchId, Is.EqualTo(Guid.Parse(targetBranchId)), name)
+        }
+
     /// Verifies hash-based content reads require an observable reference owner and do not treat known hashes as capabilities.
     [<Test>]
     member _.HashOwnedPrivateBranchContentIsHiddenFromRepositoryReaderAndVisibleToBranchAdmin() =

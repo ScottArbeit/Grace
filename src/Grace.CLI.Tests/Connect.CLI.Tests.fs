@@ -852,6 +852,217 @@ module ConnectTests =
     /// Gets grace config path needed by the test scenario.
     let private getGraceConfigPath root = Path.Combine(root, ".grace", "graceconfig.json")
 
+    /// Exercise the CLI, real SDK error decoding, staging and retry with only run-owned loopback responses.
+    [<TestCase(false, TestName = "filtered Connect preserves a permission outage and retries in the same directory")>]
+    [<TestCase(true, TestName = "filtered Connect preserves an untracked conflict and retries in the same directory")>]
+    let ``filtered Connect retries in the same directory`` (conflict: bool) =
+        withTempDir (fun root ->
+            let repo =
+                { Grace.Types.Repository.RepositoryDto.Default with
+                    OwnerId = Guid.NewGuid()
+                    OrganizationId = Guid.NewGuid()
+                    RepositoryId = Guid.NewGuid()
+                    RepositoryName = "reader"
+                    DefaultBranchName = "main"
+                    ObjectStorageProvider = ObjectStorageProvider.AzureBlobStorage
+                }
+
+            let bytes = Encoding.UTF8.GetBytes "permitted bytes"
+
+            let file path =
+                FileVersion.CreateWithHashes
+                    path
+                    (Convert.ToHexStringLower(SHA256.HashData bytes))
+                    (ContentAddress.computeBlake3Hex bytes)
+                    ""
+                    true
+                    (int64 bytes.Length)
+
+            let view: ConnectReadDto =
+                {
+                    BranchName = "main"
+                    ReferenceId = Guid.NewGuid()
+                    Boundary =
+                        { ReferenceMaterializationBoundaryDto.Default with
+                            RepositoryId = repo.RepositoryId
+                            BranchId = Guid.NewGuid()
+                            EventCursor = "branch-event-v1:1201"
+                        }
+                    Filtered = true
+                    RelativeDirectories = [| "." |]
+                    Files = [| file "one.bin"; file "two.bin" |]
+                }
+
+            use port = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0)
+            port.Start()
+            let uri = $"http://127.0.0.1:{(port.LocalEndpoint :?> IPEndPoint).Port}"
+            port.Stop()
+            use listener = new HttpListener()
+            listener.Prefixes.Add(uri + "/")
+            listener.Start()
+            let mutable downloads = 0
+            let mutable requests = 0
+            let message = "Permission could not be checked. Retry the request."
+            use stop = new CancellationTokenSource()
+
+            let server =
+                task {
+                    try
+                        while not stop.IsCancellationRequested do
+                            let! context = listener.GetContextAsync().WaitAsync(stop.Token)
+                            use response = context.Response
+                            // Disposing a managed HttpListener response closes its socket; advertise that so clients never reuse it.
+                            response.KeepAlive <- false
+                            let request = context.Request
+                            requests <- requests + 1
+                            do! request.InputStream.CopyToAsync(Stream.Null)
+                            response.ContentType <- "application/json"
+                            let envelope value = Encoding.UTF8.GetBytes(serialize (GraceReturnValue.Create value "fixture"))
+
+                            let body =
+                                match request.Url.AbsolutePath.ToLowerInvariant() with
+                                | "/repository/get" -> envelope repo
+                                | "/branch/getconnect" -> envelope view
+                                | "/storage/getdownloaduri" ->
+                                    downloads <- downloads + 1
+
+                                    if not conflict && downloads = 2 then
+                                        response.StatusCode <- 503
+                                        Encoding.UTF8.GetBytes(serialize (GraceError.Create message "permission-check"))
+                                    else
+                                        response.ContentType <- "text/plain"
+                                        Encoding.UTF8.GetBytes(uri + "/fixture/file")
+                                | "/fixture/file" ->
+                                    response.ContentType <- "application/octet-stream"
+                                    response.Headers[ "ETag" ] <- "\"fixture\""
+                                    response.Headers[ "Last-Modified" ] <- "Tue, 01 Jan 2030 00:00:00 GMT"
+                                    response.Headers[ "x-ms-blob-type" ] <- "BlockBlob"
+
+                                    if request.HttpMethod = "GET" then
+                                        response.StatusCode <- 206
+                                        response.Headers[ "Content-Range" ] <- $"bytes 0-{bytes.Length - 1}/{bytes.Length}"
+
+                                    bytes
+                                | _ ->
+                                    response.StatusCode <- 404
+                                    Array.empty
+
+                            response.ContentLength64 <- int64 body.Length
+
+                            if request.HttpMethod <> "HEAD" then
+                                do! response.OutputStream.WriteAsync(body, 0, body.Length)
+                    with
+                    | :? OperationCanceledException when stop.IsCancellationRequested -> ()
+                }
+
+            let savedToken = Environment.GetEnvironmentVariable("GRACE_TOKEN")
+            let savedServer = Environment.GetEnvironmentVariable("GRACE_SERVER_URI")
+
+            try
+                Environment.SetEnvironmentVariable("GRACE_TOKEN", Grace.Types.PersonalAccessToken.formatToken "reader" (Guid.NewGuid()) (Array.zeroCreate 32))
+                Environment.SetEnvironmentVariable("GRACE_SERVER_URI", uri)
+
+                let connect () =
+                    runWithCapturedOutput [| "--output"
+                                             "Json"
+                                             "connect"
+                                             "--owner-id"
+                                             string repo.OwnerId
+                                             "--organization-id"
+                                             string repo.OrganizationId
+                                             "--repository-id"
+                                             string repo.RepositoryId
+                                             "--server-address"
+                                             uri
+                                             "--reference-id"
+                                             string view.ReferenceId |]
+
+                let conflictPath = Path.Combine(root, "two.bin")
+                let localBytes = Encoding.UTF8.GetBytes "untracked local work"
+
+                if conflict then File.WriteAllBytes(conflictPath, localBytes)
+
+                let failed, error = connect ()
+                Assert.That(failed, Is.Not.Zero)
+                Assert.That(downloads, Is.EqualTo 2, error)
+                let failure = deserialize<GraceError> error
+
+                if conflict then
+                    Assert.That(failure.Error, Does.Contain "two.bin", error)
+                    Assert.That(failure.Error, Does.Contain "Untracked", error)
+                    Assert.That(string failure.Properties[Connect.updateOutcomeProperty], Is.EqualTo "Rejected")
+                    Assert.That(Directory.GetFiles(root), Is.EqualTo [| conflictPath |])
+                    Assert.That(File.ReadAllBytes(conflictPath), Is.EqualTo localBytes)
+                    File.Delete conflictPath
+                else
+                    Assert.That(Directory.GetFiles(root), Is.Empty)
+
+                    Assert.Multiple (fun () ->
+                        Assert.That(failure.Error, Is.EqualTo message)
+                        Assert.That(failure.CorrelationId, Is.EqualTo "permission-check")
+                        Assert.That(string failure.Properties["StatusCode"], Is.EqualTo "ServiceUnavailable")
+                        Assert.That((Current()).FilteredReferenceId, Is.EqualTo Guid.Empty))
+
+                let retried, output = connect ()
+                Assert.That(retried, Is.Zero, output)
+                Assert.That(failure.Properties.ContainsKey Connect.configurationOutcomeProperty, Is.False)
+
+                for file in view.Files do
+                    Assert.That(File.ReadAllBytes(Path.Combine(root, file.RelativePath)), Is.EqualTo bytes)
+
+                Assert.That((Current()).FilteredReferenceId, Is.EqualTo view.ReferenceId)
+                let before = requests
+                let refused, reason = connect ()
+                Assert.That(refused, Is.Not.Zero)
+                Assert.That(reason, Does.Contain "read-only")
+                Assert.That(requests, Is.EqualTo before)
+            finally
+                Environment.SetEnvironmentVariable("GRACE_TOKEN", savedToken)
+                Environment.SetEnvironmentVariable("GRACE_SERVER_URI", savedServer)
+                resetConfiguration ()
+                SqliteConnection.ClearAllPools()
+                stop.Cancel()
+                server.GetAwaiter().GetResult())
+
+    /// Inspection must work alongside local refusal for commands that would publish or replace a filtered tree.
+    [<Test>]
+    let ``filtered inspection is available while workspace writes are refused locally`` () =
+        withConfiguredTempDir (fun config ->
+            task {
+                config.FilteredReferenceId <- Guid.NewGuid()
+                updateConfiguration config
+
+                for args in
+                    [
+                        [| "maintenance"; "stats" |]
+                        [| "watch"; "--check" |]
+                    ] do
+                    let exit, report = runWithCapturedOutput (Array.append [| "--output"; "Json" |] args)
+                    if args[0] = "maintenance" then Assert.That(exit, Is.Zero, report)
+                    Assert.That(report, Does.Not.Contain "read-only", args[0])
+                    use document = JsonDocument.Parse report
+                    Assert.That(document.RootElement.ValueKind, Is.EqualTo JsonValueKind.Object)
+
+                for args in
+                    [
+                        [| "branch"; "save" |]
+                        [|
+                            "br"
+                            "commit"
+                            "--message"
+                            "filtered"
+                        |]
+                        [| "watch" |]
+                        [| "maintenance"; "update-index" |]
+                        [| "diff"; "save" |]
+                        [| "config"; "write" |]
+                        [| "doctor"; "--repair-local-state" |]
+                    ] do
+                    let code, error = runWithCapturedOutput (Array.append [| "--output"; "Json" |] args)
+                    Assert.That(code, Is.Not.Zero)
+                    Assert.That(error, Does.Contain "read-only", String.Join(" ", args))
+            })
+
     /// An unselected Cache URI is rejected before Connect creates or changes local configuration.
     [<Test>]
     let ``connect rejects cache uri without cache required before configuration`` () =
@@ -906,6 +1117,81 @@ module ConnectTests =
             DefaultBranchName = "main"
             RetrievedDefaultBranch = false
         }
+
+    /// Change the file between the final plan check and target verification, with and without a prior Connect write.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``filtered Connect final verification reports only durable configuration and preserves local edits`` (writesFile: bool) =
+        withConfiguredTempDir (fun configuration ->
+            task {
+                let path = "selected.txt"
+                let fullPath = Path.Combine(configuration.RootDirectory, path)
+                let selected = Encoding.UTF8.GetBytes "selected"
+                let original = if writesFile then Encoding.UTF8.GetBytes "previous" else selected
+                let edited = Encoding.UTF8.GetBytes "local edit"
+                File.WriteAllBytes(fullPath, original)
+                let previous, _, _ = oneFileStatus configuration path original
+                let! _ = LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile previous
+                let! status, _, target, prepared = createConnectInput configuration path selected
+
+                let scope =
+                    WorkingDirectoryUpdateCoordination.Scope.create configuration.RepositoryId configuration.RootDirectory
+                    |> required
+
+                let marker = WorkingDirectoryUpdateCoordination.Scope.markerPath scope
+                let configPath = getGraceConfigPath configuration.RootDirectory
+                let saved = File.ReadAllBytes configPath
+                let referenceId = Guid.NewGuid()
+                configuration.FilteredReferenceId <- referenceId
+
+                let injection =
+                    { WorkingDirectoryUpdate.Connect.none with
+                        ThrowAt =
+                            fun point ->
+                                if point = WorkingDirectoryUpdate.LocalApplication.BeforeTargetVerification then
+                                    File.WriteAllBytes(fullPath, edited)
+                    }
+
+                let! outcome =
+                    WorkingDirectoryUpdate.Connect.run target previous status prepared "branch-event-v1:1201" false "verify" CancellationToken.None injection
+
+                use writer = new StringWriter()
+                let originalOut = Console.Out
+
+                try
+                    Console.SetOut writer
+                    setAnsiConsoleOutput writer
+                    let parsed = GraceCommand.fullRootCommand.Value.Parse([| "--output"; "Json"; "connect" |])
+                    let output = outputConfiguration configuration.RepositoryId configuration.BranchId
+
+                    Connect.renderFilteredWorkingDirectoryOutcome parsed output "verify" outcome
+                    |> should equal -1
+                finally
+                    Console.SetOut originalOut
+                    setAnsiConsoleOutput originalOut
+
+                let error = deserialize<GraceError> (writer.ToString())
+                let! persisted = LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
+                let! boundary = LocalStateDb.readRemoteReferenceBoundary configuration.GraceStatusFile configuration.RepositoryId configuration.BranchId
+                resetConfiguration ()
+                Assert.That(error.Error, Does.Contain "failed final BLAKE3 verification")
+                Assert.That(File.ReadAllBytes fullPath, Is.EqualTo edited)
+                Assert.That(persisted.RootDirectoryId, Is.EqualTo previous.RootDirectoryId)
+                boundary |> should equal None
+
+                Assert.Multiple (fun () ->
+                    Assert.That(File.Exists marker, Is.EqualTo writesFile)
+
+                    if writesFile then
+                        Assert.That(string error.Properties[Connect.updateOutcomeProperty], Is.EqualTo "UpdateIncomplete")
+                        Assert.That(string error.Properties[Connect.configurationOutcomeProperty], Is.EqualTo "Configured")
+                        Assert.That((Current()).FilteredReferenceId, Is.EqualTo referenceId)
+                    else
+                        Assert.That(string error.Properties[Connect.updateOutcomeProperty], Is.EqualTo "Rejected")
+                        Assert.That(error.Properties.ContainsKey Connect.configurationOutcomeProperty, Is.False)
+                        Assert.That(File.ReadAllBytes configPath, Is.EqualTo saved)
+                        Assert.That((Current()).FilteredReferenceId, Is.EqualTo Guid.Empty))
+            })
 
     /// Reads one named Connect fact from the common JSON envelope properties.
     let private jsonPropertyValue (root: JsonElement) (name: string) =

@@ -1616,10 +1616,22 @@ module Storage =
                                 match materializationResult with
                                 | Error error -> return! context |> result400BadRequest error
                                 | Ok () ->
-                                    let! downloadUri = getUriWithReadSharedAccessSignature repositoryDto blobName correlationId
-                                    context.SetStatusCode StatusCodes.Status200OK
-                                    //log.LogTrace("fileVersion: {fileVersion.RelativePath}; downloadUri: {downloadUri}", [| fileVersion.RelativePath, downloadUri |])
-                                    return! context.WriteStringAsync $"{downloadUri}"
+                                    let resource =
+                                        StorageAuthorizationResources.downloadUriResource graceIds.OwnerId graceIds.OrganizationId repositoryId parameters
+
+                                    let issue (ctx: HttpContext) =
+                                        task {
+                                            let! downloadUri = getUriWithReadSharedAccessSignature repositoryDto blobName correlationId
+                                            ctx.SetStatusCode StatusCodes.Status200OK
+                                            return! ctx.WriteStringAsync $"{downloadUri}"
+                                        }
+
+                                    return!
+                                        AuthorizationMiddleware.requiresPermission
+                                            Grace.Types.Authorization.Operation.PathRead
+                                            (fun _ -> Task.FromResult resource)
+                                            issue
+                                            context
                 with
                 | ex ->
                     match AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context ex with
@@ -1676,6 +1688,7 @@ module Storage =
     /// Handles the content block download uri request with the scoped metadata lookup and the read SAS signer it is
     /// given.
     let internal getContentBlockDownloadUriWith
+        (authorize: Grace.Types.Authorization.Resource -> HttpHandler)
         (validatePlan: HttpContext -> RepositoryId -> GetContentBlockDownloadUriParameters -> CorrelationId -> Task<Result<unit, GraceError>>)
         (scopedLookup: CorrelationId
                            -> StoragePoolId
@@ -1710,11 +1723,23 @@ module Storage =
                                 match! validateManifestForContentBlockDownload scopedLookup repositoryId parameters correlationId with
                                 | Error error -> return! context |> result400BadRequest error
                                 | Ok storagePlacement ->
-                                    match! signReadUri storagePlacement correlationId with
-                                    | Error error -> return! context |> result400BadRequest error
-                                    | Ok downloadUri ->
-                                        context.SetStatusCode StatusCodes.Status200OK
-                                        return! context.WriteStringAsync downloadUri.AbsoluteUri
+                                    let resource =
+                                        StorageAuthorizationResources.contentBlockDownloadResource
+                                            graceIds.OwnerId
+                                            graceIds.OrganizationId
+                                            repositoryId
+                                            parameters
+
+                                    let issue (context: HttpContext) =
+                                        task {
+                                            match! signReadUri storagePlacement correlationId with
+                                            | Error error -> return! context |> result400BadRequest error
+                                            | Ok downloadUri ->
+                                                context.SetStatusCode StatusCodes.Status200OK
+                                                return! context.WriteStringAsync downloadUri.AbsoluteUri
+                                        }
+
+                                    return! authorize resource issue context
                 with
                 | ex ->
                     match AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context ex with
@@ -1729,6 +1754,7 @@ module Storage =
     /// Handles the Grace Server get content block download uri request.
     let GetContentBlockDownloadUri: HttpHandler =
         getContentBlockDownloadUriWith
+            (fun resource -> AuthorizationMiddleware.requiresPermission Grace.Types.Authorization.Operation.PathRead (fun _ -> Task.FromResult resource))
             validateReachableContentBlockDownloadPlan
             DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadata
             (fun placement correlationId -> createAzureContentBlockSasUriForPlacement placement azureBlobReadPermissions correlationId)

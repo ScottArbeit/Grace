@@ -1448,6 +1448,47 @@ paths:
           $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
+  /branch/getConnect:
+    post:
+      tags:
+        - Branches
+      summary: Select a Reference for Connect.
+      description: Requires RepositoryRead and BranchRead. The same selection as getReferenceMaterializationBoundary returns a whole root for ZIP retrieval or a filtered list for per-file retrieval. Repeat the read before applying a filtered result. Discard staged files if the selection or visibility changed.
+      operationId: GetConnect
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GetReferenceMaterializationBoundaryParameters'
+            examples:
+              defaultBranch:
+                summary: Select the default Reference
+                value:
+                  CorrelationId: cli-20260604T181500Z-0001
+                  Principal: user:alice
+                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
+                  OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
+                  RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+                  BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                  IncludeDeleted: false
+      responses:
+        '200':
+          $ref: '#/components/responses/ConnectReadResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
+        '500':
+          $ref: '#/components/responses/500'
+        '503':
+          description: Grace could not check access. Retry the entire read.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraceError'
   /branch/getReferenceMaterializationBoundary:
     post:
       tags:
@@ -8288,6 +8329,139 @@ components:
               $ref: '#/components/schemas/DirectoryVersionId'
             ReferenceType:
               $ref: '#/components/schemas/ReferenceType'
+    BranchContentsFileContentReference:
+      description: 'How a /branch/listContents file refers to its bytes, as Grace serializes it. ReferenceType is the camelCase name of Grace''s FileContentReferenceType: wholeFileContent with a null Manifest, or fileManifest with its FileManifest.'
+      type: object
+      properties:
+        Class:
+          type: string
+          enum:
+            - FileContentReference
+        ReferenceType:
+          type: string
+          enum:
+            - wholeFileContent
+            - fileManifest
+        Manifest:
+          anyOf:
+            - $ref: '#/components/schemas/FileManifest'
+            - type: 'null'
+      required:
+        - Class
+        - ReferenceType
+        - Manifest
+    BranchContentsFileVersion:
+      description: A file inside a /branch/listContents DirectoryVersion, as Grace serializes it. Grace omits a field that holds its default value, so IsBinary is absent for a text file and Size is absent for an empty file. GetObjectFileName and RelativeDirectory are derived from RelativePath and Sha256Hash.
+      type: object
+      properties:
+        Class:
+          type: string
+          enum:
+            - FileVersion
+        RelativePath:
+          $ref: '#/components/schemas/RelativePath'
+        Sha256Hash:
+          $ref: '#/components/schemas/Sha256Hash'
+        Blake3Hash:
+          $ref: '#/components/schemas/Blake3Hash'
+        IsBinary:
+          type: boolean
+          default: false
+          description: True for a binary file. Absent for a text file.
+        Size:
+          type: integer
+          format: int64
+          default: 0
+          description: File size in bytes. Absent when it is 0.
+        CreatedAt:
+          type: string
+          format: date-time
+        BlobUri:
+          type: string
+        ContentReference:
+          $ref: '#/components/schemas/BranchContentsFileContentReference'
+        GetObjectFileName:
+          type: string
+          description: Object-cache file name derived from RelativePath and Sha256Hash.
+          example: App_805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243.fs
+        RelativeDirectory:
+          type: string
+          description: Directory part of RelativePath; "." for a file at the repository root.
+          example: src
+      required:
+        - Class
+        - RelativePath
+        - Sha256Hash
+        - Blake3Hash
+        - CreatedAt
+        - ContentReference
+        - GetObjectFileName
+        - RelativeDirectory
+    ConnectReadDto:
+      description: The selected Reference and the content available to this reader.
+      type: object
+      properties:
+        BranchName:
+          $ref: '#/components/schemas/BranchName'
+        ReferenceId:
+          $ref: '#/components/schemas/ReferenceId'
+        Filtered:
+          type: boolean
+          default: false
+          description: True when only the listed files may be retrieved. Absent for whole-root retrieval.
+        Boundary:
+          type: object
+          description: Filtered reads omit the stored root identity or return empty values for it.
+          properties:
+            RepositoryId:
+              $ref: '#/components/schemas/RepositoryId'
+            BranchId:
+              $ref: '#/components/schemas/BranchId'
+            EventCursor:
+              type: string
+            DirectoryId:
+              type: string
+              format: uuid
+            Sha256Hash:
+              type: string
+            Blake3Hash:
+              type: string
+          required:
+            - RepositoryId
+            - BranchId
+            - EventCursor
+        RelativeDirectories:
+          type: array
+          items:
+            type: string
+        Files:
+          type: array
+          items:
+            $ref: '#/components/schemas/BranchContentsFileVersion'
+      required:
+        - BranchName
+        - ReferenceId
+        - Boundary
+        - RelativeDirectories
+        - Files
+    ConnectReadReturnValue:
+      type: object
+      properties:
+        ReturnValue:
+          $ref: '#/components/schemas/ConnectReadDto'
+        EventTime:
+          $ref: '#/components/schemas/Instant'
+        CorrelationId:
+          $ref: '#/components/schemas/CorrelationId'
+        Properties:
+          type: object
+          additionalProperties:
+            type: string
+      required:
+        - ReturnValue
+        - EventTime
+        - CorrelationId
+        - Properties
     ReferenceMaterializationBoundaryApiDto:
       description: Exact materialized root identity coupled to an opaque server-ordered branch event cursor.
       type: object
@@ -8552,74 +8726,6 @@ components:
           parameter:IncludeDeleted: false
           BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
           Path: /branch/getVersion
-    BranchContentsFileContentReference:
-      description: 'How a /branch/listContents file refers to its bytes, as Grace serializes it. ReferenceType is the camelCase name of Grace''s FileContentReferenceType: wholeFileContent with a null Manifest, or fileManifest with its FileManifest.'
-      type: object
-      properties:
-        Class:
-          type: string
-          enum:
-            - FileContentReference
-        ReferenceType:
-          type: string
-          enum:
-            - wholeFileContent
-            - fileManifest
-        Manifest:
-          anyOf:
-            - $ref: '#/components/schemas/FileManifest'
-            - type: 'null'
-      required:
-        - Class
-        - ReferenceType
-        - Manifest
-    BranchContentsFileVersion:
-      description: A file inside a /branch/listContents DirectoryVersion, as Grace serializes it. Grace omits a field that holds its default value, so IsBinary is absent for a text file and Size is absent for an empty file. GetObjectFileName and RelativeDirectory are derived from RelativePath and Sha256Hash.
-      type: object
-      properties:
-        Class:
-          type: string
-          enum:
-            - FileVersion
-        RelativePath:
-          $ref: '#/components/schemas/RelativePath'
-        Sha256Hash:
-          $ref: '#/components/schemas/Sha256Hash'
-        Blake3Hash:
-          $ref: '#/components/schemas/Blake3Hash'
-        IsBinary:
-          type: boolean
-          default: false
-          description: True for a binary file. Absent for a text file.
-        Size:
-          type: integer
-          format: int64
-          default: 0
-          description: File size in bytes. Absent when it is 0.
-        CreatedAt:
-          type: string
-          format: date-time
-        BlobUri:
-          type: string
-        ContentReference:
-          $ref: '#/components/schemas/BranchContentsFileContentReference'
-        GetObjectFileName:
-          type: string
-          description: Object-cache file name derived from RelativePath and Sha256Hash.
-          example: App_805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243.fs
-        RelativeDirectory:
-          type: string
-          description: Directory part of RelativePath; "." for a file at the repository root.
-          example: src
-      required:
-        - Class
-        - RelativePath
-        - Sha256Hash
-        - Blake3Hash
-        - CreatedAt
-        - ContentReference
-        - GetObjectFileName
-        - RelativeDirectory
     BranchContentsDirectoryVersionDetail:
       description: The DirectoryVersion inside a /branch/listContents item, as Grace serializes it. Grace omits a field that holds its default value, so HashesValidated is absent when it is false. Size is always written, including 0.
       type: object
@@ -10546,6 +10652,12 @@ components:
                 CorrelationId: cli-20260604T181500Z-0001
                 Properties:
                   Path: /branch/getReference
+    ConnectReadResponse:
+      description: OK
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ConnectReadReturnValue'
     ReferenceMaterializationBoundaryResponse:
       description: OK
       content:

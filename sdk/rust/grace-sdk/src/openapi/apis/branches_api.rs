@@ -191,6 +191,18 @@ pub enum GetBranchVersionError {
     UnknownValue(serde_json::Value),
 }
 
+/// struct for typed errors of method [`get_connect`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GetConnectError {
+    Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
+    Status500(models::GraceError),
+    Status503(models::GraceError),
+    UnknownValue(serde_json::Value),
+}
+
 /// struct for typed errors of method [`get_parent_branch`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -1009,6 +1021,47 @@ pub async fn get_branch_version(configuration: &configuration::Configuration, ge
     } else {
         let content = resp.text().await?;
         let entity: Option<GetBranchVersionError> = serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent { status, content, entity }))
+    }
+}
+
+/// Requires RepositoryRead and BranchRead. The same selection as getReferenceMaterializationBoundary returns a whole root for ZIP retrieval or a filtered list for per-file retrieval. Repeat the read before applying a filtered result. Discard staged files if the selection or visibility changed.
+pub async fn get_connect(configuration: &configuration::Configuration, get_reference_materialization_boundary_parameters: models::GetReferenceMaterializationBoundaryParameters) -> Result<models::ConnectReadReturnValue, Error<GetConnectError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_body_get_reference_materialization_boundary_parameters = get_reference_materialization_boundary_parameters;
+
+    let uri_str = format!("{}/branch/getConnect", configuration.base_path);
+    let mut req_builder = configuration.client.request(reqwest::Method::POST, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+    req_builder = req_builder.json(&p_body_get_reference_materialization_boundary_parameters);
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req).await?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let content_type = super::ContentType::from(content_type);
+
+    if !status.is_client_error() && !status.is_server_error() {
+        let content = resp.text().await?;
+        match content_type {
+            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::ConnectReadReturnValue`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::ConnectReadReturnValue`")))),
+        }
+    } else {
+        let content = resp.text().await?;
+        let entity: Option<GetConnectError> = serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent { status, content, entity }))
     }
 }

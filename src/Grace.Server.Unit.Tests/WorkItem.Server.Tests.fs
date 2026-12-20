@@ -2,6 +2,7 @@ namespace Grace.Server.Tests
 
 open FsCheck
 open FsCheck.NUnit
+open Grace.Actors.Interfaces
 open Grace.Actors.WorkItem
 open Grace.Server
 open Grace.Shared.Validation.Utilities
@@ -11,6 +12,7 @@ open Grace.Shared.Validation.Errors
 open Grace.Types.Common
 open Grace.Types.TextContent
 open Grace.Types.WorkItem
+open Microsoft.Extensions.DependencyInjection
 open NUnit.Framework
 open NodaTime
 open System
@@ -18,6 +20,8 @@ open System.Collections.Generic
 open System.Text
 open System.Threading.Tasks
 open Orleans.Runtime
+open Orleans.Serialization
+open Orleans.Serialization.NodaTime
 
 /// Selects whether a scripted WorkItem persistence attempt changes durable events before completing.
 type private ScriptedWorkItemWriteOutcome =
@@ -66,6 +70,50 @@ type private ScriptedWorkItemEventState(initialDurableEvents: seq<WorkItemEvent>
             durableEvents.Clear()
             activationEvents.Clear()
             Task.CompletedTask
+
+/// Serves one real WorkItem projection and lets another request's append land after the next serialized actor read.
+type private InterleavingWorkItemActor(state: IPersistentState<List<WorkItemEvent>>, projection: WorkItemProjection) =
+    let mutable appendAfterNextRead: WorkItemEvent option = None
+
+    /// Schedules an append that the actor serializes between this read and the caller's next actor call.
+    member _.AppendAfterNextRead(workItemEvent: WorkItemEvent) = appendAfterNextRead <- Some workItemEvent
+
+    /// Persists one event through the real WorkItem projection transition.
+    member _.Append(workItemEvent: WorkItemEvent) =
+        task {
+            match! projection.PersistAndApply(state, workItemEvent) with
+            | Persisted -> ()
+            | outcome -> failwith $"Expected the interleaved append to persist, but got {outcome}."
+        }
+
+    /// Runs the scheduled append after a read has already produced its result.
+    member private this.CompleteRead(result: 'T) =
+        task {
+            match appendAfterNextRead with
+            | Some workItemEvent ->
+                appendAfterNextRead <- None
+                do! this.Append workItemEvent
+            | None -> ()
+
+            return result
+        }
+
+    interface IWorkItemActor with
+        member _.Exists _ =
+            Task.FromResult(
+                projection.Current.WorkItem.WorkItemId
+                <> WorkItemId.Empty
+            )
+
+        member _.Get _ = Task.FromResult projection.Current.WorkItem
+        member this.GetState _ = this.CompleteRead projection.Current
+
+        member this.GetEvents _ = this.CompleteRead(List<WorkItemEvent>(state.State) :> IReadOnlyList<WorkItemEvent>)
+
+        member this.GetDescriptionReplayEvidence correlationId =
+            this.CompleteRead(projection.Current, tryFindWorkItemEventByCorrelationId state.State correlationId)
+
+        member _.Handle _ _ = raise (NotSupportedException("The replay evidence test drives appends directly."))
 
 /// Covers work Item Server Unit behavior in no-Aspire server unit tests.
 [<Parallelizable(ParallelScope.All)>]
@@ -623,7 +671,6 @@ type WorkItemServerUnitTests() =
 
         let event eventType = { Event = eventType; Metadata = { metadata (Instant.FromUtc(2025, 1, 1, 0, 0)) with CorrelationId = correlationId } }
 
-        let events workItemEvent = ResizeArray<WorkItemEvent>([ workItemEvent ]) :> IReadOnlyList<WorkItemEvent>
 
         let exact =
             WorkItem.classifyDescriptionReplay
@@ -632,8 +679,7 @@ type WorkItemServerUnitTests() =
                 repositoryId
                 (Some expected)
                 (state expected)
-                (events (event (DescriptionSet expected)))
-                correlationId
+                (Some(event (DescriptionSet expected)))
 
         let differentCommand =
             WorkItem.classifyDescriptionReplay
@@ -642,8 +688,7 @@ type WorkItemServerUnitTests() =
                 repositoryId
                 (Some expected)
                 (state expected)
-                (events (event (TitleSet "other command")))
-                correlationId
+                (Some(event (TitleSet "other command")))
 
         let differentText =
             WorkItem.classifyDescriptionReplay
@@ -652,8 +697,7 @@ type WorkItemServerUnitTests() =
                 repositoryId
                 (Some expected)
                 (state expected)
-                (events (event (DescriptionSet later)))
-                correlationId
+                (Some(event (DescriptionSet later)))
 
         let superseded =
             WorkItem.classifyDescriptionReplay
@@ -662,13 +706,94 @@ type WorkItemServerUnitTests() =
                 repositoryId
                 (Some expected)
                 (state later)
-                (events (event (DescriptionSet expected)))
-                correlationId
+                (Some(event (DescriptionSet expected)))
+
+        let absent = WorkItem.classifyDescriptionReplay WorkItem.DescriptionOperation.SetDescription workItemId repositoryId (Some expected) (state later) None
 
         Assert.That(exact, Is.EqualTo(WorkItem.ExactDescriptionReplay))
         Assert.That(differentCommand, Is.EqualTo(WorkItem.ConflictingDescriptionCorrelation))
         Assert.That(differentText, Is.EqualTo(WorkItem.ConflictingDescriptionCorrelation))
         Assert.That(superseded, Is.EqualTo(WorkItem.ConflictingDescriptionCorrelation))
+        Assert.That(absent, Is.EqualTo(WorkItem.FreshDescriptionOperation))
+
+    /// Verifies replay evidence is the first persisted event under the request correlation, and none when it has no event.
+    [<Test>]
+    member _.DescriptionReplayEvidenceFindsTheFirstEventForTheCorrelationOnly() =
+        let event correlationId eventType =
+            { Event = eventType; Metadata = { metadata (Instant.FromUtc(2025, 1, 1, 0, 0)) with CorrelationId = correlationId } }
+
+        let first = event "corr-replay" (TitleSet "first")
+
+        let events =
+            [
+                event "corr-other" (TitleSet "other")
+                first
+                event "corr-replay" (TitleSet "second")
+            ]
+
+        Assert.That(tryFindWorkItemEventByCorrelationId events "corr-replay", Is.EqualTo(Some first))
+        Assert.That(tryFindWorkItemEventByCorrelationId events "corr-absent", Is.EqualTo(None: WorkItemEvent option))
+
+    /// Verifies the description replay answer keeps its state and correlated event through Orleans serialization and deep copy.
+    [<Test>]
+    member _.DescriptionReplayEvidenceCrossesTheOrleansBoundary() =
+        let services = ServiceCollection()
+
+        services.AddSerializer (fun builder ->
+            builder.AddAssembly(typeof<WorkItemDto>.Assembly)
+            |> ignore
+
+            builder.AddAssembly(Reflection.Assembly.Load("Grace.Orleans.CodeGen"))
+            |> ignore
+
+            builder.AddNodaTimeSerializers() |> ignore
+
+            builder.AddJsonSerializer(
+                isSupported =
+                    (fun candidateType ->
+                        not (String.IsNullOrEmpty candidateType.Namespace)
+                        && candidateType.Namespace.StartsWith("Grace", StringComparison.InvariantCulture)),
+                jsonSerializerOptions = Grace.Shared.Constants.JsonSerializerOptions
+            )
+            |> ignore)
+        |> ignore
+
+        use serviceProvider = services.BuildServiceProvider()
+        let serializer = serviceProvider.GetRequiredService<Serializer<WorkItemState * WorkItemEvent option>>()
+        let copier = serviceProvider.GetRequiredService<DeepCopier<WorkItemState * WorkItemEvent option>>()
+
+        let repositoryId = Guid.Parse("3c6f0e1a-91b4-4f5e-8d2a-6b7c8d9e0f11")
+        let workItemId = Guid.Parse("7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c22")
+        let description = TextContentStorage.createDescription repositoryId workItemId "corr-boundary" "boundary é😀"
+
+        let state =
+            { WorkItem = { WorkItemDto.Default with WorkItemId = workItemId; RepositoryId = repositoryId; Title = "boundary" }; Description = Some description }
+
+        let correlatedEvent =
+            { Event = DescriptionSet description; Metadata = { metadata (Instant.FromUtc(2026, 12, 19, 0, 0)) with CorrelationId = "corr-boundary" } }
+
+        for evidence in
+            [
+                (state, Some correlatedEvent)
+                (state, None)
+            ] do
+            let roundTripped = serializer.Deserialize(serializer.SerializeToArray(evidence))
+            let copied = copier.Copy(evidence)
+
+            for actual in [ roundTripped; copied ] do
+                let actualState, actualEvent = actual
+                Assert.That(actualState.Description, Is.EqualTo(state.Description))
+                Assert.That(actualState.WorkItem.WorkItemId, Is.EqualTo(workItemId))
+                Assert.That(actualState.WorkItem.RepositoryId, Is.EqualTo(repositoryId))
+
+                Assert.That(
+                    actualEvent
+                    |> Option.map (fun e -> e.Event, e.Metadata.CorrelationId),
+                    Is.EqualTo(
+                        snd evidence
+                        |> Option.map (fun e -> e.Event, e.Metadata.CorrelationId)
+                    )
+                )
 
     /// Verifies a clear retry must prove the matching empty event and remain the current description.
     [<Test>]
@@ -681,7 +806,6 @@ type WorkItemServerUnitTests() =
         let later = TextContentStorage.createDescription repositoryId workItemId "corr-description-later" "later"
         let state description = { WorkItem = { WorkItemDto.Default with WorkItemId = workItemId; RepositoryId = repositoryId }; Description = Some description }
         let event eventType = { Event = eventType; Metadata = { metadata (Instant.FromUtc(2025, 1, 1, 0, 0)) with CorrelationId = correlationId } }
-        let events workItemEvent = ResizeArray<WorkItemEvent>([ workItemEvent ]) :> IReadOnlyList<WorkItemEvent>
 
         let exact =
             WorkItem.classifyDescriptionReplay
@@ -690,8 +814,7 @@ type WorkItemServerUnitTests() =
                 repositoryId
                 (Some expected)
                 (state expected)
-                (events (event (DescriptionCleared expected)))
-                correlationId
+                (Some(event (DescriptionCleared expected)))
 
         let setReuse =
             WorkItem.classifyDescriptionReplay
@@ -700,8 +823,7 @@ type WorkItemServerUnitTests() =
                 repositoryId
                 (Some expected)
                 (state expected)
-                (events (event (DescriptionSet later)))
-                correlationId
+                (Some(event (DescriptionSet later)))
 
         let superseded =
             WorkItem.classifyDescriptionReplay
@@ -710,8 +832,7 @@ type WorkItemServerUnitTests() =
                 repositoryId
                 (Some expected)
                 (state later)
-                (events (event (DescriptionCleared expected)))
-                correlationId
+                (Some(event (DescriptionCleared expected)))
 
         Assert.That(exact, Is.EqualTo(WorkItem.ExactDescriptionReplay))
         Assert.That(setReuse, Is.EqualTo(WorkItem.ConflictingDescriptionCorrelation))
@@ -791,8 +912,7 @@ type WorkItemServerUnitTests() =
                     repositoryId
                     (Some description)
                     recoveredState
-                    (state.State :> IReadOnlyList<WorkItemEvent>)
-                    descriptionCorrelationId
+                    (tryFindWorkItemEventByCorrelationId state.State descriptionCorrelationId)
 
             Assert.That(exactRetry, Is.EqualTo(WorkItem.ExactDescriptionReplay))
 
@@ -813,6 +933,83 @@ type WorkItemServerUnitTests() =
 
             Assert.That(convergedState.Description, Is.EqualTo(Some description))
             Assert.That(convergedState.WorkItem.Title, Is.EqualTo("later title"))
+        }
+
+    /// Verifies an original append serialized between a retry's actor reads cannot make the exact retry look like a conflict.
+    [<Test>]
+    member _.DescriptionReplayEvidenceStaysConsistentWhenTheOriginalAppendsBetweenRetryReads() =
+        task {
+            let repositoryId = Guid.Parse("0f4b6f43-3c51-4d49-9d1a-5a4f0d6f2a51")
+            let workItemId = Guid.Parse("a4f6b0c1-6c43-4f0e-8f3b-7d1e2c9a5b60")
+            let correlationId = "corr-description-interleaved-retry"
+            let description = TextContentStorage.createDescription repositoryId workItemId correlationId "interleaved retry"
+
+            let created =
+                {
+                    Event = Created(workItemId, 1L, Guid.NewGuid(), Guid.NewGuid(), repositoryId, "title", None)
+                    Metadata = { metadata (Instant.FromUtc(2026, 12, 19, 0, 0)) with CorrelationId = "corr-created" }
+                }
+
+            let originalAppend =
+                { Event = DescriptionSet description; Metadata = { metadata (Instant.FromUtc(2026, 12, 19, 0, 1)) with CorrelationId = correlationId } }
+
+            let state = ScriptedWorkItemEventState([ created ], Seq.empty) :> IPersistentState<List<WorkItemEvent>>
+            let projection = WorkItemProjection()
+            projection.Rebuild state.State
+            let actor = InterleavingWorkItemActor(state, projection)
+
+            actor.AppendAfterNextRead originalAppend
+            let! interleavedState, interleavedCorrelatedEvent = WorkItem.getDescriptionReplayEvidence actor correlationId
+
+            let interleavedReplay =
+                WorkItem.classifyDescriptionReplay
+                    WorkItem.DescriptionOperation.SetDescription
+                    workItemId
+                    repositoryId
+                    (Some description)
+                    interleavedState
+                    interleavedCorrelatedEvent
+
+            Assert.That(
+                interleavedReplay,
+                Is.Not.EqualTo(WorkItem.ConflictingDescriptionCorrelation),
+                "The retry must classify one actor view, not a state read from before the original append and events from after it."
+            )
+
+            let! settledState, settledCorrelatedEvent = WorkItem.getDescriptionReplayEvidence actor correlationId
+
+            let settledReplay =
+                WorkItem.classifyDescriptionReplay
+                    WorkItem.DescriptionOperation.SetDescription
+                    workItemId
+                    repositoryId
+                    (Some description)
+                    settledState
+                    settledCorrelatedEvent
+
+            Assert.That(settledReplay, Is.EqualTo(WorkItem.ExactDescriptionReplay))
+
+            let later = TextContentStorage.createDescription repositoryId workItemId "corr-description-superseding" "superseding"
+
+            do!
+                actor.Append
+                    {
+                        Event = DescriptionSet later
+                        Metadata = { metadata (Instant.FromUtc(2026, 12, 19, 0, 2)) with CorrelationId = "corr-description-superseding" }
+                    }
+
+            let! supersededState, supersededCorrelatedEvent = WorkItem.getDescriptionReplayEvidence actor correlationId
+
+            let supersededReplay =
+                WorkItem.classifyDescriptionReplay
+                    WorkItem.DescriptionOperation.SetDescription
+                    workItemId
+                    repositoryId
+                    (Some description)
+                    supersededState
+                    supersededCorrelatedEvent
+
+            Assert.That(supersededReplay, Is.EqualTo(WorkItem.ConflictingDescriptionCorrelation))
         }
 
     /// Verifies a contended WorkItemNumber lock is still taken after more attempts than the old fixed retry count.
@@ -866,4 +1063,116 @@ type WorkItemServerUnitTests() =
 
             Assert.That(acquired, Is.True)
             Assert.That(attempts, Is.EqualTo(1))
+        }
+
+/// Classifies description retries from the real WorkItem grain hosted by an in-process Orleans silo.
+[<NonParallelizable>]
+type WorkItemDescriptionReplaySiloTests() =
+
+    /// Builds one persisted WorkItem event under a correlation ID.
+    let workItemEvent correlationId minute eventType =
+        {
+            Event = eventType
+            Metadata =
+                {
+                    Timestamp = Instant.FromUtc(2026, 12, 19, 1, minute)
+                    CorrelationId = correlationId
+                    Principal = "tester"
+                    ClientType = Microsoft.FSharp.Core.Option.None
+                    Properties = Dictionary<string, string>()
+                }
+        }
+
+    /// The real grain answers exact, absent, conflicting, and superseded retries from one turn's state and event.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RealWorkItemGrainReplayEvidenceClassifiesExactAbsentConflictingAndSupersededRetries() =
+        task {
+            let! silo = InProcessSilo.Start(TimeSpan.FromSeconds 30.0)
+
+            try
+                do!
+                    ActorTestHarness.withActorContext silo.GrainFactory (fun () ->
+                        task {
+                            let repositoryId = Guid.NewGuid()
+                            let currentWorkItemId = Guid.NewGuid()
+                            let supersededWorkItemId = Guid.NewGuid()
+                            let exactCorrelation = "corr-silo-exact"
+                            let titleCorrelation = "corr-silo-title"
+                            let exact = TextContentStorage.createDescription repositoryId currentWorkItemId exactCorrelation "exact"
+                            let supersededOriginal = TextContentStorage.createDescription repositoryId supersededWorkItemId exactCorrelation "original"
+
+                            let later = TextContentStorage.createDescription repositoryId supersededWorkItemId "corr-silo-later" "later"
+
+                            let created workItemId =
+                                workItemEvent "corr-silo-created" 0 (Created(workItemId, 1L, Guid.NewGuid(), Guid.NewGuid(), repositoryId, "silo title", None))
+
+                            let exactEvent = workItemEvent exactCorrelation 1 (DescriptionSet exact)
+
+                            let grain (workItemId: WorkItemId) = silo.GrainFactory.GetGrain<IWorkItemActor>(workItemId)
+
+                            silo.Storage.Seed(
+                                Orleans.GrainExtensions.GetGrainId(grain currentWorkItemId),
+                                List<WorkItemEvent>(
+                                    [
+                                        created currentWorkItemId
+                                        exactEvent
+                                        workItemEvent titleCorrelation 2 (TitleSet "renamed")
+                                    ]
+                                )
+                            )
+
+                            silo.Storage.Seed(
+                                Orleans.GrainExtensions.GetGrainId(grain supersededWorkItemId),
+                                List<WorkItemEvent>(
+                                    [
+                                        created supersededWorkItemId
+                                        workItemEvent exactCorrelation 1 (DescriptionSet supersededOriginal)
+                                        workItemEvent "corr-silo-later" 2 (DescriptionSet later)
+                                    ]
+                                )
+                            )
+
+                            let classify workItemId correlationId expected =
+                                task {
+                                    let! state, correlatedEvent = WorkItem.getDescriptionReplayEvidence (grain workItemId) correlationId
+
+                                    return
+                                        state,
+                                        correlatedEvent,
+                                        WorkItem.classifyDescriptionReplay
+                                            WorkItem.DescriptionOperation.SetDescription
+                                            workItemId
+                                            repositoryId
+                                            (Some expected)
+                                            state
+                                            correlatedEvent
+                                }
+
+                            let! exactState, exactEvidence, exactReplay = classify currentWorkItemId exactCorrelation exact
+                            Assert.That(exactReplay, Is.EqualTo(WorkItem.ExactDescriptionReplay))
+                            Assert.That(exactState.Description, Is.EqualTo(Some exact))
+                            Assert.That(exactState.WorkItem.Title, Is.EqualTo("renamed"))
+                            Assert.That(exactState.WorkItem.RepositoryId, Is.EqualTo(repositoryId))
+                            Assert.That(exactEvidence |> Option.map (fun e -> e.Event), Is.EqualTo(Some exactEvent.Event))
+
+                            let absentDescription = TextContentStorage.createDescription repositoryId currentWorkItemId "corr-silo-absent" "absent"
+                            let! _, absentEvidence, absentReplay = classify currentWorkItemId "corr-silo-absent" absentDescription
+                            Assert.That(absentEvidence, Is.EqualTo(None: WorkItemEvent option))
+                            Assert.That(absentReplay, Is.EqualTo(WorkItem.FreshDescriptionOperation))
+
+                            let reusedDescription = TextContentStorage.createDescription repositoryId currentWorkItemId titleCorrelation "reused"
+                            let! _, _, reusedReplay = classify currentWorkItemId titleCorrelation reusedDescription
+                            Assert.That(reusedReplay, Is.EqualTo(WorkItem.ConflictingDescriptionCorrelation))
+
+                            let! supersededState, _, supersededReplay = classify supersededWorkItemId exactCorrelation supersededOriginal
+                            Assert.That(supersededState.Description, Is.EqualTo(Some later))
+                            Assert.That(supersededReplay, Is.EqualTo(WorkItem.ConflictingDescriptionCorrelation))
+                        }
+                        :> Task)
+            finally
+                (silo :> IAsyncDisposable)
+                    .DisposeAsync()
+                    .AsTask()
+                    .GetAwaiter()
+                    .GetResult()
         }

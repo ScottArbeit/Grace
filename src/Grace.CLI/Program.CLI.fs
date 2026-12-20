@@ -1169,6 +1169,44 @@ module GraceCommand =
         (parseResult |> isGraceWatch)
         && not (Command.Watch.isCheckRequested parseResult)
 
+    /// Check the canonical command before loading configuration. Some Diff commands create a Save.
+    let private changesWorkingDirectory (parseResult: ParseResult) =
+        let identity = commandIdentityFromCommandResult parseResult.CommandResult
+
+        match identity.CommandId with
+        | "watch" -> isGraceWatchForeground parseResult
+        | "owner.create"
+        | "organization.create"
+        | "repository.create"
+        | "branch.create" -> not (getValueByName<bool> parseResult OptionName.DoNotSwitch)
+        | "connect"
+        | "config.write"
+        | "owner.set-name"
+        | "repository.init"
+        | "branch.switch"
+        | "branch.rebase"
+        | "branch.assign"
+        | "branch.promote"
+        | "branch.commit"
+        | "branch.checkpoint"
+        | "branch.save"
+        | "branch.tag"
+        | "branch.create-external"
+        | "diff.promotion"
+        | "diff.commit"
+        | "diff.checkpoint"
+        | "diff.save"
+        | "diff.tag"
+        | "diff.sha"
+        | "maintenance.update-index"
+        | "maintenance.clear-journal"
+        | "library.rename"
+        | "library.sync.enable"
+        | "library.sync.run"
+        | "library.sync.pause"
+        | "library.sync.resume" -> true
+        | _ -> false
+
     /// Checks if the command is a `grace config` command.
     let isGraceConfig (parseResult: ParseResult) =
         if not <| isNull parseResult.CommandResult.Parent then
@@ -1595,6 +1633,21 @@ module GraceCommand =
                         match tryGetJsonConfigurationError parseResult with
                         | Some error ->
                             Common.writeJsonErrorStdout error
+                            returnValue <- -1
+                        | None when
+                            changesWorkingDirectory parseResult
+                            && (Current()).FilteredReferenceId <> Guid.Empty
+                            ->
+                            let error =
+                                GraceError.Create
+                                    "This filtered working directory is read-only. Use grace status or connect in a new directory."
+                                    (getCorrelationId parseResult)
+
+                            if parseResult |> json then
+                                Common.writeJsonErrorStdout error
+                            else
+                                Console.Error.WriteLine(error.Error)
+
                             returnValue <- -1
                         | None ->
                             //parseResult <- caseInsensitiveMiddleware (rootCommand, parseResult, isCaseInsensitive)

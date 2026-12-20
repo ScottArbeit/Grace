@@ -6,6 +6,7 @@ open Grace.CLI.Services
 open Grace.CLI.Text
 open Grace.SDK
 open Grace.Shared
+open Grace.Shared.Services
 open Grace.Shared.Client.Configuration
 open Grace.Shared.Utilities
 open Grace.Types.Owner
@@ -454,51 +455,34 @@ module Connect =
                 | None -> return Error(GraceError.Create "No downloadable version found for this branch." graceIds.CorrelationId)
         }
 
-    /// Resolves one server-ordered boundary together with the exact root selected for materialization.
-    let private resolveTargetMaterializationBoundary
-        (parseResult: ParseResult)
-        (graceIds: GraceIds)
-        (ownerDto: OwnerDto)
-        (organizationDto: OrganizationDto)
-        (repositoryDto: RepositoryDto)
-        (branchDto: BranchDto)
-        =
-        task {
-            let parameters =
-                Parameters.Branch.GetReferenceMaterializationBoundaryParameters(
-                    OwnerId = $"{ownerDto.OwnerId}",
-                    OwnerName = ownerDto.OwnerName,
-                    OrganizationId = $"{organizationDto.OrganizationId}",
-                    OrganizationName = organizationDto.OrganizationName,
-                    RepositoryId = $"{repositoryDto.RepositoryId}",
-                    RepositoryName = repositoryDto.RepositoryName,
-                    BranchId = $"{branchDto.BranchId}",
-                    BranchName = branchDto.BranchName,
-                    CorrelationId = graceIds.CorrelationId
-                )
+    /// Use the Repository's recorded parents. A RepositoryReader need not have either parent role.
+    let private connectParameters (parseResult: ParseResult) (graceIds: GraceIds) (repositoryDto: RepositoryDto) =
+        let branchId =
+            tryGetExplicitValue parseResult Options.branchId
+            |> Option.defaultValue Guid.Empty
 
-            match getDirectoryVersionSelection parseResult with
-            | UseDirectoryVersionId directoryVersionId -> parameters.DirectoryVersionId <- directoryVersionId
-            | UseReferenceId referenceId -> parameters.ReferenceId <- $"{referenceId}"
-            | UseReferenceType referenceType -> parameters.ReferenceType <- getDiscriminatedUnionCaseName referenceType
-            | UseDefault -> ()
+        let branchName =
+            tryGetExplicitNonEmptyString parseResult Options.branchName
+            |> Option.defaultValue repositoryDto.DefaultBranchName
 
-            match! Branch.GetReferenceMaterializationBoundary parameters with
-            | Error error -> return Error error
-            | Ok returnValue ->
-                let boundary = returnValue.ReturnValue
+        let parameters =
+            Parameters.Branch.GetReferenceMaterializationBoundaryParameters(
+                OwnerId = $"{repositoryDto.OwnerId}",
+                OrganizationId = $"{repositoryDto.OrganizationId}",
+                RepositoryId = $"{repositoryDto.RepositoryId}",
+                RepositoryName = repositoryDto.RepositoryName,
+                BranchId = (if branchId = Guid.Empty then "" else string branchId),
+                BranchName = (if branchId = Guid.Empty then branchName else ""),
+                CorrelationId = graceIds.CorrelationId
+            )
 
-                if boundary.RepositoryId
-                   <> repositoryDto.RepositoryId
-                   || boundary.BranchId <> branchDto.BranchId
-                   || boundary.DirectoryId = DirectoryVersionId.Empty
-                   || String.IsNullOrWhiteSpace(string boundary.Sha256Hash)
-                   || String.IsNullOrWhiteSpace(string boundary.Blake3Hash)
-                   || String.IsNullOrWhiteSpace boundary.EventCursor then
-                    return Error(GraceError.Create "The server returned an invalid materialization boundary." graceIds.CorrelationId)
-                else
-                    return Ok boundary
-        }
+        match getDirectoryVersionSelection parseResult with
+        | UseDirectoryVersionId directoryVersionId -> parameters.DirectoryVersionId <- directoryVersionId
+        | UseReferenceId referenceId -> parameters.ReferenceId <- $"{referenceId}"
+        | UseReferenceType referenceType -> parameters.ReferenceType <- getDiscriminatedUnionCaseName referenceType
+        | UseDefault -> ()
+
+        parameters
 
     /// Ensures required command context is present.
     let private ensureConfigurationFileExists () =
@@ -554,8 +538,8 @@ module Connect =
         else
             Ok()
 
-    /// Reads owner organization repository from ParseResult, local configuration, or Grace ids.
-    let private getOwnerOrganizationRepository (graceIds: GraceIds) =
+    /// Fetch the full parent names only for the existing whole-root and configuration-only workflows.
+    let private getParents (graceIds: GraceIds) =
         task {
             let ownerParameters =
                 Parameters.Owner.GetOwnerParameters(OwnerId = graceIds.OwnerIdString, OwnerName = graceIds.OwnerName, CorrelationId = graceIds.CorrelationId)
@@ -573,6 +557,15 @@ module Connect =
 
             let! organizationResult = Organization.Get(organizationParameters)
 
+            match ownerResult, organizationResult with
+            | Ok owner, Ok org -> return Ok(owner.ReturnValue, org.ReturnValue)
+            | Error e, _
+            | _, Error e -> return Error e
+        }
+
+    /// Read the Repository before resolving the default Branch.
+    let private getRepository (graceIds: GraceIds) =
+        task {
             let repositoryParameters =
                 Parameters.Repository.GetRepositoryParameters(
                     OwnerId = graceIds.OwnerIdString,
@@ -586,11 +579,9 @@ module Connect =
 
             let! repositoryResult = Repository.Get(repositoryParameters)
 
-            match (ownerResult, organizationResult, repositoryResult) with
-            | (Ok owner, Ok organization, Ok repository) -> return Ok(owner.ReturnValue, organization.ReturnValue, repository.ReturnValue)
-            | (Error error, _, _) -> return Error error
-            | (_, Error error, _) -> return Error error
-            | (_, _, Error error) -> return Error error
+            return
+                repositoryResult
+                |> Result.map (fun result -> result.ReturnValue)
         }
 
     /// Reads branch for connect from ParseResult, local configuration, or Grace ids.
@@ -679,13 +670,8 @@ module Connect =
     /// Names the Connect error property that reports the optional working-directory update outcome.
     let internal updateOutcomeProperty = "Connect.UpdateOutcome"
 
-    /// Renders a failed optional update while preserving the successful configuration result in human and JSON output.
-    let internal renderConfiguredUpdateFailure (parseResult: ParseResult) (configuration: LocalOutputDto.ConnectDto) updateOutcome (error: GraceError) =
-        writeHumanLine parseResult $"[{Colors.Important}]Grace repository configuration remains saved.[/]"
-
-        error.enhance (configurationOutcomeProperty, "Configured")
-        |> ignore
-
+    /// Report the selected target and failure even when planning rejected the update before configuration was saved.
+    let private renderUpdateFailure (parseResult: ParseResult) (configuration: LocalOutputDto.ConnectDto) updateOutcome (error: GraceError) =
         error.enhance ("Connect.RepositoryId", configuration.RepositoryId)
         |> ignore
 
@@ -696,6 +682,15 @@ module Connect =
         |> ignore
 
         Error error |> renderOutput parseResult
+
+    /// Renders a failed optional update while preserving the successful configuration result in human and JSON output.
+    let internal renderConfiguredUpdateFailure (parseResult: ParseResult) configuration updateOutcome (error: GraceError) =
+        writeHumanLine parseResult $"[{Colors.Important}]Grace repository configuration remains saved.[/]"
+
+        error.enhance (configurationOutcomeProperty, "Configured")
+        |> ignore
+
+        renderUpdateFailure parseResult configuration updateOutcome error
 
     /// Renders a successful optional update with configuration and update outcomes as separate envelope facts.
     let internal renderConfiguredUpdateSuccess (parseResult: ParseResult) (configuration: LocalOutputDto.ConnectDto) updateOutcome correlationId =
@@ -796,6 +791,14 @@ module Connect =
             GraceError.Create (WorkingDirectoryUpdateContracts.Failure.reason failure) correlationId
             |> renderConfiguredUpdateFailure parseResult configuration "FinalizationIncomplete"
 
+    /// A rejected filtered update has not saved the selected configuration.
+    let internal renderFilteredWorkingDirectoryOutcome parseResult configuration correlationId outcome =
+        match outcome with
+        | WorkingDirectoryUpdateContracts.Outcome.Rejected failure ->
+            GraceError.Create (WorkingDirectoryUpdateContracts.Failure.reason failure) correlationId
+            |> renderUpdateFailure parseResult configuration "Rejected"
+        | _ -> renderWorkingDirectoryOutcome parseResult configuration correlationId outcome
+
     /// Identifies the one selected ZIP stream source before shared staging and WDU execution.
     type internal SelectedZipSource =
         | DirectZip of UriWithSharedAccessSignature
@@ -862,6 +865,204 @@ module Connect =
                 | Ok applicationResult -> return applicationResult
         }
 
+    /// Rebuild the complete visible graph bottom up. None of these IDs names a stored DirectoryVersion.
+    let private visibleStatus (repo: RepositoryDto) (read: ConnectReadDto) previous =
+        let parent (path: string) =
+            let i = path.LastIndexOf('/')
+            if i < 0 then Constants.RootDirectoryPath else path.Substring(0, i)
+
+        let byParent =
+            read.Files
+            |> Seq.groupBy (fun f -> parent f.RelativePath)
+            |> dict
+
+        let children = System.Collections.Generic.Dictionary<string, ResizeArray<DirectoryVersion>>()
+        let nodes = ResizeArray<DirectoryVersionDto>()
+        let mutable root = DirectoryVersion.Default
+
+        for path in
+            read.RelativeDirectories
+            |> Array.sortByDescending (fun path -> if path = Constants.RootDirectoryPath then 0 else path.Length) do
+            let files =
+                match byParent.TryGetValue path with
+                | true, xs -> ResizeArray<FileVersion>(xs)
+                | _ -> ResizeArray()
+
+            let sub =
+                match children.TryGetValue path with
+                | true, xs -> xs
+                | _ -> ResizeArray()
+
+            let entries =
+                [
+                    for d in sub -> DirectoryVersionPreimageEntry.Directory d.RelativePath d.Size d.Blake3Hash d.Sha256Hash
+                    for f in files -> DirectoryVersionPreimageEntry.File f.RelativePath f.Size f.Blake3Hash f.Sha256Hash
+                ]
+
+            let node =
+                DirectoryVersion.CreateWithHashes
+                    (Guid.NewGuid())
+                    repo.OwnerId
+                    repo.OrganizationId
+                    repo.RepositoryId
+                    path
+                    (computeSha256ForDirectoryEntries path entries)
+                    (computeBlake3ForDirectory path entries)
+                    (ResizeArray(sub |> Seq.map (fun d -> d.DirectoryVersionId)))
+                    files
+                    (getDirectorySize files)
+
+            nodes.Add { DirectoryVersionDto.Default with DirectoryVersion = node }
+
+            if path = Constants.RootDirectoryPath then
+                root <- node
+            else
+                let p = parent path
+                if not (children.ContainsKey p) then children.Add(p, ResizeArray())
+                children[ p ].Add node
+
+        let boundary = { read.Boundary with DirectoryId = root.DirectoryVersionId; Sha256Hash = root.Sha256Hash; Blake3Hash = root.Blake3Hash }
+
+        createTargetStatus previous boundary nodes
+        |> Result.map (fun status -> boundary, status)
+
+    /// Keep downloaded objects in preparation until both file hashes and the final access check succeed.
+    let private filteredReader (repo: RepositoryDto) (read: ConnectReadDto) correlationId downloadFailed =
+        let files =
+            read.Files
+            |> Seq.map (fun f -> f.RelativePath, f)
+            |> dict
+
+        { new WorkingDirectoryUpdateContracts.IPreparedContentReader with
+            member _.FilePaths = files.Keys
+            member _.Dispose() = ()
+
+            member _.OpenReadAsync(path, ct) =
+                task {
+                    let file = files[path]
+                    use output = new MemoryStream()
+
+                    let request: ManifestDownload.ManifestDownloadRequest =
+                        {
+                            OwnerId = string repo.OwnerId
+                            OwnerName = ""
+                            OrganizationId = string repo.OrganizationId
+                            OrganizationName = ""
+                            RepositoryId = string repo.RepositoryId
+                            RepositoryName = repo.RepositoryName
+                            ReferenceId = read.ReferenceId
+                            FileVersion = file
+                            OutputStream = Some output
+                            CorrelationId = correlationId
+                            ExpectedChunkingSuiteId = ChunkingSuiteId RabinChunking.SuiteName
+                        }
+
+                    if file.ContentReference.ReferenceType = FileContentReferenceType.FileManifest then
+                        match! ManifestDownload.downloadFile request with
+                        | Ok result when result.ReturnValue.UsedManifestDownload -> ()
+                        | Error error -> downloadFailed error
+                        | Ok _ -> invalidOp "The permitted file could not be downloaded. Check access and retry."
+                    else
+                        let parameters =
+                            Parameters.Storage.GetDownloadUriParameters(
+                                OwnerId = request.OwnerId,
+                                OrganizationId = request.OrganizationId,
+                                RepositoryId = request.RepositoryId,
+                                ReferenceId = read.ReferenceId,
+                                RelativePath = file.RelativePath,
+                                Sha256Hash = file.Sha256Hash,
+                                Blake3Hash = file.Blake3Hash,
+                                CorrelationId = correlationId
+                            )
+
+                        match! Storage.GetDownloadUri parameters with
+                        | Error error -> downloadFailed error
+                        | Ok uri ->
+                            use! stream =
+                                BlobClient(Uri(uri.ReturnValue))
+                                    .OpenReadAsync(cancellationToken = ct)
+
+                            if file.IsBinary then
+                                do! stream.CopyToAsync(output, ct)
+                            else
+                                use gzip = new Compression.GZipStream(stream, Compression.CompressionMode.Decompress)
+                                do! gzip.CopyToAsync(output, ct)
+
+                    let bytes = output.ToArray()
+
+                    if
+                        int64 bytes.Length <> file.Size
+                        || not (ConnectZipStaging.matchesHashes file.Sha256Hash file.Blake3Hash bytes)
+                    then
+                        invalidOp "The downloaded file does not match its declared size and hashes."
+
+                    return new MemoryStream(bytes, false) :> Stream
+                }
+        }
+
+    /// Repeat the same selection before applying. A changed Reference or visible file list invalidates preparation.
+    let private retrieveFiltered (parseResult: ParseResult) (graceIds: GraceIds) repo (read: ConnectReadDto) configurationOutput ct =
+        task {
+            let correlationId = graceIds.CorrelationId
+            let fail error = renderOutput parseResult (Error error)
+            let reject reason = fail (GraceError.Create reason correlationId)
+            let! previous = readGraceStatusFile ()
+
+            match visibleStatus repo read previous with
+            | Error error -> return reject error
+            | Ok (boundary, status) ->
+                match createPreparedManifest status with
+                | Error error -> return reject error
+                | Ok manifest ->
+                    // PreparedContent reports stream failures as text. Keep the SDK error and its correlation ID.
+                    let mutable downloadError = None
+
+                    let downloadFailed (error: GraceError) =
+                        downloadError <- Some error
+                        invalidOp error.Error
+
+                    use reader = filteredReader repo read correlationId downloadFailed
+
+                    match! WorkingDirectoryUpdateContracts.PreparedContent.create manifest reader ct with
+                    | Error reason ->
+                        match downloadError with
+                        | Some error -> return fail error
+                        | None -> return reject reason
+                    | Ok content ->
+                        try
+                            match! Branch.GetConnect(connectParameters parseResult graceIds repo) with
+                            | Error error -> return fail error
+                            | Ok current when serialize current.ReturnValue <> serialize read ->
+                                return reject "Access or the selected Reference changed. Retry Connect."
+                            | Ok _ ->
+                                match
+                                    WorkingDirectoryUpdateContracts.Target.create
+                                        boundary.RepositoryId
+                                        boundary.BranchId
+                                        boundary.DirectoryId
+                                        boundary.Sha256Hash
+                                        boundary.Blake3Hash
+                                    with
+                                | Error error -> return reject error
+                                | Ok target ->
+                                    // WDU saves the filtered configuration only once it can apply the plan.
+                                    let! outcome =
+                                        WorkingDirectoryUpdate.Connect.run
+                                            target
+                                            previous
+                                            status
+                                            content
+                                            boundary.EventCursor
+                                            (parseResult.GetValue Options.force)
+                                            correlationId
+                                            ct
+                                            WorkingDirectoryUpdate.Connect.none
+
+                                    return renderFilteredWorkingDirectoryOutcome parseResult configurationOutput correlationId outcome
+                        finally
+                            WorkingDirectoryUpdateContracts.PreparedContent.dispose content
+        }
+
     /// Coordinates retrieve default branch and write behavior for this CLI command path.
     let private retrieveDefaultBranchAndWrite
         (parseResult: ParseResult)
@@ -870,131 +1071,126 @@ module Connect =
         (ownerDto: OwnerDto)
         (organizationDto: OrganizationDto)
         (repositoryDto: RepositoryDto)
-        (branchDto: BranchDto)
+        (boundary: ReferenceMaterializationBoundaryDto)
         (configurationOutput: LocalOutputDto.ConnectDto)
         (cancellationToken: CancellationToken)
         =
         task {
             cancellationToken.ThrowIfCancellationRequested()
-            let! boundaryResult = resolveTargetMaterializationBoundary parseResult graceIds ownerDto organizationDto repositoryDto branchDto
+            let directoryVersionId = boundary.DirectoryId
 
-            match boundaryResult with
-            | Error error -> return renderConfiguredUpdateFailure parseResult configurationOutput "RetrievalFailed" error
-            | Ok boundary ->
-                let directoryVersionId = boundary.DirectoryId
+            let getDirectoryContentsParameters =
+                Parameters.DirectoryVersion.GetParameters(
+                    OwnerId = $"{ownerDto.OwnerId}",
+                    OrganizationId = $"{organizationDto.OrganizationId}",
+                    RepositoryId = $"{repositoryDto.RepositoryId}",
+                    DirectoryVersionId = $"{directoryVersionId}",
+                    CorrelationId = graceIds.CorrelationId
+                )
 
-                let getDirectoryContentsParameters =
-                    Parameters.DirectoryVersion.GetParameters(
-                        OwnerId = $"{ownerDto.OwnerId}",
-                        OrganizationId = $"{organizationDto.OrganizationId}",
-                        RepositoryId = $"{repositoryDto.RepositoryId}",
-                        DirectoryVersionId = $"{directoryVersionId}",
-                        CorrelationId = graceIds.CorrelationId
-                    )
+            writeHumanLine parseResult $"[{Colors.Important}]Retrieving all DirectoryVersions.[/]"
 
-                writeHumanLine parseResult $"[{Colors.Important}]Retrieving all DirectoryVersions.[/]"
+            let! directoryVersionsResult = DirectoryVersion.GetDirectoryVersionsRecursive(getDirectoryContentsParameters)
 
-                let! directoryVersionsResult = DirectoryVersion.GetDirectoryVersionsRecursive(getDirectoryContentsParameters)
+            let! zipSourceResult =
+                selectZipSourceWith
+                    (fun () ->
+                        task {
+                            let getZipFileParameters =
+                                Parameters.DirectoryVersion.GetZipFileParameters(
+                                    OwnerId = $"{ownerDto.OwnerId}",
+                                    OrganizationId = $"{organizationDto.OrganizationId}",
+                                    RepositoryId = $"{repositoryDto.RepositoryId}",
+                                    DirectoryVersionId = $"{directoryVersionId}",
+                                    CorrelationId = graceIds.CorrelationId
+                                )
 
-                let! zipSourceResult =
-                    selectZipSourceWith
-                        (fun () ->
-                            task {
-                                let getZipFileParameters =
-                                    Parameters.DirectoryVersion.GetZipFileParameters(
-                                        OwnerId = $"{ownerDto.OwnerId}",
-                                        OrganizationId = $"{organizationDto.OrganizationId}",
-                                        RepositoryId = $"{repositoryDto.RepositoryId}",
-                                        DirectoryVersionId = $"{directoryVersionId}",
-                                        CorrelationId = graceIds.CorrelationId
-                                    )
+                            writeHumanLine parseResult $"[{Colors.Important}]Retrieving zip file download uri.[/]"
+                            let! getZipFileResult = DirectoryVersion.GetZipFile(getZipFileParameters)
+                            writeHumanLine parseResult $"[{Colors.Important}]Finished getting zip file download uri.[/]"
 
-                                writeHumanLine parseResult $"[{Colors.Important}]Retrieving zip file download uri.[/]"
-                                let! getZipFileResult = DirectoryVersion.GetZipFile(getZipFileParameters)
-                                writeHumanLine parseResult $"[{Colors.Important}]Finished getting zip file download uri.[/]"
+                            return
+                                getZipFileResult
+                                |> Result.map (fun returnValue -> returnValue.ReturnValue)
+                        })
+                    retrieval
 
-                                return
-                                    getZipFileResult
-                                    |> Result.map (fun returnValue -> returnValue.ReturnValue)
-                            })
-                        retrieval
+            match (directoryVersionsResult, zipSourceResult) with
+            | (Ok directoryVerionsReturnValue, Ok zipSource) ->
+                writeHumanLine parseResult $"[{Colors.Important}]Retrieved all DirectoryVersions.[/]"
 
-                match (directoryVersionsResult, zipSourceResult) with
-                | (Ok directoryVerionsReturnValue, Ok zipSource) ->
-                    writeHumanLine parseResult $"[{Colors.Important}]Retrieved all DirectoryVersions.[/]"
+                let directoryVersionDtos = directoryVerionsReturnValue.ReturnValue
+                let! currentStatus = readGraceStatusFile ()
 
-                    let directoryVersionDtos = directoryVerionsReturnValue.ReturnValue
-                    let! currentStatus = readGraceStatusFile ()
-
-                    match createTargetStatus currentStatus boundary directoryVersionDtos with
+                match createTargetStatus currentStatus boundary directoryVersionDtos with
+                | Error error ->
+                    return
+                        GraceError.Create error graceIds.CorrelationId
+                        |> renderConfiguredUpdateFailure parseResult configurationOutput "RetrievalFailed"
+                | Ok targetStatus ->
+                    match createPreparedManifest targetStatus with
                     | Error error ->
                         return
                             GraceError.Create error graceIds.CorrelationId
                             |> renderConfiguredUpdateFailure parseResult configurationOutput "RetrievalFailed"
-                    | Ok targetStatus ->
-                        match createPreparedManifest targetStatus with
-                        | Error error ->
-                            return
-                                GraceError.Create error graceIds.CorrelationId
-                                |> renderConfiguredUpdateFailure parseResult configurationOutput "RetrievalFailed"
-                        | Ok manifest ->
-                            writeHumanLine parseResult $"[{Colors.Important}]Downloading and validating the selected zip file.[/]"
+                    | Ok manifest ->
+                        writeHumanLine parseResult $"[{Colors.Important}]Downloading and validating the selected zip file.[/]"
 
-                            let dependencies: ZipApplicationDependencies =
-                                {
-                                    OpenDirectZip =
-                                        fun sourceUri cancellationToken ->
-                                            let blobClient = BlobClient(sourceUri)
-                                            blobClient.OpenReadAsync(bufferSize = 64 * 1024, cancellationToken = cancellationToken)
-                                    UseCacheZip = ConnectCache.useVerifiedZip
-                                    StageZip = fun zipFile cancellationToken -> ConnectZipStaging.prepare manifest zipFile cancellationToken
-                                    ApplyPreparedContent =
-                                        fun preparedContent eventCursor force correlationId cancellationToken ->
-                                            task {
-                                                match
-                                                    WorkingDirectoryUpdateContracts.Target.create
-                                                        boundary.RepositoryId
-                                                        boundary.BranchId
-                                                        boundary.DirectoryId
-                                                        boundary.Sha256Hash
-                                                        boundary.Blake3Hash
-                                                    with
-                                                | Error error ->
-                                                    WorkingDirectoryUpdateContracts.PreparedContent.dispose preparedContent
-                                                    return Error(GraceError.Create error correlationId)
-                                                | Ok target ->
-                                                    let! outcome =
-                                                        WorkingDirectoryUpdate.Connect.run
-                                                            target
-                                                            currentStatus
-                                                            targetStatus
-                                                            preparedContent
-                                                            eventCursor
-                                                            force
-                                                            correlationId
-                                                            cancellationToken
-                                                            WorkingDirectoryUpdate.Connect.none
+                        let dependencies: ZipApplicationDependencies =
+                            {
+                                OpenDirectZip =
+                                    fun sourceUri cancellationToken ->
+                                        let blobClient = BlobClient(sourceUri)
+                                        blobClient.OpenReadAsync(bufferSize = 64 * 1024, cancellationToken = cancellationToken)
+                                UseCacheZip = ConnectCache.useVerifiedZip
+                                StageZip = fun zipFile cancellationToken -> ConnectZipStaging.prepare manifest zipFile cancellationToken
+                                ApplyPreparedContent =
+                                    fun preparedContent eventCursor force correlationId cancellationToken ->
+                                        task {
+                                            match
+                                                WorkingDirectoryUpdateContracts.Target.create
+                                                    boundary.RepositoryId
+                                                    boundary.BranchId
+                                                    boundary.DirectoryId
+                                                    boundary.Sha256Hash
+                                                    boundary.Blake3Hash
+                                                with
+                                            | Error error ->
+                                                WorkingDirectoryUpdateContracts.PreparedContent.dispose preparedContent
+                                                return Error(GraceError.Create error correlationId)
+                                            | Ok target ->
+                                                let! outcome =
+                                                    WorkingDirectoryUpdate.Connect.run
+                                                        target
+                                                        currentStatus
+                                                        targetStatus
+                                                        preparedContent
+                                                        eventCursor
+                                                        force
+                                                        correlationId
+                                                        cancellationToken
+                                                        WorkingDirectoryUpdate.Connect.none
 
-                                                    return Ok outcome
-                                            }
-                                }
+                                                return Ok outcome
+                                        }
+                            }
 
-                            let! outcomeResult =
-                                applySelectedZipWith
-                                    dependencies
-                                    zipSource
-                                    (string boundary.RepositoryId)
-                                    (string boundary.DirectoryId)
-                                    boundary.EventCursor
-                                    (parseResult.GetValue(Options.force))
-                                    graceIds.CorrelationId
-                                    cancellationToken
+                        let! outcomeResult =
+                            applySelectedZipWith
+                                dependencies
+                                zipSource
+                                (string boundary.RepositoryId)
+                                (string boundary.DirectoryId)
+                                boundary.EventCursor
+                                (parseResult.GetValue(Options.force))
+                                graceIds.CorrelationId
+                                cancellationToken
 
-                            match outcomeResult with
-                            | Error error -> return renderConfiguredUpdateFailure parseResult configurationOutput "RetrievalFailed" error
-                            | Ok outcome -> return renderWorkingDirectoryOutcome parseResult configurationOutput graceIds.CorrelationId outcome
-                | (Error error, _) -> return renderConfiguredUpdateFailure parseResult configurationOutput "RetrievalFailed" error
-                | (_, Error error) -> return renderConfiguredUpdateFailure parseResult configurationOutput "RetrievalFailed" error
+                        match outcomeResult with
+                        | Error error -> return renderConfiguredUpdateFailure parseResult configurationOutput "RetrievalFailed" error
+                        | Ok outcome -> return renderWorkingDirectoryOutcome parseResult configurationOutput graceIds.CorrelationId outcome
+            | (Error error, _) -> return renderConfiguredUpdateFailure parseResult configurationOutput "RetrievalFailed" error
+            | (_, Error error) -> return renderConfiguredUpdateFailure parseResult configurationOutput "RetrievalFailed" error
         }
 
     /// Runs the materialization branch only when Connect explicitly requested retrieval.
@@ -1045,59 +1241,121 @@ module Connect =
                     | Ok () ->
                         do! Auth.ensureAccessToken parseResult
 
-                        let! ownerOrgRepoResult = getOwnerOrganizationRepository graceIds
+                        match! getRepository graceIds with
+                        | Error e -> return renderOutput parseResult (Error e)
+                        | Ok repo ->
+                            let retrieve = parseResult.GetValue Options.retrieveDefaultBranch
 
-                        match ownerOrgRepoResult with
-                        | Ok (ownerDto, organizationDto, repositoryDto) ->
-                            writeHumanLine parseResult $"[{Colors.Important}]Found owner, organization, and repository.[/]"
+                            let! selection =
+                                task {
+                                    if not retrieve then
+                                        return Ok None
+                                    else
+                                        match! Branch.GetConnect(connectParameters parseResult graceIds repo) with
+                                        | Error e -> return Error e
+                                        | Ok result ->
+                                            let read = result.ReturnValue
 
-                            let! branchResult = getBranchForConnect parseResult graceIds ownerDto organizationDto repositoryDto
+                                            if read.Boundary.RepositoryId <> repo.RepositoryId
+                                               || read.Boundary.BranchId = Guid.Empty
+                                               || read.ReferenceId = Guid.Empty
+                                               || String.IsNullOrWhiteSpace read.Boundary.EventCursor then
+                                                return Error(GraceError.Create "Invalid Connect selection." graceIds.CorrelationId)
+                                            else
+                                                return Ok(Some read)
+                                }
 
-                            match branchResult with
-                            | Ok branchDto ->
-                                writeHumanLine parseResult $"[{Colors.Important}]Retrieved branch {branchDto.BranchName}.[/]"
-                                // Write the new configuration to the config file.
-                                let newConfig = Current()
-                                newConfig.OwnerId <- ownerDto.OwnerId
-                                newConfig.OwnerName <- ownerDto.OwnerName
-                                newConfig.OrganizationId <- organizationDto.OrganizationId
-                                newConfig.OrganizationName <- organizationDto.OrganizationName
-                                newConfig.RepositoryId <- repositoryDto.RepositoryId
-                                newConfig.RepositoryName <- repositoryDto.RepositoryName
-                                newConfig.BranchId <- branchDto.BranchId
-                                newConfig.BranchName <- branchDto.BranchName
-                                newConfig.DefaultBranchName <- repositoryDto.DefaultBranchName
-                                newConfig.ObjectStorageProvider <- repositoryDto.ObjectStorageProvider
-                                updateConfigurationForCommand newConfig
-                                reloadConfiguration ()
-                                writeHumanLine parseResult $"[{Colors.Important}]Wrote new Grace configuration file.[/]"
+                            match selection with
+                            | Error e -> return renderOutput parseResult (Error e)
+                            | Ok selected ->
+                                let filtered =
+                                    selected
+                                    |> Option.filter (fun selection -> selection.Filtered)
 
-                                let retrieveDefaultBranch = parseResult.GetValue(Options.retrieveDefaultBranch)
-                                let configurationOutput = toConnectDto ownerDto organizationDto repositoryDto branchDto false
+                                let! details =
+                                    task {
+                                        match filtered, retrieval with
+                                        | Some _, ConnectCache.Required _ ->
+                                            return
+                                                Error(
+                                                    GraceError.Create
+                                                        "Filtered Connect cannot use a whole-root Cache. Remove --cache-required."
+                                                        graceIds.CorrelationId
+                                                )
+                                        | Some read, _ ->
+                                            return
+                                                Ok(
+                                                    { OwnerDto.Default with OwnerId = repo.OwnerId; OwnerName = graceIds.OwnerName },
+                                                    { OrganizationDto.Default with
+                                                        OrganizationId = repo.OrganizationId
+                                                        OrganizationName = graceIds.OrganizationName
+                                                    },
+                                                    { BranchDto.Default with BranchId = read.Boundary.BranchId; BranchName = read.BranchName }
+                                                )
+                                        | None, _ ->
+                                            match! getParents graceIds with
+                                            | Error e -> return Error e
+                                            | Ok (owner, org) ->
+                                                match! getBranchForConnect parseResult graceIds owner org repo with
+                                                | Error e -> return Error e
+                                                | Ok branch when
+                                                    selected
+                                                    |> Option.exists (fun read -> read.Boundary.BranchId <> branch.BranchId)
+                                                    ->
+                                                    return Error(GraceError.Create "Branch changed during Connect." graceIds.CorrelationId)
+                                                | Ok branch -> return Ok(owner, org, branch)
+                                    }
 
-                                let! retrieveExitCode =
-                                    retrieveWhenRequested retrieveDefaultBranch (fun () ->
-                                        retrieveAfterConfiguration parseResult configurationOutput graceIds.CorrelationId (fun () ->
-                                            retrieveDefaultBranchAndWrite
-                                                parseResult
-                                                retrieval
-                                                graceIds
-                                                ownerDto
-                                                organizationDto
-                                                repositoryDto
-                                                branchDto
-                                                configurationOutput
-                                                cancellationToken))
+                                match details with
+                                | Error e -> return renderOutput parseResult (Error e)
+                                | Ok (owner, org, branch) ->
+                                    let config = Current()
+                                    config.OwnerId <- owner.OwnerId
+                                    config.OwnerName <- owner.OwnerName
+                                    config.OrganizationId <- org.OrganizationId
+                                    config.OrganizationName <- org.OrganizationName
+                                    config.RepositoryId <- repo.RepositoryId
+                                    config.RepositoryName <- repo.RepositoryName
+                                    config.BranchId <- branch.BranchId
+                                    config.BranchName <- branch.BranchName
+                                    config.DefaultBranchName <- repo.DefaultBranchName
+                                    config.ObjectStorageProvider <- repo.ObjectStorageProvider
 
-                                match retrieveExitCode with
-                                | Some exitCode -> return exitCode
-                                | None ->
-                                    return
-                                        GraceReturnValue.Create configurationOutput (getCorrelationId parseResult)
-                                        |> Ok
-                                        |> renderOutput parseResult
-                            | Error error -> return (Error error |> renderOutput parseResult)
-                        | Error error -> return (Error error |> renderOutput parseResult)
+                                    config.FilteredReferenceId <-
+                                        filtered
+                                        |> Option.map (fun read -> read.ReferenceId)
+                                        |> Option.defaultValue Guid.Empty
+
+                                    if filtered.IsNone then
+                                        updateConfigurationForCommand config
+                                        reloadConfiguration ()
+
+                                    let output = toConnectDto owner org repo branch false
+
+                                    match selected with
+                                    | None ->
+                                        return
+                                            GraceReturnValue.Create output graceIds.CorrelationId
+                                            |> Ok
+                                            |> renderOutput parseResult
+                                    | Some read when read.Filtered ->
+                                        try
+                                            return! retrieveFiltered parseResult graceIds repo read output cancellationToken
+                                        finally
+                                            resetConfiguration ()
+                                    | Some read ->
+                                        return!
+                                            retrieveAfterConfiguration parseResult output graceIds.CorrelationId (fun () ->
+                                                retrieveDefaultBranchAndWrite
+                                                    parseResult
+                                                    retrieval
+                                                    graceIds
+                                                    owner
+                                                    org
+                                                    repo
+                                                    read.Boundary
+                                                    output
+                                                    cancellationToken)
         }
 
     /// Rejects invalid Cache selection before Connect creates or changes repository-local configuration.

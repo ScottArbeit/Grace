@@ -54,6 +54,11 @@ import {
     BranchVersionReturnValueToJSON,
 } from '../models/BranchVersionReturnValue.js';
 import {
+    type ConnectReadReturnValue,
+    ConnectReadReturnValueFromJSON,
+    ConnectReadReturnValueToJSON,
+} from '../models/ConnectReadReturnValue.js';
+import {
     type CreateBranchParameters,
     CreateBranchParametersFromJSON,
     CreateBranchParametersToJSON,
@@ -221,6 +226,10 @@ export interface GetBranchReferenceRequest {
 
 export interface GetBranchVersionRequest {
     getBranchVersionParameters: GetBranchVersionParameters;
+}
+
+export interface GetConnectRequest {
+    getReferenceMaterializationBoundaryParameters: GetReferenceMaterializationBoundaryParameters;
 }
 
 export interface GetParentBranchRequest {
@@ -1197,6 +1206,63 @@ export class BranchesApi extends runtime.BaseAPI {
      */
     async getBranchVersion(requestParameters: GetBranchVersionRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<BranchVersionReturnValue> {
         const response = await this.getBranchVersionRaw(requestParameters, initOverrides);
+        return await response.value();
+    }
+
+    /**
+     * Creates request options for getConnect without sending the request
+     */
+    async getConnectRequestOpts(requestParameters: GetConnectRequest): Promise<runtime.RequestOpts> {
+        if (requestParameters['getReferenceMaterializationBoundaryParameters'] == null) {
+            throw new runtime.RequiredError(
+                'getReferenceMaterializationBoundaryParameters',
+                'Required parameter "getReferenceMaterializationBoundaryParameters" was null or undefined when calling getConnect().'
+            );
+        }
+
+        const queryParameters: any = {};
+
+        const headerParameters: runtime.HTTPHeaders = {};
+
+        headerParameters['Content-Type'] = 'application/json';
+
+        if (this.configuration && this.configuration.accessToken) {
+            const token = this.configuration.accessToken;
+            const tokenString = await token("bearerAuth", []);
+
+            if (tokenString) {
+                headerParameters["Authorization"] = `Bearer ${tokenString}`;
+            }
+        }
+
+        let urlPath = `/branch/getConnect`;
+
+        return {
+            path: urlPath,
+            method: 'POST',
+            headers: headerParameters,
+            query: queryParameters,
+            body: GetReferenceMaterializationBoundaryParametersToJSON(requestParameters['getReferenceMaterializationBoundaryParameters']),
+        };
+    }
+
+    /**
+     * Requires RepositoryRead and BranchRead. The same selection as getReferenceMaterializationBoundary returns a whole root for ZIP retrieval or a filtered list for per-file retrieval. Repeat the read before applying a filtered result. Discard staged files if the selection or visibility changed.
+     * Select a Reference for Connect.
+     */
+    async getConnectRaw(requestParameters: GetConnectRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<ConnectReadReturnValue>> {
+        const requestOptions = await this.getConnectRequestOpts(requestParameters);
+        const response = await this.request(requestOptions, initOverrides);
+
+        return new runtime.JSONApiResponse(response, (jsonValue) => ConnectReadReturnValueFromJSON(jsonValue));
+    }
+
+    /**
+     * Requires RepositoryRead and BranchRead. The same selection as getReferenceMaterializationBoundary returns a whole root for ZIP retrieval or a filtered list for per-file retrieval. Repeat the read before applying a filtered result. Discard staged files if the selection or visibility changed.
+     * Select a Reference for Connect.
+     */
+    async getConnect(requestParameters: GetConnectRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<ConnectReadReturnValue> {
+        const response = await this.getConnectRaw(requestParameters, initOverrides);
         return await response.value();
     }
 

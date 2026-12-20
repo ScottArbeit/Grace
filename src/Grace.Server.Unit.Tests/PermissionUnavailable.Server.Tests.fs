@@ -188,6 +188,17 @@ type PermissionUnavailableTests() =
             Assert.That(deniedBody, Does.Not.Contain "reached")
         }
 
+    /// A tree read cannot turn an unavailable rules grain into a missing result or an unrestricted tree.
+    [<Test>]
+    member _.TreeReadReportsPermissionStoreFailure() =
+        task {
+            let context = createContext false None
+            context.Items[ Constants.CorrelationId ] <- "tree-policy-test"
+            let unavailable _ = Task.FromException<Grace.Types.Common.PathPermission list>(TimeoutException privateDetail)
+            let! result = run (CompleteTree.withRules unavailable (fun _ -> reached)) context
+            assertUnavailable result
+        }
+
     /// With the loader throwing, a route guard answers two repositories it can't check with the same status and body:
     /// the answer doesn't depend on which repository the request names.
     [<Test>]
