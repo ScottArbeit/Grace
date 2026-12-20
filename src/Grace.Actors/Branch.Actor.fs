@@ -931,21 +931,63 @@ module Branch =
                     | ReminderTypes.PhysicalDeletion, ReminderState.BranchPhysicalDeletion physicalDeletionReminderState ->
                         this.correlationId <- physicalDeletionReminderState.CorrelationId
 
-                        do! this.EraseBranch this.correlationId
+                        // The References follow the current delete through its LogicalDeleted event (#1405). If that
+                        // event never reached Service Bus, or its cascade hasn't finished, some References still need
+                        // it: try to send the stored event again and keep the Branch. The retryable error makes the
+                        // Reminder actor defer this same reminder by the usual delay, so other due reminders go first,
+                        // and a later delivery erases once the cascade is done.
+                        let undoneBy, currentDeletes = ReferenceCascade.deletionHistory state.State
 
-                        log.LogInformation(
-                            "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for branch; RepositoryId: {repositoryId}; BranchId: {branchId}; BranchName: {branchName}; ParentBranchId: {parentBranchId}; deleteReason: {deleteReason}.",
-                            getCurrentInstantExtended (),
-                            getMachineName,
-                            physicalDeletionReminderState.CorrelationId,
-                            physicalDeletionReminderState.RepositoryId,
-                            physicalDeletionReminderState.BranchId,
-                            physicalDeletionReminderState.BranchName,
-                            physicalDeletionReminderState.ParentBranchId,
-                            physicalDeletionReminderState.DeleteReason
-                        )
+                        let deletion =
+                            currentDeletes
+                            |> List.find (fun deletion -> deletion.Metadata.CorrelationId = physicalDeletionReminderState.CorrelationId)
 
-                        return Ok()
+                        let! histories = getReferenceHistories branchDto.RepositoryId branchDto.BranchId this.correlationId
+                        let pending = ReferenceCascade.plan (Some deletion) undoneBy histories
+
+                        if pending.Length > 0 then
+                            // The resend carries the original delete's time, so the References' retention counts from
+                            // it (decision 13A). Only this recovery path adds the property; the stored event is unchanged.
+                            let resendMetadata = { deletion.Metadata with Properties = Dictionary<string, string>(deletion.Metadata.Properties) }
+                            resendMetadata.Properties[ ReferenceCascade.RetentionStartsAt ] <- formatInstantExtended deletion.Metadata.Timestamp
+
+                            let! accepted = tryPublishGraceEvent (GraceEvent.BranchEvent { deletion with Metadata = resendMetadata }) resendMetadata
+                            let outcome = if accepted then "Service Bus accepted it" else "Service Bus did not accept it"
+
+                            log.LogInformation(
+                                "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Kept a deleted branch whose References still need its delete; tried to send its LogicalDeleted event again and {Outcome}; RepositoryId: {repositoryId}; BranchId: {branchId}; References pending: {pendingCount}.",
+                                getCurrentInstantExtended (),
+                                getMachineName,
+                                physicalDeletionReminderState.CorrelationId,
+                                outcome,
+                                physicalDeletionReminderState.RepositoryId,
+                                physicalDeletionReminderState.BranchId,
+                                pending.Length
+                            )
+
+                            return
+                                Error(
+                                    (GraceError.Create
+                                        $"Branch {branchDto.BranchId} is kept: {pending.Length} of its References still need its delete. Tried to send its LogicalDeleted event again, and {outcome}."
+                                        this.correlationId)
+                                        .enhance ("IsRetryable", "true")
+                                )
+                        else
+                            do! this.EraseBranch this.correlationId
+
+                            log.LogInformation(
+                                "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for branch; RepositoryId: {repositoryId}; BranchId: {branchId}; BranchName: {branchName}; ParentBranchId: {parentBranchId}; deleteReason: {deleteReason}.",
+                                getCurrentInstantExtended (),
+                                getMachineName,
+                                physicalDeletionReminderState.CorrelationId,
+                                physicalDeletionReminderState.RepositoryId,
+                                physicalDeletionReminderState.BranchId,
+                                physicalDeletionReminderState.BranchName,
+                                physicalDeletionReminderState.ParentBranchId,
+                                physicalDeletionReminderState.DeleteReason
+                            )
+
+                            return Ok()
                     | reminderType, state ->
                         return
                             Error(
