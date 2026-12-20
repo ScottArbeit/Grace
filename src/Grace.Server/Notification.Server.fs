@@ -926,10 +926,6 @@ module Notification =
                     | Permitted -> Some(connectionId, generation)
                     | _ -> None)
 
-            // Decisions await reads, so a connection may have switched Branches or disconnected meanwhile. Send only to
-            // the registrations that were decided and are still current.
-            let delivered = currentBranchRecipientsStillRegistered payload.RepositoryId payload.BranchId permitted
-
             let unavailable =
                 decisions
                 |> Array.choose (fun (_, _, permission) ->
@@ -946,6 +942,10 @@ module Notification =
                     correlationId,
                     payload.ReferenceId
                 )
+
+            // Decisions await reads, so a connection may have switched Branches or disconnected meanwhile. Send only to
+            // the registrations that were decided and are still current.
+            let delivered = currentBranchRecipientsStillRegistered payload.RepositoryId payload.BranchId permitted
 
             if delivered.Length > 0 && not (isNull hubContext) then
                 do!

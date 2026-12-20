@@ -1534,6 +1534,26 @@ type NotificationServerTests() =
             )
         }
 
+    /// Proves that a Watch connection registering again on the same Branch while a delivery is deciding its recipients is
+    /// superseded for that one delivery, since its decided registration is no longer current, while the other current
+    /// recipient is reached; the next delivery on that Branch reaches both.
+    [<Test>]
+    member this.CurrentBranchDeliverySupersedesSameBranchRegistrationDuringEvaluation() =
+        task {
+            let! changing, staying, heldResult, heldReached, nextReached, previousAgainReached =
+                this.HeldDeliveryAsync (fun connectionId repositoryId previousBranchId _ ->
+                    registerCurrentBranchRecipient connectionId (watchPrincipal "changing-user") repositoryId previousBranchId)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(heldReached, Is.EqualTo([| staying |]))
+                    Assert.That(heldResult.Delivered, Is.EqualTo(1))
+                    Assert.That(heldResult.Superseded, Is.EqualTo(1))
+                    Assert.That(nextReached, Is.Empty)
+                    Assert.That(previousAgainReached, Is.EqualTo(Array.sort [| changing; staying |])))
+            )
+        }
+
     /// Measures the per-recipient cost of one public-Branch delivery with the real permission evaluator: role-assignment
     /// reads grow linearly with registered connections, and the Branch-audience rule adds no read for public work.
     [<Test>]
