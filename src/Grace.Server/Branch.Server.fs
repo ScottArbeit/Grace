@@ -3523,73 +3523,81 @@ module Branch =
                             context
                             |> result400BadRequest (badRequest "Reference reveal operationId is required.")
                     else
-                        let referenceActorProxy = Reference.CreateActorProxy parameters.ReferenceId repositoryId correlationId
-                        let! referenceDto = referenceActorProxy.Get correlationId
+                        let branchActorProxy = Branch.CreateActorProxy graceIds.BranchId repositoryId correlationId
+                        let! branchDto = branchActorProxy.Get correlationId
 
-                        if referenceDto.ReferenceId = ReferenceId.Empty then
+                        // Reads check the Branch before the Reference, so a reveal on a Branch the public can't see
+                        // would be recorded and disclose nothing. It's refused before the Reference is read.
+                        if branchDto.Visibility = ResourceVisibility.Private
+                           && branchDto.Ownership = ResourceOwnership.ContributorOwned then
                             return!
                                 context
-                                |> result400BadRequest (badRequest (ReferenceError.getErrorMessage ReferenceError.ReferenceIdDoesNotExist))
-                        elif referenceDto.RepositoryId <> repositoryId
-                             || referenceDto.BranchId <> graceIds.BranchId then
-                            return!
-                                context
-                                |> result400BadRequest (badRequest (ReferenceError.getErrorMessage ReferenceError.ReferenceIdDoesNotExist))
+                                |> result400BadRequest (badRequest "Reference reveal requires a Branch the public can already see.")
                         else
-                            let branchActorProxy = Branch.CreateActorProxy graceIds.BranchId repositoryId correlationId
-                            let! branchDto = branchActorProxy.Get correlationId
+                            let referenceActorProxy = Reference.CreateActorProxy parameters.ReferenceId repositoryId correlationId
+                            let! referenceDto = referenceActorProxy.Get correlationId
 
-                            let revealPrincipal =
-                                PrincipalMapper.tryGetUserId context.User
-                                |> Option.defaultValue String.Empty
-
-                            let metadata = EventMetadata.New correlationId revealPrincipal
-                            metadata.Properties[ nameof RepositoryId ] <- $"{repositoryId}"
-                            metadata.Properties[ nameof OwnerId ] <- $"{graceIds.OwnerId}"
-                            metadata.Properties[ nameof OrganizationId ] <- $"{graceIds.OrganizationId}"
-                            metadata.Properties[ nameof BranchId ] <- $"{graceIds.BranchId}"
-                            metadata.Properties[ nameof ReferenceId ] <- $"{parameters.ReferenceId}"
-                            metadata.Properties[ "ReferenceRevealOperationId" ] <- parameters.OperationId
-
-                            referenceDto
-                            |> tryGetTerminalPromotionSetForReveal
-                            |> Option.iter (fun promotionSetId ->
-                                metadata.Properties[ nameof PromotionSetId ] <- $"{promotionSetId}"
-                                metadata.Properties[ "TerminalPromotionReferenceId" ] <- $"{parameters.ReferenceId}")
-
-                            /// Runs the durable actor transition after route-local reveal preconditions have passed or replay is detected.
-                            let executeReveal () =
-                                task {
-                                    match!
-                                        referenceActorProxy.Handle
-                                            (Grace.Types.Reference.ReferenceCommand.Reveal(parameters.OperationId, parameters.Reason))
-                                            metadata
-                                        with
-                                    | Ok revealReturnValue ->
-                                        let graceReturnValue =
-                                            (GraceReturnValue.Create revealReturnValue.ReturnValue correlationId)
-                                                .enhance(parameterDictionary)
-                                                .enhance(nameof OwnerId, graceIds.OwnerId)
-                                                .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                                                .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                                                .enhance(nameof BranchId, graceIds.BranchId)
-                                                .enhance(nameof ReferenceId, parameters.ReferenceId)
-                                                .enhance ("Path", context.Request.Path.Value)
-
-                                        return! context |> result200Ok graceReturnValue
-                                    | Error error -> return! context |> result400BadRequest error
-                                }
-
-                            if referenceDto.Visibility = ResourceVisibility.Public
-                               && referenceDto.LastRevealOperationId = Some parameters.OperationId then
-                                return! executeReveal ()
+                            if referenceDto.ReferenceId = ReferenceId.Empty then
+                                return!
+                                    context
+                                    |> result400BadRequest (badRequest (ReferenceError.getErrorMessage ReferenceError.ReferenceIdDoesNotExist))
+                            elif referenceDto.RepositoryId <> repositoryId
+                                 || referenceDto.BranchId <> graceIds.BranchId then
+                                return!
+                                    context
+                                    |> result400BadRequest (badRequest (ReferenceError.getErrorMessage ReferenceError.ReferenceIdDoesNotExist))
                             else
-                                match! validateRevealGraph repositoryId referenceDto correlationId with
-                                | Error error -> return! context |> result400BadRequest error
-                                | Ok () ->
-                                    match! validateRevealLinks context branchDto repositoryId parameters.ReferenceId referenceDto correlationId with
+                                let revealPrincipal =
+                                    PrincipalMapper.tryGetUserId context.User
+                                    |> Option.defaultValue String.Empty
+
+                                let metadata = EventMetadata.New correlationId revealPrincipal
+                                metadata.Properties[ nameof RepositoryId ] <- $"{repositoryId}"
+                                metadata.Properties[ nameof OwnerId ] <- $"{graceIds.OwnerId}"
+                                metadata.Properties[ nameof OrganizationId ] <- $"{graceIds.OrganizationId}"
+                                metadata.Properties[ nameof BranchId ] <- $"{graceIds.BranchId}"
+                                metadata.Properties[ nameof ReferenceId ] <- $"{parameters.ReferenceId}"
+                                metadata.Properties[ "ReferenceRevealOperationId" ] <- parameters.OperationId
+
+                                referenceDto
+                                |> tryGetTerminalPromotionSetForReveal
+                                |> Option.iter (fun promotionSetId ->
+                                    metadata.Properties[ nameof PromotionSetId ] <- $"{promotionSetId}"
+                                    metadata.Properties[ "TerminalPromotionReferenceId" ] <- $"{parameters.ReferenceId}")
+
+                                /// Runs the durable actor transition after route-local reveal preconditions have passed or replay is detected.
+                                let executeReveal () =
+                                    task {
+                                        match!
+                                            referenceActorProxy.Handle
+                                                (Grace.Types.Reference.ReferenceCommand.Reveal(parameters.OperationId, parameters.Reason))
+                                                metadata
+                                            with
+                                        | Ok revealReturnValue ->
+                                            let graceReturnValue =
+                                                (GraceReturnValue.Create revealReturnValue.ReturnValue correlationId)
+                                                    .enhance(parameterDictionary)
+                                                    .enhance(nameof OwnerId, graceIds.OwnerId)
+                                                    .enhance(nameof OrganizationId, graceIds.OrganizationId)
+                                                    .enhance(nameof RepositoryId, graceIds.RepositoryId)
+                                                    .enhance(nameof BranchId, graceIds.BranchId)
+                                                    .enhance(nameof ReferenceId, parameters.ReferenceId)
+                                                    .enhance ("Path", context.Request.Path.Value)
+
+                                            return! context |> result200Ok graceReturnValue
+                                        | Error error -> return! context |> result400BadRequest error
+                                    }
+
+                                if referenceDto.Visibility = ResourceVisibility.Public
+                                   && referenceDto.LastRevealOperationId = Some parameters.OperationId then
+                                    return! executeReveal ()
+                                else
+                                    match! validateRevealGraph repositoryId referenceDto correlationId with
                                     | Error error -> return! context |> result400BadRequest error
-                                    | Ok () -> return! executeReveal ()
+                                    | Ok () ->
+                                        match! validateRevealLinks context branchDto repositoryId parameters.ReferenceId referenceDto correlationId with
+                                        | Error error -> return! context |> result400BadRequest error
+                                        | Ok () -> return! executeReveal ()
                 with
                 | ex ->
                     let duration_ms = getDurationRightAligned_ms startTime
