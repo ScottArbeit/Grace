@@ -1250,16 +1250,26 @@ module Notification =
                     |> Option.map (fun (promotionSet, _) -> promotionSetDtoAllowsPublicProjection promotionSet)
             }
 
+        /// Converts a current Reference read into a public projection decision: `None` when the Reference does not exist.
+        let internal referenceProjectionOf (referenceDto: ReferenceDto) =
+            if referenceDto.ReferenceId = ReferenceId.Empty then
+                None
+            else
+                Some(referenceDtoAllowsPublicProjection referenceDto)
+
         /// Re-reads a Reference before public projection so SignalR, automation, and webhook fanout use current visibility.
         let private currentReferenceAllowsPublicProjection repositoryId referenceId correlationId =
             task {
                 let! referenceDto = getReferenceDto referenceId repositoryId correlationId
-
-                if referenceDto.ReferenceId = ReferenceId.Empty then
-                    return None
-                else
-                    return Some(referenceDtoAllowsPublicProjection referenceDto)
+                return referenceProjectionOf referenceDto
             }
+
+        /// Decides whether same-branch Watch may deliver a Reference from its current read. A deleted or missing Reference
+        /// stays silent. A live Reference keeps delivery to the Branch's registered watchers, private or not: narrowing a
+        /// private Reference to its visible audience is an open product choice for Issue #649.
+        let internal currentBranchReferenceIsLive (referenceDto: ReferenceDto) =
+            referenceDto.ReferenceId <> ReferenceId.Empty
+            && referenceDto.DeletedAt.IsNone
 
         /// Applies the current reference visibility decision before SignalR clients receive reference ids.
         let internal shouldNotifyReferenceProjection currentReferenceProjection =
@@ -1285,25 +1295,6 @@ module Notification =
             | true, rawValue -> parseGuid rawValue
             | _ -> None
 
-        /// Determines whether an artifact's type establishes that it belongs to the PromotionSet actor that created it.
-        /// Only the PromotionSet conflict report qualifies, so only it may treat ActorId as its owning PromotionSet.
-        let internal isPromotionSetOwnedArtifact (artifactEvent: Grace.Types.Artifact.ArtifactEvent) =
-            String.Equals(artifactEvent.ArtifactType, "ConflictReport", StringComparison.OrdinalIgnoreCase)
-
-        /// Determines whether an event can only come from a PromotionSet, so a missing PromotionSet id means its source
-        /// cannot be established and public fanout must be suppressed.
-        let internal requiresPromotionSetSource graceEvent =
-            match graceEvent with
-            | PromotionSetEvent _
-            | ReviewEvent _ -> true
-            | QueueEvent queueEvent ->
-                match queueEvent.Event with
-                | PromotionQueueEventType.PromotionSetEnqueued _
-                | PromotionQueueEventType.PromotionSetDequeued _ -> true
-                | _ -> false
-            | ArtifactEvent artifactEvent -> isPromotionSetOwnedArtifact artifactEvent
-            | _ -> false
-
         /// Extracts the PromotionSet id that owns review, queue, validation, artifact, or work-item projection side effects.
         let internal tryGetPromotionSetProjectionId graceEvent =
             match graceEvent with
@@ -1328,19 +1319,57 @@ module Notification =
             | ValidationResultEvent validationResultEvent ->
                 match validationResultEvent.Event with
                 | ValidationResultEventType.Recorded result -> result.PromotionSetId
-            | ArtifactEvent artifactEvent ->
-                tryGetPromotionSetIdFromMetadata artifactEvent.Metadata
-                |> Option.orElseWith (fun () ->
-                    if isPromotionSetOwnedArtifact artifactEvent then
-                        tryGetMetadataGuid "ActorId" artifactEvent.Metadata
-                    else
-                        None)
+            | ArtifactEvent artifactEvent -> tryGetPromotionSetIdFromMetadata artifactEvent.Metadata
             | WorkItemEvent workItemEvent ->
                 match workItemEvent.Event with
                 | WorkItemEventType.PromotionSetLinked promotionSetId
                 | WorkItemEventType.PromotionSetUnlinked promotionSetId -> Some promotionSetId
                 | _ -> tryGetPromotionSetIdFromMetadata workItemEvent.Metadata
             | _ -> None
+
+        /// Names the producer behind an event's public projection, so each producer family has its own current-source
+        /// rule instead of one fallback that publishes anything without a PromotionSet.
+        type internal PublicProjectionSource =
+            /// The event belongs to this PromotionSet, from its payload or its creation stamp; fanout rechecks it.
+            | OwningPromotionSet of PromotionSetId
+            /// The event can only come from a PromotionSet but names none, so its source cannot be established.
+            | UnestablishedPromotionSet
+            /// An artifact created on its own through the artifact routes, with no PromotionSet creation stamp.
+            | IndependentArtifact
+            /// Repository validation configuration, or a validation result that names no PromotionSet.
+            | RepositoryValidation
+            /// A WorkItem event with no PromotionSet link or stamp.
+            | StandaloneWorkItem
+            /// An event family that has no automation or webhook projection.
+            | NotPubliclyProjected
+
+        /// Classifies a non-Reference event by its producer. PromotionSet, review and queue membership events need a
+        /// PromotionSet; artifacts, validation and WorkItems publish on their own unless they carry a PromotionSet.
+        let internal classifyPublicProjectionSource graceEvent =
+            match tryGetPromotionSetProjectionId graceEvent with
+            | Some promotionSetId -> OwningPromotionSet promotionSetId
+            | None ->
+                match graceEvent with
+                | PromotionSetEvent _
+                | ReviewEvent _ -> UnestablishedPromotionSet
+                | QueueEvent queueEvent ->
+                    match queueEvent.Event with
+                    | PromotionQueueEventType.PromotionSetEnqueued _
+                    | PromotionQueueEventType.PromotionSetDequeued _ -> UnestablishedPromotionSet
+                    | _ -> NotPubliclyProjected
+                | ArtifactEvent _ -> IndependentArtifact
+                | ValidationSetEvent _
+                | ValidationResultEvent _ -> RepositoryValidation
+                | WorkItemEvent _ -> StandaloneWorkItem
+                | BranchEvent _
+                | DirectoryVersionEvent _
+                | OrganizationEvent _
+                | OwnerEvent _
+                | ReferenceEvent _
+                | RepositoryEvent _
+                | PolicyEvent _
+                | ApprovalRequestEvent _
+                | LibraryContentAvailableEvent _ -> NotPubliclyProjected
 
         /// Returns event metadata for domain events that can participate in public projection fanout.
         let private tryGetProjectionMetadata graceEvent =
@@ -1369,8 +1398,9 @@ module Notification =
             |> Option.defaultValue String.Empty
 
         /// Re-reads the current source for public projection fanout. Returns `Some true` only for a source that is public
-        /// now, or for a repository-scoped event that has no hidden-capable source. Returns `Some false` for a hidden or
-        /// deleted source, and `None` when the source cannot be established; both suppress ordinary public fanout.
+        /// now, or for an independent artifact, repository validation or standalone WorkItem, whose producer has no
+        /// hidden-capable source. Returns `Some false` for a hidden or deleted source, and `None` when the source cannot be
+        /// established or the event has no public projection; both suppress ordinary public fanout.
         let private currentSourceAllowsPublicProjection graceEvent correlationId =
             task {
                 match graceEvent with
@@ -1389,16 +1419,18 @@ module Notification =
                         | _ -> return Some false
                     | _ -> return None
                 | _ ->
-                    match tryGetProjectionMetadata graceEvent with
-                    | Some metadata ->
-                        match tryGetPromotionSetProjectionId graceEvent with
-                        | Some promotionSetId ->
-                            match tryGetRepositoryIdFromMetadata metadata with
-                            | Some repositoryId -> return! currentPromotionSetAllowsPublicProjection repositoryId promotionSetId correlationId
-                            | None -> return None
-                        | None when requiresPromotionSetSource graceEvent -> return None
-                        | None -> return Some true
-                    | None -> return None
+                    match classifyPublicProjectionSource graceEvent with
+                    | OwningPromotionSet promotionSetId ->
+                        match tryGetProjectionMetadata graceEvent
+                              |> Option.bind tryGetRepositoryIdFromMetadata
+                            with
+                        | Some repositoryId -> return! currentPromotionSetAllowsPublicProjection repositoryId promotionSetId correlationId
+                        | None -> return None
+                    | IndependentArtifact
+                    | RepositoryValidation
+                    | StandaloneWorkItem -> return Some true
+                    | UnestablishedPromotionSet
+                    | NotPubliclyProjected -> return None
             }
 
         /// Resolves try resolve automation branch context data from request or repository state.
@@ -1811,7 +1843,8 @@ module Notification =
                                                   referenceText,
                                                   links,
                                                   _) ->
-                        let! currentReferenceProjection = currentReferenceAllowsPublicProjection repositoryId referenceId correlationId
+                        let! currentReferenceDto = getReferenceDto referenceId repositoryId correlationId
+                        let currentReferenceProjection = referenceProjectionOf currentReferenceDto
                         let referenceAllowsPublicNotification = shouldNotifyReferenceCreatedProjection referenceEvent.Metadata currentReferenceProjection
 
                         if shouldRecordDerivedReferenceCreatedProjection referenceEvent.Metadata currentReferenceProjection then
@@ -1820,7 +1853,15 @@ module Notification =
                         /// Emits the same-branch notification after Reference replay and branch recomputation complete.
                         let emitCurrentBranchReference branchName =
                             task {
-                                if shouldNotifyCurrentBranchReference referenceType then
+                                // Re-read just before delivery: branch recomputation and diffs run after the first read.
+                                let! liveReferenceDto =
+                                    if shouldNotifyCurrentBranchReference referenceType then
+                                        getReferenceDto referenceId repositoryId correlationId
+                                    else
+                                        Task.FromResult ReferenceDto.Default
+
+                                if shouldNotifyCurrentBranchReference referenceType
+                                   && currentBranchReferenceIsLive liveReferenceDto then
                                     let payload =
                                         createCurrentBranchReferenceNotification
                                             referenceId
@@ -2116,6 +2157,7 @@ module Notification =
                             configuration
                             hostEnvironment
                             (transport :> WebhookDispatch.IOutboundWebhookTransport)
+                            WebhookDispatch.recheckDeliverySourceAsync
                             currentProjectionAllows
                             graceEvent
                             CancellationToken.None

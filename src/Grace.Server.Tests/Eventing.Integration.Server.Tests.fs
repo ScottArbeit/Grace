@@ -129,6 +129,99 @@ module private EventingIntegrationHelpers =
             return enabled
         }
 
+    /// Posts one route call, requires 200, and returns the raw response body.
+    let private postOkBodyAsync (route: string) (parameters: 'P) =
+        task {
+            let! response = Client.PostAsync(route, createJsonContent parameters)
+            let! (body: string) = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+            return body
+        }
+
+    /// Scopes one PromotionSet route call to the fixture Repository and the given PromotionSet.
+    let private scopePromotionSet (parameters: Parameters.PromotionSet.PromotionSetParameters) repositoryId (promotionSetId: Guid) =
+        parameters.OwnerId <- ownerId
+        parameters.OrganizationId <- organizationId
+        parameters.RepositoryId <- repositoryId
+        parameters.PromotionSetId <- $"{promotionSetId}"
+        parameters.CorrelationId <- generateCorrelationId ()
+
+    /// Builds a run-owned, ready-to-apply public PromotionSet: a based Promotion on its own receiving Branch, and a new
+    /// target Branch with its own content. Returns the target Branch and the PromotionSet id; nothing has applied yet.
+    let createVisiblePromotionSetAsync () =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! receivingFile = BranchServerTestHelpers.uploadTextFileAsync repositoryId "receiving.txt" $"receiving {Guid.NewGuid():N}\n"
+            let! addedFile = BranchServerTestHelpers.uploadTextFileAsync repositoryId "servicebus-webhook.txt" $"webhook {Guid.NewGuid():N}\n"
+            let! promotion = BranchServerTestHelpers.createBasedPromotionAsync repositoryId "ServiceBusWebhook" [ receivingFile ] [ addedFile ]
+
+            let! mainId = BranchServerTestHelpers.stagingBranchId repositoryId
+            let! main = BranchServerTestHelpers.getBranchAsync repositoryId mainId
+            let! target = BranchServerTestHelpers.createBranchAsync repositoryId main $"ServiceBusWebhookTarget{Guid.NewGuid():N}"
+            do! BranchServerTestHelpers.enablePromotionAsync repositoryId target
+            do! BranchServerTestHelpers.enableAssignAsync repositoryId target
+            let! targetFile = BranchServerTestHelpers.uploadTextFileAsync repositoryId "target.txt" $"target {Guid.NewGuid():N}\n"
+            let! targetRoot = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ targetFile ]
+            let! _ = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/assign" target targetRoot
+
+            let promotionSetId = Guid.NewGuid()
+            let create = Parameters.PromotionSet.CreatePromotionSetParameters()
+            scopePromotionSet create repositoryId promotionSetId
+            create.TargetBranchId <- $"{target.BranchId}"
+            create.Visibility <- "Public"
+            let! _ = postOkBodyAsync "/promotion-set/create" create
+
+            let inputs = Parameters.PromotionSet.UpdatePromotionSetInputPromotionsParameters()
+            scopePromotionSet inputs repositoryId promotionSetId
+
+            inputs.PromotionPointers <-
+                [
+                    {
+                        BranchId = promotion.Receiving.BranchId
+                        ReferenceId = promotion.PromotionReferenceId
+                        DirectoryVersionId = promotion.PromotedRoot.DirectoryVersionId
+                    }
+                ]
+
+            let! _ = postOkBodyAsync "/promotion-set/update-input-promotions" inputs
+            return target, promotionSetId
+        }
+
+    /// Applies the PromotionSet through the ordinary route and returns its terminal Reference, after checking that the
+    /// set succeeded and is a live public source.
+    let applyVisiblePromotionSetAsync (promotionSetId: Guid) =
+        task {
+            let repositoryId = repositoryIds[0]
+            let apply = Parameters.PromotionSet.ApplyPromotionSetParameters()
+            scopePromotionSet apply repositoryId promotionSetId
+            let! _ = postOkBodyAsync "/promotion-set/apply" apply
+
+            let get = Parameters.PromotionSet.GetPromotionSetParameters()
+            scopePromotionSet get repositoryId promotionSetId
+            let! getBody = postOkBodyAsync "/promotion-set/get" get
+
+            let promotionSet =
+                (deserialize<GraceReturnValue<PromotionSetDto>> getBody)
+                    .ReturnValue
+
+            Assert.That(promotionSet.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
+            Assert.That(promotionSet.Visibility, Is.EqualTo(Grace.Types.Visibility.ResourceVisibility.Public))
+            Assert.That(promotionSet.DeletedAt.IsNone, Is.True)
+
+            let events = Parameters.PromotionSet.GetPromotionSetEventsParameters()
+            scopePromotionSet events repositoryId promotionSetId
+            let! eventsBody = postOkBodyAsync "/promotion-set/get-events" events
+
+            return
+                (deserialize<GraceReturnValue<PromotionSetEvent array>> eventsBody)
+                    .ReturnValue
+                |> Array.choose (fun promotionSetEvent ->
+                    match promotionSetEvent.Event with
+                    | PromotionSetEventType.Applied terminalReferenceId -> Microsoft.FSharp.Core.Option.Some terminalReferenceId
+                    | _ -> Microsoft.FSharp.Core.Option.None)
+                |> Array.exactlyOne
+        }
+
     /// Defines promotion set applied event behavior for the surrounding tests used by the server integration eventing Integration scenario.
     let promotionSetAppliedEvent ownerId organizationId repositoryId branchId promotionSetId terminalReferenceId correlationId =
         let eventMetadata = metadata ownerId organizationId repositoryId branchId promotionSetId correlationId
@@ -256,29 +349,22 @@ module private EventingIntegrationHelpers =
 [<NonParallelizable>]
 type ServiceBusEventingIntegrationTests() =
 
-    /// Verifies the service bus subscriber dispatches matching webhook once and does not block on outbound failure scenario.
+    /// Verifies that the Service Bus subscriber dispatches a webhook once for a real, visible PromotionSet apply, records
+    /// the outbound failure without blocking, and does not deliver duplicates of the same apply again.
     [<Test>]
     member _.ServiceBusSubscriberDispatchesMatchingWebhookOnceAndDoesNotBlockOnOutboundFailure() =
         task {
             let state = EventingIntegrationHelpers.hostState ()
             let repositoryId = Guid.Parse repositoryIds[0]
-            let branchId = Guid.Parse repositoryDefaultBranchIds[0]
             let ownerGuid = Guid.Parse ownerId
             let organizationGuid = Guid.Parse organizationId
-            let promotionSetId = Guid.NewGuid()
-            let terminalReferenceId = Guid.NewGuid()
-            let! rule = EventingIntegrationHelpers.createEnabledRuleAsync ownerGuid organizationGuid repositoryId branchId
+            let! target, promotionSetId = EventingIntegrationHelpers.createVisiblePromotionSetAsync ()
+            let branchId = target.BranchId
 
-            /// Defines grace event behavior for the surrounding tests used by the server integration eventing Integration scenario.
-            let graceEvent, metadata =
-                EventingIntegrationHelpers.promotionSetAppliedEvent
-                    ownerGuid
-                    organizationGuid
-                    repositoryId
-                    branchId
-                    promotionSetId
-                    terminalReferenceId
-                    (generateCorrelationId ())
+            // The genuine Apply publishes its own Applied event. An accounting rule takes that delivery first, so the
+            // measured rule below starts with no delivery for this apply.
+            let! accountingRule = EventingIntegrationHelpers.createEnabledRuleAsync ownerGuid organizationGuid repositoryId branchId
+            let! terminalReferenceId = EventingIntegrationHelpers.applyVisiblePromotionSetAsync promotionSetId
 
             let dedupeKey =
                 String.Join(
@@ -294,6 +380,22 @@ type ServiceBusEventingIntegrationTests() =
                         $"{terminalReferenceId}"
                     |]
                 )
+
+            let! genuineDelivery = EventingIntegrationHelpers.waitForDeliveryAsync accountingRule dedupeKey (TimeSpan.FromSeconds(60.0))
+            Assert.That(genuineDelivery.AttemptCount, Is.GreaterThanOrEqualTo(1), "The genuine Apply should reach the accounting rule.")
+
+            let! rule = EventingIntegrationHelpers.createEnabledRuleAsync ownerGuid organizationGuid repositoryId branchId
+
+            /// The measured Applied event for the same visible PromotionSet and terminal Reference.
+            let graceEvent, metadata =
+                EventingIntegrationHelpers.promotionSetAppliedEvent
+                    ownerGuid
+                    organizationGuid
+                    repositoryId
+                    branchId
+                    promotionSetId
+                    terminalReferenceId
+                    (generateCorrelationId ())
 
             do! AspireTestHost.sendGraceEventAsync state graceEvent metadata
             let! firstDelivery = EventingIntegrationHelpers.waitForDeliveryAsync rule dedupeKey (TimeSpan.FromSeconds(30.0))
@@ -330,6 +432,7 @@ type ServiceBusEventingIntegrationTests() =
                     (EventingIntegrationHelpers.promotionSetAppliedEventMatches duplicateMetadata.CorrelationId terminalReferenceId)
 
             do! EventingIntegrationHelpers.assertDeliveryCountRemainsAsync rule 1 (TimeSpan.FromSeconds(5.0))
+            do! EventingIntegrationHelpers.assertDeliveryCountRemainsAsync accountingRule 1 (TimeSpan.FromSeconds(1.0))
         }
 
     /// Verifies the malformed service bus message does not block later quick scan work with retry order signal unavailable scenario.

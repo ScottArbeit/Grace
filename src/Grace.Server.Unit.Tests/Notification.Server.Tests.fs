@@ -458,18 +458,21 @@ type NotificationServerTests() =
         Assert.Multiple (fun () ->
             Assert.That(Subscriber.tryGetPromotionSetProjectionId stamped, Is.EqualTo(Some promotionSetId))
             Assert.That(Subscriber.tryGetPromotionSetProjectionId actorOnly, Is.EqualTo(Option<PromotionSetId>.None))
-            Assert.That(Subscriber.requiresPromotionSetSource actorOnly, Is.True))
+            Assert.That(Subscriber.classifyPublicProjectionSource actorOnly, Is.EqualTo(Subscriber.UnestablishedPromotionSet)))
 
-    /// Verifies that ActorId identifies an artifact's PromotionSet only for the conflict report, whose type says the
-    /// PromotionSet actor owns it; other artifact types need an explicit creation stamp.
+    /// Verifies that a conflict report's PromotionSet comes only from its creation stamp. The ConflictReport type alone
+    /// does not establish actor ownership, so an unstamped conflict report is an independently created artifact.
     [<Test>]
-    member _.ArtifactProjectionIdAcceptsActorIdOnlyForConflictReport() =
+    member _.ConflictReportArtifactUsesCreationStampNotActorId() =
         let repositoryId = Guid.NewGuid()
         let promotionSetId = Guid.NewGuid()
 
-        let artifactEvent artifactType : Grace.Types.Artifact.ArtifactEvent =
+        let artifactEvent artifactType (stamp: bool) : Grace.Types.Artifact.ArtifactEvent =
             let eventMetadata = metadata $"corr-artifact-{Guid.NewGuid():N}" repositoryId
             eventMetadata.Properties[ "ActorId" ] <- $"{promotionSetId}"
+
+            if stamp then
+                eventMetadata.Properties[ nameof PromotionSetId ] <- $"{promotionSetId}"
 
             Grace.Types.Artifact.ArtifactEvent.FromMetadata(
                 Grace.Types.Artifact.ArtifactEventNames.Created,
@@ -477,14 +480,73 @@ type NotificationServerTests() =
                 eventMetadata
             )
 
-        let conflictReport = GraceEvent.ArtifactEvent(artifactEvent Grace.Types.Artifact.ArtifactType.ConflictReport)
-        let agentSummary = GraceEvent.ArtifactEvent(artifactEvent Grace.Types.Artifact.ArtifactType.AgentSummary)
+        let stampedConflictReport = GraceEvent.ArtifactEvent(artifactEvent Grace.Types.Artifact.ArtifactType.ConflictReport true)
+        let unstampedConflictReport = GraceEvent.ArtifactEvent(artifactEvent Grace.Types.Artifact.ArtifactType.ConflictReport false)
+        let unstampedAgentSummary = GraceEvent.ArtifactEvent(artifactEvent Grace.Types.Artifact.ArtifactType.AgentSummary false)
 
         Assert.Multiple (fun () ->
-            Assert.That(Subscriber.tryGetPromotionSetProjectionId conflictReport, Is.EqualTo(Some promotionSetId))
-            Assert.That(Subscriber.requiresPromotionSetSource conflictReport, Is.True)
-            Assert.That(Subscriber.tryGetPromotionSetProjectionId agentSummary, Is.EqualTo(Option<PromotionSetId>.None))
-            Assert.That(Subscriber.requiresPromotionSetSource agentSummary, Is.False))
+            Assert.That(Subscriber.classifyPublicProjectionSource stampedConflictReport, Is.EqualTo(Subscriber.OwningPromotionSet promotionSetId))
+
+            Assert.That(Subscriber.tryGetPromotionSetProjectionId unstampedConflictReport, Is.EqualTo(Option<PromotionSetId>.None))
+            Assert.That(Subscriber.classifyPublicProjectionSource unstampedConflictReport, Is.EqualTo(Subscriber.IndependentArtifact))
+            Assert.That(Subscriber.classifyPublicProjectionSource unstampedAgentSummary, Is.EqualTo(Subscriber.IndependentArtifact)))
+
+    /// Verifies that repository validation and standalone WorkItems are named producers, while a WorkItem linked to a
+    /// PromotionSet rechecks that PromotionSet and a queue event outside membership has no public projection.
+    [<Test>]
+    member _.PublicProjectionSourceNamesEachProducerFamily() =
+        let repositoryId = Guid.NewGuid()
+        let promotionSetId = Guid.NewGuid()
+
+        let validationResult promotionSet =
+            GraceEvent.ValidationResultEvent
+                {
+                    Event =
+                        Grace.Types.Validation.ValidationResultEventType.Recorded
+                            { Grace.Types.Validation.ValidationResultDto.Default with RepositoryId = repositoryId; PromotionSetId = promotionSet }
+                    Metadata = metadata "corr-validation-result" repositoryId
+                }
+
+        let workItem eventType : Grace.Types.WorkItem.WorkItemEvent = { Event = eventType; Metadata = metadata "corr-work-item" repositoryId }
+
+        let standaloneWorkItem = GraceEvent.WorkItemEvent(workItem (Grace.Types.WorkItem.WorkItemEventType.TitleSet "Standalone title"))
+
+        let linkedWorkItem = GraceEvent.WorkItemEvent(workItem (Grace.Types.WorkItem.WorkItemEventType.PromotionSetLinked promotionSetId))
+
+        let pausedQueue = GraceEvent.QueueEvent { Event = PromotionQueueEventType.Paused; Metadata = metadata "corr-queue-paused" repositoryId }
+
+        let enqueued =
+            GraceEvent.QueueEvent
+                { Event = PromotionQueueEventType.PromotionSetEnqueued promotionSetId; Metadata = metadata "corr-queue-enqueued" repositoryId }
+
+        Assert.Multiple (fun () ->
+            Assert.That(Subscriber.classifyPublicProjectionSource (validationResult None), Is.EqualTo(Subscriber.RepositoryValidation))
+
+            Assert.That(
+                Subscriber.classifyPublicProjectionSource (validationResult (Some promotionSetId)),
+                Is.EqualTo(Subscriber.OwningPromotionSet promotionSetId)
+            )
+
+            Assert.That(Subscriber.classifyPublicProjectionSource standaloneWorkItem, Is.EqualTo(Subscriber.StandaloneWorkItem))
+            Assert.That(Subscriber.classifyPublicProjectionSource linkedWorkItem, Is.EqualTo(Subscriber.OwningPromotionSet promotionSetId))
+            Assert.That(Subscriber.classifyPublicProjectionSource pausedQueue, Is.EqualTo(Subscriber.NotPubliclyProjected))
+            Assert.That(Subscriber.classifyPublicProjectionSource enqueued, Is.EqualTo(Subscriber.OwningPromotionSet promotionSetId)))
+
+    /// Verifies that same-branch Watch stays silent for a deleted or missing Reference and keeps delivering a live one,
+    /// private or public, to the Branch's registered watchers.
+    [<Test>]
+    member _.CurrentBranchWatchSkipsDeletedOrMissingReference() =
+        let live =
+            { ReferenceDto.Default with ReferenceId = Guid.NewGuid(); Visibility = ResourceVisibility.Private; Ownership = ResourceOwnership.ContributorOwned }
+
+        let deleted = { live with Visibility = ResourceVisibility.Public; DeletedAt = Some(Instant.FromUtc(2026, 12, 19, 10, 0)) }
+
+        Assert.Multiple (fun () ->
+            Assert.That(Subscriber.currentBranchReferenceIsLive live, Is.True)
+            Assert.That(Subscriber.currentBranchReferenceIsLive deleted, Is.False)
+            Assert.That(Subscriber.currentBranchReferenceIsLive ReferenceDto.Default, Is.False)
+            Assert.That(Subscriber.referenceProjectionOf ReferenceDto.Default, Is.EqualTo(Option<bool>.None))
+            Assert.That(Subscriber.referenceProjectionOf deleted, Is.EqualTo(Some false)))
 
     /// Verifies that every notification group name starts with its resource kind, so a repository and a branch that share
     /// an ID never share a group.

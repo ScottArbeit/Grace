@@ -255,6 +255,12 @@ module private WebhookDispatchTestHelpers =
             CreatedAt = Instant.FromUtc(2026, 6, 2, 11, 0)
         }
 
+    /// A source recheck that finds every delivery's source established and visible, for tests of ordinary delivery.
+    let sourceVisible: DeliverySourceRecheck = fun _ _ -> Task.FromResult true
+
+    /// A source recheck that finds every delivery's source hidden, deleted or unestablished.
+    let sourceHidden: DeliverySourceRecheck = fun _ _ -> Task.FromResult false
+
     /// Builds dispatch test data for the server unit webhook Dispatch scenarios in this file.
     let dispatch transport graceEvent =
         WebhookDispatch.dispatchCommittedEventAsyncWithCurrentVisibility
@@ -262,6 +268,7 @@ module private WebhookDispatchTestHelpers =
             configuration
             hostEnvironment
             transport
+            sourceVisible
             (Some true)
             graceEvent
             CancellationToken.None
@@ -273,6 +280,7 @@ module private WebhookDispatchTestHelpers =
             configuration
             hostEnvironment
             transport
+            sourceVisible
             currentSourceAllowsProjection
             graceEvent
             CancellationToken.None
@@ -789,6 +797,7 @@ type WebhookDispatchUnitTests() =
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
                     transport
+                    WebhookDispatchTestHelpers.sourceVisible
                     (delivery.NextAttemptAt.Value.Plus(Duration.FromSeconds(1.0)))
                     10
                     CancellationToken.None
@@ -885,6 +894,7 @@ type WebhookDispatchUnitTests() =
                                 WebhookDispatchTestHelpers.configuration
                                 WebhookDispatchTestHelpers.hostEnvironment
                                 transport
+                                WebhookDispatchTestHelpers.sourceVisible
                                 (Some true)
                                 (WebhookDispatchTestHelpers.appliedEvent ownerId organizationId repositoryId targetBranchId promotionSetId (Guid.NewGuid()))
                                 cancellationTokenSource.Token
@@ -955,6 +965,7 @@ type WebhookDispatchUnitTests() =
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
                     transport
+                    WebhookDispatchTestHelpers.sourceVisible
                     (delivery.NextAttemptAt.Value.Plus(Duration.FromSeconds(1.0)))
                     10
                     CancellationToken.None
@@ -1008,6 +1019,7 @@ type WebhookDispatchUnitTests() =
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
                     transport
+                    WebhookDispatchTestHelpers.sourceVisible
                     (firstDelivery.NextAttemptAt.Value.Plus(Duration.FromSeconds(1.0)))
                     10
                     CancellationToken.None
@@ -1026,6 +1038,7 @@ type WebhookDispatchUnitTests() =
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
                     transport
+                    WebhookDispatchTestHelpers.sourceVisible
                     (secondDelivery.NextAttemptAt.Value.Plus(Duration.FromSeconds(1.0)))
                     10
                     CancellationToken.None
@@ -1081,6 +1094,7 @@ type WebhookDispatchUnitTests() =
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
                     transport
+                    WebhookDispatchTestHelpers.sourceVisible
                     10
                     CancellationToken.None
 
@@ -1133,6 +1147,7 @@ type WebhookDispatchUnitTests() =
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
                     exhaustedTransport
+                    WebhookDispatchTestHelpers.sourceVisible
                     (exhaustedDelivery.NextAttemptAt.Value.Plus(Duration.FromSeconds(1.0)))
                     10
                     CancellationToken.None
@@ -1198,6 +1213,7 @@ type WebhookDispatchUnitTests() =
                                 WebhookDispatchTestHelpers.configuration
                                 WebhookDispatchTestHelpers.hostEnvironment
                                 transport
+                                WebhookDispatchTestHelpers.sourceVisible
                                 (getCurrentInstant ())
                                 10
                                 cancellationTokenSource.Token
@@ -1291,6 +1307,7 @@ type WebhookDispatchUnitTests() =
                                 WebhookDispatchTestHelpers.configuration
                                 WebhookDispatchTestHelpers.hostEnvironment
                                 transport
+                                WebhookDispatchTestHelpers.sourceVisible
                                 now
                                 10
                                 cancellationTokenSource.Token
@@ -1368,6 +1385,7 @@ type WebhookDispatchUnitTests() =
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
                     (WebhookDispatchTestHelpers.ThrowingTransport())
+                    WebhookDispatchTestHelpers.sourceVisible
                     (getCurrentInstant ())
                     10
                     CancellationToken.None
@@ -1538,6 +1556,7 @@ type WebhookDispatchUnitTests() =
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
                     transport
+                    WebhookDispatchTestHelpers.sourceVisible
                     now
                     10
                     cancellation.Token
@@ -1562,6 +1581,7 @@ type WebhookDispatchUnitTests() =
                             WebhookDispatchTestHelpers.configuration
                             WebhookDispatchTestHelpers.hostEnvironment
                             transport
+                            WebhookDispatchTestHelpers.sourceVisible
                             now
                             10
                             cancellation.Token
@@ -1639,3 +1659,251 @@ type WebhookDispatchUnitTests() =
         |> ignore
 
         Assert.That(WebhookStore.tryClaimScheduledRetry delivery.WebhookDeliveryId (baseInstant.Plus(Duration.FromSeconds(60.0))), Is.EqualTo(Option.None))
+
+    /// Verifies that initial delivery rechecks the source for each rule before claiming, so a source hidden after the
+    /// event committed leaves no delivery record and sends nothing, and that the recheck sees the event's own payload.
+    [<Test>]
+    member _.InitialDeliveryRechecksSourceBeforeClaimAndStaysSilentWhenHidden() =
+        task {
+            let ownerId = Guid.NewGuid()
+            let organizationId = Guid.NewGuid()
+            let repositoryId = Guid.NewGuid()
+            let targetBranchId = Guid.NewGuid()
+            let promotionSetId = Guid.NewGuid()
+            let terminalReferenceId = Guid.NewGuid()
+            let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
+            WebhookStore.upsertRule rule |> ignore
+
+            let rechecked = ConcurrentQueue<string * string>()
+
+            let recordingHidden: DeliverySourceRecheck =
+                fun eventName payloadJson ->
+                    rechecked.Enqueue((eventName, payloadJson))
+                    Task.FromResult false
+
+            let transport = WebhookDispatchTestHelpers.RecordingTransport([])
+
+            let! result =
+                WebhookDispatch.dispatchCommittedEventAsyncWithCurrentVisibility
+                    WebhookDispatchTestHelpers.logger
+                    WebhookDispatchTestHelpers.configuration
+                    WebhookDispatchTestHelpers.hostEnvironment
+                    transport
+                    recordingHidden
+                    (Some true)
+                    (WebhookDispatchTestHelpers.appliedEvent ownerId organizationId repositoryId targetBranchId promotionSetId terminalReferenceId)
+                    CancellationToken.None
+
+            let calls = rechecked.ToArray()
+
+            Assert.Multiple (fun () ->
+                Assert.That(transport.Requests, Is.Empty)
+                Assert.That(WebhookStore.listDeliveries rule.Scope rule.WebhookRuleId true, Is.Empty)
+                Assert.That(result.DeliveryCount, Is.EqualTo(0))
+                Assert.That(calls.Length, Is.EqualTo(1))
+                Assert.That(fst calls[0], Is.EqualTo(ExternalWebhookEventRegistry.PromotionSetAppliedName))
+
+                Assert.That(
+                    WebhookDispatch.tryReadPromotionSetAppliedDeliverySource (snd calls[0]),
+                    Is.EqualTo(Option.Some { RepositoryId = repositoryId; PromotionSetId = promotionSetId; TerminalPromotionReferenceId = terminalReferenceId })
+                ))
+        }
+
+    /// Verifies that a scheduled retry rechecks the source from the stored payload before its outbound attempt, and that a
+    /// hidden or deleted source stops retries silently: no request, no new attempt, and no further schedule.
+    [<Test>]
+    member _.ScheduledRetryRechecksSourceAndStopsWithoutAttemptWhenHidden() =
+        task {
+            let ownerId = Guid.NewGuid()
+            let organizationId = Guid.NewGuid()
+            let repositoryId = Guid.NewGuid()
+            let targetBranchId = Guid.NewGuid()
+            let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
+            WebhookStore.upsertRule rule |> ignore
+
+            let transport =
+                WebhookDispatchTestHelpers.RecordingTransport(
+                    [
+                        OutboundWebhookResult.TransientFailure(Option.Some 503, "unavailable")
+                    ]
+                )
+
+            let! _ =
+                WebhookDispatchTestHelpers.dispatch
+                    transport
+                    (WebhookDispatchTestHelpers.appliedEvent ownerId organizationId repositoryId targetBranchId (Guid.NewGuid()) (Guid.NewGuid()))
+
+            let delivery = (WebhookStore.listDeliveries rule.Scope rule.WebhookRuleId true)[0]
+            Assert.That(delivery.Status, Is.EqualTo(WebhookDeliveryStatus.RetryScheduled))
+
+            let rechecked = ConcurrentQueue<string>()
+
+            let recordingHidden: DeliverySourceRecheck =
+                fun _ payloadJson ->
+                    rechecked.Enqueue payloadJson
+                    Task.FromResult false
+
+            let! retryResult =
+                WebhookDispatch.processScheduledRetriesAsync
+                    WebhookDispatchTestHelpers.logger
+                    WebhookDispatchTestHelpers.configuration
+                    WebhookDispatchTestHelpers.hostEnvironment
+                    transport
+                    recordingHidden
+                    (delivery.NextAttemptAt.Value.Plus(Duration.FromSeconds(1.0)))
+                    10
+                    CancellationToken.None
+
+            let stopped = (WebhookStore.listDeliveries rule.Scope rule.WebhookRuleId true)[0]
+
+            Assert.Multiple (fun () ->
+                Assert.That(transport.Requests, Has.Length.EqualTo(1), "The retry must not send after the source is hidden.")
+
+                Assert.That(
+                    rechecked.ToArray(),
+                    Is.EqualTo(
+                        [|
+                            WebhookStore.tryGetDeliveryPayload delivery.WebhookDeliveryId
+                            |> Option.get
+                        |]
+                    )
+                )
+
+                Assert.That(retryResult.DeliveredCount, Is.EqualTo(0))
+                Assert.That(stopped.Status, Is.EqualTo(WebhookDeliveryStatus.DeadLettered))
+                Assert.That(stopped.AttemptCount, Is.EqualTo(1))
+                Assert.That(stopped.NextAttemptAt, Is.EqualTo(Option<Instant>.None)))
+        }
+
+    /// Verifies that a scheduled retry whose source recheck cannot run keeps its schedule and is delivered on a later pass
+    /// once the source reads as visible again.
+    [<Test>]
+    member _.ScheduledRetryKeepsScheduleWhenSourceRecheckCannotRun() =
+        task {
+            let ownerId = Guid.NewGuid()
+            let organizationId = Guid.NewGuid()
+            let repositoryId = Guid.NewGuid()
+            let targetBranchId = Guid.NewGuid()
+            let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
+            WebhookStore.upsertRule rule |> ignore
+
+            let transport =
+                WebhookDispatchTestHelpers.RecordingTransport(
+                    [
+                        OutboundWebhookResult.TransientFailure(Option.Some 503, "unavailable")
+                    ]
+                )
+
+            let! _ =
+                WebhookDispatchTestHelpers.dispatch
+                    transport
+                    (WebhookDispatchTestHelpers.appliedEvent ownerId organizationId repositoryId targetBranchId (Guid.NewGuid()) (Guid.NewGuid()))
+
+            let delivery = (WebhookStore.listDeliveries rule.Scope rule.WebhookRuleId true)[0]
+            let dueAt = delivery.NextAttemptAt.Value.Plus(Duration.FromSeconds(1.0))
+
+            let unavailable: DeliverySourceRecheck = fun _ _ -> Task.FromException<bool>(InvalidOperationException("source read unavailable"))
+
+            let! skipped =
+                WebhookDispatch.processScheduledRetriesAsync
+                    WebhookDispatchTestHelpers.logger
+                    WebhookDispatchTestHelpers.configuration
+                    WebhookDispatchTestHelpers.hostEnvironment
+                    transport
+                    unavailable
+                    dueAt
+                    10
+                    CancellationToken.None
+
+            let stillScheduled = (WebhookStore.listDeliveries rule.Scope rule.WebhookRuleId true)[0]
+
+            let! delivered =
+                WebhookDispatch.processScheduledRetriesAsync
+                    WebhookDispatchTestHelpers.logger
+                    WebhookDispatchTestHelpers.configuration
+                    WebhookDispatchTestHelpers.hostEnvironment
+                    transport
+                    WebhookDispatchTestHelpers.sourceVisible
+                    dueAt
+                    10
+                    CancellationToken.None
+
+            Assert.Multiple (fun () ->
+                Assert.That(skipped.SkippedCount, Is.EqualTo(1))
+                Assert.That(stillScheduled.Status, Is.EqualTo(WebhookDeliveryStatus.RetryScheduled))
+                Assert.That(stillScheduled.AttemptCount, Is.EqualTo(1))
+                Assert.That(delivered.DeliveredCount, Is.EqualTo(1))
+                Assert.That(transport.Requests, Has.Length.EqualTo(2)))
+        }
+
+    /// Verifies the current-source rule for promotion-set.applied: a live PromotionSet and a live, visible terminal
+    /// Reference linked to it allow delivery, including a revealed terminal of a private PromotionSet; anything deleted,
+    /// missing, hidden, foreign or unlinked does not.
+    [<Test>]
+    member _.PromotionSetAppliedSourceRequiresLiveSetAndVisibleLinkedTerminal() =
+        let repositoryId = Guid.NewGuid()
+        let promotionSetId = Guid.NewGuid()
+        let terminalReferenceId = Guid.NewGuid()
+        let source = { RepositoryId = repositoryId; PromotionSetId = promotionSetId; TerminalPromotionReferenceId = terminalReferenceId }
+        let deletedAt = Some(Instant.FromUtc(2026, 12, 19, 10, 0))
+
+        let promotionSet =
+            { PromotionSetDto.Default with
+                PromotionSetId = promotionSetId
+                RepositoryId = repositoryId
+                Visibility = ResourceVisibility.Public
+                Ownership = ResourceOwnership.RepositoryOwned
+            }
+
+        let terminal =
+            { ReferenceDto.Default with
+                ReferenceId = terminalReferenceId
+                RepositoryId = repositoryId
+                Visibility = ResourceVisibility.Public
+                Ownership = ResourceOwnership.RepositoryOwned
+                Links =
+                    [
+                        ReferenceLinkType.PromotionSetTerminal promotionSetId
+                    ]
+            }
+
+        let privateSet = { promotionSet with Visibility = ResourceVisibility.Private; Ownership = ResourceOwnership.ContributorOwned }
+
+        let privateTerminal = { terminal with Visibility = ResourceVisibility.Private; Ownership = ResourceOwnership.ContributorOwned }
+
+        let allows set reference = WebhookDispatch.promotionSetAppliedSourceAllowsDelivery source set reference
+
+        Assert.Multiple (fun () ->
+            Assert.That(allows (Some promotionSet) terminal, Is.True, "public set and terminal")
+            Assert.That(allows (Some privateSet) terminal, Is.True, "revealed terminal of a private set")
+            Assert.That(allows Option.None terminal, Is.False, "missing set")
+            Assert.That(allows (Some { promotionSet with DeletedAt = deletedAt }) terminal, Is.False, "deleted set")
+            Assert.That(allows (Some promotionSet) ReferenceDto.Default, Is.False, "missing terminal")
+            Assert.That(allows (Some promotionSet) { terminal with DeletedAt = deletedAt }, Is.False, "deleted terminal")
+            Assert.That(allows (Some privateSet) privateTerminal, Is.False, "hidden terminal")
+            Assert.That(allows (Some promotionSet) { terminal with RepositoryId = Guid.NewGuid() }, Is.False, "foreign terminal")
+            Assert.That(allows (Some promotionSet) { terminal with Links = [] }, Is.False, "unlinked terminal")
+
+            Assert.That(
+                allows
+                    (Some promotionSet)
+                    { terminal with
+                        Links =
+                            [
+                                ReferenceLinkType.PromotionSetTerminal(Guid.NewGuid())
+                            ]
+                    },
+                Is.False,
+                "terminal of another set"
+            ))
+
+    /// Verifies that a payload naming fewer than all three source ids, or not JSON at all, has no established source.
+    [<Test>]
+    member _.DeliverySourcePayloadWithoutAllIdsIsUnestablished() =
+        Assert.Multiple (fun () ->
+            Assert.That(WebhookDispatch.tryReadPromotionSetAppliedDeliverySource "not json", Is.EqualTo(Option<PromotionSetAppliedDeliverySource>.None))
+
+            Assert.That(
+                WebhookDispatch.tryReadPromotionSetAppliedDeliverySource $"""{{"repositoryId":"{Guid.NewGuid()}","promotionSetId":"{Guid.NewGuid()}"}}""",
+                Is.EqualTo(Option<PromotionSetAppliedDeliverySource>.None)
+            ))
