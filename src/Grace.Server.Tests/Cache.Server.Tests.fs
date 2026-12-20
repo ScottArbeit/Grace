@@ -14,6 +14,7 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Grace.Server.Tests.Services
+open Grace.Server.Tests.ZipDownloadTests
 open Grace.Shared
 open Grace.Shared.Client.Configuration
 open Grace.Shared.Parameters.Cache
@@ -240,19 +241,6 @@ module CacheConnectTracerSummary =
 [<Parallelizable(ParallelScope.Self)>]
 [<TestFixture>]
 type CacheServerIntegrationTests() =
-
-    /// Encodes public-key coordinates using the contract's unpadded base64url alphabet.
-    let encode (bytes: byte array) =
-        Convert
-            .ToBase64String(bytes)
-            .TrimEnd('=')
-            .Replace('+', '-')
-            .Replace('/', '_')
-
-    /// Projects a generated P-256 key into the public JWK preparation contract.
-    let publicJwk (key: ECDsa) =
-        let parameters = key.ExportParameters(false)
-        { Kty = "EC"; Crv = "P-256"; X = encode parameters.Q.X; Y = encode parameters.Q.Y }
 
     /// Creates a valid P-256 public JWK for preparation-only integration cases.
     let createPublicJwk () =
@@ -601,7 +589,7 @@ type CacheServerIntegrationTests() =
             use! saved = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId rootBranch root.DirectoryVersionId root.Sha256Hash
             saved.EnsureSuccessStatusCode() |> ignore
             let! savedBranch = BranchServerTestHelpers.getBranchAsync repositoryId $"{rootBranch.BranchId}"
-            return repositoryId, child, root, (siblingFile, siblingPayload, savedBranch.LatestSave.ReferenceId)
+            return repositoryId, child, root, rootBranch.BranchId, (siblingFile, siblingPayload, savedBranch.LatestSave.ReferenceId)
         }
 
     /// Reads one permitted file's bytes through `/storage/getDownloadUri`, the per-file route Switch and Rebase use,
@@ -1066,25 +1054,7 @@ type CacheServerIntegrationTests() =
     [<Test>]
     member _.ZipRepositoryRead() =
         task {
-            let! repositoryId, child, root, _ = createZipRoot ()
-
-            // Direct ZIP reads require a visible Reference to the root.
-            use! initial = BranchServerTestHelpers.getBranchByNameResponseAsync Client repositoryId Constants.InitialBranchName
-            initial.EnsureSuccessStatusCode() |> ignore
-            let! branch = deserializeContent<GraceReturnValue<Grace.Types.Branch.BranchDto>> initial
-
-            let! zipBranchId =
-                BranchServerTestHelpers.createBranchWithVisibilityAsync
-                    Client
-                    repositoryId
-                    branch.ReturnValue
-                    $"Zip{Guid.NewGuid():N}"
-                    "Public"
-                    "RepositoryOwned"
-
-            let! zipBranch = BranchServerTestHelpers.waitForBranchAsync repositoryId zipBranchId
-            use! saved = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId zipBranch root.DirectoryVersionId root.Sha256Hash
-            saved.EnsureSuccessStatusCode() |> ignore
+            let! repositoryId, child, root, _, _ = createZipRoot ()
 
             let readerId = string (Guid.NewGuid())
             let groupId = string (Guid.NewGuid())
@@ -1160,7 +1130,7 @@ type CacheServerIntegrationTests() =
     [<TestCase("RevokeRole")>]
     member _.ZipAccessChangesBeforeDelivery(change: string) =
         task {
-            let! repositoryId, _, root, (siblingFile, siblingPayload, siblingReferenceId) = createZipRoot ()
+            let! repositoryId, _, root, _, (siblingFile, siblingPayload, siblingReferenceId) = createZipRoot ()
             let userId = string (Guid.NewGuid())
             let groupId = string (Guid.NewGuid())
             do! changeReaderRole true userId repositoryId
@@ -1243,6 +1213,29 @@ type CacheServerIntegrationTests() =
                 Assert.That(permitted, Is.EqualTo(siblingPayload), "permitted sibling bytes")
         }
 
+    /// The creator can retrieve the private Save. A RepositoryReader gets each route's missing-root answer.
+    [<Test>]
+    member _.ZipVisibilityFollowsTheSavedReference() =
+        task {
+            let! repo, creatorId, readerId, root = PrivateDirectorySave.prepareAsync "RepositoryReader"
+            use creator = createCallerClient creatorId
+            do! ZipDownloadTests.verifyRetrievalAsync creator repo root.DirectoryVersionId
+            use reader = createCallerClient readerId
+            let read = probeZip (createPublicJwk ()) reader repo
+
+            for prepare in [ false; true ] do
+                let! missing = read (Guid.NewGuid()) prepare
+                let! hidden = read root.DirectoryVersionId prepare
+                assertZipRefusal "missing" HttpStatusCode.BadRequest missing
+                assertZipRefusal "hidden" HttpStatusCode.BadRequest hidden
+
+                let error (_, body: string) =
+                    let value = deserialize<GraceError> body
+                    value.Error, Seq.toList value.Properties.Keys
+
+                Assert.That(error hidden = error missing, Is.True, "same missing message and properties")
+        }
+
     /// Changes access while a request is paused after its early check and after the server holds the URL or artifact,
     /// and proves the request refuses with the answer a fresh request gets. Direct and prepare must recheck before
     /// issuing; redemption already rechecks after its descriptor.
@@ -1251,9 +1244,12 @@ type CacheServerIntegrationTests() =
     [<TestCase("prepare", "NoAccess")>]
     [<TestCase("prepare", "RevokeRole")>]
     [<TestCase("redeem", "NoAccess")>]
+    [<TestCase("Direct", "DeleteBranch")>]
+    [<TestCase("prepare", "DeleteBranch")>]
+    [<TestCase("redeem", "DeleteBranch")>]
     member _.ZipAccessChangesDuringIssue(route: string, change: string) =
         task {
-            let! repositoryId, _, root, _ = createZipRoot ()
+            let! repositoryId, _, root, branchId, _ = createZipRoot ()
             let userId = string (Guid.NewGuid())
             let groupId = string (Guid.NewGuid())
             do! changeReaderRole true userId repositoryId
@@ -1304,7 +1300,12 @@ type CacheServerIntegrationTests() =
                 use writer = new StreamWriter(stream, Encoding.UTF8, 1024, true)
                 let! paused = reader.ReadLineAsync(timeout.Token)
                 Assert.That(paused, Is.EqualTo(ready), "gate")
-                do! changeZipAccess change caller userId groupId repositoryId
+
+                if change = "DeleteBranch" then
+                    do! DirectoryVersionServerTestHelpers.deleteBranchReferencesAsync repositoryId branchId
+                else
+                    do! changeZipAccess change caller userId groupId repositoryId
+
                 do! writer.WriteLineAsync("release".AsMemory(), timeout.Token)
                 do! writer.FlushAsync(timeout.Token)
                 use! response = responseTask
@@ -1312,6 +1313,14 @@ type CacheServerIntegrationTests() =
                 use _checks = Assert.EnterMultipleScope()
 
                 match route, change with
+                | "redeem", "DeleteBranch" ->
+                    assertZipRefusal route HttpStatusCode.Forbidden (status, body)
+                    assertCacheDenial route "Permit binding failed." body
+                | _, "DeleteBranch" ->
+                    assertZipRefusal route HttpStatusCode.BadRequest (status, body)
+                    let! missing = probeZip jwk caller repositoryId (Guid.NewGuid()) (route = "prepare")
+                    assertZipRefusal route HttpStatusCode.BadRequest missing
+                    Assert.That((deserialize<GraceError> body).Error = (deserialize<GraceError> (snd missing)).Error, Is.True)
                 | "redeem", _ ->
                     assertZipRefusal route HttpStatusCode.Forbidden (status, body)
 
@@ -1341,7 +1350,7 @@ type CacheServerIntegrationTests() =
     [<TestCase("Group")>]
     member _.RepositoryReaderCanFillColdCache(principalType: string) =
         task {
-            let repositoryId = repositoryIds[0]
+            let! repositoryId, branch = DirectoryVersionServerTestHelpers.createPublicRepositoryBranchAsync "CacheZip"
             let payload = Encoding.UTF8.GetBytes($"zip-{Guid.NewGuid():N}")
 
             let file =
@@ -1356,7 +1365,7 @@ type CacheServerIntegrationTests() =
             let child = BranchServerTestHelpers.createDirectoryVersionWithFile repositoryId (RelativePath "src") file
             let directoryVersion = BranchServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId Constants.RootDirectoryPath [ child ]
             do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId payload file
-            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ child; directoryVersion ]
+            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch directoryVersion [ child; directoryVersion ]
 
             let callerId = string (Guid.NewGuid())
             let principalId = if principalType = "Group" then string (Guid.NewGuid()) else callerId
@@ -1419,20 +1428,10 @@ type CacheServerIntegrationTests() =
     [<Test>]
     member _.``stale access fails before source and fresh permit fills through Cache``() =
         task {
-            let repositoryId = repositoryIds[0]
+            let! repositoryId, branch = DirectoryVersionServerTestHelpers.createPublicRepositoryBranchAsync "CacheZip"
             let directoryVersion = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId Constants.RootDirectoryPath []
 
-            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync directoryVersion
-
-            // Direct getZipFile serves only roots reachable from a visible Reference, so retain the root on a fresh branch.
-            let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
-            let! zipBranch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"CacheZip{Guid.NewGuid():N}"
-
-            let! zipSaveResponse =
-                BranchServerTestHelpers.saveReferenceResponseAsync repositoryId zipBranch directoryVersion.DirectoryVersionId directoryVersion.Sha256Hash
-
-            let! zipSaveBody = zipSaveResponse.Content.ReadAsStringAsync()
-            Assert.That(zipSaveResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), zipSaveBody)
+            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch directoryVersion [ directoryVersion ]
 
             let callerId = string (Guid.NewGuid())
             do! changeReaderRole true callerId repositoryId
@@ -1507,11 +1506,11 @@ type CacheServerIntegrationTests() =
     [<Test>]
     member _.``preparation rejects an existing ZIP without artifact metadata``() =
         task {
-            let repositoryId = repositoryIds[1]
+            let! repositoryId, branch = DirectoryVersionServerTestHelpers.createPublicRepositoryBranchAsync "CacheZip"
 
             let directoryVersion = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId Constants.RootDirectoryPath []
 
-            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync directoryVersion
+            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch directoryVersion [ directoryVersion ]
 
             let state =
                 HostState
@@ -1559,9 +1558,10 @@ type CacheServerIntegrationTests() =
     [<TestCase("/")>]
     member _.``supported root representation prepares and redeems``(relativePath: string) =
         task {
-            let repositoryId = repositoryIds[2]
+            let! repositoryId, branch = DirectoryVersionServerTestHelpers.createPublicRepositoryBranchAsync "CacheZip"
             let root = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId relativePath []
-            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync root
+            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch root [ root ]
+
             use key = ECDsa.Create(ECCurve.NamedCurves.nistP256)
             let preparationParameters = PrepareDirectoryVersionZipParameters()
             preparationParameters.RepositoryId <- repositoryId
@@ -1589,11 +1589,12 @@ type CacheServerIntegrationTests() =
     [<Test; NonParallelizable>]
     member _.``redemption rechecks access after artifact preparation before releasing source``() =
         task {
-            let repositoryId = repositoryIds[2]
+            let! repositoryId, branch = DirectoryVersionServerTestHelpers.createPublicRepositoryBranchAsync "CacheZip"
 
             let rootDirectory = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId Constants.RootDirectoryPath []
 
-            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync rootDirectory
+            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch rootDirectory [ rootDirectory ]
+
             let callerId = string (Guid.NewGuid())
             do! changeReaderRole true callerId repositoryId
             use caller = createCallerClient callerId

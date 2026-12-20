@@ -15,7 +15,60 @@ open System.IO
 open System.Net
 open System.Net.Http
 open System.Reflection
+open System.Security.Cryptography
+open System.Text
+open Grace.Shared.Parameters.Cache
+open Grace.Types.ArtifactGrant
 open System.Threading.Tasks
+
+/// Shared ZIP requests for the closed-gate and contributor-owned hosted cases.
+module ZipDownloadTests =
+    /// Encodes public-key coordinates and signatures for the Cache contract.
+    let encode (bytes: byte array) =
+        Convert
+            .ToBase64String(bytes)
+            .TrimEnd('=')
+            .Replace('+', '-')
+            .Replace('/', '_')
+
+    /// Exports the run's public key for preparation.
+    let publicJwk (key: ECDsa) : P256PublicJwk =
+        let parameters = key.ExportParameters(false)
+        { Kty = "EC"; Crv = "P-256"; X = encode parameters.Q.X; Y = encode parameters.Q.Y }
+
+    /// Redeem as Cache without forwarding the user's headers, and verify both links retrieve the selected ZIP.
+    let verifyRetrievalAsync (caller: HttpClient) repositoryId directoryId =
+        task {
+            use! direct = DirectoryVersionServerTestHelpers.getZipFileResponseAsync caller repositoryId directoryId
+            Assert.That(direct.StatusCode, Is.EqualTo(HttpStatusCode.OK))
+            let! link = deserializeContent<GraceReturnValue<Uri>> direct
+            use key = ECDsa.Create(ECCurve.NamedCurves.nistP256)
+            let parameters = PrepareDirectoryVersionZipParameters()
+            parameters.RepositoryId <- repositoryId
+            parameters.DirectoryVersionId <- string directoryId
+            parameters.CachePublicKey <- publicJwk key
+            use! response = caller.PostAsync("/cache/prepareDirectoryVersionZip", createJsonContent parameters)
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK))
+            let! prepared = deserializeContent<GraceReturnValue<DirectoryVersionZipPreparation>> response
+            let permit = prepared.ReturnValue.Permit
+            let redemption = RedeemDirectoryVersionZipFillParameters()
+            redemption.Permit <- permit
+
+            redemption.Signature <-
+                key.SignData(Encoding.UTF8.GetBytes(permit), HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation)
+                |> encode
+
+            use cache = new HttpClient(BaseAddress = Client.BaseAddress)
+            use! redeemed = cache.PostAsync("/cache/redeemDirectoryVersionZipFill", createJsonContent redemption)
+            Assert.That(redeemed.StatusCode, Is.EqualTo(HttpStatusCode.OK))
+            let! source = deserializeContent<GraceReturnValue<DirectoryVersionZipFillSource>> redeemed
+            use storage = new HttpClient()
+            let! directBytes = storage.GetByteArrayAsync(link.ReturnValue)
+            let! cacheBytes = storage.GetByteArrayAsync(source.ReturnValue.SourceUri)
+            Assert.That(prepared.ReturnValue.Artifact.DirectoryVersionId, Is.EqualTo(string directoryId))
+            Assert.That(blake3Hex directBytes, Is.EqualTo(prepared.ReturnValue.Artifact.Blake3Hash))
+            Assert.That((cacheBytes = directBytes), Is.True)
+        }
 
 /// Finds every request parameter that carries ownership or visibility, by name, in the OpenAPI document and in the
 /// request types the server binds, including routes the OpenAPI document leaves out.
@@ -231,6 +284,19 @@ type ContributorOwnedWorkGateServer(startupSetting: string) =
     [<OneTimeTearDown>]
     member _.ReopenGateAsync() =
         AspireTestHost.restartGraceServerWithContributorOwnedWorkAsync (hostState ()) (Some true) $"Issue #1248 gate reopened ({startupSetting})"
+
+    /// Both startup settings preserve downloads for a reader of a published Repository-owned root.
+    [<Test>]
+    member _.ReachableZipDownloadsWithGateClosed() =
+        task {
+            let! repo, branch = DirectoryVersionServerTestHelpers.createPublicRepositoryBranchAsync "GateZip"
+            let root = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repo Constants.RootDirectoryPath []
+            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repo branch root [ root ]
+            let readerId = string (Guid.NewGuid())
+            do! grantRepositoryRoleAsync repo readerId "RepositoryReader"
+            use reader = createClientWithUserId readerId
+            do! ZipDownloadTests.verifyRetrievalAsync reader repo root.DirectoryVersionId
+        }
 
     /// Discovery by name finds exactly the request types and OpenAPI routes this fixture tries.
     [<Test>]
