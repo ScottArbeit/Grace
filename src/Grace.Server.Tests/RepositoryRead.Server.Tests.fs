@@ -489,6 +489,11 @@ type RepositoryReadRoutes() =
 
             let permitted = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repo (RelativePath $"/public-{childId:N}/") []
             do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync permitted
+
+            // Publish permitted under its own root, so a visible Reference reaches it outside the denied path.
+            let permittedRoot = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repo Constants.RootDirectoryPath [ permitted ]
+            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync permittedRoot
+            do! publishAsync 0 permittedRoot
             use! visible = post reader repo permitted
             let! visibleIds = returnedIds visible
             Assert.That(visibleIds, Is.EquivalentTo([| permitted.DirectoryVersionId |]))
