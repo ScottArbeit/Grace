@@ -122,8 +122,10 @@ module Review =
                 return Option.None
         }
 
-    /// Copies PromotionSet visibility facts onto review and queue event metadata created from that PromotionSet.
+    /// Copies the owning PromotionSet id and its visibility facts onto review event metadata at creation, so public
+    /// fanout re-checks that PromotionSet without inferring it from the event payload or actor id.
     let internal inheritPromotionSetVisibilityMetadata (metadata: EventMetadata) (promotionSet: PromotionSetDto) =
+        metadata.Properties[ nameof PromotionSetId ] <- $"{promotionSet.PromotionSetId}"
         metadata.Properties[ "InheritedVisibility" ] <- $"{promotionSet.Visibility}"
         metadata.Properties[ "InheritedOwnership" ] <- $"{promotionSet.Ownership}"
 

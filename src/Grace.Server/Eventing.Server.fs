@@ -80,12 +80,13 @@ module EventingPublisher =
         visibility = ResourceVisibility.Public
         || ownership = ResourceOwnership.RepositoryOwned
 
-    /// Combines persisted event metadata with the current source visibility read used just before public fanout.
+    /// Applies the current source visibility read made just before public fanout. `None` means the source is deleted
+    /// or could not be established, so ordinary public fanout is suppressed rather than published by default.
     let internal currentSourceAllowsPublicProjection currentSourceAllowsProjection =
         match currentSourceAllowsProjection with
-        | Option.Some false -> false
-        | Option.Some true
-        | Option.None -> true
+        | Option.Some true -> true
+        | Option.Some false
+        | Option.None -> false
 
     /// Implements envelope for the server request pipeline.
     let private envelope
@@ -335,6 +336,3 @@ module EventingPublisher =
             | OrganizationEvent _
             | LibraryContentAvailableEvent _
             | RepositoryEvent _ -> Option.None
-
-    /// Converts Grace domain events that have automation mappings into serialized event envelopes for dispatch.
-    let tryCreateEnvelope (graceEvent: GraceEvent) = tryCreateEnvelopeWithCurrentVisibility Option.None graceEvent

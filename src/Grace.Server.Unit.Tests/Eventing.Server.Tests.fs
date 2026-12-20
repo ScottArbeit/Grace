@@ -82,7 +82,7 @@ type AutomationEventingTests() =
                     |> markPrivateInheritedReference
             }
 
-        let envelope = EventingPublisher.tryCreateEnvelope (GraceEvent.ReviewEvent reviewEvent)
+        let envelope = EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) (GraceEvent.ReviewEvent reviewEvent)
         Assert.That(envelope.IsNone, Is.True)
 
     /// Verifies that reference Promotion With Terminal Link Maps To Promotion Set Applied.
@@ -116,7 +116,7 @@ type AutomationEventingTests() =
                 Metadata = metadata "corr-terminal" repositoryId
             }
 
-        let envelope = EventingPublisher.tryCreateEnvelope (GraceEvent.ReferenceEvent referenceEvent)
+        let envelope = EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) (GraceEvent.ReferenceEvent referenceEvent)
         Assert.That(envelope.IsSome, Is.True)
 
         let eventEnvelope = envelope.Value
@@ -174,7 +174,7 @@ type AutomationEventingTests() =
                 Metadata = metadata "corr-non-terminal" repositoryId
             }
 
-        let envelope = EventingPublisher.tryCreateEnvelope (GraceEvent.ReferenceEvent referenceEvent)
+        let envelope = EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) (GraceEvent.ReferenceEvent referenceEvent)
         Assert.That(envelope.IsNone, Is.True)
 
     /// Verifies that private terminal Promotion references do not emit public applied automation events.
@@ -210,7 +210,7 @@ type AutomationEventingTests() =
                     |> markPrivateInheritedReference
             }
 
-        let envelope = EventingPublisher.tryCreateEnvelope (GraceEvent.ReferenceEvent referenceEvent)
+        let envelope = EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) (GraceEvent.ReferenceEvent referenceEvent)
         Assert.That(envelope.IsNone, Is.True)
 
     /// Verifies that current public visibility never replays old private terminal reference creation automation.
@@ -265,7 +265,7 @@ type AutomationEventingTests() =
                 Metadata = terminalRevealMetadata "corr-terminal-reveal" ownerId organizationId repositoryId branchId promotionSetId terminalReferenceId
             }
 
-        let envelope = EventingPublisher.tryCreateEnvelope (GraceEvent.ReferenceEvent referenceEvent)
+        let envelope = EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) (GraceEvent.ReferenceEvent referenceEvent)
         Assert.That(envelope.IsSome, Is.True)
 
         let eventEnvelope = envelope.Value
@@ -305,7 +305,7 @@ type AutomationEventingTests() =
                 Metadata = metadata
             }
 
-        let envelope = EventingPublisher.tryCreateEnvelope (GraceEvent.ReferenceEvent referenceEvent)
+        let envelope = EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) (GraceEvent.ReferenceEvent referenceEvent)
         Assert.That(envelope.IsNone, Is.True)
 
     /// Verifies that generic reference reveal does not map to PromotionSet applied automation.
@@ -322,7 +322,7 @@ type AutomationEventingTests() =
                 Metadata = eventMetadata
             }
 
-        let envelope = EventingPublisher.tryCreateEnvelope (GraceEvent.ReferenceEvent referenceEvent)
+        let envelope = EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) (GraceEvent.ReferenceEvent referenceEvent)
         Assert.That(envelope.IsNone, Is.True)
 
     /// Verifies that queue Promotion Set Enqueued Maps To Promotion Set Enqueued.
@@ -333,7 +333,7 @@ type AutomationEventingTests() =
         let queueEvent: PromotionQueueEvent =
             { Event = PromotionQueueEventType.PromotionSetEnqueued(Guid.NewGuid()); Metadata = metadata "corr-queue" repositoryId }
 
-        let envelope = EventingPublisher.tryCreateEnvelope (GraceEvent.QueueEvent queueEvent)
+        let envelope = EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) (GraceEvent.QueueEvent queueEvent)
         Assert.That(envelope.IsSome, Is.True)
         Assert.That(envelope.Value.EventType, Is.EqualTo(AutomationEventType.PromotionSetEnqueued))
         Assert.That(envelope.Value.RepositoryId, Is.EqualTo(repositoryId))
@@ -346,7 +346,7 @@ type AutomationEventingTests() =
         let queueEvent: PromotionQueueEvent =
             { Event = PromotionQueueEventType.PromotionSetDequeued(Guid.NewGuid()); Metadata = metadata "corr-queue-dequeued" repositoryId }
 
-        let envelope = EventingPublisher.tryCreateEnvelope (GraceEvent.QueueEvent queueEvent)
+        let envelope = EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) (GraceEvent.QueueEvent queueEvent)
         Assert.That(envelope.IsSome, Is.True)
         Assert.That(envelope.Value.EventType, Is.EqualTo(AutomationEventType.PromotionSetDequeued))
         Assert.That(envelope.Value.RepositoryId, Is.EqualTo(repositoryId))
@@ -364,7 +364,7 @@ type AutomationEventingTests() =
                     |> markPrivateInheritedReference
             }
 
-        let envelope = EventingPublisher.tryCreateEnvelope (GraceEvent.QueueEvent queueEvent)
+        let envelope = EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) (GraceEvent.QueueEvent queueEvent)
         Assert.That(envelope.IsNone, Is.True)
 
     /// Verifies that promotion Set Recompute Started Maps To Automation Event.
@@ -376,7 +376,7 @@ type AutomationEventingTests() =
 
         let promotionSetEvent: PromotionSetEvent = { Event = PromotionSetEventType.RecomputeStarted(Guid.NewGuid()); Metadata = metadata }
 
-        let envelope = EventingPublisher.tryCreateEnvelope (GraceEvent.PromotionSetEvent promotionSetEvent)
+        let envelope = EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) (GraceEvent.PromotionSetEvent promotionSetEvent)
         Assert.That(envelope.IsSome, Is.True)
         Assert.That(envelope.Value.EventType, Is.EqualTo(AutomationEventType.PromotionSetRecomputeStarted))
         Assert.That(envelope.Value.RepositoryId, Is.EqualTo(repositoryId))
@@ -404,7 +404,7 @@ type AutomationEventingTests() =
                     |> markPrivateContributorOwned
             }
 
-        let envelope = EventingPublisher.tryCreateEnvelope (GraceEvent.PromotionSetEvent promotionSetEvent)
+        let envelope = EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) (GraceEvent.PromotionSetEvent promotionSetEvent)
         Assert.That(envelope.IsNone, Is.True)
 
     /// Verifies that promotion Set Steps Updated Maps To Automation Event.
@@ -429,7 +429,7 @@ type AutomationEventingTests() =
 
         let promotionSetEvent: PromotionSetEvent = { Event = PromotionSetEventType.StepsUpdated([ step ], Guid.NewGuid()); Metadata = metadata }
 
-        let envelope = EventingPublisher.tryCreateEnvelope (GraceEvent.PromotionSetEvent promotionSetEvent)
+        let envelope = EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) (GraceEvent.PromotionSetEvent promotionSetEvent)
         Assert.That(envelope.IsSome, Is.True)
         Assert.That(envelope.Value.EventType, Is.EqualTo(AutomationEventType.PromotionSetStepsUpdated))
         Assert.That(envelope.Value.RepositoryId, Is.EqualTo(repositoryId))
@@ -447,7 +447,7 @@ type AutomationEventingTests() =
                     |> markPrivateContributorOwned
             }
 
-        let envelope = EventingPublisher.tryCreateEnvelope (GraceEvent.PromotionSetEvent promotionSetEvent)
+        let envelope = EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) (GraceEvent.PromotionSetEvent promotionSetEvent)
         Assert.That(envelope.IsNone, Is.True)
 
     /// Verifies that current source visibility can suppress stale public event metadata before automation fanout.
@@ -463,9 +463,10 @@ type AutomationEventingTests() =
 
         Assert.That(envelope.IsNone, Is.True)
 
-    /// Verifies that missing current PromotionSet snapshots fall back to durable public event metadata.
+    /// Verifies that a PromotionSet whose current source cannot be established is not published from durable metadata
+    /// alone (Issue #638, decision 4).
     [<Test>]
-    member _.MissingCurrentPromotionSetSnapshotAllowsPublicPromotionSetAppliedMetadata() =
+    member _.MissingCurrentPromotionSetSnapshotSuppressesPublicPromotionSetAppliedMetadata() =
         let repositoryId = Guid.NewGuid()
         let metadata = metadata "corr-missing-current-public-apply" repositoryId
         metadata.Properties[ "ActorId" ] <- $"{Guid.NewGuid()}"
@@ -474,8 +475,7 @@ type AutomationEventingTests() =
 
         let envelope = EventingPublisher.tryCreateEnvelopeWithCurrentVisibility Option.None (GraceEvent.PromotionSetEvent promotionSetEvent)
 
-        Assert.That(envelope.IsSome, Is.True)
-        Assert.That(envelope.Value.EventType, Is.EqualTo(AutomationEventType.PromotionSetApplied))
+        Assert.That(envelope.IsNone, Is.True)
 
     /// Verifies that current public visibility never replays old private PromotionSet apply metadata.
     [<Test>]
@@ -515,7 +515,7 @@ type AutomationEventingTests() =
                     |> markPrivateInheritedReference
             }
 
-        let envelope = EventingPublisher.tryCreateEnvelope (GraceEvent.ValidationResultEvent validationResultEvent)
+        let envelope = EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) (GraceEvent.ValidationResultEvent validationResultEvent)
         Assert.That(envelope.IsNone, Is.True)
 
     /// Verifies that private conflict artifacts do not emit public automation events.
@@ -548,7 +548,7 @@ type AutomationEventingTests() =
                 |> markPrivateInheritedReference
             )
 
-        let envelope = EventingPublisher.tryCreateEnvelope (GraceEvent.ArtifactEvent artifactEvent)
+        let envelope = EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) (GraceEvent.ArtifactEvent artifactEvent)
         Assert.That(envelope.IsNone, Is.True)
 
     /// Verifies that work Item Artifact Linked Maps To Agent Summary Added.
@@ -559,7 +559,7 @@ type AutomationEventingTests() =
         let workItemEvent: WorkItemEvent =
             { Event = WorkItemEventType.ArtifactLinked(Guid.NewGuid()); Metadata = metadata "corr-work-item-summary" repositoryId }
 
-        let envelope = EventingPublisher.tryCreateEnvelope (GraceEvent.WorkItemEvent workItemEvent)
+        let envelope = EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) (GraceEvent.WorkItemEvent workItemEvent)
         Assert.That(envelope.IsSome, Is.True)
         Assert.That(envelope.Value.EventType, Is.EqualTo(AutomationEventType.AgentSummaryAdded))
         Assert.That(envelope.Value.RepositoryId, Is.EqualTo(repositoryId))
@@ -591,7 +591,7 @@ type AutomationEventingTests() =
                     |> markPrivateInheritedReference
             }
 
-        let envelope = EventingPublisher.tryCreateEnvelope (GraceEvent.WorkItemEvent workItemEvent)
+        let envelope = EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) (GraceEvent.WorkItemEvent workItemEvent)
         Assert.That(envelope.IsNone, Is.True)
 
     /// Verifies description-bearing WorkItem events never enter automation or SignalR envelopes with storage implementation data.
@@ -613,7 +613,7 @@ type AutomationEventingTests() =
         events
         |> List.iter (fun eventType ->
             let workItemEvent: WorkItemEvent = { Event = eventType; Metadata = metadata "corr-work-item-description" repositoryId }
-            let envelope = EventingPublisher.tryCreateEnvelope (GraceEvent.WorkItemEvent workItemEvent)
+            let envelope = EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) (GraceEvent.WorkItemEvent workItemEvent)
             Assert.That(envelope.IsNone, Is.True, "Description events must not expose immutable storage facts through automation or SignalR."))
 
     /// Verifies that agent Session Envelope Retains Correlation And Identity Metadata.

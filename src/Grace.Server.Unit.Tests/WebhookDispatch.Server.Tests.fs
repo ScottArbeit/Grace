@@ -257,7 +257,14 @@ module private WebhookDispatchTestHelpers =
 
     /// Builds dispatch test data for the server unit webhook Dispatch scenarios in this file.
     let dispatch transport graceEvent =
-        WebhookDispatch.dispatchCommittedEventAsync logger configuration hostEnvironment transport graceEvent CancellationToken.None
+        WebhookDispatch.dispatchCommittedEventAsyncWithCurrentVisibility
+            logger
+            configuration
+            hostEnvironment
+            transport
+            (Some true)
+            graceEvent
+            CancellationToken.None
 
     /// Builds dispatch test data with a current source visibility decision for stale-projection assertions.
     let dispatchWithCurrentVisibility currentSourceAllowsProjection transport graceEvent =
@@ -411,9 +418,10 @@ type WebhookDispatchUnitTests() =
             Assert.That(deliveries, Is.Empty)
         }
 
-    /// Verifies that missing current PromotionSet snapshots still allow public apply metadata to create webhook delivery.
+    /// Verifies that a PromotionSet whose current source cannot be established creates no webhook delivery, even with
+    /// public apply metadata (Issue #638, decision 4).
     [<Test>]
-    member _.MissingCurrentPromotionSetSnapshotAllowsPublicWebhookDelivery() =
+    member _.MissingCurrentPromotionSetSnapshotSuppressesPublicWebhookDelivery() =
         task {
             let ownerId = Guid.NewGuid()
             let organizationId = Guid.NewGuid()
@@ -432,13 +440,11 @@ type WebhookDispatchUnitTests() =
                     transport
                     (WebhookDispatchTestHelpers.appliedEvent ownerId organizationId repositoryId targetBranchId promotionSetId terminalReferenceId)
 
-            Assert.That(result.DeliveryCount, Is.EqualTo(1))
-            Assert.That(result.DeliveredCount, Is.EqualTo(1))
-            Assert.That(transport.Requests, Has.Length.EqualTo(1))
+            Assert.That(result.DeliveryCount, Is.EqualTo(0))
+            Assert.That(transport.Requests, Is.Empty)
 
             let deliveries = WebhookStore.listDeliveries rule.Scope rule.WebhookRuleId true
-            Assert.That(deliveries, Has.Count.EqualTo(1))
-            Assert.That(deliveries[0].Status, Is.EqualTo(WebhookDeliveryStatus.Succeeded))
+            Assert.That(deliveries, Is.Empty)
         }
 
     /// Verifies that current public visibility does not replay a private apply event as a public webhook.
@@ -874,11 +880,12 @@ type WebhookDispatchUnitTests() =
                 Func<Task> (fun () ->
                     task {
                         let! _ =
-                            WebhookDispatch.dispatchCommittedEventAsync
+                            WebhookDispatch.dispatchCommittedEventAsyncWithCurrentVisibility
                                 WebhookDispatchTestHelpers.logger
                                 WebhookDispatchTestHelpers.configuration
                                 WebhookDispatchTestHelpers.hostEnvironment
                                 transport
+                                (Some true)
                                 (WebhookDispatchTestHelpers.appliedEvent ownerId organizationId repositoryId targetBranchId promotionSetId (Guid.NewGuid()))
                                 cancellationTokenSource.Token
 

@@ -231,13 +231,14 @@ module WebhookDispatch =
             | Option.None -> Option.None
         | _ -> Option.None
 
-    /// Selects the external webhook event projection supported for a Grace domain event.
+    /// Selects the external webhook event projection supported for a Grace domain event. Dispatch requires a current
+    /// source read that is public; a hidden, deleted or unestablished source (`None`) produces no delivery.
     let private tryCreateDispatchEvent currentSourceAllowsProjection graceEvent =
         let currentSourceAllowsPublicProjection =
             match currentSourceAllowsProjection with
-            | Option.Some false -> false
-            | Option.Some true
-            | Option.None -> true
+            | Option.Some true -> true
+            | Option.Some false
+            | Option.None -> false
 
         if not currentSourceAllowsPublicProjection then
             Option.None
@@ -623,17 +624,6 @@ module WebhookDispatch =
                 logger.LogError(ex, "Webhook dispatch failed after source event commit; source workflow will not be blocked.")
                 return DispatchResult.Empty
         }
-
-    /// Coordinates dispatch committed event async processing for Grace Server.
-    let dispatchCommittedEventAsync
-        (logger: ILogger)
-        (configuration: IConfiguration)
-        (hostEnvironment: IHostEnvironment)
-        (transport: IOutboundWebhookTransport)
-        (graceEvent: GraceEvent)
-        (cancellationToken: CancellationToken)
-        =
-        dispatchCommittedEventAsyncWithCurrentVisibility logger configuration hostEnvironment transport Option.None graceEvent cancellationToken
 
     /// Coordinates drain scheduled retries once async processing for Grace Server.
     let drainScheduledRetriesOnceAsync

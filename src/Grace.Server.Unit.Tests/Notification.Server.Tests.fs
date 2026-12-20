@@ -308,9 +308,9 @@ type NotificationServerTests() =
     [<Test>]
     member _.ReferenceNotificationProjectionSuppressesCurrentHiddenReference() = Assert.That(Subscriber.shouldNotifyReferenceProjection (Some false), Is.False)
 
-    /// Verifies that SignalR reference notification fanout remains enabled when no current source override is available.
+    /// Verifies that SignalR reference notification fanout is suppressed when the current reference cannot be established.
     [<Test>]
-    member _.ReferenceNotificationProjectionAllowsUnscopedLegacyReference() = Assert.That(Subscriber.shouldNotifyReferenceProjection None, Is.True)
+    member _.ReferenceNotificationProjectionSuppressesUnestablishedReference() = Assert.That(Subscriber.shouldNotifyReferenceProjection None, Is.False)
 
     /// Verifies that deleted references are treated as hidden for public projection fanout.
     [<Test>]
@@ -330,9 +330,9 @@ type NotificationServerTests() =
     member _.DerivedReferenceProjectionSuppressesCurrentHiddenReference() =
         Assert.That(Subscriber.shouldRecordDerivedReferenceProjection (Some false), Is.False)
 
-    /// Verifies that derived quick-scan fanout remains available when no current reference override is available.
+    /// Verifies that derived quick-scan fanout is suppressed when the current reference cannot be established.
     [<Test>]
-    member _.DerivedReferenceProjectionAllowsUnscopedReference() = Assert.That(Subscriber.shouldRecordDerivedReferenceProjection None, Is.True)
+    member _.DerivedReferenceProjectionSuppressesUnestablishedReference() = Assert.That(Subscriber.shouldRecordDerivedReferenceProjection None, Is.False)
 
     /// Verifies that private reference creation metadata stays suppressed even after the current reference is public.
     [<Test>]
@@ -411,6 +411,80 @@ type NotificationServerTests() =
 
         let projectionId = Subscriber.tryGetPromotionSetProjectionId (GraceEvent.QueueEvent queueEvent)
         Assert.That(projectionId, Is.EqualTo(Some promotionSetId))
+
+    /// Verifies that a logically deleted public PromotionSet counts as hidden for public fanout (Issue #638, decision 4).
+    [<Test>]
+    member _.PromotionSetProjectionSuppressesDeletedPublicPromotionSet() =
+        let livePromotionSet =
+            { PromotionSet.PromotionSetDto.Default with
+                PromotionSetId = Guid.NewGuid()
+                Visibility = ResourceVisibility.Public
+                Ownership = ResourceOwnership.RepositoryOwned
+            }
+
+        let deletedPromotionSet = { livePromotionSet with DeletedAt = Some(Instant.FromUtc(2026, 12, 19, 10, 0)) }
+
+        Assert.Multiple (fun () ->
+            Assert.That(Subscriber.promotionSetDtoAllowsPublicProjection livePromotionSet, Is.True)
+            Assert.That(Subscriber.promotionSetDtoAllowsPublicProjection deletedPromotionSet, Is.False))
+
+    /// Verifies that finding-resolution events read their PromotionSet from the creation stamp and never from ActorId.
+    [<Test>]
+    member _.FindingResolvedProjectionIdUsesCreationStampOnly() =
+        let repositoryId = Guid.NewGuid()
+        let promotionSetId = Guid.NewGuid()
+
+        let findingResolved (eventMetadata: EventMetadata) : Grace.Types.Review.ReviewEvent =
+            {
+                Event =
+                    Grace.Types.Review.ReviewEventType.FindingResolved(
+                        Guid.NewGuid(),
+                        Grace.Types.Review.FindingResolutionState.Approved,
+                        UserId "reviewer@example.test",
+                        Option.None
+                    )
+                Metadata = eventMetadata
+            }
+
+        let stampedMetadata = metadata "corr-finding-stamped" repositoryId
+        stampedMetadata.Properties[ nameof PromotionSetId ] <- $"{promotionSetId}"
+
+        let actorOnlyMetadata = metadata "corr-finding-actor-only" repositoryId
+        actorOnlyMetadata.Properties[ "ActorId" ] <- $"{promotionSetId}"
+
+        let stamped = GraceEvent.ReviewEvent(findingResolved stampedMetadata)
+        let actorOnly = GraceEvent.ReviewEvent(findingResolved actorOnlyMetadata)
+
+        Assert.Multiple (fun () ->
+            Assert.That(Subscriber.tryGetPromotionSetProjectionId stamped, Is.EqualTo(Some promotionSetId))
+            Assert.That(Subscriber.tryGetPromotionSetProjectionId actorOnly, Is.EqualTo(Option<PromotionSetId>.None))
+            Assert.That(Subscriber.requiresPromotionSetSource actorOnly, Is.True))
+
+    /// Verifies that ActorId identifies an artifact's PromotionSet only for the conflict report, whose type says the
+    /// PromotionSet actor owns it; other artifact types need an explicit creation stamp.
+    [<Test>]
+    member _.ArtifactProjectionIdAcceptsActorIdOnlyForConflictReport() =
+        let repositoryId = Guid.NewGuid()
+        let promotionSetId = Guid.NewGuid()
+
+        let artifactEvent artifactType : Grace.Types.Artifact.ArtifactEvent =
+            let eventMetadata = metadata $"corr-artifact-{Guid.NewGuid():N}" repositoryId
+            eventMetadata.Properties[ "ActorId" ] <- $"{promotionSetId}"
+
+            Grace.Types.Artifact.ArtifactEvent.FromMetadata(
+                Grace.Types.Artifact.ArtifactEventNames.Created,
+                { Grace.Types.Artifact.ArtifactMetadata.Default with ArtifactId = Guid.NewGuid(); RepositoryId = repositoryId; ArtifactType = artifactType },
+                eventMetadata
+            )
+
+        let conflictReport = GraceEvent.ArtifactEvent(artifactEvent Grace.Types.Artifact.ArtifactType.ConflictReport)
+        let agentSummary = GraceEvent.ArtifactEvent(artifactEvent Grace.Types.Artifact.ArtifactType.AgentSummary)
+
+        Assert.Multiple (fun () ->
+            Assert.That(Subscriber.tryGetPromotionSetProjectionId conflictReport, Is.EqualTo(Some promotionSetId))
+            Assert.That(Subscriber.requiresPromotionSetSource conflictReport, Is.True)
+            Assert.That(Subscriber.tryGetPromotionSetProjectionId agentSummary, Is.EqualTo(Option<PromotionSetId>.None))
+            Assert.That(Subscriber.requiresPromotionSetSource agentSummary, Is.False))
 
     /// Verifies that every notification group name starts with its resource kind, so a repository and a branch that share
     /// an ID never share a group.

@@ -1138,14 +1138,21 @@ module Notification =
                 CorrelationId = correlationId
             }
 
-        /// Gets try get promotion set id from metadata data needed by the server flow.
+        /// Reads the owning PromotionSet id stamped on event metadata when the event was created. It never falls back to
+        /// ActorId, because an ActorId alone does not say which resource family the actor belongs to.
         let private tryGetPromotionSetIdFromMetadata (metadata: EventMetadata) =
             match metadata.Properties.TryGetValue(nameof PromotionSetId) with
             | true, promotionSetId -> parseGuid promotionSetId
-            | _ ->
+            | _ -> None
+
+        /// Reads the PromotionSet id of an event raised by the PromotionSet actor itself, where the event type establishes
+        /// that ActorId is the PromotionSet.
+        let private tryGetPromotionSetEventSourceId (metadata: EventMetadata) =
+            tryGetPromotionSetIdFromMetadata metadata
+            |> Option.orElseWith (fun () ->
                 match metadata.Properties.TryGetValue("ActorId") with
                 | true, actorId -> parseGuid actorId
-                | _ -> None
+                | _ -> None)
 
         /// Gets try get terminal promotion set id data needed by the server flow.
         let private tryGetTerminalPromotionSetId (links: ReferenceLinkType seq) =
@@ -1227,6 +1234,12 @@ module Notification =
             referenceDto.DeletedAt.IsNone
             && allowsPublicProjection referenceDto.Visibility referenceDto.Ownership
 
+        /// Determines whether a persisted PromotionSet snapshot is still eligible for public projection fanout. A logically
+        /// deleted PromotionSet counts as hidden (Issue #638, decision 4).
+        let internal promotionSetDtoAllowsPublicProjection (promotionSet: PromotionSet.PromotionSetDto) =
+            promotionSet.DeletedAt.IsNone
+            && allowsPublicProjection promotionSet.Visibility promotionSet.Ownership
+
         /// Re-reads a PromotionSet before public projection so stale event metadata cannot publish hidden work.
         let private currentPromotionSetAllowsPublicProjection repositoryId promotionSetId correlationId =
             task {
@@ -1234,7 +1247,7 @@ module Notification =
 
                 return
                     promotionSetContext
-                    |> Option.map (fun (promotionSet, _) -> allowsPublicProjection promotionSet.Visibility promotionSet.Ownership)
+                    |> Option.map (fun (promotionSet, _) -> promotionSetDtoAllowsPublicProjection promotionSet)
             }
 
         /// Re-reads a Reference before public projection so SignalR, automation, and webhook fanout use current visibility.
@@ -1272,6 +1285,25 @@ module Notification =
             | true, rawValue -> parseGuid rawValue
             | _ -> None
 
+        /// Determines whether an artifact's type establishes that it belongs to the PromotionSet actor that created it.
+        /// Only the PromotionSet conflict report qualifies, so only it may treat ActorId as its owning PromotionSet.
+        let internal isPromotionSetOwnedArtifact (artifactEvent: Grace.Types.Artifact.ArtifactEvent) =
+            String.Equals(artifactEvent.ArtifactType, "ConflictReport", StringComparison.OrdinalIgnoreCase)
+
+        /// Determines whether an event can only come from a PromotionSet, so a missing PromotionSet id means its source
+        /// cannot be established and public fanout must be suppressed.
+        let internal requiresPromotionSetSource graceEvent =
+            match graceEvent with
+            | PromotionSetEvent _
+            | ReviewEvent _ -> true
+            | QueueEvent queueEvent ->
+                match queueEvent.Event with
+                | PromotionQueueEventType.PromotionSetEnqueued _
+                | PromotionQueueEventType.PromotionSetDequeued _ -> true
+                | _ -> false
+            | ArtifactEvent artifactEvent -> isPromotionSetOwnedArtifact artifactEvent
+            | _ -> false
+
         /// Extracts the PromotionSet id that owns review, queue, validation, artifact, or work-item projection side effects.
         let internal tryGetPromotionSetProjectionId graceEvent =
             match graceEvent with
@@ -1283,18 +1315,26 @@ module Notification =
             | PromotionSetEvent promotionSetEvent ->
                 match promotionSetEvent.Event with
                 | PromotionSet.PromotionSetEventType.Created (promotionSetId, _, _, _, _, _, _, _) -> Some promotionSetId
-                | _ ->
-                    tryGetPromotionSetIdFromMetadata promotionSetEvent.Metadata
-                    |> Option.orElseWith (fun () -> tryGetMetadataGuid "ActorId" promotionSetEvent.Metadata)
+                | _ -> tryGetPromotionSetEventSourceId promotionSetEvent.Metadata
             | ReviewEvent reviewEvent ->
                 match reviewEvent.Event with
-                | ReviewEventType.NotesUpserted notes -> notes.PromotionSetId
-                | ReviewEventType.CheckpointAdded checkpoint -> checkpoint.PromotionSetId
+                | ReviewEventType.NotesUpserted notes ->
+                    notes.PromotionSetId
+                    |> Option.orElseWith (fun () -> tryGetPromotionSetIdFromMetadata reviewEvent.Metadata)
+                | ReviewEventType.CheckpointAdded checkpoint ->
+                    checkpoint.PromotionSetId
+                    |> Option.orElseWith (fun () -> tryGetPromotionSetIdFromMetadata reviewEvent.Metadata)
                 | ReviewEventType.FindingResolved _ -> tryGetPromotionSetIdFromMetadata reviewEvent.Metadata
             | ValidationResultEvent validationResultEvent ->
                 match validationResultEvent.Event with
                 | ValidationResultEventType.Recorded result -> result.PromotionSetId
-            | ArtifactEvent artifactEvent -> tryGetPromotionSetIdFromMetadata artifactEvent.Metadata
+            | ArtifactEvent artifactEvent ->
+                tryGetPromotionSetIdFromMetadata artifactEvent.Metadata
+                |> Option.orElseWith (fun () ->
+                    if isPromotionSetOwnedArtifact artifactEvent then
+                        tryGetMetadataGuid "ActorId" artifactEvent.Metadata
+                    else
+                        None)
             | WorkItemEvent workItemEvent ->
                 match workItemEvent.Event with
                 | WorkItemEventType.PromotionSetLinked promotionSetId
@@ -1328,7 +1368,9 @@ module Notification =
             |> Option.map (fun metadata -> metadata.CorrelationId)
             |> Option.defaultValue String.Empty
 
-        /// Re-reads the current source for public projection fanout when the event carries an addressable source.
+        /// Re-reads the current source for public projection fanout. Returns `Some true` only for a source that is public
+        /// now, or for a repository-scoped event that has no hidden-capable source. Returns `Some false` for a hidden or
+        /// deleted source, and `None` when the source cannot be established; both suppress ordinary public fanout.
         let private currentSourceAllowsPublicProjection graceEvent correlationId =
             task {
                 match graceEvent with
@@ -1349,12 +1391,13 @@ module Notification =
                 | _ ->
                     match tryGetProjectionMetadata graceEvent with
                     | Some metadata ->
-                        match tryGetRepositoryIdFromMetadata metadata, tryGetPromotionSetProjectionId graceEvent with
-                        | Some repositoryId, Some promotionSetId -> return! currentPromotionSetAllowsPublicProjection repositoryId promotionSetId correlationId
-                        | _ ->
-                            match graceEvent with
-                            | PromotionSetEvent _ -> return Some false
-                            | _ -> return None
+                        match tryGetPromotionSetProjectionId graceEvent with
+                        | Some promotionSetId ->
+                            match tryGetRepositoryIdFromMetadata metadata with
+                            | Some repositoryId -> return! currentPromotionSetAllowsPublicProjection repositoryId promotionSetId correlationId
+                            | None -> return None
+                        | None when requiresPromotionSetSource graceEvent -> return None
+                        | None -> return Some true
                     | None -> return None
             }
 
@@ -1384,7 +1427,7 @@ module Notification =
                         | None -> return None
                     | _ -> return None
                 | PromotionSetEvent promotionSetEvent ->
-                    match tryGetPromotionSetIdFromMetadata promotionSetEvent.Metadata, tryGetRepositoryIdFromMetadata promotionSetEvent.Metadata with
+                    match tryGetPromotionSetEventSourceId promotionSetEvent.Metadata, tryGetRepositoryIdFromMetadata promotionSetEvent.Metadata with
                     | Some promotionSetId, Some repositoryId ->
                         let! promotionSetContext = getPromotionSetContext repositoryId promotionSetId correlationId
 

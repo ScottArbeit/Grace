@@ -216,6 +216,8 @@ type ReviewProjectionTests() =
         Assert.That(metadata.Properties["InheritedVisibility"], Is.EqualTo($"{ResourceVisibility.Private}"))
         Assert.That(metadata.Properties["InheritedOwnership"], Is.EqualTo($"{ResourceOwnership.ContributorOwned}"))
         Assert.That(metadata.Properties["InheritedCreatorUserId"], Is.EqualTo($"{creatorUserId}"))
+        // Finding-resolution and other review events carry their owning PromotionSet from creation (Issue #638, decision 4).
+        Assert.That(metadata.Properties[nameof PromotionSetId], Is.EqualTo($"{promotionSet.PromotionSetId}"))
 
     /// Verifies that review snapshots do not serialize hidden private running queue work.
     [<Test>]
