@@ -173,8 +173,8 @@ type StorageUsageReadTests() =
         node.Remove("EventTime") |> ignore
         node.ToJsonString()
 
-    /// Drops a JSON object answer's EventTime, whose fractional seconds can contain the metered byte count's digits;
-    /// every other field, and any plain-text answer, is kept verbatim for the substring check.
+    /// Removes only the top-level EventTime before checking a JSON response for the byte count.
+    /// Fractional seconds can contain the same digits. Plain-text responses pass through unchanged.
     let withoutEventTimeIfObject (body: string) = if body.TrimStart().StartsWith "{" then withoutEventTime body else body
 
     [<OneTimeSetUp>]
