@@ -223,6 +223,14 @@ module Branch =
         graceError.Properties[ "Path" ] <- context.Request.Path.Value
         context.Items[ branchHashLookupErrorItemKey ] <- graceError
 
+    /// Records a pre-change rejection when a delete's named new parent passed validation but no longer resolves, so the
+    /// delete is never sent with the children's default destination in its place.
+    let private setParentBranchDoesNotExistError (context: HttpContext) correlationId =
+        let graceError = GraceError.Create (BranchError.getErrorMessage BranchError.ParentBranchDoesNotExist) correlationId
+
+        graceError.Properties.Add("Path", context.Request.Path.Value)
+        context.Items[ branchHashLookupErrorItemKey ] <- graceError
+
     /// Gets try get branch hash lookup error data needed by the server flow.
     let private tryGetBranchHashLookupError (context: HttpContext) =
         let mutable item = null
@@ -2734,9 +2742,30 @@ module Branch =
 
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: DeleteBranchParameters) =
-                    [| // If reassigning child branches, validate that at least one parent is provided OR let it default to the deleted branch's parent
-                    // No validation needed here since None is valid (uses deleted branch's parent)
-                    |]
+                    // With no new parent named, reassigned children go to the deleted Branch's parent. A named new
+                    // parent must exist, so the children are never sent somewhere the caller did not ask for.
+                    if
+                        parameters.ReassignChildBranches
+                        && not
+                            (
+                                String.IsNullOrEmpty(parameters.NewParentBranchId)
+                                && String.IsNullOrEmpty(parameters.NewParentBranchName)
+                            )
+                    then
+                        [|
+                            Guid.isValidAndNotEmptyGuid parameters.NewParentBranchId BranchError.InvalidBranchId
+                            String.isValidGraceName parameters.NewParentBranchName BranchError.InvalidBranchName
+                            Branch.branchExists
+                                graceIds.OwnerId
+                                graceIds.OrganizationId
+                                graceIds.RepositoryId
+                                parameters.NewParentBranchId
+                                parameters.NewParentBranchName
+                                parameters.CorrelationId
+                                BranchError.ParentBranchDoesNotExist
+                        |]
+                    else
+                        [||]
 
                 /// Implements command for the server request pipeline.
                 let command (parameters: DeleteBranchParameters) =
@@ -2748,6 +2777,9 @@ module Branch =
                                        <| String.IsNullOrEmpty(parameters.NewParentBranchId)
                                        || not
                                           <| String.IsNullOrEmpty(parameters.NewParentBranchName) then
+                                        // The validations resolved this new parent, which leaves it in the cache. If it
+                                        // no longer resolves, the delete is rejected before it is sent: a None here
+                                        // would send the children to the deleted Branch's parent instead.
                                         match!
                                             resolveBranchId
                                                 graceIds.OwnerId
@@ -2757,8 +2789,10 @@ module Branch =
                                                 parameters.NewParentBranchName
                                                 parameters.CorrelationId
                                             with
-                                        | Some branchId -> return Some branchId
-                                        | None -> return None
+                                        | Some newParentBranchId -> return Some newParentBranchId
+                                        | None ->
+                                            setParentBranchDoesNotExistError context (getCorrelationId context)
+                                            return None
                                     else
                                         return None
                                 else
