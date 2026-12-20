@@ -173,6 +173,10 @@ type StorageUsageReadTests() =
         node.Remove("EventTime") |> ignore
         node.ToJsonString()
 
+    /// Removes only the top-level EventTime before checking a JSON response for the byte count.
+    /// Fractional seconds can contain the same digits. Plain-text responses pass through unchanged.
+    let withoutEventTimeIfObject (body: string) = if body.TrimStart().StartsWith "{" then withoutEventTime body else body
+
     [<OneTimeSetUp>]
     member _.SetUp() =
         Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.DebugEnvironment, "Local")
@@ -199,7 +203,7 @@ type StorageUsageReadTests() =
             Assert.That(hiddenStatus, Is.EqualTo 403)
             Assert.That(missingStatus, Is.EqualTo hiddenStatus)
             Assert.That(missingBody, Is.EqualTo hiddenBody)
-            Assert.That(hiddenBody, Does.Not.Contain "2765")
+            Assert.That(withoutEventTimeIfObject hiddenBody, Does.Not.Contain "2765")
         }
 
     /// Direct and inherited administrators get the same partial reading, with two fresh decisions.
@@ -299,7 +303,7 @@ type StorageUsageReadTests() =
             Assert.That(reads, Is.EqualTo expectedReads)
             Assert.That(loads, Is.EqualTo expectedLoads)
             Assert.That(body, Does.Not.Contain "private")
-            Assert.That(body, Does.Not.Contain "2765")
+            Assert.That(withoutEventTimeIfObject body, Does.Not.Contain "2765")
         }
 
     /// An OwnerAdmin sees the same 404 for a missing repository and one recorded under another owner or organization.
@@ -319,7 +323,7 @@ type StorageUsageReadTests() =
         task {
             let! status, body, _ = invoke true "OwnerAdmin" query "exists" "revoke-during-read"
             Assert.That(status, Is.EqualTo 403)
-            Assert.That(body, Does.Not.Contain "2765")
+            Assert.That(withoutEventTimeIfObject body, Does.Not.Contain "2765")
         }
 
     /// A meter failure is a retryable 503 without private details.
@@ -468,6 +472,6 @@ type StorageUsageReadTests() =
             let! status, body, reads = invoke true "OwnerAdmin" query "exists" "loader-fails-second-check"
             Assert.That(status, Is.EqualTo 503, body)
             Assert.That(reads, Is.EqualTo 2, "The first check should have passed and both reads run.")
-            Assert.That(body, Does.Not.Contain "2765")
+            Assert.That(withoutEventTimeIfObject body, Does.Not.Contain "2765")
             Assert.That(body, Does.Not.Contain "private")
         }
