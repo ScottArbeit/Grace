@@ -436,30 +436,28 @@ module PromotionSet =
                     .enhance (nameof PromotionSetId, promotionSetDto.PromotionSetId)
             )
 
-        /// Returns current terminal promotion data from the PromotionSet actor state or related storage.
-        member private this.GetCurrentTerminalPromotion() =
+        /// Compute and Apply must compare the same visible Promotion, including ordinary Assign and Promote writes.
+        member private this.GetTargetPromotion() =
             task {
-                let! latestPromotion = getLatestPromotion promotionSetDto.RepositoryId promotionSetDto.TargetBranchId
+                // An interrupted attempt can leave our own unpublished terminal in the query. Never call back into this turn.
+                let readOutcome setId =
+                    if setId = promotionSetDto.PromotionSetId then
+                        Task.FromResult(promotionSetDto.Status, Branch.appliedTerminalReferenceId state.State)
+                    else
+                        Branch.readPromotionSetOutcome promotionSetDto.RepositoryId this.correlationId setId
+
+                let repositoryId, branchId = promotionSetDto.RepositoryId, promotionSetDto.TargetBranchId
+                let branch = Branch.CreateActorProxy branchId repositoryId this.correlationId
+                let! slot = branch.GetLatestPromotion this.correlationId
+                let! latestPromotion = Branch.findLatestPromotionWithSlot repositoryId branchId slot this.correlationId readOutcome
 
                 match latestPromotion with
                 | Option.Some promotion -> return promotion.ReferenceId, promotion.DirectoryId
                 | Option.None ->
-                    let branchActorProxy = Branch.CreateActorProxy promotionSetDto.TargetBranchId promotionSetDto.RepositoryId this.correlationId
-                    let! branchDto = branchActorProxy.Get this.correlationId
+                    let! events = branch.GetEvents this.correlationId
 
-                    let baseDirectoryVersionId =
-                        if branchDto.BasedOn.ReferenceId <> ReferenceId.Empty then
-                            branchDto.BasedOn.DirectoryId
-                        elif branchDto.LatestPromotion.ReferenceId
-                             <> ReferenceId.Empty then
-                            branchDto.LatestPromotion.DirectoryId
-                        elif branchDto.LatestReference.ReferenceId
-                             <> ReferenceId.Empty then
-                            branchDto.LatestReference.DirectoryId
-                        else
-                            DirectoryVersionId.Empty
-
-                    return ReferenceId.Empty, baseDirectoryVersionId
+                    let! root = Branch.getUnpromotedBase events this.correlationId
+                    return ReferenceId.Empty, root
             }
 
         /// Returns conflict resolution policy data from the PromotionSet actor state or related storage.
@@ -1726,14 +1724,14 @@ module PromotionSet =
                 if promotionSetDto.StepsComputationStatus = StepsComputationStatus.Computing then
                     return this.BuildError("PromotionSet steps are already computing.", metadata.CorrelationId)
                 else
-                    let! currentTerminalReferenceId, targetBaseDirectoryVersionId = this.GetCurrentTerminalPromotion()
+                    let! targetPromotionId, targetBaseDirectoryVersionId = this.GetTargetPromotion()
 
                     if manualResolution.IsNone
                        && promotionSetDto.StepsComputationStatus = StepsComputationStatus.Computed
-                       && promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId = Option.Some currentTerminalReferenceId then
+                       && promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId = Option.Some targetPromotionId then
                         return this.BuildSuccess("PromotionSet steps are already computed against the current terminal promotion.", metadata.CorrelationId)
                     else
-                        match! this.ApplyEvent { Event = PromotionSetEventType.RecomputeStarted currentTerminalReferenceId; Metadata = metadata } with
+                        match! this.ApplyEvent { Event = PromotionSetEventType.RecomputeStarted targetPromotionId; Metadata = metadata } with
                         | Error graceError -> return Error graceError
                         | Ok _ ->
                             let! conflictResolutionPolicy = this.GetConflictResolutionPolicy()
@@ -1832,10 +1830,7 @@ module PromotionSet =
                             | Option.None ->
                                 match!
                                     this.ApplyEvent
-                                        {
-                                            Event = PromotionSetEventType.StepsUpdated(computedSteps |> Seq.toList, currentTerminalReferenceId)
-                                            Metadata = metadata
-                                        }
+                                        { Event = PromotionSetEventType.StepsUpdated(computedSteps |> Seq.toList, targetPromotionId); Metadata = metadata }
                                     with
                                 | Ok graceReturnValue -> return Ok graceReturnValue
                                 | Error graceError -> return Error graceError
@@ -1844,9 +1839,7 @@ module PromotionSet =
                                 | Ok _ -> return this.BuildError(reasonText, metadata.CorrelationId)
                                 | Error graceError -> return Error graceError
                             | Option.Some (Failed reasonText) ->
-                                match!
-                                    this.ApplyEvent
-                                        { Event = PromotionSetEventType.RecomputeFailed(reasonText, currentTerminalReferenceId); Metadata = metadata }
+                                match! this.ApplyEvent { Event = PromotionSetEventType.RecomputeFailed(reasonText, targetPromotionId); Metadata = metadata }
                                     with
                                 | Ok _ -> return this.BuildError(reasonText, metadata.CorrelationId)
                                 | Error graceError -> return Error graceError
@@ -2152,13 +2145,13 @@ module PromotionSet =
                 elif promotionSetDto.DeletedAt.IsSome then
                     return this.BuildError("PromotionSet has been deleted and cannot be applied.", metadata.CorrelationId)
                 else
-                    let! currentTerminalReferenceId, _ = this.GetCurrentTerminalPromotion()
+                    let! targetPromotionId, _ = this.GetTargetPromotion()
 
                     let needsRecompute =
                         promotionSetDto.StepsComputationStatus
                         <> StepsComputationStatus.Computed
                         || promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId
-                           <> Option.Some currentTerminalReferenceId
+                           <> Option.Some targetPromotionId
 
                     let mutable recomputeError: GraceError option = Option.None
 

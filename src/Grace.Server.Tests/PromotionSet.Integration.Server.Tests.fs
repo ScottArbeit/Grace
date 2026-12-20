@@ -174,6 +174,24 @@ module private PromotionSetIntegrationHelpers =
             return ()
         }
 
+    /// Compute a single-step set and return the state recorded before any competing writer runs.
+    let computeAsync repositoryId targetId input =
+        task {
+            let! id = createAsync repositoryId targetId
+            let update = scoped (UpdatePromotionSetInputPromotionsParameters()) repositoryId id
+            update.PromotionPointers <- [ input ]
+            let! _ = postOkAsync "/promotion-set/update-input-promotions" update
+            return! getPromotionSetAsync repositoryId id
+        }
+
+    /// Apply through the normal server route and read back the durable attempt and its chosen base.
+    let applyAsync repositoryId (computed: PromotionSetDto) =
+        task {
+            let id = string computed.PromotionSetId
+            let! _ = postOkAsync "/promotion-set/apply" (scoped (ApplyPromotionSetParameters()) repositoryId id)
+            return! getPromotionSetAsync repositoryId id
+        }
+
 /// Builds run-owned Branches and synthetic content for the PromotionSet input and base tests. Every Branch is new, so
 /// the fixture's shared `main` never changes.
 module private PromotionBaseHelpers =
@@ -302,6 +320,114 @@ module private PromotionBaseHelpers =
 /// Covers promotion set route scenarios.
 [<NonParallelizable>]
 type PromotionSetRouteIntegrationTests() =
+
+    /// A completed writer must survive Apply, even when it advanced the target without a PromotionSet terminal link.
+    [<TestCase("Assign")>]
+    [<TestCase("Promote")>]
+    [<TestCase("PromotionSet")>]
+    [<TestCase("Unchanged")>]
+    member _.ApplyUsesReceivingPromotionAtStart(writer: string) =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! target = PromotionBaseHelpers.createBranchAsync repositoryId "ApplyTarget"
+            let targetId = string target.BranchId
+            let! initialFile = BranchServerTestHelpers.uploadTextFileAsync repositoryId "initial.txt" $"initial {Guid.NewGuid():N}"
+            let! initialRoot = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ initialFile ]
+            let! initialId = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/assign" target initialRoot
+            let! before = BranchServerTestHelpers.getBranchAsync repositoryId targetId
+            let start = before.LatestPromotion
+            Assert.That(start.ReferenceId, Is.EqualTo(initialId))
+            Assert.That(start.DirectoryId, Is.EqualTo(initialRoot.DirectoryVersionId))
+
+            /// Each set carries an independent, verified addition to the original tree.
+            let computeAddition label addedFile =
+                task {
+                    let! promotion = BranchServerTestHelpers.createBasedPromotionAsync repositoryId label [ initialFile ] [ addedFile ]
+
+                    let input =
+                        {
+                            BranchId = promotion.Receiving.BranchId
+                            ReferenceId = promotion.PromotionReferenceId
+                            DirectoryVersionId = promotion.PromotedRoot.DirectoryVersionId
+                        }
+
+                    let! computed = PromotionSetIntegrationHelpers.computeAsync repositoryId targetId input
+                    Assert.That(computed.Steps.Head.OriginalBasePromotionReferenceId, Is.EqualTo(promotion.BaseReferenceId))
+                    return computed
+                }
+
+            let! inputFile = BranchServerTestHelpers.uploadTextFileAsync repositoryId "input.txt" $"input {Guid.NewGuid():N}"
+            let! computed = computeAddition "Input" inputFile
+            let expected = ResizeArray<FileVersion>([ initialFile; inputFile ])
+
+            if writer <> "Unchanged" then
+                let! laterFile = BranchServerTestHelpers.uploadTextFileAsync repositoryId "target-later.txt" $"later {Guid.NewGuid():N}"
+                expected.Add laterFile
+
+                if writer = "PromotionSet" then
+                    let! other = computeAddition "Other" laterFile
+                    let! _ = PromotionSetIntegrationHelpers.applyAsync repositoryId other
+                    ()
+                else
+                    let! root = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ initialFile; laterFile ]
+
+                    if writer = "Assign" then
+                        let! _ = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/assign" target root
+                        ()
+                    else
+                        let! source = BranchServerTestHelpers.createBranchAsync repositoryId before $"Direct{Guid.NewGuid():N}"
+                        let! _ = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/commit" source root
+                        let parameters = BranchServerTestHelpers.promoteParameters repositoryId before source start.ReferenceId (Guid.NewGuid()) root
+                        let! status, body = BranchServerTestHelpers.promoteAsync parameters
+                        Assert.That(status, Is.EqualTo(HttpStatusCode.OK), body)
+
+                    let! advanced = BranchServerTestHelpers.getBranchAsync repositoryId targetId
+                    Assert.That(advanced.LatestPromotion.DirectoryId, Is.EqualTo(root.DirectoryVersionId))
+
+            let! receiving = BranchServerTestHelpers.getBranchAsync repositoryId targetId
+            let current = receiving.LatestPromotion
+            let moved = writer <> "Unchanged"
+            Assert.That(current.ReferenceId <> start.ReferenceId, Is.EqualTo(moved))
+            let! applied = PromotionSetIntegrationHelpers.applyAsync repositoryId computed
+            let! after = BranchServerTestHelpers.getBranchAsync repositoryId targetId
+            let terminal = after.LatestPromotion
+            let! result = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repositoryId terminal.DirectoryId
+
+            let files =
+                result.DirectoryVersion.Files
+                |> Seq.map (fun file -> string file.RelativePath, file.Sha256Hash)
+                |> Map.ofSeq
+
+            let paths = files.Keys |> String.concat ","
+
+            let expectedAttempt =
+                computed.StepsComputationAttempt
+                + (if moved then 1 else 0)
+
+            TestContext.Out.WriteLine(
+                $"writer={writer} initial={start.ReferenceId} receiving={current.ReferenceId} root={current.DirectoryId} terminal={terminal.ReferenceId} files={paths} attempts={computed.StepsComputationAttempt}/{applied.StepsComputationAttempt}"
+            )
+
+            Assert.Multiple (fun () ->
+                Assert.That(applied.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
+                Assert.That(terminal.ReferenceId, Is.Not.EqualTo(current.ReferenceId))
+                Assert.That(files.Count, Is.EqualTo(expected.Count))
+
+                for file in expected do
+                    Assert.That(files[string file.RelativePath], Is.EqualTo(file.Sha256Hash))
+
+                Assert.That(
+                    terminal.Links
+                    |> Seq.contains (ReferenceLinkType.BasedOn current.ReferenceId),
+                    Is.True
+                )
+
+                Assert.That(applied.StepsComputationAttempt, Is.EqualTo(expectedAttempt))
+                Assert.That(applied.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some current.ReferenceId))
+                Assert.That(applied.Steps.Head.ComputedAgainstBaseDirectoryVersionId, Is.EqualTo(current.DirectoryId))
+                Assert.That(computed.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some start.ReferenceId)))
+        }
+
 
     /// Verifies the promotion set lifecycle preserves state events projection order and guarded mutations scenario.
     [<Test>]
