@@ -99,7 +99,10 @@ type NotificationServerTests() =
                 member _.All = client
                 member _.AllExcept _ = client
                 member _.Client _ = client
-                member _.Clients _ = client
+
+                member _.Clients connectionIds =
+                    observedTargets.Add("Clients", String.Empty, connectionIds |> Seq.toArray)
+                    client
 
                 member _.Group groupName =
                     observedTargets.Add("Group", groupName, Array.empty)
@@ -123,6 +126,65 @@ type NotificationServerTests() =
         { new IHubContext<NotificationHub, IGraceClientConnection> with
             member _.Clients = clients
             member _.Groups = groups
+        }
+
+    /// A server-authenticated Watch identity for current-branch delivery tests.
+    let watchPrincipal (userId: string) =
+        ClaimsPrincipal(
+            ClaimsIdentity(
+                [|
+                    Claim(PrincipalMapper.GraceUserIdClaim, userId)
+                |],
+                "test"
+            )
+        )
+
+    /// A Branch and live Save Reference with the given visibility facts, as delivery reads them.
+    let deliverySource repositoryId branchId referenceId visibility ownership (creator: string) =
+        let branchDto =
+            { subscriptionBranch (Guid.NewGuid()) (Guid.NewGuid()) repositoryId branchId with Visibility = visibility; Ownership = ownership; UserId = creator }
+
+        let referenceDto =
+            { ReferenceDto.Default with
+                ReferenceId = referenceId
+                RepositoryId = repositoryId
+                BranchId = branchId
+                ReferenceType = ReferenceType.Save
+                Visibility = visibility
+                Ownership = ownership
+                CreatorUserId = Some creator
+            }
+
+        branchDto, referenceDto
+
+    /// Delivers one Save notification and returns the result with the connection ids the hub was asked to reach.
+    let deliverSaveAsync services (branchDto: Grace.Types.Branch.BranchDto) (referenceDto: ReferenceDto) =
+        task {
+            let observedTargets = ResizeArray<string * string * string array>()
+
+            let payload =
+                { CurrentBranchReferenceNotification.Default with
+                    RepositoryId = referenceDto.RepositoryId
+                    BranchId = referenceDto.BranchId
+                    ReferenceId = referenceDto.ReferenceId
+                    ReferenceType = ReferenceType.Save
+                }
+
+            let! result =
+                deliverCurrentBranchReference (recordingHubContext observedTargets (ResizeArray())) services "delivery-test" branchDto referenceDto payload
+
+            let reached =
+                observedTargets
+                |> Seq.collect (fun (selector, _, connectionIds) -> if selector = "Clients" then connectionIds else Array.empty)
+                |> Seq.sort
+                |> Seq.toArray
+
+            let groupSends =
+                observedTargets
+                |> Seq.filter (fun (selector, _, _) -> selector <> "Clients")
+                |> Seq.length
+
+            return result, reached, groupSends
         }
 
     /// Creates a fake repository-group hub that records or fails library wake delivery.
@@ -1095,42 +1157,150 @@ type NotificationServerTests() =
 
         Assert.That(hubMethodNames, Does.Not.Contain("NotifyCurrentBranchReference"))
 
-    /// Verifies that trusted server-side code can still emit current-branch Reference notifications.
+    /// Verifies that each registered Watch connection is decided at delivery from its own identity: one BranchRead check
+    /// per recipient on the Branch, sent to exactly those connections, never to the whole group.
     [<Test>]
-    member _.ServerSideCurrentBranchBroadcastTargetsCurrentBranchGroup() =
+    member _.CurrentBranchDeliveryDecidesEachRegisteredConnectionAtDelivery() =
         task {
-            let observedTargets = ResizeArray<string * string * string array>()
-            let observedPayloads = ResizeArray<CurrentBranchReferenceNotification>()
-            let repositoryId = Guid.Parse("44444444-4444-4444-4444-444444444444")
-            let branchId = Guid.Parse("55555555-5555-5555-5555-555555555555")
+            let repositoryId = Guid.NewGuid()
+            let branchId = Guid.NewGuid()
+            let first = $"watch-a-{Guid.NewGuid():N}"
+            let second = $"watch-b-{Guid.NewGuid():N}"
+            registerCurrentBranchRecipient first (watchPrincipal "user-a") repositoryId branchId
+            registerCurrentBranchRecipient second (watchPrincipal "user-b") repositoryId branchId
 
-            let payload =
-                { CurrentBranchReferenceNotification.Default with
-                    RepositoryId = repositoryId
-                    BranchId = branchId
-                    ReferenceId = Guid.Parse("11111111-1111-1111-1111-111111111111")
-                    ReferenceType = ReferenceType.Save
-                }
+            let observed = ResizeArray<Operation * Resource>()
+            let services = servicesOf [ typeof<IGracePermissionEvaluator>, box (evaluatorReturning (Allowed "allowed") observed) ]
 
-            let hubContext = recordingHubContext observedTargets observedPayloads
+            let branchDto, referenceDto =
+                deliverySource repositoryId branchId (Guid.NewGuid()) ResourceVisibility.Public ResourceOwnership.RepositoryOwned "user-a"
 
-            do! notifyCurrentBranchReferenceClients hubContext payload
+            let! result, reached, groupSends = deliverSaveAsync services branchDto referenceDto
+
+            unregisterCurrentBranchRecipient first
+            unregisterCurrentBranchRecipient second
 
             Assert.Multiple(
                 Action (fun () ->
-                    Assert.That(observedTargets, Has.Count.EqualTo(1))
-                    let selector, groupName, excludedConnectionIds = observedTargets[0]
-                    Assert.That(selector, Is.EqualTo("Group"))
-                    Assert.That(groupName, Is.EqualTo(currentBranchGroupKey repositoryId branchId))
-                    Assert.That(excludedConnectionIds, Is.Empty)
-                    Assert.That(observedPayloads, Has.Count.EqualTo(1))
-                    Assert.That(observedPayloads[0], Is.EqualTo(payload)))
+                    Assert.That(reached, Is.EqualTo(Array.sort [| first; second |]))
+                    Assert.That(groupSends, Is.EqualTo(0))
+                    Assert.That(result.Registered, Is.EqualTo(2))
+                    Assert.That(result.Delivered, Is.EqualTo(2))
+
+                    Assert.That(
+                        observed |> Seq.toArray,
+                        Is.EqualTo(
+                            Array.replicate 2 (Operation.BranchRead, Resource.Branch(branchDto.OwnerId, branchDto.OrganizationId, repositoryId, branchId))
+                        )
+                    ))
             )
         }
 
-    /// Proves a live publication excludes only the exact connected Watch subscription bound before publication.
+    /// Verifies that a private Branch's Watch reaches its creator, a RepositoryAdmin and a Branch-scope role holder, and
+    /// that every delivery reads their audience again instead of reusing an earlier decision.
     [<Test>]
-    member _.CurrentBranchBroadcastExcludesOnlyExactPublishingWatchConnection() =
+    member _.CurrentBranchDeliveryReachesPrivateAudienceAndDecidesAgainEachTime() =
+        task {
+            let repositoryId = Guid.NewGuid()
+            let branchId = Guid.NewGuid()
+            let creator = $"creator-{Guid.NewGuid():N}"
+            let admin = $"admin-{Guid.NewGuid():N}"
+            let roleHolder = $"role-{Guid.NewGuid():N}"
+            registerCurrentBranchRecipient creator (watchPrincipal "creator-user") repositoryId branchId
+            registerCurrentBranchRecipient admin (watchPrincipal "admin-user") repositoryId branchId
+            registerCurrentBranchRecipient roleHolder (watchPrincipal "role-user") repositoryId branchId
+
+            let adminPrincipal =
+                PrincipalMapper.getPrincipals (watchPrincipal "admin-user")
+                |> List.head
+
+            let rolePrincipal =
+                PrincipalMapper.getPrincipals (watchPrincipal "role-user")
+                |> List.head
+
+            let adminChecks = ref 0
+
+            let evaluator =
+                { new IGracePermissionEvaluator with
+                    member _.CheckAsync(principals, _, operation, _) =
+                        if operation = Operation.RepositoryAdmin then
+                            Interlocked.Increment(&adminChecks.contents)
+                            |> ignore
+
+                        let allowed =
+                            operation = Operation.BranchRead
+                            || List.contains adminPrincipal principals
+
+                        Task.FromResult(Decided(if allowed then Allowed "allowed" else Denied "not admin"))
+
+                    member _.CheckForRouteAsync(_, _, _, _) = failwith "Delivery doesn't use route checks."
+                    member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Delivery doesn't use route checks."
+                }
+
+            let roleReads = ref 0
+
+            let roleReader =
+                { new IBranchScopeRoleReader with
+                    member _.ReadCandidatesAsync(_, principals, _) =
+                        Interlocked.Increment(&roleReads.contents)
+                        |> ignore
+
+                        Task.FromResult(
+                            if List.contains rolePrincipal principals then
+                                Set.singleton branchId
+                            else
+                                Set.empty
+                        )
+
+                    member _.ReadAssignmentsAsync(scope, _) =
+                        Interlocked.Increment(&roleReads.contents)
+                        |> ignore
+
+                        Task.FromResult [ {
+                                              Principal = rolePrincipal
+                                              Scope = scope
+                                              RoleId = "BranchReader"
+                                              Source = "test"
+                                              SourceDetail = Option.None
+                                              CreatedAt = Instant.MinValue
+                                          } ]
+                }
+
+            let services =
+                servicesOf [ typeof<IGracePermissionEvaluator>, box evaluator
+                             typeof<IBranchScopeRoleReader>, box roleReader ]
+
+            let branchDto, referenceDto =
+                deliverySource repositoryId branchId (Guid.NewGuid()) ResourceVisibility.Private ResourceOwnership.ContributorOwned "creator-user"
+
+            let! _, firstReached, _ = deliverSaveAsync services branchDto referenceDto
+            let adminChecksAfterFirst = adminChecks.Value
+            let roleReadsAfterFirst = roleReads.Value
+            let! _, secondReached, _ = deliverSaveAsync services branchDto referenceDto
+
+            for connectionId in [ creator; admin; roleHolder ] do
+                unregisterCurrentBranchRecipient connectionId
+
+            let expected =
+                Array.sort [| creator
+                              admin
+                              roleHolder |]
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(firstReached, Is.EqualTo(expected))
+                    Assert.That(secondReached, Is.EqualTo(expected))
+                    Assert.That(adminChecksAfterFirst, Is.GreaterThan(0))
+                    Assert.That(adminChecks.Value, Is.EqualTo(2 * adminChecksAfterFirst))
+                    Assert.That(roleReadsAfterFirst, Is.GreaterThan(0))
+                    Assert.That(roleReads.Value, Is.EqualTo(2 * roleReadsAfterFirst)))
+            )
+        }
+
+    /// Proves a live publication excludes only the exact connected Watch subscription bound before publication, and that
+    /// the binding is consumed, so a repeated delivery reaches the source connection again.
+    [<Test>]
+    member _.CurrentBranchDeliveryExcludesOnlyExactPublishingWatchConnectionOnce() =
         task {
             let sourceProcessId = Guid.NewGuid()
             let peerProcessId = Guid.NewGuid()
@@ -1140,35 +1310,46 @@ type NotificationServerTests() =
             let sourceConnectionId = $"source-{Guid.NewGuid():N}"
             let peerConnectionId = $"peer-same-machine-{Guid.NewGuid():N}"
 
+            registerCurrentBranchRecipient sourceConnectionId (watchPrincipal "watch-user") repositoryId branchId
+            registerCurrentBranchRecipient peerConnectionId (watchPrincipal "watch-user") repositoryId branchId
             registerWatchSourceSubscription sourceConnectionId sourceProcessId repositoryId branchId
             registerWatchSourceSubscription peerConnectionId peerProcessId repositoryId branchId
 
             prepareWatchPublicationSource sourceProcessId repositoryId branchId referenceId
             |> ignore
 
-            let observedTargets = ResizeArray<string * string * string array>()
-            let observedPayloads = ResizeArray<CurrentBranchReferenceNotification>()
-            let payload = { CurrentBranchReferenceNotification.Default with RepositoryId = repositoryId; BranchId = branchId; ReferenceId = referenceId }
+            let services = servicesOf [ typeof<IGracePermissionEvaluator>, box (evaluatorReturning (Allowed "allowed") (ResizeArray())) ]
 
-            do! notifyCurrentBranchReferenceClients (recordingHubContext observedTargets observedPayloads) payload
+            let branchDto, referenceDto =
+                deliverySource repositoryId branchId referenceId ResourceVisibility.Public ResourceOwnership.RepositoryOwned "watch-user"
 
-            let selector, groupName, excludedConnectionIds = observedTargets[0]
+            let! first, firstReached, _ = deliverSaveAsync services branchDto referenceDto
+            let! second, secondReached, _ = deliverSaveAsync services branchDto referenceDto
+
+            for connectionId in [ sourceConnectionId; peerConnectionId ] do
+                unregisterCurrentBranchRecipient connectionId
+                unregisterWatchSourceSubscription connectionId
 
             Assert.Multiple(
                 Action (fun () ->
-                    Assert.That(selector, Is.EqualTo("GroupExcept"))
-                    Assert.That(groupName, Is.EqualTo(currentBranchGroupKey repositoryId branchId))
-                    Assert.That(excludedConnectionIds, Has.Length.EqualTo(1))
-                    Assert.That(excludedConnectionIds[0], Is.EqualTo(sourceConnectionId))
-                    Assert.That(excludedConnectionIds, Does.Not.Contain(peerConnectionId))
-                    Assert.That(observedPayloads, Has.Count.EqualTo(1))
-                    Assert.That(observedPayloads[0], Is.EqualTo(payload)))
+                    Assert.That(firstReached, Is.EqualTo([| peerConnectionId |]))
+                    Assert.That(first.SourceExcluded, Is.True)
+
+                    Assert.That(
+                        secondReached,
+                        Is.EqualTo(
+                            Array.sort [| sourceConnectionId
+                                          peerConnectionId |]
+                        )
+                    )
+
+                    Assert.That(second.SourceExcluded, Is.False))
             )
         }
 
-    /// Proves absent, malformed, cross-branch, and expired source bindings use the ordinary group delivery path.
+    /// Proves absent, unknown, cross-branch and cross-repository source bindings exclude no connection.
     [<Test>]
-    member _.CurrentBranchBroadcastFallsThroughWhenSourceBindingIsNotExactAndLive() =
+    member _.CurrentBranchDeliveryExcludesNothingWhenSourceBindingIsNotExactAndLive() =
         task {
             let sourceProcessId = Guid.NewGuid()
             let repositoryId = Guid.NewGuid()
@@ -1177,117 +1358,134 @@ type NotificationServerTests() =
             let publishedBranchId = Guid.NewGuid()
             let connectionId = $"source-{Guid.NewGuid():N}"
             registerWatchSourceSubscription connectionId sourceProcessId repositoryId subscribedBranchId
+            let services = servicesOf [ typeof<IGracePermissionEvaluator>, box (evaluatorReturning (Allowed "allowed") (ResizeArray())) ]
 
             let cases =
                 [|
-                    "absent", Guid.Empty, repositoryId, subscribedBranchId, Guid.NewGuid()
-                    "malformed-equivalent", Guid.NewGuid(), repositoryId, subscribedBranchId, Guid.NewGuid()
-                    "cross-branch", sourceProcessId, repositoryId, publishedBranchId, Guid.NewGuid()
-                    "cross-repository", sourceProcessId, publishedRepositoryId, subscribedBranchId, Guid.NewGuid()
+                    "absent", Guid.Empty, repositoryId, subscribedBranchId
+                    "unknown-process", Guid.NewGuid(), repositoryId, subscribedBranchId
+                    "cross-branch", sourceProcessId, repositoryId, publishedBranchId
+                    "cross-repository", sourceProcessId, publishedRepositoryId, subscribedBranchId
                 |]
 
-            for caseName, processId, caseRepositoryId, caseBranchId, referenceId in cases do
+            for caseName, processId, caseRepositoryId, caseBranchId in cases do
+                let referenceId = Guid.NewGuid()
+                registerCurrentBranchRecipient connectionId (watchPrincipal "watch-user") caseRepositoryId caseBranchId
+
                 prepareWatchPublicationSource processId caseRepositoryId caseBranchId referenceId
                 |> ignore
 
-                let observedTargets = ResizeArray<string * string * string array>()
+                let branchDto, referenceDto =
+                    deliverySource caseRepositoryId caseBranchId referenceId ResourceVisibility.Public ResourceOwnership.RepositoryOwned "watch-user"
 
-                let payload =
-                    { CurrentBranchReferenceNotification.Default with RepositoryId = caseRepositoryId; BranchId = caseBranchId; ReferenceId = referenceId }
+                let! result, reached, _ = deliverSaveAsync services branchDto referenceDto
+                Assert.That(reached, Is.EqualTo([| connectionId |]), caseName)
+                Assert.That(result.SourceExcluded, Is.False, caseName)
 
-                do! notifyCurrentBranchReferenceClients (recordingHubContext observedTargets (ResizeArray())) payload
-
-                let selector, _, excludedConnectionIds = observedTargets[0]
-                Assert.That(selector, Is.EqualTo("Group"), caseName)
-                Assert.That(excludedConnectionIds, Is.Empty, caseName)
+            unregisterCurrentBranchRecipient connectionId
+            unregisterWatchSourceSubscription connectionId
         }
 
-    /// Proves a same-connection branch refresh invalidates a publication bound to the previous subscription tuple.
+    /// Proves a Branch switch moves the connection's delivery to the new Branch, disconnect removes it, and a reconnect
+    /// under a new connection id receives the next delivery.
     [<Test>]
-    member _.CurrentBranchBroadcastFallsThroughAfterSubscriptionRefresh() =
+    member _.CurrentBranchDeliveryFollowsBranchSwitchDisconnectAndReconnect() =
         task {
-            let sourceProcessId = Guid.NewGuid()
             let repositoryId = Guid.NewGuid()
             let previousBranchId = Guid.NewGuid()
             let currentBranchId = Guid.NewGuid()
-            let referenceId = Guid.NewGuid()
-            let connectionId = $"refresh-{Guid.NewGuid():N}"
-            registerWatchSourceSubscription connectionId sourceProcessId repositoryId previousBranchId
+            let original = $"original-{Guid.NewGuid():N}"
+            let replacement = $"replacement-{Guid.NewGuid():N}"
+            let services = servicesOf [ typeof<IGracePermissionEvaluator>, box (evaluatorReturning (Allowed "allowed") (ResizeArray())) ]
 
-            prepareWatchPublicationSource sourceProcessId repositoryId previousBranchId referenceId
-            |> ignore
+            let deliverToAsync branchId =
+                let branchDto, referenceDto =
+                    deliverySource repositoryId branchId (Guid.NewGuid()) ResourceVisibility.Public ResourceOwnership.RepositoryOwned "watch-user"
 
-            registerWatchSourceSubscription connectionId sourceProcessId repositoryId currentBranchId
+                task {
+                    let! _, reached, _ = deliverSaveAsync services branchDto referenceDto
+                    return reached
+                }
 
-            let observedTargets = ResizeArray<string * string * string array>()
+            registerCurrentBranchRecipient original (watchPrincipal "watch-user") repositoryId previousBranchId
+            registerCurrentBranchRecipient original (watchPrincipal "watch-user") repositoryId currentBranchId
+            let! previousAfterSwitch = deliverToAsync previousBranchId
+            let! currentAfterSwitch = deliverToAsync currentBranchId
 
-            let payload =
-                { CurrentBranchReferenceNotification.Default with RepositoryId = repositoryId; BranchId = previousBranchId; ReferenceId = referenceId }
+            unregisterCurrentBranchRecipient original
+            let! afterDisconnect = deliverToAsync currentBranchId
 
-            do! notifyCurrentBranchReferenceClients (recordingHubContext observedTargets (ResizeArray())) payload
+            registerCurrentBranchRecipient replacement (watchPrincipal "watch-user") repositoryId currentBranchId
+            let! afterReconnect = deliverToAsync currentBranchId
+            unregisterCurrentBranchRecipient replacement
 
-            let selector, _, excludedConnectionIds = observedTargets[0]
-            Assert.That(selector, Is.EqualTo("Group"))
-            Assert.That(excludedConnectionIds, Does.Not.Contain(connectionId))
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(previousAfterSwitch, Is.Empty)
+                    Assert.That(currentAfterSwitch, Is.EqualTo([| original |]))
+                    Assert.That(afterDisconnect, Is.Empty)
+                    Assert.That(afterReconnect, Is.EqualTo([| replacement |]))
+                    Assert.That(currentBranchRecipients repositoryId currentBranchId, Is.Empty))
+            )
         }
 
-    /// Proves disconnect, reconnect, subscription refresh, and process-ID reuse cannot suppress the replacement connection.
+    /// Measures the per-recipient cost of one public-Branch delivery with the real permission evaluator: role-assignment
+    /// reads grow linearly with registered connections, and the Branch-audience rule adds no read for public work.
     [<Test>]
-    member _.CurrentBranchBroadcastFallsThroughAfterSourceConnectionIdentityChanges() =
+    member _.CurrentBranchDeliveryCostIsLinearInRegisteredConnections() =
         task {
-            let sourceProcessId = Guid.NewGuid()
-            let repositoryId = Guid.NewGuid()
-            let branchId = Guid.NewGuid()
-            let referenceId = Guid.NewGuid()
-            let originalConnectionId = $"original-{Guid.NewGuid():N}"
-            let replacementConnectionId = $"replacement-{Guid.NewGuid():N}"
+            let assignmentReads = ref 0
 
-            registerWatchSourceSubscription originalConnectionId sourceProcessId repositoryId branchId
+            let evaluator =
+                GracePermissionEvaluator(
+                    (fun (_, _) ->
+                        Interlocked.Increment(&assignmentReads.contents)
+                        |> ignore
 
-            prepareWatchPublicationSource sourceProcessId repositoryId branchId referenceId
-            |> ignore
+                        Task.FromResult List.empty<RoleAssignment>),
+                    (fun (_, _) -> Task.FromResult List.empty)
+                )
 
-            unregisterWatchSourceSubscription originalConnectionId
-            registerWatchSourceSubscription replacementConnectionId sourceProcessId repositoryId branchId
+            let services = servicesOf [ typeof<IGracePermissionEvaluator>, box evaluator ]
 
-            let observedTargets = ResizeArray<string * string * string array>()
-            let payload = { CurrentBranchReferenceNotification.Default with RepositoryId = repositoryId; BranchId = branchId; ReferenceId = referenceId }
-            do! notifyCurrentBranchReferenceClients (recordingHubContext observedTargets (ResizeArray())) payload
+            let measureAsync recipientCount =
+                task {
+                    let repositoryId = Guid.NewGuid()
+                    let branchId = Guid.NewGuid()
 
-            let selector, _, excludedConnectionIds = observedTargets[0]
-            Assert.That(selector, Is.EqualTo("Group"))
-            Assert.That(excludedConnectionIds, Does.Not.Contain(replacementConnectionId))
-        }
+                    let connectionIds = Array.init recipientCount (fun index -> $"cost-{index}-{Guid.NewGuid():N}")
 
-    /// Proves one transient publication binding is consumed so repeated live delivery falls back to the client ledger.
-    [<Test>]
-    member _.CurrentBranchBroadcastConsumesSourceBindingAfterFirstPublication() =
-        task {
-            let sourceProcessId = Guid.NewGuid()
-            let repositoryId = Guid.NewGuid()
-            let branchId = Guid.NewGuid()
-            let referenceId = Guid.NewGuid()
-            let connectionId = $"source-{Guid.NewGuid():N}"
-            registerWatchSourceSubscription connectionId sourceProcessId repositoryId branchId
+                    for connectionId in connectionIds do
+                        registerCurrentBranchRecipient connectionId (watchPrincipal "watch-user") repositoryId branchId
 
-            prepareWatchPublicationSource sourceProcessId repositoryId branchId referenceId
-            |> ignore
+                    let branchDto, referenceDto =
+                        deliverySource repositoryId branchId (Guid.NewGuid()) ResourceVisibility.Public ResourceOwnership.RepositoryOwned "watch-user"
 
-            let observedTargets = ResizeArray<string * string * string array>()
-            let payload = { CurrentBranchReferenceNotification.Default with RepositoryId = repositoryId; BranchId = branchId; ReferenceId = referenceId }
-            let hubContext = recordingHubContext observedTargets (ResizeArray())
+                    assignmentReads.Value <- 0
+                    let timer = Diagnostics.Stopwatch.StartNew()
+                    let! result, _, _ = deliverSaveAsync services branchDto referenceDto
+                    timer.Stop()
 
-            do! notifyCurrentBranchReferenceClients hubContext payload
-            do! notifyCurrentBranchReferenceClients hubContext payload
+                    for connectionId in connectionIds do
+                        unregisterCurrentBranchRecipient connectionId
 
-            let selectors =
-                observedTargets
-                |> Seq.map (fun (selector, _, _) -> selector)
-                |> Seq.toArray
+                    return result, assignmentReads.Value, timer.Elapsed
+                }
 
-            Assert.That(selectors, Has.Length.EqualTo(2))
-            Assert.That(selectors[0], Is.EqualTo("GroupExcept"))
-            Assert.That(selectors[1], Is.EqualTo("Group"))
+            let! one, readsForOne, _ = measureAsync 1
+            let! many, readsForMany, elapsedForMany = measureAsync 100
+
+            TestContext.Out.WriteLine(
+                $"Current-branch delivery: {readsForOne} role-assignment reads for 1 recipient; {readsForMany} for 100 recipients in {elapsedForMany.TotalMilliseconds:F1} ms (in-memory reads)."
+            )
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(one.Registered, Is.EqualTo(1))
+                    Assert.That(many.Registered, Is.EqualTo(100))
+                    Assert.That(readsForOne, Is.GreaterThan(0))
+                    Assert.That(readsForMany, Is.EqualTo(100 * readsForOne)))
+            )
         }
 
     /// Proves malformed or absent HTTP delivery metadata is ignored while a canonical process ID remains usable.
@@ -1375,7 +1573,7 @@ type NotificationServerTests() =
             commitBranch.IndexOf("let! parentBranchDto = getBranchDto branchDto.ParentBranchId repositoryId correlationId", StringComparison.Ordinal)
 
         let parentNotificationIndex = commitBranch.IndexOf(".NotifyOnCommit(", StringComparison.Ordinal)
-        let currentBranchNotificationIndex = commitBranch.IndexOf("do! emitCurrentBranchReference branchDto.BranchName", StringComparison.Ordinal)
+        let currentBranchNotificationIndex = commitBranch.IndexOf("do! emitCurrentBranchReference branchDto", StringComparison.Ordinal)
 
         Assert.Multiple(
             Action (fun () ->
@@ -1418,7 +1616,7 @@ type NotificationServerTests() =
         let parentNotificationIndex = checkpointBranch.IndexOf(".NotifyOnCheckpoint(", StringComparison.Ordinal)
         let checkpointDiffIndex = checkpointBranch.IndexOf("let! checkpoints = getCheckpoints repositoryId branchId 2 correlationId", StringComparison.Ordinal)
         let commitDiffIndex = checkpointBranch.IndexOf("match! getLatestCommit repositoryId branchId", StringComparison.Ordinal)
-        let currentBranchNotificationIndex = checkpointBranch.IndexOf("do! emitCurrentBranchReference branchDto.BranchName", StringComparison.Ordinal)
+        let currentBranchNotificationIndex = checkpointBranch.IndexOf("do! emitCurrentBranchReference branchDto", StringComparison.Ordinal)
 
         let parentLookupIndex =
             checkpointBranch.IndexOf("let! parentBranchDto = getBranchDto branchDto.ParentBranchId repositoryId correlationId", StringComparison.Ordinal)
@@ -1460,7 +1658,7 @@ type NotificationServerTests() =
         let saveDiffIndex = saveBranch.IndexOf("let! latestTwoSaves = getSaves branchDto.RepositoryId branchId 2 correlationId", StringComparison.Ordinal)
         let commitDiffIndex = saveBranch.IndexOf("match! getLatestCommit branchDto.RepositoryId branchDto.BranchId", StringComparison.Ordinal)
         let checkpointDiffIndex = saveBranch.IndexOf("match! getLatestCheckpoint branchDto.RepositoryId branchDto.BranchId", StringComparison.Ordinal)
-        let currentBranchNotificationIndex = saveBranch.IndexOf("do! emitCurrentBranchReference branchDto.BranchName", StringComparison.Ordinal)
+        let currentBranchNotificationIndex = saveBranch.IndexOf("do! emitCurrentBranchReference branchDto", StringComparison.Ordinal)
 
         let parentLookupIndex =
             saveBranch.IndexOf("let! parentBranchDto = getBranchDto branchDto.ParentBranchId repositoryId correlationId", StringComparison.Ordinal)

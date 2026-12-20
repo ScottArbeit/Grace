@@ -115,6 +115,67 @@ module Notification =
             items[CurrentBranchGroupItemKey] <- nextGroupKey
         }
 
+    // Current-branch recipients on this node: each connection's current registration and the identity the server
+    // authenticated for it. Entries live only as long as the connection's registration on this node, and hold no
+    // permission decision; every delivery decides again.
+    let private currentBranchRecipientsLock = obj ()
+    let private currentBranchKeyByConnection = Dictionary<string, string>(StringComparer.Ordinal)
+
+    let private currentBranchRecipientsByKey = Dictionary<string, Dictionary<string, Security.Claims.ClaimsPrincipal>>(StringComparer.Ordinal)
+
+    /// Removes a connection's recipient entry while holding the recipients lock.
+    let private unregisterCurrentBranchRecipientLocked connectionId =
+        match currentBranchKeyByConnection.TryGetValue connectionId with
+        | true, groupKey ->
+            currentBranchKeyByConnection.Remove connectionId
+            |> ignore
+
+            match currentBranchRecipientsByKey.TryGetValue groupKey with
+            | true, recipients ->
+                recipients.Remove connectionId |> ignore
+
+                if recipients.Count = 0 then
+                    currentBranchRecipientsByKey.Remove groupKey
+                    |> ignore
+            | _ -> ()
+        | _ -> ()
+
+    /// Records an authorized current-branch registration, replacing the connection's previous Branch.
+    let internal registerCurrentBranchRecipient connectionId (principal: Security.Claims.ClaimsPrincipal) repositoryId branchId =
+        lock currentBranchRecipientsLock (fun () ->
+            unregisterCurrentBranchRecipientLocked connectionId
+
+            if
+                not (String.IsNullOrWhiteSpace connectionId)
+                && not (isNull principal)
+            then
+                let groupKey = currentBranchGroupKey repositoryId branchId
+
+                let recipients =
+                    match currentBranchRecipientsByKey.TryGetValue groupKey with
+                    | true, recipients -> recipients
+                    | _ ->
+                        let recipients = Dictionary<string, Security.Claims.ClaimsPrincipal>(StringComparer.Ordinal)
+                        currentBranchRecipientsByKey[groupKey] <- recipients
+                        recipients
+
+                recipients[connectionId] <- principal
+                currentBranchKeyByConnection[connectionId] <- groupKey)
+
+    /// Removes a disconnected connection from current-branch delivery.
+    let internal unregisterCurrentBranchRecipient connectionId =
+        lock currentBranchRecipientsLock (fun () -> unregisterCurrentBranchRecipientLocked connectionId)
+
+    /// Returns a snapshot of the connections on this node registered for one Branch, with their identities.
+    let internal currentBranchRecipients repositoryId branchId =
+        lock currentBranchRecipientsLock (fun () ->
+            match currentBranchRecipientsByKey.TryGetValue(currentBranchGroupKey repositoryId branchId) with
+            | true, recipients ->
+                recipients
+                |> Seq.map (fun entry -> entry.Key, entry.Value)
+                |> Seq.toArray
+            | _ -> Array.empty)
+
     /// Clears per-connection current-branch bookkeeping while leaving SignalR to clean up group membership on disconnect.
     let internal clearCurrentBranchGroupMembershipState (items: IDictionary<obj, obj>) =
         match isNull items with
@@ -160,11 +221,9 @@ module Notification =
                 return subscriptionPermission evaluation
         }
 
-    /// Checks that the caller is in the Branch's audience, by the same Branch-audience rule the Branch routes use, before a
-    /// current-branch subscription. Commit, Checkpoint and Save References take their Branch's visibility, ownership and
-    /// creator, so the Branch audience is also the audience of every Reference this subscription delivers. Each
-    /// registration is decided like one request, so nothing is cached across registrations on a long-lived connection.
-    let internal canObserveCurrentBranchForSubscription (services: IServiceProvider) principal (correlationId: CorrelationId) (branchDto: Branch.BranchDto) =
+    /// Runs one Branch-audience decision for `principal` as if it were one request, so nothing it reads is cached for a
+    /// later decision. A decision that cannot run is `PermissionUnavailable`, never a refusal.
+    let private decideAsOneRequest (services: IServiceProvider) principal (correlationId: CorrelationId) decide =
         task {
             let context = Microsoft.AspNetCore.Http.DefaultHttpContext()
             context.RequestServices <- services
@@ -172,8 +231,39 @@ module Notification =
             context.Items[ Constants.CorrelationId ] <- correlationId
 
             try
-                let! observable = BranchAudience.canObserveBranch context branchDto
+                let! observable = decide context
                 return if observable then Permitted else Refused
+            with
+            | ex -> return PermissionUnavailable ex
+        }
+
+    /// Checks that the caller is in the Branch's audience, by the same Branch-audience rule the Branch routes use, before a
+    /// current-branch subscription. Commit, Checkpoint and Save References take their Branch's visibility, ownership and
+    /// creator, so the Branch audience is also the audience of every Reference this subscription delivers. Each
+    /// registration is decided like one request, so nothing is cached across registrations on a long-lived connection.
+    let internal canObserveCurrentBranchForSubscription (services: IServiceProvider) principal (correlationId: CorrelationId) (branchDto: Branch.BranchDto) =
+        decideAsOneRequest services principal correlationId (fun context -> BranchAudience.canObserveBranch context branchDto)
+
+    /// Decides at delivery whether one registered connection may receive a same-branch Reference: the connection's
+    /// identity must still hold BranchRead and observe the Reference through its Branch, by the Branch routes' rule.
+    let internal canReceiveCurrentBranchReference
+        (services: IServiceProvider)
+        principal
+        (correlationId: CorrelationId)
+        (branchDto: Branch.BranchDto)
+        (referenceDto: ReferenceDto)
+        =
+        task {
+            try
+                let evaluator = services.GetService<IGracePermissionEvaluator>()
+                let! branchRead = canRegisterCurrentBranchSubscription evaluator principal referenceDto.RepositoryId referenceDto.BranchId branchDto
+
+                match branchRead with
+                | Permitted ->
+                    return!
+                        decideAsOneRequest services principal correlationId (fun context ->
+                            BranchAudience.canObserveReferenceInBranch context branchDto referenceDto)
+                | other -> return other
             with
             | ex -> return PermissionUnavailable ex
         }
@@ -404,6 +494,7 @@ module Notification =
             let items = this.Context.Items
             let connectionId = this.Context.ConnectionId
             let cleared = clearCurrentBranchGroupMembershipState items
+            unregisterCurrentBranchRecipient connectionId
             Branch.unregisterWatchSourceSubscription connectionId
 
             if cleared then
@@ -572,7 +663,7 @@ module Notification =
 
                 let! branchRead = canRegisterCurrentBranchSubscription evaluator this.Context.User repositoryId branchId branchDto
 
-                // Delivery goes to everyone in the group, so the group holds only the Branch's audience.
+                // Registration admits only the Branch's audience; each delivery decides again for the connection.
                 let! permission =
                     match branchRead with
                     | Permitted -> canObserveCurrentBranchForSubscription services this.Context.User correlationId branchDto
@@ -605,6 +696,7 @@ module Notification =
                     raise (HubException("Current-branch SignalR registration requires branch read permission."))
 
                 do! replaceCurrentBranchGroupMembership this.Groups this.Context.ConnectionId this.Context.Items repositoryId branchId CancellationToken.None
+                registerCurrentBranchRecipient this.Context.ConnectionId this.Context.User repositoryId branchId
 
                 match sourceProcessId with
                 | Some processId -> Branch.registerWatchSourceSubscription this.Context.ConnectionId processId repositoryId branchId
@@ -774,21 +866,82 @@ module Notification =
                 return false
         }
 
-    /// Broadcasts a same-branch Reference payload from trusted server-side event processing only.
-    let internal notifyCurrentBranchReferenceClients
+    /// How one same-branch delivery went on this node: registered connections, those that received it, those withheld
+    /// because the connection's identity no longer holds BranchRead or no longer observes the Reference, those whose
+    /// decision could not run, and whether the publishing Watch connection was excluded.
+    type internal CurrentBranchDeliveryResult = { Registered: int; Delivered: int; Withheld: int; Unavailable: int; SourceExcluded: bool }
+
+    /// Sends a same-branch Reference payload from trusted server-side event processing only. Each connection registered
+    /// on this node for the Branch is decided at delivery from its server-authenticated identity, with the permission
+    /// evaluator and the Branch-audience rule; the exact publishing Watch connection is excluded. A decision that cannot
+    /// run withholds that connection only.
+    let internal deliverCurrentBranchReference
         (hubContext: IHubContext<NotificationHub, IGraceClientConnection>)
+        (services: IServiceProvider)
+        (correlationId: CorrelationId)
+        (branchDto: Branch.BranchDto)
+        (referenceDto: ReferenceDto)
         (payload: Reference.CurrentBranchReferenceNotification)
         =
         task {
-            if not <| isNull hubContext then
-                let groupKey = currentBranchGroupKey payload.RepositoryId payload.BranchId
+            let sourceConnectionId = Branch.tryTakeWatchPublicationSourceConnection payload.RepositoryId payload.BranchId payload.ReferenceId
+            let registered = currentBranchRecipients payload.RepositoryId payload.BranchId
 
-                let clients =
-                    match Branch.tryTakeWatchPublicationSourceConnection payload.RepositoryId payload.BranchId payload.ReferenceId with
-                    | Some connectionId -> hubContext.Clients.GroupExcept(groupKey, [| connectionId |])
-                    | None -> hubContext.Clients.Group(groupKey)
+            let candidates =
+                registered
+                |> Array.filter (fun (connectionId, _) -> Some connectionId <> sourceConnectionId)
 
-                do! clients.NotifyCurrentBranchReference(payload)
+            let! decisions =
+                candidates
+                |> Array.map (fun (connectionId, principal) ->
+                    task {
+                        let! permission = canReceiveCurrentBranchReference services principal correlationId branchDto referenceDto
+                        return connectionId, permission
+                    })
+                |> Task.WhenAll
+
+            let delivered =
+                decisions
+                |> Array.choose (fun (connectionId, permission) ->
+                    match permission with
+                    | Permitted -> Some connectionId
+                    | _ -> None)
+
+            let unavailable =
+                decisions
+                |> Array.choose (fun (_, permission) ->
+                    match permission with
+                    | PermissionUnavailable ex -> Some ex
+                    | _ -> None)
+
+            for ex in unavailable do
+                log.LogWarning(
+                    ex,
+                    "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Could not decide a current-branch recipient for ReferenceId: {ReferenceId}; it was withheld.",
+                    getCurrentInstantExtended (),
+                    getMachineName,
+                    correlationId,
+                    payload.ReferenceId
+                )
+
+            if delivered.Length > 0 && not (isNull hubContext) then
+                do!
+                    hubContext
+                        .Clients
+                        .Clients(delivered)
+                        .NotifyCurrentBranchReference(payload)
+
+            return
+                {
+                    Registered = registered.Length
+                    Delivered = delivered.Length
+                    Withheld =
+                        candidates.Length
+                        - delivered.Length
+                        - unavailable.Length
+                    Unavailable = unavailable.Length
+                    SourceExcluded = candidates.Length < registered.Length
+                }
         }
 
     /// Implements route automation event for the server request pipeline.
@@ -1876,7 +2029,7 @@ module Notification =
                             do! DerivedComputation.handleReferenceEvent referenceEvent
 
                         /// Emits the same-branch notification after Reference replay and branch recomputation complete.
-                        let emitCurrentBranchReference branchName =
+                        let emitCurrentBranchReference (branchDto: Branch.BranchDto) =
                             task {
                                 // Re-read just before delivery: branch recomputation and diffs run after the first read.
                                 let! liveReferenceDto =
@@ -1894,7 +2047,7 @@ module Notification =
                                             organizationId
                                             repositoryId
                                             branchId
-                                            branchName
+                                            branchDto.BranchName
                                             directoryId
                                             sha256Hash
                                             blake3Hash
@@ -1905,7 +2058,8 @@ module Notification =
                                     if isNull hubContext then
                                         log.LogWarning("No SignalR hub context available; cannot notify current branch clients of reference.")
                                     else
-                                        do! notifyCurrentBranchReferenceClients hubContext payload
+                                        let! _ = deliverCurrentBranchReference hubContext serviceProvider correlationId branchDto liveReferenceDto payload
+                                        ()
                             }
 
                         match referenceType with
@@ -1959,7 +2113,7 @@ module Notification =
                                             branchDto.RepositoryId
                                             correlationId
 
-                            do! emitCurrentBranchReference branchDto.BranchName
+                            do! emitCurrentBranchReference branchDto
 
                             if branchDto.ParentBranchId
                                <> Constants.DefaultParentBranchId then
@@ -1995,7 +2149,7 @@ module Notification =
                             | Some latestCommit -> do! diffTwoDirectoryVersions directoryId latestCommit.DirectoryId branchDto.RepositoryId correlationId
                             | None -> ()
 
-                            do! emitCurrentBranchReference branchDto.BranchName
+                            do! emitCurrentBranchReference branchDto
 
                             if branchDto.ParentBranchId
                                <> Constants.DefaultParentBranchId then
@@ -2036,7 +2190,7 @@ module Notification =
                                     do! diffTwoDirectoryVersions latestCheckpoint.DirectoryId directoryId branchDto.RepositoryId correlationId
                             | None -> ()
 
-                            do! emitCurrentBranchReference branchDto.BranchName
+                            do! emitCurrentBranchReference branchDto
 
                             if branchDto.ParentBranchId
                                <> Constants.DefaultParentBranchId then
