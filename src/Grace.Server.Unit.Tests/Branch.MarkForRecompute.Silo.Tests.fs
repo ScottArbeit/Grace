@@ -246,6 +246,9 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     /// Runs when Apply stores its terminal Reference, inside Apply's turn.
     member val OnTerminalStored: unit -> Task = (fun () -> Task.CompletedTask) with get, set
 
+    /// Hold the applying turn while a subscriber starts rebuilding from a previously stored terminal.
+    member val OnApplyEntered: unit -> Task = (fun () -> Task.CompletedTask) with get, set
+
     /// The mark to fail, counting from 1, or 0 for none.
     member val FailMark = 0 with get, set
 
@@ -545,6 +548,10 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
             InProcessSilo.Incoming <-
                 Func<_, _> (fun context ->
                     task {
+                        if isAppliedSet context.TargetId
+                           && context.MethodName = "Handle" then
+                            do! this.OnApplyEntered()
+
                         if isBranch context.TargetId
                            && context.MethodName = "MarkForRecompute"
                            && this.FailMark > 0
@@ -829,6 +836,40 @@ type BranchMarkForRecomputeSiloTests() =
                 Assert.That(state.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some ReferenceId.Empty))
                 Assert.That(state.Steps.Head.ComputedAgainstBaseDirectoryVersionId, Is.EqualTo(inherited))
                 Assert.That(state.StepsComputationAttempt, Is.EqualTo(1))
+            })
+
+    /// A subscriber can already be waiting on this retry when Apply needs the inherited root.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.FirstRetryFinishesWhileBranchRebuildWaitsOnTheApplyingSet() =
+        runFixture (fun fixture ->
+            task {
+                let inherited = fixture.FirstRetry()
+                let mutable subscriber: Task<BranchDto> = null
+
+                fixture.OnApplyEntered <-
+                    fun () ->
+                        task {
+                            subscriber <- outside (fun () -> fixture.Branch("busy-rebuild").Get "busy-rebuild")
+
+                            do!
+                                fixture
+                                    .WhenBranchAsksAppliedSet()
+                                    .WaitAsync(gateLimit)
+
+                            Assert.That(subscriber.IsCompleted, Is.False)
+                        }
+
+                let! result = fixture.Apply()
+                Assert.That(Result.isOk result, Is.True, $"{result}")
+                let! rebuilt = subscriber.WaitAsync(gateLimit)
+                let state = fixture.AppliedSetState()
+                Assert.That(state.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some ReferenceId.Empty))
+                Assert.That(state.Steps.Head.ComputedAgainstBaseDirectoryVersionId, Is.EqualTo(inherited))
+                Assert.That(state.StepsComputationAttempt, Is.EqualTo(1))
+                Assert.That(rebuilt.LatestPromotion.ReferenceId, Is.EqualTo(fixture.AppliedTerminal().ReferenceId))
+                fixture.AssertMarksInOriginalOrder()
+                fixture.AssertDequeued()
+                fixture.AssertBranchCorrelationsKept()
             })
 
     /// A stale query containing a genuine earlier terminal must not replace a newer ordinary Promotion.
