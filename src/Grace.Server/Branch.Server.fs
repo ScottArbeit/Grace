@@ -517,16 +517,14 @@ module Branch =
                     Blake3Hash = directoryVersion.Blake3Hash
                 }
 
-    /// Resolves an absent Watch cursor: the newest eligible Reference on the branch with exactly the local root, else the
-    /// Branch's latest Reference, which treats the client as caught up. `rootMatches` is the branch's References with the
-    /// local root, merged with the Branch's latest slots so a Reference the query hasn't caught up on still matches.
-    let internal tryResolveReferenceEventBoundary
+    /// Resolves a Watch boundary from an exact local root match or a supplied fallback.
+    let private tryResolveReferenceEventBoundaryCore
         repositoryId
         branchId
         (parameters: ResolveReferenceEventBoundaryParameters)
         (rootMatches: Reference.ReferenceDto seq)
         (branchSlots: Reference.ReferenceDto seq)
-        (latestReference: Reference.ReferenceDto)
+        (fallback: Reference.ReferenceDto option)
         =
         let hasCompleteLocalRoot =
             parameters.DirectoryVersionId
@@ -536,22 +534,18 @@ module Branch =
 
         if repositoryId = RepositoryId.Empty
            || branchId = BranchId.Empty
-           || not hasCompleteLocalRoot
-           || latestReference.ReferenceId = ReferenceId.Empty then
+           || not hasCompleteLocalRoot then
             None
         else
-            let exactMatch =
-                mergeQueriedAndSlotReferences rootMatches branchSlots
-                |> Seq.filter (fun referenceDto ->
-                    isEligibleBranchReference repositoryId branchId referenceDto
-                    && referenceDto.DirectoryId = parameters.DirectoryVersionId
-                    && referenceDto.Sha256Hash = parameters.Sha256Hash
-                    && referenceDto.Blake3Hash = parameters.Blake3Hash)
-                |> tryNewest
-
-            let cursorReference = exactMatch |> Option.defaultValue latestReference
-
-            Some
+            mergeQueriedAndSlotReferences rootMatches branchSlots
+            |> Seq.filter (fun referenceDto ->
+                isEligibleBranchReference repositoryId branchId referenceDto
+                && referenceDto.DirectoryId = parameters.DirectoryVersionId
+                && referenceDto.Sha256Hash = parameters.Sha256Hash
+                && referenceDto.Blake3Hash = parameters.Blake3Hash)
+            |> tryNewest
+            |> Option.orElse fallback
+            |> Option.map (fun cursorReference ->
                 { Reference.ReferenceMaterializationBoundaryDto.Default with
                     RepositoryId = repositoryId
                     BranchId = branchId
@@ -559,7 +553,14 @@ module Branch =
                     Sha256Hash = parameters.Sha256Hash
                     Blake3Hash = parameters.Blake3Hash
                     EventCursor = referenceEventCursor cursorReference.CreatedAt
-                }
+                })
+
+    /// Resolves a missing Watch cursor when the Branch has a latest Reference.
+    let internal tryResolveReferenceEventBoundary repositoryId branchId parameters rootMatches branchSlots (latestReference: Reference.ReferenceDto) =
+        if latestReference.ReferenceId = ReferenceId.Empty then
+            None
+        else
+            tryResolveReferenceEventBoundaryCore repositoryId branchId parameters rootMatches branchSlots (Some latestReference)
 
     /// Implements annotation error for the server request pipeline.
     let private annotationError correlationId message = GraceError.Create message correlationId
@@ -3327,33 +3328,44 @@ module Branch =
                             else
                                 getReferencesByDirectoryVersionId graceIds.RepositoryId graceIds.BranchId parameters.DirectoryVersionId correlationId
 
-                        // Save, Commit and Checkpoint take the Branch's audience, but the latest Reference can be a Promotion,
-                        // which takes its PromotionSet's. When the caller can't observe it, the fallback is the latest
-                        // Reference the caller can observe; that query runs only in that case.
-                        let! latestReference =
+                        let resolve matches slots latest =
+                            tryResolveReferenceEventBoundary graceIds.RepositoryId graceIds.BranchId parameters matches slots latest
+
+                        let! boundary =
                             task {
-                                let! observable = getObservableReferenceInBranchOrDefault context branchDto branchDto.LatestReference
+                                let exactBoundary =
+                                    if branchDto.LatestReference.ReferenceId = ReferenceId.Empty then
+                                        None
+                                    else
+                                        tryResolveReferenceEventBoundaryCore
+                                            graceIds.RepositoryId
+                                            graceIds.BranchId
+                                            parameters
+                                            rootMatches
+                                            (latestEligibleSlots branchDto)
+                                            None
 
-                                if observable.ReferenceId <> ReferenceId.Empty
-                                   || branchDto.LatestReference.ReferenceId = ReferenceId.Empty then
-                                    return observable
-                                else
-                                    let! latestVisible = getLatestVisibleReference context branchDto
+                                match exactBoundary with
+                                | Some boundary -> return Some boundary
+                                | None ->
+                                    // Save, Commit and Checkpoint take the Branch's audience. A latest Promotion can
+                                    // require its own audience check and a fallback to the latest observable Reference.
+                                    let! observable = getObservableReferenceInBranchOrDefault context branchDto branchDto.LatestReference
 
-                                    return
-                                        latestVisible
-                                        |> Option.defaultValue Reference.ReferenceDto.Default
+                                    if observable.ReferenceId <> ReferenceId.Empty
+                                       || branchDto.LatestReference.ReferenceId = ReferenceId.Empty then
+                                        return resolve Seq.empty Seq.empty observable
+                                    else
+                                        let! latestVisible = getLatestVisibleReference context branchDto
+
+                                        let fallback =
+                                            latestVisible
+                                            |> Option.defaultValue Reference.ReferenceDto.Default
+
+                                        return resolve Seq.empty Seq.empty fallback
                             }
 
-                        match
-                            tryResolveReferenceEventBoundary
-                                graceIds.RepositoryId
-                                graceIds.BranchId
-                                parameters
-                                rootMatches
-                                (latestEligibleSlots branchDto)
-                                latestReference
-                            with
+                        match boundary with
                         | Some boundary ->
                             let returnValue =
                                 (GraceReturnValue.Create boundary correlationId)
