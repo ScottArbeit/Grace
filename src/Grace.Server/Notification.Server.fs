@@ -117,11 +117,15 @@ module Notification =
 
     // Current-branch recipients on this node: each connection's current registration and the identity the server
     // authenticated for it. Entries live only as long as the connection's registration on this node, and hold no
-    // permission decision; every delivery decides again.
+    // permission decision; every delivery decides again. Each registration gets a new generation, so a delivery can tell
+    // that the registration it decided is still the connection's current one.
+    type private CurrentBranchRecipient = { Principal: Security.Claims.ClaimsPrincipal; Generation: int64 }
+
     let private currentBranchRecipientsLock = obj ()
+    let mutable private nextCurrentBranchGeneration = 0L
     let private currentBranchKeyByConnection = Dictionary<string, string>(StringComparer.Ordinal)
 
-    let private currentBranchRecipientsByKey = Dictionary<string, Dictionary<string, Security.Claims.ClaimsPrincipal>>(StringComparer.Ordinal)
+    let private currentBranchRecipientsByKey = Dictionary<string, Dictionary<string, CurrentBranchRecipient>>(StringComparer.Ordinal)
 
     /// Removes a connection's recipient entry while holding the recipients lock.
     let private unregisterCurrentBranchRecipientLocked connectionId =
@@ -140,7 +144,7 @@ module Notification =
             | _ -> ()
         | _ -> ()
 
-    /// Records an authorized current-branch registration, replacing the connection's previous Branch.
+    /// Records an authorized current-branch registration, replacing the connection's previous one.
     let internal registerCurrentBranchRecipient connectionId (principal: Security.Claims.ClaimsPrincipal) repositoryId branchId =
         lock currentBranchRecipientsLock (fun () ->
             unregisterCurrentBranchRecipientLocked connectionId
@@ -155,25 +159,39 @@ module Notification =
                     match currentBranchRecipientsByKey.TryGetValue groupKey with
                     | true, recipients -> recipients
                     | _ ->
-                        let recipients = Dictionary<string, Security.Claims.ClaimsPrincipal>(StringComparer.Ordinal)
+                        let recipients = Dictionary<string, CurrentBranchRecipient>(StringComparer.Ordinal)
                         currentBranchRecipientsByKey[groupKey] <- recipients
                         recipients
 
-                recipients[connectionId] <- principal
+                nextCurrentBranchGeneration <- nextCurrentBranchGeneration + 1L
+                recipients[connectionId] <- { Principal = principal; Generation = nextCurrentBranchGeneration }
                 currentBranchKeyByConnection[connectionId] <- groupKey)
 
     /// Removes a disconnected connection from current-branch delivery.
     let internal unregisterCurrentBranchRecipient connectionId =
         lock currentBranchRecipientsLock (fun () -> unregisterCurrentBranchRecipientLocked connectionId)
 
-    /// Returns a snapshot of the connections on this node registered for one Branch, with their identities.
+    /// Returns a snapshot of the registrations on this node for one Branch: connection, identity and generation.
     let internal currentBranchRecipients repositoryId branchId =
         lock currentBranchRecipientsLock (fun () ->
             match currentBranchRecipientsByKey.TryGetValue(currentBranchGroupKey repositoryId branchId) with
             | true, recipients ->
                 recipients
-                |> Seq.map (fun entry -> entry.Key, entry.Value)
+                |> Seq.map (fun entry -> entry.Key, entry.Value.Principal, entry.Value.Generation)
                 |> Seq.toArray
+            | _ -> Array.empty)
+
+    /// Keeps only the connections whose decided registration for this Branch is still their current one: a connection
+    /// that switched Branches, registered again or disconnected since the snapshot is dropped. Reads memory only.
+    let internal currentBranchRecipientsStillRegistered repositoryId branchId (decided: (string * int64) array) =
+        lock currentBranchRecipientsLock (fun () ->
+            match currentBranchRecipientsByKey.TryGetValue(currentBranchGroupKey repositoryId branchId) with
+            | true, recipients ->
+                decided
+                |> Array.choose (fun (connectionId, generation) ->
+                    match recipients.TryGetValue connectionId with
+                    | true, current when current.Generation = generation -> Some connectionId
+                    | _ -> None)
             | _ -> Array.empty)
 
     /// Clears per-connection current-branch bookkeeping while leaving SignalR to clean up group membership on disconnect.
@@ -868,8 +886,9 @@ module Notification =
 
     /// How one same-branch delivery went on this node: registered connections, those that received it, those withheld
     /// because the connection's identity no longer holds BranchRead or no longer observes the Reference, those whose
-    /// decision could not run, and whether the publishing Watch connection was excluded.
-    type internal CurrentBranchDeliveryResult = { Registered: int; Delivered: int; Withheld: int; Unavailable: int; SourceExcluded: bool }
+    /// decision could not run, those permitted but whose registration changed before the send, and whether the
+    /// publishing Watch connection was excluded.
+    type internal CurrentBranchDeliveryResult = { Registered: int; Delivered: int; Withheld: int; Unavailable: int; Superseded: int; SourceExcluded: bool }
 
     /// Sends a same-branch Reference payload from trusted server-side event processing only. Each connection registered
     /// on this node for the Branch is decided at delivery from its server-authenticated identity, with the permission
@@ -889,27 +908,31 @@ module Notification =
 
             let candidates =
                 registered
-                |> Array.filter (fun (connectionId, _) -> Some connectionId <> sourceConnectionId)
+                |> Array.filter (fun (connectionId, _, _) -> Some connectionId <> sourceConnectionId)
 
             let! decisions =
                 candidates
-                |> Array.map (fun (connectionId, principal) ->
+                |> Array.map (fun (connectionId, principal, generation) ->
                     task {
                         let! permission = canReceiveCurrentBranchReference services principal correlationId branchDto referenceDto
-                        return connectionId, permission
+                        return connectionId, generation, permission
                     })
                 |> Task.WhenAll
 
-            let delivered =
+            let permitted =
                 decisions
-                |> Array.choose (fun (connectionId, permission) ->
+                |> Array.choose (fun (connectionId, generation, permission) ->
                     match permission with
-                    | Permitted -> Some connectionId
+                    | Permitted -> Some(connectionId, generation)
                     | _ -> None)
+
+            // Decisions await reads, so a connection may have switched Branches or disconnected meanwhile. Send only to
+            // the registrations that were decided and are still current.
+            let delivered = currentBranchRecipientsStillRegistered payload.RepositoryId payload.BranchId permitted
 
             let unavailable =
                 decisions
-                |> Array.choose (fun (_, permission) ->
+                |> Array.choose (fun (_, _, permission) ->
                     match permission with
                     | PermissionUnavailable ex -> Some ex
                     | _ -> None)
@@ -937,9 +960,10 @@ module Notification =
                     Delivered = delivered.Length
                     Withheld =
                         candidates.Length
-                        - delivered.Length
+                        - permitted.Length
                         - unavailable.Length
                     Unavailable = unavailable.Length
+                    Superseded = permitted.Length - delivered.Length
                     SourceExcluded = candidates.Length < registered.Length
                 }
         }

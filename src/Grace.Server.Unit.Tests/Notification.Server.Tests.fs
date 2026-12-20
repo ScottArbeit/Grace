@@ -1429,6 +1429,111 @@ type NotificationServerTests() =
             )
         }
 
+    /// Holds the BranchRead check for one Watch user on one Branch until the test releases it, so a delivery can be
+    /// paused mid-evaluation while that user's connection changes registration.
+    member private _.HeldDeliveryAsync(change: string -> RepositoryId -> BranchId -> BranchId -> unit) =
+        task {
+            let repositoryId = Guid.NewGuid()
+            let previousBranchId = Guid.NewGuid()
+            let nextBranchId = Guid.NewGuid()
+            let changing = $"changing-{Guid.NewGuid():N}"
+            let staying = $"staying-{Guid.NewGuid():N}"
+
+            let changingPrincipal =
+                PrincipalMapper.getPrincipals (watchPrincipal "changing-user")
+                |> List.head
+
+            let entered = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            let release = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            let held = ref 0
+
+            let evaluator =
+                { new IGracePermissionEvaluator with
+                    member _.CheckAsync(principals, _, _, resource) =
+                        task {
+                            let isHeldCheck =
+                                List.contains changingPrincipal principals
+                                && resource = Resource.Branch(Guid.Empty, Guid.Empty, repositoryId, previousBranchId)
+                                && Interlocked.Exchange(&held.contents, 1) = 0
+
+                            if isHeldCheck then
+                                entered.SetResult()
+                                do! release.Task
+
+                            return Decided(Allowed "allowed")
+                        }
+
+                    member _.CheckForRouteAsync(_, _, _, _) = failwith "Delivery doesn't use route checks."
+                    member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Delivery doesn't use route checks."
+                }
+
+            let services = servicesOf [ typeof<IGracePermissionEvaluator>, box evaluator ]
+
+            let source branchId =
+                let branchDto, referenceDto =
+                    deliverySource repositoryId branchId (Guid.NewGuid()) ResourceVisibility.Public ResourceOwnership.RepositoryOwned "changing-user"
+
+                { branchDto with OwnerId = Guid.Empty; OrganizationId = Guid.Empty }, referenceDto
+
+            registerCurrentBranchRecipient changing (watchPrincipal "changing-user") repositoryId previousBranchId
+            registerCurrentBranchRecipient staying (watchPrincipal "staying-user") repositoryId previousBranchId
+
+            let previousBranchDto, previousReferenceDto = source previousBranchId
+            let heldDelivery = deliverSaveAsync services previousBranchDto previousReferenceDto
+            do! entered.Task.WaitAsync(TimeSpan.FromSeconds 10.)
+            change changing repositoryId previousBranchId nextBranchId
+            release.SetResult()
+            let! heldResult, heldReached, _ = heldDelivery.WaitAsync(TimeSpan.FromSeconds 10.)
+
+            let nextBranchDto, nextReferenceDto = source nextBranchId
+            let! _, nextReached, _ = deliverSaveAsync services nextBranchDto nextReferenceDto
+            let previousAgainBranchDto, previousAgainReferenceDto = source previousBranchId
+            let! _, previousAgainReached, _ = deliverSaveAsync services previousAgainBranchDto previousAgainReferenceDto
+
+            unregisterCurrentBranchRecipient changing
+            unregisterCurrentBranchRecipient staying
+
+            return changing, staying, heldResult, heldReached, nextReached, previousAgainReached
+        }
+
+    /// Proves that a Watch connection whose user finishes switching Branches while a delivery for the previous Branch is
+    /// still deciding its recipients gets no notification for the previous Branch, while the other current recipient
+    /// does, and that the next deliveries follow the switch.
+    [<Test>]
+    member this.CurrentBranchDeliverySkipsConnectionThatSwitchedBranchesDuringEvaluation() =
+        task {
+            let! changing, staying, heldResult, heldReached, nextReached, previousAgainReached =
+                this.HeldDeliveryAsync (fun connectionId repositoryId _ nextBranchId ->
+                    registerCurrentBranchRecipient connectionId (watchPrincipal "changing-user") repositoryId nextBranchId)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(heldReached, Is.EqualTo([| staying |]), "The previous Branch notification must not reach the switched connection.")
+                    Assert.That(heldResult.Delivered, Is.EqualTo(1))
+                    Assert.That(heldResult.Superseded, Is.EqualTo(1))
+                    Assert.That(nextReached, Is.EqualTo([| changing |]))
+                    Assert.That(previousAgainReached, Is.EqualTo([| staying |])))
+            )
+        }
+
+    /// Proves that a Watch connection that disconnects while a delivery is deciding its recipients is not sent to, while
+    /// the other current recipient is.
+    [<Test>]
+    member this.CurrentBranchDeliverySkipsConnectionThatDisconnectedDuringEvaluation() =
+        task {
+            let! _, staying, heldResult, heldReached, nextReached, previousAgainReached =
+                this.HeldDeliveryAsync(fun connectionId _ _ _ -> unregisterCurrentBranchRecipient connectionId)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(heldReached, Is.EqualTo([| staying |]), "A disconnected connection must not be sent to.")
+                    Assert.That(heldResult.Delivered, Is.EqualTo(1))
+                    Assert.That(heldResult.Superseded, Is.EqualTo(1))
+                    Assert.That(nextReached, Is.Empty)
+                    Assert.That(previousAgainReached, Is.EqualTo([| staying |])))
+            )
+        }
+
     /// Measures the per-recipient cost of one public-Branch delivery with the real permission evaluator: role-assignment
     /// reads grow linearly with registered connections, and the Branch-audience rule adds no read for public work.
     [<Test>]
