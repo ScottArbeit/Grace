@@ -1123,6 +1123,23 @@ module BranchServerTestHelpers =
             do! assertOk response
         }
 
+    /// Reads one Reference once a second, for up to two minutes, until it reads as deleted, and returns it. A Branch's
+    /// References are deleted after its LogicalDeleted event is published (#1405), so they follow the Branch shortly.
+    let waitForReferenceDeletedAsync (repositoryId: string) (branchId: BranchId) (referenceId: ReferenceId) =
+        task {
+            let deadline = DateTime.UtcNow.AddMinutes(2.0)
+            let! first = getReferenceAsync repositoryId branchId referenceId
+            let mutable reference = first
+
+            while reference.DeletedAt.IsNone
+                  && DateTime.UtcNow < deadline do
+                do! Task.Delay(TimeSpan.FromSeconds(1.0))
+                let! next = getReferenceAsync repositoryId branchId referenceId
+                reference <- next
+
+            return reference
+        }
+
     /// Deletes a Branch with child reassignment requested and returns the HTTP status and body.
     let deleteReassigningChildrenAsync (repositoryId: string) (branch: Branch.BranchDto) newParentBranchId newParentBranchName (correlationId: string) =
         task {
@@ -4381,5 +4398,84 @@ type BranchServer() =
                 |> Array.length,
                 Is.EqualTo(1),
                 "The Branch records one deletion."
+            )
+
+            // The deleted Branch's References follow it through the existing cascade (#1405).
+            for reference in parentReferencesBefore do
+                let! referenceAfterRetry = BranchServerTestHelpers.waitForReferenceDeletedAsync repositoryId parent.BranchId reference.ReferenceId
+
+                Assert.That(
+                    referenceAfterRetry.DeletedAt.IsSome,
+                    Is.True,
+                    $"The Branch's Reference {reference.ReferenceId} is deleted after the retry deletes the Branch."
+                )
+        }
+
+    /// Verifies that when one of two requested child moves fails, the child that moved stays with the named new parent,
+    /// and a retry with no new parent named moves only the child still under the Branch (#1434).
+    [<Test>]
+    member _.DeleteRetryLeavesAChildThatAlreadyMovedWithItsNewParent() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! mainBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! parent = BranchServerTestHelpers.createBranchAsync repositoryId mainBranch $"PartialMoveParent{Guid.NewGuid():N}"
+            let! newParent = BranchServerTestHelpers.createBranchAsync repositoryId mainBranch $"PartialMoveNewParent{Guid.NewGuid():N}"
+            do! BranchServerTestHelpers.enablePromotionAsync repositoryId parent
+            let! movedChild = BranchServerTestHelpers.createBranchAsync repositoryId parent $"PartialMoveMoved{Guid.NewGuid():N}"
+            let! stuckChild = BranchServerTestHelpers.createBranchAsync repositoryId parent $"PartialMoveStuck{Guid.NewGuid():N}"
+            let reusedCorrelationId = generateCorrelationId ()
+
+            // Only the stuck child carries the delete's CorrelationId in an event, with more than three events, so only
+            // its move under that CorrelationId fails.
+            for route, correlationId in
+                [
+                    "/branch/enableAutoRebase", generateCorrelationId ()
+                    "/branch/enableCheckpoint", generateCorrelationId ()
+                    "/branch/enableExternal", generateCorrelationId ()
+                    "/branch/enableTag", reusedCorrelationId
+                ] do
+                do! BranchServerTestHelpers.enableBranchFeatureAsync repositoryId stuckChild route correlationId
+
+            let! stuckChildEvents = BranchServerTestHelpers.getBranchEventsAsync repositoryId stuckChild.BranchId
+            Assert.That(stuckChildEvents.Length, Is.GreaterThan(3), "The stuck child has more than three events.")
+
+            let! status, body =
+                BranchServerTestHelpers.deleteReassigningChildrenAsync repositoryId parent $"{newParent.BranchId}" String.Empty reusedCorrelationId
+
+            Assert.That(status, Is.Not.EqualTo(HttpStatusCode.OK), body)
+            Assert.That(body, Does.Contain($"{stuckChild.BranchId}"), "The failure names the child that did not move.")
+            Assert.That(body, Does.Not.Contain($"{movedChild.BranchId}"), "The failure does not name the child that moved.")
+
+            let! parentAfterFailure = BranchServerTestHelpers.getBranchIncludingDeletedAsync repositoryId parent.BranchId
+            Assert.That(parentAfterFailure.DeletedAt, Is.EqualTo(None), "The Branch stays live.")
+
+            let! movedAfterFailure = BranchServerTestHelpers.getBranchAsync repositoryId $"{movedChild.BranchId}"
+            Assert.That(movedAfterFailure.ParentBranchId, Is.EqualTo(newParent.BranchId), "The child that moved is under the named new parent.")
+
+            let! stuckAfterFailure = BranchServerTestHelpers.getBranchAsync repositoryId $"{stuckChild.BranchId}"
+            Assert.That(stuckAfterFailure.ParentBranchId, Is.EqualTo(parent.BranchId), "The child that did not move stays under the Branch.")
+
+            let! retryStatus, retryBody =
+                BranchServerTestHelpers.deleteReassigningChildrenAsync repositoryId parent String.Empty String.Empty (generateCorrelationId ())
+
+            Assert.That(retryStatus, Is.EqualTo(HttpStatusCode.OK), retryBody)
+
+            let! parentAfterRetry = BranchServerTestHelpers.getBranchIncludingDeletedAsync repositoryId parent.BranchId
+            Assert.That(parentAfterRetry.DeletedAt.IsSome, Is.True, "The retry deletes the Branch.")
+
+            let! movedAfterRetry = BranchServerTestHelpers.getBranchAsync repositoryId $"{movedChild.BranchId}"
+
+            Assert.That(
+                movedAfterRetry.ParentBranchId,
+                Is.EqualTo(newParent.BranchId),
+                "The child the first attempt moved stays with the new parent it was moved to."
+            )
+
+            let! stuckAfterRetry = BranchServerTestHelpers.getBranchAsync repositoryId $"{stuckChild.BranchId}"
+
+            Assert.That(
+                stuckAfterRetry.ParentBranchId,
+                Is.EqualTo(mainBranch.BranchId),
+                "With no new parent named, the remaining child moves to the Branch's parent."
             )
         }
