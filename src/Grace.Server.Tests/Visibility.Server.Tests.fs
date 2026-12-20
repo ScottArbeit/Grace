@@ -1497,6 +1497,11 @@ module private VisibilityDelivery =
 
                         do! VisibilityBaseline.postAsync reviewer "/branch/revealReference" reveal
                         let! _ = snapshotAsync (Some before) [| control; hidden |]
+
+                        // An ordinary client retry of the same Reveal replays the recorded operation and publishes nothing new.
+                        reveal.CorrelationId <- generateCorrelationId ()
+                        do! VisibilityBaseline.postAsync reviewer "/branch/revealReference" reveal
+                        let! _ = snapshotAsync (Some before) [| control; hidden |]
                         return None
                     with
                     | ex -> return Some ex

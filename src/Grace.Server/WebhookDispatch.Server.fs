@@ -133,12 +133,14 @@ module WebhookDispatch =
     type DeliverySourceRecheck = string -> string -> Task<bool>
 
     /// How one enabled rule handled a committed event: an outbound attempt that succeeded or failed, a dedupe key the
-    /// rule already claimed, or a source the per-delivery recheck refused, which leaves no delivery record.
+    /// rule already claimed, a source the per-delivery recheck refused, which leaves no delivery record, or a recheck that
+    /// could not run, which leaves the delivery scheduled for retry without an attempt.
     type private RuleDeliveryOutcome =
         | AttemptSucceeded
         | AttemptFailed
         | DuplicateDelivery
         | SourceSuppressed
+        | SourceCheckDeferred
 
     /// Reads the PromotionSet and terminal Reference named by a promotion-set.applied payload. Returns `None` when the
     /// payload does not name all three ids, so the recheck treats the source as unestablished.
@@ -552,7 +554,8 @@ module WebhookDispatch =
         }
 
     /// Delivers one committed event to one enabled rule. The source is rechecked immediately before the delivery is
-    /// claimed, so a source hidden or deleted after the event committed leaves no delivery record and sends nothing.
+    /// claimed, so a source hidden or deleted after the event committed leaves no delivery record and sends nothing. A
+    /// recheck that cannot run is not a missing source: the delivery is claimed and scheduled for retry without an attempt.
     let private deliverRule
         (logger: ILogger)
         (configuration: IConfiguration)
@@ -563,10 +566,18 @@ module WebhookDispatch =
         dedupeKey
         (payloadJson: string)
         (rule: WebhookRule)
-        cancellationToken
+        (cancellationToken: CancellationToken)
         =
         task {
-            let! sourceAllowsDelivery = recheckSource definition.Name payloadJson
+            let! sourceDecision =
+                task {
+                    try
+                        let! sourceAllowsDelivery = recheckSource definition.Name payloadJson
+                        return Ok sourceAllowsDelivery
+                    with
+                    | :? OperationCanceledException as ex when cancellationToken.IsCancellationRequested -> return raise ex
+                    | ex -> return Error ex
+                }
 
             let delivery =
                 { WebhookDelivery.Default with
@@ -579,7 +590,7 @@ module WebhookDispatch =
                     CreatedAt = getCurrentInstant ()
                 }
 
-            if not sourceAllowsDelivery then
+            if sourceDecision = Ok false then
                 return SourceSuppressed
             elif WebhookStore.tryClaimDeliveryByRuleAndDedupe delivery
                  |> not then
@@ -591,24 +602,49 @@ module WebhookDispatch =
                 WebhookStore.addDeliveryRuleSnapshot delivery.WebhookDeliveryId rule
                 |> ignore
 
-                match validateDeliveryUrl hostEnvironment configuration rule with
-                | Error failure ->
-                    recordValidationFailure logger rule delivery failure
-                    return AttemptFailed
-                | Ok validatedUrl ->
-                    let! currentDelivery = sendDeliveryAttempt logger transport rule validatedUrl payloadJson delivery cancellationToken
+                match sourceDecision with
+                | Error ex ->
+                    // Unavailable is not missing: schedule the delivery without an attempt, so the retry pass rechecks
+                    // the source and sends, stops or keeps waiting by the same rules as any other retry.
+                    logger.LogWarning(
+                        ex,
+                        "Could not check the source of webhook delivery {WebhookDeliveryId} for {EventName}; it is scheduled for retry.",
+                        delivery.WebhookDeliveryId,
+                        delivery.EventName
+                    )
 
-                    match currentDelivery.Status with
-                    | WebhookDeliveryStatus.Succeeded -> return AttemptSucceeded
-                    | _ ->
-                        logger.LogWarning(
-                            "Webhook delivery {WebhookDeliveryId} for {EventName} finished with {WebhookDeliveryStatus}.",
-                            currentDelivery.WebhookDeliveryId,
-                            currentDelivery.EventName,
-                            currentDelivery.Status
-                        )
+                    WebhookStore.upsertDelivery
+                        { delivery with
+                            Status = WebhookDeliveryStatus.RetryScheduled
+                            NextAttemptAt =
+                                Option.Some(
+                                    getCurrentInstant()
+                                        .Plus(Duration.FromSeconds(float (retryDelaySeconds 1 rule.RetryPolicy)))
+                                )
+                            LastError = Option.Some(trimError "The delivery source could not be checked; the delivery is scheduled for retry.")
+                        }
+                    |> ignore
 
+                    return SourceCheckDeferred
+                | Ok _ ->
+                    match validateDeliveryUrl hostEnvironment configuration rule with
+                    | Error failure ->
+                        recordValidationFailure logger rule delivery failure
                         return AttemptFailed
+                    | Ok validatedUrl ->
+                        let! currentDelivery = sendDeliveryAttempt logger transport rule validatedUrl payloadJson delivery cancellationToken
+
+                        match currentDelivery.Status with
+                        | WebhookDeliveryStatus.Succeeded -> return AttemptSucceeded
+                        | _ ->
+                            logger.LogWarning(
+                                "Webhook delivery {WebhookDeliveryId} for {EventName} finished with {WebhookDeliveryStatus}.",
+                                currentDelivery.WebhookDeliveryId,
+                                currentDelivery.EventName,
+                                currentDelivery.Status
+                            )
+
+                            return AttemptFailed
         }
 
     /// Represents scheduled retry result used by Grace Server APIs and background services.
@@ -764,6 +800,7 @@ module WebhookDispatch =
                         | AttemptFailed -> failedCount <- failedCount + 1
                         | DuplicateDelivery -> duplicateCount <- duplicateCount + 1
                         | SourceSuppressed -> suppressedCount <- suppressedCount + 1
+                        | SourceCheckDeferred -> ()
 
                         index <- index + 1
 

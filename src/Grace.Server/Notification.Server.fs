@@ -160,6 +160,24 @@ module Notification =
                 return subscriptionPermission evaluation
         }
 
+    /// Checks that the caller is in the Branch's audience, by the same Branch-audience rule the Branch routes use, before a
+    /// current-branch subscription. Commit, Checkpoint and Save References take their Branch's visibility, ownership and
+    /// creator, so the Branch audience is also the audience of every Reference this subscription delivers. Each
+    /// registration is decided like one request, so nothing is cached across registrations on a long-lived connection.
+    let internal canObserveCurrentBranchForSubscription (services: IServiceProvider) principal (correlationId: CorrelationId) (branchDto: Branch.BranchDto) =
+        task {
+            let context = Microsoft.AspNetCore.Http.DefaultHttpContext()
+            context.RequestServices <- services
+            context.User <- principal
+            context.Items[ Constants.CorrelationId ] <- correlationId
+
+            try
+                let! observable = BranchAudience.canObserveBranch context branchDto
+                return if observable then Permitted else Refused
+            with
+            | ex -> return PermissionUnavailable ex
+        }
+
     /// Checks whether the caller can subscribe to library wakes for the stored repository identity.
     let internal canRegisterLibraryContentSubscription
         (evaluator: IGracePermissionEvaluator)
@@ -549,13 +567,16 @@ module Notification =
                 let branchActorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
                 let! branchDto = branchActorProxy.Get correlationId
 
-                let evaluator =
-                    this
-                        .Context
-                        .GetHttpContext()
-                        .RequestServices.GetRequiredService<IGracePermissionEvaluator>()
+                let services = this.Context.GetHttpContext().RequestServices
+                let evaluator = services.GetRequiredService<IGracePermissionEvaluator>()
 
-                let! permission = canRegisterCurrentBranchSubscription evaluator this.Context.User repositoryId branchId branchDto
+                let! branchRead = canRegisterCurrentBranchSubscription evaluator this.Context.User repositoryId branchId branchDto
+
+                // Delivery goes to everyone in the group, so the group holds only the Branch's audience.
+                let! permission =
+                    match branchRead with
+                    | Permitted -> canObserveCurrentBranchForSubscription services this.Context.User correlationId branchDto
+                    | other -> Task.FromResult other
 
                 match permission with
                 | Permitted -> ()
@@ -1243,11 +1264,15 @@ module Notification =
         /// Re-reads a PromotionSet before public projection so stale event metadata cannot publish hidden work.
         let private currentPromotionSetAllowsPublicProjection repositoryId promotionSetId correlationId =
             task {
-                let! promotionSetContext = getPromotionSetContext repositoryId promotionSetId correlationId
+                // Only the PromotionSet decides; its target Branch is not read.
+                let promotionSetActorProxy = PromotionSet.CreateActorProxy promotionSetId repositoryId correlationId
+                let! exists = promotionSetActorProxy.Exists correlationId
 
-                return
-                    promotionSetContext
-                    |> Option.map (fun (promotionSet, _) -> promotionSetDtoAllowsPublicProjection promotionSet)
+                if exists then
+                    let! promotionSet = promotionSetActorProxy.Get correlationId
+                    return Some(promotionSetDtoAllowsPublicProjection promotionSet)
+                else
+                    return None
             }
 
         /// Converts a current Reference read into a public projection decision: `None` when the Reference does not exist.

@@ -58,6 +58,16 @@ type NotificationServerTests() =
             member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Notification subscriptions don't use route checks."
         }
 
+    /// A service provider that answers only the given services, for subscription audience checks without a host.
+    let servicesOf (services: (Type * obj) list) =
+        { new IServiceProvider with
+            member _.GetService serviceType =
+                services
+                |> List.tryFind (fun (registered, _) -> registered = serviceType)
+                |> Option.map snd
+                |> Option.defaultValue null
+        }
+
     /// Creates a branch dto with stable identity for subscription authorization tests.
     let subscriptionBranch ownerId organizationId repositoryId branchId : Grace.Types.Branch.BranchDto =
         { Grace.Types.Branch.BranchDto.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId; BranchId = branchId }
@@ -864,6 +874,144 @@ type NotificationServerTests() =
                 Action (fun () ->
                     Assert.That(allowed, Is.EqualTo SubscriptionPermission.Refused)
                     Assert.That(observed, Has.Count.EqualTo(0)))
+            )
+        }
+
+    /// Verifies that each Branch audience that may observe a Branch keeps its current-branch Watch registration: anyone
+    /// for a public or Repository-owned Branch without a read, and for a contributor-owned private Branch its creator,
+    /// a RepositoryAdmin and a Branch-scope role holder, each found by the established Branch-audience order.
+    [<Test>]
+    member _.CurrentBranchSubscriptionKeepsEachBranchAudience() =
+        task {
+            let ownerId = Guid.NewGuid()
+            let organizationId = Guid.NewGuid()
+            let repositoryId = Guid.NewGuid()
+            let branchId = Guid.NewGuid()
+
+            let principal =
+                ClaimsPrincipal(
+                    ClaimsIdentity(
+                        [|
+                            Claim(PrincipalMapper.GraceUserIdClaim, "watch-user")
+                        |],
+                        "test"
+                    )
+                )
+
+            let callerPrincipal =
+                PrincipalMapper.getPrincipals principal
+                |> List.head
+
+            let branch visibility ownership (creator: string) =
+                { subscriptionBranch ownerId organizationId repositoryId branchId with Visibility = visibility; Ownership = ownership; UserId = creator }
+
+            let decideAsync isAdmin (holdsRole: bool) branchDto =
+                task {
+                    let observed = ResizeArray<Operation * Resource>()
+
+                    let evaluator =
+                        { new IGracePermissionEvaluator with
+                            member _.CheckAsync(_, _, operation, resource) =
+                                observed.Add(operation, resource)
+                                Task.FromResult(Decided(if isAdmin then Allowed "admin" else Denied "not admin"))
+
+                            member _.CheckForRouteAsync(_, _, _, _) = failwith "Subscriptions don't use route checks."
+                            member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Subscriptions don't use route checks."
+                        }
+
+                    let roleReads = ref 0
+
+                    let roleReader =
+                        { new IBranchScopeRoleReader with
+                            member _.ReadCandidatesAsync(_, _, _) =
+                                Interlocked.Increment(&roleReads.contents)
+                                |> ignore
+
+                                Task.FromResult(if holdsRole then Set.singleton branchId else Set.empty)
+
+                            member _.ReadAssignmentsAsync(scope, _) =
+                                Interlocked.Increment(&roleReads.contents)
+                                |> ignore
+
+                                Task.FromResult(
+                                    if holdsRole then
+                                        [
+                                            {
+                                                Principal = callerPrincipal
+                                                Scope = scope
+                                                RoleId = "BranchReader"
+                                                Source = "test"
+                                                SourceDetail = Option.None
+                                                CreatedAt = Instant.MinValue
+                                            }
+                                        ]
+                                    else
+                                        []
+                                )
+                        }
+
+                    let services =
+                        servicesOf [ typeof<IGracePermissionEvaluator>, box evaluator
+                                     typeof<IBranchScopeRoleReader>, box roleReader ]
+
+                    let! permission = canObserveCurrentBranchForSubscription services principal "watch-registration-test" branchDto
+                    return permission, observed.Count, roleReads.Value
+                }
+
+            let! publicBranch = decideAsync false false (branch ResourceVisibility.Public ResourceOwnership.ContributorOwned "someone-else")
+            let! repositoryOwned = decideAsync false false (branch ResourceVisibility.Private ResourceOwnership.RepositoryOwned "someone-else")
+            let! creator = decideAsync false false (branch ResourceVisibility.Private ResourceOwnership.ContributorOwned "watch-user")
+            let! admin = decideAsync true false (branch ResourceVisibility.Private ResourceOwnership.ContributorOwned "someone-else")
+            let! roleHolder = decideAsync false true (branch ResourceVisibility.Private ResourceOwnership.ContributorOwned "someone-else")
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(publicBranch, Is.EqualTo((SubscriptionPermission.Permitted, 0, 0)))
+                    Assert.That(repositoryOwned, Is.EqualTo((SubscriptionPermission.Permitted, 0, 0)))
+                    Assert.That(creator, Is.EqualTo((SubscriptionPermission.Permitted, 0, 0)))
+                    Assert.That(admin, Is.EqualTo((SubscriptionPermission.Permitted, 1, 0)))
+                    Assert.That(roleHolder, Is.EqualTo((SubscriptionPermission.Permitted, 1, 2))))
+            )
+        }
+
+    /// Verifies that a Branch-audience read that cannot run is reported as unavailable, not as a refusal, so the hub
+    /// answers with its retryable message.
+    [<Test>]
+    member _.CurrentBranchSubscriptionAudienceReadThatCannotRunIsUnavailable() =
+        task {
+            let principal =
+                ClaimsPrincipal(
+                    ClaimsIdentity(
+                        [|
+                            Claim(PrincipalMapper.GraceUserIdClaim, "watch-user")
+                        |],
+                        "test"
+                    )
+                )
+
+            let evaluator =
+                { new IGracePermissionEvaluator with
+                    member _.CheckAsync(_, _, _, _) = Task.FromResult(CouldNotEvaluate(InvalidOperationException "evaluator unavailable"))
+                    member _.CheckForRouteAsync(_, _, _, _) = failwith "Subscriptions don't use route checks."
+                    member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Subscriptions don't use route checks."
+                }
+
+            let services = servicesOf [ typeof<IGracePermissionEvaluator>, box evaluator ]
+
+            let branchDto =
+                { subscriptionBranch (Guid.NewGuid()) (Guid.NewGuid()) (Guid.NewGuid()) (Guid.NewGuid()) with
+                    Visibility = ResourceVisibility.Private
+                    Ownership = ResourceOwnership.ContributorOwned
+                    UserId = "someone-else"
+                }
+
+            let! permission = canObserveCurrentBranchForSubscription services principal "watch-registration-test" branchDto
+
+            Assert.That(
+                (match permission with
+                 | SubscriptionPermission.PermissionUnavailable _ -> true
+                 | _ -> false),
+                Is.True
             )
         }
 
