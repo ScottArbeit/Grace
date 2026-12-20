@@ -904,6 +904,71 @@ module WorkItem =
                 return Error(GraceError.Create (WorkItemError.getErrorMessage WorkItemError.WorkItemDoesNotExist) correlationId)
         }
 
+    /// Builds the deterministic Artifact metadata an add-summary submission would create, with its content bytes.
+    let private buildAddSummaryArtifact
+        (graceIds: GraceIds)
+        (workItemId: WorkItemId)
+        (metadata: EventMetadata)
+        (artifactType: ArtifactType)
+        (mimeType: string)
+        (content: string)
+        =
+        let artifactId = buildDeterministicAddSummaryArtifactId graceIds.RepositoryId workItemId metadata.CorrelationId
+        let contentBytes = Encoding.UTF8.GetBytes(content)
+
+        let artifactMetadata: ArtifactMetadata =
+            { ArtifactMetadata.Default with
+                ArtifactId = artifactId
+                OwnerId = graceIds.OwnerId
+                OrganizationId = graceIds.OrganizationId
+                RepositoryId = graceIds.RepositoryId
+                ArtifactType = artifactType
+                MimeType = normalizeAddSummaryMimeType mimeType
+                Size = int64 contentBytes.LongLength
+                Sha256 = Some(Sha256Hash(computeSha256 contentBytes))
+                BlobPath = buildDeterministicAddSummaryBlobPath artifactId
+                CreatedAt = metadata.Timestamp
+                CreatedBy = UserId metadata.Principal
+                WorkItemId = Some workItemId
+            }
+
+        artifactMetadata, contentBytes
+
+    /// Rejects a submission whose stored Artifact, recorded by an earlier request with the same correlation ID, has a
+    /// different type, scope, size or hash, or has been deleted.
+    let private checkPersistedAddSummaryArtifact (expected: ArtifactMetadata) (persisted: ArtifactMetadata) (correlationId: CorrelationId) =
+        if persisted.ArtifactType <> expected.ArtifactType then
+            Error(
+                GraceError.Create
+                    $"Artifact '{expected.ArtifactId}' already exists with type '{getDiscriminatedUnionCaseName persisted.ArtifactType}', expected '{getDiscriminatedUnionCaseName expected.ArtifactType}'."
+                    correlationId
+            )
+        elif persisted.ArtifactId <> expected.ArtifactId
+             || persisted.RepositoryId <> expected.RepositoryId
+             || persisted.WorkItemId <> expected.WorkItemId
+             || persisted.BlobPath <> expected.BlobPath
+             || persisted.IsDeleted
+             || persisted.Size <> expected.Size
+             || persisted.Sha256 <> expected.Sha256 then
+            Error(GraceError.Create $"Artifact '{expected.ArtifactId}' does not match this submission. Use a new correlation ID." correlationId)
+        else
+            Ok()
+
+    /// Reads the Artifact's stored events and applies the replay comparison without writing anything. AddSummary runs this
+    /// before it records a PromotionSet link, so a rejected submission leaves no association behind. An Artifact with no
+    /// events has nothing to compare.
+    let private rejectConflictingAddSummaryArtifact (graceIds: GraceIds) (expected: ArtifactMetadata) (metadata: EventMetadata) =
+        task {
+            let artifactActorProxy = Artifact.CreateActorProxy expected.ArtifactId graceIds.RepositoryId metadata.CorrelationId
+            // The event snapshot preserves the stored type name across the actor call, including Prompt.
+            let! events = artifactActorProxy.GetEvents metadata.CorrelationId
+
+            if events.Count = 0 then
+                return Ok()
+            else
+                return checkPersistedAddSummaryArtifact expected (events[ events.Count - 1 ].ToMetadata()) metadata.CorrelationId
+        }
+
     /// Reject conflicting summary or prompt bytes before uploading to a recovered Artifact or returning its ID for linking.
     let private createArtifactFromContent
         repositoryDto
@@ -915,28 +980,8 @@ module WorkItem =
         (content: string)
         =
         task {
-            let artifactId = buildDeterministicAddSummaryArtifactId graceIds.RepositoryId workItemId metadata.CorrelationId
-
-            let contentBytes = Encoding.UTF8.GetBytes(content)
-            let createdAt = metadata.Timestamp
-            let blobPath = buildDeterministicAddSummaryBlobPath artifactId
-
-            let artifactMetadata: ArtifactMetadata =
-                { ArtifactMetadata.Default with
-                    ArtifactId = artifactId
-                    OwnerId = graceIds.OwnerId
-                    OrganizationId = graceIds.OrganizationId
-                    RepositoryId = graceIds.RepositoryId
-                    ArtifactType = artifactType
-                    MimeType = normalizeAddSummaryMimeType mimeType
-                    Size = int64 contentBytes.LongLength
-                    Sha256 = Some(Sha256Hash(computeSha256 contentBytes))
-                    BlobPath = blobPath
-                    CreatedAt = createdAt
-                    CreatedBy = UserId metadata.Principal
-                    WorkItemId = Some workItemId
-                }
-
+            let artifactMetadata, contentBytes = buildAddSummaryArtifact graceIds workItemId metadata artifactType mimeType content
+            let artifactId = artifactMetadata.ArtifactId
             let artifactActorProxy = Artifact.CreateActorProxy artifactId graceIds.RepositoryId metadata.CorrelationId
 
             let! persistedArtifactMetadataResult =
@@ -957,28 +1002,10 @@ module WorkItem =
             match persistedArtifactMetadataResult with
             | Error graceError -> return Error graceError
             | Ok persistedArtifactMetadata ->
-                if persistedArtifactMetadata.ArtifactType
-                   <> artifactType then
-                    return
-                        Error(
-                            GraceError.Create
-                                $"Artifact '{artifactId}' already exists with type '{getDiscriminatedUnionCaseName persistedArtifactMetadata.ArtifactType}', expected '{getDiscriminatedUnionCaseName artifactType}'."
-                                metadata.CorrelationId
-                        )
-                elif persistedArtifactMetadata.ArtifactId <> artifactId
-                     || persistedArtifactMetadata.RepositoryId
-                        <> artifactMetadata.RepositoryId
-                     || persistedArtifactMetadata.WorkItemId
-                        <> artifactMetadata.WorkItemId
-                     || persistedArtifactMetadata.BlobPath <> blobPath
-                     || persistedArtifactMetadata.IsDeleted
-                     || persistedArtifactMetadata.Size
-                        <> artifactMetadata.Size
-                     || persistedArtifactMetadata.Sha256
-                        <> artifactMetadata.Sha256 then
-                    return Error(GraceError.Create $"Artifact '{artifactId}' does not match this submission. Use a new correlation ID." metadata.CorrelationId)
-                else
-                    match! uploadArtifactContent repositoryDto blobPath contentBytes metadata.CorrelationId with
+                match checkPersistedAddSummaryArtifact artifactMetadata persistedArtifactMetadata metadata.CorrelationId with
+                | Error graceError -> return Error graceError
+                | Ok () ->
+                    match! uploadArtifactContent repositoryDto artifactMetadata.BlobPath contentBytes metadata.CorrelationId with
                     | Error graceError -> return Error graceError
                     | Ok _ -> return Ok artifactId
         }
@@ -1037,18 +1064,61 @@ module WorkItem =
 
                         let promotionSetIdOption = tryParseNonEmptyGuid parameters.PromotionSetId
 
-                        // Record the source PromotionSet before any attachment joins the WorkItem. The attachment lifecycle
-                        // routes find an attachment's source from this event, so a request that stops partway can't leave a
-                        // privately sourced attachment on the WorkItem as repository work.
-                        let! promotionSetLinkResult =
-                            match promotionSetIdOption with
-                            | Some promotionSetId ->
-                                let promotionSetLinkMetadata = withCorrelationId requestMetadata (addSummaryCorrelationId correlationId "promotion-set-link")
+                        let hasPromptContent =
+                            not
+                            <| String.IsNullOrWhiteSpace(parameters.PromptContent)
 
-                                handleWorkItemCommandAllowReplay workItemActorProxy (WorkItemCommand.LinkPromotionSet promotionSetId) promotionSetLinkMetadata
-                            | None -> Task.FromResult(Ok())
+                        // Order matters. First the replay comparison rejects a changed resubmission, without writing anything.
+                        // Then the source PromotionSet is recorded, before any attachment joins the WorkItem: the attachment
+                        // lifecycle routes find an attachment's source from that event, so a request that stops partway
+                        // can't leave a privately sourced attachment on the WorkItem as repository work.
+                        let! preparationResult =
+                            task {
+                                let summaryArtifactMetadata = withCorrelationId requestMetadata (addSummaryCorrelationId correlationId "summary-artifact")
 
-                        match promotionSetLinkResult with
+                                let summaryExpected, _ =
+                                    buildAddSummaryArtifact
+                                        graceIds
+                                        workItemId
+                                        summaryArtifactMetadata
+                                        ArtifactType.AgentSummary
+                                        parameters.SummaryMimeType
+                                        parameters.SummaryContent
+
+                                let! summaryCheck = rejectConflictingAddSummaryArtifact graceIds summaryExpected summaryArtifactMetadata
+
+                                let! promptCheck =
+                                    match summaryCheck with
+                                    | Ok () when hasPromptContent ->
+                                        let promptArtifactMetadata = withCorrelationId requestMetadata (addSummaryCorrelationId correlationId "prompt-artifact")
+
+                                        let promptExpected, _ =
+                                            buildAddSummaryArtifact
+                                                graceIds
+                                                workItemId
+                                                promptArtifactMetadata
+                                                ArtifactType.Prompt
+                                                parameters.PromptMimeType
+                                                parameters.PromptContent
+
+                                        rejectConflictingAddSummaryArtifact graceIds promptExpected promptArtifactMetadata
+                                    | _ -> Task.FromResult summaryCheck
+
+                                match promptCheck, promotionSetIdOption with
+                                | Error graceError, _ -> return Error graceError
+                                | Ok (), Some promotionSetId ->
+                                    let promotionSetLinkMetadata =
+                                        withCorrelationId requestMetadata (addSummaryCorrelationId correlationId "promotion-set-link")
+
+                                    return!
+                                        handleWorkItemCommandAllowReplay
+                                            workItemActorProxy
+                                            (WorkItemCommand.LinkPromotionSet promotionSetId)
+                                            promotionSetLinkMetadata
+                                | Ok (), None -> return Ok()
+                            }
+
+                        match preparationResult with
                         | Error graceError ->
                             return!
                                 context
@@ -1083,10 +1153,6 @@ module WorkItem =
                                         context
                                         |> result400BadRequest (graceError |> withContext)
                                 | Ok _ ->
-                                    let hasPromptContent =
-                                        not
-                                        <| String.IsNullOrWhiteSpace(parameters.PromptContent)
-
                                     let! promptArtifactResult =
                                         if hasPromptContent then
                                             task {
