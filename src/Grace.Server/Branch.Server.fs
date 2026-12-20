@@ -1649,16 +1649,76 @@ module Branch =
                                     )
             }
 
-    /// Creates a promotion reference in the parent of the specified branch, based on the most-recent commit.
+    /// Records a pre-change rejection when the source Branch a Promote names doesn't prove the base it supplies.
+    let private setPromotionSourceError (context: HttpContext) (branchError: BranchError) correlationId =
+        let graceError = GraceError.Create (getErrorMessage branchError) correlationId
+        graceError.Properties[ "Path" ] <- context.Request.Path.Value
+        context.Items[ branchHashLookupErrorItemKey ] <- graceError
+
+    /// Checks that the source Branch a Promote names proves `basedOn` is the base of the promoted root. The source must
+    /// be a live child of the receiving Branch in this Repository and still be based on `basedOn`, and its latest Rebase
+    /// must be onto `basedOn`. The root must be the source's latest Commit or Promotion made at or after that Rebase, so
+    /// work prepared before the source last rebased is refused rather than given a base it didn't start from. A missing
+    /// source gets the same answer as a non-child, so the reply says nothing about other Branches. The receiving Branch
+    /// checks that `basedOn` is still its latest Promotion in the turn that writes the new one.
+    let internal verifyPromotionSource
+        (getSourceBranch: unit -> Task<BranchDto option>)
+        (getLatestRebase: unit -> Task<Reference.ReferenceDto option>)
+        (repositoryId: RepositoryId)
+        (receivingBranchId: BranchId)
+        (basedOn: ReferenceId)
+        (directoryVersionId: DirectoryVersionId)
+        =
+        task {
+            match! getSourceBranch () with
+            | Some source when
+                source.RepositoryId = repositoryId
+                && source.ParentBranchId = receivingBranchId
+                && source.DeletedAt.IsNone
+                ->
+                if source.BasedOn.ReferenceId <> basedOn then
+                    return Error PromoteSourceIsNotBasedOnSuppliedPromotion
+                else
+                    match! getLatestRebase () with
+                    | Some rebase when
+                        rebase.Links
+                        |> Seq.contains (ReferenceLinkType.BasedOn basedOn)
+                        ->
+                        let promotedWorkFollowsRebase =
+                            [
+                                source.LatestCommit
+                                source.LatestPromotion
+                            ]
+                            |> List.exists (fun reference ->
+                                reference.ReferenceId <> ReferenceId.Empty
+                                && reference.DirectoryId = directoryVersionId
+                                && reference.CreatedAt >= rebase.CreatedAt)
+
+                        if promotedWorkFollowsRebase then
+                            return Ok()
+                        else
+                            return Error PromotedWorkIsNotFromSuppliedBase
+                    | _ -> return Error PromotedWorkIsNotFromSuppliedBase
+            | _ -> return Error PromoteSourceIsNotAChild
+        }
+
+    /// Creates a Promotion on the receiving Branch from a source child's work, recording the Promotion that work
+    /// started from as its BasedOn link after the source and the receiving Branch both prove it.
     let Promote: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
             task {
                 let graceIds = getGraceIds context
 
                 /// Implements validations for the server request pipeline.
-                let validations (parameters: CreateReferenceParameters) =
+                let validations (parameters: PromoteParameters) =
                     [|
                         validateReferenceId parameters.ReferenceId
+                        (if parameters.SourceBranchId = BranchId.Empty
+                            || parameters.BasedOn = ReferenceId.Empty then
+                             Error PromoteSourceAndBaseAreRequired
+                         else
+                             Ok())
+                        |> ValueTask<Result<unit, BranchError>>
                         String.isNotEmpty parameters.Message BranchError.MessageIsRequired
                         String.maxLength parameters.Message 2048 BranchError.StringIsTooLong
                         String.isEmptyOrValidSha256HashPrefix parameters.Sha256Hash BranchError.InvalidSha256Hash
@@ -1675,18 +1735,53 @@ module Branch =
                             BranchError.PromotionIsDisabled
                     |]
 
-                /// Implements command for the server request pipeline.
-                let command (parameters: CreateReferenceParameters) =
-                    referenceCommandFromRoot
-                        context
-                        Promote
-                        graceIds.RepositoryId
-                        parameters.ReferenceId
-                        parameters.DirectoryVersionId
-                        parameters.Sha256Hash
-                        parameters.Blake3Hash
-                        (ReferenceText parameters.Message)
-                        parameters.CorrelationId
+                /// Resolves the root, then checks the source's proof of the base unless the root was already refused.
+                let command (parameters: PromoteParameters) =
+                    task {
+                        let! command =
+                            referenceCommandFromRoot
+                                context
+                                (fun (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
+                                    Promote(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor, parameters.BasedOn))
+                                graceIds.RepositoryId
+                                parameters.ReferenceId
+                                parameters.DirectoryVersionId
+                                parameters.Sha256Hash
+                                parameters.Blake3Hash
+                                (ReferenceText parameters.Message)
+                                parameters.CorrelationId
+
+                        match tryGetBranchHashLookupError context, command with
+                        | None, Promote (_, directoryVersionId, _, _, _, _, basedOn) ->
+                            let correlationId = parameters.CorrelationId
+
+                            let getSourceBranch () =
+                                task {
+                                    let sourceActorProxy = Branch.CreateActorProxy parameters.SourceBranchId graceIds.RepositoryId correlationId
+
+                                    match! sourceActorProxy.Exists correlationId with
+                                    | true ->
+                                        let! source = sourceActorProxy.Get correlationId
+                                        return Some source
+                                    | false -> return None
+                                }
+
+                            let! verification =
+                                verifyPromotionSource
+                                    getSourceBranch
+                                    (fun () -> getLatestRebase graceIds.RepositoryId parameters.SourceBranchId)
+                                    graceIds.RepositoryId
+                                    graceIds.BranchId
+                                    basedOn
+                                    directoryVersionId
+
+                            match verification with
+                            | Ok () -> ()
+                            | Error branchError -> setPromotionSourceError context branchError correlationId
+                        | _ -> ()
+
+                        return command
+                    }
                     |> ValueTask<BranchCommand>
 
                 context.Items.Add("Command", nameof Promote)

@@ -436,6 +436,8 @@ pub mod prepare_library_content_read_parameters;
 pub use self::prepare_library_content_read_parameters::PrepareLibraryContentReadParameters;
 pub mod problem_details;
 pub use self::problem_details::ProblemDetails;
+pub mod promote_parameters;
+pub use self::promote_parameters::PromoteParameters;
 pub mod promotion_set_approval_state;
 pub use self::promotion_set_approval_state::PromotionSetApprovalState;
 pub mod promotion_set_approval_summary;

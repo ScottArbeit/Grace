@@ -28,7 +28,7 @@ from pydantic_core import to_jsonable_python
 
 class CreateReferenceParameters(BaseModel):
     """
-    Parameters for /branch/promote, /branch/commit, /branch/checkpoint, /branch/save, /branch/tag, and /branch/createExternal.
+    Parameters for /branch/commit, /branch/checkpoint, /branch/save, /branch/tag, and /branch/createExternal.
     """ # noqa: E501
     correlation_id: Optional[StrictStr] = Field(default=None, description="Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.", alias="CorrelationId")
     principal: Optional[StrictStr] = Field(default=None, description="The entity on whose behalf the action is being performed.", alias="Principal")

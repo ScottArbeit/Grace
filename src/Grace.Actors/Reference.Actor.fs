@@ -1134,7 +1134,13 @@ module Reference =
                                             (this :> IGraceReminderWithGuidKey)
                                                 .ScheduleReminderAsync
                                                 ReminderTypes.PhysicalDeletion
-                                                (Duration.FromDays(float logicalDeleteDays))
+                                                // A Branch delete recovered after its event was missed counts the
+                                                // retention from the delete's own time, and is due at once when that has
+                                                // passed (#1405, decision 13A); every other delete counts it from now.
+                                                (ReferenceCascade.remainingRetention
+                                                    metadata.Properties
+                                                    (Duration.FromDays(float logicalDeleteDays))
+                                                    (getCurrentInstant ()))
                                                 (ReminderState.ReferencePhysicalDeletion reminderState)
                                                 metadata.CorrelationId
 

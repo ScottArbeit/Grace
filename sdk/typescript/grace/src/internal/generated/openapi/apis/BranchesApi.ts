@@ -124,6 +124,11 @@ import {
     MissingDirectoryVersionsErrorToJSON,
 } from '../models/MissingDirectoryVersionsError.js';
 import {
+    type PromoteParameters,
+    PromoteParametersFromJSON,
+    PromoteParametersToJSON,
+} from '../models/PromoteParameters.js';
+import {
     type RebaseParameters,
     RebaseParametersFromJSON,
     RebaseParametersToJSON,
@@ -264,7 +269,7 @@ export interface ListBranchTagsRequest {
 }
 
 export interface PromoteBranchRequest {
-    createReferenceParameters: CreateReferenceParameters;
+    promoteParameters: PromoteParameters;
 }
 
 export interface RebaseBranchRequest {
@@ -1778,10 +1783,10 @@ export class BranchesApi extends runtime.BaseAPI {
      * Creates request options for promoteBranch without sending the request
      */
     async promoteBranchRequestOpts(requestParameters: PromoteBranchRequest): Promise<runtime.RequestOpts> {
-        if (requestParameters['createReferenceParameters'] == null) {
+        if (requestParameters['promoteParameters'] == null) {
             throw new runtime.RequiredError(
-                'createReferenceParameters',
-                'Required parameter "createReferenceParameters" was null or undefined when calling promoteBranch().'
+                'promoteParameters',
+                'Required parameter "promoteParameters" was null or undefined when calling promoteBranch().'
             );
         }
 
@@ -1807,13 +1812,13 @@ export class BranchesApi extends runtime.BaseAPI {
             method: 'POST',
             headers: headerParameters,
             query: queryParameters,
-            body: CreateReferenceParametersToJSON(requestParameters['createReferenceParameters']),
+            body: PromoteParametersToJSON(requestParameters['promoteParameters']),
         };
     }
 
     /**
-     * Creates a promotion reference in the parent of the specified branch, based on the current directory version.
-     * Promote the current branch content.
+     * Creates a Promotion on the receiving Branch from the work of its child SourceBranchId. BasedOn names the receiving Branch\'s Promotion that work started from. The source must still be based on it, the promoted root must be the source\'s latest Commit or Promotion made since its latest Rebase onto it, and it must still be the receiving Branch\'s latest Promotion when the new one is written. The new Promotion records it as its BasedOn link.
+     * Promote a source Branch\'s work.
      */
     async promoteBranchRaw(requestParameters: PromoteBranchRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<BranchCommandReturnValue>> {
         const requestOptions = await this.promoteBranchRequestOpts(requestParameters);
@@ -1823,8 +1828,8 @@ export class BranchesApi extends runtime.BaseAPI {
     }
 
     /**
-     * Creates a promotion reference in the parent of the specified branch, based on the current directory version.
-     * Promote the current branch content.
+     * Creates a Promotion on the receiving Branch from the work of its child SourceBranchId. BasedOn names the receiving Branch\'s Promotion that work started from. The source must still be based on it, the promoted root must be the source\'s latest Commit or Promotion made since its latest Rebase onto it, and it must still be the receiving Branch\'s latest Promotion when the new one is written. The new Promotion records it as its BasedOn link.
+     * Promote a source Branch\'s work.
      */
     async promoteBranch(requestParameters: PromoteBranchRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<BranchCommandReturnValue> {
         const response = await this.promoteBranchRaw(requestParameters, initOverrides);

@@ -801,7 +801,7 @@ type CacheServerIntegrationTests() =
                 Assert.That(branchResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), branchResponse.Content.ReadAsStringAsync().Result)
                 let! branchEnvelope = deserializeContent<GraceReturnValue<Grace.Types.Branch.BranchDto>> branchResponse
                 Assert.That(branchEnvelope.ReturnValue.LatestSave.DirectoryId, Is.Not.EqualTo(DirectoryVersionId.Empty))
-                let! promoted = BranchServerTestHelpers.promoteLatestSaveAsync (string repositoryId) branchEnvelope.ReturnValue
+                let! promoted = BranchServerTestHelpers.assignLatestSaveAsync (string repositoryId) branchEnvelope.ReturnValue
                 let rootDirectoryId = promoted.LatestPromotion.DirectoryId
                 Assert.That(rootDirectoryId, Is.EqualTo(branchEnvelope.ReturnValue.LatestSave.DirectoryId))
 

@@ -274,7 +274,7 @@ type BranchReferenceDestinationActorTests() =
             let referenceCommands =
                 [
                     BranchCommand.Assign(referenceIdFor 1, directoryVersionId, sha256Hash, blake3Hash, text), ReferenceType.Promotion
-                    BranchCommand.Promote(referenceIdFor 2, directoryVersionId, sha256Hash, blake3Hash, text, None), ReferenceType.Promotion
+                    BranchCommand.Promote(referenceIdFor 2, directoryVersionId, sha256Hash, blake3Hash, text, None, ReferenceId.Empty), ReferenceType.Promotion
                     BranchCommand.Commit(referenceIdFor 3, directoryVersionId, sha256Hash, blake3Hash, text, None), ReferenceType.Commit
                     BranchCommand.Checkpoint(referenceIdFor 4, directoryVersionId, sha256Hash, blake3Hash, text, None), ReferenceType.Checkpoint
                     BranchCommand.Save(referenceIdFor 5, directoryVersionId, sha256Hash, blake3Hash, text, None), ReferenceType.Save

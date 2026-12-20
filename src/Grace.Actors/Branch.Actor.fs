@@ -60,6 +60,14 @@ module Branch =
         | ReferenceCommand.Create _, None -> NewReference
         | _ -> invalidArg (nameof command) "Reference operation classification requires a Reference Create command."
 
+    /// The links a Promote stores on its Promotion: BasedOn its verified base, or none for the Repository's initial
+    /// Promotion, which has no base.
+    let internal promotionLinks basedOn =
+        if basedOn = ReferenceId.Empty then
+            List.empty
+        else
+            [ ReferenceLinkType.BasedOn basedOn ]
+
     /// Preserves duplicate-correlation rejection except when a durable exact Reference retry proves idempotency.
     let internal shouldRejectDuplicateCorrelation hasDuplicateCorrelation disposition =
         hasDuplicateCorrelation
@@ -669,6 +677,20 @@ module Branch =
                             referenceActorProxy.Get correlationId)
             }
 
+        /// Rebuilds the latest-Reference projection when a mark or a new activation left it stale, so the caller sees the
+        /// Branch's current latest Promotion. A pending mark is consumed before the first await, so a mark that arrives
+        /// during the rebuild stays pending, and a failed rebuild leaves the projection marked.
+        let refreshLatestReferences correlationId =
+            task {
+                if recomputeRequested then
+                    recomputeRequested <- false
+                    branchDto <- { branchDto with ShouldRecomputeLatestReferences = true }
+
+                if branchDto.ShouldRecomputeLatestReferences then
+                    let! branchDtoWithLatestReferences = updateLatestReferences branchDto correlationId
+                    branchDto <- branchDtoWithLatestReferences
+            }
+
         /// Orleans' interleaving predicate: admits IBranchActor.MarkForRecompute while another request is suspended, and
         /// nothing else.
         static member MayInterleaveWhileBusy(request: Orleans.Serialization.Invocation.IInvokable) =
@@ -859,21 +881,63 @@ module Branch =
                     | ReminderTypes.PhysicalDeletion, ReminderState.BranchPhysicalDeletion physicalDeletionReminderState ->
                         this.correlationId <- physicalDeletionReminderState.CorrelationId
 
-                        do! this.EraseBranch this.correlationId
+                        // The References follow the current delete through its LogicalDeleted event (#1405). If that
+                        // event never reached Service Bus, or its cascade hasn't finished, some References still need
+                        // it: try to send the stored event again and keep the Branch. The retryable error makes the
+                        // Reminder actor defer this same reminder by the usual delay, so other due reminders go first,
+                        // and a later delivery erases once the cascade is done.
+                        let undoneBy, currentDeletes = ReferenceCascade.deletionHistory state.State
 
-                        log.LogInformation(
-                            "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for branch; RepositoryId: {repositoryId}; BranchId: {branchId}; BranchName: {branchName}; ParentBranchId: {parentBranchId}; deleteReason: {deleteReason}.",
-                            getCurrentInstantExtended (),
-                            getMachineName,
-                            physicalDeletionReminderState.CorrelationId,
-                            physicalDeletionReminderState.RepositoryId,
-                            physicalDeletionReminderState.BranchId,
-                            physicalDeletionReminderState.BranchName,
-                            physicalDeletionReminderState.ParentBranchId,
-                            physicalDeletionReminderState.DeleteReason
-                        )
+                        let deletion =
+                            currentDeletes
+                            |> List.find (fun deletion -> deletion.Metadata.CorrelationId = physicalDeletionReminderState.CorrelationId)
 
-                        return Ok()
+                        let! histories = getReferenceHistories branchDto.RepositoryId branchDto.BranchId this.correlationId
+                        let pending = ReferenceCascade.plan (Some deletion) undoneBy histories
+
+                        if pending.Length > 0 then
+                            // The resend carries the original delete's time, so the References' retention counts from
+                            // it (decision 13A). Only this recovery path adds the property; the stored event is unchanged.
+                            let resendMetadata = { deletion.Metadata with Properties = Dictionary<string, string>(deletion.Metadata.Properties) }
+                            resendMetadata.Properties[ ReferenceCascade.RetentionStartsAt ] <- formatInstantExtended deletion.Metadata.Timestamp
+
+                            let! accepted = tryPublishGraceEvent (GraceEvent.BranchEvent { deletion with Metadata = resendMetadata }) resendMetadata
+                            let outcome = if accepted then "Service Bus accepted it" else "Service Bus did not accept it"
+
+                            log.LogInformation(
+                                "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Kept a deleted branch whose References still need its delete; tried to send its LogicalDeleted event again and {Outcome}; RepositoryId: {repositoryId}; BranchId: {branchId}; References pending: {pendingCount}.",
+                                getCurrentInstantExtended (),
+                                getMachineName,
+                                physicalDeletionReminderState.CorrelationId,
+                                outcome,
+                                physicalDeletionReminderState.RepositoryId,
+                                physicalDeletionReminderState.BranchId,
+                                pending.Length
+                            )
+
+                            return
+                                Error(
+                                    (GraceError.Create
+                                        $"Branch {branchDto.BranchId} is kept: {pending.Length} of its References still need its delete. Tried to send its LogicalDeleted event again, and {outcome}."
+                                        this.correlationId)
+                                        .enhance ("IsRetryable", "true")
+                                )
+                        else
+                            do! this.EraseBranch this.correlationId
+
+                            log.LogInformation(
+                                "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for branch; RepositoryId: {repositoryId}; BranchId: {branchId}; BranchName: {branchName}; ParentBranchId: {parentBranchId}; deleteReason: {deleteReason}.",
+                                getCurrentInstantExtended (),
+                                getMachineName,
+                                physicalDeletionReminderState.CorrelationId,
+                                physicalDeletionReminderState.RepositoryId,
+                                physicalDeletionReminderState.BranchId,
+                                physicalDeletionReminderState.BranchName,
+                                physicalDeletionReminderState.ParentBranchId,
+                                physicalDeletionReminderState.DeleteReason
+                            )
+
+                            return Ok()
                     | reminderType, state ->
                         return
                             Error(
@@ -951,6 +1015,24 @@ module Branch =
                                     return Ok command
                                 | Some _ -> return Error(GraceError.Create (BranchError.getErrorMessage BranchAlreadyExists) metadata.CorrelationId)
                                 | None -> return Ok command
+                            | BranchCommand.Promote (_, _, _, _, _, _, basedOn) when
+                                basedOn <> ReferenceId.Empty
+                                && branchDto.UpdatedAt.IsSome
+                                ->
+                                match referenceDisposition with
+                                | Some ConflictingReference ->
+                                    return
+                                        Error(GraceError.Create (getErrorMessage BranchError.PromotionAlreadyExistsWithDifferentContent) metadata.CorrelationId)
+                                | Some MatchingRetry -> return Ok command
+                                | _ ->
+                                    // The base must still be this Branch's latest Promotion when the new one is written.
+                                    // The check runs in this Branch's turn, so no other Promote publishes in between.
+                                    do! refreshLatestReferences metadata.CorrelationId
+
+                                    if branchDto.LatestPromotion.ReferenceId = basedOn then
+                                        return Ok command
+                                    else
+                                        return Error(GraceError.Create (getErrorMessage BranchError.BranchIsNotBasedOnLatestPromotion) metadata.CorrelationId)
                             | _ ->
                                 match branchDto.UpdatedAt with
                                 | Some _ -> return Ok command
@@ -1144,7 +1226,7 @@ module Branch =
                                         List.empty
                                         None
                                 )
-                        | BranchCommand.Promote (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
+                        | BranchCommand.Promote (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor, basedOn) ->
                             return
                                 Some(
                                     createFromCurrentBranch
@@ -1154,7 +1236,7 @@ module Branch =
                                         blake3Hash
                                         ReferenceType.Promotion
                                         referenceText
-                                        List.empty
+                                        (promotionLinks basedOn)
                                         libraryAnchor
                                 )
                         | BranchCommand.Commit (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
@@ -1360,7 +1442,7 @@ module Branch =
                                         | Ok returnValue ->
                                             return Ok(Assigned(returnValue.ReturnValue, directoryVersionId, sha256Hash, blake3Hash, referenceText))
                                         | Error error -> return Error error
-                                    | BranchCommand.Promote (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
+                                    | BranchCommand.Promote (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor, basedOn) ->
                                         match!
                                             addReferenceToCurrentBranch
                                                 referenceId
@@ -1369,7 +1451,7 @@ module Branch =
                                                 blake3Hash
                                                 referenceText
                                                 ReferenceType.Promotion
-                                                List.empty
+                                                (promotionLinks basedOn)
                                                 libraryAnchor
                                             with
                                         | Ok returnValue ->
@@ -1693,16 +1775,7 @@ module Branch =
             member this.Get correlationId =
                 task {
                     this.correlationId <- correlationId
-
-                    // Consume a pending mark before the first await, so a mark that arrives during this rebuild stays
-                    // pending for the next Get, and a failed rebuild leaves the DTO marked.
-                    if recomputeRequested then
-                        recomputeRequested <- false
-                        branchDto <- { branchDto with ShouldRecomputeLatestReferences = true }
-
-                    if branchDto.ShouldRecomputeLatestReferences then
-                        let! branchDtoWithLatestReferences = updateLatestReferences branchDto correlationId
-                        branchDto <- branchDtoWithLatestReferences
+                    do! refreshLatestReferences correlationId
 
                     if not (BranchDto.IsValidPublicProjection branchDto) then
                         raise (InvalidOperationException $"Branch '{branchDto.BranchId}' cannot be returned with incomplete or mismatched References.")

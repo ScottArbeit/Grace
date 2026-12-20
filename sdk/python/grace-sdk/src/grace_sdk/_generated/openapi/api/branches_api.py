@@ -36,6 +36,7 @@ from grace_sdk._generated.openapi.models.get_reference_materialization_boundary_
 from grace_sdk._generated.openapi.models.get_reference_parameters import GetReferenceParameters
 from grace_sdk._generated.openapi.models.get_references_parameters import GetReferencesParameters
 from grace_sdk._generated.openapi.models.list_contents_parameters import ListContentsParameters
+from grace_sdk._generated.openapi.models.promote_parameters import PromoteParameters
 from grace_sdk._generated.openapi.models.rebase_parameters import RebaseParameters
 from grace_sdk._generated.openapi.models.reference_list_return_value import ReferenceListReturnValue
 from grace_sdk._generated.openapi.models.reference_materialization_boundary_return_value import ReferenceMaterializationBoundaryReturnValue
@@ -7530,7 +7531,7 @@ class BranchesApi:
     @validate_call
     def promote_branch(
         self,
-        create_reference_parameters: CreateReferenceParameters,
+        promote_parameters: PromoteParameters,
         _request_timeout: Union[
             None,
             Annotated[StrictFloat, Field(gt=0)],
@@ -7544,12 +7545,12 @@ class BranchesApi:
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
     ) -> BranchCommandReturnValue:
-        """Promote the current branch content.
+        """Promote a source Branch's work.
 
-        Creates a promotion reference in the parent of the specified branch, based on the current directory version.
+        Creates a Promotion on the receiving Branch from the work of its child SourceBranchId. BasedOn names the receiving Branch's Promotion that work started from. The source must still be based on it, the promoted root must be the source's latest Commit or Promotion made since its latest Rebase onto it, and it must still be the receiving Branch's latest Promotion when the new one is written. The new Promotion records it as its BasedOn link.
 
-        :param create_reference_parameters: (required)
-        :type create_reference_parameters: CreateReferenceParameters
+        :param promote_parameters: (required)
+        :type promote_parameters: PromoteParameters
         :param _request_timeout: timeout setting for this request. If one
                                  number provided, it will be total request
                                  timeout. It can also be a pair (tuple) of
@@ -7573,7 +7574,7 @@ class BranchesApi:
         """ # noqa: E501
 
         _param = self._promote_branch_serialize(
-            create_reference_parameters=create_reference_parameters,
+            promote_parameters=promote_parameters,
             _request_auth=_request_auth,
             _content_type=_content_type,
             _headers=_headers,
@@ -7601,7 +7602,7 @@ class BranchesApi:
     @validate_call
     def promote_branch_with_http_info(
         self,
-        create_reference_parameters: CreateReferenceParameters,
+        promote_parameters: PromoteParameters,
         _request_timeout: Union[
             None,
             Annotated[StrictFloat, Field(gt=0)],
@@ -7615,12 +7616,12 @@ class BranchesApi:
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
     ) -> ApiResponse[BranchCommandReturnValue]:
-        """Promote the current branch content.
+        """Promote a source Branch's work.
 
-        Creates a promotion reference in the parent of the specified branch, based on the current directory version.
+        Creates a Promotion on the receiving Branch from the work of its child SourceBranchId. BasedOn names the receiving Branch's Promotion that work started from. The source must still be based on it, the promoted root must be the source's latest Commit or Promotion made since its latest Rebase onto it, and it must still be the receiving Branch's latest Promotion when the new one is written. The new Promotion records it as its BasedOn link.
 
-        :param create_reference_parameters: (required)
-        :type create_reference_parameters: CreateReferenceParameters
+        :param promote_parameters: (required)
+        :type promote_parameters: PromoteParameters
         :param _request_timeout: timeout setting for this request. If one
                                  number provided, it will be total request
                                  timeout. It can also be a pair (tuple) of
@@ -7644,7 +7645,7 @@ class BranchesApi:
         """ # noqa: E501
 
         _param = self._promote_branch_serialize(
-            create_reference_parameters=create_reference_parameters,
+            promote_parameters=promote_parameters,
             _request_auth=_request_auth,
             _content_type=_content_type,
             _headers=_headers,
@@ -7672,7 +7673,7 @@ class BranchesApi:
     @validate_call
     def promote_branch_without_preload_content(
         self,
-        create_reference_parameters: CreateReferenceParameters,
+        promote_parameters: PromoteParameters,
         _request_timeout: Union[
             None,
             Annotated[StrictFloat, Field(gt=0)],
@@ -7686,12 +7687,12 @@ class BranchesApi:
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
     ) -> RESTResponseType:
-        """Promote the current branch content.
+        """Promote a source Branch's work.
 
-        Creates a promotion reference in the parent of the specified branch, based on the current directory version.
+        Creates a Promotion on the receiving Branch from the work of its child SourceBranchId. BasedOn names the receiving Branch's Promotion that work started from. The source must still be based on it, the promoted root must be the source's latest Commit or Promotion made since its latest Rebase onto it, and it must still be the receiving Branch's latest Promotion when the new one is written. The new Promotion records it as its BasedOn link.
 
-        :param create_reference_parameters: (required)
-        :type create_reference_parameters: CreateReferenceParameters
+        :param promote_parameters: (required)
+        :type promote_parameters: PromoteParameters
         :param _request_timeout: timeout setting for this request. If one
                                  number provided, it will be total request
                                  timeout. It can also be a pair (tuple) of
@@ -7715,7 +7716,7 @@ class BranchesApi:
         """ # noqa: E501
 
         _param = self._promote_branch_serialize(
-            create_reference_parameters=create_reference_parameters,
+            promote_parameters=promote_parameters,
             _request_auth=_request_auth,
             _content_type=_content_type,
             _headers=_headers,
@@ -7738,7 +7739,7 @@ class BranchesApi:
 
     def _promote_branch_serialize(
         self,
-        create_reference_parameters,
+        promote_parameters,
         _request_auth,
         _content_type,
         _headers,
@@ -7764,8 +7765,8 @@ class BranchesApi:
         # process the header parameters
         # process the form parameters
         # process the body parameter
-        if create_reference_parameters is not None:
-            _body_params = create_reference_parameters
+        if promote_parameters is not None:
+            _body_params = promote_parameters
 
 
         # set the HTTP header `Accept`

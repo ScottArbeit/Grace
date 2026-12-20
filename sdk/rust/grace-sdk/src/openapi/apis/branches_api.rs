@@ -1435,10 +1435,10 @@ pub async fn list_branch_tags(configuration: &configuration::Configuration, get_
     }
 }
 
-/// Creates a promotion reference in the parent of the specified branch, based on the current directory version.
-pub async fn promote_branch(configuration: &configuration::Configuration, create_reference_parameters: models::CreateReferenceParameters) -> Result<models::BranchCommandReturnValue, Error<PromoteBranchError>> {
+/// Creates a Promotion on the receiving Branch from the work of its child SourceBranchId. BasedOn names the receiving Branch's Promotion that work started from. The source must still be based on it, the promoted root must be the source's latest Commit or Promotion made since its latest Rebase onto it, and it must still be the receiving Branch's latest Promotion when the new one is written. The new Promotion records it as its BasedOn link.
+pub async fn promote_branch(configuration: &configuration::Configuration, promote_parameters: models::PromoteParameters) -> Result<models::BranchCommandReturnValue, Error<PromoteBranchError>> {
     // add a prefix to parameters to efficiently prevent name collisions
-    let p_body_create_reference_parameters = create_reference_parameters;
+    let p_body_promote_parameters = promote_parameters;
 
     let uri_str = format!("{}/branch/promote", configuration.base_path);
     let mut req_builder = configuration.client.request(reqwest::Method::POST, &uri_str);
@@ -1449,7 +1449,7 @@ pub async fn promote_branch(configuration: &configuration::Configuration, create
     if let Some(ref token) = configuration.bearer_access_token {
         req_builder = req_builder.bearer_auth(token.to_owned());
     };
-    req_builder = req_builder.json(&p_body_create_reference_parameters);
+    req_builder = req_builder.json(&p_body_promote_parameters);
 
     let req = req_builder.build()?;
     let resp = configuration.client.execute(req).await?;
