@@ -518,10 +518,17 @@ type DirectoryVersionObservableRootScanTests() =
                     Some folded.LatestPromotion
 
             let! rebuilt =
-                Grace.Actors.Branch.projectLatestReferences folded folded referenceTypes queried latestProjectablePromotion (fun referenceId ->
-                    match targets.TryGetValue referenceId with
-                    | true, referenceDto -> Task.FromResult referenceDto
-                    | false, _ -> Task.FromResult ReferenceDto.Default)
+                Grace.Actors.Branch.projectLatestReferences
+                    folded
+                    folded
+                    ReferenceId.Empty
+                    referenceTypes
+                    queried
+                    latestProjectablePromotion
+                    (fun referenceId ->
+                        match targets.TryGetValue referenceId with
+                        | true, referenceDto -> Task.FromResult referenceDto
+                        | false, _ -> Task.FromResult ReferenceDto.Default)
 
             if not (BranchDto.IsValidPublicProjection rebuilt) then
                 raise (InvalidOperationException $"Branch '{rebuilt.BranchId}' cannot be returned with incomplete or mismatched References.")
@@ -837,7 +844,7 @@ type DirectoryVersionObservableRootScanTests() =
                 queried[ReferenceType.Save] <- save
 
                 let! rebuilt =
-                    Grace.Actors.Branch.projectLatestReferences persisted persisted [| ReferenceType.Save |] queried None (fun _ ->
+                    Grace.Actors.Branch.projectLatestReferences persisted persisted ReferenceId.Empty [| ReferenceType.Save |] queried None (fun _ ->
                         Task.FromResult ReferenceDto.Default)
 
                 // The rebuild must change the projection, or the comparison below would prove nothing.

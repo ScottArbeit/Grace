@@ -344,8 +344,59 @@ type BranchActorReferenceRetryTests() =
                 |> Option.defaultValue ReferenceDto.Default
                 |> Task.FromResult
 
-            let! projected = projectLatestReferences branch durableBranch referenceTypes queriedReferences promotion readReference
+            let! projected = projectLatestReferences branch durableBranch ReferenceId.Empty referenceTypes queriedReferences promotion readReference
             return projected, reads
+        }
+
+    /// The parent Branch whose Promotions the Rebase tests' Rebases name as their base.
+    let parentBranchId = Guid.Parse("4a4a4a4a-1189-4000-8000-4a4a4a4a4a4a")
+
+    /// Builds a Reference of the given type at the given number of seconds after `earlier`.
+    let referenceAt (identity: string) referenceType (seconds: int64) =
+        let at = earlier.Plus(Duration.FromSeconds seconds)
+        { persistedCommitAt (Guid.Parse(identity)) at with ReferenceType = referenceType; CreatedAt = at }
+
+    /// Builds a Promotion on the parent Branch, which a Rebase on this Branch can name as its base.
+    let parentPromotionAt identity seconds = { referenceAt identity ReferenceType.Promotion seconds with BranchId = parentBranchId }
+
+    /// Builds a Rebase on this Branch onto the given base, naming it the way the Branch actor's Rebase does.
+    let rebaseAt identity (target: ReferenceDto) seconds =
+        { referenceAt identity ReferenceType.Rebase seconds with
+            Links =
+                [
+                    ReferenceLinkType.BasedOn target.ReferenceId
+                ]
+        }
+
+    let firstBase = parentPromotionAt "b0b0b0b0-1189-4000-8000-b0b0b0b0b0b0" 1L
+    let secondBase = parentPromotionAt "b1b1b1b1-1189-4000-8000-b1b1b1b1b1b1" 3L
+    let firstRebase = rebaseAt "c0c0c0c0-1189-4000-8000-c0c0c0c0c0c0" firstBase 2L
+    let secondRebase = rebaseAt "c1c1c1c1-1189-4000-8000-c1c1c1c1c1c1" secondBase 4L
+
+    /// The Branch as created on `firstBase`, which is all its durable Branch events say about its base.
+    let createdOnFirstBase = { owningBranch with BasedOn = firstBase }
+
+    /// Recomputes a Branch that reads Rebases, with `currentRebase` the Rebase that last set its base in this activation
+    /// (only its ID is passed; the reader supplies what's stored at that ID), `queriedRebase` what the latest-Reference
+    /// query returns, and a recording reader over `durable`.
+    let projectRebase (branch: BranchDto) (currentRebase: ReferenceDto) (promotion: ReferenceDto option) (queriedRebase: ReferenceDto) durable =
+        task {
+            let queriedReferences = Dictionary<ReferenceType, ReferenceDto>()
+            queriedReferences[ReferenceType.Rebase] <- queriedRebase
+            let reads = List<ReferenceId>()
+
+            let readReference referenceId =
+                reads.Add(referenceId)
+
+                durable
+                |> List.tryFind (fun (referenceDto: ReferenceDto) -> referenceDto.ReferenceId = referenceId)
+                |> Option.defaultValue ReferenceDto.Default
+                |> Task.FromResult
+
+            let! projected =
+                projectLatestReferences branch createdOnFirstBase currentRebase.ReferenceId [| ReferenceType.Rebase |] queriedReferences promotion readReference
+
+            return projected, List.ofSeq reads
         }
 
     /// Verifies an exact retry with the original correlation repairs an absent projection without a durable Branch transition.
@@ -1058,6 +1109,138 @@ type BranchActorReferenceRetryTests() =
             Assert.That(reads, Is.EqualTo([ foreignSave.ReferenceId ]))
             Assert.That(projected.LatestSave, Is.EqualTo(olderSave))
             Assert.That(projected.LatestReference, Is.EqualTo(olderSave))
+        }
+
+    /// After a second Rebase, a query that still returns the first Rebase doesn't move BasedOn back to the first base:
+    /// the Branch's own newer Rebase is read and wins (#1189). Transition order decides, not base age, so a newer Rebase
+    /// back onto an older base also stays.
+    [<Test>]
+    member _.RecomputationKeepsNewerRebaseOverLaggingQuery() =
+        task {
+            let rebasedTwice = { createdOnFirstBase with BasedOn = secondBase }
+
+            let durable =
+                [
+                    firstBase
+                    secondBase
+                    firstRebase
+                    secondRebase
+                ]
+
+            let! projected, reads = projectRebase rebasedTwice secondRebase None firstRebase durable
+
+            Assert.That(projected.BasedOn, Is.EqualTo(secondBase))
+            Assert.That(projected.ShouldRecomputeLatestReferences, Is.False)
+
+            Assert.That(
+                reads,
+                Is.EqualTo(
+                    [
+                        secondRebase.ReferenceId
+                        secondBase.ReferenceId
+                    ]
+                )
+            )
+
+            let onSecondBase = rebaseAt "c2c2c2c2-1189-4000-8000-c2c2c2c2c2c2" secondBase 2L
+            let backOntoFirstBase = rebaseAt "c3c3c3c3-1189-4000-8000-c3c3c3c3c3c3" firstBase 4L
+            let movedBack = { createdOnFirstBase with BasedOn = firstBase }
+
+            let! projected, _ = projectRebase movedBack backOntoFirstBase None onSecondBase (durable @ [ onSecondBase; backOntoFirstBase ])
+
+            Assert.That(projected.BasedOn, Is.EqualTo(firstBase))
+        }
+
+    /// When the query returns the Rebase that set the Branch's base, recomputation reads only that Rebase's base, as it
+    /// did before #1189; an activation that hasn't rebased reads the same.
+    [<Test>]
+    member _.RecomputationReadsNoRebaseWhenQueryAgrees() =
+        task {
+            let rebasedTwice = { createdOnFirstBase with BasedOn = secondBase }
+
+            let durable =
+                [
+                    firstBase
+                    secondBase
+                    firstRebase
+                    secondRebase
+                ]
+
+            let! projected, reads = projectRebase rebasedTwice secondRebase None secondRebase durable
+            Assert.That(projected.BasedOn, Is.EqualTo(secondBase))
+            Assert.That(reads, Is.EqualTo([ secondBase.ReferenceId ]))
+
+            let! projected, reads = projectRebase createdOnFirstBase ReferenceDto.Default None secondRebase durable
+            Assert.That(projected.BasedOn, Is.EqualTo(secondBase))
+            Assert.That(reads, Is.EqualTo([ secondBase.ReferenceId ]))
+        }
+
+    /// A queried Rebase newer than the activation's own wins, and so does any queried Rebase when the activation's Rebase
+    /// is deleted, missing, or belongs to another Branch or repository.
+    [<Test>]
+    member _.RecomputationTakesQueriedRebaseWhenTheActivationsRebaseCannotWin() =
+        task {
+            let durable =
+                [
+                    firstBase
+                    secondBase
+                    firstRebase
+                    secondRebase
+                ]
+
+            let! projected, reads = projectRebase createdOnFirstBase firstRebase None secondRebase durable
+            Assert.That(projected.BasedOn, Is.EqualTo(secondBase))
+
+            Assert.That(
+                reads,
+                Is.EqualTo(
+                    [
+                        firstRebase.ReferenceId
+                        secondBase.ReferenceId
+                    ]
+                )
+            )
+
+            let unusable =
+                [
+                    { secondRebase with DeletedAt = Some later }
+                    { secondRebase with BranchId = Guid.NewGuid() }
+                    { secondRebase with RepositoryId = Guid.NewGuid() }
+                    { secondRebase with ReferenceType = ReferenceType.Save }
+                ]
+
+            for currentRebase in unusable do
+                let! projected, _ = projectRebase createdOnFirstBase currentRebase None firstRebase [ firstBase; secondBase; currentRebase ]
+                Assert.That(projected.BasedOn, Is.EqualTo(firstBase), $"%A{currentRebase}")
+
+            let! projected, _ = projectRebase createdOnFirstBase secondRebase None firstRebase [ firstBase; secondBase ]
+            Assert.That(projected.BasedOn, Is.EqualTo(firstBase), "A Rebase that no longer exists yields to the query.")
+        }
+
+    /// The Rebase the activation keeps over a lagging query still competes with the Branch's newest projectable Promotion
+    /// by transition time: a Promotion between the two Rebases loses to the second, and a Promotion after it wins.
+    [<Test>]
+    member _.KeptRebaseCompetesWithPublicPromotionByTransitionTime() =
+        task {
+            let rebasedTwice = { createdOnFirstBase with BasedOn = secondBase }
+            let promotionBetween = referenceAt "d0d0d0d0-1189-4000-8000-d0d0d0d0d0d0" ReferenceType.Promotion 3L
+            let promotionAfter = referenceAt "d1d1d1d1-1189-4000-8000-d1d1d1d1d1d1" ReferenceType.Promotion 5L
+
+            let durable =
+                [
+                    firstBase
+                    secondBase
+                    firstRebase
+                    secondRebase
+                ]
+
+            let! projected, _ = projectRebase rebasedTwice secondRebase (Some promotionBetween) firstRebase durable
+            Assert.That(projected.BasedOn, Is.EqualTo(secondBase))
+            Assert.That(projected.LatestPromotion, Is.EqualTo(promotionBetween))
+
+            let! projected, _ = projectRebase rebasedTwice secondRebase (Some promotionAfter) firstRebase durable
+            Assert.That(projected.BasedOn, Is.EqualTo(promotionAfter))
+            Assert.That(projected.LatestPromotion, Is.EqualTo(promotionAfter))
         }
 
     /// When the query already returns each slot's own Reference, or a type wasn't queried, recomputation reads no durable
@@ -4193,7 +4376,7 @@ type FreshRepositoryDefaultConnectTests() =
             |> Option.defaultValue ReferenceDto.Default
             |> Task.FromResult
 
-        (Grace.Actors.Branch.projectLatestReferences durable durable referenceTypes queried (Some latestPromotion) readReference)
+        (Grace.Actors.Branch.projectLatestReferences durable durable ReferenceId.Empty referenceTypes queried (Some latestPromotion) readReference)
             .GetAwaiter()
             .GetResult()
 

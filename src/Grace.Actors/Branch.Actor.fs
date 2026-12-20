@@ -454,7 +454,7 @@ module Branch =
 
         findProjectablePromotionFromBranchReads searchAuthoritative readAuthoritativeDurablePromotion readPromotionSetOutcome
 
-    /// Reports whether a Commit, Checkpoint, or Save slot names a Reference the latest-Reference query didn't return.
+    /// Reports whether a Commit, Checkpoint, Save, or Rebase slot names a Reference the latest-Reference query didn't return.
     /// Only then must recomputation read that Reference's durable state: the query may not see a Reference created
     /// moments ago yet, or the slot's Reference may have been deleted since.
     let internal shouldReadDurableTypedSlot (currentSlot: ReferenceDto) (queriedReference: ReferenceDto option) =
@@ -464,7 +464,7 @@ module Branch =
                referenceDto.ReferenceId
                <> currentSlot.ReferenceId)
 
-    /// Chooses a Commit, Checkpoint, or Save slot during recomputation. The durable Reference the slot already names wins
+    /// Chooses a Commit, Checkpoint, Save, or Rebase slot during recomputation. The durable Reference the slot already names wins
     /// when it still exists, isn't deleted, belongs to this Branch's repository and Branch with the slot's type, and is
     /// newer than the query's pick, so a query that hasn't caught up never moves the slot back to an older Reference.
     /// On a CreatedAt tie between different References, the query's pick stays.
@@ -492,9 +492,11 @@ module Branch =
 
     /// Chooses the Reference one queried type contributes to recomputation. The query reads through a different Cosmos
     /// client than grain storage, so it can miss a Reference persisted moments ago. For the Commit, Checkpoint, and Save
-    /// slots, when the query disagrees with the slot, the slot's durable Reference is read and kept if it's newer.
+    /// slots, and for `currentRebaseId`, the Rebase that last set this activation's BasedOn, when the query disagrees with
+    /// the slot, the slot's durable Reference is read and kept if it's newer.
     let internal selectLatestOfType
         (branchDto: BranchDto)
+        (currentRebaseId: ReferenceId)
         (referenceType: ReferenceType)
         (queriedReference: ReferenceDto option)
         (readReference: ReferenceId -> Task<ReferenceDto>)
@@ -505,6 +507,7 @@ module Branch =
                 | ReferenceType.Commit -> Some branchDto.LatestCommit
                 | ReferenceType.Checkpoint -> Some branchDto.LatestCheckpoint
                 | ReferenceType.Save -> Some branchDto.LatestSave
+                | ReferenceType.Rebase -> Some { ReferenceDto.Default with ReferenceId = currentRebaseId }
                 | _ -> None
 
             match typedSlot with
@@ -528,10 +531,12 @@ module Branch =
 
     /// Rebuilds a Branch's latest-Reference projection from the latest-Reference query result, the newest projectable
     /// Promotion, and durable Reference reads. `branchDto` is the current projection, `durableBranchDto` the one folded
-    /// from durable Branch events, and `readReference` reads one Reference's durable state.
+    /// from durable Branch events, `currentRebaseId` the Rebase that last set this activation's BasedOn (Empty when none
+    /// did), and `readReference` reads one Reference's durable state.
     let internal projectLatestReferences
         (branchDto: BranchDto)
         (durableBranchDto: BranchDto)
+        (currentRebaseId: ReferenceId)
         (referenceTypes: ReferenceType array)
         (queriedReferences: IReadOnlyDictionary<ReferenceType, ReferenceDto>)
         (latestProjectablePromotion: ReferenceDto option)
@@ -551,7 +556,7 @@ module Branch =
                     | true, referenceDto -> Some referenceDto
                     | false, _ -> None
 
-                let! selected = selectLatestOfType branchDto referenceType queriedReference readReference
+                let! selected = selectLatestOfType branchDto currentRebaseId referenceType queriedReference readReference
 
                 match selected with
                 | Some referenceDto ->
@@ -669,6 +674,11 @@ module Branch =
         /// before it.
         let mutable recomputeRequested = false
 
+        /// The Rebase that last set this activation's BasedOn. Rebased isn't a durable Branch event, so recomputation keeps
+        /// it over an older Rebase the latest-Reference query returns before it catches up (#1189). A new activation
+        /// starts with none and trusts the query.
+        let mutable currentRebaseId = ReferenceId.Empty
+
         /// Finds the newest promotion that can truthfully advance the public Branch projection.
         let getLatestProjectablePromotion (branchDto: BranchDto) correlationId =
             let readCurrentDurablePromotion () =
@@ -719,6 +729,7 @@ module Branch =
                     projectLatestReferences
                         branchDto
                         durableBranchDto
+                        currentRebaseId
                         referenceTypes
                         (queriedReferences :> IReadOnlyDictionary<ReferenceType, ReferenceDto>)
                         latestProjectablePromotion
@@ -1479,8 +1490,8 @@ module Branch =
                                                 ]
                                                 None
                                             with
-                                        | Ok rebaseReferenceDto ->
-                                            //logToConsole $"In BranchActor.Handle.processCommand: rebaseReferenceDto: {rebaseReferenceDto}."
+                                        | Ok _ ->
+                                            currentRebaseId <- referenceId
                                             return Ok(Rebased basedOn)
                                         | Error error ->
                                             log.LogError(
@@ -1818,7 +1829,10 @@ module Branch =
                                     let basedOnActor = Reference.CreateActorProxy basedOn branchDto.RepositoryId metadata.CorrelationId
                                     let! referenceDto = referenceActor.Get metadata.CorrelationId
                                     let! basedOnReferenceDto = basedOnActor.Get metadata.CorrelationId
-                                    let recoveredBranchDto, _ = reconcileRebaseProjection branchDto referenceDto basedOnReferenceDto
+                                    let recoveredBranchDto, changed = reconcileRebaseProjection branchDto referenceDto basedOnReferenceDto
+
+                                    if changed then currentRebaseId <- referenceDto.ReferenceId
+
                                     branchDto <- recoveredBranchDto
                                     return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
                                 | _ -> return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
