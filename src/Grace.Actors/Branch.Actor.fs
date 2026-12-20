@@ -1596,8 +1596,51 @@ module Branch =
                                                             ))
                                                     )
 
-                                            // A forced delete deletes every child before its parent. While a child's delete
-                                            // fails, the parent stays, with its References, so the same request can be retried.
+                                            if reassignChildBranches
+                                               && childBranches.Length > 0
+                                               && failedChildBranchIds.IsEmpty then
+                                                let targetParentBranchId =
+                                                    match newParentBranchId with
+                                                    | Some id -> id
+                                                    | None -> branchDto.ParentBranchId // Use the deleted branch's parent
+
+                                                // Reassign all child branches to the new parent
+                                                do!
+                                                    Parallel.ForEachAsync(
+                                                        childBranches,
+                                                        Constants.ParallelOptions,
+                                                        (fun childBranch ct ->
+                                                            ValueTask(
+                                                                task {
+                                                                    let childBranchActorProxy =
+                                                                        Branch.CreateActorProxy
+                                                                            childBranch.BranchId
+                                                                            branchDto.RepositoryId
+                                                                            metadata.CorrelationId
+
+                                                                    let childMetadata = EventMetadata.New metadata.CorrelationId GraceSystemUser
+
+                                                                    match! childBranchActorProxy.Handle (UpdateParentBranch targetParentBranchId) childMetadata
+                                                                        with
+                                                                    | Ok _ -> childBranchResults.Add($"Reassigned child branch: {childBranch.BranchName}")
+                                                                    | Error error ->
+                                                                        log.LogError(
+                                                                            "{CurrentInstant}: Error updating parent branch for child {ChildBranchId}: {Error}",
+                                                                            getCurrentInstantExtended (),
+                                                                            childBranch.BranchId,
+                                                                            error
+                                                                        )
+
+                                                                        childBranchResults.Add($"Failed to reassign child branch: {childBranch.BranchName}")
+                                                                        failedChildBranchIds.Add childBranch.BranchId
+                                                                }
+                                                                :> Task
+                                                            ))
+                                                    )
+
+                                            // Every child is deleted (forced) or moved (reassigned) before its parent is deleted.
+                                            // While a child fails, the parent stays, with its References and that child, so the
+                                            // request can be retried. Children already deleted or moved stay that way.
                                             if not failedChildBranchIds.IsEmpty then
                                                 return
                                                     Error(
@@ -1610,48 +1653,7 @@ module Branch =
                                                             .enhance ("IsRetryable", "true")
                                                     )
                                             else
-                                                // If reassigning children, determine the new parent and update them
-                                                if reassignChildBranches && childBranches.Length > 0 then
-                                                    let targetParentBranchId =
-                                                        match newParentBranchId with
-                                                        | Some id -> id
-                                                        | None -> branchDto.ParentBranchId // Use the deleted branch's parent
-
-                                                    // Reassign all child branches to the new parent
-                                                    do!
-                                                        Parallel.ForEachAsync(
-                                                            childBranches,
-                                                            Constants.ParallelOptions,
-                                                            (fun childBranch ct ->
-                                                                ValueTask(
-                                                                    task {
-                                                                        let childBranchActorProxy =
-                                                                            Branch.CreateActorProxy
-                                                                                childBranch.BranchId
-                                                                                branchDto.RepositoryId
-                                                                                metadata.CorrelationId
-
-                                                                        let childMetadata = EventMetadata.New metadata.CorrelationId GraceSystemUser
-
-                                                                        match!
-                                                                            childBranchActorProxy.Handle (UpdateParentBranch targetParentBranchId) childMetadata
-                                                                            with
-                                                                        | Ok _ -> childBranchResults.Add($"Reassigned child branch: {childBranch.BranchName}")
-                                                                        | Error error ->
-                                                                            log.LogError(
-                                                                                "{CurrentInstant}: Error updating parent branch for child {ChildBranchId}: {Error}",
-                                                                                getCurrentInstantExtended (),
-                                                                                childBranch.BranchId,
-                                                                                error
-                                                                            )
-
-                                                                            childBranchResults.Add($"Failed to reassign child branch: {childBranch.BranchName}")
-                                                                    }
-                                                                    :> Task
-                                                                ))
-                                                        )
-
-                                                // Now proceed with the deletion regardless of reassignment
+                                                // No child failed, so the deletion proceeds.
                                                 /// Reads branch logical-delete retention days from event metadata when the caller supplied it.
                                                 let tryGetLogicalDeleteDaysFromMetadata () =
                                                     match metadata.Properties.TryGetValue("RepositoryLogicalDeleteDays") with

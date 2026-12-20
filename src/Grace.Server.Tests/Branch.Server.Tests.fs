@@ -1080,6 +1080,67 @@ module BranchServerTestHelpers =
             return! getBranchAsync repositoryId $"{branch.BranchId}"
         }
 
+    /// Gets a Branch, deleted or not, from the running test server.
+    let getBranchIncludingDeletedAsync (repositoryId: string) (branchId: BranchId) =
+        task {
+            let parameters = getBranchParameters repositoryId $"{branchId}"
+            parameters.IncludeDeleted <- true
+            let! response = Client.PostAsync("/branch/get", createJsonContent parameters)
+            do! assertOk response
+            let! returnValue = deserializeContent<GraceReturnValue<Branch.BranchDto>> response
+            return returnValue.ReturnValue
+        }
+
+    /// Reads a Branch's durable event list, as serialized events, through the public route.
+    let getBranchEventsAsync (repositoryId: string) (branchId: BranchId) =
+        task {
+            let! response = Client.PostAsync("/branch/getEvents", createJsonContent (getBranchParameters repositoryId $"{branchId}"))
+            do! assertOk response
+            let! returnValue = deserializeContent<GraceReturnValue<string array>> response
+            return returnValue.ReturnValue
+        }
+
+    /// Posts to a route with the CorrelationId header set, which the server uses as the request's CorrelationId.
+    let private postWithCorrelationIdAsync (route: string) (parameters: obj) (correlationId: string) =
+        task {
+            use request = new HttpRequestMessage(HttpMethod.Post, route)
+            request.Headers.Add(Constants.CorrelationIdHeaderKey, correlationId)
+            request.Content <- createJsonContent parameters
+            return! Client.SendAsync(request)
+        }
+
+    /// Turns on one Branch feature through its route, under the caller's CorrelationId, adding one event to the Branch.
+    let enableBranchFeatureAsync (repositoryId: string) (branch: Branch.BranchDto) (route: string) (correlationId: string) =
+        task {
+            let parameters = Parameters.Branch.EnableFeatureParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organizationId
+            parameters.RepositoryId <- repositoryId
+            parameters.BranchId <- $"{branch.BranchId}"
+            parameters.Enabled <- true
+            parameters.CorrelationId <- correlationId
+            let! response = postWithCorrelationIdAsync route parameters correlationId
+            do! assertOk response
+        }
+
+    /// Deletes a Branch with child reassignment requested and returns the HTTP status and body.
+    let deleteReassigningChildrenAsync (repositoryId: string) (branch: Branch.BranchDto) newParentBranchId newParentBranchName (correlationId: string) =
+        task {
+            let parameters = Parameters.Branch.DeleteBranchParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organizationId
+            parameters.RepositoryId <- repositoryId
+            parameters.BranchId <- $"{branch.BranchId}"
+            parameters.DeleteReason <- "Child reassignment test"
+            parameters.ReassignChildBranches <- true
+            parameters.NewParentBranchId <- newParentBranchId
+            parameters.NewParentBranchName <- newParentBranchName
+            parameters.CorrelationId <- correlationId
+            let! response = postWithCorrelationIdAsync "/branch/delete" parameters correlationId
+            let! body = response.Content.ReadAsStringAsync()
+            return response.StatusCode, body
+        }
+
     /// Builds a deterministic personal access token for integration setup fixture for the server integration branch assertions.
     let private createPersonalAccessTokenAsync () =
         task {
@@ -4156,4 +4217,164 @@ type BranchServer() =
             Assert.That(deleted.BranchId, Is.EqualTo(branch.BranchId))
             Assert.That(deleted.DeletedAt.IsSome, Is.True)
             Assert.That(deleted.DeleteReason, Is.EqualTo("Branch delete route test"))
+        }
+
+    /// Verifies that a delete naming a new parent that does not exist fails validation and moves and deletes nothing (#1434).
+    [<Test>]
+    member _.DeleteWithAnUnknownNewParentFailsAndLeavesTheBranchAndItsChild() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! mainBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! parent = BranchServerTestHelpers.createBranchAsync repositoryId mainBranch $"UnknownNewParentParent{Guid.NewGuid():N}"
+            do! BranchServerTestHelpers.enablePromotionAsync repositoryId parent
+            let! child = BranchServerTestHelpers.createBranchAsync repositoryId parent $"UnknownNewParentChild{Guid.NewGuid():N}"
+            let expectedError = BranchError.getErrorMessage BranchError.ParentBranchDoesNotExist
+
+            for newParentBranchId, newParentBranchName in
+                [
+                    String.Empty, $"MissingParent{Guid.NewGuid():N}"
+                    $"{Guid.NewGuid()}", String.Empty
+                ] do
+                let! status, body =
+                    BranchServerTestHelpers.deleteReassigningChildrenAsync repositoryId parent newParentBranchId newParentBranchName (generateCorrelationId ())
+
+                Assert.That(status, Is.EqualTo(HttpStatusCode.BadRequest), body)
+                Assert.That(body, Does.Contain(expectedError), body)
+
+                let! parentAfter = BranchServerTestHelpers.getBranchIncludingDeletedAsync repositoryId parent.BranchId
+                Assert.That(parentAfter.DeletedAt, Is.EqualTo(None), "The Branch stays live.")
+
+                let! childAfter = BranchServerTestHelpers.getBranchAsync repositoryId $"{child.BranchId}"
+                Assert.That(childAfter.ParentBranchId, Is.EqualTo(parent.BranchId), "The child stays under the Branch.")
+        }
+
+    /// Verifies that a delete moves a child with more than three events to the named new parent and then deletes the
+    /// Branch, leaving the child's References in place (#1434).
+    [<Test>]
+    member _.DeleteMovesAChildWithMoreThanThreeEventsToTheNamedNewParent() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! mainBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! parent = BranchServerTestHelpers.createBranchAsync repositoryId mainBranch $"ReassignParent{Guid.NewGuid():N}"
+            let! newParent = BranchServerTestHelpers.createBranchAsync repositoryId mainBranch $"ReassignNewParent{Guid.NewGuid():N}"
+            do! BranchServerTestHelpers.enablePromotionAsync repositoryId parent
+            let! child = BranchServerTestHelpers.createBranchAsync repositoryId parent $"ReassignChild{Guid.NewGuid():N}"
+
+            for route in
+                [
+                    "/branch/enableAutoRebase"
+                    "/branch/enableCheckpoint"
+                    "/branch/enableExternal"
+                    "/branch/enableTag"
+                ] do
+                do! BranchServerTestHelpers.enableBranchFeatureAsync repositoryId child route (generateCorrelationId ())
+
+            let! childEvents = BranchServerTestHelpers.getBranchEventsAsync repositoryId child.BranchId
+            Assert.That(childEvents.Length, Is.GreaterThan(3), "The child has more than three events.")
+            let! _ = BranchServerTestHelpers.saveBranchAsync repositoryId child
+            let! childReferencesBefore = BranchServerTestHelpers.getBranchReferencesAsync repositoryId $"{child.BranchId}"
+            Assert.That(childReferencesBefore, Is.Not.Empty)
+
+            let! status, body =
+                BranchServerTestHelpers.deleteReassigningChildrenAsync repositoryId parent String.Empty newParent.BranchName (generateCorrelationId ())
+
+            Assert.That(status, Is.EqualTo(HttpStatusCode.OK), body)
+
+            let! parentAfter = BranchServerTestHelpers.getBranchIncludingDeletedAsync repositoryId parent.BranchId
+            Assert.That(parentAfter.DeletedAt.IsSome, Is.True, "The Branch is deleted.")
+
+            let! childAfter = BranchServerTestHelpers.getBranchAsync repositoryId $"{child.BranchId}"
+            Assert.That(childAfter.ParentBranchId, Is.EqualTo(newParent.BranchId), "The child is under the named new parent.")
+
+            let! childReferencesAfter = BranchServerTestHelpers.getBranchReferencesAsync repositoryId $"{child.BranchId}"
+
+            Assert.That(
+                childReferencesAfter
+                |> Array.map (fun reference -> reference.ReferenceId),
+                Is.EquivalentTo(
+                    childReferencesBefore
+                    |> Array.map (fun reference -> reference.ReferenceId)
+                ),
+                "The child keeps its References."
+            )
+        }
+
+    /// Verifies that when a requested child move fails, the delete fails and the Branch stays live with its References
+    /// and child; a retry under a new CorrelationId, with no new parent named, moves the child to the Branch's own parent
+    /// and deletes the Branch once (#1434).
+    [<Test>]
+    member _.DeleteKeepsTheBranchLiveWhenARequestedChildMoveFails() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! mainBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! parent = BranchServerTestHelpers.createBranchAsync repositoryId mainBranch $"FailedMoveParent{Guid.NewGuid():N}"
+            let! newParent = BranchServerTestHelpers.createBranchAsync repositoryId mainBranch $"FailedMoveNewParent{Guid.NewGuid():N}"
+            do! BranchServerTestHelpers.enablePromotionAsync repositoryId parent
+            let! child = BranchServerTestHelpers.createBranchAsync repositoryId parent $"FailedMoveChild{Guid.NewGuid():N}"
+            let reusedCorrelationId = generateCorrelationId ()
+
+            // The child refuses a command whose CorrelationId one of its events already carries once it has more than
+            // three events, so a delete under that CorrelationId cannot move it.
+            for route, correlationId in
+                [
+                    "/branch/enableAutoRebase", generateCorrelationId ()
+                    "/branch/enableCheckpoint", generateCorrelationId ()
+                    "/branch/enableExternal", generateCorrelationId ()
+                    "/branch/enableTag", reusedCorrelationId
+                ] do
+                do! BranchServerTestHelpers.enableBranchFeatureAsync repositoryId child route correlationId
+
+            let! childEvents = BranchServerTestHelpers.getBranchEventsAsync repositoryId child.BranchId
+            Assert.That(childEvents.Length, Is.GreaterThan(3), "The child has more than three events.")
+            let! _ = BranchServerTestHelpers.saveBranchAsync repositoryId parent
+            let! parentReferencesBefore = BranchServerTestHelpers.getBranchReferencesAsync repositoryId $"{parent.BranchId}"
+            Assert.That(parentReferencesBefore, Is.Not.Empty)
+            let! parentEventsBefore = BranchServerTestHelpers.getBranchEventsAsync repositoryId parent.BranchId
+
+            let! status, body =
+                BranchServerTestHelpers.deleteReassigningChildrenAsync repositoryId parent $"{newParent.BranchId}" String.Empty reusedCorrelationId
+
+            Assert.That(status, Is.Not.EqualTo(HttpStatusCode.OK), body)
+            Assert.That(body, Does.Contain($"{child.BranchId}"), "The failure names the child that did not move.")
+
+            let! parentAfterFailure = BranchServerTestHelpers.getBranchIncludingDeletedAsync repositoryId parent.BranchId
+            Assert.That(parentAfterFailure.DeletedAt, Is.EqualTo(None), "The Branch stays live.")
+            let! parentEventsAfterFailure = BranchServerTestHelpers.getBranchEventsAsync repositoryId parent.BranchId
+            Assert.That(parentEventsAfterFailure, Is.EqualTo(parentEventsBefore), "The failed delete records nothing on the Branch.")
+
+            let! parentReferencesAfterFailure = BranchServerTestHelpers.getBranchReferencesAsync repositoryId $"{parent.BranchId}"
+
+            Assert.That(
+                parentReferencesAfterFailure
+                |> Array.map (fun reference -> reference.ReferenceId),
+                Is.EquivalentTo(
+                    parentReferencesBefore
+                    |> Array.map (fun reference -> reference.ReferenceId)
+                ),
+                "The Branch keeps its References."
+            )
+
+            let! childAfterFailure = BranchServerTestHelpers.getBranchAsync repositoryId $"{child.BranchId}"
+            Assert.That(childAfterFailure.ParentBranchId, Is.EqualTo(parent.BranchId), "The child stays under the Branch.")
+
+            let! retryStatus, retryBody =
+                BranchServerTestHelpers.deleteReassigningChildrenAsync repositoryId parent String.Empty String.Empty (generateCorrelationId ())
+
+            Assert.That(retryStatus, Is.EqualTo(HttpStatusCode.OK), retryBody)
+
+            let! parentAfterRetry = BranchServerTestHelpers.getBranchIncludingDeletedAsync repositoryId parent.BranchId
+            Assert.That(parentAfterRetry.DeletedAt.IsSome, Is.True, "The retry deletes the Branch.")
+
+            let! childAfterRetry = BranchServerTestHelpers.getBranchAsync repositoryId $"{child.BranchId}"
+            Assert.That(childAfterRetry.ParentBranchId, Is.EqualTo(mainBranch.BranchId), "With no new parent named, the child moves to the Branch's parent.")
+
+            let! parentEventsAfterRetry = BranchServerTestHelpers.getBranchEventsAsync repositoryId parent.BranchId
+
+            Assert.That(
+                parentEventsAfterRetry
+                |> Array.filter (fun event -> event.Contains(nameof Branch.BranchEventType.LogicalDeleted))
+                |> Array.length,
+                Is.EqualTo(1),
+                "The Branch records one deletion."
+            )
         }

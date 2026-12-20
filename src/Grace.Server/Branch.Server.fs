@@ -2176,9 +2176,30 @@ module Branch =
 
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: DeleteBranchParameters) =
-                    [| // If reassigning child branches, validate that at least one parent is provided OR let it default to the deleted branch's parent
-                    // No validation needed here since None is valid (uses deleted branch's parent)
-                    |]
+                    // With no new parent named, reassigned children go to the deleted Branch's parent. A named new
+                    // parent must exist, so the children are never sent somewhere the caller did not ask for.
+                    if
+                        parameters.ReassignChildBranches
+                        && not
+                            (
+                                String.IsNullOrEmpty(parameters.NewParentBranchId)
+                                && String.IsNullOrEmpty(parameters.NewParentBranchName)
+                            )
+                    then
+                        [|
+                            Guid.isValidAndNotEmptyGuid parameters.NewParentBranchId BranchError.InvalidBranchId
+                            String.isValidGraceName parameters.NewParentBranchName BranchError.InvalidBranchName
+                            Branch.branchExists
+                                graceIds.OwnerId
+                                graceIds.OrganizationId
+                                graceIds.RepositoryId
+                                parameters.NewParentBranchId
+                                parameters.NewParentBranchName
+                                parameters.CorrelationId
+                                BranchError.ParentBranchDoesNotExist
+                        |]
+                    else
+                        [||]
 
                 /// Implements command for the server request pipeline.
                 let command (parameters: DeleteBranchParameters) =
@@ -2190,7 +2211,8 @@ module Branch =
                                        <| String.IsNullOrEmpty(parameters.NewParentBranchId)
                                        || not
                                           <| String.IsNullOrEmpty(parameters.NewParentBranchName) then
-                                        match!
+                                        // The validations resolved this new parent.
+                                        return!
                                             resolveBranchId
                                                 graceIds.OwnerId
                                                 graceIds.OrganizationId
@@ -2198,9 +2220,6 @@ module Branch =
                                                 parameters.NewParentBranchId
                                                 parameters.NewParentBranchName
                                                 parameters.CorrelationId
-                                            with
-                                        | Some branchId -> return Some branchId
-                                        | None -> return None
                                     else
                                         return None
                                 else
