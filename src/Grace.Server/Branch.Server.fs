@@ -217,6 +217,14 @@ module Branch =
         graceError.Properties[ "Path" ] <- context.Request.Path.Value
         context.Items[ branchHashLookupErrorItemKey ] <- graceError
 
+    /// Records a pre-change rejection when a delete's named new parent passed validation but no longer resolves, so the
+    /// delete is never sent with the children's default destination in its place.
+    let private setParentBranchDoesNotExistError (context: HttpContext) correlationId =
+        let graceError = GraceError.Create (BranchError.getErrorMessage BranchError.ParentBranchDoesNotExist) correlationId
+
+        graceError.Properties.Add("Path", context.Request.Path.Value)
+        context.Items[ branchHashLookupErrorItemKey ] <- graceError
+
     /// Gets try get branch hash lookup error data needed by the server flow.
     let private tryGetBranchHashLookupError (context: HttpContext) =
         let mutable item = null
@@ -2211,8 +2219,10 @@ module Branch =
                                        <| String.IsNullOrEmpty(parameters.NewParentBranchId)
                                        || not
                                           <| String.IsNullOrEmpty(parameters.NewParentBranchName) then
-                                        // The validations resolved this new parent.
-                                        return!
+                                        // The validations resolved this new parent, which leaves it in the cache. If it
+                                        // no longer resolves, the delete is rejected before it is sent: a None here
+                                        // would send the children to the deleted Branch's parent instead.
+                                        match!
                                             resolveBranchId
                                                 graceIds.OwnerId
                                                 graceIds.OrganizationId
@@ -2220,6 +2230,11 @@ module Branch =
                                                 parameters.NewParentBranchId
                                                 parameters.NewParentBranchName
                                                 parameters.CorrelationId
+                                            with
+                                        | Some newParentBranchId -> return Some newParentBranchId
+                                        | None ->
+                                            setParentBranchDoesNotExistError context (getCorrelationId context)
+                                            return None
                                     else
                                         return None
                                 else

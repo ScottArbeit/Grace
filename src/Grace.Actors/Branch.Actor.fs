@@ -1596,18 +1596,25 @@ module Branch =
                                                             ))
                                                     )
 
+                                            // getChildBranches finds children by the parent they were created under, and
+                                            // returns each one's current state. A child an earlier attempt of this delete
+                                            // already moved names its new parent now, so it stays where it was moved.
+                                            let childBranchesToReassign =
+                                                childBranches
+                                                |> Array.filter (fun childBranch -> childBranch.ParentBranchId = branchDto.BranchId)
+
                                             if reassignChildBranches
-                                               && childBranches.Length > 0
+                                               && childBranchesToReassign.Length > 0
                                                && failedChildBranchIds.IsEmpty then
                                                 let targetParentBranchId =
                                                     match newParentBranchId with
                                                     | Some id -> id
                                                     | None -> branchDto.ParentBranchId // Use the deleted branch's parent
 
-                                                // Reassign all child branches to the new parent
+                                                // Reassign the child branches still under this branch to the new parent
                                                 do!
                                                     Parallel.ForEachAsync(
-                                                        childBranches,
+                                                        childBranchesToReassign,
                                                         Constants.ParallelOptions,
                                                         (fun childBranch ct ->
                                                             ValueTask(
