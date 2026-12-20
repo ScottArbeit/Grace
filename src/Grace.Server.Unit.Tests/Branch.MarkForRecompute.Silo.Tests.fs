@@ -1094,6 +1094,12 @@ type BranchMarkForRecomputeSiloTests() =
 
                 do! held.WaitAsync(gateLimit)
 
+                // A history reader arriving during a delete must wait for the stored outcome.
+                let history =
+                    fixture
+                        .Branch("during-delete")
+                        .GetEvents "during-delete"
+
                 let! apply =
                     task {
                         try
@@ -1108,6 +1114,8 @@ type BranchMarkForRecomputeSiloTests() =
 
                 let! deleted = delete.WaitAsync(gateLimit)
                 Assert.That(Result.isOk deleted, Is.True, $"{deleted}")
+                let! events = history.WaitAsync(gateLimit)
+                Assert.That(events[events.Count - 1].Metadata.CorrelationId, Is.EqualTo("logical-delete"))
 
                 let! isDeleted =
                     fixture
