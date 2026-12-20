@@ -2596,10 +2596,11 @@ type WorkItemLinksAuthorizationIntegrationTests() =
         }
 
     /// Issue #1378: attachment delete and undelete follow the audience of the private PromotionSet that the add-summary
-    /// request named. It fails if a writer outside the audience changes the attachment, gets a refusal that differs from
-    /// the route's missing response, appends an Artifact event or loses the WorkItem link; if the creator or a repository
-    /// admin is refused; if a public attachment on the same WorkItem is refused too; if the prompt escapes the check; or
-    /// if removing the WorkItem's PromotionSet link makes the attachment public.
+    /// request named. It fails if the request links an attachment before it records that PromotionSet; if a writer outside
+    /// the audience changes the attachment, gets a status or error text that differs from the route's missing response,
+    /// appends an Artifact event or loses the WorkItem link; if the creator's or a repository admin's operation is refused
+    /// or appends no Artifact event; if a public attachment on the same WorkItem is refused too; if the prompt escapes the
+    /// check; or if removing the WorkItem's PromotionSet link makes the attachment public.
     [<Test>]
     member _.AttachmentLifecycleFollowsPrivateSourcePromotionSetAudience() =
         task {
@@ -2630,6 +2631,23 @@ type WorkItemLinksAuthorizationIntegrationTests() =
                     return response.StatusCode, error
                 }
 
+            let eventCounts = ResizeArray<{| AfterStep: string; ArtifactId: Guid; Events: int |}>()
+
+            /// Reads an Artifact's persisted event count and records it, with the last observed step, for the evidence file.
+            let countEventsAsync (artifactId: Guid) =
+                task {
+                    let! count = WorkItemIntegrationHelpers.getArtifactEventCountAsync repositoryId artifactId
+
+                    let afterStep =
+                        if observations.Count = 0 then
+                            "setup"
+                        else
+                            observations[observations.Count - 1].Step
+
+                    eventCounts.Add({| AfterStep = afterStep; ArtifactId = artifactId; Events = count |})
+                    return count
+                }
+
             let! workItemId, createdWorkItem =
                 WorkItemIntegrationHelpers.createWorkItemWithIdResponseAsync creatorClient repositoryId "private source attachment"
 
@@ -2644,6 +2662,34 @@ type WorkItemLinksAuthorizationIntegrationTests() =
                 WorkItemIntegrationHelpers.addSummaryAsync creatorClient repositoryId workItemId "# Summary\nPublic source" None None (generateCorrelationId ())
 
             let publicSummaryId = Guid.Parse publicSource.SummaryArtifactId
+
+            // The persisted WorkItem events record the source PromotionSet before either private attachment joins the
+            // WorkItem, so no point in the add-summary request leaves them linked without a source.
+            let! workItemEvents = WorkItemIntegrationHelpers.getWorkItemEventsAsync repositoryId (Guid.Parse workItemId)
+
+            let indexOfEvent predicate =
+                workItemEvents
+                |> Array.tryFindIndex (fun (workItemEvent: WorkItemEvent) -> predicate workItemEvent.Event)
+
+            let sourceLinkIndex =
+                indexOfEvent (function
+                    | WorkItemEventType.PromotionSetLinked linked -> linked = promotionSetId
+                    | _ -> false)
+
+            Assert.That(sourceLinkIndex.IsSome, Is.True, "The add-summary request must persist its PromotionSet link.")
+
+            for artifactId, name in
+                [
+                    privateSummaryId, "summary"
+                    privatePromptId, "prompt"
+                ] do
+                let artifactLinkIndex =
+                    indexOfEvent (function
+                        | WorkItemEventType.ArtifactLinked linked -> linked = artifactId
+                        | _ -> false)
+
+                Assert.That(artifactLinkIndex.IsSome, Is.True, $"The private {name} must be linked to the WorkItem.")
+                Assert.That(sourceLinkIndex.Value, Is.LessThan(artifactLinkIndex.Value), $"The source must be recorded before the private {name} is linked.")
 
             /// Asserts the WorkItem still links an attachment and reports whether the creator's list shows it as not deleted.
             let isLinkedAndListedAsync (artifactId: Guid) =
@@ -2672,12 +2718,13 @@ type WorkItemLinksAuthorizationIntegrationTests() =
                     privateSummaryId, "summary"
                     privatePromptId, "prompt"
                 ] do
-                let! eventsBefore = WorkItemIntegrationHelpers.getArtifactEventCountAsync repositoryId artifactId
+                let! eventsBefore = countEventsAsync artifactId
+                Assert.That(eventsBefore, Is.GreaterThan(0), $"The private {name} must have a persisted Artifact event baseline.")
                 let! response = WorkItemIntegrationHelpers.deleteWorkItemAttachmentResponseAsync outsiderClient repositoryId workItemId artifactId "outsider"
                 let! status, error = observeAsync $"outsider deletes the private {name}" response
                 Assert.That(status, Is.EqualTo(missingDeleteStatus), $"Outsider delete of the private {name}")
                 Assert.That(error, Is.EqualTo(missingDeleteError), $"Outsider delete of the private {name}")
-                let! eventsAfter = WorkItemIntegrationHelpers.getArtifactEventCountAsync repositoryId artifactId
+                let! eventsAfter = countEventsAsync artifactId
                 Assert.That(eventsAfter, Is.EqualTo(eventsBefore), $"The refused delete of the private {name} must append no Artifact event.")
                 let! listed = isLinkedAndListedAsync artifactId
                 Assert.That(listed, Is.True, $"The private {name} must stay undeleted.")
@@ -2693,38 +2740,50 @@ type WorkItemLinksAuthorizationIntegrationTests() =
             Assert.That(publicUndeleteStatus, Is.EqualTo(HttpStatusCode.OK))
 
             // The creator is in the audience; the outsider cannot recover what the creator deleted.
+            let! eventsBeforeCreatorDelete = countEventsAsync privateSummaryId
+
             let! creatorDelete =
                 WorkItemIntegrationHelpers.deleteWorkItemAttachmentResponseAsync creatorClient repositoryId workItemId privateSummaryId "creator"
 
             let! creatorDeleteStatus, _ = observeAsync "creator deletes the private summary" creatorDelete
             Assert.That(creatorDeleteStatus, Is.EqualTo(HttpStatusCode.OK))
-            let! deletedEvents = WorkItemIntegrationHelpers.getArtifactEventCountAsync repositoryId privateSummaryId
+            let! deletedEvents = countEventsAsync privateSummaryId
+            Assert.That(deletedEvents, Is.GreaterThan(eventsBeforeCreatorDelete), "The creator's delete must append an Artifact event.")
             let! outsiderUndelete = WorkItemIntegrationHelpers.undeleteWorkItemAttachmentResponseAsync outsiderClient repositoryId workItemId privateSummaryId
             let! outsiderUndeleteStatus, outsiderUndeleteError = observeAsync "outsider undeletes the private summary" outsiderUndelete
             Assert.That(outsiderUndeleteStatus, Is.EqualTo(missingUndeleteStatus))
             Assert.That(outsiderUndeleteError, Is.EqualTo(missingUndeleteError))
-            let! eventsAfterOutsiderUndelete = WorkItemIntegrationHelpers.getArtifactEventCountAsync repositoryId privateSummaryId
+            let! eventsAfterOutsiderUndelete = countEventsAsync privateSummaryId
             Assert.That(eventsAfterOutsiderUndelete, Is.EqualTo(deletedEvents), "The refused undelete must append no Artifact event.")
             let! listedWhileDeleted = isLinkedAndListedAsync privateSummaryId
             Assert.That(listedWhileDeleted, Is.False, "The private summary must stay deleted.")
             let! creatorUndelete = WorkItemIntegrationHelpers.undeleteWorkItemAttachmentResponseAsync creatorClient repositoryId workItemId privateSummaryId
             let! creatorUndeleteStatus, _ = observeAsync "creator undeletes the private summary" creatorUndelete
             Assert.That(creatorUndeleteStatus, Is.EqualTo(HttpStatusCode.OK))
+            let! recoveredEvents = countEventsAsync privateSummaryId
+            Assert.That(recoveredEvents, Is.GreaterThan(deletedEvents), "The creator's undelete must append an Artifact event.")
             let! listedAfterRecovery = isLinkedAndListedAsync privateSummaryId
             Assert.That(listedAfterRecovery, Is.True)
 
             // A repository admin is in every PromotionSet audience.
+            let! eventsBeforeAdminDelete = countEventsAsync privatePromptId
             let! adminDelete = WorkItemIntegrationHelpers.deleteWorkItemAttachmentResponseAsync adminClient repositoryId workItemId privatePromptId "admin"
             let! adminDeleteStatus, _ = observeAsync "repository admin deletes the private prompt" adminDelete
             Assert.That(adminDeleteStatus, Is.EqualTo(HttpStatusCode.OK))
+            let! eventsAfterAdminDelete = countEventsAsync privatePromptId
+            Assert.That(eventsAfterAdminDelete, Is.GreaterThan(eventsBeforeAdminDelete), "The admin's delete must append an Artifact event.")
             let! adminUndelete = WorkItemIntegrationHelpers.undeleteWorkItemAttachmentResponseAsync adminClient repositoryId workItemId privatePromptId
             let! adminUndeleteStatus, _ = observeAsync "repository admin undeletes the private prompt" adminUndelete
             Assert.That(adminUndeleteStatus, Is.EqualTo(HttpStatusCode.OK))
+            let! eventsAfterAdminUndelete = countEventsAsync privatePromptId
+            Assert.That(eventsAfterAdminUndelete, Is.GreaterThan(eventsAfterAdminDelete), "The admin's undelete must append an Artifact event.")
 
             // The source is the add-summary request's PromotionSet, so removing the WorkItem's link does not reveal it.
             let! unlink = WorkItemIntegrationHelpers.removePromotionSetLinkAsync creatorClient repositoryId workItemId promotionSetId
             let! unlinkStatus, _ = observeAsync "creator removes the WorkItem's PromotionSet link" unlink
             Assert.That(unlinkStatus, Is.EqualTo(HttpStatusCode.OK))
+
+            let! eventsBeforeUnlinkedDelete = countEventsAsync privateSummaryId
 
             let! unlinkedDelete =
                 WorkItemIntegrationHelpers.deleteWorkItemAttachmentResponseAsync outsiderClient repositoryId workItemId privateSummaryId "outsider"
@@ -2732,6 +2791,8 @@ type WorkItemLinksAuthorizationIntegrationTests() =
             let! unlinkedDeleteStatus, unlinkedDeleteError = observeAsync "outsider deletes the private summary after unlink" unlinkedDelete
             Assert.That(unlinkedDeleteStatus, Is.EqualTo(missingDeleteStatus))
             Assert.That(unlinkedDeleteError, Is.EqualTo(missingDeleteError))
+            let! eventsAfterUnlinkedDelete = countEventsAsync privateSummaryId
+            Assert.That(eventsAfterUnlinkedDelete, Is.EqualTo(eventsBeforeUnlinkedDelete), "The refused delete after unlink must append no Artifact event.")
             let! listedAfterUnlink = isLinkedAndListedAsync privateSummaryId
             Assert.That(listedAfterUnlink, Is.True)
 
@@ -2747,6 +2808,7 @@ type WorkItemLinksAuthorizationIntegrationTests() =
                     PrivatePromptId = privatePromptId
                     PublicSummaryId = publicSummaryId
                     Observations = observations
+                    ArtifactEventCounts = eventCounts
                 |}
 
             do! File.WriteAllTextAsync(evidencePath, JsonSerializer.Serialize(evidence, JsonSerializerOptions(WriteIndented = true)))

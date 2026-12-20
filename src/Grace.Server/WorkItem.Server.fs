@@ -1035,99 +1035,98 @@ module WorkItem =
 
                         let! repositoryDto = repositoryActorProxy.Get correlationId
 
-                        let summaryArtifactMetadata = withCorrelationId requestMetadata (addSummaryCorrelationId correlationId "summary-artifact")
+                        let promotionSetIdOption = tryParseNonEmptyGuid parameters.PromotionSetId
 
-                        let summaryLinkMetadata = withCorrelationId requestMetadata (addSummaryCorrelationId correlationId "summary-link")
+                        // Record the source PromotionSet before any attachment joins the WorkItem. The attachment lifecycle
+                        // routes find an attachment's source from this event, so a request that stops partway can't leave a
+                        // privately sourced attachment on the WorkItem as repository work.
+                        let! promotionSetLinkResult =
+                            match promotionSetIdOption with
+                            | Some promotionSetId ->
+                                let promotionSetLinkMetadata = withCorrelationId requestMetadata (addSummaryCorrelationId correlationId "promotion-set-link")
 
-                        let! summaryArtifactResult =
-                            createArtifactFromContent
-                                repositoryDto
-                                graceIds
-                                workItemId
-                                summaryArtifactMetadata
-                                ArtifactType.AgentSummary
-                                parameters.SummaryMimeType
-                                parameters.SummaryContent
+                                handleWorkItemCommandAllowReplay workItemActorProxy (WorkItemCommand.LinkPromotionSet promotionSetId) promotionSetLinkMetadata
+                            | None -> Task.FromResult(Ok())
 
-                        match summaryArtifactResult with
+                        match promotionSetLinkResult with
                         | Error graceError ->
                             return!
                                 context
                                 |> result400BadRequest (graceError |> withContext)
-                        | Ok summaryArtifactId ->
-                            let! summaryLinkResult =
-                                handleWorkItemCommandAllowReplay workItemActorProxy (WorkItemCommand.LinkArtifact summaryArtifactId) summaryLinkMetadata
+                        | Ok _ ->
+                            let summaryArtifactMetadata = withCorrelationId requestMetadata (addSummaryCorrelationId correlationId "summary-artifact")
 
-                            match summaryLinkResult with
+                            let summaryLinkMetadata = withCorrelationId requestMetadata (addSummaryCorrelationId correlationId "summary-link")
+
+                            let! summaryArtifactResult =
+                                createArtifactFromContent
+                                    repositoryDto
+                                    graceIds
+                                    workItemId
+                                    summaryArtifactMetadata
+                                    ArtifactType.AgentSummary
+                                    parameters.SummaryMimeType
+                                    parameters.SummaryContent
+
+                            match summaryArtifactResult with
                             | Error graceError ->
                                 return!
                                     context
                                     |> result400BadRequest (graceError |> withContext)
-                            | Ok _ ->
-                                let hasPromptContent =
-                                    not
-                                    <| String.IsNullOrWhiteSpace(parameters.PromptContent)
+                            | Ok summaryArtifactId ->
+                                let! summaryLinkResult =
+                                    handleWorkItemCommandAllowReplay workItemActorProxy (WorkItemCommand.LinkArtifact summaryArtifactId) summaryLinkMetadata
 
-                                let! promptArtifactResult =
-                                    if hasPromptContent then
-                                        task {
-                                            let promptArtifactMetadata =
-                                                withCorrelationId requestMetadata (addSummaryCorrelationId correlationId "prompt-artifact")
-
-                                            let promptLinkMetadata = withCorrelationId requestMetadata (addSummaryCorrelationId correlationId "prompt-link")
-
-                                            let! createdPromptArtifactResult =
-                                                createArtifactFromContent
-                                                    repositoryDto
-                                                    graceIds
-                                                    workItemId
-                                                    promptArtifactMetadata
-                                                    ArtifactType.Prompt
-                                                    parameters.PromptMimeType
-                                                    parameters.PromptContent
-
-                                            match createdPromptArtifactResult with
-                                            | Error graceError -> return Error graceError
-                                            | Ok promptArtifactId ->
-                                                let! promptLinkResult =
-                                                    handleWorkItemCommandAllowReplay
-                                                        workItemActorProxy
-                                                        (WorkItemCommand.LinkArtifact promptArtifactId)
-                                                        promptLinkMetadata
-
-                                                match promptLinkResult with
-                                                | Error graceError -> return Error graceError
-                                                | Ok _ -> return Ok(Some promptArtifactId)
-                                        }
-                                    else
-                                        Task.FromResult(Ok None)
-
-                                match promptArtifactResult with
+                                match summaryLinkResult with
                                 | Error graceError ->
                                     return!
                                         context
                                         |> result400BadRequest (graceError |> withContext)
-                                | Ok promptArtifactId ->
-                                    let promotionSetIdOption = tryParseNonEmptyGuid parameters.PromotionSetId
+                                | Ok _ ->
+                                    let hasPromptContent =
+                                        not
+                                        <| String.IsNullOrWhiteSpace(parameters.PromptContent)
 
-                                    let! promotionSetLinkResult =
-                                        match promotionSetIdOption with
-                                        | Some promotionSetId ->
-                                            let promotionSetLinkMetadata =
-                                                withCorrelationId requestMetadata (addSummaryCorrelationId correlationId "promotion-set-link")
+                                    let! promptArtifactResult =
+                                        if hasPromptContent then
+                                            task {
+                                                let promptArtifactMetadata =
+                                                    withCorrelationId requestMetadata (addSummaryCorrelationId correlationId "prompt-artifact")
 
-                                            handleWorkItemCommandAllowReplay
-                                                workItemActorProxy
-                                                (WorkItemCommand.LinkPromotionSet promotionSetId)
-                                                promotionSetLinkMetadata
-                                        | None -> Task.FromResult(Ok())
+                                                let promptLinkMetadata = withCorrelationId requestMetadata (addSummaryCorrelationId correlationId "prompt-link")
 
-                                    match promotionSetLinkResult with
+                                                let! createdPromptArtifactResult =
+                                                    createArtifactFromContent
+                                                        repositoryDto
+                                                        graceIds
+                                                        workItemId
+                                                        promptArtifactMetadata
+                                                        ArtifactType.Prompt
+                                                        parameters.PromptMimeType
+                                                        parameters.PromptContent
+
+                                                match createdPromptArtifactResult with
+                                                | Error graceError -> return Error graceError
+                                                | Ok promptArtifactId ->
+                                                    let! promptLinkResult =
+                                                        handleWorkItemCommandAllowReplay
+                                                            workItemActorProxy
+                                                            (WorkItemCommand.LinkArtifact promptArtifactId)
+                                                            promptLinkMetadata
+
+                                                    match promptLinkResult with
+                                                    | Error graceError -> return Error graceError
+                                                    | Ok _ -> return Ok(Some promptArtifactId)
+                                            }
+                                        else
+                                            Task.FromResult(Ok None)
+
+                                    match promptArtifactResult with
                                     | Error graceError ->
                                         return!
                                             context
                                             |> result400BadRequest (graceError |> withContext)
-                                    | Ok _ ->
+                                    | Ok promptArtifactId ->
                                         let response =
                                             AddSummaryResult(
                                                 WorkItemId = workItemId.ToString(),
