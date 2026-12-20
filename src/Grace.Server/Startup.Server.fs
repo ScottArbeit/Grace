@@ -1423,6 +1423,9 @@ module Application =
                                route "/getEvents" Branch.GetEvents
                                |> addMetadata typeof<Branch.GetBranchParameters>
 
+                               route "/getConnect" (composeHandlers requireRepositoryRead (composeHandlers requireBranchRead Branch.GetConnect))
+                               |> addMetadata typeof<Branch.GetReferenceMaterializationBoundaryParameters>
+
                                route "/getReferenceMaterializationBoundary" (composeHandlers requireBranchRead Branch.GetReferenceMaterializationBoundary)
                                |> addMetadata typeof<Branch.GetReferenceMaterializationBoundaryParameters>
 

@@ -6146,7 +6146,31 @@ module Branch =
     let private statusHandler (parseResult: ParseResult) =
         task {
             try
-                return! statusHandlerImpl parseResult
+                if (Current()).FilteredReferenceId <> Guid.Empty then
+                    let! status = readGraceStatusFile ()
+                    let! changes = scanForDifferences status
+                    let correlation = getCorrelationId parseResult
+
+                    if not (wasLastScanForDifferencesSuccessful ()) then
+                        return renderOutput parseResult (Error(GraceError.Create "Could not scan the working directory." correlation))
+                    else
+                        let summary =
+                            if changes.Count = 0 then
+                                "No differences"
+                            else
+                                changes
+                                |> Seq.map (fun change -> string change.RelativePath)
+                                |> String.concat Environment.NewLine
+
+                        if
+                            parseResult |> hasOutput
+                            && not (parseResult |> json)
+                        then
+                            Console.WriteLine(summary)
+
+                        return renderOutput parseResult (Ok(GraceReturnValue.Create summary correlation))
+                else
+                    return! statusHandlerImpl parseResult
             with
             | :? OperationCanceledException -> return 1
             | ex ->

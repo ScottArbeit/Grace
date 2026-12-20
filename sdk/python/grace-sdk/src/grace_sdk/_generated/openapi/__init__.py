@@ -93,6 +93,9 @@ __all__ = [
     "CommonParameters",
     "ConfirmContentBlockUploadParameters",
     "ConfirmedBlockUpload",
+    "ConnectReadDto",
+    "ConnectReadDtoBoundary",
+    "ConnectReadReturnValue",
     "ContentBlock",
     "ContentBlockDiscoveryCandidate",
     "ContentBlockDiscoveryPolicy",
@@ -436,6 +439,9 @@ from grace_sdk._generated.openapi.models.clear_work_item_description_parameters 
 from grace_sdk._generated.openapi.models.common_parameters import CommonParameters as CommonParameters
 from grace_sdk._generated.openapi.models.confirm_content_block_upload_parameters import ConfirmContentBlockUploadParameters as ConfirmContentBlockUploadParameters
 from grace_sdk._generated.openapi.models.confirmed_block_upload import ConfirmedBlockUpload as ConfirmedBlockUpload
+from grace_sdk._generated.openapi.models.connect_read_dto import ConnectReadDto as ConnectReadDto
+from grace_sdk._generated.openapi.models.connect_read_dto_boundary import ConnectReadDtoBoundary as ConnectReadDtoBoundary
+from grace_sdk._generated.openapi.models.connect_read_return_value import ConnectReadReturnValue as ConnectReadReturnValue
 from grace_sdk._generated.openapi.models.content_block import ContentBlock as ContentBlock
 from grace_sdk._generated.openapi.models.content_block_discovery_candidate import ContentBlockDiscoveryCandidate as ContentBlockDiscoveryCandidate
 from grace_sdk._generated.openapi.models.content_block_discovery_policy import ContentBlockDiscoveryPolicy as ContentBlockDiscoveryPolicy

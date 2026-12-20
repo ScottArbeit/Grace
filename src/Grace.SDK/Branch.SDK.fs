@@ -103,6 +103,10 @@ type Branch() =
     static member public GetReference(parameters: GetReferenceParameters) =
         postServer<GetReferenceParameters, ReferenceDto> (parameters |> ensureCorrelationIdIsSet, $"branch/{nameof (Branch.GetReference)}")
 
+    /// Selects a Reference and the content the caller can retrieve.
+    static member public GetConnect(parameters: GetReferenceMaterializationBoundaryParameters) =
+        postServer<GetReferenceMaterializationBoundaryParameters, ConnectReadDto> (parameters |> ensureCorrelationIdIsSet, "branch/getConnect")
+
     /// Resolves the exact root and opaque branch event cursor used by Connect materialization.
     static member public GetReferenceMaterializationBoundary(parameters: GetReferenceMaterializationBoundaryParameters) =
         postServer<GetReferenceMaterializationBoundaryParameters, ReferenceMaterializationBoundaryDto> (

@@ -212,6 +212,18 @@ module Reference =
                 EventCursor = String.Empty
             }
 
+    /// Connect returns either a complete root or just the visible paths and file descriptions.
+    [<CLIMutable>]
+    type ConnectReadDto =
+        {
+            BranchName: BranchName
+            ReferenceId: ReferenceId
+            Boundary: ReferenceMaterializationBoundaryDto
+            Filtered: bool
+            RelativeDirectories: RelativePath array
+            Files: FileVersion array
+        }
+
     /// Classifies why a Watch replay cursor cannot name a valid interval in the requested branch's References. A cursor
     /// newer than every Reference is valid: it replays nothing.
     type ReferenceReplayCursorFailure =

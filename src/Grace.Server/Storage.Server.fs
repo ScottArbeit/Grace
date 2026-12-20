@@ -13,6 +13,7 @@ open Grace.Actors.Extensions.ActorProxy
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Server.ApplicationContext
+open Grace.Server.Security
 open Grace.Server.Services
 open Grace.Shared.Parameters.Storage
 open Grace.Shared.Utilities
@@ -1459,10 +1460,21 @@ module Storage =
                         match materializationResult with
                         | Error error -> return! context |> result400BadRequest error
                         | Ok () ->
-                            let! downloadUri = getUriWithReadSharedAccessSignature repositoryDto blobName correlationId
-                            context.SetStatusCode StatusCodes.Status200OK
-                            //log.LogTrace("fileVersion: {fileVersion.RelativePath}; downloadUri: {downloadUri}", [| parameters.FileVersion.RelativePath, downloadUri |])
-                            return! context.WriteStringAsync $"{downloadUri}"
+                            let resource = StorageAuthorizationResources.downloadUriResource graceIds.OwnerId graceIds.OrganizationId repositoryId parameters
+
+                            let issue (ctx: HttpContext) =
+                                task {
+                                    let! downloadUri = getUriWithReadSharedAccessSignature repositoryDto blobName correlationId
+                                    ctx.SetStatusCode StatusCodes.Status200OK
+                                    return! ctx.WriteStringAsync $"{downloadUri}"
+                                }
+
+                            return!
+                                AuthorizationMiddleware.requiresPermission
+                                    Grace.Types.Authorization.Operation.PathRead
+                                    (fun _ -> Task.FromResult resource)
+                                    issue
+                                    context
                 with
                 | ex ->
                     context.SetStatusCode StatusCodes.Status500InternalServerError
@@ -1516,6 +1528,7 @@ module Storage =
     /// Handles the content block download uri request with the scoped metadata lookup and the read SAS signer it is
     /// given.
     let internal getContentBlockDownloadUriWith
+        (authorize: Grace.Types.Authorization.Resource -> HttpHandler)
         (scopedLookup: CorrelationId
                            -> StoragePoolId
                            -> RepositoryId
@@ -1543,11 +1556,19 @@ module Storage =
                         match! validateManifestForContentBlockDownload scopedLookup repositoryId parameters correlationId with
                         | Error error -> return! context |> result400BadRequest error
                         | Ok storagePlacement ->
-                            match! signReadUri storagePlacement correlationId with
-                            | Error error -> return! context |> result400BadRequest error
-                            | Ok downloadUri ->
-                                context.SetStatusCode StatusCodes.Status200OK
-                                return! context.WriteStringAsync downloadUri.AbsoluteUri
+                            let resource =
+                                StorageAuthorizationResources.contentBlockDownloadResource graceIds.OwnerId graceIds.OrganizationId repositoryId parameters
+
+                            let issue (context: HttpContext) =
+                                task {
+                                    match! signReadUri storagePlacement correlationId with
+                                    | Error error -> return! context |> result400BadRequest error
+                                    | Ok downloadUri ->
+                                        context.SetStatusCode StatusCodes.Status200OK
+                                        return! context.WriteStringAsync downloadUri.AbsoluteUri
+                                }
+
+                            return! authorize resource issue context
                 with
                 | ex ->
                     context.SetStatusCode StatusCodes.Status500InternalServerError
@@ -1558,8 +1579,10 @@ module Storage =
 
     /// Handles the Grace Server get content block download uri request.
     let GetContentBlockDownloadUri: HttpHandler =
-        getContentBlockDownloadUriWith DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadata (fun placement correlationId ->
-            createAzureContentBlockSasUriForPlacement placement azureBlobReadPermissions correlationId)
+        getContentBlockDownloadUriWith
+            (fun resource -> AuthorizationMiddleware.requiresPermission Grace.Types.Authorization.Operation.PathRead (fun _ -> Task.FromResult resource))
+            DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadata
+            (fun placement correlationId -> createAzureContentBlockSasUriForPlacement placement azureBlobReadPermissions correlationId)
 
     /// Discovers reusable ContentBlocks for key chunks without exposing a per-chunk existence oracle.
     let DiscoverContentBlocks: HttpHandler =

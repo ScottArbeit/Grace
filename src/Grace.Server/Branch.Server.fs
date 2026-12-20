@@ -410,7 +410,7 @@ module Branch =
     /// default. A Reference on another branch is accepted only as the base this branch's newest Rebase names, and then
     /// the Rebase supplies the cursor. The default is the later of the branch's latest Promotion and its newest Rebase;
     /// on equal creation times the Promotion wins.
-    let internal trySelectReferenceMaterializationBoundary
+    let private selectMaterialization
         repositoryId
         branchId
         (parameters: GetReferenceMaterializationBoundaryParameters)
@@ -420,7 +420,8 @@ module Branch =
         =
         let live = isLiveBranchReference repositoryId branchId
         let liveRebase = newestRebase |> Option.filter live
-        let fromReference referenceDto = createReferenceMaterializationBoundary repositoryId branchId referenceDto referenceDto
+        let choose (root: Reference.ReferenceDto) cursor = root.ReferenceId, createReferenceMaterializationBoundary repositoryId branchId root cursor
+        let fromReference referenceDto = choose referenceDto referenceDto
 
         if parameters.DirectoryVersionId
            <> DirectoryVersionId.Empty then
@@ -444,7 +445,7 @@ module Branch =
                     else
                         liveRebase
                         |> Option.filter (fun rebaseReference -> rebaseNamesBasedOn rebaseReference referenceId)
-                        |> Option.map (createReferenceMaterializationBoundary repositoryId branchId referenceDto))
+                        |> Option.map (choose referenceDto))
             | _ -> None
         elif not (String.IsNullOrWhiteSpace parameters.ReferenceType) then
             match discriminatedUnionFromString<ReferenceType> parameters.ReferenceType with
@@ -469,6 +470,11 @@ module Branch =
             | Some promotion, _ -> Some promotion
             | None, rebase -> rebase
             |> Option.map fromReference
+
+    /// Existing callers only need the root and event cursor.
+    let internal trySelectReferenceMaterializationBoundary repositoryId branchId parameters selected latestPromotion newestRebase =
+        selectMaterialization repositoryId branchId parameters selected latestPromotion newestRebase
+        |> Option.map snd
 
     /// Rebuilds a selected Reference boundary from the current durable root DirectoryVersion while retaining its event cursor.
     let internal tryCreateCanonicalReferenceMaterializationBoundary
@@ -2285,8 +2291,135 @@ module Branch =
                 return Array.empty
         }
 
-    /// Returns the selected root together with the opaque cursor of the Reference that supplies it.
-    let GetReferenceMaterializationBoundary: HttpHandler =
+    /// Walk immutable versions without writing recursive cache blobs. Only descend into readable children.
+    let private visibleContent (context: HttpContext) (root: DirectoryVersion) canRead =
+        task {
+            let pending = Queue<DirectoryVersion>()
+            let seen = HashSet<Guid>()
+            let paths = ResizeArray<RelativePath>()
+            let files = ResizeArray<FileVersion>()
+            pending.Enqueue root
+
+            while pending.Count > 0 do
+                context.RequestAborted.ThrowIfCancellationRequested()
+                let node = pending.Dequeue()
+
+                if not (seen.Add node.DirectoryVersionId) then
+                    invalidOp "Repeated DirectoryVersion."
+
+                paths.Add node.RelativePath
+
+                for file in node.Files do
+                    if canRead file.RelativePath then files.Add file
+
+                for childId in node.Directories do
+                    let correlationId = getCorrelationId context
+                    let actor = DirectoryVersion.CreateActorProxy childId root.RepositoryId correlationId
+                    let! child = actor.Get correlationId
+                    let value = child.DirectoryVersion
+
+                    if value.RepositoryId <> root.RepositoryId
+                       || value.DirectoryVersionId <> childId
+                       || child.DeletedAt.IsSome then
+                        invalidOp "Incomplete DirectoryVersion."
+
+                    if canRead value.RelativePath then pending.Enqueue value
+
+            return paths.ToArray(), files.ToArray()
+        }
+
+    /// Evaluate all paths against one set of role assignments and rules, then check again before sending metadata.
+    let private connectRead (context: HttpContext) referenceId (boundary: Reference.ReferenceMaterializationBoundaryDto) root =
+        task {
+            let ids = getGraceIds context
+            let correlationId = getCorrelationId context
+            let branch = Resource.Branch(ids.OwnerId, ids.OrganizationId, ids.RepositoryId, ids.BranchId)
+            let repo = Resource.Repository(ids.OwnerId, ids.OrganizationId, ids.RepositoryId)
+            let claims = PrincipalMapper.getEffectiveClaims context.User
+            let principals = PrincipalMapper.getPrincipals context.User
+
+            /// Read all relevant scopes once per check. Compare the values of the mutable permission lists.
+            let loadPolicy () =
+                task {
+                    let! roles =
+                        Authorization.scopesForResource branch
+                        |> List.map (fun scope -> PermissionEvaluatorDefaults.getAssignmentsForScope (scope, correlationId))
+                        |> Task.WhenAll
+
+                    let operations = Authorization.effectiveOperations (Authorization.RoleCatalog.getAll ()) (List.concat roles) principals
+                    let! rules = PermissionEvaluatorDefaults.getPathPermissionsForRepository (ids.RepositoryId, correlationId)
+
+                    let values =
+                        rules
+                        |> List.map (fun rule -> rule.Path, List.ofSeq rule.Permissions)
+
+                    return (operations repo, operations branch, values), rules
+                }
+
+            try
+                let! policy, rules = loadPolicy ()
+                let repositoryOps, branchOps, _ = policy
+
+                if
+                    not
+                        (
+                            repositoryOps.Contains RepositoryRead
+                            && branchOps.Contains BranchRead
+                        )
+                then
+                    return! EntityNotFound.respond context
+                else
+                    let actor = Branch.CreateActorProxy ids.BranchId ids.RepositoryId correlationId
+                    let! dto = actor.Get correlationId
+
+                    let filtered =
+                        WholeRootRead.hasDenial claims rules
+                        || not (repositoryOps.Contains PathRead)
+
+                    let canRead path =
+                        match Authorization.checkPathPermission rules claims path PathRead with
+                        | Some (Allowed _) -> true
+                        | Some (Denied _) -> false
+                        | None -> repositoryOps.Contains PathRead
+
+                    let! paths, files =
+                        if filtered then
+                            visibleContent context root canRead
+                        else
+                            Task.FromResult([||], [||])
+
+                    let! current, _ = if filtered then loadPolicy () else Task.FromResult(policy, rules)
+
+                    if current <> policy then
+                        return! RequestErrors.FORBIDDEN "Access changed during Connect." earlyReturn context
+                    else
+                        let response: Reference.ConnectReadDto =
+                            {
+                                BranchName = dto.BranchName
+                                ReferenceId = referenceId
+                                Boundary =
+                                    if filtered then
+                                        { Reference.ReferenceMaterializationBoundaryDto.Default with
+                                            RepositoryId = ids.RepositoryId
+                                            BranchId = ids.BranchId
+                                            EventCursor = boundary.EventCursor
+                                        }
+                                    else
+                                        boundary
+                                Filtered = filtered
+                                RelativeDirectories = paths
+                                Files = files
+                            }
+
+                        return!
+                            context
+                            |> result200Ok (GraceReturnValue.Create response correlationId)
+            with
+            | ex -> return! AuthorizationMiddleware.permissionUnavailable context Operation.BranchRead branch ex earlyReturn context
+        }
+
+    /// Both reads use the same Reference ordering and stored-root checks.
+    let private readBoundary forConnect : HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
                 let graceIds = getGraceIds context
@@ -2353,14 +2486,15 @@ module Branch =
                         else
                             Task.FromResult None
 
-                    match trySelectReferenceMaterializationBoundary repositoryId branchId parameters selected latestPromotion newestRebase with
+                    match selectMaterialization repositoryId branchId parameters selected latestPromotion newestRebase with
                     | _ when projectionUnavailable -> return! noOrderedBoundary ()
-                    | Some selectedBoundary ->
+                    | Some (referenceId, selectedBoundary) ->
                         let directoryVersionActor = DirectoryVersion.CreateActorProxy selectedBoundary.DirectoryId repositoryId correlationId
 
                         let! directoryVersionDto = directoryVersionActor.Get correlationId
 
                         match tryCreateCanonicalReferenceMaterializationBoundary selectedBoundary directoryVersionDto.DirectoryVersion with
+                        | Some boundary when forConnect -> return! connectRead context referenceId boundary directoryVersionDto.DirectoryVersion
                         | Some boundary ->
                             let returnValue =
                                 (GraceReturnValue.Create boundary correlationId)
@@ -2387,6 +2521,12 @@ module Branch =
                         context
                         |> result500ServerError (GraceError.CreateWithException ex String.Empty correlationId)
             }
+
+    /// Returns the stored root and cursor for existing clients.
+    let GetReferenceMaterializationBoundary: HttpHandler = readBoundary false
+
+    /// Returns a selected Reference and the content available to this reader.
+    let GetConnect: HttpHandler = readBoundary true
 
     /// Returns the Branch's latest Save, Commit and Checkpoint slots, which the Branch updates in the turn that creates them.
     let private latestEligibleSlots (branchDto: BranchDto) =

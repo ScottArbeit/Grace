@@ -694,6 +694,59 @@
         CorrelationId: cli-20260604T181500Z-0001
         Properties:
           Path: /branch/getReference
+    ConnectReadDto:
+      description: The selected Reference and the content available to this reader.
+      type: object
+      properties:
+        BranchName:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/BranchName'
+        ReferenceId:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceId'
+        Filtered:
+          type: boolean
+          default: false
+          description: True when only the listed files may be retrieved. Absent for whole-root retrieval.
+        Boundary:
+          type: object
+          description: Filtered reads omit the stored root identity or return empty values for it.
+          properties:
+            RepositoryId:
+              $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/RepositoryId'
+            BranchId:
+              $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/BranchId'
+            EventCursor:
+              type: string
+            DirectoryId:
+              type: string
+              format: uuid
+            Sha256Hash:
+              type: string
+            Blake3Hash:
+              type: string
+          required: [RepositoryId, BranchId, EventCursor]
+        RelativeDirectories:
+          type: array
+          items:
+            type: string
+        Files:
+          type: array
+          items:
+            $ref: '#/BranchContentsFileVersion'
+      required: [BranchName, ReferenceId, Boundary, RelativeDirectories, Files]
+    ConnectReadReturnValue:
+      type: object
+      properties:
+        ReturnValue:
+          $ref: '#/ConnectReadDto'
+        EventTime:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+        CorrelationId:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/CorrelationId'
+        Properties:
+          type: object
+          additionalProperties:
+            type: string
+      required: [ReturnValue, EventTime, CorrelationId, Properties]
     ReferenceMaterializationBoundaryApiDto:
       description: Exact materialized root identity coupled to an opaque server-ordered branch event cursor.
       type: object
@@ -1326,6 +1379,12 @@
             reference:
               summary: Reference response envelope
               value: *referenceReturnValueExample
+    ConnectReadResponse:
+      description: OK
+      content:
+        application/json:
+          schema:
+            $ref: '#/ConnectReadReturnValue'
     ReferenceMaterializationBoundaryResponse:
       description: OK
       content:

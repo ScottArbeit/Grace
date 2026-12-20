@@ -325,7 +325,7 @@ type StorageContentBlockSdkContract() =
                     HasRepository = true
                 }
 
-            let handler = Storage.getContentBlockDownloadUriWith scopedLookup signReadUri
+            let handler = Storage.getContentBlockDownloadUriWith (fun _ next ctx -> next ctx) scopedLookup signReadUri
             let! _ = handler (fun ctx -> Task.FromResult(Some ctx)) context
             context.Response.Body.Position <- 0L
             use reader = new StreamReader(context.Response.Body)

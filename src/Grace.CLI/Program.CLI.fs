@@ -1587,6 +1587,25 @@ module GraceCommand =
 
                         Console.Write(finalHelpText)
                         returnValue <- invokeResult
+                    else if
+                        configurationFileExists ()
+                        && (Current()).FilteredReferenceId <> Guid.Empty
+                        && (commandIdentityFromCommandResult parseResult.CommandResult)
+                            .CommandId
+                           <> "branch.status"
+                        && not (parseResult |> isVersionRequest)
+                    then
+                        let error =
+                            GraceError.Create
+                                "This filtered working directory is read-only. Use grace status or connect in a new directory."
+                                (getCorrelationId parseResult)
+
+                        if parseResult |> json then
+                            Common.writeJsonErrorStdout error
+                        else
+                            Console.Error.WriteLine(error.Error)
+
+                        returnValue <- -1
                     else if parseResult |> isGraceDoctor
                             || parseResult |> isVersionRequest then
                         let invokedReturnValue = parseResult.Invoke()

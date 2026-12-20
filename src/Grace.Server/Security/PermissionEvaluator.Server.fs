@@ -236,6 +236,15 @@ type GracePermissionEvaluator
 /// rule in the Repository counts, so the check needs no walk of the root's tree and can only refuse more.
 module WholeRootRead =
 
+    /// A denial anywhere in the Repository rules out a complete ZIP, even when the selected tree lacks that path.
+    let hasDenial (claims: Set<string>) (rules: PathPermission list) =
+        rules
+        |> List.exists (fun rule ->
+            rule.Permissions
+            |> Seq.exists (fun permission ->
+                permission.DirectoryPermission = DirectoryPermission.NoAccess
+                && claims.Contains permission.Claim))
+
     /// Checks the rule. A caller without RepositoryRead gets that check's answer and visibility, so hidden Repositories
     /// stay hidden. Only a caller who can read the Repository costs one more read, of its in-memory path rules. A read
     /// that fails is `CouldNotEvaluate`, never an allow. The denial names no path, since the caller may not see it.
@@ -248,15 +257,7 @@ module WholeRootRead =
                     try
                         let! rules = PermissionEvaluatorDefaults.getPathPermissionsForRepository (repositoryId, generateCorrelationId ())
 
-                        let denied =
-                            rules
-                            |> List.exists (fun rule ->
-                                rule.Permissions
-                                |> Seq.exists (fun permission ->
-                                    permission.DirectoryPermission = DirectoryPermission.NoAccess
-                                    && claims.Contains permission.Claim))
-
-                        if denied then
+                        if hasDenial claims rules then
                             return Decided(Denied "A whole-root ZIP requires access to every path in the Repository."), visibility
                         else
                             return Decided(Allowed "Allowed by role assignments and path permissions for a whole-root ZIP."), visibility

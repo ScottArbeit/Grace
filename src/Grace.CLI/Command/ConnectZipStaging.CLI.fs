@@ -33,7 +33,7 @@ module internal ConnectZipStaging =
         sha256, Blake3Hash(ContentAddress.computeBlake3Hex bytes)
 
     /// Tests whether one logical byte representation matches both declared hashes.
-    let private matchesHashes expectedSha256 expectedBlake3 bytes =
+    let internal matchesHashes expectedSha256 expectedBlake3 bytes =
         let actualSha256, actualBlake3 = hashes bytes
 
         actualSha256 = expectedSha256

@@ -435,4 +435,16 @@ type RepositoryReadRoutes() =
                 use! allowed = post client repo root
                 let! ids = returnedIds allowed
                 Assert.That(ids, Is.EquivalentTo(expectedIds), name)
+
+            // A reader whose own claim denies this child gets the same answer as a missing child.
+            reader.DefaultRequestHeaders.Add("x-grace-claims", readerId)
+            do! PathPermissionTestHelpers.upsertPathPermissionAsync Client ownerId organizationId repo $"/read-{childId:N}/" [ readerId, "NoAccess" ]
+            use! deniedChild = post reader repo child
+            use! missingChild = post reader repo missing
+            let! deniedAnswer = hiddenAnswer deniedChild
+            let! missingAnswer = hiddenAnswer missingChild
+            Assert.That(Text.Json.Nodes.JsonNode.DeepEquals(deniedAnswer, missingAnswer), Is.True)
+            use! stillAllowed = post groupMember repo root
+            let! remainingIds = returnedIds stillAllowed
+            Assert.That(remainingIds, Is.EquivalentTo(expectedIds))
         }
