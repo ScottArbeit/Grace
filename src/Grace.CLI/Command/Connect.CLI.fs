@@ -915,7 +915,7 @@ module Connect =
         |> Result.map (fun status -> boundary, status)
 
     /// Keep downloaded objects in preparation until both file hashes and the final access check succeed.
-    let private filteredReader (repo: RepositoryDto) (read: ConnectReadDto) correlationId =
+    let private filteredReader (repo: RepositoryDto) (read: ConnectReadDto) correlationId downloadFailed =
         let files =
             read.Files
             |> Seq.map (fun f -> f.RelativePath, f)
@@ -947,7 +947,8 @@ module Connect =
                     if file.ContentReference.ReferenceType = FileContentReferenceType.FileManifest then
                         match! ManifestDownload.downloadFile request with
                         | Ok result when result.ReturnValue.UsedManifestDownload -> ()
-                        | _ -> invalidOp "The permitted file could not be downloaded. Check access and retry."
+                        | Error error -> downloadFailed error
+                        | Ok _ -> invalidOp "The permitted file could not be downloaded. Check access and retry."
                     else
                         let parameters =
                             Parameters.Storage.GetDownloadUriParameters(
@@ -959,7 +960,7 @@ module Connect =
                             )
 
                         match! Storage.GetDownloadUri parameters with
-                        | Error _ -> invalidOp "The permitted file could not be downloaded. Check access and retry."
+                        | Error error -> downloadFailed error
                         | Ok uri ->
                             use! stream =
                                 BlobClient(Uri(uri.ReturnValue))
@@ -987,7 +988,7 @@ module Connect =
     let private retrieveFiltered (parseResult: ParseResult) (graceIds: GraceIds) repo (read: ConnectReadDto) configurationOutput ct =
         task {
             let correlationId = graceIds.CorrelationId
-            let fail error = renderConfiguredUpdateFailure parseResult configurationOutput "RetrievalFailed" error
+            let fail error = renderOutput parseResult (Error error)
             let reject reason = fail (GraceError.Create reason correlationId)
             let! previous = readGraceStatusFile ()
 
@@ -997,10 +998,20 @@ module Connect =
                 match createPreparedManifest status with
                 | Error error -> return reject error
                 | Ok manifest ->
-                    use reader = filteredReader repo read correlationId
+                    // PreparedContent reports stream failures as text. Keep the SDK error and its correlation ID.
+                    let mutable downloadError = None
+
+                    let downloadFailed (error: GraceError) =
+                        downloadError <- Some error
+                        invalidOp error.Error
+
+                    use reader = filteredReader repo read correlationId downloadFailed
 
                     match! WorkingDirectoryUpdateContracts.PreparedContent.create manifest reader ct with
-                    | Error error -> return reject error
+                    | Error reason ->
+                        match downloadError with
+                        | Some error -> return fail error
+                        | None -> return reject reason
                     | Ok content ->
                         try
                             match! Branch.GetConnect(connectParameters parseResult graceIds repo) with
@@ -1018,6 +1029,10 @@ module Connect =
                                     with
                                 | Error error -> return reject error
                                 | Ok target ->
+                                    // Persist the read-only boundary only after staging and reauthorization, before any file can be installed.
+                                    updateConfigurationForCommand (Current())
+                                    reloadConfiguration ()
+
                                     let! outcome =
                                         WorkingDirectoryUpdate.Connect.run
                                             target
@@ -1298,8 +1313,10 @@ module Connect =
                                         |> Option.map (fun read -> read.ReferenceId)
                                         |> Option.defaultValue Guid.Empty
 
-                                    updateConfigurationForCommand config
-                                    reloadConfiguration ()
+                                    if filtered.IsNone then
+                                        updateConfigurationForCommand config
+                                        reloadConfiguration ()
+
                                     let output = toConnectDto owner org repo branch false
 
                                     match selected with
@@ -1308,22 +1325,24 @@ module Connect =
                                             GraceReturnValue.Create output graceIds.CorrelationId
                                             |> Ok
                                             |> renderOutput parseResult
+                                    | Some read when read.Filtered ->
+                                        try
+                                            return! retrieveFiltered parseResult graceIds repo read output cancellationToken
+                                        finally
+                                            resetConfiguration ()
                                     | Some read ->
                                         return!
                                             retrieveAfterConfiguration parseResult output graceIds.CorrelationId (fun () ->
-                                                if read.Filtered then
-                                                    retrieveFiltered parseResult graceIds repo read output cancellationToken
-                                                else
-                                                    retrieveDefaultBranchAndWrite
-                                                        parseResult
-                                                        retrieval
-                                                        graceIds
-                                                        owner
-                                                        org
-                                                        repo
-                                                        read.Boundary
-                                                        output
-                                                        cancellationToken)
+                                                retrieveDefaultBranchAndWrite
+                                                    parseResult
+                                                    retrieval
+                                                    graceIds
+                                                    owner
+                                                    org
+                                                    repo
+                                                    read.Boundary
+                                                    output
+                                                    cancellationToken)
         }
 
     /// Rejects invalid Cache selection before Connect creates or changes repository-local configuration.

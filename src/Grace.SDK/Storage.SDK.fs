@@ -165,6 +165,20 @@ module Storage =
                     |> ClientIdentity.errorWithLifecycleDiagnostics response
         }
 
+    /// A permission outage returns a GraceError even though a successful download request returns a plain URI.
+    let private readDownloadUriResponse (response: HttpResponseMessage) correlationId =
+        task {
+            if response.StatusCode = HttpStatusCode.ServiceUnavailable then
+                let! error = ResponseErrors.fromResponse correlationId response.RequestMessage.RequestUri.AbsolutePath response
+
+                error.enhance ("StatusCode", string response.StatusCode)
+                |> ignore
+
+                return ClientIdentity.errorWithLifecycleDiagnostics response error
+            else
+                return! readStringResponseWithLifecycle response correlationId (getErrorMessage StorageError.FailedCommunicatingWithObjectStorage)
+        }
+
     /// Gets a file from object storage and saves it to the local object directory.
     let GetFileFromObjectStorage (getDownloadUriParameters: GetDownloadUriParameters) correlationId =
         task {
@@ -540,9 +554,7 @@ module Storage =
                     let serviceUrl = $"{Current().ServerUri}/storage/getDownloadUri"
                     let jsonContent = createJsonContent parameters
                     let! response = httpClient.PostAsync(serviceUrl, jsonContent)
-
-                    return!
-                        readStringResponseWithLifecycle response parameters.CorrelationId (getErrorMessage StorageError.FailedCommunicatingWithObjectStorage)
+                    return! readDownloadUriResponse response parameters.CorrelationId
                 | ObjectStorageProvider.AWSS3 -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId)
                 | ObjectStorageProvider.GoogleCloudStorage ->
                     return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId)
@@ -588,9 +600,7 @@ module Storage =
                     let serviceUrl = $"{Current().ServerUri}/storage/getContentBlockDownloadUri"
                     let jsonContent = createJsonContent parameters
                     let! response = httpClient.PostAsync(serviceUrl, jsonContent)
-
-                    return!
-                        readStringResponseWithLifecycle response parameters.CorrelationId (getErrorMessage StorageError.FailedCommunicatingWithObjectStorage)
+                    return! readDownloadUriResponse response parameters.CorrelationId
                 | ObjectStorageProvider.AWSS3 -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId)
                 | ObjectStorageProvider.GoogleCloudStorage ->
                     return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId)
