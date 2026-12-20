@@ -138,12 +138,21 @@ module ContributorOwnedWorkGateDiscovery =
             if names.IsEmpty then None else Some(requestType.Name, names))
         |> Map.ofArray
 
-/// With contributor-owned work switched off, which is the default, every route that carries ownership or visibility
-/// either refuses contributor-owned work or can't create it, and nothing stored ends up contributor-owned (Issue #1248).
-[<TestFixture>]
+/// With contributor-owned work switched off, every route that carries ownership or visibility either refuses
+/// contributor-owned work or can't create it, and nothing stored ends up contributor-owned (Issue #1248). It runs once
+/// with the setting left out of Grace.Server's environment, which is the default, and once with it set to false.
+[<TestFixture("unset")>]
+[<TestFixture("false")>]
 [<NonParallelizable>]
 [<FixtureLifeCycle(LifeCycle.SingleInstance)>]
-type ContributorOwnedWorkGateServer() =
+type ContributorOwnedWorkGateServer(startupSetting: string) =
+    /// The setting Grace.Server starts with: None leaves it out of the environment, so the server's default applies.
+    let startupValue =
+        match startupSetting with
+        | "unset" -> None
+        | "false" -> Some false
+        | other -> invalidArg (nameof startupSetting) $"Unknown contributor-owned work startup setting '{other}'."
+
     /// The message both create routes answer while contributor-owned work is off.
     let refusal = "Contributor-owned work isn't enabled on this server."
 
@@ -198,11 +207,18 @@ type ContributorOwnedWorkGateServer() =
             return promotionSetId, response
         }
 
-    /// Restarts Grace.Server with contributor-owned work off and makes a fresh repository for this fixture.
+    /// Restarts Grace.Server with contributor-owned work off or unset and makes a fresh repository for this fixture.
     [<OneTimeSetUp>]
     member _.CloseGateAsync() =
         task {
-            do! AspireTestHost.restartGraceServerWithContributorOwnedWorkAsync (hostState ()) false "Issue #1248 gate closed"
+            // Unset must mean absent: Grace.Server could otherwise inherit a value from the test process.
+            if startupValue.IsNone then
+                let inherited = Environment.GetEnvironmentVariable Constants.EnvironmentVariables.GraceContributorOwnedWorkEnabled
+
+                if not (isNull inherited) then
+                    invalidOp $"{Constants.EnvironmentVariables.GraceContributorOwnedWorkEnabled} is set in the test process, so the unset case can't run."
+
+            do! AspireTestHost.restartGraceServerWithContributorOwnedWorkAsync (hostState ()) startupValue $"Issue #1248 gate closed ({startupSetting})"
             let! createdRepositoryId = createRepositoryAsync "ContributorOwnedGate"
             repositoryId <- createdRepositoryId
             let! response = getBranchByNameResponseAsync Client repositoryId "main"
@@ -213,7 +229,8 @@ type ContributorOwnedWorkGateServer() =
 
     /// Restores the hosted run's default, contributor-owned work on, for the fixtures that follow.
     [<OneTimeTearDown>]
-    member _.ReopenGateAsync() = AspireTestHost.restartGraceServerWithContributorOwnedWorkAsync (hostState ()) true "Issue #1248 gate reopened"
+    member _.ReopenGateAsync() =
+        AspireTestHost.restartGraceServerWithContributorOwnedWorkAsync (hostState ()) (Some true) $"Issue #1248 gate reopened ({startupSetting})"
 
     /// Discovery by name finds exactly the request types and OpenAPI routes this fixture tries.
     [<Test>]
@@ -395,21 +412,18 @@ type ContributorOwnedWorkGateServer() =
                 let! response = Client.PostAsync("/promotion-set/get", createJsonContent get)
                 let! body = response.Content.ReadAsStringAsync()
 
+                // A PromotionSet that was never created reads back as 200 with an empty PromotionSetId.
+                Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), $"PromotionSet {promotionSetId}: {body}")
+
+                let promotionSet =
+                    (deserialize<GraceReturnValue<PromotionSet.PromotionSetDto>> body)
+                        .ReturnValue
+
                 if shouldExist then
-                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
-
-                    let promotionSet =
-                        (deserialize<GraceReturnValue<PromotionSet.PromotionSetDto>> body)
-                            .ReturnValue
-
                     Assert.That(string promotionSet.PromotionSetId, Is.EqualTo(promotionSetId))
                     Assert.That(promotionSet.Ownership, Is.EqualTo(ResourceOwnership.RepositoryOwned))
                     Assert.That(promotionSet.Visibility, Is.EqualTo(ResourceVisibility.Public))
-                elif response.StatusCode = HttpStatusCode.OK then
-                    let promotionSet =
-                        (deserialize<GraceReturnValue<PromotionSet.PromotionSetDto>> body)
-                            .ReturnValue
-
+                else
                     Assert.That(promotionSet.PromotionSetId, Is.EqualTo(PromotionSetId.Empty), $"Refused PromotionSet {promotionSetId}")
         }
 

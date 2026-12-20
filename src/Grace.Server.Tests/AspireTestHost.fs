@@ -165,9 +165,10 @@ module AspireTestHost =
         else
             None
 
-    /// The contributor-owned work setting Grace.Server reads at its next start. Hosted runs turn it on, so Visibility tests
-    /// can create contributor-owned work; a gate-closed test restarts the server with it off (Issue #1248).
-    let mutable private contributorOwnedWorkEnabledAtStart = true
+    /// The contributor-owned work setting Grace.Server reads at its next start, or None to leave it out of the server's
+    /// environment. Hosted runs turn it on, so Visibility tests can create contributor-owned work; a gate-closed test
+    /// restarts the server with it off or unset (Issue #1248).
+    let mutable private contributorOwnedWorkEnabledAtStart = Some true
 
     /// Stops the active test-only description-clear listener before a subsequent test creates a fresh listener for the same run port.
     let private stopDescriptionClearPreAppendTestGate () =
@@ -1544,10 +1545,14 @@ module AspireTestHost =
                 .WithEnvironment(Constants.EnvironmentVariables.AzureServiceBusTopic, serviceBusTopic)
                 .WithEnvironment(Constants.EnvironmentVariables.AzureServiceBusSubscription, serviceBusSubscription)
                 .WithEnvironment(descriptionClearPreAppendTestGatePortEnvironmentVariable, string descriptionClearPreAppendTestGatePort)
-                .WithEnvironment(
-                    Constants.EnvironmentVariables.GraceContributorOwnedWorkEnabled,
-                    Func<string>(fun () -> if contributorOwnedWorkEnabledAtStart then "true" else "false")
-                )
+                .WithEnvironment(fun (context: EnvironmentCallbackContext) ->
+                    let name = Constants.EnvironmentVariables.GraceContributorOwnedWorkEnabled
+
+                    match contributorOwnedWorkEnabledAtStart with
+                    | Some enabled -> context.EnvironmentVariables[ name ] <- (if enabled then "true" else "false")
+                    | None ->
+                        context.EnvironmentVariables.Remove(name)
+                        |> ignore)
                 .WithEnvironment(Grace.Actors.LibraryWake.FaultRepositoryIdVariable, libraryWakeFaultRepositoryId.ToString("D"))
                 .WithEnvironment(Grace.Actors.LostStorageAcknowledgement.RepositoryIdVariable, lostStorageAcknowledgementRepositoryId.ToString("D"))
                 .WithEnvironment(
@@ -2167,8 +2172,9 @@ module AspireTestHost =
             return ()
         }
 
-    /// Restarts Grace.Server with the contributor-owned work setting on or off. The server reads it only at startup.
-    let restartGraceServerWithContributorOwnedWorkAsync (state: TestHostState) (enabled: bool) (restartContext: string) =
+    /// Restarts Grace.Server with the contributor-owned work setting on, off, or left out of its environment (None). The
+    /// server reads it only at startup.
+    let restartGraceServerWithContributorOwnedWorkAsync (state: TestHostState) (enabled: bool option) (restartContext: string) =
         task {
             contributorOwnedWorkEnabledAtStart <- enabled
             do! restartGraceServerAsync state restartContext
