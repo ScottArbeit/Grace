@@ -892,6 +892,29 @@ module WorkItem =
                 return Error(GraceError.Create (WorkItemError.getErrorMessage WorkItemError.WorkItemDoesNotExist) correlationId)
         }
 
+    /// Derives replay state from one serialized event-stream read so state and correlation evidence cannot straddle another append.
+    let internal getDescriptionReplayEvidence (actorProxy: IWorkItemActor) correlationId =
+        task {
+            let! events = actorProxy.GetEvents correlationId
+
+            let state =
+                events
+                |> Seq.fold (fun currentState workItemEvent -> WorkItemState.UpdateState workItemEvent currentState) WorkItemState.Default
+
+            return state, events
+        }
+
+    /// Reads description replay evidence and prevents a request repository from acting on another repository's GUID.
+    let private getRepositoryBoundDescriptionReplayEvidence (actorProxy: IWorkItemActor) repositoryId correlationId =
+        task {
+            let! state, events = getDescriptionReplayEvidence actorProxy correlationId
+
+            if isWorkItemBoundToRepository repositoryId state then
+                return Ok(state, events)
+            else
+                return Error(GraceError.Create (WorkItemError.getErrorMessage WorkItemError.WorkItemDoesNotExist) correlationId)
+        }
+
     /// Reject conflicting summary or prompt bytes before uploading to a recovered Artifact or returning its ID for linking.
     let private createArtifactFromContent
         repositoryDto
@@ -1187,8 +1210,7 @@ module WorkItem =
                                 Some(TextContentStorage.createDescription graceIds.RepositoryId workItemId correlationId parameters.Description)
 
                         let actorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
-                        let! existingState = actorProxy.GetState correlationId
-                        let! existingEvents = actorProxy.GetEvents correlationId
+                        let! existingState, existingEvents = getDescriptionReplayEvidence actorProxy correlationId
 
                         let existingReplay =
                             classifyDescriptionReplay
@@ -1240,8 +1262,7 @@ module WorkItem =
                                                 let workItemNumberCounterActorProxy = WorkItemNumberCounter.CreateActorProxy graceIds.RepositoryId correlationId
 
                                                 let! workItemNumber = workItemNumberCounterActorProxy.AllocateNext correlationId
-                                                let! stateBeforeWrite = actorProxy.GetState correlationId
-                                                let! eventsBeforeWrite = actorProxy.GetEvents correlationId
+                                                let! stateBeforeWrite, eventsBeforeWrite = getDescriptionReplayEvidence actorProxy correlationId
 
                                                 match
                                                     classifyDescriptionReplay
@@ -1304,8 +1325,7 @@ module WorkItem =
                                                     match writeResult with
                                                     | Error error -> return Error error
                                                     | Ok (storedDescription, wasCreated) ->
-                                                        let! stateBeforeAppend = actorProxy.GetState correlationId
-                                                        let! eventsBeforeAppend = actorProxy.GetEvents correlationId
+                                                        let! stateBeforeAppend, eventsBeforeAppend = getDescriptionReplayEvidence actorProxy correlationId
 
                                                         match
                                                             classifyDescriptionReplay
@@ -1491,12 +1511,11 @@ module WorkItem =
                         let expectedDescription = TextContentStorage.createDescription graceIds.RepositoryId workItemId correlationId parameters.Text
 
                         let actorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
-                        let! initialStateResult = getRepositoryBoundWorkItemState actorProxy graceIds.RepositoryId correlationId
+                        let! initialStateResult = getRepositoryBoundDescriptionReplayEvidence actorProxy graceIds.RepositoryId correlationId
 
                         match initialStateResult with
                         | Error error -> return! context |> result400BadRequest error
-                        | Ok initialState ->
-                            let! initialEvents = actorProxy.GetEvents correlationId
+                        | Ok (initialState, initialEvents) ->
 
                             match
                                 classifyDescriptionReplay
@@ -1534,12 +1553,11 @@ module WorkItem =
                                 let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
 
                                 let! repositoryDto = repositoryActorProxy.Get correlationId
-                                let! stateBeforeWriteResult = getRepositoryBoundWorkItemState actorProxy graceIds.RepositoryId correlationId
+                                let! stateBeforeWriteResult = getRepositoryBoundDescriptionReplayEvidence actorProxy graceIds.RepositoryId correlationId
 
                                 match stateBeforeWriteResult with
                                 | Error error -> return! context |> result400BadRequest error
-                                | Ok stateBeforeWrite ->
-                                    let! eventsBeforeWrite = actorProxy.GetEvents correlationId
+                                | Ok (stateBeforeWrite, eventsBeforeWrite) ->
 
                                     match
                                         classifyDescriptionReplay
@@ -1578,12 +1596,13 @@ module WorkItem =
                                         | Ok (description, wasCreated) ->
                                             let! testGate = tryEnterDescriptionClearPreAppendTestGate context
                                             disposeDescriptionClearPreAppendTestGate testGate
-                                            let! stateBeforeAppendResult = getRepositoryBoundWorkItemState actorProxy graceIds.RepositoryId correlationId
+
+                                            let! stateBeforeAppendResult =
+                                                getRepositoryBoundDescriptionReplayEvidence actorProxy graceIds.RepositoryId correlationId
 
                                             match stateBeforeAppendResult with
                                             | Error error -> return! context |> result400BadRequest error
-                                            | Ok stateBeforeAppend ->
-                                                let! eventsBeforeAppend = actorProxy.GetEvents correlationId
+                                            | Ok (stateBeforeAppend, eventsBeforeAppend) ->
 
                                                 match
                                                     classifyDescriptionReplay
@@ -1613,12 +1632,11 @@ module WorkItem =
                                                             |> result200Ok (GraceReturnValue.Create "Work item description set." correlationId)
                                                     | Error error ->
                                                         let! stateAfterAppendResult =
-                                                            getRepositoryBoundWorkItemState actorProxy graceIds.RepositoryId correlationId
+                                                            getRepositoryBoundDescriptionReplayEvidence actorProxy graceIds.RepositoryId correlationId
 
                                                         match stateAfterAppendResult with
                                                         | Error _ -> return! context |> result400BadRequest error
-                                                        | Ok stateAfterAppend ->
-                                                            let! eventsAfterAppend = actorProxy.GetEvents correlationId
+                                                        | Ok (stateAfterAppend, eventsAfterAppend) ->
 
                                                             match
                                                                 classifyDescriptionReplay
@@ -1679,12 +1697,11 @@ module WorkItem =
                         let descriptionId, _ = TextContentStorage.createIds graceIds.RepositoryId workItemId correlationId
                         let expectedDescription = { DescriptionId = descriptionId; TextContent = None }
                         let actorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
-                        let! initialStateResult = getRepositoryBoundWorkItemState actorProxy graceIds.RepositoryId correlationId
+                        let! initialStateResult = getRepositoryBoundDescriptionReplayEvidence actorProxy graceIds.RepositoryId correlationId
 
                         match initialStateResult with
                         | Error error -> return! context |> result400BadRequest error
-                        | Ok initialState ->
-                            let! initialEvents = actorProxy.GetEvents correlationId
+                        | Ok (initialState, initialEvents) ->
 
                             match
                                 classifyDescriptionReplay
@@ -1705,12 +1722,11 @@ module WorkItem =
                                     context
                                     |> result400BadRequest (conflictingDescriptionCorrelationError correlationId)
                             | FreshDescriptionOperation ->
-                                let! stateBeforeAppendResult = getRepositoryBoundWorkItemState actorProxy graceIds.RepositoryId correlationId
+                                let! stateBeforeAppendResult = getRepositoryBoundDescriptionReplayEvidence actorProxy graceIds.RepositoryId correlationId
 
                                 match stateBeforeAppendResult with
                                 | Error error -> return! context |> result400BadRequest error
-                                | Ok stateBeforeAppend ->
-                                    let! eventsBeforeAppend = actorProxy.GetEvents correlationId
+                                | Ok (stateBeforeAppend, eventsBeforeAppend) ->
 
                                     match
                                         classifyDescriptionReplay
@@ -1744,12 +1760,13 @@ module WorkItem =
                                                     |> result200Ok (GraceReturnValue.Create "Work item description cleared." correlationId)
                                             | Error error when isDuplicateCorrelationIdError error ->
                                                 do! observeDescriptionClearDuplicateResultReclassification testGate
-                                                let! stateAfterDuplicateResult = getRepositoryBoundWorkItemState actorProxy graceIds.RepositoryId correlationId
+
+                                                let! stateAfterDuplicateResult =
+                                                    getRepositoryBoundDescriptionReplayEvidence actorProxy graceIds.RepositoryId correlationId
 
                                                 match stateAfterDuplicateResult with
                                                 | Error repositoryError -> return! context |> result400BadRequest repositoryError
-                                                | Ok stateAfterDuplicate ->
-                                                    let! eventsAfterDuplicate = actorProxy.GetEvents correlationId
+                                                | Ok (stateAfterDuplicate, eventsAfterDuplicate) ->
 
                                                     match
                                                         classifyDescriptionReplay

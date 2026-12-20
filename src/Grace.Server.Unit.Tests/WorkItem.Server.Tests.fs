@@ -2,6 +2,7 @@ namespace Grace.Server.Tests
 
 open FsCheck
 open FsCheck.NUnit
+open Grace.Actors.Interfaces
 open Grace.Actors.WorkItem
 open Grace.Server
 open Grace.Shared.Validation.Utilities
@@ -66,6 +67,47 @@ type private ScriptedWorkItemEventState(initialDurableEvents: seq<WorkItemEvent>
             durableEvents.Clear()
             activationEvents.Clear()
             Task.CompletedTask
+
+/// Serves one real WorkItem projection and lets another request's append land after the next serialized actor read.
+type private InterleavingWorkItemActor(state: IPersistentState<List<WorkItemEvent>>, projection: WorkItemProjection) =
+    let mutable appendAfterNextRead: WorkItemEvent option = None
+
+    /// Schedules an append that the actor serializes between this read and the caller's next actor call.
+    member _.AppendAfterNextRead(workItemEvent: WorkItemEvent) = appendAfterNextRead <- Some workItemEvent
+
+    /// Persists one event through the real WorkItem projection transition.
+    member _.Append(workItemEvent: WorkItemEvent) =
+        task {
+            match! projection.PersistAndApply(state, workItemEvent) with
+            | Persisted -> ()
+            | outcome -> failwith $"Expected the interleaved append to persist, but got {outcome}."
+        }
+
+    /// Runs the scheduled append after a read has already produced its result.
+    member private this.CompleteRead(result: 'T) =
+        task {
+            match appendAfterNextRead with
+            | Some workItemEvent ->
+                appendAfterNextRead <- None
+                do! this.Append workItemEvent
+            | None -> ()
+
+            return result
+        }
+
+    interface IWorkItemActor with
+        member _.Exists _ =
+            Task.FromResult(
+                projection.Current.WorkItem.WorkItemId
+                <> WorkItemId.Empty
+            )
+
+        member _.Get _ = Task.FromResult projection.Current.WorkItem
+        member this.GetState _ = this.CompleteRead projection.Current
+
+        member this.GetEvents _ = this.CompleteRead(List<WorkItemEvent>(state.State) :> IReadOnlyList<WorkItemEvent>)
+
+        member _.Handle _ _ = raise (NotSupportedException("The replay evidence test drives appends directly."))
 
 /// Covers work Item Server Unit behavior in no-Aspire server unit tests.
 [<Parallelizable(ParallelScope.All)>]
@@ -776,6 +818,86 @@ type WorkItemServerUnitTests() =
 
             Assert.That(convergedState.Description, Is.EqualTo(Some description))
             Assert.That(convergedState.WorkItem.Title, Is.EqualTo("later title"))
+        }
+
+    /// Verifies an original append serialized between a retry's actor reads cannot make the exact retry look like a conflict.
+    [<Test>]
+    member _.DescriptionReplayEvidenceStaysConsistentWhenTheOriginalAppendsBetweenRetryReads() =
+        task {
+            let repositoryId = Guid.Parse("0f4b6f43-3c51-4d49-9d1a-5a4f0d6f2a51")
+            let workItemId = Guid.Parse("a4f6b0c1-6c43-4f0e-8f3b-7d1e2c9a5b60")
+            let correlationId = "corr-description-interleaved-retry"
+            let description = TextContentStorage.createDescription repositoryId workItemId correlationId "interleaved retry"
+
+            let created =
+                {
+                    Event = Created(workItemId, 1L, Guid.NewGuid(), Guid.NewGuid(), repositoryId, "title", None)
+                    Metadata = { metadata (Instant.FromUtc(2026, 12, 19, 0, 0)) with CorrelationId = "corr-created" }
+                }
+
+            let originalAppend =
+                { Event = DescriptionSet description; Metadata = { metadata (Instant.FromUtc(2026, 12, 19, 0, 1)) with CorrelationId = correlationId } }
+
+            let state = ScriptedWorkItemEventState([ created ], Seq.empty) :> IPersistentState<List<WorkItemEvent>>
+            let projection = WorkItemProjection()
+            projection.Rebuild state.State
+            let actor = InterleavingWorkItemActor(state, projection)
+
+            actor.AppendAfterNextRead originalAppend
+            let! interleavedState, interleavedEvents = WorkItem.getDescriptionReplayEvidence actor correlationId
+
+            let interleavedReplay =
+                WorkItem.classifyDescriptionReplay
+                    WorkItem.DescriptionOperation.SetDescription
+                    workItemId
+                    repositoryId
+                    (Some description)
+                    interleavedState
+                    interleavedEvents
+                    correlationId
+
+            Assert.That(
+                interleavedReplay,
+                Is.Not.EqualTo(WorkItem.ConflictingDescriptionCorrelation),
+                "The retry must classify one actor view, not a state read from before the original append and events from after it."
+            )
+
+            let! settledState, settledEvents = WorkItem.getDescriptionReplayEvidence actor correlationId
+
+            let settledReplay =
+                WorkItem.classifyDescriptionReplay
+                    WorkItem.DescriptionOperation.SetDescription
+                    workItemId
+                    repositoryId
+                    (Some description)
+                    settledState
+                    settledEvents
+                    correlationId
+
+            Assert.That(settledReplay, Is.EqualTo(WorkItem.ExactDescriptionReplay))
+
+            let later = TextContentStorage.createDescription repositoryId workItemId "corr-description-superseding" "superseding"
+
+            do!
+                actor.Append
+                    {
+                        Event = DescriptionSet later
+                        Metadata = { metadata (Instant.FromUtc(2026, 12, 19, 0, 2)) with CorrelationId = "corr-description-superseding" }
+                    }
+
+            let! supersededState, supersededEvents = WorkItem.getDescriptionReplayEvidence actor correlationId
+
+            let supersededReplay =
+                WorkItem.classifyDescriptionReplay
+                    WorkItem.DescriptionOperation.SetDescription
+                    workItemId
+                    repositoryId
+                    (Some description)
+                    supersededState
+                    supersededEvents
+                    correlationId
+
+            Assert.That(supersededReplay, Is.EqualTo(WorkItem.ConflictingDescriptionCorrelation))
         }
 
     /// Verifies a contended WorkItemNumber lock is still taken after more attempts than the old fixed retry count.
