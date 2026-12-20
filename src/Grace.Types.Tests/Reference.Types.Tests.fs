@@ -4,6 +4,7 @@ open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Types.Common
 open Grace.Types.Reference
+open Grace.Types.Visibility
 open NodaTime
 open NUnit.Framework
 open System
@@ -182,10 +183,71 @@ type ReferenceDtoTests() =
         Assert.That(linked.UpdatedAt, Is.EqualTo(Some(timestamp + Duration.FromMinutes(1.0))))
         Assert.That(deleted.UpdatedAt, Is.EqualTo(Some(timestamp + Duration.FromMinutes(2.0))))
 
+    /// Verifies that created event inherits durable visibility metadata.
+    [<Test>]
+    member _.CreatedEventInheritsVisibilityMetadata() =
+        let referenceEvent = createdEvent "alice@example.test"
+        referenceEvent.Metadata.Properties[ "InheritedVisibility" ] <- "Public"
+        referenceEvent.Metadata.Properties[ "InheritedOwnership" ] <- "ContributorOwned"
+        referenceEvent.Metadata.Properties[ "InheritedCreatorUserId" ] <- "creator-user-1"
+
+        let updated = ReferenceDto.UpdateDto referenceEvent ReferenceDto.Default
+
+        Assert.That(updated.Visibility, Is.EqualTo(ResourceVisibility.Public))
+        Assert.That(updated.Ownership, Is.EqualTo(ResourceOwnership.ContributorOwned))
+        Assert.That(updated.CreatorUserId, Is.EqualTo(Some(UserId "creator-user-1")))
+
+    /// Verifies that legacy created references without visibility metadata remain public branch authority.
+    [<Test>]
+    member _.CreatedEventWithoutInheritedVisibilityDefaultsToPublicAuthority() =
+        let updated = ReferenceDto.UpdateDto (createdEvent "alice@example.test") ReferenceDto.Default
+
+        Assert.That(updated.Visibility, Is.EqualTo(ResourceVisibility.Public))
+        Assert.That(updated.Ownership, Is.EqualTo(ResourceOwnership.RepositoryOwned))
+        Assert.That(updated.CreatorUserId, Is.EqualTo(Option.None))
+
+    /// Verifies that explicit private inherited visibility still hides contributor-owned reference authority.
+    [<Test>]
+    member _.CreatedEventWithPrivateInheritedVisibilityStaysPrivateAuthority() =
+        let referenceEvent = createdEvent "alice@example.test"
+        referenceEvent.Metadata.Properties[ "InheritedVisibility" ] <- "Private"
+        referenceEvent.Metadata.Properties[ "InheritedOwnership" ] <- "ContributorOwned"
+        referenceEvent.Metadata.Properties[ "InheritedCreatorUserId" ] <- "creator-user-2"
+
+        let updated = ReferenceDto.UpdateDto referenceEvent ReferenceDto.Default
+
+        Assert.That(updated.Visibility, Is.EqualTo(ResourceVisibility.Private))
+        Assert.That(updated.Ownership, Is.EqualTo(ResourceOwnership.ContributorOwned))
+        Assert.That(updated.CreatorUserId, Is.EqualTo(Some(UserId "creator-user-2")))
+
+    /// Verifies that reveal events persist public visibility and operation id replay evidence.
+    [<Test>]
+    member _.RevealEventPersistsPublicVisibilityAndOperationEvidence() =
+        let created = ReferenceDto.UpdateDto (createdEvent "alice@example.test") ReferenceDto.Default
+
+        let revealTimestamp = timestamp + Duration.FromMinutes(5.0)
+
+        let revealEvent =
+            {
+                Event =
+                    ReferenceEventType.Revealed("reveal-op-1", "reviewer@example.test", "accepted work", ResourceVisibility.Private, ResourceVisibility.Public)
+                Metadata = createMetadata "reviewer@example.test" revealTimestamp
+            }
+
+        let revealed = ReferenceDto.UpdateDto revealEvent created
+
+        Assert.That(revealed.Visibility, Is.EqualTo(ResourceVisibility.Public))
+        Assert.That(revealed.LastRevealOperationId, Is.EqualTo(Some "reveal-op-1"))
+        Assert.That(revealed.RevealedBy, Is.EqualTo(Some "reviewer@example.test"))
+        Assert.That(revealed.RevealedAt, Is.EqualTo(Some revealTimestamp))
+        Assert.That(revealed.RevealReason, Is.EqualTo(Some "accepted work"))
+
 /// #1114 compatibility. Reference and Branch JSON written before References recorded a Library anchor must still load
 /// through Grace's real serializer options, with every field intact and no anchor. Each literal below is exactly what
-/// bf365043 wrote for these values: a stored Reference event stream, a stored ReferenceDto, a stored Branch event stream
-/// whose Saved event embeds a ReferenceDto, and the Service Bus body of a Reference Created event.
+/// was written for these values before anchors: a stored Reference event stream, a stored ReferenceDto, a stored Branch
+/// event stream whose Saved event embeds a ReferenceDto, and the Service Bus body of a Reference Created event. The event
+/// literals are what bf365043 wrote. The ReferenceDto literals are what the Visibility branch wrote before anchors
+/// (#638 adds the visibility fields to ReferenceDto; #1246 accepts that ReferenceDto JSON from before #638 doesn't load).
 [<Parallelizable(ParallelScope.All)>]
 type ReferencePreChangeJsonTests() =
 
@@ -204,7 +266,7 @@ type ReferencePreChangeJsonTests() =
     /// The anchor a Created event carries when its creation path read the Library catalog.
     let anchoredWith (anchor: Grace.Types.Library.LibraryAnchor) = Include anchor
 
-    /// The ReferenceDto fields bf365043 wrote, in order. The public Reference shape must stay exactly this.
+    /// The ReferenceDto fields written before anchors, in order. The public Reference shape must stay exactly this.
     let preChangeReferenceDtoFields =
         [
             "Class"
@@ -219,6 +281,13 @@ type ReferencePreChangeJsonTests() =
             "ReferenceType"
             "ReferenceText"
             "Links"
+            "Visibility"
+            "Ownership"
+            "CreatorUserId"
+            "LastRevealOperationId"
+            "RevealedBy"
+            "RevealedAt"
+            "RevealReason"
             "CreatedBy"
             "CreatedAt"
             "UpdatedAt"
@@ -261,7 +330,7 @@ type ReferencePreChangeJsonTests() =
   }
 ]"""
 
-    /// Exactly what bf365043 wrote for these values.
+    /// Exactly what the Visibility branch wrote for these values before anchors.
     let preChangeReferenceDto =
         """{
   "Class": "ReferenceDto",
@@ -280,6 +349,13 @@ type ReferencePreChangeJsonTests() =
       "basedOn": "99999999-9999-4999-8999-999999999999"
     }
   ],
+  "Visibility": "public",
+  "Ownership": "repositoryOwned",
+  "CreatorUserId": null,
+  "LastRevealOperationId": null,
+  "RevealedBy": null,
+  "RevealedAt": null,
+  "RevealReason": null,
   "CreatedBy": "alice@example.test",
   "CreatedAt": "2026-06-09T10:00:00Z",
   "UpdatedAt": "2026-06-09T10:00:00Z",
@@ -287,7 +363,7 @@ type ReferencePreChangeJsonTests() =
   "DeleteReason": ""
 }"""
 
-    /// Exactly what bf365043 wrote for these values.
+    /// Exactly what the Visibility branch wrote for these values before anchors.
     let preChangeBranchEvents =
         """[
   {
@@ -310,6 +386,13 @@ type ReferencePreChangeJsonTests() =
               "basedOn": "99999999-9999-4999-8999-999999999999"
             }
           ],
+          "Visibility": "public",
+          "Ownership": "repositoryOwned",
+          "CreatorUserId": null,
+          "LastRevealOperationId": null,
+          "RevealedBy": null,
+          "RevealedAt": null,
+          "RevealReason": null,
           "CreatedBy": "alice@example.test",
           "CreatedAt": "2026-06-09T10:00:00Z",
           "UpdatedAt": "2026-06-09T10:00:00Z",
@@ -389,6 +472,13 @@ type ReferencePreChangeJsonTests() =
         Assert.That(referenceDto.ReferenceType, Is.EqualTo(ReferenceType.Save))
         Assert.That(referenceDto.ReferenceText, Is.EqualTo(ReferenceText "pre-change save"))
         Assert.That(referenceDto.Links |> Seq.toList, Is.EqualTo([ ReferenceLinkType.BasedOn basedOn ]))
+        Assert.That(referenceDto.Visibility, Is.EqualTo(ResourceVisibility.Public))
+        Assert.That(referenceDto.Ownership, Is.EqualTo(ResourceOwnership.RepositoryOwned))
+        Assert.That(referenceDto.CreatorUserId, Is.EqualTo(Option<UserId>.None))
+        Assert.That(referenceDto.LastRevealOperationId, Is.EqualTo(Option<string>.None))
+        Assert.That(referenceDto.RevealedBy, Is.EqualTo(Option<string>.None))
+        Assert.That(referenceDto.RevealedAt, Is.EqualTo(Option<Instant>.None))
+        Assert.That(referenceDto.RevealReason, Is.EqualTo(Option<string>.None))
         Assert.That(referenceDto.CreatedBy, Is.EqualTo(Some "alice@example.test"))
         Assert.That(referenceDto.CreatedAt, Is.EqualTo(timestamp))
         Assert.That(referenceDto.UpdatedAt, Is.EqualTo(Some timestamp))
@@ -521,8 +611,8 @@ type ReferencePreChangeJsonTests() =
         | other -> Assert.Fail($"Expected a Reference event, got {other}.")
 
     /// (iii) The public Reference shape is unchanged: a ReferenceDto, the `/branch/getReference` return value, and the
-    /// ReferenceDto a Branch event embeds all have exactly the fields bf365043 wrote, even for a Reference whose Created
-    /// event carries an anchor.
+    /// ReferenceDto a Branch event embeds all have exactly the fields written before anchors, even for a Reference whose
+    /// Created event carries an anchor.
     [<Test>]
     member _.ReferenceJsonKeepsItsPreChangeShape() =
         let anchor: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 7L; CatalogVersion = Guid.Parse("77777777-7777-4777-8777-777777777777") }

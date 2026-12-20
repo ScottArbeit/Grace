@@ -53,7 +53,7 @@ module Orleans =
 
                         let partitionKey =
                             match grainType with
-                            | StateName.AccessControl -> grainId.Key.ToString()
+                            | StateName.AccessControl -> Grace.Actors.AccessControl.getPartitionScope (grainId.Key.ToString())
                             | StateName.Branch -> repositoryId ()
                             | StateName.Diff -> repositoryId ()
                             | StateName.DirectoryAppearance -> repositoryId ()

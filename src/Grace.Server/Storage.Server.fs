@@ -24,6 +24,7 @@ open Grace.Types.ContentBlockMetadata
 open Grace.Types.UploadSession
 open Grace.Types.Repository
 open Grace.Types.Common
+open Grace.Types.Reference
 open Grace.Types.Library
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
@@ -34,6 +35,7 @@ open System.Collections.Generic
 open System.Linq
 open System.Threading.Tasks
 open System.IO
+open System.Text.Json
 open System.Net
 open System.Text
 open Azure.Storage
@@ -1374,6 +1376,22 @@ module Storage =
                     else
                         Ok()
 
+    /// Validate the supplied proof before reading any state.
+    let private validateContentBlockDownloadRequestShape (parameters: GetContentBlockDownloadUriParameters) correlationId =
+        if String.IsNullOrWhiteSpace parameters.AuthorizedScope then
+            Error(GraceError.Create "AuthorizedScope is required for ContentBlock manifest download authorization." correlationId)
+        elif parameters.ReferenceId = ReferenceId.Empty then
+            Error(GraceError.Create "ReferenceId is required for ContentBlock manifest download authorization." correlationId)
+        elif
+            String.IsNullOrWhiteSpace(string parameters.Sha256Hash)
+            && String.IsNullOrWhiteSpace(string parameters.Blake3Hash)
+        then
+            Error(GraceError.Create "Sha256Hash or Blake3Hash is required for ContentBlock manifest download authorization." correlationId)
+        elif String.IsNullOrWhiteSpace parameters.StoragePoolId then
+            Error(GraceError.Create "StoragePoolId is required for ContentBlock manifest download authorization." correlationId)
+        else
+            validateManifestAddress correlationId parameters.ManifestAddress
+
     /// Validates validate manifest for content block download inputs before server processing continues. `scopedLookup`
     /// returns the block's finalized metadata for the storage pool, repository, scope, manifest, and block it is given.
     let private validateManifestForContentBlockDownload
@@ -1389,35 +1407,163 @@ module Storage =
         correlationId
         =
         task {
-            if String.IsNullOrWhiteSpace parameters.AuthorizedScope then
-                return Error(GraceError.Create "AuthorizedScope is required for ContentBlock manifest download authorization." correlationId)
-            else
-                match validateManifestAddress correlationId parameters.ManifestAddress with
-                | Error error -> return Error error
-                | Ok () ->
-                    if String.IsNullOrWhiteSpace parameters.StoragePoolId then
-                        return Error(GraceError.Create "StoragePoolId is required for ContentBlock manifest download authorization." correlationId)
-                    else
-                        match!
-                            scopedLookup
-                                correlationId
-                                parameters.StoragePoolId
-                                repositoryId
-                                parameters.AuthorizedScope
-                                parameters.ManifestAddress
-                                parameters.ContentBlockAddress
-                            with
-                        | Some metadata -> return Ok metadata.StoragePlacement
-                        | None ->
-                            return
-                                Error(
-                                    GraceError.Create
-                                        $"ContentBlockAddress {parameters.ContentBlockAddress} is not referenced by finalized metadata reachable from this repository, storage pool, and authorized scope."
-                                        correlationId
-                                )
+            match!
+                scopedLookup
+                    correlationId
+                    parameters.StoragePoolId
+                    repositoryId
+                    parameters.AuthorizedScope
+                    parameters.ManifestAddress
+                    parameters.ContentBlockAddress
+                with
+            | Some metadata -> return Ok metadata.StoragePlacement
+            | None ->
+                return
+                    Error(
+                        GraceError.Create
+                            $"ContentBlockAddress {parameters.ContentBlockAddress} is not referenced by finalized metadata reachable from this repository, storage pool, and authorized scope."
+                            correlationId
+                    )
         }
 
-    /// Gets a download URI for the specified file version that can be used by a Grace client.
+    /// Identifies a rejected whole-file download request before reachability lookup.
+    type private WholeFileDownloadValidation =
+        | Valid
+        | Invalid of GraceError
+
+    /// Validates the public whole-file download proof tuple before any storage materialization or SAS issuance.
+    let private validateWholeFileDownloadRequest (parameters: GetDownloadUriParameters) correlationId =
+        let requestedSha256Hash = string parameters.Sha256Hash
+        let requestedBlake3Hash = string parameters.Blake3Hash
+
+        if parameters.ReferenceId = ReferenceId.Empty then
+            Invalid(GraceError.Create "ReferenceId is required for whole-file download authorization." correlationId)
+        elif String.IsNullOrWhiteSpace(string parameters.RelativePath) then
+            Invalid(GraceError.Create "RelativePath is required for whole-file download authorization." correlationId)
+        elif String.IsNullOrWhiteSpace requestedSha256Hash
+             && String.IsNullOrWhiteSpace requestedBlake3Hash then
+            Invalid(GraceError.Create "Sha256Hash or Blake3Hash is required for whole-file download authorization." correlationId)
+        elif
+            not (String.IsNullOrWhiteSpace requestedSha256Hash)
+            && not (Constants.Sha256FullHashRegex.IsMatch requestedSha256Hash)
+        then
+            Invalid(GraceError.Create "Sha256Hash must be a full 64-character hexadecimal value." correlationId)
+        elif
+            not (String.IsNullOrWhiteSpace requestedBlake3Hash)
+            && not (Constants.Blake3FullHashRegex.IsMatch requestedBlake3Hash)
+        then
+            Invalid(GraceError.Create "Blake3Hash must be a full 64-character lowercase hexadecimal value." correlationId)
+        else
+            Valid
+
+    /// Checks whether the reachable FileVersion matches the caller's path and hash proof.
+    let private fileVersionMatchesDownloadProof (parameters: GetDownloadUriParameters) (fileVersion: FileVersion) =
+        let requestedPath = normalizeFilePath $"{parameters.RelativePath}"
+        let requestedSha256Hash = string parameters.Sha256Hash
+        let requestedBlake3Hash = string parameters.Blake3Hash
+
+        let pathMatches = String.Equals(normalizeFilePath $"{fileVersion.RelativePath}", requestedPath, StringComparison.Ordinal)
+
+        let shaMatches =
+            String.IsNullOrWhiteSpace requestedSha256Hash
+            || String.Equals(string fileVersion.Sha256Hash, requestedSha256Hash, StringComparison.OrdinalIgnoreCase)
+
+        let blake3Matches =
+            String.IsNullOrWhiteSpace requestedBlake3Hash
+            || String.Equals(string fileVersion.Blake3Hash, requestedBlake3Hash, StringComparison.Ordinal)
+
+        not (String.IsNullOrWhiteSpace requestedPath)
+        && pathMatches
+        && shaMatches
+        && blake3Matches
+
+    /// Checks whether a manifest-backed FileVersion carries the requested manifest and block membership.
+    let private fileVersionIncludesRequestedContentBlock (parameters: GetContentBlockDownloadUriParameters) (fileVersion: FileVersion) =
+        if
+            isNull (box fileVersion.ContentReference)
+            || fileVersion.ContentReference.ReferenceType
+               <> FileContentReferenceType.FileManifest
+        then
+            false
+        else
+            match fileVersion.ContentReference.Manifest with
+            | None -> false
+            | Some manifest ->
+                manifest.StoragePoolId = parameters.StoragePoolId
+                && manifest.ManifestAddress = parameters.ManifestAddress
+                && not (isNull manifest.Blocks)
+                && manifest.Blocks
+                   |> Seq.exists (fun block ->
+                       not (isNull (box block))
+                       && block.Address = parameters.ContentBlockAddress)
+
+    /// Resolves the FileVersion proof tuple used by ContentBlock read-through routes.
+    let private contentBlockDownloadProof (parameters: GetContentBlockDownloadUriParameters) =
+        let proof = GetDownloadUriParameters()
+        proof.OwnerId <- parameters.OwnerId
+        proof.OwnerName <- parameters.OwnerName
+        proof.OrganizationId <- parameters.OrganizationId
+        proof.OrganizationName <- parameters.OrganizationName
+        proof.RepositoryId <- parameters.RepositoryId
+        proof.RepositoryName <- parameters.RepositoryName
+        proof.ReferenceId <- parameters.ReferenceId
+        proof.RelativePath <- parameters.AuthorizedScope
+        proof.Sha256Hash <- parameters.Sha256Hash
+        proof.Blake3Hash <- parameters.Blake3Hash
+        proof.CorrelationId <- parameters.CorrelationId
+        proof
+
+    /// Resolves a FileVersion only when the requested reference is observable and its root tree reaches the file proof.
+    let private tryResolveReachableFileVersionForDownload (context: HttpContext) repositoryId (parameters: GetDownloadUriParameters) correlationId =
+        task {
+            let referenceActorProxy = Reference.CreateActorProxy parameters.ReferenceId repositoryId correlationId
+            let! referenceDto = referenceActorProxy.Get correlationId
+
+            if referenceDto.ReferenceId = ReferenceId.Empty
+               || referenceDto.DeletedAt.IsSome
+               || referenceDto.RepositoryId <> repositoryId then
+                return None
+            else
+                let branchActorProxy = Grace.Actors.Extensions.ActorProxy.Branch.CreateActorProxy referenceDto.BranchId referenceDto.RepositoryId correlationId
+
+                let! branchDto = branchActorProxy.Get correlationId
+                let! visibleReferences = Grace.Server.Branch.filterVisibleReferenceWindowForBranch context branchDto -1 [| referenceDto |]
+
+                if visibleReferences.Length = 0 then
+                    return None
+                else
+                    let directoryActorProxy = DirectoryVersion.CreateActorProxy referenceDto.DirectoryId repositoryId correlationId
+                    let! recursiveDirectoryVersions = directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
+
+                    return
+                        recursiveDirectoryVersions
+                        |> Seq.collect (fun directoryVersionDto -> directoryVersionDto.DirectoryVersion.Files)
+                        |> Seq.tryFind (fileVersionMatchesDownloadProof parameters)
+        }
+
+    /// Revalidates the visible reference root before ContentBlock read-through can mint a SAS URI.
+    let private validateReachableContentBlockDownloadPlan context repositoryId (parameters: GetContentBlockDownloadUriParameters) correlationId =
+        task {
+            let proof = contentBlockDownloadProof parameters
+
+            match validateWholeFileDownloadRequest proof correlationId with
+            | Invalid error -> return Error error
+            | Valid ->
+                let! reachableFileVersion = tryResolveReachableFileVersionForDownload context repositoryId proof correlationId
+
+                match reachableFileVersion with
+                | None -> return Error(GraceError.Create "ContentBlock manifest download target was not found in an observable reference." correlationId)
+                | Some fileVersion when fileVersionIncludesRequestedContentBlock parameters fileVersion -> return Ok()
+                | Some _ ->
+                    return
+                        Error(
+                            GraceError.Create
+                                "ContentBlock manifest download target is not a member of the observable reference-root manifest plan."
+                                correlationId
+                        )
+        }
+
+    /// Gets a download URI for a reachable file proof that can be used by a Grace client.
     let GetDownloadUri: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
             task {
@@ -1425,60 +1571,74 @@ module Storage =
                 let graceIds = getGraceIds context
 
                 try
-                    let! parameters = context.BindJsonAsync<GetDownloadUriParameters>()
-                    let _, repositoryId = resolveStorageIds graceIds parameters
-                    let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
-                    let! repositoryDto = repositoryActor.Get correlationId
-
-                    match validateRepositoryExistsForStorageRequest repositoryId repositoryDto correlationId with
+                    match! StorageDownloadRequestBinding.bindGetDownloadUriParameters context correlationId with
                     | Error error -> return! context |> result400BadRequest error
-                    | Ok () ->
-                        let contentReference =
-                            if isNull (box parameters.FileVersion.ContentReference) then
-                                FileContentReference.WholeFileContent
-                            else
-                                parameters.FileVersion.ContentReference
+                    | Ok parameters ->
+                        let _, repositoryId = resolveStorageIds graceIds parameters
+                        let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
+                        let! repositoryDto = repositoryActor.Get correlationId
 
-                        let blobName = StorageKeys.wholeFileContentObjectKey parameters.FileVersion
+                        match validateRepositoryExistsForStorageRequest repositoryId repositoryDto correlationId,
+                              validateWholeFileDownloadRequest parameters correlationId
+                            with
+                        | Error error, _ -> return! context |> result400BadRequest error
+                        | _, Invalid error -> return! context |> result400BadRequest error
+                        | Ok (), Valid ->
+                            let! reachableFileVersion = tryResolveReachableFileVersionForDownload context repositoryId parameters correlationId
 
-                        let! materializationResult =
-                            match contentReference.ReferenceType with
-                            | FileContentReferenceType.WholeFileContent -> Task.FromResult(Ok())
-                            | FileContentReferenceType.FileManifest ->
-                                NormalFileMaterialization.materializeForDownload
-                                    repositoryDto
-                                    $"{parameters.FileVersion.RelativePath}"
-                                    parameters.FileVersion
-                                    blobName
-                                    correlationId
-                                    context.RequestAborted
-                            | unsupported ->
-                                Task.FromResult(
-                                    Error(GraceError.Create $"Unsupported file content reference type for download URI: {unsupported}." correlationId)
-                                )
+                            match reachableFileVersion with
+                            | None -> return! context |> result404NotFound
+                            | Some fileVersion ->
+                                let contentReference =
+                                    if isNull (box fileVersion.ContentReference) then
+                                        FileContentReference.WholeFileContent
+                                    else
+                                        fileVersion.ContentReference
 
-                        match materializationResult with
-                        | Error error -> return! context |> result400BadRequest error
-                        | Ok () ->
-                            let resource = StorageAuthorizationResources.downloadUriResource graceIds.OwnerId graceIds.OrganizationId repositoryId parameters
+                                let blobName = StorageKeys.wholeFileContentObjectKey fileVersion
 
-                            let issue (ctx: HttpContext) =
-                                task {
-                                    let! downloadUri = getUriWithReadSharedAccessSignature repositoryDto blobName correlationId
-                                    ctx.SetStatusCode StatusCodes.Status200OK
-                                    return! ctx.WriteStringAsync $"{downloadUri}"
-                                }
+                                let! materializationResult =
+                                    match contentReference.ReferenceType with
+                                    | FileContentReferenceType.WholeFileContent -> Task.FromResult(Ok())
+                                    | FileContentReferenceType.FileManifest ->
+                                        NormalFileMaterialization.materializeForDownload
+                                            repositoryDto
+                                            $"{fileVersion.RelativePath}"
+                                            fileVersion
+                                            blobName
+                                            correlationId
+                                            context.RequestAborted
+                                    | unsupported ->
+                                        Task.FromResult(
+                                            Error(GraceError.Create $"Unsupported file content reference type for download URI: {unsupported}." correlationId)
+                                        )
 
-                            return!
-                                AuthorizationMiddleware.requiresPermission
-                                    Grace.Types.Authorization.Operation.PathRead
-                                    (fun _ -> Task.FromResult resource)
-                                    issue
-                                    context
+                                match materializationResult with
+                                | Error error -> return! context |> result400BadRequest error
+                                | Ok () ->
+                                    let resource =
+                                        StorageAuthorizationResources.downloadUriResource graceIds.OwnerId graceIds.OrganizationId repositoryId parameters
+
+                                    let issue (ctx: HttpContext) =
+                                        task {
+                                            let! downloadUri = getUriWithReadSharedAccessSignature repositoryDto blobName correlationId
+                                            ctx.SetStatusCode StatusCodes.Status200OK
+                                            return! ctx.WriteStringAsync $"{downloadUri}"
+                                        }
+
+                                    return!
+                                        AuthorizationMiddleware.requiresPermission
+                                            Grace.Types.Authorization.Operation.PathRead
+                                            (fun _ -> Task.FromResult resource)
+                                            issue
+                                            context
                 with
                 | ex ->
-                    context.SetStatusCode StatusCodes.Status500InternalServerError
-                    return! context.WriteTextAsync $"Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
+                    match AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context ex with
+                    | Some unavailable -> return! unavailable earlyReturn context
+                    | None ->
+                        context.SetStatusCode StatusCodes.Status500InternalServerError
+                        return! context.WriteTextAsync $"Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
             }
 
     /// Handles the Grace Server get content block upload uri request.
@@ -1529,6 +1689,7 @@ module Storage =
     /// given.
     let internal getContentBlockDownloadUriWith
         (authorize: Grace.Types.Authorization.Resource -> HttpHandler)
+        (validatePlan: HttpContext -> RepositoryId -> GetContentBlockDownloadUriParameters -> CorrelationId -> Task<Result<unit, GraceError>>)
         (scopedLookup: CorrelationId
                            -> StoragePoolId
                            -> RepositoryId
@@ -1553,34 +1714,48 @@ module Storage =
                         parameters.ContentBlockAddress <- normalizedContentBlockAddress
                         let _, repositoryId = resolveStorageIds graceIds parameters
 
-                        match! validateManifestForContentBlockDownload scopedLookup repositoryId parameters correlationId with
+                        match validateContentBlockDownloadRequestShape parameters correlationId with
                         | Error error -> return! context |> result400BadRequest error
-                        | Ok storagePlacement ->
-                            let resource =
-                                StorageAuthorizationResources.contentBlockDownloadResource graceIds.OwnerId graceIds.OrganizationId repositoryId parameters
+                        | Ok () ->
+                            match! validatePlan context repositoryId parameters correlationId with
+                            | Error error -> return! context |> result400BadRequest error
+                            | Ok () ->
+                                match! validateManifestForContentBlockDownload scopedLookup repositoryId parameters correlationId with
+                                | Error error -> return! context |> result400BadRequest error
+                                | Ok storagePlacement ->
+                                    let resource =
+                                        StorageAuthorizationResources.contentBlockDownloadResource
+                                            graceIds.OwnerId
+                                            graceIds.OrganizationId
+                                            repositoryId
+                                            parameters
 
-                            let issue (context: HttpContext) =
-                                task {
-                                    match! signReadUri storagePlacement correlationId with
-                                    | Error error -> return! context |> result400BadRequest error
-                                    | Ok downloadUri ->
-                                        context.SetStatusCode StatusCodes.Status200OK
-                                        return! context.WriteStringAsync downloadUri.AbsoluteUri
-                                }
+                                    let issue (context: HttpContext) =
+                                        task {
+                                            match! signReadUri storagePlacement correlationId with
+                                            | Error error -> return! context |> result400BadRequest error
+                                            | Ok downloadUri ->
+                                                context.SetStatusCode StatusCodes.Status200OK
+                                                return! context.WriteStringAsync downloadUri.AbsoluteUri
+                                        }
 
-                            return! authorize resource issue context
+                                    return! authorize resource issue context
                 with
                 | ex ->
-                    context.SetStatusCode StatusCodes.Status500InternalServerError
-                    logToConsole $"Exception in GetContentBlockDownloadUri: {(ExceptionResponse.Create ex)}"
+                    match AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context ex with
+                    | Some unavailable -> return! unavailable earlyReturn context
+                    | None ->
+                        context.SetStatusCode StatusCodes.Status500InternalServerError
+                        logToConsole $"Exception in GetContentBlockDownloadUri: {(ExceptionResponse.Create ex)}"
 
-                    return! context.WriteTextAsync $"{getCurrentInstantExtended ()} Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
+                        return! context.WriteTextAsync $"{getCurrentInstantExtended ()} Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
             }
 
     /// Handles the Grace Server get content block download uri request.
     let GetContentBlockDownloadUri: HttpHandler =
         getContentBlockDownloadUriWith
             (fun resource -> AuthorizationMiddleware.requiresPermission Grace.Types.Authorization.Operation.PathRead (fun _ -> Task.FromResult resource))
+            validateReachableContentBlockDownloadPlan
             DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadata
             (fun placement correlationId -> createAzureContentBlockSasUriForPlacement placement azureBlobReadPermissions correlationId)
 
@@ -1633,7 +1808,9 @@ module Storage =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create (getErrorMessage StorageError.ObjectStorageException) correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create (getErrorMessage StorageError.ObjectStorageException) correlationId)
             }
 
     /// Handles the Grace Server start manifest upload session request.
@@ -1691,7 +1868,7 @@ module Storage =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{exceptionResponse}" correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.Create $"{exceptionResponse}" correlationId)
             }
 
     /// Handles the Grace Server issue dedupe discovery request.
@@ -1767,7 +1944,7 @@ module Storage =
                     else
                         return!
                             context
-                            |> result500ServerError (GraceError.Create exceptionText correlationId)
+                            |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.Create exceptionText correlationId)
             }
 
     /// Handles the Grace Server claim reuse ranges request.
@@ -1863,7 +2040,7 @@ module Storage =
                     else
                         return!
                             context
-                            |> result500ServerError (GraceError.Create exceptionText correlationId)
+                            |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.Create exceptionText correlationId)
             }
 
     /// Handles the Grace Server register content block upload request.
@@ -1898,7 +2075,7 @@ module Storage =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{exceptionResponse}" correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.Create $"{exceptionResponse}" correlationId)
             }
 
     /// Handles the Grace Server confirm content block upload request.
@@ -2006,7 +2183,7 @@ module Storage =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{exceptionResponse}" correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.Create $"{exceptionResponse}" correlationId)
             }
 
     /// Handles the Grace Server finalize manifest upload request.
@@ -2091,7 +2268,7 @@ module Storage =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{exceptionResponse}" correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.Create $"{exceptionResponse}" correlationId)
             }
 
     /// Gets an upload URI for the specified file version that can be used by a Grace client.
@@ -2226,7 +2403,9 @@ module Storage =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create (getErrorMessage StorageError.ObjectStorageException) correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create (getErrorMessage StorageError.ObjectStorageException) correlationId)
             }
 
     /// Deletes all documents from Cosmos DB. After calling, the web connection will time-out, but the method will continue to run until Cosmos DB is empty.

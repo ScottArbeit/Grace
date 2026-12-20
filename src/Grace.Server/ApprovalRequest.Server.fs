@@ -1,6 +1,7 @@
 namespace Grace.Server
 
 open Giraffe
+open Grace.Actors.Extensions
 open Grace.Server.Security
 open Grace.Shared
 open Grace.Shared.Authorization
@@ -9,6 +10,7 @@ open Grace.Shared.Utilities
 open Grace.Types
 open Grace.Types.Authorization
 open Grace.Types.Common
+open Grace.Types.Visibility
 open Grace.Types.Webhooks
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
@@ -30,6 +32,57 @@ module ApprovalRequest =
         Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting) = "1"
         || isDevelopment (Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT"))
         || isDevelopment (Environment.GetEnvironmentVariable("DOTNET_ENVIRONMENT"))
+
+    /// Checks whether the current caller may observe a loaded PromotionSet attached to an approval request.
+    let internal canObservePromotionSet (context: HttpContext) (promotionSet: Grace.Types.PromotionSet.PromotionSetDto) =
+        task {
+            let callerUserId =
+                PrincipalMapper.tryGetUserId context.User
+                |> Option.map UserId
+
+            let resource = Resource.Repository(promotionSet.OwnerId, promotionSet.OrganizationId, promotionSet.RepositoryId)
+            let principals = PrincipalMapper.getPrincipals context.User
+            let claims = PrincipalMapper.getEffectiveClaims context.User
+            let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
+
+            let! repositoryAdminDecision = evaluator.CheckAsync(principals, claims, Operation.RepositoryAdmin, resource)
+
+            let caller =
+                { VisibilityCallerAudience.Anonymous with
+                    UserId = callerUserId
+                    HasRepositoryAdministration =
+                        match repositoryAdminDecision with
+                        | Decided (Allowed _) -> true
+                        | Decided (Denied _) -> false
+                        | CouldNotEvaluate ex -> AuthorizationMiddleware.failVisibilityCheck context Operation.RepositoryAdmin resource ex
+                }
+
+            let resource =
+                {
+                    AuthorityKey = promotionSet.PromotionSetId
+                    Visibility = promotionSet.Visibility
+                    Ownership = promotionSet.Ownership
+                    CreatorUserId = promotionSet.CreatorUserId
+                }
+
+            return VisibilityAuthorization.canObservePromotionSet caller (fun _ -> VisibilityResourceAudience.None) resource
+        }
+
+    /// Checks whether the current caller may observe the PromotionSet scope attached to an approval request.
+    let private canObservePromotionSetScope (context: HttpContext) (request: ApprovalRequest) =
+        task {
+            match request.Scope.PromotionSetId with
+            | None -> return true
+            | Some promotionSetId ->
+                let correlationId = Services.getCorrelationId context
+                let promotionSetActorProxy = ActorProxy.PromotionSet.CreateActorProxy promotionSetId request.Scope.RepositoryId correlationId
+                let! promotionSet = promotionSetActorProxy.Get correlationId
+
+                if promotionSet.PromotionSetId = PromotionSetId.Empty then
+                    return false
+                else
+                    return! canObservePromotionSet context promotionSet
+        }
 
     /// Implements request id from context for the server request pipeline.
     let private requestIdFromContext<'T when 'T :> ApprovalRequestParameters> (context: HttpContext) =
@@ -185,51 +238,56 @@ module ApprovalRequest =
                     match! ApprovalStore.tryGetRequestAsync requestId fallbackScope correlationId with
                     | None -> return! Services.result404NotFound context
                     | Some request ->
-                        match selectorMatches context request with
-                        | Error ex ->
-                            return!
-                                AuthorizationMiddleware.permissionUnavailable
-                                    context
-                                    Operation.ApprovalRequestRespond
-                                    (resourceFromApprovalScope request.Scope)
-                                    ex
-                                    earlyReturn
-                                    context
-                        | Ok false ->
-                            return!
-                                context
-                                |> Services.result400BadRequest (error context "Caller does not match the stored approval responder selector.")
-                        | Ok true ->
-                            let responder = currentUserId context
+                        let! canObservePromotionSet = canObservePromotionSetScope context request
 
-                            let normalizedClientDecisionId =
-                                if String.IsNullOrWhiteSpace clientDecisionId then
-                                    $"{requestId:N}:{decision}:{responder}"
-                                else
-                                    clientDecisionId
-
-                            let requestDecision =
-                                { ApprovalRequestDecision.Default with
-                                    Decision = decision
-                                    DecidedBy = responder
-                                    DecidedAt = getCurrentInstant ()
-                                    Reason = if String.IsNullOrWhiteSpace reason then None else Some reason
-                                    ClientDecisionId = normalizedClientDecisionId
-                                }
-
-                            match!
-                                ApprovalStore.handleRequestCommandAsync
-                                    requestId
-                                    request.Scope.RepositoryId
-                                    (ApprovalRequestCommand.RecordDecision requestDecision)
-                                    correlationId
-                                    $"{responder}"
-                                with
-                            | Ok result ->
+                        if not canObservePromotionSet then
+                            return! Services.result404NotFound context
+                        else
+                            match selectorMatches context request with
+                            | Error ex ->
+                                return!
+                                    AuthorizationMiddleware.permissionUnavailable
+                                        context
+                                        Operation.ApprovalRequestRespond
+                                        (resourceFromApprovalScope request.Scope)
+                                        ex
+                                        earlyReturn
+                                        context
+                            | Ok false ->
                                 return!
                                     context
-                                    |> Services.result200Ok (GraceReturnValue.Create result.ReturnValue.Request correlationId)
-                            | Error failure -> return! context |> Services.result400BadRequest failure
+                                    |> Services.result400BadRequest (error context "Caller does not match the stored approval responder selector.")
+                            | Ok true ->
+                                let responder = currentUserId context
+
+                                let normalizedClientDecisionId =
+                                    if String.IsNullOrWhiteSpace clientDecisionId then
+                                        $"{requestId:N}:{decision}:{responder}"
+                                    else
+                                        clientDecisionId
+
+                                let requestDecision =
+                                    { ApprovalRequestDecision.Default with
+                                        Decision = decision
+                                        DecidedBy = responder
+                                        DecidedAt = getCurrentInstant ()
+                                        Reason = if String.IsNullOrWhiteSpace reason then None else Some reason
+                                        ClientDecisionId = normalizedClientDecisionId
+                                    }
+
+                                match!
+                                    ApprovalStore.handleRequestCommandAsync
+                                        requestId
+                                        request.Scope.RepositoryId
+                                        (ApprovalRequestCommand.RecordDecision requestDecision)
+                                        correlationId
+                                        $"{responder}"
+                                    with
+                                | Ok result ->
+                                    return!
+                                        context
+                                        |> Services.result200Ok (GraceReturnValue.Create result.ReturnValue.Request correlationId)
+                                | Error failure -> return! context |> Services.result400BadRequest failure
             }
 
     /// Handles the Grace Server list request.
@@ -241,10 +299,16 @@ module ApprovalRequest =
 
                 let correlationId = Services.getCorrelationId context
                 let! requests = ApprovalStore.listRequestsAsync scope parameters.IncludeTerminal correlationId
+                let visibleRequests = ResizeArray<ApprovalRequest>()
+
+                for request in requests do
+                    let! canObservePromotionSet = canObservePromotionSetScope context request
+
+                    if canObservePromotionSet then visibleRequests.Add request
 
                 return!
                     context
-                    |> Services.result200Ok (GraceReturnValue.Create requests correlationId)
+                    |> Services.result200Ok (GraceReturnValue.Create (visibleRequests.ToArray() :> IReadOnlyList<ApprovalRequest>) correlationId)
             }
 
     /// Handles the Grace Server seed generated request.
@@ -319,9 +383,14 @@ module ApprovalRequest =
 
                     match! ApprovalStore.tryGetRequestAsync requestId scope correlationId with
                     | Some request ->
-                        return!
-                            context
-                            |> Services.result200Ok (GraceReturnValue.Create request correlationId)
+                        let! canObservePromotionSet = canObservePromotionSetScope context request
+
+                        if canObservePromotionSet then
+                            return!
+                                context
+                                |> Services.result200Ok (GraceReturnValue.Create request correlationId)
+                        else
+                            return! Services.result404NotFound context
                     | None -> return! Services.result404NotFound context
                 | None -> return! Services.result404NotFound context
             }
@@ -355,10 +424,16 @@ module ApprovalRequest =
                     let scope = scopeFromRequestParameters parameters
                     let correlationId = Services.getCorrelationId context
                     let! history = ApprovalStore.requestHistoryAsync requestId scope correlationId
+                    let visibleHistory = ResizeArray<ApprovalRequest>()
+
+                    for request in history do
+                        let! canObservePromotionSet = canObservePromotionSetScope context request
+
+                        if canObservePromotionSet then visibleHistory.Add request
 
                     return!
                         context
-                        |> Services.result200Ok (GraceReturnValue.Create history correlationId)
+                        |> Services.result200Ok (GraceReturnValue.Create (visibleHistory.ToArray() :> IReadOnlyList<ApprovalRequest>) correlationId)
                 | None ->
                     return!
                         context

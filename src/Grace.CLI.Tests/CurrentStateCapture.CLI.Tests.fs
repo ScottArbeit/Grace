@@ -983,7 +983,7 @@ module CurrentStateCaptureCliTests =
                     { DirectoryVersionDto.Default with DirectoryVersion = empty.ToDirectoryVersion }
                 |]
 
-            updateWorkingDirectory previousStatus updatedStatus directoryVersionDtos correlationId
+            updateWorkingDirectory previousStatus updatedStatus directoryVersionDtos ReferenceId.Empty correlationId
             |> fun task -> task.GetAwaiter().GetResult()
 
             let emptyPath = Path.Combine(root, "empty")
@@ -2227,7 +2227,7 @@ module CurrentStateCaptureCliTests =
 
             let updatedStatus = graceStatus updatedRoot.DirectoryVersionId updatedRoot.Sha256Hash
 
-            updateWorkingDirectory previousStatus updatedStatus [| updatedDto |] correlationId
+            updateWorkingDirectory previousStatus updatedStatus [| updatedDto |] ReferenceId.Empty correlationId
             |> fun task -> task.GetAwaiter().GetResult()
 
             File.ReadAllBytes(workingFilePath)

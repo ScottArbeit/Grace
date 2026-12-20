@@ -8,6 +8,7 @@ open Grace.Server.Security
 open Grace.Shared
 open Grace.Types
 open Grace.Types.Common
+open Microsoft.AspNetCore.Builder
 open Microsoft.AspNetCore.Http
 open Microsoft.Azure.Cosmos
 open Microsoft.Extensions.DependencyInjection
@@ -351,9 +352,25 @@ module BranchReferenceListHandlerChild =
     let tenth = Guid.Parse("00000000-0000-4000-8000-00000000000c")
     let half = Guid.Parse("00000000-0000-4000-8000-00000000000d")
 
+    /// The caller the handler runs as.
+    let callerUserId = "branch-reference-list-caller"
+
+    /// #638's visible Reference window reads TOP max(32, MaxCount) newest References and filters them, rather than TOP
+    /// MaxCount. The literal is the window's first read, stated here rather than read from Branch.Server.
+    let visibleWindowScanLimit (maxCount: int) = max 32 maxCount
+
+    /// References in the boundary second that the caller can't see: contributor-owned and private to another user. Their
+    /// times are .61s to .91s, so their stored text ("…05.61Z" and so on) sorts above W's fractional neighbours but below
+    /// W ("…05Z"). With them, the TOP read is full at the visible window's limit, and still stops before G (…05.5Z).
+    let hiddenRows (count: int) =
+        [|
+            for index in 0 .. count - 1 ->
+                Guid.Parse($"00000000-0000-4000-8000-0000000001{index:x2}"), boundarySecond.PlusNanoseconds((610L + int64 index * 10L) * 1_000_000L)
+        |]
+
     /// One Reference document's c.State projection, serialized and read back with Grace's JsonSerializerOptions, the
     /// options the Cosmos client uses.
-    let storedRow (referenceId: Guid) (timestamp: Instant) =
+    let storedRowWith (properties: Dictionary<string, string>) (referenceId: Guid) (timestamp: Instant) =
         let created: Reference.ReferenceEvent =
             {
                 Event =
@@ -377,49 +394,123 @@ module BranchReferenceListHandlerChild =
                         CorrelationId = "branch-reference-list-handler"
                         Principal = "branch-reference-list-handler"
                         ClientType = None
-                        Properties = Dictionary<string, string>()
+                        Properties = properties
                     }
             }
 
         let json = JsonSerializer.Serialize({| State = [| created |] |}, Constants.JsonSerializerOptions)
         JsonSerializer.Deserialize<ReferenceEventValue>(json, Constants.JsonSerializerOptions)
 
-    /// Fixed pages: the TOP page holds what an ordinal ORDER BY on the stored text would return for TOP maxCount, and the
-    /// boundary page holds every row in W's second. At MaxCount 2 the TOP page is N, then W; at MaxCount 1 there is no N,
-    /// so the newest second is the boundary second itself and the TOP page is W alone. Nothing here evaluates TOP, ORDER BY,
-    /// or STARTSWITH.
+    /// A Reference every caller can see: no inherited visibility, so it is public.
+    let storedRow referenceId timestamp = storedRowWith (Dictionary<string, string>()) referenceId timestamp
+
+    /// A Reference the caller can't see: private and contributor-owned, created by another user.
+    let hiddenStoredRow referenceId timestamp =
+        let properties = Dictionary<string, string>()
+        properties["InheritedVisibility"] <- "Private"
+        properties["InheritedOwnership"] <- "ContributorOwned"
+        properties["InheritedCreatorUserId"] <- "another-contributor"
+        storedRowWith properties referenceId timestamp
+
+    /// The visible References the TOP page holds at one MaxCount: N, then W at MaxCount 2; W alone at MaxCount 1.
+    let visibleTopRows (maxCount: int) = if maxCount = 1 then 1 else 2
+
+    /// Fixed pages: the TOP page holds what an ordinal ORDER BY on the stored text would return for TOP max(32, MaxCount),
+    /// and the boundary page holds every row in W's second. At MaxCount 2 the TOP page is N, then W, then hidden rows; at
+    /// MaxCount 1 there is no N, so the newest second is the boundary second itself and the TOP page is W, then hidden
+    /// rows. The hidden rows fill the TOP page to the visible window's limit, so it is full and G is still beyond it.
+    /// Nothing here evaluates TOP, ORDER BY, or STARTSWITH.
     let answer (maxCount: int) (queryDefinition: QueryDefinition) : obj array list =
         let row referenceId (timestamp: Instant) = box (storedRow referenceId timestamp)
 
+        let hidden =
+            hiddenRows (
+                visibleWindowScanLimit maxCount
+                - visibleTopRows maxCount
+            )
+            |> Array.map (fun (referenceId, timestamp) -> box (hiddenStoredRow referenceId timestamp))
+
+        // Stored text sorts the hidden rows newest first, as their times are.
+        let hiddenByStoredTextDescending = Array.rev hidden
+
         if queryDefinition.QueryText.Contains("STARTSWITH", StringComparison.Ordinal) then
             [
-                [|
-                    row half (boundarySecond.PlusNanoseconds(500_000_000L))
-                    row tenth (boundarySecond.PlusNanoseconds(100_000_000L))
-                    row whole boundarySecond
-                |]
+                Array.append
+                    hiddenByStoredTextDescending
+                    [|
+                        row half (boundarySecond.PlusNanoseconds(500_000_000L))
+                        row tenth (boundarySecond.PlusNanoseconds(100_000_000L))
+                        row whole boundarySecond
+                    |]
             ]
         elif maxCount = 1 then
-            [ [| row whole boundarySecond |] ]
+            [
+                Array.append [| row whole boundarySecond |] hiddenByStoredTextDescending
+            ]
         else
             [
-                [|
-                    row newer (boundarySecond.Plus(Duration.FromMilliseconds(1300L)))
-                    row whole boundarySecond
-                |]
+                Array.append
+                    [|
+                        row newer (boundarySecond.Plus(Duration.FromMilliseconds(1300L)))
+                        row whole boundarySecond
+                    |]
+                    hiddenByStoredTextDescending
             ]
 
-    /// Calls one real handler through a DefaultHttpContext with a synthetic, ordinary caller and returns what it wrote.
-    let invokeAsync (route: string) (maxCount: int) =
+    /// Every permission check is decided: the caller is denied administration.
+    [<Literal>]
+    let DecidedChecks = "decided"
+
+    /// Every permission check fails to run, on another contributor's private Branch, so the first is the one that decides whether the Branch is observable.
+    [<Literal>]
+    let UnavailableBranchChecks = "unavailable-branch"
+
+    /// Every permission check fails to run on a Repository-owned Branch, which is observable without one, so the first is for the Reference window.
+    [<Literal>]
+    let UnavailableReferenceChecks = "unavailable-references"
+
+    /// The failure a permission check that could not run reports.
+    let unavailableCheck = TimeoutException("branch-reference-list permission store detail")
+
+    /// Calls one real handler with a synthetic, ordinary caller through a request pipeline that runs the step Startup
+    /// registers ahead of the endpoints, and returns what it wrote.
+    let invokeAsync (route: string) (maxCount: int) (evaluation: string) =
         task {
             use activity = new Diagnostics.Activity("branch-reference-list-handler")
             activity.Start() |> ignore
             let correlationId = "branch-reference-list-handler"
+            let checks = ref 0
+
+            // #638's visible-Reference filter asks whether the caller has RepositoryAdmin or a Branch-scope role; this
+            // caller has neither. References with no inherited visibility stay public and the filter keeps every one.
+            let denied = Decided(Authorization.Denied "The test caller has no Repository administration.")
+
+            let evaluator =
+                { new IGracePermissionEvaluator with
+                    member _.CheckForRouteAsync(_, _, _, _) = failwith "Unexpected route check in direct handler."
+                    member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Unexpected caller visibility check in direct handler."
+
+                    member _.CheckAsync(_, _, _, _) =
+                        Interlocked.Increment(&checks.contents) |> ignore
+
+                        match evaluation with
+                        | DecidedChecks -> Task.FromResult denied
+                        | UnavailableBranchChecks
+                        | UnavailableReferenceChecks -> Task.FromResult(CouldNotEvaluate unavailableCheck)
+                        | other -> failwith $"Unknown evaluation {other}."
+                }
 
             use services =
                 ServiceCollection()
                     .AddGiraffe()
                     .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                    .AddSingleton<IGracePermissionEvaluator>(evaluator)
+                    .AddSingleton<IBranchScopeRoleReader>(
+                        { new IBranchScopeRoleReader with
+                            member _.ReadCandidatesAsync(_, _, _) = Task.FromResult Set.empty
+                            member _.ReadAssignmentsAsync(_, _) = Task.FromResult []
+                        }
+                    )
                     .BuildServiceProvider()
 
             let parameters = Parameters.Branch.GetReferencesParameters()
@@ -460,7 +551,7 @@ module BranchReferenceListHandlerChild =
                 ClaimsPrincipal(
                     ClaimsIdentity(
                         [
-                            Claim(PrincipalMapper.GraceUserIdClaim, "branch-reference-list-caller")
+                            Claim(PrincipalMapper.GraceUserIdClaim, callerUserId)
                         ],
                         "test"
                     )
@@ -472,13 +563,20 @@ module BranchReferenceListHandlerChild =
                 | "/branch/getSaves" -> Grace.Server.Branch.GetSaves
                 | other -> failwith $"Unknown route {other}."
 
-            let! _ = handler (fun ctx -> Task.FromResult(Some ctx)) context
+            let pipeline = ApplicationBuilder(services)
+
+            pipeline.Use(Grace.Server.Security.AuthorizationMiddleware.answerUnavailableVisibilityChecks)
+            |> ignore
+
+            pipeline.Run(RequestDelegate(fun context -> handler (fun ctx -> Task.FromResult(Some ctx)) context :> Task))
+            do! pipeline.Build().Invoke(context)
             let body = Encoding.UTF8.GetString((context.Response.Body :?> MemoryStream).ToArray())
             return context.Response.StatusCode, body
         }
 
-    /// Runs one route at one MaxCount and prints its outcome as one base64 JSON line. Returns the process exit code.
-    let run (route: string) (maxCount: int) =
+    /// Runs one route at one MaxCount with one evaluation mode and prints its outcome as one base64 JSON line. Returns
+    /// the process exit code.
+    let run (route: string) (maxCount: int) (evaluation: string) =
         try
             // Services reads the logger factory when it first loads, so this comes before anything touches it.
             Grace.Actors.Context.setLoggerFactory NullLoggerFactory.Instance
@@ -489,6 +587,17 @@ module BranchReferenceListHandlerChild =
             let branchDto =
                 { Branch.BranchDto.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId; BranchId = branchId }
 
+            // The Branch-check failure needs a Branch whose visibility takes a check: another contributor's private one.
+            let branchDto =
+                if evaluation = UnavailableBranchChecks then
+                    { branchDto with
+                        Visibility = Grace.Types.Visibility.ResourceVisibility.Private
+                        Ownership = Grace.Types.Visibility.ResourceOwnership.ContributorOwned
+                        UserId = Grace.Types.Common.UserId "another-contributor"
+                    }
+                else
+                    branchDto
+
             let grainContext = DispatchProxy.Create<IGrainContext, PhysicalDeletionTestGrainProxy>()
             let factory = DispatchProxy.Create<IGrainFactory, FixedBranchGrainFactory>()
             (factory :?> FixedBranchGrainFactory).Actor <- box (FixedBranchActor(branchDto, grainContext))
@@ -498,7 +607,7 @@ module BranchReferenceListHandlerChild =
             Grace.Actors.Context.setOrleansClient factory
 
             let status, body =
-                (invokeAsync route maxCount)
+                (invokeAsync route maxCount evaluation)
                     .GetAwaiter()
                     .GetResult()
 
@@ -543,8 +652,8 @@ module BranchReferenceListHandlerChild =
 [<NonParallelizable>]
 type BranchReferenceListHandlerTests() =
 
-    /// Runs one route at one MaxCount in a child process and returns the parsed outcome.
-    let runChild (route: string) (maxCount: int) =
+    /// Runs one route at one MaxCount with one evaluation mode in a child process and returns the parsed outcome.
+    let runChild (route: string) (maxCount: int) (evaluation: string) =
         let startInfo = Diagnostics.ProcessStartInfo("dotnet")
         startInfo.UseShellExecute <- false
         startInfo.CreateNoWindow <- true
@@ -560,6 +669,7 @@ type BranchReferenceListHandlerTests() =
         startInfo.ArgumentList.Add(BranchReferenceListHandlerChild.Command)
         startInfo.ArgumentList.Add(route)
         startInfo.ArgumentList.Add($"{maxCount}")
+        startInfo.ArgumentList.Add(evaluation)
 
         // Explicit local settings, as in PhysicalDeletionFailedWriteTests: Grace.Actors' context builds a Blob client from
         // them and never connects. UseDevelopmentStorage=true is Azurite's public value. Inherited credential settings are
@@ -607,10 +717,42 @@ type BranchReferenceListHandlerTests() =
         |> Seq.map (fun parameter -> parameter.GetProperty("Name").GetString(), parameter.GetProperty("Value").GetString())
         |> dict
 
+    /// Asserts the retryable 503 from a check that could not run, with no Reference and no exception text, and returns the
+    /// recorded queries and Branch grain keys.
+    let assertUnavailable (outcome: JsonDocument) =
+        let root = outcome.RootElement
+        let status = root.GetProperty("Status").GetInt32()
+        let body = root.GetProperty("Body").GetString()
+        Assert.That(status, Is.EqualTo 503, body)
+
+        use error = JsonDocument.Parse body
+        Assert.That(error.RootElement.GetProperty("Error").GetString(), Is.EqualTo PermissionEvaluation.UnavailableMessage, body)
+        Assert.That(body, Does.Not.Contain BranchReferenceListHandlerChild.unavailableCheck.Message)
+
+        for referenceId in
+            [
+                BranchReferenceListHandlerChild.newer
+                BranchReferenceListHandlerChild.whole
+                BranchReferenceListHandlerChild.tenth
+                BranchReferenceListHandlerChild.half
+            ] do
+            Assert.That(body, Does.Not.Contain $"{referenceId}", "No Reference reaches the body.")
+
+        let queries =
+            root.GetProperty("Queries").EnumerateArray()
+            |> Seq.toArray
+
+        let grainKeys =
+            root.GetProperty("GrainKeys").EnumerateArray()
+            |> Seq.map (fun key -> key.GetString())
+            |> Seq.toArray
+
+        queries, grainKeys
+
     /// Checks the forwarded queries and the response for one route at one MaxCount; typeFilter is the reader's ReferenceType
     /// filter, if any, and expectedIds are the References the route must return, oldest first.
     let assertRoute (route: string) (typeFilter: string option) (maxCount: int) (expectedIds: Guid array) =
-        use outcome = runChild route maxCount
+        use outcome = runChild route maxCount BranchReferenceListHandlerChild.DecidedChecks
         let root = outcome.RootElement
 
         let queries =
@@ -646,7 +788,12 @@ type BranchReferenceListHandlerTests() =
 
         let sortedPairs (pairs: (string * string) seq) = pairs |> Seq.sortBy fst |> Seq.toArray
 
-        let expectedTopParameters = sortedPairs (("@maxCount", $"{maxCount}") :: scopeParameters)
+        // #638: the visible window's first read asks for max(32, MaxCount) References, then filters them to MaxCount.
+        let expectedTopParameters =
+            sortedPairs (
+                ("@maxCount", $"{BranchReferenceListHandlerChild.visibleWindowScanLimit maxCount}")
+                :: scopeParameters
+            )
 
         let expectedBoundaryParameters =
             sortedPairs (
@@ -667,9 +814,10 @@ type BranchReferenceListHandlerTests() =
                     Is.EqualTo(
                         [|
                             string BranchReferenceListHandlerChild.branchId
+                            string BranchReferenceListHandlerChild.branchId
                         |]
                     ),
-                    "The handler asks for the requested branch's grain."
+                    "The handler asks for the requested branch's grain twice: #638's observable-branch check, then the query."
                 )
 
                 Assert.That(queries.Length, Is.EqualTo 2, "A full TOP read is followed by exactly one boundary-second read.")
@@ -773,3 +921,38 @@ type BranchReferenceListHandlerTests() =
             [|
                 BranchReferenceListHandlerChild.half
             |]
+
+    /// When the checks that decide whether the branch is observable can't run, the real getReferences handler answers the
+    /// retryable 503 before reading any Reference, never a hidden-branch 400.
+    [<Test>]
+    member _.GetReferencesHandlerAnswers503WhenTheBranchVisibilityCheckCannotRun() =
+        use outcome = runChild "/branch/getReferences" 2 BranchReferenceListHandlerChild.UnavailableBranchChecks
+        let queries, grainKeys = assertUnavailable outcome
+        Assert.That(queries, Is.Empty, "No Reference is read when the branch check can't run.")
+
+        Assert.That(
+            grainKeys,
+            Is.EqualTo(
+                [|
+                    string BranchReferenceListHandlerChild.branchId
+                |]
+            )
+        )
+
+    /// When the branch is observable but a Reference window check can't run, the real getReferences handler answers the
+    /// retryable 503 from its query's error path, never a shortened list.
+    [<Test>]
+    member _.GetReferencesHandlerAnswers503WhenAReferenceVisibilityCheckCannotRun() =
+        use outcome = runChild "/branch/getReferences" 2 BranchReferenceListHandlerChild.UnavailableReferenceChecks
+        let queries, grainKeys = assertUnavailable outcome
+        Assert.That(queries, Is.Not.Empty, "The Reference window is read before its checks run.")
+
+        Assert.That(
+            grainKeys,
+            Is.EqualTo(
+                [|
+                    string BranchReferenceListHandlerChild.branchId
+                    string BranchReferenceListHandlerChild.branchId
+                |]
+            )
+        )

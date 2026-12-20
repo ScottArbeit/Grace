@@ -6,6 +6,7 @@ open Grace.Server.Security
 open Grace.Shared
 open Grace.Types.Authorization
 open Grace.Types.Reference
+open Microsoft.AspNetCore.Builder
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
 open NodaTime
@@ -61,11 +62,24 @@ type PermissionUnavailableTests() =
 
         let evaluator = GracePermissionEvaluator(loader loaderFails, (fun _ -> Task.FromResult [])) :> IGracePermissionEvaluator
 
+        // The Branch-scope role reader fails or answers with no roles, as the loader does.
+        let roleReader =
+            { new IBranchScopeRoleReader with
+                member _.ReadCandidatesAsync(_, _, _) =
+                    if loaderFails then
+                        Task.FromException<Set<Guid>>(TimeoutException privateDetail)
+                    else
+                        Task.FromResult Set.empty
+
+                member _.ReadAssignmentsAsync(scope, correlationId) = loader loaderFails (scope, correlationId)
+            }
+
         context.RequestServices <-
             ServiceCollection()
                 .AddGiraffe()
                 .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
                 .AddSingleton<IGracePermissionEvaluator>(evaluator)
+                .AddSingleton<IBranchScopeRoleReader>(roleReader)
                 .BuildServiceProvider()
 
         context
@@ -281,3 +295,313 @@ type PermissionUnavailableTests() =
             let! deniedStatus, deniedBody = run (fun _ context -> Library.refusal context "No role grants LibraryWrite.") (createContext false None)
             Assert.That(deniedStatus, Is.EqualTo 403, deniedBody)
         }
+
+    /// A branch the test caller can't see without branch administration: private, contributor-owned, created by another user.
+    member private _.ContributorBranch() : Grace.Types.Branch.BranchDto =
+        { Grace.Types.Branch.BranchDto.Default with
+            OwnerId = ownerId
+            OrganizationId = organizationId
+            RepositoryId = hiddenRepositoryId
+            BranchId = Guid.Parse("6a1d0b0e-36c5-4a54-9f33-1a2b3c4d5e05")
+            Visibility = Grace.Types.Visibility.ResourceVisibility.Private
+            Ownership = Grace.Types.Visibility.ResourceOwnership.ContributorOwned
+            UserId = Grace.Types.Common.UserId "another-contributor"
+        }
+
+    /// A public Reference on that branch; its id is the data a visible answer would carry.
+    member private this.PublicReference() =
+        let branchDto = this.ContributorBranch()
+
+        { ReferenceDto.Default with
+            ReferenceId = Guid.Parse("6a1d0b0e-36c5-4a54-9f33-1a2b3c4d5e06")
+            OwnerId = ownerId
+            OrganizationId = organizationId
+            RepositoryId = hiddenRepositoryId
+            BranchId = branchDto.BranchId
+            CreatedAt = Instant.FromUnixTimeSeconds 0L
+        }
+
+    /// A PromotionSet the test caller can't see without repository administration.
+    member private _.ContributorPromotionSet() : Grace.Types.PromotionSet.PromotionSetDto =
+        { Grace.Types.PromotionSet.PromotionSetDto.Default with
+            PromotionSetId = Guid.Parse("6a1d0b0e-36c5-4a54-9f33-1a2b3c4d5e07")
+            OwnerId = ownerId
+            OrganizationId = organizationId
+            RepositoryId = hiddenRepositoryId
+            Visibility = Grace.Types.Visibility.ResourceVisibility.Private
+            Ownership = Grace.Types.Visibility.ResourceOwnership.ContributorOwned
+            CreatorUserId = Some(Grace.Types.Common.UserId "another-contributor")
+        }
+
+    /// Answers with what a visibility decision returned. Branch, Repository and DirectoryVersion handlers catch a failure
+    /// and answer it through `serverErrorOrUnavailableVisibilityCheck`, as this does.
+    member private _.CatchingHandler(decide: HttpContext -> Task<string>) : HttpHandler =
+        fun next context ->
+            task {
+                try
+                    let! data = decide context
+                    return! text $"data:{data}" next context
+                with
+                | ex ->
+                    return!
+                        AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (Grace.Types.Common.GraceError.CreateWithException ex String.Empty "visibility-unavailable-test")
+                            context
+            }
+
+    /// Runs a handler the way PromotionSet and ApprovalRequest handlers run: failures escape the handler to a request
+    /// pipeline built with the step Startup registers, `answerUnavailableVisibilityChecks`.
+    member private _.RunEscaping (decide: HttpContext -> Task<string>) (context: HttpContext) =
+        task {
+            use activity = new System.Diagnostics.Activity("permission-unavailable-test")
+            activity.Start() |> ignore
+
+            let handler: HttpHandler =
+                fun next context ->
+                    task {
+                        let! data = decide context
+                        return! text $"data:{data}" next context
+                    }
+
+            let pipeline = ApplicationBuilder(context.RequestServices)
+
+            pipeline.Use(AuthorizationMiddleware.answerUnavailableVisibilityChecks)
+            |> ignore
+
+            pipeline.Run(RequestDelegate(fun context -> handler earlyReturn context :> Task))
+            do! pipeline.Build().Invoke(context)
+            context.Response.Body.Position <- 0L
+            use reader = new StreamReader(context.Response.Body)
+            let! body = reader.ReadToEndAsync()
+            return context.Response.StatusCode, body
+        }
+
+    /// Asserts the retryable answer and that the decision's data never reached the body.
+    member private _.AssertUnavailableWithoutData(status: int, body: string) =
+        assertUnavailable (status, body)
+        Assert.That(body, Does.Not.Contain "data:")
+
+    /// Asserts that, with a check that can run, the same decision answers normally.
+    member private _.AssertDecided (expectedData: string) (status: int, body: string) =
+        Assert.That(status, Is.EqualTo 200, body)
+        Assert.That(body, Is.EqualTo $"data:{expectedData}")
+
+    /// Repository's branch-list visibility check: a check that can't run answers 503 with no branch, never hidden.
+    [<Test>]
+    member this.``Repository branch visibility answers 503 when its check cannot run``() =
+        task {
+            let branchDto = this.ContributorBranch()
+
+            let decide context =
+                task {
+                    let! visible = BranchAudience.canObserveBranch context branchDto
+                    return if visible then $"{branchDto.BranchId}" else "hidden"
+                }
+
+            let! unavailable = run (this.CatchingHandler decide) (createContext true None)
+            this.AssertUnavailableWithoutData unavailable
+
+            let! decided = run (this.CatchingHandler decide) (createContext false None)
+            this.AssertDecided "hidden" decided
+        }
+
+    /// Branch's visible Reference window: a check that can't run answers 503 with no Reference, never a shortened list.
+    [<Test>]
+    member this.``Branch reference visibility answers 503 when its check cannot run``() =
+        task {
+            // Another contributor's Branch, so deciding the window needs a check; the caller's own would need none.
+            let branchDto = this.ContributorBranch()
+            let referenceDto = this.PublicReference()
+
+            let decide context =
+                task {
+                    let! visible = Branch.filterVisibleReferenceWindowForBranch context branchDto -1 [| referenceDto |]
+
+                    return
+                        String.Join(
+                            ",",
+                            visible
+                            |> Array.map (fun reference -> $"{reference.ReferenceId}")
+                        )
+                }
+
+            let! unavailable = run (this.CatchingHandler decide) (createContext true None)
+            this.AssertUnavailableWithoutData unavailable
+            Assert.That(snd unavailable, Does.Not.Contain $"{referenceDto.ReferenceId}")
+
+            let! decided = run (this.CatchingHandler decide) (createContext false None)
+            this.AssertDecided "" decided
+        }
+
+    /// DirectoryVersion's observable-root check: a check that can't run answers 503 with no Reference, never hidden.
+    [<Test>]
+    member this.``DirectoryVersion reference visibility answers 503 when its check cannot run``() =
+        task {
+            let branchDto = this.ContributorBranch()
+            let referenceDto = this.PublicReference()
+
+            let decide context =
+                task {
+                    let! visible = BranchAudience.observableLiveReferencesInBranch context branchDto [ referenceDto ]
+                    return if visible.Length = 1 then $"{referenceDto.ReferenceId}" else "hidden"
+                }
+
+            let! unavailable = run (this.CatchingHandler decide) (createContext true None)
+            this.AssertUnavailableWithoutData unavailable
+
+            let! decided = run (this.CatchingHandler decide) (createContext false None)
+            this.AssertDecided "hidden" decided
+        }
+
+    /// PromotionSet visibility, whose handlers let failures escape: the pipeline answers 503 with no PromotionSet.
+    [<Test>]
+    member this.``PromotionSet visibility answers 503 when its check cannot run``() =
+        task {
+            let promotionSet = this.ContributorPromotionSet()
+
+            let decide context =
+                task {
+                    let! visible = PromotionSet.canObservePromotionSet context promotionSet
+                    return if visible then $"{promotionSet.PromotionSetId}" else "hidden"
+                }
+
+            let! unavailable = this.RunEscaping decide (createContext true None)
+            this.AssertUnavailableWithoutData unavailable
+
+            let! decided = this.RunEscaping decide (createContext false None)
+            this.AssertDecided "hidden" decided
+        }
+
+    /// An approval request's PromotionSet visibility, whose handlers let failures escape: the pipeline answers 503 with
+    /// no approval request.
+    [<Test>]
+    member this.``ApprovalRequest PromotionSet visibility answers 503 when its check cannot run``() =
+        task {
+            let promotionSet = this.ContributorPromotionSet()
+
+            let decide context =
+                task {
+                    let! visible = ApprovalRequest.canObservePromotionSet context promotionSet
+                    return if visible then $"{promotionSet.PromotionSetId}" else "hidden"
+                }
+
+            let! unavailable = this.RunEscaping decide (createContext true None)
+            this.AssertUnavailableWithoutData unavailable
+
+            let! decided = this.RunEscaping decide (createContext false None)
+            this.AssertDecided "hidden" decided
+        }
+
+    /// A failure that isn't a visibility check still propagates from the pipeline runner, and the catch path still
+    /// answers 500: the 503 is only for a check that could not run.
+    [<Test>]
+    member this.``other failures keep their answer``() =
+        task {
+            let failing (_: HttpContext) : Task<string> = Task.FromException<string>(InvalidOperationException "not a permission check")
+
+            let! status, body = run (this.CatchingHandler failing) (createContext true None)
+            Assert.That(status, Is.EqualTo 500, body)
+
+            let escaping () = this.RunEscaping failing (createContext true None) :> Task
+
+            Assert.ThrowsAsync<InvalidOperationException>(fun () -> escaping ())
+            |> ignore
+        }
+
+    /// A visibility failure a handler handled itself does not turn a later, different failure into a 503: that failure
+    /// keeps its 500 on the catch path and propagates from the pipeline.
+    [<Test>]
+    member this.``a different failure after a handled visibility failure keeps its answer``() =
+        task {
+            let branchDto = this.ContributorBranch()
+
+            let failLater context =
+                task {
+                    try
+                        let! _ = BranchAudience.canObserveBranch context branchDto
+                        ()
+                    with
+                    | :? TimeoutException -> ()
+
+                    return! Task.FromException<string>(InvalidOperationException "a later failure")
+                }
+
+            let! status, body = run (this.CatchingHandler failLater) (createContext true None)
+            Assert.That(status, Is.EqualTo 500, body)
+            Assert.That(errorText body, Is.Not.EqualTo PermissionEvaluation.UnavailableMessage)
+
+            let escaping () = this.RunEscaping failLater (createContext true None) :> Task
+
+            Assert.ThrowsAsync<InvalidOperationException>(fun () -> escaping ())
+            |> ignore
+        }
+
+    /// The recorded failure is answered once: taking it removes it, so a second error path for the same failure gets
+    /// nothing; a wrapper around the failure still counts as that failure.
+    [<Test>]
+    member this.``a visibility failure is answered once``() =
+        task {
+            let branchDto = this.ContributorBranch()
+            let context = createContext true None
+            let mutable recorded: exn = null
+
+            try
+                let! _ = BranchAudience.canObserveBranch context branchDto
+                Assert.Fail("The check should not have answered.")
+            with
+            | ex -> recorded <- ex
+
+            Assert.That(recorded, Is.TypeOf<TimeoutException>())
+
+            let unrelated = InvalidOperationException "not the recorded failure"
+
+            Assert.That(
+                (AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context unrelated)
+                    .IsNone,
+                Is.True
+            )
+
+            let wrapped = AggregateException(InvalidOperationException("outer", recorded))
+
+            Assert.That(
+                (AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context wrapped)
+                    .IsSome,
+                Is.True
+            )
+
+            Assert.That(
+                (AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context recorded)
+                    .IsNone,
+                Is.True
+            )
+        }
+
+    /// Startup registers the 503 step once, after the request is routed and its ids validated and before the endpoints
+    /// run, so every endpoint's escaping failure passes through it.
+    [<Test>]
+    member _.``Startup registers the unavailable visibility check step before the endpoints``() =
+        let startupPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server", "Startup.Server.fs"))
+        // Formatting may wrap the calls, so whitespace is ignored.
+        let startup = RegularExpressions.Regex.Replace(File.ReadAllText startupPath, @"\s+", String.Empty)
+        let registration = ".Use(AuthorizationMiddleware.answerUnavailableVisibilityChecks)"
+        let registrationIndex = startup.IndexOf(registration, StringComparison.Ordinal)
+
+        Assert.That(registrationIndex, Is.GreaterThanOrEqualTo 0, "Startup must register the step.")
+        Assert.That(startup.IndexOf(registration, registrationIndex + 1, StringComparison.Ordinal), Is.EqualTo -1, "Startup registers the step once.")
+
+        let routing = startup.IndexOf(".UseRouting()", StringComparison.Ordinal)
+        let validateIds = startup.IndexOf(".UseMiddleware<ValidateIdsMiddleware>()", StringComparison.Ordinal)
+        let endpoints = startup.IndexOf(".UseEndpoints(", StringComparison.Ordinal)
+
+        Assert.That(routing, Is.GreaterThanOrEqualTo 0)
+        Assert.That(validateIds, Is.GreaterThan routing)
+        Assert.That(registrationIndex, Is.GreaterThan validateIds)
+        Assert.That(endpoints, Is.GreaterThan registrationIndex)
+
+        Assert.That(
+            startup
+                .Substring(registrationIndex, endpoints - registrationIndex)
+                .Trim(),
+            Is.EqualTo registration
+        )

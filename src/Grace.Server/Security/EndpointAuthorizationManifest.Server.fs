@@ -320,6 +320,11 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/repository/undelete" Authenticated
             |> openWhenRepositoryDeleted
             endpoint
+                "POST"
+                "/branch/revealReference"
+                (AnyOf [ Authorized(BranchAdmin, Branch)
+                         Authorized(BranchWrite, Branch) ])
+            endpoint
                 "GET"
                 "/usage/storage"
                 (AnyOf [ Authorized(OwnerAdmin, Owner)

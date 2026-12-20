@@ -27,6 +27,7 @@ module Text =
         | BranchNameIsRequired
         | CheckpointIsDisabled
         | CommitIsDisabled
+        | ContributorOwnedWorkIsNotEnabled
         | CreatingNewDirectoryVersions
         | CreatingSaveReference
         | DeleteReasonIsRequired

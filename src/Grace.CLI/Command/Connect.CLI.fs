@@ -950,6 +950,7 @@ module Connect =
                             OrganizationName = ""
                             RepositoryId = string repo.RepositoryId
                             RepositoryName = repo.RepositoryName
+                            ReferenceId = read.ReferenceId
                             FileVersion = file
                             OutputStream = Some output
                             CorrelationId = correlationId
@@ -967,7 +968,10 @@ module Connect =
                                 OwnerId = request.OwnerId,
                                 OrganizationId = request.OrganizationId,
                                 RepositoryId = request.RepositoryId,
-                                FileVersion = file,
+                                ReferenceId = read.ReferenceId,
+                                RelativePath = file.RelativePath,
+                                Sha256Hash = file.Sha256Hash,
+                                Blake3Hash = file.Blake3Hash,
                                 CorrelationId = correlationId
                             )
 

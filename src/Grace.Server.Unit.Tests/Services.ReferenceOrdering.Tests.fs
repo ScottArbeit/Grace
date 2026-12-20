@@ -162,12 +162,26 @@ type ServicesReferenceOrderingTests() =
                   "getReferencesByDirectoryVersionId"
                   "getReferenceHistories" ]
 
+        // The DirectoryVersion visibility walk asks only whether any row is a confirmed path, so it reads rows in any order
+        // and stops at the first one confirmed. It must never limit rows, or a path past the limit would read as missing.
+        let anyRowReaders = set [ "scanReferencesOnDirectoryVersions" ]
+
+        for query in
+            referenceQueries ()
+            |> Array.filter (fun query -> anyRowReaders.Contains query.FunctionName) do
+            Assert.That(
+                Regex.IsMatch(query.QueryText, @"\b(TOP|OFFSET|LIMIT)\b", RegexOptions.IgnoreCase),
+                Is.False,
+                $"{query.FunctionName} reads every match until a path is confirmed, so its query never limits rows."
+            )
+
         // Boundary-second reads are unordered; they are checked against their top query separately.
         let queries =
             referenceQueries ()
             |> Array.filter (fun query ->
                 not (query.QueryText.Contains("STARTSWITH(c.State[0].Metadata.Timestamp", StringComparison.Ordinal))
-                && not (unorderedReaders.Contains query.FunctionName))
+                && not (unorderedReaders.Contains query.FunctionName)
+                && not (anyRowReaders.Contains query.FunctionName))
 
         let unorderedQueries =
             referenceQueries ()
@@ -210,10 +224,14 @@ type ServicesReferenceOrderingTests() =
             "The shared reader returns only after draining every page."
         )
 
-        Assert.That(functionBody "queryReferenceDtos", Does.Contain("queryReferences projectReferenceEvents queryDefinition"))
+        Assert.That(functionBody "queryReferenceDtos", Does.Contain("queryReferences repositoryId projectReferenceEvents queryDefinition"))
 
         for reader in unorderedReaders do
-            Assert.That(functionBody reader, Does.Match(@"\bqueryReference(?:s \w+|Dtos) queryDefinition\b"), $"{reader} reads through the draining reader.")
+            Assert.That(
+                functionBody reader,
+                Does.Match(@"\bqueryReference(?:s repositoryId \w+|Dtos repositoryId) queryDefinition\b"),
+                $"{reader} reads through the draining reader."
+            )
 
         let createdEvent = document.GetProperty("State")[0]
 
@@ -236,7 +254,8 @@ type ServicesReferenceOrderingTests() =
                     "getLatestReferenceByReferenceTypes"
                     "getLatestReferenceOfEachTypeInOneQuery"
                     "getLatestReferenceByType"
-                    "getLatestPromotion"
+                    // #638 moved getLatestPromotion's query here; getLatestPromotion supplies its authority predicate.
+                    "getLatestPromotionByPredicate"
                     "findLatestPromotion"
                 |]
             )
@@ -278,23 +297,171 @@ type ServicesReferenceOrderingTests() =
         let document = storedReferenceDocument ()
         let queries = referenceQueries ()
 
+        // The DirectoryVersion visibility walk reads References by root across Branches; it confirms every row through its
+        // own Branch and Reference before the row counts.
+        let crossBranchReaders = set [ "scanReferencesOnDirectoryVersions" ]
+
         Assert.Multiple(
             Action (fun () ->
                 for query in queries do
                     Assert.That(query.QueryText, Does.Contain("c.PartitionKey = @partitionKey"), $"{query.FunctionName} must stay in the Repository.")
                     Assert.That(query.QueryText, Does.Contain("c.PartitionKey2 = @grainType"), $"{query.FunctionName} must stay on Reference documents.")
 
-                    Assert.That(
-                        query.QueryText,
-                        Does.Contain("STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)"),
-                        $"{query.FunctionName} must stay on one branch."
-                    )
+                    if not (crossBranchReaders.Contains query.FunctionName) then
+                        Assert.That(
+                            query.QueryText,
+                            Does.Contain("STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)"),
+                            $"{query.FunctionName} must stay on one branch."
+                        )
 
                     for path in
                         Regex.Matches(query.QueryText, @"c\.State\[0\][\w\.\[\]]*")
                         |> Seq.map (fun m -> m.Value)
                         |> Seq.distinct do
                         Assert.That((tryResolve document path).IsSome, Is.True, $"{query.FunctionName} reads {path}, which must exist in the stored document."))
+        )
+
+    /// Verifies the visibility facts the DirectoryVersion walk's grant-free filter reads exist where it reads them in a
+    /// stored Reference: the inherited facts Branch creation records in the Created event's metadata, and the event
+    /// property a reveal is stored under. A wrong path would only widen the filter, so this is what makes it save work.
+    [<Test>]
+    member _.ReachabilityFilterReadsTheStoredVisibilityFacts() =
+        let properties = Dictionary<string, string>()
+        properties["InheritedVisibility"] <- $"{Grace.Types.Visibility.ResourceVisibility.Private}"
+        properties["InheritedOwnership"] <- $"{Grace.Types.Visibility.ResourceOwnership.ContributorOwned}"
+        properties["InheritedCreatorUserId"] <- "creator-user"
+
+        let created =
+            ReferenceEventType.Created(
+                Guid.NewGuid(),
+                Guid.NewGuid(),
+                Guid.NewGuid(),
+                repositoryId,
+                branchId,
+                Guid.NewGuid(),
+                Sha256Hash "abcdef0123456789",
+                Blake3Hash "0123456789abcdef",
+                ReferenceType.Save,
+                ReferenceText "stored visibility facts",
+                [],
+                System.Text.Json.Serialization.Skippable.Skip
+            )
+
+        let createdEvent =
+            let stored = referenceEvent created createdAt
+            { stored with Metadata = { stored.Metadata with Properties = properties } }
+
+        let revealed =
+            referenceEvent
+                (ReferenceEventType.Revealed(
+                    "operation",
+                    "revealer",
+                    "reason",
+                    Grace.Types.Visibility.ResourceVisibility.Private,
+                    Grace.Types.Visibility.ResourceVisibility.Public
+                ))
+                createdAt
+
+        let state = ReferenceEventValue()
+        state.State <- [| createdEvent; revealed |]
+        let document = JsonSerializer.SerializeToElement(state, Constants.JsonSerializerOptions)
+        let servicesSource = File.ReadAllText(Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Actors", "Services.Actor.fs")))
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(servicesSource, Does.Contain("let properties = \"c.State[0].Metadata.Properties\""))
+
+                for name, expected in
+                    [
+                        "InheritedVisibility", "Private"
+                        "InheritedOwnership", "ContributorOwned"
+                        "InheritedCreatorUserId", "creator-user"
+                    ] do
+                    Assert.That(servicesSource, Does.Contain($"{{properties}}.{name}"), $"The filter reads {name}.")
+
+                    match tryResolve document $"c.State[0].Metadata.Properties.{name}" with
+                    | Some value -> Assert.That(value.GetString(), Is.EqualTo expected, name)
+                    | None -> Assert.Fail $"A stored Reference has no c.State[0].Metadata.Properties.{name}."
+
+                Assert.That(servicesSource, Does.Contain("IS_DEFINED(e.Event.revealed)"))
+
+                Assert.That(
+                    (tryResolve document "c.State[1].Event.revealed")
+                        .IsSome,
+                    Is.True,
+                    "A stored reveal is the Event property 'revealed'."
+                ))
+        )
+
+    /// Verifies Reference reads are routed to the repository's partition and otherwise keep the shared query options.
+    [<Test>]
+    member _.ReferenceQueryOptionsRouteToTheRepositoryPartitionAndKeepTheSharedOptions() =
+        let shared =
+            Microsoft.Azure.Cosmos.QueryRequestOptions(
+                MaxItemCount = 7,
+                PopulateIndexMetrics = true,
+                MaxConcurrency = 3,
+                ConsistencyLevel = Microsoft.Azure.Cosmos.ConsistencyLevel.Session
+            )
+
+        let options = routeToRepositoryPartition shared repositoryId
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(options.PartitionKey.HasValue, Is.True, "Reference reads name their partition.")
+
+                Assert.That(
+                    options.PartitionKey.Value,
+                    Is.EqualTo(
+                        Microsoft
+                            .Azure
+                            .Cosmos
+                            .PartitionKeyBuilder()
+                            .Add(string repositoryId)
+                            .Add(Grace.Actors.Constants.StateName.Reference)
+                            .Build()
+                    )
+                )
+
+                Assert.That(options.MaxItemCount, Is.EqualTo(shared.MaxItemCount), "Routing never changes page size.")
+                Assert.That(options.PopulateIndexMetrics, Is.EqualTo(shared.PopulateIndexMetrics))
+                Assert.That(options.MaxConcurrency, Is.EqualTo(shared.MaxConcurrency))
+                Assert.That(options.ConsistencyLevel, Is.EqualTo(shared.ConsistencyLevel))
+                Assert.That(Object.ReferenceEquals(options, shared), Is.False, "Each read gets its own options.")
+                Assert.That(shared.PartitionKey.HasValue, Is.False, "The shared options stay unrouted."))
+        )
+
+    /// Verifies every Reference query iterator in Services is routed to the partition its query already filters on.
+    [<Test>]
+    member _.EveryReferenceQueryIteratorIsRoutedToItsRepositoryPartition() =
+        let servicesSource = File.ReadAllText(Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Actors", "Services.Actor.fs")))
+
+        // The options each Reference iterator is opened with, whether the call spans one line or several.
+        let requestOptionsArguments =
+            Regex.Matches(servicesSource, @"GetItemQueryIterator<ReferenceEventValue>\(\s*\w+,\s*requestOptions\s*=\s*([^\r\n]+?)\s*\)")
+            |> Seq.map (fun m -> m.Groups[1].Value)
+            |> Seq.toArray
+
+        Assert.That(
+            Regex
+                .Matches(
+                    servicesSource,
+                    @"GetItemQueryIterator<ReferenceEventValue>\("
+                )
+                .Count,
+            Is.EqualTo(requestOptionsArguments.Length),
+            "Every Reference iterator names its options."
+        )
+
+        // findLatestPromotion builds its own partition-routed paged options, checked by the ordering test above.
+        Assert.That(
+            requestOptionsArguments,
+            Is.EquivalentTo(
+                Array.append
+                    (Array.replicate (requestOptionsArguments.Length - 1) "routeToRepositoryPartition queryRequestOptions repositoryId")
+                    [| "requestOptions" |]
+            ),
+            "Reference iterators never use the unrouted options."
         )
 
     /// Characterizes the stored EventMetadata.Timestamp text: NodaTime's extended ISO pattern trims trailing fractional zeros.

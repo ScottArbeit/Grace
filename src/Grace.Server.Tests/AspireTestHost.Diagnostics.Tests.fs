@@ -2,6 +2,7 @@ namespace Grace.Server.TestDiagnostics
 
 open Aspire.Hosting.ApplicationModel
 open Aspire.Hosting.Testing
+open Azure.Messaging.ServiceBus.Administration
 open Grace.Server.Tests
 open Grace.Shared
 open Microsoft.Extensions.Configuration
@@ -76,6 +77,62 @@ module OrleansPortExpectations =
 [<TestFixture>]
 type AspireTestHostDiagnosticsTests() =
 
+    /// Only confirmed creates permit deletion, even when subscription setup interrupts startup.
+    [<TestCase("conflict", "create")>]
+    [<TestCase("timeout", "create")>]
+    [<TestCase("subscription", "create|own|grace-server|grace-server-tests|delete")>]
+    [<TestCase("success", "create|own|grace-server|grace-server-tests|dispose|delete")>]
+    member _.TopicCleanupRequiresConfirmedCreation(scenario: string, expected: string) =
+        task {
+            let calls = ResizeArray<string>()
+
+            let failure =
+                if scenario = "timeout" then
+                    TimeoutException() :> exn
+                else
+                    InvalidOperationException(scenario) :> exn
+
+            let admin =
+                { new ServiceBusAdministrationClient() with
+                    override _.CreateTopicAsync(_: CreateTopicOptions, _: Threading.CancellationToken) =
+                        calls.Add("create")
+
+                        match scenario with
+                        | "conflict"
+                        | "timeout" -> Task.FromException<Azure.Response<TopicProperties>>(failure)
+                        | _ -> Task.FromResult<Azure.Response<TopicProperties>>(null)
+
+                    override _.CreateSubscriptionAsync(options: CreateSubscriptionOptions, _: Threading.CancellationToken) =
+                        calls.Add(options.SubscriptionName)
+
+                        if scenario = "subscription"
+                           && options.SubscriptionName = "grace-server-tests" then
+                            Task.FromException<Azure.Response<SubscriptionProperties>>(failure)
+                        else
+                            Task.FromResult<Azure.Response<SubscriptionProperties>>(null)
+                }
+
+            let mutable cleanup = fun () -> Task.FromResult(())
+
+            /// Register deletion at the same boundary as fixture startup.
+            let acquired () =
+                calls.Add("own")
+                cleanup <- fun () -> task { calls.Add("delete") }
+
+            let mutable error = None
+
+            try
+                do! AspireTestHost.createTestServiceBusTopicAsync admin "offline" "grace-server" acquired
+            with
+            | ex -> error <- Some ex
+
+            /// Only a completed startup has a running host to dispose.
+            let dispose () = task { if error.IsNone then calls.Add("dispose") }
+            do! AspireTestHost.FixtureLifecycle.cleanupAsync dispose cleanup
+            Assert.That(String.Join("|", calls), Is.EqualTo(expected))
+            if scenario <> "success" then Assert.That(error.Value, Is.SameAs(failure))
+        }
+
     /// Recovers the server after offline preparation fails and retains the preparation error for reporting after readiness.
     [<Test>]
     member _.OfflinePreparationFailureStillStartsServer() =
@@ -116,6 +173,128 @@ type AspireTestHostDiagnosticsTests() =
                 )
             )
         }
+
+    /// A restart that fails before HTTP readiness rethrows its original failure unchanged and records one cause for later
+    /// fixtures, naming the phase and typed state but never the failure's own message.
+    [<Test>]
+    member _.RestartFailureBeforeReadinessIsRecordedWithoutItsMessage() =
+        task {
+            let recorded = ResizeArray<string>()
+            let original = InvalidOperationException("Failed to stop resource 'grace-server-secret' with key=hidden")
+
+            let restart (progress: AspireTestHost.RestartProgress) =
+                task {
+                    progress.Phase <- "stop-command"
+                    return raise original
+                }
+
+            let! thrown =
+                Assert.ThrowsAsync<InvalidOperationException> (fun () ->
+                    AspireTestHost.failClosedUnlessReadyAsync recorded.Add (fun () -> "state=Running") restart :> Task)
+
+            Assert.That(thrown, Is.SameAs(original))
+            Assert.That(recorded, Has.Count.EqualTo(1))
+            Assert.That(recorded[0], Does.Contain("phase=stop-command"))
+            Assert.That(recorded[0], Does.Contain("state=Running"))
+            Assert.That(recorded[0], Does.Not.Contain("secret"))
+            Assert.That(recorded[0], Does.Not.Contain("hidden"))
+        }
+
+    /// A failure reported after Grace.Server reached HTTP readiness, such as a failed offline edit, leaves the shared host
+    /// usable, and a restart that succeeds records nothing.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    member _.RestartThatReachedReadinessRecordsNothing(failsAfterReadiness: bool) =
+        task {
+            let recorded = ResizeArray<string>()
+            let original = InvalidOperationException("offline preparation failed")
+
+            let restart (progress: AspireTestHost.RestartProgress) =
+                task {
+                    progress.Ready <- true
+                    if failsAfterReadiness then raise original
+                    return 42
+                }
+
+            if failsAfterReadiness then
+                let! thrown =
+                    Assert.ThrowsAsync<InvalidOperationException> (fun () ->
+                        AspireTestHost.failClosedUnlessReadyAsync recorded.Add (fun () -> "unused") restart :> Task)
+
+                Assert.That(thrown, Is.SameAs(original))
+            else
+                let! result = AspireTestHost.failClosedUnlessReadyAsync recorded.Add (fun () -> "unused") restart
+                Assert.That(result, Is.EqualTo(42))
+
+            Assert.That(recorded, Is.Empty)
+        }
+
+    /// A client created while the shared host was healthy, like the namespace setup's cached Client, sends nothing once
+    /// a restart leaves the host unready, and reports the recorded cause instead. Both HttpClient entry points are
+    /// covered: SendAsync, and the synchronous Send that a DelegatingHandler would otherwise pass straight through.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    member _.CachedClientRefusesToSendAfterTheSharedHostBecomesUnready(synchronous: bool) =
+        task {
+            let mutable unready: string option = None
+            let mutable sent = 0
+
+            let inner =
+                { new Net.Http.HttpMessageHandler() with
+                    override _.SendAsync(_, _) =
+                        sent <- sent + 1
+                        Task.FromResult(new Net.Http.HttpResponseMessage(Net.HttpStatusCode.OK))
+
+                    override _.Send(_, _) =
+                        sent <- sent + 1
+                        new Net.Http.HttpResponseMessage(Net.HttpStatusCode.OK)
+                }
+
+            use client =
+                new Net.Http.HttpClient(new AspireTestHost.SharedServerUnreadyGuard((fun () -> unready), inner), BaseAddress = Uri("http://127.0.0.1:1"))
+
+            /// Sends one request through the entry point under test.
+            let send () =
+                let request = new Net.Http.HttpRequestMessage(Net.Http.HttpMethod.Get, "/healthz")
+
+                if synchronous then
+                    Task.FromResult(client.Send(request))
+                else
+                    client.SendAsync(request)
+
+            use! healthy = send ()
+            Assert.That(healthy.StatusCode, Is.EqualTo(Net.HttpStatusCode.OK))
+
+            unready <- Some "Grace.Server restart failed before HTTP readiness: phase=stop command."
+            let! refused = Assert.ThrowsAsync<InvalidOperationException>(fun () -> send () :> Task)
+
+            Assert.That(refused.Message, Does.Contain("phase=stop command"))
+            Assert.That(sent, Is.EqualTo(1), "The request after the failure must not reach the server.")
+        }
+
+    /// Hosted tests are refused before they run once the shared host is unready; tests outside the hosted namespace, and
+    /// every test while the host is healthy, run normally.
+    [<TestCase("Grace.Server.Tests.AccessServerTests.SomeTest", true, true)>]
+    [<TestCase("Grace.Server.Tests.AccessServerTests.SomeTest", false, false)>]
+    [<TestCase("Grace.Server.TestDiagnostics.AspireTestHostDiagnosticsTests.SomeTest", true, false)>]
+    member _.HostedTestsAreRefusedOnlyWhileTheSharedHostIsUnready(fullName: string, unready: bool, refused: bool) =
+        let reason = if unready then Some "phase=stop command" else None
+        let refusal = AspireTestHost.hostedTestRefusal fullName reason
+        Assert.That(refusal.IsSome, Is.EqualTo(refused))
+
+        if refused then Assert.That(refusal.Value, Does.Contain("phase=stop command"))
+
+    /// Resource state facts name only known Aspire states; any other state text is reported as "other".
+    [<TestCase("Running", "state=Running")>]
+    [<TestCase("Exited", "state=Exited")>]
+    [<TestCase("Stopping", "state=Stopping")>]
+    [<TestCase("Failed: key=hidden", "state=other")>]
+    [<TestCase("", "state=none")>]
+    member _.StateFactsNameOnlyKnownStates(state: string, expected: string) =
+        let facts = AspireTestHost.formatStateFacts state None (Some 3) true
+        Assert.That(facts, Does.StartWith(expected))
+        Assert.That(facts, Does.Contain("health=none; exitCode=3; stopTimestamp=present"))
+        Assert.That(facts, Does.Not.Contain("hidden"))
 
     /// Verifies isolated lifecycle cleanup attempts every step and preserves both failures.
     [<Test>]

@@ -8,6 +8,7 @@ open Grace.Types.Branch
 open Grace.Types.Common
 open Grace.Types.Reference
 open Grace.Types.Repository
+open Grace.Types.Visibility
 open NodaTime
 open NUnit.Framework
 open Orleans.Runtime
@@ -766,10 +767,40 @@ type BranchActorReferenceRetryTests() =
                 ReferenceType.Commit
             ]
 
-        let created = BranchEventType.Created(branchId, branchName, parentBranchId, basedOn, ownerId, organizationId, repositoryId, permissions)
+        let visibility = ResourceVisibility.Public
+        let ownership = ResourceOwnership.RepositoryOwned
+        let creatorUserId = UserId "immutable-create-creator"
+
+        let created =
+            BranchEventType.Created(
+                branchId,
+                branchName,
+                parentBranchId,
+                basedOn,
+                ownerId,
+                organizationId,
+                repositoryId,
+                permissions,
+                visibility,
+                ownership,
+                creatorUserId
+            )
 
         let exact =
-            BranchCommand.Create(branchId, branchName, parentBranchId, basedOn, createReferenceId, ownerId, organizationId, repositoryId, List.rev permissions)
+            BranchCommand.Create(
+                branchId,
+                branchName,
+                parentBranchId,
+                basedOn,
+                createReferenceId,
+                ownerId,
+                organizationId,
+                repositoryId,
+                List.rev permissions,
+                visibility,
+                ownership,
+                creatorUserId
+            )
 
         let conflicting =
             BranchCommand.Create(
@@ -781,7 +812,10 @@ type BranchActorReferenceRetryTests() =
                 ownerId,
                 organizationId,
                 repositoryId,
-                permissions
+                permissions,
+                visibility,
+                ownership,
+                creatorUserId
             )
 
         let conflictingPermissions =
@@ -794,12 +828,39 @@ type BranchActorReferenceRetryTests() =
                 ownerId,
                 organizationId,
                 repositoryId,
-                [ ReferenceType.Promotion ]
+                [ ReferenceType.Promotion ],
+                visibility,
+                ownership,
+                creatorUserId
             )
+
+        /// Builds a create command that matches the durable creation except for one visibility fact.
+        let createWithVisibilityFacts commandVisibility commandOwnership commandCreatorUserId =
+            BranchCommand.Create(
+                branchId,
+                branchName,
+                parentBranchId,
+                basedOn,
+                createReferenceId,
+                ownerId,
+                organizationId,
+                repositoryId,
+                permissions,
+                commandVisibility,
+                commandOwnership,
+                commandCreatorUserId
+            )
+
+        let conflictingVisibility = createWithVisibilityFacts ResourceVisibility.Private ownership creatorUserId
+        let conflictingOwnership = createWithVisibilityFacts visibility ResourceOwnership.ContributorOwned creatorUserId
+        let conflictingCreator = createWithVisibilityFacts visibility ownership (UserId "different-creator")
 
         Assert.That(createCommandMatchesCreationEvent created exact, Is.True)
         Assert.That(createCommandMatchesCreationEvent created conflicting, Is.False)
         Assert.That(createCommandMatchesCreationEvent created conflictingPermissions, Is.False)
+        Assert.That(createCommandMatchesCreationEvent created conflictingVisibility, Is.False)
+        Assert.That(createCommandMatchesCreationEvent created conflictingOwnership, Is.False)
+        Assert.That(createCommandMatchesCreationEvent created conflictingCreator, Is.False)
 
     /// Verifies the newest projectable Promotion or Rebase transition exclusively chooses public BasedOn.
     [<Test>]
@@ -852,6 +913,49 @@ type BranchActorReferenceRetryTests() =
                 .GetResult()
 
         Assert.That(rebuilt, Is.EqualTo(Some currentPromotion))
+
+    /// The Branch actor's own projection takes a succeeded PromotionSet's terminal Promotion only when it can publish
+    /// branch authority (#638), from the query or from the durable slot. Main's shared rule, which Connect selection
+    /// uses, still accepts the same Promotion.
+    [<Test>]
+    member _.ActorProjectionSkipsTerminalPromotionThatCannotPublishBranchAuthority() =
+        let promotionSetId = Guid.Parse("92929292-7300-4000-8000-929292929292")
+
+        let terminalPromotion =
+            { persistedCommitAt (Guid.Parse("93939393-7300-4000-8000-939393939393")) later with
+                ReferenceType = ReferenceType.Promotion
+                CreatedAt = later
+                Links =
+                    [
+                        ReferenceLinkType.IncludedInPromotionSet promotionSetId
+                        ReferenceLinkType.PromotionSetTerminal promotionSetId
+                    ]
+            }
+
+        let privateTerminal = { terminalPromotion with Visibility = ResourceVisibility.Private; Ownership = ResourceOwnership.ContributorOwned }
+
+        let publicTerminal = { terminalPromotion with Visibility = ResourceVisibility.Public; Ownership = ResourceOwnership.RepositoryOwned }
+
+        let succeeded (readId: PromotionSetId) =
+            Assert.That(readId, Is.EqualTo(promotionSetId))
+            Task.FromResult(Grace.Types.PromotionSet.PromotionSetStatus.Succeeded, Some terminalPromotion.ReferenceId)
+
+        /// Rebuilds through the given finder with one query page and the given durable slot.
+        let rebuild finder (queried: ReferenceDto) (durable: ReferenceDto option) =
+            let pages = Queue<ReferenceDto array>([ [| queried |] ])
+
+            let source: Grace.Actors.Services.ReferencePageSource =
+                { HasMoreResults = (fun () -> pages.Count > 0); ReadNextAsync = (fun () -> Task.FromResult(pages.Dequeue())) }
+
+            let search qualifies = Grace.Actors.Services.findNewestQualifyingReferenceWithAsync qualifies source
+
+            let rebuilt: Task<ReferenceDto option> = finder search (fun () -> Task.FromResult durable) succeeded
+            rebuilt.GetAwaiter().GetResult()
+
+        Assert.That(rebuild findAuthoritativeProjectablePromotionFromBranchReads privateTerminal None, Is.EqualTo(None))
+        Assert.That(rebuild findAuthoritativeProjectablePromotionFromBranchReads privateTerminal (Some privateTerminal), Is.EqualTo(None))
+        Assert.That(rebuild findAuthoritativeProjectablePromotionFromBranchReads publicTerminal None, Is.EqualTo(Some publicTerminal))
+        Assert.That(rebuild findProjectablePromotionFromBranchReads privateTerminal None, Is.EqualTo(Some privateTerminal))
 
     /// A Save just applied to the Branch stays its LatestSave while the latest-Reference query still returns an older
     /// Save, so a Branch read right after a save never moves LatestSave backward (#1180).
@@ -2660,6 +2764,7 @@ type ReferenceLibraryAnchorProofTests() =
 
     /// (iii) The `/branch/getReference` body, written by the result writer that route uses, has exactly the Reference
     /// fields it had before anchors, even for a Reference whose Created event recorded an anchor.
+    /// Those fields include the visibility fields #638 adds to ReferenceDto.
     [<Test>]
     member _.GetReferenceBodyCarriesNoLibraryAnchor() =
         task {
@@ -2732,6 +2837,13 @@ type ReferenceLibraryAnchorProofTests() =
                                 "ReferenceType"
                                 "ReferenceText"
                                 "Links"
+                                "Visibility"
+                                "Ownership"
+                                "CreatorUserId"
+                                "LastRevealOperationId"
+                                "RevealedBy"
+                                "RevealedAt"
+                                "RevealReason"
                                 "CreatedBy"
                                 "CreatedAt"
                                 "UpdatedAt"
@@ -3205,10 +3317,22 @@ type ReferenceLibraryAnchorProofTests() =
                     else
                         failwith $"Unexpected grain {grainInterface.Name}.")
 
+            // #638's branch and Reference visibility checks ask whether the caller administers the branch; this caller does
+            // not. The Reference carries no inherited visibility, so it stays public and the route still returns it.
+            let evaluator =
+                { new Grace.Server.Security.IGracePermissionEvaluator with
+                    member _.CheckForRouteAsync(_, _, _, _) = failwith "Unexpected route check in direct handler."
+                    member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Unexpected caller visibility check in direct handler."
+
+                    member _.CheckAsync(_, _, _, _) =
+                        Task.FromResult(Grace.Server.Security.Decided(Grace.Types.Authorization.Denied "The test caller has no branch administration."))
+                }
+
             use services =
                 ServiceCollection()
                     .AddGiraffe()
                     .AddSingleton<Json.ISerializer>(Json.Serializer(Grace.Shared.Constants.JsonSerializerOptions))
+                    .AddSingleton<Grace.Server.Security.IGracePermissionEvaluator>(evaluator)
                     .BuildServiceProvider()
 
             let context = DefaultHttpContext()
@@ -3529,7 +3653,10 @@ type BranchProjectionRebuildTests() =
                      ownerId,
                      organizationId,
                      repositoryId,
-                     permissions
+                     permissions,
+                     ResourceVisibility.Public,
+                     ResourceOwnership.RepositoryOwned,
+                     UserId String.Empty
                  )
              Metadata = metadata
          }: BranchEvent)
@@ -3886,7 +4013,10 @@ type FreshRepositoryDefaultConnectTests() =
                 ReferenceType.Promotion
                 ReferenceType.Tag
                 ReferenceType.External
-            |]
+            |],
+            ResourceVisibility.Private,
+            ResourceOwnership.RepositoryOwned,
+            UserId String.Empty
         )
 
     let promoted (referenceDto: ReferenceDto) =
@@ -4587,7 +4717,10 @@ type BranchExactSaveRetryTests() =
                      ownerId,
                      organizationId,
                      repositoryId,
-                     [| ReferenceType.Save |]
+                     [| ReferenceType.Save |],
+                     ResourceVisibility.Public,
+                     ResourceOwnership.RepositoryOwned,
+                     UserId String.Empty
                  )
              Metadata = metadata
          }: BranchEvent)
@@ -4795,8 +4928,21 @@ type BranchGetReferenceRouteTests() =
                     | "Get" -> box (Task.FromResult stored)
                     | name -> failwith $"Unexpected Reference call {name}.")
 
+            let branchCalls = List<string>()
+
+            // #638 reads the requested branch to check it is observable, then the Reference's own branch to check the
+            // Reference is.
             let branch =
-                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IBranchActor> (fun methodInfo _ -> failwith $"Unexpected Branch call {methodInfo.Name}.")
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IBranchActor> (fun methodInfo _ ->
+                    branchCalls.Add methodInfo.Name
+
+                    match methodInfo.Name with
+                    | "Get" ->
+                        box (
+                            Task.FromResult
+                                { BranchDto.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId; BranchId = branchId }
+                        )
+                    | name -> failwith $"Unexpected Branch call {name}.")
 
             let turns = SimulatedGrainTurns("get-reference", TimeSpan.FromSeconds 30.0)
             let branchGrainId = GrainId.Create(GrainType.Create("branch"), GrainIdKeyExtensions.CreateGuidKey(branchId))
@@ -4811,10 +4957,22 @@ type BranchGetReferenceRouteTests() =
                     else
                         failwith $"Unexpected grain {grainInterface.Name}.")
 
+            // #638's branch and Reference visibility checks ask whether the caller administers the branch; this caller does
+            // not. The branch is repository-owned and the Reference carries no inherited visibility, so the route still returns it.
+            let evaluator =
+                { new Grace.Server.Security.IGracePermissionEvaluator with
+                    member _.CheckForRouteAsync(_, _, _, _) = failwith "Unexpected route check in direct handler."
+                    member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Unexpected caller visibility check in direct handler."
+
+                    member _.CheckAsync(_, _, _, _) =
+                        Task.FromResult(Grace.Server.Security.Decided(Grace.Types.Authorization.Denied "The test caller has no branch administration."))
+                }
+
             use services =
                 ServiceCollection()
                     .AddGiraffe()
                     .AddSingleton<Json.ISerializer>(Json.Serializer(Grace.Shared.Constants.JsonSerializerOptions))
+                    .AddSingleton<Grace.Server.Security.IGracePermissionEvaluator>(evaluator)
                     .BuildServiceProvider()
 
             let context = DefaultHttpContext()
@@ -4878,6 +5036,12 @@ type BranchGetReferenceRouteTests() =
                     Assert.That(context.Response.StatusCode, Is.EqualTo(StatusCodes.Status200OK), body)
                     Assert.That(decodeError, Is.Empty, $"The body decodes as GraceReturnValue<ReferenceDto>. Body: {body}")
                     Assert.That(List.toArray (List.ofSeq referenceCalls), Is.EqualTo([| "Get" |]), "The route makes one Reference actor call.")
+
+                    Assert.That(
+                        List.toArray (List.ofSeq branchCalls),
+                        Is.EqualTo([| "Get"; "Get" |]),
+                        "#638 reads the requested branch, then the Reference's branch."
+                    )
 
                     match decoded with
                     | Some returnValue ->
@@ -5026,7 +5190,10 @@ type BranchDeleteReferenceCascadeTests() =
                      ownerId,
                      organizationId,
                      repositoryId,
-                     [| ReferenceType.Save |]
+                     [| ReferenceType.Save |],
+                     ResourceVisibility.Public,
+                     ResourceOwnership.RepositoryOwned,
+                     UserId String.Empty
                  )
              Metadata = metadata
          }: BranchEvent)
@@ -5116,7 +5283,7 @@ type BranchDeleteReferenceCascadeTests() =
                         events
                         |> List.tryPick (fun branchEvent ->
                             match branchEvent.Event with
-                            | BranchEventType.Created (_, _, parentBranchId, _, _, _, _, _) -> Some $"{parentBranchId}"
+                            | BranchEventType.Created (_, _, parentBranchId, _, _, _, _, _, _, _, _) -> Some $"{parentBranchId}"
                             | _ -> None)
 
                     parentBranchId = parameter "@parentBranchId"
