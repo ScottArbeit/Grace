@@ -401,27 +401,18 @@ module PromotionSet =
                     else
                         Branch.readPromotionSetOutcome promotionSetDto.RepositoryId this.correlationId setId
 
-                let! latestPromotion =
-                    findLatestPromotion (Branch.findLatestProjectablePromotionIn readOutcome) promotionSetDto.RepositoryId promotionSetDto.TargetBranchId
+                let repositoryId, branchId = promotionSetDto.RepositoryId, promotionSetDto.TargetBranchId
+                let branch = Branch.CreateActorProxy branchId repositoryId this.correlationId
+                let! slot = branch.GetLatestPromotion this.correlationId
+                let! latestPromotion = Branch.findLatestPromotionWithSlot repositoryId branchId slot this.correlationId readOutcome
 
                 match latestPromotion with
                 | Option.Some promotion -> return promotion.ReferenceId, promotion.DirectoryId
                 | Option.None ->
-                    let branchActorProxy = Branch.CreateActorProxy promotionSetDto.TargetBranchId promotionSetDto.RepositoryId this.correlationId
-                    let! branchDto = branchActorProxy.Get this.correlationId
+                    let! events = branch.GetEvents this.correlationId
 
-                    // The Branch may already see a Promotion missing from the query. Only a Branch without
-                    // a Promotion needs the inherited or latest Reference root and an empty target ID.
-                    if branchDto.LatestPromotion.ReferenceId
-                       <> ReferenceId.Empty then
-                        return branchDto.LatestPromotion.ReferenceId, branchDto.LatestPromotion.DirectoryId
-                    elif branchDto.BasedOn.ReferenceId <> ReferenceId.Empty then
-                        return ReferenceId.Empty, branchDto.BasedOn.DirectoryId
-                    elif branchDto.LatestReference.ReferenceId
-                         <> ReferenceId.Empty then
-                        return ReferenceId.Empty, branchDto.LatestReference.DirectoryId
-                    else
-                        return ReferenceId.Empty, DirectoryVersionId.Empty
+                    let! root = Branch.getUnpromotedBase events this.correlationId
+                    return ReferenceId.Empty, root
             }
 
         /// Returns conflict resolution policy data from the PromotionSet actor state or related storage.

@@ -592,9 +592,86 @@ module Branch =
 
         returnValue
 
-    /// Implements the Orleans grain for branch actor. Orleans admits only MarkForRecompute while another request on this
-    /// activation is suspended (see MayInterleaveWhileBusy), so a PromotionSet that marks this Branch from inside its
-    /// Apply turn never waits on a Branch request that is waiting on that PromotionSet (Issue #1342).
+    /// Finds the newest promotion that can truthfully advance the public Branch projection.
+    let internal findLatestPromotionWithSlot repositoryId branchId (slot: ReferenceDto) correlationId readOutcome =
+        let readCurrentDurablePromotion () =
+            if slot.ReferenceId = ReferenceId.Empty then
+                Task.FromResult<Option<ReferenceDto>> None
+            else
+                task {
+                    let referenceActor = Reference.CreateActorProxy slot.ReferenceId repositoryId correlationId
+
+                    let! referenceDto = referenceActor.Get correlationId
+
+                    if referenceDto.ReferenceId = ReferenceId.Empty then
+                        return None
+                    else
+                        return Some referenceDto
+                }
+
+        findProjectablePromotionFromBranchReads
+            (fun qualifies -> findLatestPromotion (findNewestQualifyingReferenceWithAsync qualifies) repositoryId branchId)
+            readCurrentDurablePromotion
+            readOutcome
+
+    /// Rebuild the Branch with the caller's Promotion selection. A set without a visible Promotion can
+    /// recover the inherited or rebased root without asking the Branch to call back into that set.
+    let private rebuildReferences (events: seq<BranchEvent>) current correlationId readPromotion =
+        task {
+            let durableBranchDto =
+                events
+                |> Seq.fold (fun current event -> BranchDto.UpdateDto event current) BranchDto.Default
+
+            let branchDto = defaultArg current durableBranchDto
+            let referenceTypes = projectionReconstructionReferenceTypes events branchDto
+            let historyOnlyTypes = historyOnlyReconstructionReferenceTypes events branchDto
+
+            // Each type the Branch can prove it reads is one query, as before; the types only its history admits share one.
+            let provenTypes =
+                referenceTypes
+                |> Array.filter (fun referenceType -> not (historyOnlyTypes |> Array.contains referenceType))
+
+            let! provenReferences = getLatestReferenceByReferenceTypes provenTypes branchDto.RepositoryId branchDto.BranchId
+            let! historyOnlyReferences = getLatestReferenceOfEachTypeInOneQuery historyOnlyTypes branchDto.RepositoryId branchDto.BranchId
+            let queriedReferences = Dictionary<ReferenceType, ReferenceDto>()
+
+            for KeyValue (referenceType, referenceDto) in Seq.append provenReferences historyOnlyReferences do
+                queriedReferences[referenceType] <- referenceDto
+
+            let! latestProjectablePromotion = readPromotion ()
+
+            return!
+                projectLatestReferences
+                    branchDto
+                    durableBranchDto
+                    referenceTypes
+                    (queriedReferences :> IReadOnlyDictionary<ReferenceType, ReferenceDto>)
+                    latestProjectablePromotion
+                    (fun referenceId ->
+                        let referenceActorProxy = Reference.CreateActorProxy referenceId branchDto.RepositoryId correlationId
+                        referenceActorProxy.Get correlationId)
+        }
+
+    /// Do not return an incomplete Branch or use it as the starting point for a PromotionSet.
+    let private requireValidProjection (branchDto: BranchDto) =
+        if not (BranchDto.IsValidPublicProjection branchDto) then
+            raise (InvalidOperationException $"Branch '{branchDto.BranchId}' cannot be returned with incomplete or mismatched References.")
+
+        branchDto
+
+    /// With no eligible Promotion, a valid Branch starts at its inherited or rebased Reference.
+    let internal getUnpromotedBase events correlationId =
+        task {
+            let! rebuilt = rebuildReferences events None correlationId (fun () -> Task.FromResult None)
+
+            return
+                (requireValidProjection rebuilt)
+                    .BasedOn
+                    .DirectoryId
+        }
+
+    /// Apply can inspect the Promotion slot and request a rebuild while the Branch is waiting for the
+    /// applying set (Issue #1342). Neither operation rebuilds the Branch or replaces the caller's correlation.
     [<Orleans.Concurrency.MayInterleave("MayInterleaveWhileBusy")>]
     type BranchActor([<PersistentState(StateName.Branch, Constants.GraceActorStorage)>] state: IPersistentState<List<BranchEvent>>) =
         inherit Grain()
@@ -612,69 +689,27 @@ module Branch =
         /// before it.
         let mutable recomputeRequested = false
 
-        /// Finds the newest promotion that can truthfully advance the public Branch projection.
-        let getLatestProjectablePromotion (branchDto: BranchDto) correlationId =
-            let readCurrentDurablePromotion () =
-                if branchDto.LatestPromotion.ReferenceId = ReferenceId.Empty then
-                    Task.FromResult<Option<ReferenceDto>> None
-                else
-                    task {
-                        let referenceActor = Reference.CreateActorProxy branchDto.LatestPromotion.ReferenceId branchDto.RepositoryId correlationId
-
-                        let! referenceDto = referenceActor.Get correlationId
-
-                        if referenceDto.ReferenceId = ReferenceId.Empty then
-                            return None
-                        else
-                            return Some referenceDto
-                    }
-
-            findProjectablePromotionFromBranchReads
-                (fun qualifies -> findLatestPromotion (findNewestQualifyingReferenceWithAsync qualifies) branchDto.RepositoryId branchDto.BranchId)
-                readCurrentDurablePromotion
-                (readPromotionSetOutcome branchDto.RepositoryId correlationId)
-
-        /// Updates the branchDto with the latest reference of each type from the branch.
+        /// Rebuild from Branch history, checking the live Promotion slot against its durable Reference.
         let updateLatestReferences (branchDto: BranchDto) correlationId =
-            task {
-                let durableBranchDto =
-                    state.State
-                    |> Seq.fold (fun current branchEvent -> current |> BranchDto.UpdateDto branchEvent) BranchDto.Default
+            rebuildReferences state.State (Some branchDto) correlationId (fun () ->
+                findLatestPromotionWithSlot
+                    branchDto.RepositoryId
+                    branchDto.BranchId
+                    branchDto.LatestPromotion
+                    correlationId
+                    (readPromotionSetOutcome branchDto.RepositoryId correlationId))
 
-                let referenceTypes = projectionReconstructionReferenceTypes state.State branchDto
-                let historyOnlyTypes = historyOnlyReconstructionReferenceTypes state.State branchDto
-
-                // Each type the Branch can prove it reads is one query, as before; the types only its history admits share one.
-                let provenTypes =
-                    referenceTypes
-                    |> Array.filter (fun referenceType -> not (historyOnlyTypes |> Array.contains referenceType))
-
-                let! provenReferences = getLatestReferenceByReferenceTypes provenTypes branchDto.RepositoryId branchDto.BranchId
-                let! historyOnlyReferences = getLatestReferenceOfEachTypeInOneQuery historyOnlyTypes branchDto.RepositoryId branchDto.BranchId
-                let queriedReferences = Dictionary<ReferenceType, ReferenceDto>()
-
-                for KeyValue (referenceType, referenceDto) in Seq.append provenReferences historyOnlyReferences do
-                    queriedReferences[referenceType] <- referenceDto
-
-                let! latestProjectablePromotion = getLatestProjectablePromotion branchDto correlationId
-
-                return!
-                    projectLatestReferences
-                        branchDto
-                        durableBranchDto
-                        referenceTypes
-                        (queriedReferences :> IReadOnlyDictionary<ReferenceType, ReferenceDto>)
-                        latestProjectablePromotion
-                        (fun referenceId ->
-                            let referenceActorProxy = Reference.CreateActorProxy referenceId branchDto.RepositoryId correlationId
-                            referenceActorProxy.Get correlationId)
-            }
-
-        /// Orleans' interleaving predicate: admits IBranchActor.MarkForRecompute while another request is suspended, and
-        /// nothing else.
+        /// Only the existing recompute flag and a synchronous read of one immutable slot may interleave.
         static member MayInterleaveWhileBusy(request: Orleans.Serialization.Invocation.IInvokable) =
-            request.GetInterfaceType() = typeof<IBranchActor>
-            && request.GetMethod().Name = nameof Unchecked.defaultof<IBranchActor>.MarkForRecompute
+            if request.GetInterfaceType() <> typeof<IBranchActor> then
+                false
+            else
+                let methodName = request.GetMethod().Name
+
+                methodName = nameof Unchecked.defaultof<IBranchActor>.MarkForRecompute
+                || methodName = nameof
+                                    Unchecked.defaultof<IBranchActor>
+                                        .GetLatestPromotion
 
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
@@ -1705,10 +1740,7 @@ module Branch =
                         let! branchDtoWithLatestReferences = updateLatestReferences branchDto correlationId
                         branchDto <- branchDtoWithLatestReferences
 
-                    if not (BranchDto.IsValidPublicProjection branchDto) then
-                        raise (InvalidOperationException $"Branch '{branchDto.BranchId}' cannot be returned with incomplete or mismatched References.")
-
-                    return branchDto
+                    return requireValidProjection branchDto
                 }
 
             /// Returns the parent branch when this branch records one without querying the root-parent sentinel.
@@ -1729,10 +1761,8 @@ module Branch =
                 this.correlationId <- correlationId
                 branchDto.LatestCommit |> returnTask
 
-            /// Returns the latest promotion reference tracked by this branch.
-            member this.GetLatestPromotion correlationId =
-                this.correlationId <- correlationId
-                branchDto.LatestPromotion |> returnTask
+            /// Read the ID and directory from one slot without touching a suspended request's state.
+            member _.GetLatestPromotion _ = branchDto.LatestPromotion |> returnTask
 
             /// Records that the next Get must rebuild the latest-Reference projection. It may run while another request
             /// is suspended, so it sets only recomputeRequested and leaves the DTO and correlation to that request.
