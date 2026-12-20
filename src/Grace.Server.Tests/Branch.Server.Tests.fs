@@ -5100,8 +5100,21 @@ type BranchServer() =
             revealParameters.Reason <- "Reveal reference for annotate hidden-branch oracle regression."
             revealParameters.CorrelationId <- generateCorrelationId ()
 
+            // A Branch the public can't see is not a Reveal target (#638, decision 7). The refusal stores nothing.
             let! revealResponse = creatorClient.PostAsync("/branch/revealReference", createJsonContent revealParameters)
-            do! BranchServerTestHelpers.assertOk revealResponse
+            let! revealResponseBody = revealResponse.Content.ReadAsStringAsync()
+            Assert.That(revealResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), revealResponseBody)
+
+            let revealError = deserialize<GraceError> revealResponseBody
+            Assert.That(revealError.Error, Is.EqualTo("Reference reveal requires a Branch the public can already see."))
+
+            use! creatorReferenceResponse =
+                BranchServerTestHelpers.postBranchReferenceLookupAsync creatorClient repositoryId privateBranchId $"{hiddenReferenceId}"
+
+            do! BranchServerTestHelpers.assertOk creatorReferenceResponse
+            let! creatorReference = deserializeContent<GraceReturnValue<Reference.ReferenceDto>> creatorReferenceResponse
+            Assert.That(creatorReference.ReturnValue.Visibility, Is.EqualTo(ResourceVisibility.Private))
+            Assert.That(creatorReference.ReturnValue.LastRevealOperationId.IsNone, Is.True)
 
             parameters.CorrelationId <- generateCorrelationId ()
 
