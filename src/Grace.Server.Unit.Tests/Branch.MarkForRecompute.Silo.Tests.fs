@@ -96,6 +96,9 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage) =
     /// The silo's grain factory.
     member _.GrainFactory = host.Services.GetRequiredService<IGrainFactory>()
 
+    /// The same activation context the production host exposes to scheduling predicates.
+    member _.GrainContextAccessor = host.Services.GetRequiredService<IGrainContextAccessor>()
+
     /// Starts a single-node localhost silo whose calls time out after `responseTimeout`.
     static member Start(responseTimeout: TimeSpan) =
         task {
@@ -743,6 +746,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
 
             let services =
                 ServiceCollection()
+                    .AddSingleton<IGrainContextAccessor>(silo.GrainContextAccessor)
                     .AddSingleton<Grace.Actors.IApprovalPolicySnapshotResolver>(resolver)
                     .BuildServiceProvider()
 

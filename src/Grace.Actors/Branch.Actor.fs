@@ -670,8 +670,8 @@ module Branch =
                     .DirectoryId
         }
 
-    /// Apply can inspect the Promotion slot and request a rebuild while the Branch is waiting for the
-    /// applying set (Issue #1342). Neither operation rebuilds the Branch or replaces the caller's correlation.
+    /// Apply can inspect the Promotion slot, read stable history during a rebuild and request another
+    /// rebuild while this Branch waits for the applying set. These calls leave the caller's correlation intact.
     [<Orleans.Concurrency.MayInterleave("MayInterleaveWhileBusy")>]
     type BranchActor([<PersistentState(StateName.Branch, Constants.GraceActorStorage)>] state: IPersistentState<List<BranchEvent>>) =
         inherit Grain()
@@ -689,17 +689,41 @@ module Branch =
         /// before it.
         let mutable recomputeRequested = false
 
-        /// Rebuild from Branch history, checking the live Promotion slot against its durable Reference.
-        let updateLatestReferences (branchDto: BranchDto) correlationId =
-            rebuildReferences state.State (Some branchDto) correlationId (fun () ->
-                findLatestPromotionWithSlot
-                    branchDto.RepositoryId
-                    branchDto.BranchId
-                    branchDto.LatestPromotion
-                    correlationId
-                    (readPromotionSetOutcome branchDto.RepositoryId correlationId))
+        /// A rebuild can wait on the very set that needs the inherited root. Branch history is stable
+        /// throughout this read, unlike during persistence when the list can contain an uncommitted event.
+        let mutable rebuilding = false
 
-        /// Only the existing recompute flag and a synchronous read of one immutable slot may interleave.
+        /// Keep the history read exception scoped to reconstruction, including a failed rebuild.
+        let updateLatestReferences (branchDto: BranchDto) correlationId =
+            task {
+                rebuilding <- true
+
+                try
+                    return!
+                        rebuildReferences state.State (Some branchDto) correlationId (fun () ->
+                            findLatestPromotionWithSlot
+                                branchDto.RepositoryId
+                                branchDto.BranchId
+                                branchDto.LatestPromotion
+                                correlationId
+                                (readPromotionSetOutcome branchDto.RepositoryId correlationId))
+                finally
+                    rebuilding <- false
+            }
+
+        /// Expose this activation's rebuild window to the static Orleans scheduling predicate.
+        member private _.IsRebuilding = rebuilding
+
+        /// Only the Branch currently being scheduled can authorize a history read during its rebuild.
+        static member private CanReadHistory() =
+            match hostServiceProvider.GetService(typeof<IGrainContextAccessor>) with
+            | :? IGrainContextAccessor as accessor when not (isNull accessor.GrainContext) ->
+                match accessor.GrainContext.GrainInstance with
+                | :? BranchActor as branch -> branch.IsRebuilding
+                | _ -> false
+            | _ -> false
+
+        /// Writes stay serialized. Only the recompute flag and the two synchronous reads can interleave.
         static member MayInterleaveWhileBusy(request: Orleans.Serialization.Invocation.IInvokable) =
             if request.GetInterfaceType() <> typeof<IBranchActor> then
                 false
@@ -710,6 +734,8 @@ module Branch =
                 || methodName = nameof
                                     Unchecked.defaultof<IBranchActor>
                                         .GetLatestPromotion
+                || (methodName = nameof Unchecked.defaultof<IBranchActor>.GetEvents
+                    && BranchActor.CanReadHistory())
 
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
@@ -967,12 +993,10 @@ module Branch =
 
         interface IBranchActor with
 
-            /// Returns the persisted Branch event stream for replay or audit.
-            member this.GetEvents correlationId =
-                task {
-                    this.correlationId <- correlationId
-                    return state.State :> IReadOnlyList<BranchEvent>
-                }
+            /// Take a snapshot without changing the correlation of a suspended rebuild.
+            member _.GetEvents _ =
+                (state.State.ToArray() :> IReadOnlyList<BranchEvent>)
+                |> returnTask
 
             /// Reports whether this Branch actor has persisted state.
             member this.Exists correlationId =
