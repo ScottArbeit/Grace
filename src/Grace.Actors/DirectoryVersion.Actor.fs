@@ -570,7 +570,16 @@ module DirectoryVersion =
         /// A manifest's counter already holds its maximum unconfirmed removals; deletion stopped before releasing it
         /// and retries later.
         | WaitingForManifestCounterCapacity
+        /// This delivery handled as many positions as it may; the next delivery continues from where it stopped.
+        | BatchLimitReached
         | ReadyToClear
+
+    /// What one reclaim delivery decided, and the position its reminder's next delivery continues from.
+    ///
+    /// A DirectoryVersion with n files' manifests and child links has positions 0 to 2n - 1. Position i < n handles
+    /// item i: removes its edge if present and confirms its manifest release or hands its child its reclaim. Position
+    /// n + i verifies item i's edge is still gone. 2n means every edge was verified absent after the last was removed.
+    type ReclaimOutcome = { Disposition: PhysicalDeletionDisposition; NextPosition: int }
 
     /// Reports whether the counter applied a manifest release or refused it because its pending list is full.
     type ManifestReleaseOutcome =
@@ -586,7 +595,22 @@ module DirectoryVersion =
             ReleaseManifest: DirectoryVersionManifestRelationship -> FileManifest -> EventMetadata -> CancellationToken -> Task<ManifestReleaseOutcome>
             /// Tells the counter the manifest edge is gone, so it can drop the release's pending entry.
             ConfirmManifestRelease: DirectoryVersionManifestRelationship -> EventMetadata -> CancellationToken -> Task
+            /// The most positions one delivery handles, so the most edges it reads, removes or follows up; positive.
+            BatchLimit: int
         }
+
+    /// How many steps one reclaim delivery takes when `grace__reclaim__batch_size` is unset (see `ReclaimOutcome`).
+    [<Literal>]
+    let DefaultReclaimBatchSize = 100
+
+    /// Parses `grace__reclaim__batch_size`: unset or blank uses the default; anything but a positive integer is an error.
+    let parseReclaimBatchSize (configured: string) : Result<int, string> =
+        if String.IsNullOrWhiteSpace configured then
+            Ok DefaultReclaimBatchSize
+        else
+            match Int32.TryParse(configured.Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture) with
+            | true, value when value > 0 -> Ok value
+            | _ -> Error $"Configuration '{Grace.Shared.Constants.EnvironmentVariables.GraceReclaimBatchSize}' must be a positive integer."
 
     /// Builds the counter operation id for releasing one exact DirectoryVersion-manifest relationship. The release and
     /// its confirmation use the same id.
@@ -668,87 +692,97 @@ module DirectoryVersion =
 
         manifestEvidence, childEvidence
 
-    /// Releases each manifest and removes each outgoing edge from current exact evidence, then verifies they are all
-    /// gone. `afterChildEdgeRemoved` runs once a `ParentChild` edge is absent, so a retry repeats it.
-    let private releaseOutgoingWith
+    /// Handles one delivery's positions of a reclaim walk, starting at `position` (see `ReclaimOutcome`): at most
+    /// `BatchLimit` positions, so at most that many edge reads, removals, manifest releases, and confirmations and
+    /// hand-offs together. The items are the DirectoryVersion's distinct manifests, then its distinct child links, an
+    /// order fixed by its immutable state.
+    ///
+    /// Working through an item reads its edge. A present manifest edge is released, removed and confirmed; a present
+    /// child link is removed and its child handed its reclaim. An absent edge still gets its confirmation or hand-off,
+    /// which are idempotent: an interrupted delivery may have removed it and lost that step, and a child link accounting
+    /// never wrote is still a child. A position outside the walk starts it over.
+    ///
+    /// A verifying read that finds an edge present again sends the walk back to that item and answers
+    /// `OutgoingRelationshipStillPresent`; the walk then verifies every edge again. `afterChildEdgeRemoved` runs once a
+    /// `ParentChild` edge is absent.
+    let private reclaimPositionsWith
         (dependencies: PhysicalDeletionDependencies)
         (afterChildEdgeRemoved: ParentChildRelationship -> Task)
         (directoryVersionDto: DirectoryVersionDto)
         (metadata: EventMetadata)
+        (position: int)
         (cancellationToken: CancellationToken)
         =
         task {
             let manifestEvidence, childEvidence = outgoingPhysicalDeletionEvidence directoryVersionDto metadata.CorrelationId
-            let mutable manifestIndex = 0
-            let mutable counterAtCapacity = false
 
-            while manifestIndex < manifestEvidence.Length
-                  && not counterAtCapacity do
+            let evidence =
+                Array.append
+                    (manifestEvidence
+                     |> Array.map (fun (relationship, manifest) -> relationship, Some manifest))
+                    (childEvidence
+                     |> Array.map (fun relationship -> relationship, None))
+
+            let itemCount = evidence.Length
+            let walkEnd = 2 * itemCount
+            let start = if position < 0 || position > walkEnd then 0 else position
+
+            let stop =
+                if dependencies.BatchLimit >= walkEnd - start then
+                    walkEnd
+                else
+                    start + dependencies.BatchLimit
+
+            /// What follows an item's removal: the counter's confirmation, or the child's reclaim hand-off.
+            let followUp relationship =
+                match relationship with
+                | ExactRelationship.DirectoryVersionManifest manifestRelationship ->
+                    dependencies.ConfirmManifestRelease manifestRelationship metadata cancellationToken
+                | ExactRelationship.ParentChild parentChild -> afterChildEdgeRemoved parentChild
+                | _ -> invalidOp "DirectoryVersion physical deletion expected manifest or child evidence."
+
+            let mutable current = start
+            let mutable outcome = None
+
+            while current < stop && outcome.IsNone do
                 cancellationToken.ThrowIfCancellationRequested()
-                let relationship, manifest = manifestEvidence[manifestIndex]
 
-                let manifestRelationship =
-                    match relationship with
-                    | ExactRelationship.DirectoryVersionManifest manifestRelationship -> manifestRelationship
-                    | _ -> invalidOp "DirectoryVersion physical deletion expected manifest evidence."
+                if current < itemCount then
+                    let relationship, manifest = evidence[current]
 
-                match! dependencies.Verify relationship cancellationToken with
-                | ExactRelationshipPresence.Absent ->
-                    // An earlier attempt may have released and removed the edge, then lost the confirmation.
-                    do! dependencies.ConfirmManifestRelease manifestRelationship metadata cancellationToken
-                | ExactRelationshipPresence.Present ->
-                    match! dependencies.ReleaseManifest manifestRelationship manifest metadata cancellationToken with
-                    | CounterAtCapacity -> counterAtCapacity <- true
-                    | Released ->
-                        let! _ = dependencies.EnsureAbsent relationship cancellationToken
-                        do! dependencies.ConfirmManifestRelease manifestRelationship metadata cancellationToken
-
-                manifestIndex <- manifestIndex + 1
-
-            if counterAtCapacity then
-                return WaitingForManifestCounterCapacity
-            else
-                let mutable childIndex = 0
-
-                while childIndex < childEvidence.Length do
-                    cancellationToken.ThrowIfCancellationRequested()
-                    let childEdge = childEvidence[childIndex]
-                    let! _ = dependencies.EnsureAbsent childEdge cancellationToken
-
-                    match childEdge with
-                    | ExactRelationship.ParentChild parentChild -> do! afterChildEdgeRemoved parentChild
-                    | _ -> invalidOp "DirectoryVersion physical deletion expected child evidence."
-
-                    childIndex <- childIndex + 1
-
-                let finalManifestEvidence, finalChildEvidence = outgoingPhysicalDeletionEvidence directoryVersionDto metadata.CorrelationId
-                let mutable allAbsent = true
-                let mutable finalManifestIndex = 0
-
-                while finalManifestIndex < finalManifestEvidence.Length
-                      && allAbsent do
-                    let relationship, _ = finalManifestEvidence[finalManifestIndex]
+                    match! dependencies.Verify relationship cancellationToken with
+                    | ExactRelationshipPresence.Absent -> do! followUp relationship
+                    | ExactRelationshipPresence.Present ->
+                        match relationship, manifest with
+                        | ExactRelationship.DirectoryVersionManifest manifestRelationship, Some manifest ->
+                            match! dependencies.ReleaseManifest manifestRelationship manifest metadata cancellationToken with
+                            | CounterAtCapacity -> outcome <- Some { Disposition = WaitingForManifestCounterCapacity; NextPosition = current }
+                            | Released ->
+                                let! _ = dependencies.EnsureAbsent relationship cancellationToken
+                                do! followUp relationship
+                        | ExactRelationship.ParentChild _, None ->
+                            let! _ = dependencies.EnsureAbsent relationship cancellationToken
+                            do! followUp relationship
+                        | _ -> invalidOp "DirectoryVersion physical deletion expected manifest or child evidence."
+                else
+                    let item = current - itemCount
+                    let relationship, _ = evidence[item]
 
                     match! dependencies.Verify relationship cancellationToken with
                     | ExactRelationshipPresence.Absent -> ()
-                    | ExactRelationshipPresence.Present -> allAbsent <- false
+                    | ExactRelationshipPresence.Present -> outcome <- Some { Disposition = OutgoingRelationshipStillPresent; NextPosition = item }
 
-                    finalManifestIndex <- finalManifestIndex + 1
+                if outcome.IsNone then current <- current + 1
 
-                let mutable finalChildIndex = 0
-
-                while finalChildIndex < finalChildEvidence.Length
-                      && allAbsent do
-                    match! dependencies.Verify finalChildEvidence[finalChildIndex] cancellationToken with
-                    | ExactRelationshipPresence.Absent -> ()
-                    | ExactRelationshipPresence.Present -> allAbsent <- false
-
-                    finalChildIndex <- finalChildIndex + 1
-
-                return if allAbsent then ReadyToClear else OutgoingRelationshipStillPresent
+            match outcome with
+            | Some outcome -> return outcome
+            | None when current >= walkEnd -> return { Disposition = ReadyToClear; NextPosition = walkEnd }
+            | None -> return { Disposition = BatchLimitReached; NextPosition = current }
         }
 
-    /// Converges physical deletion from current exact evidence without recording deletion progress.
+    /// Converges physical deletion from current exact evidence in one call, without recording deletion progress: it walks
+    /// every position from the start, `BatchLimit` at a time, and answers the first disposition that isn't
+    /// `BatchLimitReached`.
     let convergePhysicalDeletionWith
         (dependencies: PhysicalDeletionDependencies)
         (directoryVersionDto: DirectoryVersionDto)
@@ -763,21 +797,30 @@ module DirectoryVersion =
             if incoming.Length > 0 then
                 return BlockedByIncomingRelationship
             else
-                return! releaseOutgoingWith dependencies (fun _ -> Task.CompletedTask) directoryVersionDto metadata cancellationToken
+                let mutable outcome = { Disposition = BatchLimitReached; NextPosition = 0 }
+
+                while outcome.Disposition = BatchLimitReached do
+                    let! next =
+                        reclaimPositionsWith dependencies (fun _ -> Task.CompletedTask) directoryVersionDto metadata outcome.NextPosition cancellationToken
+
+                    outcome <- next
+
+                return outcome.Disposition
         }
 
-    /// Reclaims a DirectoryVersion with no recorded incoming relationships. Background accounting can still be
-    /// recording a new Reference or parent when this check runs. Once `condemn` commits, retries skip the check
-    /// and subsequent Reference and Save validation rejects the directory.
-    /// Reclaim then releases each manifest, removes each child edge and calls
-    /// `scheduleChildReclaim` for that child, and verifies every outgoing edge is gone. Still reachable, it answers
-    /// `BlockedByIncomingRelationship` and changes nothing.
+    /// Reclaims a DirectoryVersion with no recorded incoming relationships, one delivery of its reminder at a time from
+    /// `position`, the position the reminder saved. Background accounting can still be recording a new Reference or
+    /// parent when this check runs. Once `condemn` commits, later deliveries skip the check and subsequent Reference
+    /// and Save validation rejects the directory. Reclaim then releases each manifest, removes each child edge and calls
+    /// `scheduleChildReclaim` for that child, and verifies every outgoing edge is gone (see `reclaimPositionsWith`).
+    /// Still reachable, it answers `BlockedByIncomingRelationship` and changes nothing.
     let reclaimWith
         (dependencies: PhysicalDeletionDependencies)
         (condemn: unit -> Task)
         (scheduleChildReclaim: ParentChildRelationship -> Task)
         (directoryVersionDto: DirectoryVersionDto)
         (metadata: EventMetadata)
+        (position: int)
         cancellationToken
         =
         task {
@@ -791,11 +834,31 @@ module DirectoryVersion =
                     dependencies.EnumerateIncoming directoryVersion.RepositoryId directoryVersion.DirectoryVersionId cancellationToken
 
             if incoming.Length > 0 then
-                return BlockedByIncomingRelationship
+                return { Disposition = BlockedByIncomingRelationship; NextPosition = position }
             else
                 if not condemned then do! condemn ()
-                return! releaseOutgoingWith dependencies scheduleChildReclaim directoryVersionDto metadata cancellationToken
+                return! reclaimPositionsWith dependencies scheduleChildReclaim directoryVersionDto metadata position cancellationToken
         }
+
+    /// Converts a retained physical-deletion disposition into a retryable actor error.
+    let physicalDeletionError disposition correlationId =
+        let message =
+            match disposition with
+            | BlockedByIncomingRelationship -> "DirectoryVersion physical deletion is blocked by a current incoming relationship."
+            | OutgoingRelationshipStillPresent -> "DirectoryVersion physical deletion retained state because outgoing exact evidence is still present."
+            | WaitingForManifestCounterCapacity ->
+                "DirectoryVersion physical deletion is waiting for a manifest counter to confirm earlier removals; retry later."
+            | BatchLimitReached -> "DirectoryVersion reclaim reached its limit of files and child links for one delivery; it continues on its next delivery."
+            | ReadyToClear -> invalidArg (nameof disposition) "Ready-to-clear physical deletion is not an error."
+
+        (GraceError.Create message correlationId)
+            .enhance ("IsRetryable", "true")
+
+    /// The retryable error a reclaim delivery answers when it hasn't finished, carrying the position its reminder's next
+    /// delivery continues from.
+    let reclaimError (outcome: ReclaimOutcome) correlationId =
+        (physicalDeletionError outcome.Disposition correlationId)
+            .enhance (Reminder.ReclaimPositionProperty, string outcome.NextPosition)
 
     /// Derives a stable reminder id from a seed, so scheduling the same reclaim twice addresses one reminder.
     let private deterministicReminderId (seed: string) =
@@ -840,7 +903,7 @@ module DirectoryVersion =
                     repositoryId
                     ReminderTypes.PhysicalDeletion
                     (getCurrentInstant ())
-                    (ReminderState.DirectoryVersionPhysicalDeletion { DeleteReason = deleteReason; CorrelationId = correlationId })
+                    (ReminderState.DirectoryVersionPhysicalDeletion { DeleteReason = deleteReason; CorrelationId = correlationId; ReclaimPosition = 0 })
                     correlationId
 
             let reminderActor = Reminder.CreateActorProxy reminderId correlationId
@@ -888,7 +951,7 @@ module DirectoryVersion =
                     repositoryId
                     ReminderTypes.PhysicalDeletion
                     (getCurrentInstant ())
-                    (ReminderState.DirectoryVersionPhysicalDeletion { DeleteReason = deleteReason; CorrelationId = correlationId })
+                    (ReminderState.DirectoryVersionPhysicalDeletion { DeleteReason = deleteReason; CorrelationId = correlationId; ReclaimPosition = 0 })
                     correlationId
 
             do! reminderActor.Create (reclaimReplacement stored requested) correlationId
@@ -1067,6 +1130,7 @@ module DirectoryVersion =
                     fun relationship manifest metadata cancellationToken ->
                         this.ReleaseManifestContribution(relationship, manifest, metadata, cancellationToken)
                 ConfirmManifestRelease = fun relationship metadata _ -> this.ConfirmManifestRelease(relationship, metadata)
+                BatchLimit = reclaimBatchSize
             }
 
         /// Runs the paginated incoming check and restart-safe outgoing convergence for physical deletion.
@@ -1075,7 +1139,7 @@ module DirectoryVersion =
 
         /// Reclaims this DirectoryVersion if no retained Reference reaches it. Condemning persists `LogicalDeleted`, and
         /// each removed child edge hands that child its own reclaim reminder.
-        member private this.Reclaim(metadata: EventMetadata, cancellationToken: CancellationToken) =
+        member private this.Reclaim(metadata: EventMetadata, position: int, cancellationToken: CancellationToken) =
             let directoryVersion = directoryVersionDto.DirectoryVersion
 
             let condemn () =
@@ -1101,20 +1165,10 @@ module DirectoryVersion =
                     $"Parent DirectoryVersion {relationship.ParentDirectoryVersionId} was reclaimed."
                     metadata.CorrelationId
 
-            reclaimWith (this.PhysicalDeletionDependencies()) condemn scheduleChildReclaim directoryVersionDto metadata cancellationToken
+            reclaimWith (this.PhysicalDeletionDependencies()) condemn scheduleChildReclaim directoryVersionDto metadata position cancellationToken
 
         /// Converts a retained physical-deletion disposition into a retryable actor error.
-        member private this.PhysicalDeletionError(disposition, correlationId) =
-            let message =
-                match disposition with
-                | BlockedByIncomingRelationship -> "DirectoryVersion physical deletion is blocked by a current incoming relationship."
-                | OutgoingRelationshipStillPresent -> "DirectoryVersion physical deletion retained state because outgoing exact evidence is still present."
-                | WaitingForManifestCounterCapacity ->
-                    "DirectoryVersion physical deletion is waiting for a manifest counter to confirm earlier removals; retry later."
-                | ReadyToClear -> invalidArg (nameof disposition) "Ready-to-clear physical deletion is not an error."
-
-            (GraceError.Create message correlationId)
-                .enhance ("IsRetryable", "true")
+        member private this.PhysicalDeletionError(disposition, correlationId) = physicalDeletionError disposition correlationId
 
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
@@ -1262,7 +1316,9 @@ module DirectoryVersion =
 
                             return Ok()
                         else
-                            match! this.Reclaim(metadata, CancellationToken.None) with
+                            let! outcome = this.Reclaim(metadata, reminderState.ReclaimPosition, CancellationToken.None)
+
+                            match outcome.Disposition with
                             | BlockedByIncomingRelationship ->
                                 // A retained Reference still reaches this DirectoryVersion, so this reminder is done.
                                 // Whichever deletion makes it unreachable schedules the next one.
@@ -1308,7 +1364,7 @@ module DirectoryVersion =
                                 // grain calls no other reminder from its turn: the delivering reminder itself defers its
                                 // next attempt once this answer reaches it, so a reminder that is waiting on this grain
                                 // can never also be waited on by it.
-                                return Error(this.PhysicalDeletionError(disposition, reminderState.CorrelationId))
+                                return Error(reclaimError { outcome with Disposition = disposition } reminderState.CorrelationId)
                     | reminderType, state ->
                         return
                             Error(
@@ -1680,7 +1736,11 @@ module DirectoryVersion =
 
                                 // Create a reminder to delete the cached state after the configured number of cache days.
                                 let deletionReminderState: PhysicalDeletionReminderState =
-                                    { DeleteReason = getDiscriminatedUnionCaseName ReminderTypes.DeleteCachedState; CorrelationId = correlationId }
+                                    {
+                                        DeleteReason = getDiscriminatedUnionCaseName ReminderTypes.DeleteCachedState
+                                        CorrelationId = correlationId
+                                        ReclaimPosition = 0
+                                    }
 
                                 do!
                                     (this :> IGraceReminderWithGuidKey)
@@ -1984,7 +2044,11 @@ module DirectoryVersion =
                                         let! repositoryDto = repositoryActorProxy.Get metadata.CorrelationId
 
                                         let physicalDeletionReminderState =
-                                            { DeleteReason = getDiscriminatedUnionCaseName deleteReason; CorrelationId = metadata.CorrelationId }
+                                            {
+                                                DeleteReason = getDiscriminatedUnionCaseName deleteReason
+                                                CorrelationId = metadata.CorrelationId
+                                                ReclaimPosition = 0
+                                            }
 
                                         do!
                                             (this :> IGraceReminderWithGuidKey)
@@ -2207,7 +2271,7 @@ module DirectoryVersion =
 
                         // Schedule a reminder to delete the .zip file after the cache days have passed.
                         let deletionReminderState: PhysicalDeletionReminderState =
-                            { DeleteReason = getDiscriminatedUnionCaseName DeleteZipFile; CorrelationId = correlationId }
+                            { DeleteReason = getDiscriminatedUnionCaseName DeleteZipFile; CorrelationId = correlationId; ReclaimPosition = 0 }
 
                         do!
                             (this :> IGraceReminderWithGuidKey)

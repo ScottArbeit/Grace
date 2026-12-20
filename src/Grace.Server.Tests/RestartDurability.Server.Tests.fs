@@ -1168,7 +1168,7 @@ module internal PhysicalDeletionRestartScenarios =
                                     ReminderTypes.PhysicalDeletion
                                     farFuture
                                     (ReminderState.DirectoryVersionPhysicalDeletion(
-                                        { DeleteReason = "restart-physical-deletion"; CorrelationId = correlationId }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
+                                        { DeleteReason = "restart-physical-deletion"; CorrelationId = correlationId; ReclaimPosition = 0 }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
                                     ))
                                     correlationId
 
@@ -1844,6 +1844,542 @@ type MigratedLookupTests() =
                 ],
             Is.Empty
         )
+
+/// #1401 15A: a reclaim that stopped at its limit continues after a Server restart from the position its reminder
+/// saved. A Save's `wide` directory holds one file and 100 child links: 101 items, so its reclaim walks 202 positions
+/// (101 to work through, 101 to verify) over three deliveries at the default limit of 100. One child, `shared`, is also
+/// reached by a live Checkpoint. Before the restart the test delivers `wide`'s reminder once itself: that delivery
+/// releases the file and unlinks 99 children, the reminder saves position 100, and the test moves it a day out so the
+/// reminder service can't deliver it. While Grace.Server is stopped the reminder is made due, its position kept. After
+/// the restart the reminder service delivers it from 100, saves 200, and its third delivery clears `wide`.
+module internal WideReclaimRestartScenario =
+    open Grace.Actors.Interfaces
+    open Grace.Types.ManifestContributionAccounting
+    open Orleans
+    open System.Collections.Generic
+    open System.Text.Json
+    open System.Threading.Tasks
+    open HostedGrainProbes
+
+    /// Fails preparation with a plain exception, so the shared restart fixture keeps running and this scenario's own
+    /// test reports the failure.
+    let private require condition (message: string) = if not condition then invalidOp message
+
+    /// What the tree and the first delivery left, read before the restart.
+    type Prepared =
+        {
+            RepositoryId: string
+            Wide: DirectoryVersionId
+            EmptyChildren: DirectoryVersionId list
+            Shared: DirectoryVersionId
+            /// `wide`'s file edge, then its 100 child links, the order its reclaim walks them.
+            WideEdges: ExactRelationship list
+            SharedManifestEdge: ExactRelationship
+            CheckpointToShared: ExactRelationship
+            SharedManifestSize: int64
+            ReminderId: ReminderId
+            FirstAnswer: string
+            PositionAfterFirstDelivery: int
+            WideEdgesLeftAfterFirstDelivery: int
+        }
+
+    /// The prepared scenario or the exception that stopped it, and the outcome of its stopped-server edit.
+    type Context = { Prepared: Result<Prepared, exn>; mutable StoppedEdit: Result<unit, exn> option }
+
+    /// The position a DirectoryVersion reclaim reminder holds, or -1 for any other reminder.
+    let private reclaimPosition (reminder: ReminderDto) =
+        match reminder.State with
+        | ReminderState.DirectoryVersionPhysicalDeletion deletion -> deletion.ReclaimPosition
+        | _ -> -1
+
+    /// Counts the listed edges that are stored.
+    let private presentCount (state: TestHostState) (relationships: ExactRelationship list) =
+        task {
+            let mutable count = 0
+
+            for relationship in relationships do
+                let! present = relationshipPresentAsync state relationship
+                if present then count <- count + 1
+
+            return count
+        }
+
+    /// Reads the repository's manifest-backed bytes through `GET /usage/storage`; `None` while the route answers 503.
+    let private tryReadManifestBytesAsync (repositoryId: string) =
+        task {
+            use! response = Client.GetAsync($"/usage/storage?OwnerId={ownerId}&OrganizationId={organizationId}&RepositoryId={repositoryId}")
+            let! body = response.Content.ReadAsStringAsync()
+
+            if response.StatusCode = HttpStatusCode.ServiceUnavailable then
+                return None
+            else
+                Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, body)
+                use document = JsonDocument.Parse body
+
+                let manifestClass =
+                    document
+                        .RootElement
+                        .GetProperty("ReturnValue")
+                        .GetProperty("ContentClasses")[0]
+
+                return
+                    Some(
+                        manifestClass
+                            .GetProperty("RetainedLogicalBytes")
+                            .GetInt64()
+                    )
+        }
+
+    /// Saves the tree, expires the Save, reclaims its root, and delivers `wide`'s reclaim once.
+    let prepareAsync () =
+        task {
+            try
+                let! state = AspireTestHost.startAsync testUserId
+                let! repositoryId = RestartDurabilityHelpers.createRepositoryAsync "restart-wide-reclaim"
+                let repositoryGuid = Guid.Parse repositoryId
+                let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
+                let branch = branches |> Seq.head
+
+                for route in
+                    [
+                        "/branch/enableSave"
+                        "/branch/enableCheckpoint"
+                    ] do
+                    let enable = Parameters.Branch.EnableFeatureParameters()
+                    enable.OwnerId <- ownerId
+                    enable.OrganizationId <- organizationId
+                    enable.RepositoryId <- repositoryId
+                    enable.BranchId <- string branch.BranchId
+                    enable.Enabled <- true
+                    enable.CorrelationId <- generateCorrelationId ()
+                    let! response = Client.PostAsync(route, createJsonContent enable)
+                    let! _ = RestartDurabilityHelpers.requireOkAsync response
+                    ()
+
+                let manifestFile (firstByte: byte) =
+                    task {
+                        let! uploadCorrelationId, uploadSessionId, _, manifest =
+                            RestartDurabilityHelpers.createConfirmedUploadSessionWithFirstByteAsync repositoryId firstByte
+
+                        let! _ = RestartDurabilityHelpers.finalizeManifestUploadAsync repositoryId uploadCorrelationId uploadSessionId manifest
+
+                        let fileVersion =
+                            FileVersion.CreateWithHashes
+                                (RelativePath(RestartDurabilityHelpers.exactUploadScope uploadSessionId))
+                                (Sha256Hash(String.replicate 64 "e"))
+                                (Blake3Hash manifest.FileContentHash)
+                                String.Empty
+                                true
+                                manifest.Size
+
+                        fileVersion.ContentReference <- FileContentReference.FileManifest manifest
+                        return manifest, fileVersion
+                    }
+
+                let! wideManifest, wideFile = manifestFile 71uy
+                let! sharedManifest, sharedFile = manifestFile 72uy
+
+                /// A directory holding `files` and `children`, hashed the way the server checks it.
+                let directoryWith (relativePath: RelativePath) (files: FileVersion list) (children: Grace.Types.Common.DirectoryVersion list) =
+                    let entries =
+                        Seq.append
+                            (children
+                             |> Seq.map (fun child ->
+                                 Services.DirectoryVersionPreimageEntry.Directory
+                                     child.RelativePath
+                                     (if child.Size = Constants.InitialDirectorySize then 0L else child.Size)
+                                     child.Blake3Hash
+                                     child.Sha256Hash))
+                            (files
+                             |> Seq.map (fun file -> Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash))
+                        |> Seq.toArray
+
+                    Grace.Types.Common.DirectoryVersion.CreateWithHashes
+                        (Guid.NewGuid())
+                        (Guid.Parse ownerId)
+                        (Guid.Parse organizationId)
+                        repositoryGuid
+                        relativePath
+                        (Services.computeSha256ForDirectoryEntries relativePath entries)
+                        (Services.computeBlake3ForDirectory relativePath entries)
+                        (List<DirectoryVersionId>(
+                            children
+                            |> Seq.map (fun child -> child.DirectoryVersionId)
+                        ))
+                        (List<FileVersion>(files))
+                        (if files.IsEmpty then
+                             Constants.InitialDirectorySize
+                         else
+                             files |> List.sumBy (fun file -> file.Size))
+
+                let shared = BranchServerTestHelpers.createDirectoryVersionWithFile repositoryId (RelativePath "wide/shared") sharedFile
+
+                let emptyChildren =
+                    [
+                        for index in 1..99 -> directoryWith (RelativePath $"wide/empty-{index:D3}") [] []
+                    ]
+
+                let wideChildren = emptyChildren @ [ shared ]
+                let wide = directoryWith (RelativePath "wide") [ wideFile ] wideChildren
+                let saveRoot = directoryWith (RelativePath Constants.RootDirectoryPath) [] [ wide ]
+                let checkpointWide = directoryWith (RelativePath "wide") [] [ shared ]
+                let checkpointRoot = directoryWith (RelativePath Constants.RootDirectoryPath) [] [ checkpointWide ]
+
+                do!
+                    BranchServerTestHelpers.saveDirectoryVersionsAsync
+                        repositoryId
+                        (wideChildren
+                         @ [
+                             wide
+                             saveRoot
+                             checkpointWide
+                             checkpointRoot
+                         ])
+
+                let createReference (route: string) (root: Grace.Types.Common.DirectoryVersion) =
+                    task {
+                        let referenceId = Guid.NewGuid()
+                        let parameters = Parameters.Branch.CreateReferenceParameters()
+                        parameters.OwnerId <- ownerId
+                        parameters.OrganizationId <- organizationId
+                        parameters.RepositoryId <- repositoryId
+                        parameters.BranchId <- string branch.BranchId
+                        parameters.ReferenceId <- referenceId
+                        parameters.DirectoryVersionId <- root.DirectoryVersionId
+                        parameters.Sha256Hash <- root.Sha256Hash
+                        parameters.Blake3Hash <- root.Blake3Hash
+                        parameters.Message <- "#1401 wide reclaim restart"
+                        parameters.CorrelationId <- generateCorrelationId ()
+                        let! response = Client.PostAsync(route, createJsonContent parameters)
+                        let! _ = RestartDurabilityHelpers.requireOkAsync response
+                        return referenceId
+                    }
+
+                let! saveReferenceId = createReference "/branch/save" saveRoot
+                let! checkpointReferenceId = createReference "/branch/checkpoint" checkpointRoot
+
+                let parentChild (parent: Grace.Types.Common.DirectoryVersion) (child: Grace.Types.Common.DirectoryVersion) : ParentChildRelationship =
+                    { RepositoryId = repositoryGuid; ParentDirectoryVersionId = parent.DirectoryVersionId; ChildDirectoryVersionId = child.DirectoryVersionId }
+
+                let manifestEdge (directory: Grace.Types.Common.DirectoryVersion) (manifest: FileManifest) =
+                    ExactRelationship.DirectoryVersionManifest
+                        {
+                            RepositoryId = repositoryGuid
+                            StoragePoolId = manifest.StoragePoolId
+                            ManifestAddress = manifest.ManifestAddress
+                            DirectoryVersionId = directory.DirectoryVersionId
+                        }
+
+                let wideEdges =
+                    manifestEdge wide wideManifest
+                    :: (wideChildren
+                        |> List.map (fun child -> ExactRelationship.ParentChild(parentChild wide child)))
+
+                let sharedManifestEdge = manifestEdge shared sharedManifest
+                let checkpointToShared = ExactRelationship.ParentChild(parentChild checkpointWide shared)
+
+                let saveRootEdge =
+                    ExactRelationship.ReferenceRoot
+                        { RepositoryId = repositoryGuid; RootDirectoryVersionId = saveRoot.DirectoryVersionId; ReferenceId = saveReferenceId }
+
+                let checkpointRootEdge =
+                    ExactRelationship.ReferenceRoot
+                        { RepositoryId = repositoryGuid; RootDirectoryVersionId = checkpointRoot.DirectoryVersionId; ReferenceId = checkpointReferenceId }
+
+                for relationship in
+                    [
+                        saveRootEdge
+                        checkpointRootEdge
+                        sharedManifestEdge
+                        checkpointToShared
+                        ExactRelationship.ParentChild(parentChild saveRoot wide)
+                    ]
+                    @ wideEdges do
+                    let! written = waitForRelationshipAsync state relationship true (TimeSpan.FromSeconds(60.0))
+                    require written $"Accounting did not write {relationship} within 60 seconds."
+
+                let farFuture = getCurrentInstant().Plus(Duration.FromDays(1.0))
+
+                return!
+                    withClusterClientAsync state (fun client ->
+                        task {
+                            /// Stores a DirectoryVersion reclaim reminder under `reminderId`, a day out.
+                            let storeFarOut (reminderId: ReminderId) (directoryVersionId: DirectoryVersionId) =
+                                task {
+                                    let correlationId = generateCorrelationId ()
+
+                                    let reminder =
+                                        ReminderDto.CreateWithId
+                                            reminderId
+                                            Grace.Actors.Constants.ActorName.DirectoryVersion
+                                            $"directoryversion/{directoryVersionId:N}"
+                                            (Guid.Parse ownerId)
+                                            (Guid.Parse organizationId)
+                                            repositoryGuid
+                                            ReminderTypes.PhysicalDeletion
+                                            farFuture
+                                            (ReminderState.DirectoryVersionPhysicalDeletion(
+                                                { DeleteReason = "restart-wide-reclaim"; CorrelationId = correlationId; ReclaimPosition = 0 }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
+                                            ))
+                                            correlationId
+
+                                    let actor = client.GetGrain<IReminderActor>(reminderId)
+                                    do! boundedAction (actor.Create reminder correlationId)
+                                    return actor, correlationId
+                                }
+
+                            // The root's and `wide`'s reclaim reminders, under the ids the hand-offs use, a day out: each
+                            // hand-off keeps a reminder already stored under its id, so only this test delivers them.
+                            let rootReminderId = Grace.Actors.DirectoryVersion.rootReclaimReminderId repositoryGuid saveReferenceId saveRoot.DirectoryVersionId
+                            let wideReminderId = Grace.Actors.DirectoryVersion.childReclaimReminderId (parentChild saveRoot wide)
+                            let! rootActor, rootCorrelationId = storeFarOut rootReminderId saveRoot.DirectoryVersionId
+                            let! wideActor, wideCorrelationId = storeFarOut wideReminderId wide.DirectoryVersionId
+
+                            // The Save's automatic expiry, fired now: it deletes the Save and its reference-root edge.
+                            let referenceReminderId = Grace.Actors.Reference.automaticPhysicalDeletionReminderId repositoryGuid saveReferenceId
+                            let referenceCorrelationId = generateCorrelationId ()
+
+                            let referenceReminder =
+                                ReminderDto.CreateWithId
+                                    referenceReminderId
+                                    Grace.Actors.Constants.ActorName.Reference
+                                    $"reference/{saveReferenceId:N}"
+                                    (Guid.Parse ownerId)
+                                    (Guid.Parse organizationId)
+                                    repositoryGuid
+                                    ReminderTypes.PhysicalDeletion
+                                    farFuture
+                                    (ReminderState.ReferencePhysicalDeletion(
+                                        {
+                                            RepositoryId = repositoryGuid
+                                            BranchId = branch.BranchId
+                                            DirectoryVersionId = saveRoot.DirectoryVersionId
+                                            Sha256Hash = saveRoot.Sha256Hash
+                                            Blake3Hash = saveRoot.Blake3Hash
+                                            DeleteReason = "restart-wide-reclaim"
+                                            CorrelationId = referenceCorrelationId
+                                        }: Reference.PhysicalDeletionReminderState
+                                    ))
+                                    referenceCorrelationId
+
+                            let referenceReminderActor = client.GetGrain<IReminderActor>(referenceReminderId)
+                            do! boundedAction (referenceReminderActor.Create referenceReminder referenceCorrelationId)
+
+                            let! expiry =
+                                referenceReminderActor
+                                    .Remind(referenceCorrelationId)
+                                    .WaitAsync(TimeSpan.FromMinutes(2.0))
+
+                            require (Result.isOk expiry) $"The Save's expiry answered {expiry}."
+                            do! boundedAction (referenceReminderActor.Delete referenceCorrelationId)
+                            let! rootEdgeGone = waitForRelationshipAsync state saveRootEdge false (TimeSpan.FromSeconds(30.0))
+                            require rootEdgeGone "The Save's reference-root edge is still present after its expiry."
+
+                            // The root's reclaim: one child link, so one delivery clears it and hands `wide` its reclaim.
+                            let! rootAnswer =
+                                rootActor
+                                    .Remind(rootCorrelationId)
+                                    .WaitAsync(TimeSpan.FromMinutes(2.0))
+
+                            require (Result.isOk rootAnswer) $"The Save's root reclaim answered {rootAnswer}."
+                            do! boundedAction (rootActor.Delete rootCorrelationId)
+
+                            let! wideBefore = bounded (wideActor.Get wideCorrelationId)
+
+                            require
+                                (wideBefore.ReminderTime = farFuture
+                                 && reclaimPosition wideBefore = 0)
+                                $"The root's hand-off replaced `wide`'s reclaim reminder: {serialize wideBefore}."
+
+                            // `wide`'s first delivery: the file and 99 child links, the limit, then a retryable answer.
+                            let! firstAnswer =
+                                wideActor
+                                    .Remind(wideCorrelationId)
+                                    .WaitAsync(TimeSpan.FromMinutes(2.0))
+
+                            let! wideAfter = bounded (wideActor.Get wideCorrelationId)
+                            let! edgesLeft = presentCount state wideEdges
+
+                            // A day out again, its saved position kept, so only the restarted server delivers it.
+                            do! boundedAction (wideActor.Create { wideAfter with ReminderTime = farFuture } wideCorrelationId)
+
+                            return
+                                {
+                                    Prepared =
+                                        Ok
+                                            {
+                                                RepositoryId = repositoryId
+                                                Wide = wide.DirectoryVersionId
+                                                EmptyChildren =
+                                                    emptyChildren
+                                                    |> List.map (fun child -> child.DirectoryVersionId)
+                                                Shared = shared.DirectoryVersionId
+                                                WideEdges = wideEdges
+                                                SharedManifestEdge = sharedManifestEdge
+                                                CheckpointToShared = checkpointToShared
+                                                SharedManifestSize = sharedManifest.Size
+                                                ReminderId = wideReminderId
+                                                FirstAnswer =
+                                                    (match firstAnswer with
+                                                     | Ok () -> "Ok"
+                                                     | Error error -> error.Error)
+                                                PositionAfterFirstDelivery = reclaimPosition wideAfter
+                                                WideEdgesLeftAfterFirstDelivery = edgesLeft
+                                            }
+                                    StoppedEdit = None
+                                }
+                        })
+            with
+            | ex -> return { Prepared = Error ex; StoppedEdit = None }
+        }
+
+    /// While Grace.Server is stopped: makes `wide`'s reminder due, keeping its saved position. Never raises; the outcome
+    /// is kept for the scenario's own test. `state` is captured before the restart, which holds the shared host lock.
+    let prepareWhileStoppedAsync (state: TestHostState) (context: Context) =
+        task {
+            match context.Prepared with
+            | Error _ -> ()
+            | Ok prepared ->
+                try
+                    let due =
+                        getCurrentInstant()
+                            .Minus(Duration.FromMinutes(1.0))
+
+                    let! _ =
+                        LibraryActorSnapshots.rewriteFrom<ReminderWrapper>
+                            state
+                            state.CosmosContainerName
+                            Grace.Actors.Constants.StateName.Reminder
+                            (fun wrapper ->
+                                not (isNull (box wrapper))
+                                && not (isNull (box wrapper.Reminder))
+                                && wrapper.Reminder.ReminderId = prepared.ReminderId)
+                            (fun wrapper ->
+                                let next = ReminderWrapper()
+                                next.Reminder <- { wrapper.Reminder with ReminderTime = due }
+                                next)
+                            $"the due time of reminder {prepared.ReminderId}"
+
+                    context.StoppedEdit <- Some(Ok())
+                with
+                | ex -> context.StoppedEdit <- Some(Error ex)
+        }
+
+    /// Checks the first delivery, then watches Grace.Server's reminder service continue `wide`'s reclaim after the
+    /// restart from the saved position and clear it, and checks every child was reclaimed and `shared` kept.
+    let verifyAfterRestartAsync (context: Context) =
+        task {
+            let prepared =
+                match context.Prepared with
+                | Ok prepared -> prepared
+                | Error ex ->
+                    Assert.Fail($"Preparing the wide reclaim restart scenario failed before the restart: {ex}")
+                    Unchecked.defaultof<Prepared>
+
+            let! state = AspireTestHost.startAsync testUserId
+            let repositoryGuid = Guid.Parse prepared.RepositoryId
+
+            do!
+                task {
+                    use _ = Assert.EnterMultipleScope()
+                    Assert.That(prepared.FirstAnswer, Does.Contain "limit of files and child links", "The first delivery stops at the limit.")
+                    Assert.That(prepared.PositionAfterFirstDelivery, Is.EqualTo 100, "Its reminder saves position 100.")
+                    Assert.That(prepared.WideEdgesLeftAfterFirstDelivery, Is.EqualTo 1, "It released the file and unlinked 99 children.")
+                }
+
+            match context.StoppedEdit with
+            | Some (Ok ()) -> ()
+            | Some (Error ex) -> Assert.Fail($"The stopped-server edit failed: {ex}")
+            | None -> Assert.Fail("The stopped-server edit did not run.")
+
+            let watchStarted = DateTime.UtcNow
+            let positions = ResizeArray<int>()
+
+            let! cleared =
+                withClusterClientAsync state (fun client ->
+                    task {
+                        let actor = client.GetGrain<IReminderActor>(prepared.ReminderId)
+                        let deadline = DateTime.UtcNow.AddMinutes(5.0)
+                        let mutable gone = false
+
+                        while not gone && DateTime.UtcNow < deadline do
+                            let! reminder = bounded (actor.Get(generateCorrelationId ()))
+
+                            if reminder.ReminderTime = Instant.MinValue then
+                                gone <- true
+                            else
+                                let position = reclaimPosition reminder
+
+                                if positions.Count = 0
+                                   || positions[positions.Count - 1] <> position then
+                                    positions.Add position
+
+                                do! Task.Delay(TimeSpan.FromMilliseconds(500.0))
+
+                        return gone
+                    })
+
+            let secondsToClear = int (DateTime.UtcNow - watchStarted).TotalSeconds
+            let! wideRecord = readDirectoryVersionRecordAsync true state repositoryGuid prepared.Wide
+            let! wideEdgesLeft = presentCount state prepared.WideEdges
+            let seen = String.Join(",", positions)
+
+            TestContext.Out.WriteLine(
+                $"#1401 15A restart: saved-before-restart={prepared.PositionAfterFirstDelivery}; positions-seen-after-restart={seen}; reminder-gone={cleared}; seconds-to-clear={secondsToClear}; wide-edges-left={wideEdgesLeft}/101; wide-cleared={isCleared wideRecord}"
+            )
+
+            Assert.That(cleared, Is.True, $"`wide`'s reclaim reminder is still stored five minutes after the restart; positions seen: {seen}.")
+
+            Assert.That(
+                positions
+                |> Seq.forall (fun position -> position >= 100),
+                Is.True,
+                $"After the restart the reclaim never starts over: positions seen {seen}."
+            )
+
+            Assert.That(positions, Does.Contain 200, "The first delivery after the restart continues from 100 and saves 200.")
+            Assert.That(isCleared wideRecord, Is.True, "`wide` is cleared.")
+            Assert.That(wideEdgesLeft, Is.Zero, "Its file edge and every child link are gone.")
+
+            // Every empty child was handed its reclaim, and the reminder service clears it.
+            let childDeadline = DateTime.UtcNow.AddMinutes(3.0)
+            let pending = HashSet<DirectoryVersionId>(prepared.EmptyChildren)
+
+            while pending.Count > 0
+                  && DateTime.UtcNow < childDeadline do
+                for child in List.ofSeq pending do
+                    let! record = readDirectoryVersionRecordAsync true state repositoryGuid child
+                    if isCleared record then pending.Remove child |> ignore
+
+                if pending.Count > 0 then do! Task.Delay(TimeSpan.FromSeconds(2.0))
+
+            Assert.That(pending, Is.Empty, "Every empty child of `wide` is reclaimed.")
+
+            let! sharedRecord = readDirectoryVersionRecordAsync true state repositoryGuid prepared.Shared
+            let! sharedEdgePresent = relationshipPresentAsync state prepared.SharedManifestEdge
+            let! checkpointEdgePresent = relationshipPresentAsync state prepared.CheckpointToShared
+            Assert.That(isCleared sharedRecord, Is.False, "`shared` is kept: the live Checkpoint still reaches it.")
+            Assert.That(sharedEdgePresent, Is.True, "The shared file stays counted.")
+            Assert.That(checkpointEdgePresent, Is.True, "The Checkpoint still reaches `shared`.")
+
+            use! sharedResponse =
+                Client.PostAsync("/directory/get", createJsonContent (DirectoryVersionServerTestHelpers.getParameters prepared.RepositoryId prepared.Shared))
+
+            let! sharedBody = sharedResponse.Content.ReadAsStringAsync()
+            Assert.That(sharedResponse.StatusCode, Is.EqualTo HttpStatusCode.OK, $"The Checkpoint's `shared` directory is still readable: {sharedBody}")
+
+            let usageDeadline = DateTime.UtcNow.AddMinutes(2.0)
+            let! firstUsage = tryReadManifestBytesAsync prepared.RepositoryId
+            let mutable usage = firstUsage
+
+            while usage <> Some prepared.SharedManifestSize
+                  && DateTime.UtcNow < usageDeadline do
+                do! Task.Delay(TimeSpan.FromMilliseconds(500.0))
+                let! next = tryReadManifestBytesAsync prepared.RepositoryId
+                usage <- next
+
+            Assert.That($"%A{usage}", Is.EqualTo($"%A{Some prepared.SharedManifestSize}"), "Only the shared file stays counted.")
+        }
 
 /// Owns durable actor state carried across the shared Grace.Server restart fixture.
 module internal RestartDurabilityScenario =
@@ -2611,6 +3147,7 @@ type SharedGraceServerRestartScenarios() =
     let mutable pendingRemovalContext: PendingRemovalRestartScenario.Context option = None
     let mutable lostOkContext: PhysicalDeletionRestartScenarios.Context option = None
     let mutable failedPassContext: PhysicalDeletionRestartScenarios.Context option = None
+    let mutable wideReclaimContext: WideReclaimRestartScenario.Context option = None
     let mutable accessControlAfterRestart: (unit -> System.Threading.Tasks.Task<unit>) option = None
     let mutable branchDeletionResendContext: BranchDeletionResendRestartScenario.Context option = None
 
@@ -2671,11 +3208,15 @@ type SharedGraceServerRestartScenarios() =
 
             failedPassContext <- Some preparedFailedPass
 
+            let! preparedWideReclaim = WideReclaimRestartScenario.prepareAsync ()
+            wideReclaimContext <- Some preparedWideReclaim
+
             try
                 let! verifyAccessControl = AccessControlRepositoryPartitionScenario.prepareAsync ()
                 accessControlAfterRestart <- Some verifyAccessControl
             with
             | ex -> accessControlAfterRestart <- Some(fun () -> System.Threading.Tasks.Task.FromException<unit>(ex))
+
             let! preparedBranchDeletionResend = BranchDeletionResendRestartScenario.prepareAsync ()
             branchDeletionResendContext <- Some preparedBranchDeletionResend
 
@@ -2691,6 +3232,7 @@ type SharedGraceServerRestartScenarios() =
                     do! gap.PrepareWhileStoppedAsync()
                     do! PhysicalDeletionRestartScenarios.prepareWhileStoppedAsync hostState preparedLostOk
                     do! PhysicalDeletionRestartScenarios.prepareWhileStoppedAsync hostState preparedFailedPass
+                    do! WideReclaimRestartScenario.prepareWhileStoppedAsync hostState preparedWideReclaim
                     do! BranchDeletionResendRestartScenario.prepareWhileStoppedAsync hostState preparedBranchDeletionResend
                 }
 
@@ -2829,6 +3371,16 @@ type SharedGraceServerRestartScenarios() =
             do! PhysicalDeletionRestartScenarios.verifyAfterRestartAsync (requireContext "physical deletion failed pass" failedPassContext)
 
             ManifestCounterFixtures.writeReceipt "PhysicalDeletionThatFailsBetweenCounterDecrementAndEdgeRemovalReplaysThePendingRemovalOnceAfterRestart passed"
+        }
+
+    /// #1401 15A: a reclaim stopped at its limit of 100 before the restart continues after it from the position its
+    /// reminder saved, under Grace.Server's own reminder service, and clears the directory; every child is reclaimed and
+    /// the Checkpoint's shared content is kept.
+    [<Test>]
+    member _.AReclaimStoppedAtItsLimitContinuesFromItsSavedPositionAfterRestart() =
+        task {
+            do! WideReclaimRestartScenario.verifyAfterRestartAsync (requireContext "wide reclaim" wideReclaimContext)
+            ManifestCounterFixtures.writeReceipt "AReclaimStoppedAtItsLimitContinuesFromItsSavedPositionAfterRestart passed"
         }
 
     /// #1405: a Branch delete whose event Service Bus refused keeps its stored reminder and Branch across the restart;
