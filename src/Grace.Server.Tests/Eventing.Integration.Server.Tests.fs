@@ -17,6 +17,7 @@ open NUnit.Framework
 open System
 open System.Collections.Generic
 open System.Net
+open System.Net.Http
 open System.Threading.Tasks
 
 /// Groups shared helpers for eventing integration helpers.
@@ -222,6 +223,75 @@ module private EventingIntegrationHelpers =
                 |> Array.exactlyOne
         }
 
+    /// Writes an ordinary Reference of `referenceType` to a new run-owned child of the fixture's main Branch through its
+    /// Branch route, under `correlationId`, so its Created event is a real, visible quick-scan source. Returns the
+    /// Reference id after checking that the stored Reference is live and publicly projectable.
+    let createVisibleReferenceAsync (referenceType: ReferenceType) (correlationId: string) =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! mainId = BranchServerTestHelpers.stagingBranchId repositoryId
+            let! main = BranchServerTestHelpers.getBranchAsync repositoryId mainId
+
+            let! branch =
+                BranchServerTestHelpers.createBranchAsync repositoryId main $"QuickScan{getDiscriminatedUnionCaseName referenceType}{Guid.NewGuid():N}"
+
+            let route, featureRoute, enabled =
+                match referenceType with
+                | ReferenceType.Commit -> "/branch/commit", "/branch/enableCommit", branch.CommitEnabled
+                | ReferenceType.Checkpoint -> "/branch/checkpoint", "/branch/enableCheckpoint", branch.CheckpointEnabled
+                | ReferenceType.Save -> "/branch/save", "/branch/enableSave", branch.SaveEnabled
+                | other -> failwith $"No ordinary Branch route writes a {getDiscriminatedUnionCaseName other} Reference."
+
+            if not enabled then
+                let feature = Parameters.Branch.EnableFeatureParameters()
+                feature.OwnerId <- ownerId
+                feature.OrganizationId <- organizationId
+                feature.RepositoryId <- repositoryId
+                feature.BranchId <- $"{branch.BranchId}"
+                feature.Enabled <- true
+                feature.CorrelationId <- generateCorrelationId ()
+                let! _ = postOkBodyAsync featureRoute feature
+                ()
+
+            let! file = BranchServerTestHelpers.uploadTextFileAsync repositoryId "quick-scan.txt" $"quick-scan {Guid.NewGuid():N}\n"
+            let! root = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ file ]
+            let referenceId = Guid.NewGuid()
+
+            let parameters =
+                Parameters.Branch.CommitReferenceParameters(
+                    ReferenceId = referenceId,
+                    DirectoryVersionId = root.DirectoryVersionId,
+                    Sha256Hash = root.Sha256Hash,
+                    Message = "Quick-scan source"
+                )
+
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organizationId
+            parameters.RepositoryId <- repositoryId
+            parameters.BranchId <- $"{branch.BranchId}"
+            parameters.CorrelationId <- correlationId
+
+            use request = new HttpRequestMessage(HttpMethod.Post, route)
+            request.Headers.Add(Constants.CorrelationIdHeaderKey, correlationId)
+            request.Content <- createJsonContent parameters
+            use! response = Client.SendAsync(request)
+            let! (body: string) = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+
+            let! reference = BranchServerTestHelpers.getReferenceAsync repositoryId branch.BranchId referenceId
+            Assert.That(reference.ReferenceType, Is.EqualTo(referenceType))
+            Assert.That(reference.DeletedAt.IsNone, Is.True)
+
+            Assert.That(
+                reference.Visibility = Grace.Types.Visibility.ResourceVisibility.Public
+                || reference.Ownership = Grace.Types.Visibility.ResourceOwnership.RepositoryOwned,
+                Is.True,
+                "The quick-scan source must be an ordinary visible Reference."
+            )
+
+            return referenceId
+        }
+
     /// Defines promotion set applied event behavior for the surrounding tests used by the server integration eventing Integration scenario.
     let promotionSetAppliedEvent ownerId organizationId repositoryId branchId promotionSetId terminalReferenceId correlationId =
         let eventMetadata = metadata ownerId organizationId repositoryId branchId promotionSetId correlationId
@@ -229,33 +299,6 @@ module private EventingIntegrationHelpers =
         let promotionSetEvent: PromotionSetEvent = { Event = PromotionSetEventType.Applied terminalReferenceId; Metadata = eventMetadata }
 
         GraceEvent.PromotionSetEvent promotionSetEvent, eventMetadata
-
-    /// Defines reference created event behavior for the surrounding tests used by the server integration eventing Integration scenario.
-    let referenceCreatedEvent referenceType repositoryId branchId correlationId =
-        let referenceId = Guid.NewGuid()
-        let eventMetadata = metadata (Guid.Parse ownerId) (Guid.Parse organizationId) repositoryId branchId referenceId correlationId
-
-        let referenceEvent: ReferenceEvent =
-            {
-                Event =
-                    ReferenceEventType.Created(
-                        referenceId,
-                        Guid.Parse ownerId,
-                        Guid.Parse organizationId,
-                        repositoryId,
-                        branchId,
-                        Guid.NewGuid(),
-                        Sha256Hash String.Empty,
-                        Blake3Hash String.Empty,
-                        referenceType,
-                        $"{referenceType}-reference",
-                        Seq.empty,
-                        System.Text.Json.Serialization.Skippable.Skip
-                    )
-                Metadata = eventMetadata
-            }
-
-        GraceEvent.ReferenceEvent referenceEvent, eventMetadata, referenceId
 
     /// Waits for for delivery to become observable in the test host.
     let waitForDeliveryAsync rule dedupeKey timeout =
@@ -446,12 +489,9 @@ type ServiceBusEventingIntegrationTests() =
             do! AspireTestHost.sendRawServiceBusMessageAsync state malformedBody malformedMessageId blockedCorrelationId
 
             let repositoryId = Guid.Parse repositoryIds[0]
-            let branchId = Guid.Parse repositoryDefaultBranchIds[0]
             let correlationId = generateCorrelationId ()
-            /// Defines grace event behavior for the surrounding tests used by the server integration eventing Integration scenario.
-            let graceEvent, metadata, referenceId = EventingIntegrationHelpers.referenceCreatedEvent ReferenceType.Commit repositoryId branchId correlationId
-
-            do! AspireTestHost.sendGraceEventAsync state graceEvent metadata
+            // The later valid work is a real Commit whose Created event carries this correlation id.
+            let! referenceId = EventingIntegrationHelpers.createVisibleReferenceAsync ReferenceType.Commit correlationId
 
             let! _ =
                 AspireTestHost.waitForGraceEventAsync
@@ -478,15 +518,11 @@ type ServiceBusEventingIntegrationTests() =
         task {
             let state = EventingIntegrationHelpers.hostState ()
             let repositoryId = Guid.Parse repositoryIds[0]
-            let branchId = Guid.Parse repositoryDefaultBranchIds[0]
 
             let supportedCorrelationId = generateCorrelationId ()
 
-            /// Defines supported event behavior for the surrounding tests used by the server integration eventing Integration scenario.
-            let supportedEvent, supportedMetadata, supportedReferenceId =
-                EventingIntegrationHelpers.referenceCreatedEvent ReferenceType.Checkpoint repositoryId branchId supportedCorrelationId
-
-            do! AspireTestHost.sendGraceEventAsync state supportedEvent supportedMetadata
+            // Each Reference is real and visible; its Created event from the Branch route carries the test's correlation id.
+            let! supportedReferenceId = EventingIntegrationHelpers.createVisibleReferenceAsync ReferenceType.Checkpoint supportedCorrelationId
 
             let! _ =
                 AspireTestHost.waitForGraceEventAsync
@@ -504,11 +540,7 @@ type ServiceBusEventingIntegrationTests() =
 
             let unsupportedCorrelationId = generateCorrelationId ()
 
-            /// Defines unsupported event behavior for the surrounding tests used by the server integration eventing Integration scenario.
-            let unsupportedEvent, unsupportedMetadata, unsupportedReferenceId =
-                EventingIntegrationHelpers.referenceCreatedEvent ReferenceType.Save repositoryId branchId unsupportedCorrelationId
-
-            do! AspireTestHost.sendGraceEventAsync state unsupportedEvent unsupportedMetadata
+            let! unsupportedReferenceId = EventingIntegrationHelpers.createVisibleReferenceAsync ReferenceType.Save unsupportedCorrelationId
 
             let! _ =
                 AspireTestHost.waitForGraceEventAsync
