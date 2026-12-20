@@ -335,9 +335,19 @@ module DirectoryVersion =
                 return! processCommand context validations command
             }
 
+    /// Use the existing missing-version validation error for a hidden tree, including the queried IDs where applicable.
+    let private visible (canRead: seq<DirectoryVersionId> -> Task<bool>) ids =
+        ValueTask<Result<unit, DirectoryVersionError>>(
+            task {
+                let! allowed = canRead ids
+                return if allowed then Ok() else Error DirectoryVersionError.DirectoryDoesNotExist
+            }
+        )
+
     /// Get a directory version.
     let Get: HttpHandler =
-        fun (next: HttpFunc) (context: HttpContext) ->
+        CompleteTree.guard
+        <| fun canRead (next: HttpFunc) (context: HttpContext) ->
             task {
                 let graceIds = getGraceIds context
                 let repositoryId = Guid.Parse(graceIds.RepositoryIdString)
@@ -358,6 +368,11 @@ module DirectoryVersion =
                             repositoryId
                             parameters.CorrelationId
                             DirectoryVersionError.DirectoryDoesNotExist
+                        visible
+                            canRead
+                            [
+                                Guid.Parse parameters.DirectoryVersionId
+                            ]
                     |]
 
                 /// Implements query for the server request pipeline.
@@ -373,7 +388,8 @@ module DirectoryVersion =
 
     /// Get a directory version and all of its children.
     let GetDirectoryVersionsRecursive: HttpHandler =
-        fun (next: HttpFunc) (context: HttpContext) ->
+        CompleteTree.guard
+        <| fun canRead (next: HttpFunc) (context: HttpContext) ->
             task {
                 let graceIds = getGraceIds context
                 let repositoryId = Guid.Parse(graceIds.RepositoryIdString)
@@ -394,6 +410,11 @@ module DirectoryVersion =
                             repositoryId
                             parameters.CorrelationId
                             DirectoryVersionError.DirectoryDoesNotExist
+                        visible
+                            canRead
+                            [
+                                Guid.Parse parameters.DirectoryVersionId
+                            ]
                     |]
 
                 /// Implements query for the server request pipeline.
@@ -411,7 +432,8 @@ module DirectoryVersion =
 
     /// Get a list of directory versions by directory ids.
     let GetByDirectoryIds: HttpHandler =
-        fun (next: HttpFunc) (context: HttpContext) ->
+        CompleteTree.guard
+        <| fun canRead (next: HttpFunc) (context: HttpContext) ->
             task {
                 let graceIds = getGraceIds context
                 let repositoryId = Guid.Parse(graceIds.RepositoryIdString)
@@ -431,6 +453,7 @@ module DirectoryVersion =
                             repositoryId
                             parameters.CorrelationId
                             DirectoryVersionError.DirectoryDoesNotExist
+                        visible canRead parameters.DirectoryIds
                     |]
 
                 /// Implements query for the server request pipeline.
@@ -456,7 +479,8 @@ module DirectoryVersion =
 
     /// Get a directory version by its SHA256 hash.
     let GetBySha256Hash: HttpHandler =
-        fun (next: HttpFunc) (context: HttpContext) ->
+        CompleteTree.guard
+        <| fun canRead (next: HttpFunc) (context: HttpContext) ->
             task {
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
@@ -484,9 +508,10 @@ module DirectoryVersion =
                         let! resolution =
                             getDirectoryVersionResolutionBySha256Hash (Guid.Parse(parameters.RepositoryId)) (Sha256Hash parameters.Sha256Hash) correlationId
 
-                        match resolution with
+                        match! CompleteTree.resolution canRead resolution with
                         | NoMatches ->
                             let graceError = GraceError.Create (DirectoryVersionError.getErrorMessage DirectoryVersionError.DirectoryDoesNotExist) correlationId
+
                             graceError.Properties[ nameof OwnerId ] <- graceIds.OwnerId
                             graceError.Properties[ nameof OrganizationId ] <- graceIds.OrganizationId
                             graceError.Properties[ nameof RepositoryId ] <- graceIds.RepositoryId
@@ -537,7 +562,8 @@ module DirectoryVersion =
 
     /// Get a directory version by its BLAKE3 hash or unique BLAKE3 prefix.
     let GetByBlake3Hash: HttpHandler =
-        fun (next: HttpFunc) (context: HttpContext) ->
+        CompleteTree.guard
+        <| fun canRead (next: HttpFunc) (context: HttpContext) ->
             task {
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
@@ -564,7 +590,7 @@ module DirectoryVersion =
                         let! resolution =
                             getDirectoryVersionResolutionByBlake3Hash (Guid.Parse(parameters.RepositoryId)) (Blake3Hash parameters.Blake3Hash) correlationId
 
-                        match resolution with
+                        match! CompleteTree.resolution canRead resolution with
                         | NoMatches ->
                             return!
                                 context

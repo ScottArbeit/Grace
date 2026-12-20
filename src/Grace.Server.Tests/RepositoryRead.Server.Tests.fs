@@ -439,11 +439,33 @@ type RepositoryReadRoutes() =
             // A reader whose own claim denies this child gets the same answer as a missing child.
             reader.DefaultRequestHeaders.Add("x-grace-claims", readerId)
             do! PathPermissionTestHelpers.upsertPathPermissionAsync Client ownerId organizationId repo $"/read-{childId:N}/" [ readerId, "NoAccess" ]
-            use! deniedChild = post reader repo child
-            use! missingChild = post reader repo missing
-            let! deniedAnswer = hiddenAnswer deniedChild
-            let! missingAnswer = hiddenAnswer missingChild
-            Assert.That(Text.Json.Nodes.JsonNode.DeepEquals(deniedAnswer, missingAnswer), Is.True)
+            // Compare the route's missing error, allowing only the supplied locator and per-request values to vary.
+            let missingResult (version: DirectoryVersionServerTestHelpers.DirectoryVersionModel) =
+                task {
+                    use! response = post reader repo version
+                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), route)
+                    let! body = response.Content.ReadAsStringAsync()
+                    let error = deserialize<GraceError> body
+
+                    let normalize (value: string) =
+                        value
+                            .Replace(string version.DirectoryVersionId, "ID")
+                            .Replace(string version.Blake3Hash, "HASH")
+
+                    return normalize error.Error, normalize (serialize error.Properties)
+                }
+
+            let! absent = missingResult missing
+
+            for version in [ child; root ] do
+                let! denied = missingResult version
+                Assert.That(denied, Is.EqualTo(absent), route)
+
+            let permitted = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repo (RelativePath $"/public-{childId:N}/") []
+            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync permitted
+            use! visible = post reader repo permitted
+            let! visibleIds = returnedIds visible
+            Assert.That(visibleIds, Is.EquivalentTo([| permitted.DirectoryVersionId |]))
             use! stillAllowed = post groupMember repo root
             let! remainingIds = returnedIds stillAllowed
             Assert.That(remainingIds, Is.EquivalentTo(expectedIds))

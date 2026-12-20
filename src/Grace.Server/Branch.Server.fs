@@ -3602,7 +3602,8 @@ module Branch =
 
     /// Handles the Grace Server get recursive size request.
     let GetRecursiveSize: HttpHandler =
-        fun (next: HttpFunc) (context: HttpContext) ->
+        CompleteTree.guard
+        <| fun canRead (next: HttpFunc) (context: HttpContext) ->
             task {
                 let startTime = getCurrentInstant ()
                 let graceIds = getGraceIds context
@@ -3623,6 +3624,18 @@ module Branch =
                         task {
                             let listContentsParameters = context.Items["ListContentsParameters"] :?> ListContentsParameters
 
+                            /// Keep the existing missing result when the requested tree is only partly readable.
+                            let read directoryId =
+                                task {
+                                    let! allowed = canRead [ directoryId ]
+
+                                    if allowed then
+                                        let proxy = DirectoryVersion.CreateActorProxy directoryId repositoryId correlationId
+                                        return! proxy.GetRecursiveSize correlationId
+                                    else
+                                        return Constants.InitialDirectorySize
+                                }
+
                             if
                                 String.IsNullOrEmpty(listContentsParameters.ReferenceId)
                                 && String.IsNullOrEmpty(listContentsParameters.Sha256Hash)
@@ -3633,11 +3646,7 @@ module Branch =
                                 let! latestReference = getLatestReference branchDto.RepositoryId branchDto.BranchId
 
                                 match latestReference with
-                                | Some latestReference ->
-                                    let directoryActorProxy = DirectoryVersion.CreateActorProxy latestReference.DirectoryId branchDto.RepositoryId correlationId
-
-                                    let! recursiveSize = directoryActorProxy.GetRecursiveSize(getCorrelationId context)
-                                    return recursiveSize
+                                | Some latestReference -> return! read latestReference.DirectoryId
                                 | None -> return Constants.InitialDirectorySize
                             elif
                                 not
@@ -3649,18 +3658,16 @@ module Branch =
 
                                 let! referenceDto = referenceActorProxy.Get correlationId
 
-                                let directoryActorProxy = DirectoryVersion.CreateActorProxy referenceDto.DirectoryId repositoryId correlationId
-
-                                let! recursiveSize = directoryActorProxy.GetRecursiveSize correlationId
-                                return recursiveSize
+                                return! read referenceDto.DirectoryId
                             else
-                                match!
+                                let! resolution =
                                     Services.getDirectoryVersionResolutionByHashQuery
                                         graceIds.RepositoryId
                                         listContentsParameters.Sha256Hash
                                         listContentsParameters.Blake3Hash
                                         correlationId
-                                    with
+
+                                match! CompleteTree.resolution canRead resolution with
                                 | Services.UniqueMatch directoryVersion ->
                                     let directoryActorProxy = DirectoryVersion.CreateActorProxy directoryVersion.DirectoryVersionId repositoryId correlationId
 
@@ -3712,7 +3719,8 @@ module Branch =
 
     /// Handles the Grace Server list contents request.
     let ListContents: HttpHandler =
-        fun (next: HttpFunc) (context: HttpContext) ->
+        CompleteTree.guard
+        <| fun canRead (next: HttpFunc) (context: HttpContext) ->
             task {
                 let startTime = getCurrentInstant ()
                 let graceIds = getGraceIds context
@@ -3733,6 +3741,18 @@ module Branch =
                         task {
                             let listContentsParameters = context.Items["ListContentsParameters"] :?> ListContentsParameters
 
+                            /// Keep the existing missing result when the requested tree is only partly readable.
+                            let read directoryId =
+                                task {
+                                    let! allowed = canRead [ directoryId ]
+
+                                    if allowed then
+                                        let proxy = DirectoryVersion.CreateActorProxy directoryId repositoryId correlationId
+                                        return! proxy.GetRecursiveDirectoryVersions listContentsParameters.ForceRecompute correlationId
+                                    else
+                                        return Array.Empty<DirectoryVersion.DirectoryVersionDto>()
+                                }
+
                             if
                                 String.IsNullOrEmpty(listContentsParameters.ReferenceId)
                                 && String.IsNullOrEmpty(listContentsParameters.Sha256Hash)
@@ -3743,12 +3763,7 @@ module Branch =
                                 let! latestReference = getLatestReference branchDto.RepositoryId branchDto.BranchId
 
                                 match latestReference with
-                                | Some latestReference ->
-                                    let directoryActorProxy = DirectoryVersion.CreateActorProxy latestReference.DirectoryId graceIds.RepositoryId correlationId
-
-                                    let! contents = directoryActorProxy.GetRecursiveDirectoryVersions listContentsParameters.ForceRecompute correlationId
-
-                                    return contents
+                                | Some latestReference -> return! read latestReference.DirectoryId
                                 | None -> return Array.Empty<DirectoryVersion.DirectoryVersionDto>()
                             elif
                                 not
@@ -3761,19 +3776,16 @@ module Branch =
 
                                 let! referenceDto = referenceActorProxy.Get correlationId
 
-                                let directoryActorProxy = DirectoryVersion.CreateActorProxy referenceDto.DirectoryId repositoryId correlationId
-
-                                let! contents = directoryActorProxy.GetRecursiveDirectoryVersions listContentsParameters.ForceRecompute correlationId
-
-                                return contents
+                                return! read referenceDto.DirectoryId
                             else
-                                match!
+                                let! resolution =
                                     Services.getRootDirectoryVersionResolutionByHashQuery
                                         graceIds.RepositoryId
                                         listContentsParameters.Sha256Hash
                                         listContentsParameters.Blake3Hash
                                         correlationId
-                                    with
+
+                                match! CompleteTree.resolution canRead resolution with
                                 | Services.UniqueMatch directoryVersion ->
                                     let directoryActorProxy = DirectoryVersion.CreateActorProxy directoryVersion.DirectoryVersionId repositoryId correlationId
 
