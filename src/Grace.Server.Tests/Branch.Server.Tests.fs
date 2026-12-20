@@ -2163,15 +2163,58 @@ type BranchServer() =
                     let! _save = BranchServerTestHelpers.saveBranchWithClientAsync client repositoryId branchDto
                     ()
 
-            // Each of them also gets past the visibility check on every other command route; Delete is left for last.
+            // Each of them also gets past the visibility check on every other command route and gets that route's own answer to
+            // a body that names only the Branch; Delete is left for last. A settings command succeeds and stores one event
+            // (SetPromotionMode reads an empty mode as IndividualOnly). Any other command fails its first input validation and
+            // stores nothing.
+            let commandSucceeded = Some "Branch command succeeded."
+
+            let expectedAnswers =
+                Map.ofList [ "/branch/assign", Error(BranchError.getErrorMessage BranchError.EitherDirectoryVersionIdOrSha256HashRequired)
+                             "/branch/checkpoint", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
+                             "/branch/commit", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
+                             "/branch/createExternal", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
+                             "/branch/enableAssign", Ok commandSucceeded
+                             "/branch/enableAutoRebase", Ok commandSucceeded
+                             "/branch/enableCheckpoint", Ok commandSucceeded
+                             "/branch/enableCommit", Ok commandSucceeded
+                             "/branch/enableExternal", Ok commandSucceeded
+                             "/branch/enablePromotion", Ok commandSucceeded
+                             "/branch/enableSave", Ok commandSucceeded
+                             "/branch/enableTag", Ok commandSucceeded
+                             "/branch/promote", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
+                             "/branch/rebase", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
+                             "/branch/revealReference", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
+                             "/branch/save", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
+                             "/branch/setPromotionMode", Ok commandSucceeded
+                             "/branch/tag", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
+                             "/branch/updateParentBranch", Error(BranchError.getErrorMessage BranchError.EitherBranchIdOrBranchNameRequired) ]
+
+            let controlRoutes =
+                commandRoutes
+                |> List.filter (fun route -> route <> "/branch/delete")
+
+            Assert.That(controlRoutes, Is.EquivalentTo(expectedAnswers.Keys), "Every Branch command route needs an expected answer.")
+
             for name, client in authorizedClients do
-                for route in
-                    commandRoutes
-                    |> List.filter (fun route -> route <> "/branch/delete") do
+                for route in controlRoutes do
+                    let! eventsBeforeCommand = storedEventCountAsync ()
                     let! response = postCommandAsync client route privateBranchId
                     let! body = response.Content.ReadAsStringAsync()
-                    Assert.That(response.StatusCode, Is.Not.EqualTo(HttpStatusCode.NotFound), $"{name} {route}: {body}")
-                    Assert.That(body, Does.Not.Contain(Grace.Server.Security.EntityNotFound.Message), $"{name} {route}")
+                    let! eventsAfterCommand = storedEventCountAsync ()
+
+                    match expectedAnswers[route] with
+                    | Ok expectedReturnValue ->
+                        Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), $"{name} {route}: {body}")
+                        let returnValue = deserialize<GraceReturnValue<string>> body
+                        Assert.That(Some returnValue.ReturnValue, Is.EqualTo(expectedReturnValue), $"{name} {route}: {body}")
+                        Assert.That(eventsAfterCommand, Is.EqualTo(eventsBeforeCommand + 1), $"{name} {route}")
+                    | Error expectedError ->
+                        Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), $"{name} {route}: {body}")
+                        let error = deserialize<GraceError> body
+                        Assert.That(error.Error, Is.EqualTo(expectedError), $"{name} {route}: {body}")
+                        Assert.That(error.CorrelationId, Is.Not.Empty, $"{name} {route}")
+                        Assert.That(eventsAfterCommand, Is.EqualTo(eventsBeforeCommand), $"{name} {route}")
 
             let! eventsAfterControls = storedEventCountAsync ()
             Assert.That(eventsAfterControls, Is.GreaterThan(eventsBefore))
