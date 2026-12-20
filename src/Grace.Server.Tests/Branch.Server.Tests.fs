@@ -674,6 +674,193 @@ module BranchServerTestHelpers =
             do! assertOk response
         }
 
+    /// Uploads one synthetic text file and returns its FileVersion.
+    let uploadTextFileAsync (repositoryId: string) (relativePath: string) (content: string) =
+        task {
+            let contentBytes = Encoding.UTF8.GetBytes(content)
+
+            let fileVersion =
+                FileVersion.CreateWithHashes
+                    (RelativePath relativePath)
+                    (sha256Hex contentBytes)
+                    (blake3Hex contentBytes)
+                    String.Empty
+                    false
+                    (int64 contentBytes.Length)
+
+            do! uploadFileToObjectStorageAsync repositoryId contentBytes fileVersion
+            return fileVersion
+        }
+
+    /// Saves a root DirectoryVersion holding exactly `files` and returns it.
+    let saveRootWithFilesAsync (repositoryId: string) (files: FileVersion list) =
+        task {
+            let entries =
+                files
+                |> List.map (fun file -> DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash)
+                |> List.toArray
+
+            let root =
+                Grace.Types.Common.DirectoryVersion.CreateWithHashes
+                    (Guid.NewGuid())
+                    (Guid.Parse ownerId)
+                    (Guid.Parse organizationId)
+                    (Guid.Parse repositoryId)
+                    Constants.RootDirectoryPath
+                    (computeSha256ForDirectoryEntries Constants.RootDirectoryPath entries)
+                    (computeBlake3ForDirectory Constants.RootDirectoryPath entries)
+                    (List<DirectoryVersionId>())
+                    (List<FileVersion>(files))
+                    (files |> List.sumBy (fun file -> file.Size))
+
+            do! saveDirectoryVersionsAsync repositoryId [ root ]
+            return root
+        }
+
+    /// Posts one Reference-creating request for `root` on `branch` to `route` (`/branch/assign` or `/branch/commit`)
+    /// and returns the new ReferenceId.
+    let createRootReferenceAsync (repositoryId: string) (route: string) (branch: Branch.BranchDto) (root: Grace.Types.Common.DirectoryVersion) =
+        task {
+            let referenceId = Guid.NewGuid()
+
+            let parameters: Parameters.Branch.BranchParameters =
+                if route = "/branch/assign" then
+                    Parameters.Branch.AssignParameters(
+                        ReferenceId = referenceId,
+                        DirectoryVersionId = root.DirectoryVersionId,
+                        Sha256Hash = root.Sha256Hash,
+                        Message = "Promotion base route proof"
+                    )
+                else
+                    Parameters.Branch.CommitReferenceParameters(
+                        ReferenceId = referenceId,
+                        DirectoryVersionId = root.DirectoryVersionId,
+                        Sha256Hash = root.Sha256Hash,
+                        Message = "Promotion base route proof"
+                    )
+
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organizationId
+            parameters.RepositoryId <- repositoryId
+            parameters.BranchId <- $"{branch.BranchId}"
+            parameters.CorrelationId <- generateCorrelationId ()
+
+            // The concrete type is serialized, so every derived property reaches the server.
+            let content =
+                match parameters with
+                | :? Parameters.Branch.AssignParameters as assign -> createJsonContent assign
+                | other -> createJsonContent (other :?> Parameters.Branch.CommitReferenceParameters)
+
+            let! response = Client.PostAsync(route, content)
+            do! assertOk response
+            return referenceId
+        }
+
+    /// Builds a /branch/promote request that promotes `root` from `source` into `receiving`, naming `basedOn` as the
+    /// receiving Branch's Promotion the source's work started from.
+    let promoteParameters
+        (repositoryId: string)
+        (receiving: Branch.BranchDto)
+        (source: Branch.BranchDto)
+        (basedOn: ReferenceId)
+        (referenceId: ReferenceId)
+        (root: Grace.Types.Common.DirectoryVersion)
+        =
+        Parameters.Branch.PromoteParameters(
+            OwnerId = ownerId,
+            OrganizationId = organizationId,
+            RepositoryId = repositoryId,
+            BranchId = $"{receiving.BranchId}",
+            ReferenceId = referenceId,
+            DirectoryVersionId = root.DirectoryVersionId,
+            Sha256Hash = root.Sha256Hash,
+            Message = "Promotion base route proof",
+            SourceBranchId = source.BranchId,
+            BasedOn = basedOn,
+            CorrelationId = generateCorrelationId ()
+        )
+
+    /// Posts one /branch/promote request and returns its status and body.
+    let promoteAsync (parameters: Parameters.Branch.PromoteParameters) =
+        task {
+            let! response = Client.PostAsync("/branch/promote", createJsonContent parameters)
+            let! body = response.Content.ReadAsStringAsync()
+            return response.StatusCode, body
+        }
+
+    /// Reads one Reference on `branchId` through /branch/getReference.
+    let getReferenceAsync (repositoryId: string) (branchId: BranchId) (referenceId: ReferenceId) =
+        task {
+            let parameters = Parameters.Branch.GetReferenceParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organizationId
+            parameters.RepositoryId <- repositoryId
+            parameters.BranchId <- $"{branchId}"
+            parameters.ReferenceId <- $"{referenceId}"
+            parameters.CorrelationId <- generateCorrelationId ()
+
+            let! response = Client.PostAsync("/branch/getReference", createJsonContent parameters)
+            do! assertOk response
+            let! returnValue = deserializeContent<GraceReturnValue<Reference.ReferenceDto>> response
+            return returnValue.ReturnValue
+        }
+
+    /// A Promotion made the supported way, with the Branches and roots around it.
+    type BasedPromotion =
+        {
+            /// The run-owned Branch that received the Promotion.
+            Receiving: Branch.BranchDto
+            /// The run-owned child of Receiving whose committed work was promoted.
+            Source: Branch.BranchDto
+            /// Receiving's Promotion that Source's work started from.
+            BaseReferenceId: ReferenceId
+            /// The root of BaseReferenceId.
+            BaseRoot: Grace.Types.Common.DirectoryVersion
+            /// The Promotion that the promote created.
+            PromotionReferenceId: ReferenceId
+            /// The root Source committed and promoted.
+            PromotedRoot: Grace.Types.Common.DirectoryVersion
+        }
+
+    /// Builds a run-owned receiving Branch (a child of `main`) whose base Promotion holds `baseFiles`, creates a source
+    /// child based on it, commits `baseFiles @ addedFiles` there, and promotes that commit into the receiving Branch
+    /// with the source and base named. Assign gives the receiving Branch its base Promotion.
+    let createBasedPromotionAsync (repositoryId: string) (label: string) (baseFiles: FileVersion list) (addedFiles: FileVersion list) =
+        task {
+            let! mainId = stagingBranchId repositoryId
+            let! main = getBranchAsync repositoryId mainId
+            let! receivingBranch = createBranchAsync repositoryId main $"{label}Receiving{Guid.NewGuid():N}"
+            do! enablePromotionAsync repositoryId receivingBranch
+            do! enableAssignAsync repositoryId receivingBranch
+
+            let! baseRoot = saveRootWithFilesAsync repositoryId baseFiles
+            let! baseReferenceId = createRootReferenceAsync repositoryId "/branch/assign" receivingBranch baseRoot
+            let! receivingWithBase = getBranchAsync repositoryId $"{receivingBranch.BranchId}"
+
+            let! source = createBranchAsync repositoryId receivingWithBase $"{label}Source{Guid.NewGuid():N}"
+            Assert.That(source.BasedOn.ReferenceId, Is.EqualTo(baseReferenceId), "the source starts from the receiving Branch's base Promotion")
+
+            let! promotedRoot = saveRootWithFilesAsync repositoryId (baseFiles @ addedFiles)
+            let! _ = createRootReferenceAsync repositoryId "/branch/commit" source promotedRoot
+
+            let promotionReferenceId = Guid.NewGuid()
+
+            let! status, body = promoteAsync (promoteParameters repositoryId receivingWithBase source baseReferenceId promotionReferenceId promotedRoot)
+
+            Assert.That(status, Is.EqualTo(HttpStatusCode.OK), body)
+            let! receiving = getBranchAsync repositoryId $"{receivingBranch.BranchId}"
+
+            return
+                {
+                    Receiving = receiving
+                    Source = source
+                    BaseReferenceId = baseReferenceId
+                    BaseRoot = baseRoot
+                    PromotionReferenceId = promotionReferenceId
+                    PromotedRoot = promotedRoot
+                }
+        }
+
     /// Saves branch reference through the branch test routes.
     let private saveBranchReferenceAsync repositoryId (branch: Branch.BranchDto) (directoryVersion: Grace.Types.Common.DirectoryVersion) =
         task {
@@ -853,21 +1040,14 @@ module BranchServerTestHelpers =
             return savedBranch, fileVersion, savedBranch.LatestSave.ReferenceId
         }
 
-    /// Defines promote latest save behavior for the surrounding tests used by the server integration branch scenario.
-    let promoteLatestSaveAsync repositoryId (branch: Branch.BranchDto) =
+    /// Gives `branch` a Promotion of its latest Save's root through Assign, the route for a Promotion with no source
+    /// Branch, and returns the Branch after it.
+    let assignLatestSaveAsync repositoryId (branch: Branch.BranchDto) =
         task {
-            let enableParameters = Parameters.Branch.EnableFeatureParameters()
-            enableParameters.OwnerId <- ownerId
-            enableParameters.OrganizationId <- organizationId
-            enableParameters.RepositoryId <- repositoryId
-            enableParameters.BranchId <- $"{branch.BranchId}"
-            enableParameters.Enabled <- true
-            enableParameters.CorrelationId <- generateCorrelationId ()
+            do! enablePromotionAsync repositoryId branch
+            do! enableAssignAsync repositoryId branch
 
-            let! enableResponse = Client.PostAsync("/branch/enablePromotion", createJsonContent enableParameters)
-            do! assertOk enableResponse
-
-            let parameters = Parameters.Branch.CreateReferenceParameters()
+            let parameters = Parameters.Branch.AssignParameters()
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
@@ -878,7 +1058,7 @@ module BranchServerTestHelpers =
             parameters.Message <- "Annotate route test promotion"
             parameters.CorrelationId <- generateCorrelationId ()
 
-            let! response = Client.PostAsync("/branch/promote", createJsonContent parameters)
+            let! response = Client.PostAsync("/branch/assign", createJsonContent parameters)
             do! assertOk response
             return! getBranchAsync repositoryId $"{branch.BranchId}"
         }
@@ -1377,8 +1557,9 @@ type BranchServer() =
     [<Test>]
     member _.AssignWithShaOnlyRootPrefixIgnoresNewerChildDirectoryMatch() =
         task {
-            let repositoryId = repositoryIds[0]
-            let branchId = repositoryDefaultBranchIds[0]
+            // A fixture-owned Repository keeps other tests' roots from sharing the fixed 3-character prefix.
+            let repositoryId = repositoryIds[assignPrefixRepositoryIndex]
+            let branchId = repositoryDefaultBranchIds[assignPrefixRepositoryIndex]
             let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId branchId
             let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"AssignRootPrefix{Guid.NewGuid():N}"
 
@@ -1402,8 +1583,9 @@ type BranchServer() =
     [<Test>]
     member _.AssignWithBlake3OnlyRootPrefixIgnoresNewerChildDirectoryMatch() =
         task {
-            let repositoryId = repositoryIds[0]
-            let branchId = repositoryDefaultBranchIds[0]
+            // A fixture-owned Repository keeps other tests' roots from sharing the fixed 3-character prefix.
+            let repositoryId = repositoryIds[assignPrefixRepositoryIndex]
+            let branchId = repositoryDefaultBranchIds[assignPrefixRepositoryIndex]
             let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId branchId
             let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"AssignBlake3Prefix{Guid.NewGuid():N}"
 
@@ -1612,7 +1794,22 @@ type BranchServer() =
             do! assertAmbiguousResponse commitResponse
 
             let! promoteResponse =
-                BranchServerTestHelpers.createReferenceByBlake3ResponseAsync "/branch/promote" repositoryId promoteBranch (Blake3Hash sharedPrefix)
+                task {
+                    // The root is resolved before the source and base are checked, so placeholders show the ambiguity.
+                    let parameters =
+                        BranchServerTestHelpers.promoteParameters
+                            repositoryId
+                            promoteBranch
+                            promoteBranch
+                            (Guid.NewGuid())
+                            (Guid.NewGuid())
+                            Grace.Types.Common.DirectoryVersion.Default
+
+                    parameters.SourceBranchId <- Guid.NewGuid()
+                    parameters.Sha256Hash <- String.Empty
+                    parameters.Blake3Hash <- Blake3Hash sharedPrefix
+                    return! Client.PostAsync("/branch/promote", createJsonContent parameters)
+                }
 
             do! assertAmbiguousResponse promoteResponse
 
@@ -3781,7 +3978,7 @@ type BranchServer() =
             let! parentWithSave, fileVersion, parentSaveReferenceId =
                 BranchServerTestHelpers.createAnnotatableReferenceWithContentAsync repositoryId parentWorkBranch relativePath content
 
-            let! parentWithPromotion = BranchServerTestHelpers.promoteLatestSaveAsync repositoryId parentWithSave
+            let! parentWithPromotion = BranchServerTestHelpers.assignLatestSaveAsync repositoryId parentWithSave
             let! childBranch = BranchServerTestHelpers.createBranchAsync repositoryId parentWithPromotion $"AnnotateParentHistory{Guid.NewGuid():N}"
             let! childBranch = BranchServerTestHelpers.rebaseBranchAsync repositoryId childBranch parentWithPromotion.LatestPromotion.ReferenceId
             let! childReferences = BranchServerTestHelpers.getBranchReferencesAsync repositoryId $"{childBranch.BranchId}"
@@ -3900,7 +4097,7 @@ type BranchServer() =
                     $"parent-change/{Guid.NewGuid():N}/file.txt"
                     "parent change"
 
-            let! newParent = BranchServerTestHelpers.promoteLatestSaveAsync repositoryId newParentWithSave
+            let! newParent = BranchServerTestHelpers.assignLatestSaveAsync repositoryId newParentWithSave
             Assert.That(newParent.PromotionEnabled, Is.True)
             Assert.That(newParent.LatestPromotion.ReferenceId, Is.Not.EqualTo(ReferenceId.Empty))
             Assert.That(branch.ParentBranchId, Is.EqualTo(mainBranch.BranchId))

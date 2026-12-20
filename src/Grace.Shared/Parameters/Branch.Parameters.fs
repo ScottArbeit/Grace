@@ -64,6 +64,14 @@ module Branch =
         member val public Blake3Hash: Blake3Hash = String.Empty with get, set
         member val public Message = String.Empty with get, set
 
+    /// Parameters for /branch/promote. BranchId names the receiving Branch. SourceBranchId names the child Branch whose
+    /// work is promoted, and BasedOn names the receiving Branch's Promotion that work started from, as the caller
+    /// observed it. The server verifies both before it records BasedOn on the new Promotion.
+    type PromoteParameters() =
+        inherit CreateReferenceParameters()
+        member val public SourceBranchId: BranchId = BranchId.Empty with get, set
+        member val public BasedOn: ReferenceId = ReferenceId.Empty with get, set
+
     /// Parameters for /branch/commit, including the stable Reference identity used for safe retries.
     type CommitReferenceParameters() =
         inherit CreateReferenceParameters()

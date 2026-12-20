@@ -384,7 +384,9 @@ module Repository =
                                                 emptySha256Hash,
                                                 emptyBlake3Hash,
                                                 (getLocalizedString StringResourceName.InitialPromotionMessage),
-                                                None
+                                                None,
+                                                // The initial Promotion is the Repository's root, so it has no base.
+                                                ReferenceId.Empty
                                             ))
                                             repositoryEvent.Metadata
 
