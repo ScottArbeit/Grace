@@ -30,6 +30,11 @@ module WorkItem =
         events
         |> Seq.exists (fun ev -> ev.Metadata.CorrelationId = metadata.CorrelationId)
 
+    /// Finds the first persisted event recorded under a correlation ID, the evidence a description retry is classified against.
+    let internal tryFindWorkItemEventByCorrelationId (events: seq<WorkItemEvent>) (correlationId: CorrelationId) =
+        events
+        |> Seq.tryFind (fun workItemEvent -> workItemEvent.Metadata.CorrelationId = correlationId)
+
     /// Describes whether a WorkItem event candidate became durable before the actor can update its projection or publish it.
     type internal WorkItemEventPersistenceOutcome =
         | Persisted
@@ -217,6 +222,13 @@ module WorkItem =
                 this.correlationId <- correlationId
 
                 state.State :> IReadOnlyList<WorkItemEvent>
+                |> returnTask
+
+            /// Returns description replay evidence from this turn's projection and event stream so no append can land between them.
+            member this.GetDescriptionReplayEvidence correlationId =
+                this.correlationId <- correlationId
+
+                (workItemProjection.Current, tryFindWorkItemEventByCorrelationId state.State correlationId)
                 |> returnTask
 
             /// Routes a public actor command to the domain operation that validates and persists it.

@@ -791,6 +791,9 @@ module Interfaces =
         /// Returns the list of events handled by this work item.
         abstract member GetEvents: correlationId: CorrelationId -> Task<IReadOnlyList<WorkItemEvent>>
 
+        /// Returns the current actor-only state and the first persisted event with this correlation ID from one serialized actor turn.
+        abstract member GetDescriptionReplayEvidence: correlationId: CorrelationId -> Task<WorkItemState * WorkItemEvent option>
+
         /// Validates incoming commands and converts them to events that are stored in the database.
         abstract member Handle: command: WorkItemCommand -> eventMetadata: EventMetadata -> Task<GraceResult<string>>
 
