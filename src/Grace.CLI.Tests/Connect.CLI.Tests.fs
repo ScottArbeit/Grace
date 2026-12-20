@@ -911,6 +911,8 @@ module ConnectTests =
                         while not stop.IsCancellationRequested do
                             let! context = listener.GetContextAsync().WaitAsync(stop.Token)
                             use response = context.Response
+                            // Disposing a managed HttpListener response closes its socket; advertise that so clients never reuse it.
+                            response.KeepAlive <- false
                             let request = context.Request
                             requests <- requests + 1
                             do! request.InputStream.CopyToAsync(Stream.Null)
