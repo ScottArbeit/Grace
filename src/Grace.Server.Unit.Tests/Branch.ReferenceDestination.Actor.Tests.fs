@@ -3,6 +3,7 @@ namespace Grace.Server.Tests
 open Grace.Types.Branch
 open Grace.Types.Common
 open Grace.Types.Reference
+open Grace.Types.Visibility
 open NUnit.Framework
 open Orleans
 open Orleans.Runtime
@@ -44,7 +45,10 @@ type BranchReferenceDestinationActorTests() =
                 ownerId,
                 organizationId,
                 repositoryId,
-                [ ReferenceType.Save ]
+                [ ReferenceType.Save ],
+                ResourceVisibility.Public,
+                ResourceOwnership.RepositoryOwned,
+                UserId String.Empty
             )
 
         List<BranchEvent>(

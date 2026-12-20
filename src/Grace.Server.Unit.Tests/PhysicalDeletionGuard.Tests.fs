@@ -8,6 +8,7 @@ open Grace.Shared.Utilities
 open Grace.Types
 open Grace.Types.Common
 open Grace.Types.Reminder
+open Grace.Types.Visibility
 open Microsoft.Extensions.Logging.Abstractions
 open NodaTime
 open NUnit.Framework
@@ -1028,7 +1029,10 @@ module PhysicalDeletionActorChild =
                     ownerId,
                     organizationId,
                     repositoryId,
-                    [ ReferenceType.Save ]
+                    [ ReferenceType.Save ],
+                    ResourceVisibility.Default,
+                    ResourceOwnership.Default,
+                    UserId String.Empty
                 )
             Metadata = eventMetadata
         }

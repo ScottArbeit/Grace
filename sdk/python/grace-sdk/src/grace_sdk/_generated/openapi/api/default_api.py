@@ -1793,7 +1793,7 @@ class DefaultApi:
     ) -> str:
         """Gets a download URI for whole-file content.
 
-        Compatibility endpoint for downloading repository-scoped WholeFileContent.
+        Gets an object-specific read-only SAS URI for whole-file bytes only after the server proves the requested FileVersion is reachable from an observable reference, path, and hash proof. Hidden private references and missing references return the same not-found shape.
 
         :param get_download_uri_parameters: (required)
         :type get_download_uri_parameters: GetDownloadUriParameters
@@ -1864,7 +1864,7 @@ class DefaultApi:
     ) -> ApiResponse[str]:
         """Gets a download URI for whole-file content.
 
-        Compatibility endpoint for downloading repository-scoped WholeFileContent.
+        Gets an object-specific read-only SAS URI for whole-file bytes only after the server proves the requested FileVersion is reachable from an observable reference, path, and hash proof. Hidden private references and missing references return the same not-found shape.
 
         :param get_download_uri_parameters: (required)
         :type get_download_uri_parameters: GetDownloadUriParameters
@@ -1935,7 +1935,7 @@ class DefaultApi:
     ) -> RESTResponseType:
         """Gets a download URI for whole-file content.
 
-        Compatibility endpoint for downloading repository-scoped WholeFileContent.
+        Gets an object-specific read-only SAS URI for whole-file bytes only after the server proves the requested FileVersion is reachable from an observable reference, path, and hash proof. Hidden private references and missing references return the same not-found shape.
 
         :param get_download_uri_parameters: (required)
         :type get_download_uri_parameters: GetDownloadUriParameters

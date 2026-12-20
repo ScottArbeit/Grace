@@ -246,6 +246,7 @@ module Application =
 
         do
             ApplicationContext.setConfiguration configuration
+            ApplicationContext.loadContributorOwnedWorkEnabled ()
 
             ApplicationContext.loadPubSubSettings ()
             |> ApplicationContext.setPubSubSettings
@@ -355,15 +356,16 @@ module Application =
         /// Implements download path resource from context for the server request pipeline.
         let downloadPathResourceFromContext (context: HttpContext) =
             task {
-                context.Request.EnableBuffering()
-                let! parameters = context.BindJsonAsync<Storage.GetDownloadUriParameters>()
-
-                context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
-                |> ignore
-
                 let graceIds = Services.getGraceIds context
 
-                return StorageAuthorizationResources.downloadUriResource graceIds.OwnerId graceIds.OrganizationId graceIds.RepositoryId parameters
+                match! StorageDownloadRequestBinding.bindGetDownloadUriParameters context (Services.getCorrelationId context) with
+                | Error error -> return Error error
+                | Ok parameters ->
+                    return
+                        Ok(
+                            Operation.PathRead,
+                            StorageAuthorizationResources.downloadUriResource graceIds.OwnerId graceIds.OrganizationId graceIds.RepositoryId parameters
+                        )
             }
 
         /// Implements annotate path resource from context for the server request pipeline.
@@ -721,7 +723,7 @@ module Application =
             |> StorageAuthorizationResources.requireUploadScope uploadBranchExists
 
         /// Handles the Grace Server require path read request.
-        let requirePathRead: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.PathRead downloadPathResourceFromContext
+        let requirePathRead: HttpHandler = AuthorizationMiddleware.requiresPermissionResolved downloadPathResourceFromContext
 
         /// Handles the Grace Server require annotate path read request.
         let requireAnnotatePathRead: HttpHandler = AuthorizationMiddleware.requiresPermissionResolved annotatePathResourceFromContext
@@ -1476,6 +1478,9 @@ module Application =
 
                                route "/rebase" (composeHandlers requireBranchWrite Branch.Rebase)
                                |> addMetadata typeof<Branch.RebaseParameters>
+
+                               route "/revealReference" (composeHandlers requireBranchWriteOrAdmin Branch.RevealReference)
+                               |> addMetadata typeof<Branch.RevealReferenceParameters>
 
                                route "/save" (composeHandlers requireBranchWriteOrAdmin Branch.Save)
                                |> addMetadata typeof<Branch.CreateReferenceParameters>
@@ -2272,6 +2277,9 @@ module Application =
             services.AddSingleton<IGracePermissionEvaluator, GracePermissionEvaluator>()
             |> ignore
 
+            services.AddSingleton<IBranchScopeRoleReader, BranchScopeRoleReader>()
+            |> ignore
+
             services.AddSingleton<Func<RepositoryId, LibraryWriteAuthorization, CancellationToken, Task<PermissionCheckResult>>>(
                 Func<IServiceProvider, Func<RepositoryId, LibraryWriteAuthorization, CancellationToken, Task<PermissionCheckResult>>> (fun serviceProvider ->
                     let evaluator = serviceProvider.GetRequiredService<IGracePermissionEvaluator>()
@@ -2581,6 +2589,10 @@ module Application =
                 .UseStatusCodePages()
                 //.UseMiddleware<TimingMiddleware>()
                 .UseMiddleware<ValidateIdsMiddleware>()
+                // A handler that lets a failure escape still answers the retryable 503 when a visibility check could not run.
+                .Use(
+                    AuthorizationMiddleware.answerUnavailableVisibilityChecks
+                )
                 .UseEndpoints(fun endpointBuilder ->
                     // Add Giraffe (Web API) endpoints
                     endpointBuilder.MapGiraffeEndpoints(endpoints)

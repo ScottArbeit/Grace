@@ -88,7 +88,7 @@ module Branch =
         branchEvents
         |> Seq.exists (fun branchEvent ->
             match branchEvent.Event, referenceType with
-            | Created (_, _, _, _, _, _, _, permissions), _ -> permissions |> Seq.contains referenceType
+            | Created (_, _, _, _, _, _, _, permissions, _, _, _), _ -> permissions |> Seq.contains referenceType
             | EnabledCommit true, ReferenceType.Commit
             | EnabledCheckpoint true, ReferenceType.Checkpoint
             | EnabledSave true, ReferenceType.Save -> true
@@ -151,8 +151,22 @@ module Branch =
                    createdOwnerId,
                    createdOrganizationId,
                    createdRepositoryId,
-                   createdPermissions),
-          BranchCommand.Create (branchId, branchName, parentBranchId, basedOn, _, ownerId, organizationId, repositoryId, initialPermissions) ->
+                   createdPermissions,
+                   createdVisibility,
+                   createdOwnership,
+                   createdCreatorUserId),
+          BranchCommand.Create (branchId,
+                                branchName,
+                                parentBranchId,
+                                basedOn,
+                                _,
+                                ownerId,
+                                organizationId,
+                                repositoryId,
+                                initialPermissions,
+                                visibility,
+                                ownership,
+                                creatorUserId) ->
             let durablePermissions = HashSet<ReferenceType>(createdPermissions)
 
             createdBranchId = branchId
@@ -163,6 +177,9 @@ module Branch =
             && createdOrganizationId = organizationId
             && createdRepositoryId = repositoryId
             && durablePermissions.SetEquals(initialPermissions)
+            && createdVisibility = visibility
+            && createdOwnership = ownership
+            && createdCreatorUserId = creatorUserId
         | _ -> false
 
     /// Reports whether a Branch event owns durable Branch state and publication. Reference-creating transitions only
@@ -404,6 +421,39 @@ module Branch =
             | _ -> return queried
         }
 
+    /// Reports whether a Promotion may advance the public Branch projection's branch/base authority. A PromotionSet's
+    /// terminal Promotion must be able to publish branch authority; a direct Promotion is not restricted here.
+    let internal publishesBranchAuthority (referenceDto: ReferenceDto) =
+        match tryGetPromotionSetId referenceDto with
+        | Some _ -> terminalPromotionCanPublishBranchAuthority referenceDto
+        | None -> true
+
+    /// Finds the newest projectable Promotion for the Branch actor's own projection, as
+    /// findProjectablePromotionFromBranchReads does, among only the Promotions that publish branch authority. Connect
+    /// selection keeps the shared projection rule unchanged.
+    let internal findAuthoritativeProjectablePromotionFromBranchReads
+        (searchPromotions: (ReferenceDto -> Task<bool>) -> Task<ReferenceDto option>)
+        (readCurrentDurablePromotion: unit -> Task<ReferenceDto option>)
+        readPromotionSetOutcome
+        =
+        let searchAuthoritative (qualifies: ReferenceDto -> Task<bool>) =
+            searchPromotions (fun referenceDto ->
+                if publishesBranchAuthority referenceDto then
+                    qualifies referenceDto
+                else
+                    Task.FromResult false)
+
+        let readAuthoritativeDurablePromotion () =
+            task {
+                let! currentDurablePromotion = readCurrentDurablePromotion ()
+
+                return
+                    currentDurablePromotion
+                    |> Option.filter publishesBranchAuthority
+            }
+
+        findProjectablePromotionFromBranchReads searchAuthoritative readAuthoritativeDurablePromotion readPromotionSetOutcome
+
     /// Reports whether a Commit, Checkpoint, or Save slot names a Reference the latest-Reference query didn't return.
     /// Only then must recomputation read that Reference's durable state: the query may not see a Reference created
     /// moments ago yet, or the slot's Reference may have been deleted since.
@@ -636,7 +686,7 @@ module Branch =
                             return Some referenceDto
                     }
 
-            findProjectablePromotionFromBranchReads
+            findAuthoritativeProjectablePromotionFromBranchReads
                 (fun qualifies -> findLatestPromotion (findNewestQualifyingReferenceWithAsync qualifies) branchDto.RepositoryId branchDto.BranchId)
                 readCurrentDurablePromotion
                 (readPromotionSetOutcome branchDto.RepositoryId correlationId)
@@ -711,7 +761,7 @@ module Branch =
                 state.State
                 |> Seq.tryPick (fun e ->
                     match e.Event with
-                    | Created (_, name, _, _, _, _, _, _) -> Some name
+                    | Created (_, name, _, _, _, _, _, _, _, _, _) -> Some name
                     | _ -> None)
 
             releaseNamesThenErase
@@ -755,7 +805,7 @@ module Branch =
                 try
                     // If the branchEvent is Created or Rebased, we need to get the reference that the branch is based on for updating the branchDto.
                     match branchEvent.Event with
-                    | Created (branchId, branchName, parentBranchId, basedOn, ownerId, organizationId, repositoryId, branchPermissions) ->
+                    | Created (branchId, branchName, parentBranchId, basedOn, ownerId, organizationId, repositoryId, branchPermissions, _, _, _) ->
                         let! basedOnReferenceDto =
                             if basedOn <> ReferenceId.Empty then
                                 task {
@@ -996,7 +1046,7 @@ module Branch =
                             return Error(GraceError.Create (getErrorMessage BranchError.DuplicateCorrelationId) metadata.CorrelationId)
                         else
                             match command with
-                            | BranchCommand.Create (_, branchName, _, _, _, _, _, _, _) ->
+                            | BranchCommand.Create (_, branchName, _, _, _, _, _, _, _, _, _, _) ->
                                 let matchesDurableCreation =
                                     state.State
                                     |> Seq.tryPick (fun branchEvent ->
@@ -1074,7 +1124,15 @@ module Branch =
                                 libraryAnchor
                             )
 
+                        /// Adds inherited branch visibility metadata without overwriting create-time command facts.
+                        let addInheritedMetadataIfMissing key value =
+                            if not (metadata.Properties.ContainsKey key) then
+                                metadata.Properties[ key ] <- value
+
                         metadata.Properties[ nameof (RepositoryId) ] <- $"{repositoryId}"
+                        addInheritedMetadataIfMissing "InheritedVisibility" $"{branchDto.Visibility}"
+                        addInheritedMetadataIfMissing "InheritedOwnership" $"{branchDto.Ownership}"
+                        addInheritedMetadataIfMissing "InheritedCreatorUserId" $"{branchDto.UserId}"
                         metadata.Properties[ nameof ReferenceId ] <- $"{referenceId}"
 
                         metadata.Properties[
@@ -1172,7 +1230,7 @@ module Branch =
                             )
 
                         match command with
-                        | BranchCommand.Create (branchId, _, _, basedOn, referenceId, ownerId, organizationId, repositoryId, _) when
+                        | BranchCommand.Create (branchId, _, _, basedOn, referenceId, ownerId, organizationId, repositoryId, _, _, _, _) when
                             basedOn <> ReferenceId.Empty
                             ->
                             let basedOnActor = Reference.CreateActorProxy basedOn repositoryId metadata.CorrelationId
@@ -1342,15 +1400,33 @@ module Branch =
                                               ownerId,
                                               organizationId,
                                               repositoryId,
-                                              branchPermissions) ->
+                                              branchPermissions,
+                                              visibility,
+                                              ownership,
+                                              creatorUserId) ->
                                         let createdEvent =
-                                            Created(branchId, branchName, parentBranchId, basedOn, ownerId, organizationId, repositoryId, branchPermissions)
+                                            Created(
+                                                branchId,
+                                                branchName,
+                                                parentBranchId,
+                                                basedOn,
+                                                ownerId,
+                                                organizationId,
+                                                repositoryId,
+                                                branchPermissions,
+                                                visibility,
+                                                ownership,
+                                                creatorUserId
+                                            )
 
                                         // Add an initial Rebase reference to this branch that points to the BasedOn reference, unless we're creating `main`.
                                         if branchName = InitialBranchName then
                                             memoryCache.CreateBranchNameEntry(repositoryId, branchName, branchId)
                                             return Ok createdEvent
                                         else
+                                            metadata.Properties[ "InheritedVisibility" ] <- $"{visibility}"
+                                            metadata.Properties[ "InheritedOwnership" ] <- $"{ownership}"
+                                            metadata.Properties[ "InheritedCreatorUserId" ] <- $"{creatorUserId}"
                                             // We need to get the reference that we're rebasing on, so we can get the DirectoryId and root hashes.
                                             let referenceActorProxy = Reference.CreateActorProxy basedOn repositoryId this.correlationId
                                             let! promotionDto = referenceActorProxy.Get this.correlationId

@@ -21,6 +21,7 @@ open System.Net
 open System.Net.Sockets
 open System.Net.Http
 open System.Net.Security
+open System.Runtime.ExceptionServices
 open System.Security.Cryptography.X509Certificates
 open System.Text
 open System.Text.Json
@@ -122,6 +123,52 @@ module AspireTestHost =
     let mutable private sharedDescriptionClearPreAppendTestGate: (int * TcpListener) option = None
     let mutable private sharedDescriptionClearPreAppendTestGatePort: int option = None
     let mutable private sharedBootstrapUserId: string option = None
+
+    /// Set when a restart left the shared Grace.Server without HTTP readiness, so later fixtures fail with that cause
+    /// instead of reusing a host that may be down.
+    let mutable private sharedServerUnready: string option = None
+
+    /// Returns why the shared Grace.Server is unusable after a failed restart, if it is.
+    let internal currentSharedServerUnready () = sharedServerUnready
+
+    /// The failure later fixtures, tests and requests report once the shared Grace.Server is unusable.
+    let private unusableSharedServerMessage (reason: string) = $"The shared Grace.Server is not usable. {reason}"
+
+    /// Refuses every request once a restart has left the shared Grace.Server unready, so a client created earlier, such
+    /// as the namespace setup's cached Client, never sends to a host that may be down. Both HttpClient entry points,
+    /// SendAsync and the synchronous Send, pass the same check.
+    type SharedServerUnreadyGuard(isUnready: unit -> string option, inner: HttpMessageHandler) =
+        inherit DelegatingHandler(inner)
+
+        /// Returns the refusal for a request while the shared host is unusable.
+        member private _.Refusal() =
+            isUnready ()
+            |> Option.map (fun reason -> InvalidOperationException(unusableSharedServerMessage reason))
+
+        /// Fails the request with the recorded cause, or sends it when the shared host is usable.
+        override this.SendAsync(request, cancellationToken) =
+            match this.Refusal() with
+            | Some refusal -> Task.FromException<HttpResponseMessage>(refusal)
+            | None -> ``base``.SendAsync(request, cancellationToken)
+
+        /// Throws the recorded cause, or sends the request synchronously when the shared host is usable.
+        override this.Send(request, cancellationToken) =
+            match this.Refusal() with
+            | Some refusal -> raise refusal
+            | None -> ``base``.Send(request, cancellationToken)
+
+    /// Returns why a test must not run: only tests in the hosted namespace are refused, and only while the shared
+    /// Grace.Server is unusable.
+    let hostedTestRefusal (testFullName: string) (unready: string option) =
+        if testFullName.StartsWith("Grace.Server.Tests.", StringComparison.Ordinal) then
+            unready |> Option.map unusableSharedServerMessage
+        else
+            None
+
+    /// The contributor-owned work setting Grace.Server reads at its next start, or None to leave it out of the server's
+    /// environment. Hosted runs turn it on, so Visibility tests can create contributor-owned work; a gate-closed test
+    /// restarts the server with it off or unset (Issue #1248).
+    let mutable private contributorOwnedWorkEnabledAtStart = Some true
 
     /// Stops the active test-only description-clear listener before a subsequent test creates a fresh listener for the same run port.
     let private stopDescriptionClearPreAppendTestGate () =
@@ -693,7 +740,6 @@ module AspireTestHost =
 
     let private waitForResourceHealthyWithProgressContextAsync
         (notificationService: ResourceNotificationService)
-        (app: DistributedApplication)
         (resourceName: string)
         (ct: CancellationToken)
         (restartContext: string option)
@@ -706,32 +752,12 @@ module AspireTestHost =
                 ()
             with
             | ex ->
-                let details = describeResourceState notificationService resourceName
-                let! logLines = getResourceLogsAsync app resourceName
-
-                let lastLines =
-                    logLines
-                    |> List.rev
-                    |> List.truncate 50
-                    |> List.rev
-                    |> String.concat Environment.NewLine
-
-                let logDetails =
-                    if String.IsNullOrWhiteSpace lastLines then
-                        "No logs captured."
-                    else
-                        $"Last logs:{Environment.NewLine}{lastLines}"
-
-                raise (Exception($"{resourceName} failed to start. {details}{Environment.NewLine}{logDetails}", ex))
+                // Health reports, inner exceptions and resource logs can contain other tests' data.
+                raise (Exception($"{resourceName} failed to start. Health wait failed ({ex.GetType().Name})."))
         }
 
-    let private waitForResourceHealthyAsync
-        (notificationService: ResourceNotificationService)
-        (app: DistributedApplication)
-        (resourceName: string)
-        (ct: CancellationToken)
-        =
-        waitForResourceHealthyWithProgressContextAsync notificationService app resourceName ct None
+    let private waitForResourceHealthyAsync (notificationService: ResourceNotificationService) (resourceName: string) (ct: CancellationToken) =
+        waitForResourceHealthyWithProgressContextAsync notificationService resourceName ct None
 
     /// Groups shared helpers for fixture diagnostics.
     module FixtureDiagnostics =
@@ -1156,8 +1182,6 @@ module AspireTestHost =
 
             failwith $"Missing required startup env var(s) for resource '{resourceName}': {missingText}. Env: {envDetails}"
 
-    let private tryGetLatestLogTail = FixtureDiagnostics.tryGetLatestLogTail
-
     /// Gets the namespace-scoped credential used only by hosted test runs.
     let private requireTestServiceBusConnectionString () =
         let setting = "GRACE_TEST_SERVICEBUS_CONNECTION_STRING"
@@ -1181,16 +1205,17 @@ module AspireTestHost =
 
             connection
 
-    /// Creates both subscriptions before Grace.Server starts and can publish its first test event.
-    let private createTestServiceBusTopicAsync (connection: string) (topic: string) (subscription: string) =
+    /// Arm cleanup only after confirmed creation, before either subscription can fail.
+    let internal createTestServiceBusTopicAsync (admin: ServiceBusAdministrationClient) (topic: string) (subscription: string) (acquired: unit -> unit) =
         task {
             let timer = Stopwatch.StartNew()
             use timeout = new CancellationTokenSource(TimeSpan.FromMinutes(1.0))
-            let admin = ServiceBusAdministrationClient(connection)
             let lifetime = TimeSpan.FromHours(1.0)
             let options = CreateTopicOptions(topic, AutoDeleteOnIdle = lifetime, DefaultMessageTimeToLive = lifetime)
             let! _ = admin.CreateTopicAsync(options, timeout.Token)
+            acquired ()
 
+            /// Both subscriptions must exist before Grace.Server publishes its first event.
             let createSubscription name =
                 let options = CreateSubscriptionOptions(topic, name, LockDuration = TimeSpan.FromMinutes(1.0), DefaultMessageTimeToLive = lifetime)
 
@@ -1493,8 +1518,11 @@ module AspireTestHost =
             let serviceBusConnectionString = requireTestServiceBusConnectionString ()
             let serviceBusTopic = $"grace-test-{Guid.NewGuid():N}"
             let serviceBusSubscription = "grace-server"
-            topicToCleanup <- Some(serviceBusConnectionString, serviceBusTopic)
-            do! createTestServiceBusTopicAsync serviceBusConnectionString serviceBusTopic serviceBusSubscription
+            let admin = ServiceBusAdministrationClient(serviceBusConnectionString)
+
+            do!
+                createTestServiceBusTopicAsync admin serviceBusTopic serviceBusSubscription (fun () ->
+                    topicToCleanup <- Some(serviceBusConnectionString, serviceBusTopic))
 
             // Never sweep other runs at startup. The coordinator expires finished results separately.
             logProgress "building Aspire AppHost."
@@ -1517,6 +1545,14 @@ module AspireTestHost =
                 .WithEnvironment(Constants.EnvironmentVariables.AzureServiceBusTopic, serviceBusTopic)
                 .WithEnvironment(Constants.EnvironmentVariables.AzureServiceBusSubscription, serviceBusSubscription)
                 .WithEnvironment(descriptionClearPreAppendTestGatePortEnvironmentVariable, string descriptionClearPreAppendTestGatePort)
+                .WithEnvironment(fun (context: EnvironmentCallbackContext) ->
+                    let name = Constants.EnvironmentVariables.GraceContributorOwnedWorkEnabled
+
+                    match contributorOwnedWorkEnabledAtStart with
+                    | Some enabled -> context.EnvironmentVariables[ name ] <- (if enabled then "true" else "false")
+                    | None ->
+                        context.EnvironmentVariables.Remove(name)
+                        |> ignore)
                 .WithEnvironment(Grace.Actors.LibraryWake.FaultRepositoryIdVariable, libraryWakeFaultRepositoryId.ToString("D"))
                 .WithEnvironment(Grace.Actors.LostStorageAcknowledgement.RepositoryIdVariable, lostStorageAcknowledgementRepositoryId.ToString("D"))
                 .WithEnvironment(
@@ -1554,13 +1590,13 @@ module AspireTestHost =
             match tryFindResourceByName app azuriteResourceName with
             | Some _ ->
                 Console.WriteLine($"Azurite resource detected: {azuriteResourceName}")
-                do! waitForResourceHealthyAsync notificationService app azuriteResourceName cts.Token
+                do! waitForResourceHealthyAsync notificationService azuriteResourceName cts.Token
             | None -> Console.WriteLine("Azurite resource not found in model.")
 
             match tryFindResourceByName app redisResourceName with
             | Some _ ->
                 Console.WriteLine($"Redis resource detected: {redisResourceName}")
-                do! waitForResourceHealthyAsync notificationService app redisResourceName cts.Token
+                do! waitForResourceHealthyAsync notificationService redisResourceName cts.Token
             | None -> Console.WriteLine("Redis resource not found in model.")
 
             let cosmosResourceName =
@@ -1605,7 +1641,7 @@ module AspireTestHost =
             do! waitForCosmosReadyAsync app cosmosResourceName cosmosConnectionString cosmosDatabaseName cosmosContainerName
 
             try
-                do! waitForResourceHealthyAsync notificationService app graceServerResourceName cts.Token
+                do! waitForResourceHealthyAsync notificationService graceServerResourceName cts.Token
             with
             | ex ->
                 let details = describeResourceState notificationService graceServerResourceName
@@ -1636,11 +1672,18 @@ module AspireTestHost =
                     | _ -> return app.GetEndpoint(graceServerResourceName, getEndpointName app graceServerResourceName)
                 }
 
+            // The factory's pooled handler, behind a guard that stops every request once a restart leaves the shared host unready.
             let client =
-                app
-                    .Services
-                    .GetRequiredService<IHttpClientFactory>()
-                    .CreateClient()
+                new HttpClient(
+                    new SharedServerUnreadyGuard(
+                        (fun () -> sharedServerUnready),
+                        app
+                            .Services
+                            .GetRequiredService<IHttpMessageHandlerFactory>()
+                            .CreateHandler()
+                    ),
+                    disposeHandler = false
+                )
 
             client.BaseAddress <- endpointUri
             client.Timeout <- getTimeout (TimeSpan.FromSeconds(100.0)) (TimeSpan.FromMinutes(5.0))
@@ -1750,6 +1793,7 @@ module AspireTestHost =
 
             try
                 match sharedState with
+                | Some _ when sharedServerUnready.IsSome -> return invalidOp (unusableSharedServerMessage sharedServerUnready.Value)
                 | Some state ->
                     ensureBootstrapCompatible bootstrapUserId
                     return state
@@ -1839,173 +1883,278 @@ module AspireTestHost =
             return preparationError
         }
 
+    /// Tracks how far one Grace.Server restart got: the phase in progress, and whether HTTP readiness was observed.
+    type RestartProgress() =
+        /// The restart step in progress, named by the harness, never taken from a command or exception message.
+        member val Phase = "before command" with get, set
+        /// Whether Grace.Server answered HTTP readiness after the command.
+        member val Ready = false with get, set
+
+    /// Runs one restart. If it fails before HTTP readiness, records the phase, elapsed time and typed state, then rethrows
+    /// the original failure unchanged. A failure after readiness, such as a failed offline edit, records nothing.
+    let failClosedUnlessReadyAsync (recordUnready: string -> unit) (describeState: unit -> string) (restart: RestartProgress -> Task<'T>) =
+        task {
+            let progress = RestartProgress()
+            let elapsed = Stopwatch.StartNew()
+
+            try
+                return! restart progress
+            with
+            | failure ->
+                if not progress.Ready then
+                    recordUnready
+                        $"Grace.Server restart failed before HTTP readiness: phase={progress.Phase}; elapsed={elapsed.Elapsed.TotalSeconds:n1}s; {describeState ()}."
+
+                ExceptionDispatchInfo.Capture(failure).Throw()
+                return Unchecked.defaultof<'T>
+        }
+
+    /// The Aspire resource states named in diagnostics. Any other state text is reported as "other".
+    let private knownResourceStates =
+        set [ KnownResourceStates.Running
+              KnownResourceStates.Starting
+              KnownResourceStates.Stopping
+              KnownResourceStates.Exited
+              KnownResourceStates.Finished
+              KnownResourceStates.FailedToStart
+              KnownResourceStates.NotStarted
+              KnownResourceStates.Waiting
+              KnownResourceStates.RuntimeUnhealthy
+              "Unknown" ]
+
+    /// Formats typed resource state facts: a known state name, the health status, the exit code, and whether Aspire
+    /// recorded a stop time.
+    let formatStateFacts (state: string) (health: Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus option) (exitCode: int option) (stopped: bool) =
+        let stateName =
+            if String.IsNullOrWhiteSpace state then "none"
+            elif knownResourceStates.Contains state then state
+            else "other"
+
+        let healthName =
+            health
+            |> Option.map string
+            |> Option.defaultValue "none"
+
+        let exitCodeText =
+            exitCode
+            |> Option.map string
+            |> Option.defaultValue "none"
+
+        let stopTimestamp = if stopped then "present" else "none"
+        $"state={stateName}; health={healthName}; exitCode={exitCodeText}; stopTimestamp={stopTimestamp}"
+
+    /// Describes Grace.Server's current Aspire state with typed facts only, never health reports, logs or messages.
+    let private describeGraceServerStateFacts (notificationService: ResourceNotificationService) =
+        let mutable resourceEvent = Unchecked.defaultof<ResourceEvent>
+
+        if not (notificationService.TryGetCurrentState(graceServerResourceName, &resourceEvent)) then
+            "state=unavailable"
+        else
+            let snapshot = resourceEvent.Snapshot
+
+            formatStateFacts
+                (if isNull snapshot.State then String.Empty else snapshot.State.Text)
+                (Option.ofNullable snapshot.HealthStatus)
+                (Option.ofNullable snapshot.ExitCode)
+                snapshot.StopTimeStamp.HasValue
+
     /// Observes restart transitions, optionally pausing at a terminal stopped state for offline test edits.
     let private restartGraceServerCoreAsync (state: TestHostState) (restartContext: string) (offlinePreparation: (unit -> Task<unit>) option) =
         task {
             do! sharedStateLock.WaitAsync()
 
             try
-                let normalizedRestartContext = normalizeRestartContext restartContext
-                Console.WriteLine($"Restarting Grace.Server Aspire project resource for {normalizedRestartContext}...")
-                let commandService = state.App.Services.GetRequiredService<ResourceCommandService>()
                 let notificationService = state.App.Services.GetRequiredService<ResourceNotificationService>()
-                use cts = new CancellationTokenSource(defaultWaitTimeout)
 
-                if offlinePreparation.IsSome then
-                    let mutable beforeStop = Unchecked.defaultof<ResourceEvent>
+                let isShared =
+                    sharedState
+                    |> Option.exists (fun shared -> Object.ReferenceEquals(shared, state))
 
-                    if
-                        not (notificationService.TryGetCurrentState(graceServerResourceName, &beforeStop))
-                        || beforeStop.Snapshot.State.Text
-                           <> KnownResourceStates.Running
-                    then
-                        invalidOp "Shared offline preparation requires a running Grace.Server before the stop command."
+                /// Logs why a restart left Grace.Server unready, and keeps later fixtures off the shared host it left behind.
+                let recordUnready (reason: string) =
+                    logProgress reason
+                    if isShared then sharedServerUnready <- Some reason
 
-                let events =
-                    notificationService
-                        .WatchAsync(cts.Token)
-                        .GetAsyncEnumerator(cts.Token)
+                /// Runs the restart, marking each phase and the moment HTTP readiness is observed.
+                let restartBody (progress: RestartProgress) =
+                    task {
+                        let normalizedRestartContext = normalizeRestartContext restartContext
+                        Console.WriteLine($"Restarting Grace.Server Aspire project resource for {normalizedRestartContext}...")
+                        let commandService = state.App.Services.GetRequiredService<ResourceCommandService>()
+                        let notificationService = state.App.Services.GetRequiredService<ResourceNotificationService>()
+                        use cts = new CancellationTokenSource(defaultWaitTimeout)
 
-                let mutable preparationError: exn option = None
+                        if offlinePreparation.IsSome then
+                            let mutable beforeStop = Unchecked.defaultof<ResourceEvent>
 
-                try
-                    try
-                        let commandStartedAt = DateTimeOffset.UtcNow
-                        let mutable nextResourceEvent = events.MoveNextAsync().AsTask()
+                            if
+                                not (notificationService.TryGetCurrentState(graceServerResourceName, &beforeStop))
+                                || beforeStop.Snapshot.State.Text
+                                   <> KnownResourceStates.Running
+                            then
+                                invalidOp "Shared offline preparation requires a running Grace.Server before the stop command."
 
-                        let command =
-                            if offlinePreparation.IsSome then
-                                KnownResourceCommands.StopCommand
-                            else
-                                KnownResourceCommands.RestartCommand
+                        let events =
+                            notificationService
+                                .WatchAsync(cts.Token)
+                                .GetAsyncEnumerator(cts.Token)
 
-                        let! result = commandService.ExecuteCommandAsync(graceServerResourceName, command, cts.Token)
+                        let mutable preparationError: exn option = None
 
-                        if not result.Success then
-                            let errorMessage =
-                                if not (String.IsNullOrWhiteSpace result.Message) then result.Message
-                                elif result.Canceled then "Restart command was canceled."
-                                else "Restart command failed without details."
+                        try
+                            try
+                                let commandStartedAt = DateTimeOffset.UtcNow
+                                let mutable nextResourceEvent = events.MoveNextAsync().AsTask()
 
-                            raise (InvalidOperationException($"Grace.Server restart failed during {normalizedRestartContext}: {errorMessage}"))
+                                let command =
+                                    if offlinePreparation.IsSome then
+                                        KnownResourceCommands.StopCommand
+                                    else
+                                        KnownResourceCommands.RestartCommand
 
-                        let commandCompletedAt = DateTimeOffset.UtcNow
-                        logProgress $"Grace.Server {command} command completed for '{normalizedRestartContext}'."
-                        let mutable healthyEvent: ResourceEvent option = None
-                        let mutable nonReadyEvent: (DateTimeOffset * ResourceEvent) option = None
-                        let mutable offlineCompleted = false
+                                progress.Phase <- $"{command} command"
+                                let! result = commandService.ExecuteCommandAsync(graceServerResourceName, command, cts.Token)
 
-                        while healthyEvent.IsNone do
-                            let! hasEvent = nextResourceEvent
+                                if not result.Success then
+                                    let errorMessage =
+                                        if not (String.IsNullOrWhiteSpace result.Message) then result.Message
+                                        elif result.Canceled then "Restart command was canceled."
+                                        else "Restart command failed without details."
 
-                            if not hasEvent then
-                                invalidOp "Grace.Server resource event observation ended before fresh Healthy evidence."
+                                    raise (InvalidOperationException($"Grace.Server restart failed during {normalizedRestartContext}: {errorMessage}"))
 
-                            let resourceEvent = events.Current
+                                let commandCompletedAt = DateTimeOffset.UtcNow
+                                progress.Phase <- "resource events"
+                                logProgress $"Grace.Server {command} command completed for '{normalizedRestartContext}'."
+                                let mutable healthyEvent: ResourceEvent option = None
+                                let mutable nonReadyEvent: (DateTimeOffset * ResourceEvent) option = None
+                                let mutable offlineCompleted = false
 
-                            if resourceEvent.Resource.Name.Equals(graceServerResourceName, StringComparison.OrdinalIgnoreCase) then
-                                let resourceState = resourceEvent.Snapshot.State.Text
+                                while healthyEvent.IsNone do
+                                    let! hasEvent = nextResourceEvent
 
-                                let isHealthy =
-                                    resourceEvent.Snapshot.HealthStatus.HasValue
-                                    && resourceEvent.Snapshot.HealthStatus.Value = Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Healthy
+                                    if not hasEvent then
+                                        invalidOp "Grace.Server resource event observation ended before fresh Healthy evidence."
 
-                                let hasNamedNonRunningState =
-                                    not (String.IsNullOrWhiteSpace resourceState)
-                                    && not (String.Equals(resourceState, "Unknown", StringComparison.OrdinalIgnoreCase))
-                                    && not (String.Equals(resourceState, KnownResourceStates.Running, StringComparison.Ordinal))
+                                    let resourceEvent = events.Current
 
-                                let hasKnownNonHealthyStatus =
-                                    resourceEvent.Snapshot.HealthStatus.HasValue
-                                    && not isHealthy
+                                    if resourceEvent.Resource.Name.Equals(graceServerResourceName, StringComparison.OrdinalIgnoreCase) then
+                                        let resourceState = resourceEvent.Snapshot.State.Text
 
-                                let isStopped =
-                                    resourceState = KnownResourceStates.Exited
-                                    || resourceState = KnownResourceStates.Finished
-                                    || resourceState = KnownResourceStates.NotStarted
+                                        let isHealthy =
+                                            resourceEvent.Snapshot.HealthStatus.HasValue
+                                            && resourceEvent.Snapshot.HealthStatus.Value = Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Healthy
 
-                                if offlinePreparation.IsSome
-                                   && not offlineCompleted
-                                   && isStopped then
-                                    nonReadyEvent <- Some(DateTimeOffset.UtcNow, resourceEvent)
-                                    logProgress $"Grace.Server observed stopped for '{normalizedRestartContext}'; preparing offline scenarios."
+                                        let hasNamedNonRunningState =
+                                            not (String.IsNullOrWhiteSpace resourceState)
+                                            && not (String.Equals(resourceState, "Unknown", StringComparison.OrdinalIgnoreCase))
+                                            && not (String.Equals(resourceState, KnownResourceStates.Running, StringComparison.Ordinal))
 
-                                    /// Starts after the observed terminal event, even if offline edits failed.
-                                    let start () =
-                                        task {
-                                            let! started =
-                                                commandService.ExecuteCommandAsync(graceServerResourceName, KnownResourceCommands.StartCommand, cts.Token)
+                                        let hasKnownNonHealthyStatus =
+                                            resourceEvent.Snapshot.HealthStatus.HasValue
+                                            && not isHealthy
 
-                                            if not started.Success then
-                                                invalidOp $"Grace.Server start failed during {normalizedRestartContext}: {started.Message}"
+                                        let isStopped =
+                                            resourceState = KnownResourceStates.Exited
+                                            || resourceState = KnownResourceStates.Finished
+                                            || resourceState = KnownResourceStates.NotStarted
 
-                                            logProgress $"Grace.Server Start command completed for '{normalizedRestartContext}'."
-                                        }
+                                        if offlinePreparation.IsSome
+                                           && not offlineCompleted
+                                           && isStopped then
+                                            nonReadyEvent <- Some(DateTimeOffset.UtcNow, resourceEvent)
+                                            logProgress $"Grace.Server observed stopped for '{normalizedRestartContext}'; preparing offline scenarios."
 
-                                    let! error = prepareStoppedServerAndRecoverAsync offlinePreparation.Value start
-                                    preparationError <- error
-                                    offlineCompleted <- true
+                                            /// Starts after the observed terminal event, even if offline edits failed.
+                                            let start () =
+                                                task {
+                                                    let! started =
+                                                        commandService.ExecuteCommandAsync(
+                                                            graceServerResourceName,
+                                                            KnownResourceCommands.StartCommand,
+                                                            cts.Token
+                                                        )
 
-                                if hasNamedNonRunningState
-                                   || hasKnownNonHealthyStatus then
-                                    if nonReadyEvent.IsNone then
-                                        nonReadyEvent <- Some(DateTimeOffset.UtcNow, resourceEvent)
-                                elif
-                                    nonReadyEvent.IsSome
-                                    && isHealthy
-                                    && (offlinePreparation.IsNone || offlineCompleted)
-                                    && String.Equals(resourceState, KnownResourceStates.Running, StringComparison.Ordinal)
-                                then
-                                    healthyEvent <- Some resourceEvent
+                                                    if not started.Success then
+                                                        invalidOp $"Grace.Server start failed during {normalizedRestartContext}: {started.Message}"
 
-                            if healthyEvent.IsNone then nextResourceEvent <- events.MoveNextAsync().AsTask()
+                                                    logProgress $"Grace.Server Start command completed for '{normalizedRestartContext}'."
+                                                }
 
-                        let resourceEventObservedAt = DateTimeOffset.UtcNow
-                        let resourceState = healthyEvent.Value.Snapshot.HealthStatus.Value.ToString()
-                        let nonReadyEventObservedAt, observedNonReadyEvent = nonReadyEvent.Value
-                        let nonReadyResourceState = observedNonReadyEvent.Snapshot.State.Text
+                                            progress.Phase <- "offline preparation and start"
+                                            let! error = prepareStoppedServerAndRecoverAsync offlinePreparation.Value start
+                                            progress.Phase <- "resource events"
+                                            preparationError <- error
+                                            offlineCompleted <- true
 
-                        let nonReadyHealthStatus =
-                            if observedNonReadyEvent.Snapshot.HealthStatus.HasValue then
-                                observedNonReadyEvent.Snapshot.HealthStatus.Value.ToString()
-                            else
-                                "Unknown"
+                                        if hasNamedNonRunningState
+                                           || hasKnownNonHealthyStatus then
+                                            if nonReadyEvent.IsNone then
+                                                nonReadyEvent <- Some(DateTimeOffset.UtcNow, resourceEvent)
+                                        elif
+                                            nonReadyEvent.IsSome
+                                            && isHealthy
+                                            && (offlinePreparation.IsNone || offlineCompleted)
+                                            && String.Equals(resourceState, KnownResourceStates.Running, StringComparison.Ordinal)
+                                        then
+                                            healthyEvent <- Some resourceEvent
 
-                        logProgress (formatResourceHealthWaitHealthyProgress graceServerResourceName (Some normalizedRestartContext))
-                        do! waitForGraceServerHttpReadyAsync state.Client cts.Token
-                        let httpReadyObservedAt = DateTimeOffset.UtcNow
-                        logProgress $"Grace.Server HTTP readiness recovered after intentional restart '{normalizedRestartContext}'."
-                        Console.WriteLine($"Grace.Server Aspire project resource restart completed for {normalizedRestartContext}.")
+                                    if healthyEvent.IsNone then nextResourceEvent <- events.MoveNextAsync().AsTask()
 
-                        match preparationError with
-                        | Some error ->
-                            preparationError <- None
-                            raise (InvalidOperationException("Offline scenario preparation failed; Grace.Server recovered to HTTP readiness.", error))
-                        | None -> ()
+                                let resourceEventObservedAt = DateTimeOffset.UtcNow
+                                let resourceState = healthyEvent.Value.Snapshot.HealthStatus.Value.ToString()
+                                let nonReadyEventObservedAt, observedNonReadyEvent = nonReadyEvent.Value
+                                let nonReadyResourceState = observedNonReadyEvent.Snapshot.State.Text
 
-                        return
-                            {
-                                CommandStartedAt = commandStartedAt
-                                CommandCompletedAt = commandCompletedAt
-                                NonReadyEventObservedAt = nonReadyEventObservedAt
-                                NonReadyResourceState = nonReadyResourceState
-                                NonReadyHealthStatus = nonReadyHealthStatus
-                                ResourceEventObservedAt = resourceEventObservedAt
-                                ResourceState = resourceState
-                                HttpReadyObservedAt = httpReadyObservedAt
-                            }
-                    with
-                    | recoveryError ->
-                        match preparationError with
-                        | Some error ->
-                            return raise (AggregateException("Offline preparation failed and Grace.Server did not recover readiness.", error, recoveryError))
-                        | None -> return raise recoveryError
-                finally
-                    events
-                        .DisposeAsync()
-                        .AsTask()
-                        .GetAwaiter()
-                        .GetResult()
+                                let nonReadyHealthStatus =
+                                    if observedNonReadyEvent.Snapshot.HealthStatus.HasValue then
+                                        observedNonReadyEvent.Snapshot.HealthStatus.Value.ToString()
+                                    else
+                                        "Unknown"
+
+                                logProgress (formatResourceHealthWaitHealthyProgress graceServerResourceName (Some normalizedRestartContext))
+                                progress.Phase <- "HTTP readiness"
+                                do! waitForGraceServerHttpReadyAsync state.Client cts.Token
+                                progress.Ready <- true
+                                let httpReadyObservedAt = DateTimeOffset.UtcNow
+                                logProgress $"Grace.Server HTTP readiness recovered after intentional restart '{normalizedRestartContext}'."
+                                Console.WriteLine($"Grace.Server Aspire project resource restart completed for {normalizedRestartContext}.")
+
+                                match preparationError with
+                                | Some error ->
+                                    preparationError <- None
+                                    raise (InvalidOperationException("Offline scenario preparation failed; Grace.Server recovered to HTTP readiness.", error))
+                                | None -> ()
+
+                                return
+                                    {
+                                        CommandStartedAt = commandStartedAt
+                                        CommandCompletedAt = commandCompletedAt
+                                        NonReadyEventObservedAt = nonReadyEventObservedAt
+                                        NonReadyResourceState = nonReadyResourceState
+                                        NonReadyHealthStatus = nonReadyHealthStatus
+                                        ResourceEventObservedAt = resourceEventObservedAt
+                                        ResourceState = resourceState
+                                        HttpReadyObservedAt = httpReadyObservedAt
+                                    }
+                            with
+                            | recoveryError ->
+                                match preparationError with
+                                | Some error ->
+                                    return
+                                        raise (
+                                            AggregateException("Offline preparation failed and Grace.Server did not recover readiness.", error, recoveryError)
+                                        )
+                                | None -> return raise recoveryError
+                        finally
+                            events
+                                .DisposeAsync()
+                                .AsTask()
+                                .GetAwaiter()
+                                .GetResult()
+                    }
+
+                return! failClosedUnlessReadyAsync recordUnready (fun () -> describeGraceServerStateFacts notificationService) restartBody
             finally
                 sharedStateLock.Release() |> ignore
         }
@@ -2021,6 +2170,14 @@ module AspireTestHost =
         task {
             let! _ = restartGraceServerWithEvidenceAsync state restartContext
             return ()
+        }
+
+    /// Restarts Grace.Server with the contributor-owned work setting on, off, or left out of its environment (None). The
+    /// server reads it only at startup.
+    let restartGraceServerWithContributorOwnedWorkAsync (state: TestHostState) (enabled: bool option) (restartContext: string) =
+        task {
+            contributorOwnedWorkEnabledAtStart <- enabled
+            do! restartGraceServerAsync state restartContext
         }
 
     /// Stops Grace.Server and does not return until Aspire observes a terminal non-running resource state.
@@ -2079,7 +2236,7 @@ module AspireTestHost =
 
                     raise (InvalidOperationException($"Grace.Server start failed during {normalizedContext}: {errorMessage}"))
 
-                do! waitForResourceHealthyWithProgressContextAsync notificationService state.App graceServerResourceName cts.Token None
+                do! waitForResourceHealthyWithProgressContextAsync notificationService graceServerResourceName cts.Token None
 
                 let healthObservedAt = DateTimeOffset.UtcNow
                 do! waitForGraceServerHttpReadyAsync state.Client cts.Token
@@ -2158,7 +2315,7 @@ module AspireTestHost =
 
                 let! _ = postCommandEventTask
 
-                do! waitForResourceHealthyWithProgressContextAsync notificationService state.App redisResourceName cts.Token None
+                do! waitForResourceHealthyWithProgressContextAsync notificationService redisResourceName cts.Token None
                 let mutable postCommandEvent = Unchecked.defaultof<ResourceEvent>
 
                 if not (notificationService.TryGetCurrentState(redisResourceName, &postCommandEvent)) then
@@ -2208,7 +2365,7 @@ module AspireTestHost =
             return drainedCount
         }
 
-    /// Waits for for owner created event to become observable in the test host.
+    /// Waits for the requested Owner Created event without retaining unrelated message bodies.
     let waitForOwnerCreatedEventAsync (state: TestHostState) (ownerId: string) =
         task {
             /// Defines client behavior for the surrounding tests used by the server integration aspire Test Host scenario.
@@ -2218,8 +2375,7 @@ module AspireTestHost =
 
             let sw = Stopwatch.StartNew()
             let timeout = TimeSpan.FromSeconds(30.0)
-            let lastBodies = ResizeArray<string>()
-            let maxBodies = 5
+            let mutable receivedCount = 0
 
             let mutable parsedOwnerId = Guid.Empty
             let hasParsedOwnerId = Guid.TryParse(ownerId, &parsedOwnerId)
@@ -2229,19 +2385,7 @@ module AspireTestHost =
                 let remaining = timeout - sw.Elapsed
 
                 if remaining <= TimeSpan.Zero then
-                    let diagnostics =
-                        StringBuilder()
-                            .AppendLine("Timed out waiting for Owner Created event on Service Bus test subscription.")
-                            .AppendLine($"GraceServerBaseAddress: {state.GraceServerBaseAddress}")
-                            .AppendLine($"ServiceBusTopic: {state.ServiceBusTopic}")
-                            .AppendLine($"ServiceBusSubscription: {state.ServiceBusServerSubscription}")
-                            .AppendLine($"ServiceBusTestSubscription: {state.ServiceBusTestSubscription}")
-                            .AppendLine($"ServiceBusEndpoint: {describeServiceBusEndpoint state.ServiceBusConnectionString}")
-                            .AppendLine($"LastMessageBodies({lastBodies.Count}):")
-                            .AppendLine(String.Join(Environment.NewLine, lastBodies))
-                            .ToString()
-
-                    raise (TimeoutException(diagnostics))
+                    raise (TimeoutException($"Timed out waiting for Owner Created on the Service Bus test subscription. Messages received: {receivedCount}."))
 
                 let waitTime =
                     if remaining < TimeSpan.FromSeconds(2.0) then
@@ -2254,9 +2398,7 @@ module AspireTestHost =
                 if not (isNull message) then
                     let body = message.Body.ToString()
 
-                    if lastBodies.Count >= maxBodies then lastBodies.RemoveAt(0)
-
-                    lastBodies.Add(body)
+                    receivedCount <- receivedCount + 1
 
                     /// Tries to resolve match owner created without failing the caller.
                     let tryMatchOwnerCreated (ownerEvent: Owner.OwnerEvent) =
@@ -2352,23 +2494,17 @@ module AspireTestHost =
             use _receiver = receiver
 
             let sw = Stopwatch.StartNew()
-            let lastBodies = ResizeArray<string>()
-            let maxBodies = 10
 
             let tryMatch (message: ServiceBusReceivedMessage) =
                 let body = message.Body.ToString()
-
-                if lastBodies.Count >= maxBodies then lastBodies.RemoveAt(0)
-
-                lastBodies.Add(body)
 
                 try
                     let graceEvent = JsonSerializer.Deserialize<Events.GraceEvent>(body, Constants.JsonSerializerOptions)
 
                     if predicate graceEvent then Some graceEvent else None
                 with
-                | ex ->
-                    Console.WriteLine($"Service Bus test subscription message was not a GraceEvent: {ex.Message}; Body={body}")
+                | _ ->
+                    Console.WriteLine("Could not deserialize or evaluate a GraceEvent on the Service Bus test subscription.")
                     None
 
             return!
@@ -2380,18 +2516,12 @@ module AspireTestHost =
                     tryMatch
         }
 
-    /// Waits for for grace event to become observable in the test host.
+    /// Waits for the matching event. Callers supply a fixed operation name without event data.
     let waitForGraceEventAsync (state: TestHostState) (timeout: TimeSpan) (description: string) (predicate: Events.GraceEvent -> bool) =
         task {
             match! tryWaitForGraceEventAsync state timeout predicate with
             | Some graceEvent -> return graceEvent
-            | None ->
-                return
-                    raise (
-                        TimeoutException(
-                            $"Timed out waiting for {description} on Service Bus test subscription. Topic={state.ServiceBusTopic}; TestSubscription={state.ServiceBusTestSubscription}; Endpoint={describeServiceBusEndpoint state.ServiceBusConnectionString}"
-                        )
-                    )
+            | None -> return raise (TimeoutException($"Timed out waiting for {description} on the Service Bus test subscription."))
         }
 
     /// Waits for a matching GraceEvent and returns the real Service Bus envelope that carried it.
@@ -2421,12 +2551,7 @@ module AspireTestHost =
 
             return
                 found
-                |> Option.defaultWith (fun () ->
-                    raise (
-                        TimeoutException(
-                            $"Timed out waiting for {description} and its Service Bus envelope. Topic={state.ServiceBusTopic}; TestSubscription={state.ServiceBusTestSubscription}."
-                        )
-                    ))
+                |> Option.defaultWith (fun () -> raise (TimeoutException($"Timed out waiting for {description} and its Service Bus envelope.")))
         }
 
     /// Creates a permissive local Cosmos client for integration assertions against the Aspire emulator.
@@ -2511,9 +2636,6 @@ module AspireTestHost =
             return createLiveAzureStorageContainerClient connectionString repositoryId
         }
 
-    /// Returns current Grace.Server resource logs for focused Aspire failure diagnostics.
-    let getGraceServerLogsAsync (state: TestHostState) = getResourceLogsAsync state.App graceServerResourceName
-
     /// Returns the Redis endpoint published by the running Aspire application model.
     let getRedisEndpoint (state: TestHostState) =
         let endpointName =
@@ -2533,7 +2655,7 @@ module AspireTestHost =
 
             return
                 configuredDirectory
-                |> Option.bind tryGetLatestLogTail
+                |> Option.bind FixtureDiagnostics.tryGetLatestLogTail
                 |> Option.defaultValue "No Grace.Server log file captured."
         }
 
@@ -2625,14 +2747,32 @@ module AspireTestHost =
                 | :? CosmosException as ex when ex.StatusCode = System.Net.HttpStatusCode.NotFound -> do! Task.Delay(TimeSpan.FromMilliseconds(250.0))
 
             if not found then
-                let! logs = getGraceServerLogsAsync state
-                let! fileLog = getGraceServerFileLogAsync state
-                let! subscription = describeGraceServerSubscriptionAsync state
-
-                Assert.Fail(
-                    $"Timed out after {within} waiting for exact relationship {key.PartitionKey}/{key.ItemId}.{Environment.NewLine}Grace.Server logs:{Environment.NewLine}{logs}{Environment.NewLine}Grace.Server file log:{Environment.NewLine}{fileLog}{Environment.NewLine}{subscription}"
-                )
+                Assert.Fail($"Timed out waiting for the exact relationship after {within.TotalSeconds:n0} seconds.")
         }
 
     /// Waits up to 30 seconds until manifest contribution accounting records one canonical exact relationship.
     let waitForExactRelationshipAsync (state: TestHostState) relationship = waitForExactRelationshipWithinAsync state (TimeSpan.FromSeconds 30.0) relationship
+
+/// Refuses each hosted test before it runs once a restart has left the shared Grace.Server unready, covering tests that
+/// build their own clients or call the SDK instead of using the shared Client.
+[<AttributeUsage(AttributeTargets.Assembly)>]
+type SharedServerUnreadyTestAction() =
+    inherit Attribute()
+
+    interface ITestAction with
+        /// Runs around each test, after its fixture's setup.
+        member _.Targets = ActionTargets.Test
+
+        /// Fails the test with the recorded cause when the shared host is unusable.
+        member _.BeforeTest(test) =
+            match AspireTestHost.hostedTestRefusal test.FullName (AspireTestHost.currentSharedServerUnready ()) with
+            | Some refusal -> Assert.Fail(refusal)
+            | None -> ()
+
+        /// Nothing to undo after a test.
+        member _.AfterTest(_) = ()
+
+/// Applies the shared-host test action to every test in this assembly.
+module SharedServerUnreadyAssemblyAction =
+    [<assembly: SharedServerUnreadyTestAction>]
+    do ()

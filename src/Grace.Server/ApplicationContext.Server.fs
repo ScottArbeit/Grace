@@ -82,6 +82,37 @@ module ApplicationContext =
         configuration <- config
     //configuration.AsEnumerable() |> Seq.iter (fun kvp -> logToConsole $"{kvp.Key}: {kvp.Value}")
 
+    /// Whether this server creates contributor-owned Branches and private PromotionSets. Off until startup reads
+    /// `grace__visibility__contributor_owned_work_enabled` as `true` (Issue #1248). Tests turn it on.
+    let mutable private contributorOwnedWorkEnabled = false
+
+    /// Returns the contributor-owned work setting this server read at startup.
+    let ContributorOwnedWorkEnabled () = contributorOwnedWorkEnabled
+
+    /// Parses the contributor-owned work setting: absent or blank is off; otherwise `true` or `false` in any case.
+    let parseContributorOwnedWorkEnabled (configured: string) =
+        if String.IsNullOrWhiteSpace configured then
+            Ok false
+        else
+            match Boolean.TryParse(configured.Trim()) with
+            | true, enabled -> Ok enabled
+            | _ -> Error $"Configuration '{EnvironmentVariables.GraceContributorOwnedWorkEnabled}' must be true or false."
+
+    /// Reads the contributor-owned work setting once, at startup. A malformed value stops the server.
+    let loadContributorOwnedWorkEnabled () =
+        let configured =
+            if isNull configuration then
+                null
+            else
+                configuration[getConfigKey EnvironmentVariables.GraceContributorOwnedWorkEnabled]
+
+        match parseContributorOwnedWorkEnabled configured with
+        | Ok enabled ->
+            contributorOwnedWorkEnabled <- enabled
+            let state = if enabled then "enabled" else "not enabled"
+            logToConsole $"Contributor-owned work is {state} on this server."
+        | Error error -> invalidOp error
+
     /// Sets the Orleans client (IGrainFactory instance) for the application.
     let setOrleansClient client =
         grainFactory <- client

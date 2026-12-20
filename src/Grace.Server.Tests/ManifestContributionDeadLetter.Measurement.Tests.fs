@@ -143,7 +143,7 @@ module private DeadLetterRuntime =
             | _ -> false
         | GraceEvent.BranchEvent branchEvent ->
             match branchEvent.Event with
-            | BranchEventType.Created (branchId, _, _, _, ownerId, organizationId, repositoryId, _) ->
+            | BranchEventType.Created (branchId, _, _, _, ownerId, organizationId, repositoryId, _, _, _, _) ->
                 branchId = fixture.BranchId
                 && ownerId = fixture.OwnerId
                 && organizationId = fixture.OrganizationId

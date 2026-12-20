@@ -11,10 +11,14 @@ open Grace.Server.Security
 open Grace.Server.Services
 open Grace.Server.Validations
 open Grace.Shared
+open Grace.Shared.Authorization
 open Grace.Shared.Extensions
 open Grace.Shared.Parameters.Repository
+open Grace.Types.Authorization
+open Grace.Types.Branch
 open Grace.Types.Repository
 open Grace.Types.Common
+open Grace.Types.Visibility
 open Grace.Shared.Utilities
 open Grace.Shared.Validation.Common
 open Grace.Shared.Validation.Errors
@@ -22,6 +26,7 @@ open Grace.Shared.Validation
 open Grace.Shared.Validation.Utilities
 open Microsoft.AspNetCore.Http
 open Microsoft.AspNetCore.Mvc
+open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
 open NodaTime
 open OpenTelemetry.Trace
@@ -43,6 +48,28 @@ module Repository =
     let activitySource = new ActivitySource("Repository")
 
     let log = ApplicationContext.loggerFactory.CreateLogger("Repository.Server")
+
+    /// Applies branch visibility before route-level limits so hidden branches do not create observable list gaps.
+    let private filterObservableBranches (context: HttpContext) maxCount (branches: BranchDto seq) =
+        task {
+            let visibleBranches = List<BranchDto>()
+            use enumerator = branches.GetEnumerator()
+
+            let mutable keepScanning =
+                visibleBranches.Count < maxCount
+                && enumerator.MoveNext()
+
+            while keepScanning do
+                let! isObservable = BranchAudience.canObserveBranch context enumerator.Current
+
+                if isObservable then visibleBranches.Add enumerator.Current
+
+                keepScanning <-
+                    visibleBranches.Count < maxCount
+                    && enumerator.MoveNext()
+
+            return visibleBranches.ToArray()
+        }
 
     /// Coordinates process command with post success processing for Grace Server.
     let processCommandWithPostSuccess<'T when 'T :> RepositoryParameters>
@@ -189,7 +216,9 @@ module Repository =
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> result500ServerError graceError
+                return!
+                    context
+                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
         }
 
     /// Coordinates process command processing for Grace Server.
@@ -261,7 +290,9 @@ module Repository =
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> result500ServerError graceError
+                return!
+                    context
+                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
         }
 
     /// Create a new repository.
@@ -702,7 +733,9 @@ module Repository =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
             }
 
     /// Checks if a repository is empty - that is, just created - or not.
@@ -753,7 +786,9 @@ module Repository =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
             }
 
     /// Decides whether a Repository record answers for the repository a request names (#1155). A record that is gone
@@ -841,7 +876,9 @@ module Repository =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
             }
 
     /// Gets a repository's branches.
@@ -864,11 +901,16 @@ module Repository =
                             let graceIds = context.Items[nameof GraceIds] :?> GraceIds
                             let includeDeleted = context.Items["IncludeDeleted"] :?> bool
 
-                            // Preserve the existing candidate set. The service orders by UpdatedAt only after hydration.
                             let! branches =
-                                getBranches graceIds.OwnerId graceIds.OrganizationId graceIds.RepositoryId 1000 includeDeleted (getCorrelationId context)
+                                getBranches
+                                    graceIds.OwnerId
+                                    graceIds.OrganizationId
+                                    graceIds.RepositoryId
+                                    Int32.MaxValue
+                                    includeDeleted
+                                    (getCorrelationId context)
 
-                            return Array.truncate maxCount branches
+                            return! filterObservableBranches context maxCount branches
                         }
 
                     let! parameters = context |> parse<GetBranchesParameters>
@@ -905,7 +947,9 @@ module Repository =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
             }
 
     /// Looks up References in the resolved Repository. Startup requires RepositoryRead once for the batch.
@@ -978,7 +1022,9 @@ module Repository =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
             }
 
     /// Gets a list of branches, given a list of branch IDs.
@@ -1008,7 +1054,8 @@ module Repository =
                                     .Select(fun branchId -> Guid.Parse(branchId))
 
                             let includeDeleted = context.Items["IncludeDeleted"] :?> bool
-                            return! getBranchesByBranchId repositoryId branchIds maxCount includeDeleted (getCorrelationId context)
+                            let! branches = getBranchesByBranchId repositoryId branchIds maxCount includeDeleted (getCorrelationId context)
+                            return! filterObservableBranches context maxCount branches
                         }
 
                     let! parameters = context |> parse<GetBranchesByBranchIdParameters>
@@ -1056,5 +1103,7 @@ module Repository =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
             }

@@ -2517,6 +2517,108 @@ module BranchCommandTests =
 
     let private fileBlake3Hash = Blake3Hash "bbbbccccddddeeeeffff0000111122223333444455556666777788889999aaaa"
 
+    /// Builds reference metadata with the supplied identity for branch-switch download authority tests.
+    let private referenceDto referenceId = { ReferenceDto.Default with ReferenceId = referenceId }
+
+    /// Verifies that branch switch downloads use the visible reference whose root owns the selected directory version.
+    [<Test>]
+    let ``branch switch download reference uses visible reference that owns selected root`` () =
+        let selectedRootId = DirectoryVersionId.NewGuid()
+        let olderReferenceId = ReferenceId.NewGuid()
+        let selectedReferenceId = ReferenceId.NewGuid()
+        let otherReferenceId = ReferenceId.NewGuid()
+
+        let references =
+            [|
+                { referenceDto olderReferenceId with DirectoryId = DirectoryVersionId.NewGuid() }
+                { referenceDto selectedReferenceId with DirectoryId = selectedRootId }
+                { referenceDto otherReferenceId with DirectoryId = DirectoryVersionId.NewGuid() }
+            |]
+
+        Branch.trySelectSwitchDownloadReference [| selectedRootId |] references
+        |> should equal (Some selectedReferenceId)
+
+    /// Verifies that branch switch downloads prefer the latest visible reference that owns the selected root.
+    [<Test>]
+    let ``branch switch download reference prefers latest visible owner for selected root`` () =
+        let selectedRootId = DirectoryVersionId.NewGuid()
+        let earlierReferenceId = ReferenceId.NewGuid()
+        let latestReferenceId = ReferenceId.NewGuid()
+
+        let references =
+            [|
+                { referenceDto earlierReferenceId with DirectoryId = selectedRootId }
+                { referenceDto latestReferenceId with DirectoryId = selectedRootId }
+            |]
+
+        Branch.trySelectSwitchDownloadReference [| selectedRootId |] references
+        |> should equal (Some latestReferenceId)
+
+    /// Verifies that branch switch downloads do not authorize against a reference that owns only a child directory.
+    [<Test>]
+    let ``branch switch download reference ignores child directory owners`` () =
+        let selectedRootId = DirectoryVersionId.NewGuid()
+        let childDirectoryId = DirectoryVersionId.NewGuid()
+        let rootReferenceId = ReferenceId.NewGuid()
+        let childReferenceId = ReferenceId.NewGuid()
+
+        let references =
+            [|
+                { referenceDto rootReferenceId with DirectoryId = selectedRootId }
+                { referenceDto childReferenceId with DirectoryId = childDirectoryId }
+            |]
+
+        Branch.trySelectSwitchDownloadReference [| selectedRootId; childDirectoryId |] references
+        |> should equal (Some rootReferenceId)
+
+    /// Verifies that branch switch downloads fail closed when no visible reference owns the selected root.
+    [<Test>]
+    let ``branch switch download reference fails closed without visible selected root owner`` () =
+        let selectedRootId = DirectoryVersionId.NewGuid()
+        let visibleReferenceId = ReferenceId.NewGuid()
+
+        let references =
+            [|
+                { referenceDto visibleReferenceId with DirectoryId = DirectoryVersionId.NewGuid() }
+            |]
+
+        Branch.trySelectSwitchDownloadReference [| selectedRootId |] references
+        |> should equal None
+
+    /// Verifies that a hash-selected switch sends the visible current-branch Reference for the selected root as the
+    /// download proof, so the server can issue whole-file download URIs.
+    [<Test>]
+    let ``hash switch download request carries the visible reference that owns the selected root`` () =
+        let selectedRootId = DirectoryVersionId.NewGuid()
+        let childDirectoryId = DirectoryVersionId.NewGuid()
+        let selectedReferenceId = ReferenceId.NewGuid()
+
+        let references =
+            [|
+                { referenceDto (ReferenceId.NewGuid()) with DirectoryId = DirectoryVersionId.NewGuid() }
+                { referenceDto selectedReferenceId with DirectoryId = selectedRootId }
+            |]
+
+        let parameters = Branch.buildHashSwitchDownloadUriParameters GraceIds.Default [| selectedRootId; childDirectoryId |] references
+
+        parameters.ReferenceId
+        |> should equal selectedReferenceId
+
+    /// Verifies that a hash-selected switch sends no proof when no visible current-branch Reference has the selected root.
+    [<Test>]
+    let ``hash switch download request has no reference when no visible reference owns the selected root`` () =
+        let selectedRootId = DirectoryVersionId.NewGuid()
+
+        let references =
+            [|
+                { referenceDto (ReferenceId.NewGuid()) with DirectoryId = DirectoryVersionId.NewGuid() }
+            |]
+
+        let parameters = Branch.buildHashSwitchDownloadUriParameters GraceIds.Default [| selectedRootId |] references
+
+        parameters.ReferenceId
+        |> should equal ReferenceId.Empty
+
     /// Builds branch directory with file test data used to exercise CLI branch behavior.
     let private branchDirectoryWithFile () =
         let file = FileVersion.CreateWithHashes "src/App.fs" fileSha256Hash fileBlake3Hash String.Empty false 123L

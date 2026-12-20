@@ -36,6 +36,15 @@ module AccessControl =
         | Scope.Repository (ownerId, organizationId, repositoryId) -> $"repo:{ownerId}:{organizationId}:{repositoryId}"
         | Scope.Branch (ownerId, organizationId, repositoryId, branchId) -> $"branch:{ownerId}:{organizationId}:{repositoryId}:{branchId}"
 
+    /// Names the first storage key level for a scope key: the RepositoryId for Repository and Branch scopes, so a
+    /// Repository's role assignments share its key prefix and one routed query can read them; any other scope keeps its
+    /// own key.
+    let getPartitionScope (scopeKey: string) =
+        match scopeKey.Split(':') with
+        | [| "repo"; _; _; repositoryId |]
+        | [| "branch"; _; _; repositoryId; _ |] -> repositoryId
+        | _ -> scopeKey
+
     /// Implements the Orleans grain for access control actor.
     type AccessControlActor([<PersistentState(StateName.AccessControl, Grace.Shared.Constants.GraceActorStorage)>] state: IPersistentState<AccessControlState>) =
         inherit Grain()

@@ -94,8 +94,74 @@ module private PromotionSetIntegrationHelpers =
         Assert.That(eventNames, Is.EqualTo<string array>(expectedNames))
         Assert.That(actorIds |> Array.forall ((=) promotionSetId), Is.True)
 
+    /// Asserts a PromotionSet DTO response serialized successfully with authoritative route identity and visibility metadata.
+    let assertPromotionSetDtoPayload
+        (body: string)
+        (promotionSetId: string)
+        (ownerId: string)
+        (organizationId: string)
+        (repositoryId: string)
+        (targetBranchId: string)
+        =
+        use document = JsonDocument.Parse(body)
+
+        let returnValue =
+            document.RootElement
+            |> requireProperty "ReturnValue"
+
+        let className =
+            (returnValue |> requireProperty "Class")
+                .GetString()
+
+        Assert.That(className, Is.EqualTo("PromotionSetDto"))
+
+        Assert.That(
+            (returnValue |> requireProperty "PromotionSetId")
+                .GetString(),
+            Is.EqualTo(promotionSetId),
+            body
+        )
+
+        Assert.That(
+            (returnValue |> requireProperty "OwnerId")
+                .GetString(),
+            Is.EqualTo(ownerId),
+            body
+        )
+
+        Assert.That(
+            (returnValue |> requireProperty "OrganizationId")
+                .GetString(),
+            Is.EqualTo(organizationId),
+            body
+        )
+
+        Assert.That(
+            (returnValue |> requireProperty "RepositoryId")
+                .GetString(),
+            Is.EqualTo(repositoryId),
+            body
+        )
+
+        Assert.That(
+            (returnValue |> requireProperty "TargetBranchId")
+                .GetString(),
+            Is.EqualTo(targetBranchId),
+            body
+        )
+
+        returnValue
+        |> requireProperty "Visibility"
+        |> ignore
+
+        returnValue
+        |> requireProperty "Ownership"
+        |> ignore
+
+        returnValue |> requireProperty "Status" |> ignore
+
     /// Gets promotion set from the running test server.
-    let getPromotionSetAsync repositoryId promotionSetId =
+    let getPromotionSetAsync repositoryId promotionSetId targetBranchId =
         task {
             let parameters = scoped (GetPromotionSetParameters()) repositoryId promotionSetId
             let! body = postOkAsync "/promotion-set/get" parameters
@@ -104,6 +170,7 @@ module private PromotionSetIntegrationHelpers =
                 (deserialize<GraceReturnValue<PromotionSetDto>> body)
                     .ReturnValue
 
+            assertPromotionSetDtoPayload body promotionSetId ownerId organizationId repositoryId targetBranchId
             Assert.That(dto.PromotionSetId, Is.EqualTo(Guid.Parse promotionSetId))
             Assert.That(dto.RepositoryId, Is.EqualTo(Guid.Parse repositoryId))
             return dto
@@ -177,14 +244,17 @@ module private PromotionSetIntegrationHelpers =
 /// Builds run-owned Branches and synthetic content for the PromotionSet input and base tests. Every Branch is new, so
 /// the fixture's shared `main` never changes.
 module private PromotionBaseHelpers =
-    /// Reads one file's bytes through `/storage/getDownloadUri`. The fixture stores files gzipped, as the CLI does.
-    let downloadFileAsync (repositoryId: string) (file: FileVersion) =
+    /// Reads one file's bytes in `referenceId` through `/storage/getDownloadUri`. The fixture stores files gzipped, as the CLI does.
+    let downloadFileAsync (repositoryId: string) (referenceId: ReferenceId) (file: FileVersion) =
         task {
             let parameters = Parameters.Storage.GetDownloadUriParameters()
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
-            parameters.FileVersion <- file
+            parameters.ReferenceId <- referenceId
+            parameters.RelativePath <- file.RelativePath
+            parameters.Sha256Hash <- file.Sha256Hash
+            parameters.Blake3Hash <- file.Blake3Hash
             parameters.CorrelationId <- generateCorrelationId ()
             use! response = Client.PostAsync("/storage/getDownloadUri", createJsonContent parameters)
             let! downloadUri = response.Content.ReadAsStringAsync()
@@ -287,12 +357,19 @@ module private PromotionBaseHelpers =
         }
 
     /// Asserts a refused input: 400 with `expectedMessage`, the set not applied, and Apply refused with the same message.
-    let assertRefusedAsync (repositoryId: string) (promotionSetId: string) (status: HttpStatusCode) (body: string) (expectedMessage: string) =
+    let assertRefusedAsync
+        (repositoryId: string)
+        (targetBranch: Branch.BranchDto)
+        (promotionSetId: string)
+        (status: HttpStatusCode)
+        (body: string)
+        (expectedMessage: string)
+        =
         task {
             Assert.That(status, Is.EqualTo(HttpStatusCode.BadRequest), body)
             Assert.That((deserialize<GraceError> body).Error, Is.EqualTo(expectedMessage), body)
 
-            let! promotionSet = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId
+            let! promotionSet = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId $"{targetBranch.BranchId}"
             Assert.That(promotionSet.Status, Is.Not.EqualTo(PromotionSetStatus.Succeeded))
 
             let! _ = PromotionSetIntegrationHelpers.applyBadRequestAsync repositoryId promotionSetId expectedMessage
@@ -311,12 +388,13 @@ type PromotionSetRouteIntegrationTests() =
             let targetBranchId = repositoryDefaultBranchIds[0]
             let! promotionSetId = PromotionSetIntegrationHelpers.createAsync repositoryId targetBranchId
 
-            let! created = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId
+            let! created = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId targetBranchId
             Assert.That(created.TargetBranchId, Is.EqualTo(Guid.Parse targetBranchId))
             Assert.That(created.Status, Is.EqualTo(PromotionSetStatus.Ready))
             Assert.That(created.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.NotComputed))
             Assert.That(created.Steps, Is.Empty)
             Assert.That(created.DeletedAt.IsNone, Is.True)
+
 
             let! recomputeBody = PromotionSetIntegrationHelpers.recomputeAsync repositoryId promotionSetId "hosted proof empty set"
 
@@ -334,7 +412,7 @@ type PromotionSetRouteIntegrationTests() =
 
             do! PromotionSetIntegrationHelpers.updateInputPromotionsAsync repositoryId promotionSetId [ firstPointer; secondPointer ]
 
-            let! updated = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId
+            let! updated = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId targetBranchId
             Assert.That(updated.Status, Is.EqualTo(PromotionSetStatus.Failed))
             Assert.That(updated.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.ComputeFailed))
 
@@ -365,7 +443,7 @@ type PromotionSetRouteIntegrationTests() =
             let! _ = PromotionSetIntegrationHelpers.applyBadRequestAsync repositoryId promotionSetId Grace.Actors.PromotionSet.InputPromotionNotFoundMessage
 
             do! PromotionSetIntegrationHelpers.deleteAsync repositoryId promotionSetId
-            let! deleted = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId
+            let! deleted = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId targetBranchId
             Assert.That(deleted.Status, Is.EqualTo(PromotionSetStatus.Failed))
             Assert.That(deleted.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.ComputeFailed))
             Assert.That(deleted.Steps, Is.EqualTo(updated.Steps))
@@ -413,7 +491,14 @@ type PromotionSetRouteIntegrationTests() =
                         { BranchId = receiving.BranchId; ReferenceId = saveId; DirectoryVersionId = root.DirectoryVersionId }
                     ]
 
-            do! PromotionBaseHelpers.assertRefusedAsync repositoryId saveSetId saveStatus saveBody Grace.Actors.PromotionSet.InputPromotionNotFoundMessage
+            do!
+                PromotionBaseHelpers.assertRefusedAsync
+                    repositoryId
+                    target
+                    saveSetId
+                    saveStatus
+                    saveBody
+                    Grace.Actors.PromotionSet.InputPromotionNotFoundMessage
 
             // An Assign Promotion records no base, so its change can't be computed.
             let! assignedId = PromotionBaseHelpers.createReferenceAsync repositoryId "/branch/assign" receiving root
@@ -429,6 +514,7 @@ type PromotionSetRouteIntegrationTests() =
             do!
                 PromotionBaseHelpers.assertRefusedAsync
                     repositoryId
+                    target
                     baselessSetId
                     baselessStatus
                     baselessBody
@@ -455,6 +541,7 @@ type PromotionSetRouteIntegrationTests() =
             do!
                 PromotionBaseHelpers.assertRefusedAsync
                     repositoryId
+                    target
                     mismatchedSetId
                     mismatchedStatus
                     mismatchedBody
@@ -463,6 +550,7 @@ type PromotionSetRouteIntegrationTests() =
             do!
                 PromotionBaseHelpers.assertRefusedAsync
                     repositoryId
+                    target
                     unknownSetId
                     unknownStatus
                     unknownBody
@@ -553,7 +641,7 @@ type PromotionSetRouteIntegrationTests() =
                     ]
 
             Assert.That(status, Is.EqualTo(HttpStatusCode.OK), body)
-            let! computed = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId
+            let! computed = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId $"{target.BranchId}"
             Assert.That(computed.Steps[0].OriginalBasePromotionReferenceId, Is.EqualTo(promotion.BaseReferenceId))
             Assert.That(computed.Steps[0].OriginalBaseDirectoryVersionId, Is.EqualTo(promotion.BaseRoot.DirectoryVersionId))
 
@@ -583,7 +671,7 @@ type PromotionSetRouteIntegrationTests() =
             // Apply recomputes the first set against the target's newer Promotion.
             do! PromotionBaseHelpers.applyOkAsync repositoryId promotionSetId
 
-            let! applied = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId
+            let! applied = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId $"{target.BranchId}"
             let! targetAfter = BranchServerTestHelpers.getBranchAsync repositoryId $"{target.BranchId}"
             let terminal = targetAfter.LatestPromotion
             let! terminalRoot = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repositoryId terminal.DirectoryId
@@ -621,7 +709,7 @@ type PromotionSetRouteIntegrationTests() =
                     Assert.That(filesByPath["target-later.txt"].Sha256Hash, Is.EqualTo(targetLaterFile.Sha256Hash)))
             )
 
-            let! appliedBytes = PromotionBaseHelpers.downloadFileAsync repositoryId filesByPath["expected-1249.txt"]
+            let! appliedBytes = PromotionBaseHelpers.downloadFileAsync repositoryId terminal.ReferenceId filesByPath["expected-1249.txt"]
             Assert.That(Text.Encoding.UTF8.GetString(appliedBytes), Is.EqualTo(expectedContent))
         }
 

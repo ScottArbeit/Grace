@@ -105,6 +105,7 @@
         { "method": "POST", "path": "/branch/getDiffsForReferenceType" },
         { "method": "POST", "path": "/branch/getEvents" },
         { "method": "POST", "path": "/branch/getExternals" },
+        { "method": "POST", "path": "/branch/revealReference" },
         { "method": "POST", "path": "/branch/setPromotionMode" },
         { "method": "POST", "path": "/branch/updateParentBranch" },
         { "method": "POST", "path": "/repository/setAllowsLargeFiles" },

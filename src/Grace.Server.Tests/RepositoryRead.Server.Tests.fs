@@ -314,6 +314,29 @@ type RepositoryReadRoutes() =
             do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync child
             do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync root
 
+            /// Publishes a root on a fresh public Repository-owned Branch that any RepositoryReader observes, since a
+            /// DirectoryVersion is readable only through a visible Reference.
+            let publishAsync repositoryIndex (published: DirectoryVersionServerTestHelpers.DirectoryVersionModel) =
+                task {
+                    let repositoryId = repositoryIds[repositoryIndex]
+                    let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[repositoryIndex]
+
+                    let! branchId =
+                        BranchServerTestHelpers.createBranchWithVisibilityAsync
+                            Client
+                            repositoryId
+                            parentBranch
+                            $"RepositoryRead{Guid.NewGuid():N}"
+                            "Public"
+                            "RepositoryOwned"
+
+                    let! branch = BranchServerTestHelpers.waitForBranchAsync repositoryId branchId
+                    use! saved = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch published.DirectoryVersionId published.Sha256Hash
+                    saved.EnsureSuccessStatusCode() |> ignore
+                }
+
+            do! publishAsync 0 root
+
             /// Ask for the given DirectoryVersion in the given Repository, through the route under test.
             let post (client: HttpClient) repositoryId (directoryVersion: DirectoryVersionServerTestHelpers.DirectoryVersionModel) =
                 let id = directoryVersion.DirectoryVersionId
@@ -422,7 +445,10 @@ type RepositoryReadRoutes() =
             let other =
                 DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryIds[1] (RelativePath $"/other-{Guid.NewGuid():N}/") []
 
+            let otherRoot = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryIds[1] Constants.RootDirectoryPath [ other ]
             do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync other
+            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync otherRoot
+            do! publishAsync 1 otherRoot
             use! otherAllowed = post otherReader repositoryIds[1] other
             let! otherIds = returnedIds otherAllowed
             Assert.That(otherIds, Is.EquivalentTo([| other.DirectoryVersionId |]))
