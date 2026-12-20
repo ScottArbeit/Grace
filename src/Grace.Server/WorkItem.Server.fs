@@ -814,19 +814,16 @@ module WorkItem =
         | ClearDescription, DescriptionCleared eventDescription -> Some eventDescription = description
         | _ -> false
 
-    /// Uses the persisted event stream and current state to distinguish an exact retry from correlation reuse or a new operation.
+    /// Uses the request's first persisted correlated event and current state to distinguish an exact retry from correlation reuse or a new operation.
     let internal classifyDescriptionReplay
         operation
         (workItemId: WorkItemId)
         (repositoryId: RepositoryId)
         (description: Description option)
         (state: WorkItemState)
-        (events: IReadOnlyList<WorkItemEvent>)
-        (correlationId: CorrelationId)
+        (correlatedEvent: WorkItemEvent option)
         =
-        match events
-              |> Seq.tryFind (fun workItemEvent -> workItemEvent.Metadata.CorrelationId = correlationId)
-            with
+        match correlatedEvent with
         | None -> FreshDescriptionOperation
         | Some workItemEvent when
             isMatchingDescriptionEvent operation workItemId repositoryId description workItemEvent
@@ -892,25 +889,17 @@ module WorkItem =
                 return Error(GraceError.Create (WorkItemError.getErrorMessage WorkItemError.WorkItemDoesNotExist) correlationId)
         }
 
-    /// Derives replay state from one serialized event-stream read so state and correlation evidence cannot straddle another append.
-    let internal getDescriptionReplayEvidence (actorProxy: IWorkItemActor) correlationId =
-        task {
-            let! events = actorProxy.GetEvents correlationId
-
-            let state =
-                events
-                |> Seq.fold (fun currentState workItemEvent -> WorkItemState.UpdateState workItemEvent currentState) WorkItemState.Default
-
-            return state, events
-        }
+    /// Reads current state and the request's correlated event in one serialized actor turn so another append cannot land between them.
+    let internal getDescriptionReplayEvidence (actorProxy: IWorkItemActor) (correlationId: CorrelationId) =
+        actorProxy.GetDescriptionReplayEvidence correlationId
 
     /// Reads description replay evidence and prevents a request repository from acting on another repository's GUID.
     let private getRepositoryBoundDescriptionReplayEvidence (actorProxy: IWorkItemActor) repositoryId correlationId =
         task {
-            let! state, events = getDescriptionReplayEvidence actorProxy correlationId
+            let! state, correlatedEvent = getDescriptionReplayEvidence actorProxy correlationId
 
             if isWorkItemBoundToRepository repositoryId state then
-                return Ok(state, events)
+                return Ok(state, correlatedEvent)
             else
                 return Error(GraceError.Create (WorkItemError.getErrorMessage WorkItemError.WorkItemDoesNotExist) correlationId)
         }
@@ -1210,7 +1199,7 @@ module WorkItem =
                                 Some(TextContentStorage.createDescription graceIds.RepositoryId workItemId correlationId parameters.Description)
 
                         let actorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
-                        let! existingState, existingEvents = getDescriptionReplayEvidence actorProxy correlationId
+                        let! existingState, existingCorrelatedEvent = getDescriptionReplayEvidence actorProxy correlationId
 
                         let existingReplay =
                             classifyDescriptionReplay
@@ -1219,8 +1208,7 @@ module WorkItem =
                                 graceIds.RepositoryId
                                 expectedDescription
                                 existingState
-                                existingEvents
-                                correlationId
+                                existingCorrelatedEvent
 
                         let! createResult =
                             match existingReplay with
@@ -1262,7 +1250,7 @@ module WorkItem =
                                                 let workItemNumberCounterActorProxy = WorkItemNumberCounter.CreateActorProxy graceIds.RepositoryId correlationId
 
                                                 let! workItemNumber = workItemNumberCounterActorProxy.AllocateNext correlationId
-                                                let! stateBeforeWrite, eventsBeforeWrite = getDescriptionReplayEvidence actorProxy correlationId
+                                                let! stateBeforeWrite, correlatedEventBeforeWrite = getDescriptionReplayEvidence actorProxy correlationId
 
                                                 match
                                                     classifyDescriptionReplay
@@ -1271,8 +1259,7 @@ module WorkItem =
                                                         graceIds.RepositoryId
                                                         expectedDescription
                                                         stateBeforeWrite
-                                                        eventsBeforeWrite
-                                                        correlationId
+                                                        correlatedEventBeforeWrite
                                                     with
                                                 | ExactDescriptionReplay ->
                                                     match!
@@ -1325,7 +1312,8 @@ module WorkItem =
                                                     match writeResult with
                                                     | Error error -> return Error error
                                                     | Ok (storedDescription, wasCreated) ->
-                                                        let! stateBeforeAppend, eventsBeforeAppend = getDescriptionReplayEvidence actorProxy correlationId
+                                                        let! stateBeforeAppend, correlatedEventBeforeAppend =
+                                                            getDescriptionReplayEvidence actorProxy correlationId
 
                                                         match
                                                             classifyDescriptionReplay
@@ -1334,8 +1322,7 @@ module WorkItem =
                                                                 graceIds.RepositoryId
                                                                 expectedDescription
                                                                 stateBeforeAppend
-                                                                eventsBeforeAppend
-                                                                correlationId
+                                                                correlatedEventBeforeAppend
                                                             with
                                                         | ExactDescriptionReplay ->
                                                             return Ok(GraceReturnValue.Create "Work item command succeeded." correlationId)
@@ -1515,7 +1502,7 @@ module WorkItem =
 
                         match initialStateResult with
                         | Error error -> return! context |> result400BadRequest error
-                        | Ok (initialState, initialEvents) ->
+                        | Ok (initialState, initialCorrelatedEvent) ->
 
                             match
                                 classifyDescriptionReplay
@@ -1524,8 +1511,7 @@ module WorkItem =
                                     graceIds.RepositoryId
                                     (Some expectedDescription)
                                     initialState
-                                    initialEvents
-                                    correlationId
+                                    initialCorrelatedEvent
                                 with
                             | ExactDescriptionReplay ->
                                 let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
@@ -1557,7 +1543,7 @@ module WorkItem =
 
                                 match stateBeforeWriteResult with
                                 | Error error -> return! context |> result400BadRequest error
-                                | Ok (stateBeforeWrite, eventsBeforeWrite) ->
+                                | Ok (stateBeforeWrite, correlatedEventBeforeWrite) ->
 
                                     match
                                         classifyDescriptionReplay
@@ -1566,8 +1552,7 @@ module WorkItem =
                                             graceIds.RepositoryId
                                             (Some expectedDescription)
                                             stateBeforeWrite
-                                            eventsBeforeWrite
-                                            correlationId
+                                            correlatedEventBeforeWrite
                                         with
                                     | ExactDescriptionReplay ->
                                         match!
@@ -1602,7 +1587,7 @@ module WorkItem =
 
                                             match stateBeforeAppendResult with
                                             | Error error -> return! context |> result400BadRequest error
-                                            | Ok (stateBeforeAppend, eventsBeforeAppend) ->
+                                            | Ok (stateBeforeAppend, correlatedEventBeforeAppend) ->
 
                                                 match
                                                     classifyDescriptionReplay
@@ -1611,8 +1596,7 @@ module WorkItem =
                                                         graceIds.RepositoryId
                                                         (Some expectedDescription)
                                                         stateBeforeAppend
-                                                        eventsBeforeAppend
-                                                        correlationId
+                                                        correlatedEventBeforeAppend
                                                     with
                                                 | ExactDescriptionReplay ->
                                                     return!
@@ -1636,7 +1620,7 @@ module WorkItem =
 
                                                         match stateAfterAppendResult with
                                                         | Error _ -> return! context |> result400BadRequest error
-                                                        | Ok (stateAfterAppend, eventsAfterAppend) ->
+                                                        | Ok (stateAfterAppend, correlatedEventAfterAppend) ->
 
                                                             match
                                                                 classifyDescriptionReplay
@@ -1645,8 +1629,7 @@ module WorkItem =
                                                                     graceIds.RepositoryId
                                                                     (Some expectedDescription)
                                                                     stateAfterAppend
-                                                                    eventsAfterAppend
-                                                                    correlationId
+                                                                    correlatedEventAfterAppend
                                                                 with
                                                             | ExactDescriptionReplay ->
                                                                 match!
@@ -1701,7 +1684,7 @@ module WorkItem =
 
                         match initialStateResult with
                         | Error error -> return! context |> result400BadRequest error
-                        | Ok (initialState, initialEvents) ->
+                        | Ok (initialState, initialCorrelatedEvent) ->
 
                             match
                                 classifyDescriptionReplay
@@ -1710,8 +1693,7 @@ module WorkItem =
                                     graceIds.RepositoryId
                                     (Some expectedDescription)
                                     initialState
-                                    initialEvents
-                                    correlationId
+                                    initialCorrelatedEvent
                                 with
                             | ExactDescriptionReplay ->
                                 return!
@@ -1726,7 +1708,7 @@ module WorkItem =
 
                                 match stateBeforeAppendResult with
                                 | Error error -> return! context |> result400BadRequest error
-                                | Ok (stateBeforeAppend, eventsBeforeAppend) ->
+                                | Ok (stateBeforeAppend, correlatedEventBeforeAppend) ->
 
                                     match
                                         classifyDescriptionReplay
@@ -1735,8 +1717,7 @@ module WorkItem =
                                             graceIds.RepositoryId
                                             (Some expectedDescription)
                                             stateBeforeAppend
-                                            eventsBeforeAppend
-                                            correlationId
+                                            correlatedEventBeforeAppend
                                         with
                                     | ExactDescriptionReplay ->
                                         return!
@@ -1766,7 +1747,7 @@ module WorkItem =
 
                                                 match stateAfterDuplicateResult with
                                                 | Error repositoryError -> return! context |> result400BadRequest repositoryError
-                                                | Ok (stateAfterDuplicate, eventsAfterDuplicate) ->
+                                                | Ok (stateAfterDuplicate, correlatedEventAfterDuplicate) ->
 
                                                     match
                                                         classifyDescriptionReplay
@@ -1775,8 +1756,7 @@ module WorkItem =
                                                             graceIds.RepositoryId
                                                             (Some expectedDescription)
                                                             stateAfterDuplicate
-                                                            eventsAfterDuplicate
-                                                            correlationId
+                                                            correlatedEventAfterDuplicate
                                                         with
                                                     | ExactDescriptionReplay ->
                                                         return!
