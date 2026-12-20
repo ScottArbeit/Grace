@@ -32,9 +32,10 @@ type Branch() =
     static member public Annotate(parameters: AnnotateParameters) =
         postServer<AnnotateParameters, BranchAnnotationDto> (parameters |> ensureCorrelationIdIsSet, $"branch/{nameof (Branch.Annotate)}")
 
-    /// Records a promotion reference in the branch's parent branch.
-    static member public Promote(parameters: CreateReferenceParameters) =
-        postServer<CreateReferenceParameters, string> (parameters |> ensureCorrelationIdIsSet, $"branch/{nameof (Branch.Promote)}")
+    /// Records a Promotion on the receiving Branch from a source child's work. The parameters name the source Branch and
+    /// the receiving Branch's Promotion that work started from, which the Promotion records as its base.
+    static member public Promote(parameters: PromoteParameters) =
+        postServer<PromoteParameters, string> (parameters |> ensureCorrelationIdIsSet, $"branch/{nameof (Branch.Promote)}")
 
     /// Records a commit reference in this branch.
     static member public Commit(parameters: CommitReferenceParameters) =

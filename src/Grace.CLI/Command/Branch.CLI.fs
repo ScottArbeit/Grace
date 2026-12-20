@@ -168,6 +168,24 @@ module Branch =
         let branchNameRequired =
             new Option<String>(OptionName.BranchName, [| "-b" |], Required = true, Description = "The name of the branch.", Arity = ArgumentArity.ExactlyOne)
 
+        let visibility =
+            (new Option<String>(
+                "--visibility",
+                Required = false,
+                Description = "Optional branch visibility: Private or Public. Defaults to repository policy.",
+                Arity = ArgumentArity.ExactlyOne
+            ))
+                .AcceptOnlyFromAmong("Private", "Public")
+
+        let ownership =
+            (new Option<String>(
+                "--ownership",
+                Required = false,
+                Description = "Optional branch ownership boundary: RepositoryOwned or ContributorOwned.",
+                Arity = ArgumentArity.ExactlyOne
+            ))
+                .AcceptOnlyFromAmong("RepositoryOwned", "ContributorOwned")
+
         let parentBranchId =
             new Option<Guid>(
                 OptionName.ParentBranchId,
@@ -790,6 +808,8 @@ module Branch =
             ParentBranchName = parentBranchName,
             ReferenceId = getOrCreateReferenceId parseResult,
             InitialPermissions = initialPermissions,
+            Visibility = parseResult.GetValue(Options.visibility),
+            Ownership = parseResult.GetValue(Options.ownership),
             CorrelationId = graceIds.CorrelationId
         )
 
@@ -1971,7 +1991,7 @@ module Branch =
                                                             t2.StartTask()
 
                                                             let promotionParameters =
-                                                                Parameters.Branch.CreateReferenceParameters(
+                                                                Parameters.Branch.PromoteParameters(
                                                                     BranchId = $"{parentBranchDto.BranchId}",
                                                                     OwnerId = graceIds.OwnerIdString,
                                                                     OwnerName = graceIds.OwnerName,
@@ -1984,6 +2004,8 @@ module Branch =
                                                                     Sha256Hash = latestPromotableReference.Sha256Hash,
                                                                     Blake3Hash = latestPromotableReference.Blake3Hash,
                                                                     Message = sanitizedMessage,
+                                                                    SourceBranchId = branchDto.BranchId,
+                                                                    BasedOn = branchDto.BasedOn.ReferenceId,
                                                                     CorrelationId = graceIds.CorrelationId
                                                                 )
 
@@ -3267,6 +3289,37 @@ module Branch =
         /// Stores a parsed command value for handler execution.
         member val ReferenceId: string = String.Empty with get, set
 
+    /// Selects an observable reference whose root contributed to the directory-version closure selected for branch switch.
+    let internal trySelectSwitchDownloadReference (directoryIds: IEnumerable<DirectoryVersionId>) (references: ReferenceDto array) =
+        match directoryIds |> Seq.tryHead with
+        | None -> None
+        | Some selectedRootDirectoryId ->
+            references
+            |> Array.tryFindBack (fun referenceDto ->
+                referenceDto.ReferenceId <> ReferenceId.Empty
+                && referenceDto.DirectoryId = selectedRootDirectoryId)
+            |> Option.map (fun referenceDto -> referenceDto.ReferenceId)
+
+    /// Builds the hash-selected switch download request. When a visible current-branch Reference has the selected root,
+    /// its id goes in ReferenceId as the reachability proof the server requires before it issues a download URI.
+    let internal buildHashSwitchDownloadUriParameters
+        (graceIds: GraceIds)
+        (directoryIds: IEnumerable<DirectoryVersionId>)
+        (currentBranchReferences: ReferenceDto array)
+        =
+        Storage.GetDownloadUriParameters(
+            OwnerId = graceIds.OwnerIdString,
+            OwnerName = graceIds.OwnerName,
+            OrganizationId = graceIds.OrganizationIdString,
+            OrganizationName = graceIds.OrganizationName,
+            RepositoryId = graceIds.RepositoryIdString,
+            RepositoryName = graceIds.RepositoryName,
+            ReferenceId =
+                (trySelectSwitchDownloadReference directoryIds currentBranchReferences
+                 |> Option.defaultValue ReferenceId.Empty),
+            CorrelationId = graceIds.CorrelationId
+        )
+
     /// Reads already downloaded object-cache files as exact prepared content before the WDU lease is acquired.
     type private BranchSwitchPreparedReader(files: IReadOnlyDictionary<string, string>) =
         interface WorkingDirectoryUpdateContracts.IPreparedContentReader with
@@ -3721,125 +3774,140 @@ module Branch =
 
                                         return renderOutput parseResult (GraceResult.Error error)
                                     | Ok () ->
-                                        let getDownloadUriParameters =
-                                            Storage.GetDownloadUriParameters(
+                                        let getReferencesParameters =
+                                            GetReferencesParameters(
                                                 OwnerId = graceIds.OwnerIdString,
                                                 OwnerName = graceIds.OwnerName,
                                                 OrganizationId = graceIds.OrganizationIdString,
                                                 OrganizationName = graceIds.OrganizationName,
                                                 RepositoryId = graceIds.RepositoryIdString,
                                                 RepositoryName = graceIds.RepositoryName,
+                                                BranchId = $"{currentBranch.BranchId}",
+                                                MaxCount = Int32.MaxValue,
                                                 CorrelationId = graceIds.CorrelationId
                                             )
 
-                                        let targetFiles =
-                                            targetDirectories
-                                            |> Seq.collect (fun directory -> directory.Files)
-                                            |> Seq.toArray
+                                        let! currentBranchReferences =
+                                            task {
+                                                match! Branch.GetReferences getReferencesParameters with
+                                                | Ok referencesReturnValue -> return Ok referencesReturnValue.ReturnValue
+                                                | Error error -> return Error error
+                                            }
 
-                                        match!
-                                            downloadFileVersionsFromObjectStorage
-                                                getDownloadUriParameters
-                                                (targetFiles
-                                                 |> Seq.map (fun file -> file.ToFileVersion))
-                                                (getCorrelationId parseResult)
-                                            with
-                                        | Error error ->
-                                            return renderOutput parseResult (GraceResult.Error(GraceError.Create error (getCorrelationId parseResult)))
-                                        | Ok _ ->
-                                            let manifestEntries =
-                                                seq {
-                                                    for directory in targetDirectories do
-                                                        if directory.RelativePath
-                                                           <> Constants.RootDirectoryPath then
-                                                            yield WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory directory.RelativePath
+                                        match currentBranchReferences with
+                                        | Error error -> return renderOutput parseResult (GraceResult.Error error)
+                                        | Ok currentBranchReferences ->
+                                            let getDownloadUriParameters = buildHashSwitchDownloadUriParameters graceIds directoryIds currentBranchReferences
 
-                                                        for file in directory.Files do
-                                                            yield
-                                                                WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(
-                                                                    file.RelativePath,
-                                                                    file.Sha256Hash,
-                                                                    file.Blake3Hash
-                                                                )
-                                                }
+                                            let targetFiles =
+                                                targetDirectories
+                                                |> Seq.collect (fun directory -> directory.Files)
+                                                |> Seq.toArray
 
-                                            match WorkingDirectoryUpdateContracts.PreparedManifest.create manifestEntries with
+                                            match!
+                                                downloadFileVersionsFromObjectStorage
+                                                    getDownloadUriParameters
+                                                    (targetFiles
+                                                     |> Seq.map (fun file -> file.ToFileVersion))
+                                                    (getCorrelationId parseResult)
+                                                with
                                             | Error error ->
                                                 return renderOutput parseResult (GraceResult.Error(GraceError.Create error (getCorrelationId parseResult)))
-                                            | Ok manifest ->
-                                                let preparedFiles = Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                                            | Ok _ ->
+                                                let manifestEntries =
+                                                    seq {
+                                                        for directory in targetDirectories do
+                                                            if directory.RelativePath
+                                                               <> Constants.RootDirectoryPath then
+                                                                yield WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory directory.RelativePath
 
-                                                for file in targetFiles do
-                                                    preparedFiles[string file.RelativePath] <- Path.Combine(
-                                                        configuration.ObjectDirectory,
-                                                        string file.RelativePath,
-                                                        getLocalObjectCacheFileName file.RelativePath file.Sha256Hash file.Blake3Hash
-                                                    )
+                                                            for file in directory.Files do
+                                                                yield
+                                                                    WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(
+                                                                        file.RelativePath,
+                                                                        file.Sha256Hash,
+                                                                        file.Blake3Hash
+                                                                    )
+                                                    }
 
-                                                let reader = new BranchSwitchPreparedReader(preparedFiles)
-
-                                                match! WorkingDirectoryUpdateContracts.PreparedContent.create manifest reader cancellationToken with
+                                                match WorkingDirectoryUpdateContracts.PreparedManifest.create manifestEntries with
                                                 | Error error ->
                                                     return renderOutput parseResult (GraceResult.Error(GraceError.Create error (getCorrelationId parseResult)))
-                                                | Ok preparedContent ->
-                                                    let target =
-                                                        WorkingDirectoryUpdateContracts.Target.create
-                                                            configuration.RepositoryId
-                                                            configuration.BranchId
-                                                            targetStatus.RootDirectoryId
-                                                            targetStatus.RootDirectorySha256Hash
-                                                            targetStatus.RootDirectoryBlake3Hash
-                                                        |> Result.defaultWith invalidOp
+                                                | Ok manifest ->
+                                                    let preparedFiles = Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
 
-                                                    let operation =
-                                                        WorkingDirectoryUpdateContracts.Operation.branchSwitchWithSelection
-                                                            configuration.BranchId
-                                                            WorkingDirectoryUpdateContracts.BranchSelection.DirectoryVersion
-                                                            target
-                                                        |> Result.defaultWith invalidOp
+                                                    for file in targetFiles do
+                                                        preparedFiles[string file.RelativePath] <- Path.Combine(
+                                                            configuration.ObjectDirectory,
+                                                            string file.RelativePath,
+                                                            getLocalObjectCacheFileName file.RelativePath file.Sha256Hash file.Blake3Hash
+                                                        )
 
-                                                    let request =
-                                                        WorkingDirectoryUpdateContracts.Request.create
-                                                            target
-                                                            operation
-                                                            preparedContent
-                                                            (getCorrelationId parseResult)
-                                                        |> Result.defaultWith invalidOp
+                                                    let reader = new BranchSwitchPreparedReader(preparedFiles)
 
-                                                    let! outcome =
-                                                        WorkingDirectoryUpdate.BranchDirectoryVersion.runAtRevision
-                                                            request
-                                                            currentStatus
-                                                            targetStatus
-                                                            targetDirectories
-                                                            manifest
-                                                            configuration.RootDirectory
-                                                            configuration.GraceStatusFile
-                                                            acceptedRevision
-                                                            cancellationToken
-                                                            WorkingDirectoryUpdate.BranchDirectoryVersion.none
+                                                    match! WorkingDirectoryUpdateContracts.PreparedContent.create manifest reader cancellationToken with
+                                                    | Error error ->
+                                                        return
+                                                            renderOutput parseResult (GraceResult.Error(GraceError.Create error (getCorrelationId parseResult)))
+                                                    | Ok preparedContent ->
+                                                        let target =
+                                                            WorkingDirectoryUpdateContracts.Target.create
+                                                                configuration.RepositoryId
+                                                                configuration.BranchId
+                                                                targetStatus.RootDirectoryId
+                                                                targetStatus.RootDirectorySha256Hash
+                                                                targetStatus.RootDirectoryBlake3Hash
+                                                            |> Result.defaultWith invalidOp
 
-                                                    let outcomeName, message, exitCode = projectHashSwitchOutcome outcome
+                                                        let operation =
+                                                            WorkingDirectoryUpdateContracts.Operation.branchSwitchWithSelection
+                                                                configuration.BranchId
+                                                                WorkingDirectoryUpdateContracts.BranchSelection.DirectoryVersion
+                                                                target
+                                                            |> Result.defaultWith invalidOp
 
-                                                    let output =
-                                                        {|
-                                                            Outcome = outcomeName
-                                                            Message = message
-                                                            BranchId = configuration.BranchId
-                                                            DirectoryVersionId = targetStatus.RootDirectoryId
-                                                            Sha256Hash = targetStatus.RootDirectorySha256Hash
-                                                            Blake3Hash = targetStatus.RootDirectoryBlake3Hash
-                                                        |}
+                                                        let request =
+                                                            WorkingDirectoryUpdateContracts.Request.create
+                                                                target
+                                                                operation
+                                                                preparedContent
+                                                                (getCorrelationId parseResult)
+                                                            |> Result.defaultWith invalidOp
 
-                                                    if parseResult |> isOutputFormat OutputFormat.Json then
-                                                        AnsiConsole.Write(JsonText(serialize output))
-                                                    else
-                                                        let suffix = if String.IsNullOrWhiteSpace message then String.Empty else $" {message}"
+                                                        let! outcome =
+                                                            WorkingDirectoryUpdate.BranchDirectoryVersion.runAtRevision
+                                                                request
+                                                                currentStatus
+                                                                targetStatus
+                                                                targetDirectories
+                                                                manifest
+                                                                configuration.RootDirectory
+                                                                configuration.GraceStatusFile
+                                                                acceptedRevision
+                                                                cancellationToken
+                                                                WorkingDirectoryUpdate.BranchDirectoryVersion.none
 
-                                                        logToConsole
-                                                            $"Branch working directory {outcomeName}: DirectoryVersion {targetStatus.RootDirectoryId}.{suffix}"
+                                                        let outcomeName, message, exitCode = projectHashSwitchOutcome outcome
 
-                                                    return exitCode
+                                                        let output =
+                                                            {|
+                                                                Outcome = outcomeName
+                                                                Message = message
+                                                                BranchId = configuration.BranchId
+                                                                DirectoryVersionId = targetStatus.RootDirectoryId
+                                                                Sha256Hash = targetStatus.RootDirectorySha256Hash
+                                                                Blake3Hash = targetStatus.RootDirectoryBlake3Hash
+                                                            |}
+
+                                                        if parseResult |> isOutputFormat OutputFormat.Json then
+                                                            AnsiConsole.Write(JsonText(serialize output))
+                                                        else
+                                                            let suffix = if String.IsNullOrWhiteSpace message then String.Empty else $" {message}"
+
+                                                            logToConsole
+                                                                $"Branch working directory {outcomeName}: DirectoryVersion {targetStatus.RootDirectoryId}.{suffix}"
+
+                                                        return exitCode
                 with
                 | ex ->
                     let error = GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult)
@@ -3985,6 +4053,7 @@ module Branch =
                                                 OrganizationName = graceIds.OrganizationName,
                                                 RepositoryId = graceIds.RepositoryIdString,
                                                 RepositoryName = graceIds.RepositoryName,
+                                                ReferenceId = referenceId,
                                                 CorrelationId = graceIds.CorrelationId
                                             )
 
@@ -4395,6 +4464,36 @@ module Branch =
                                 return Ok(showOutput, parseResult, parameters, branchDto)
                         }
 
+                    /// Resolves the caller-observable reference that owns the selected switch root before downloads request SAS URIs.
+                    let resolveDownloadReferenceForDirectoryIds (branch: BranchDto) (directoryIds: IEnumerable<DirectoryVersionId>) (parseResult: ParseResult) =
+                        task {
+                            let getReferencesParameters =
+                                GetReferencesParameters(
+                                    OwnerId = graceIds.OwnerIdString,
+                                    OwnerName = graceIds.OwnerName,
+                                    OrganizationId = graceIds.OrganizationIdString,
+                                    OrganizationName = graceIds.OrganizationName,
+                                    RepositoryId = graceIds.RepositoryIdString,
+                                    RepositoryName = graceIds.RepositoryName,
+                                    BranchId = $"{branch.BranchId}",
+                                    MaxCount = Int32.MaxValue,
+                                    CorrelationId = graceIds.CorrelationId
+                                )
+
+                            match! Branch.GetReferences getReferencesParameters with
+                            | Error error -> return Error error
+                            | Ok referencesReturnValue ->
+                                match trySelectSwitchDownloadReference directoryIds referencesReturnValue.ReturnValue with
+                                | Some referenceId -> return Ok referenceId
+                                | None ->
+                                    return
+                                        Error(
+                                            GraceError.Create
+                                                "Branch switch could not resolve a visible reference for file downloads from the selected directory version."
+                                                (getCorrelationId parseResult)
+                                        )
+                        }
+
                     /// Seals the post-Save local SQLite status before selecting, downloading, or preparing a Reference target.
                     let sealSaveAdmission (t: ProgressTask) (showOutput, parseResult: ParseResult, parameters: SwitchParameters, currentBranch: BranchDto) =
                         task {
@@ -4487,7 +4586,43 @@ module Branch =
                                             $"Retrieved {directoryIds.Count()} directory version(s) for branch {newBranch.BranchName}."
 
                                     t |> setProgressTaskValue showOutput 100.0
-                                    return Ok(showOutput, parseResult, parameters, currentBranch, newBranch, directoryIds)
+
+                                    let! downloadReferenceResult =
+                                        if not (String.IsNullOrWhiteSpace switchParameters.ReferenceId) then
+                                            let getReferenceParameters =
+                                                GetReferenceParameters(
+                                                    OwnerId = graceIds.OwnerIdString,
+                                                    OwnerName = graceIds.OwnerName,
+                                                    OrganizationId = graceIds.OrganizationIdString,
+                                                    OrganizationName = graceIds.OrganizationName,
+                                                    RepositoryId = graceIds.RepositoryIdString,
+                                                    RepositoryName = graceIds.RepositoryName,
+                                                    BranchId = $"{newBranch.BranchId}",
+                                                    ReferenceId = switchParameters.ReferenceId,
+                                                    CorrelationId = graceIds.CorrelationId
+                                                )
+
+                                            task {
+                                                match! Branch.GetReference getReferenceParameters with
+                                                | Error error -> return Error error
+                                                | Ok referenceReturnValue ->
+                                                    if referenceReturnValue.ReturnValue.ReferenceId = ReferenceId.Empty then
+                                                        return
+                                                            Error(
+                                                                GraceError.Create
+                                                                    "Branch switch could not resolve the requested reference for file downloads."
+                                                                    graceIds.CorrelationId
+                                                            )
+                                                    else
+                                                        return Ok referenceReturnValue.ReturnValue.ReferenceId
+                                            }
+                                        else
+                                            resolveDownloadReferenceForDirectoryIds newBranch directoryIds parseResult
+
+                                    match downloadReferenceResult with
+                                    | Error error -> return Error error
+                                    | Ok downloadReferenceId ->
+                                        return Ok(showOutput, parseResult, parameters, currentBranch, newBranch, directoryIds, downloadReferenceId)
                         }
 
                     let getVersionToSwitchToFromReference
@@ -4581,7 +4716,17 @@ module Branch =
                                         |> Result.defaultWith (ReferenceSwitchValidationFailure >> raise)
 
                                     t |> setProgressTaskValue showOutput 100.0
-                                    return Ok(showOutput, parseResult, parameters, currentBranch, newBranch, directoryIds :> IEnumerable<DirectoryVersionId>)
+
+                                    return
+                                        Ok(
+                                            showOutput,
+                                            parseResult,
+                                            parameters,
+                                            currentBranch,
+                                            newBranch,
+                                            directoryIds :> IEnumerable<DirectoryVersionId>,
+                                            reference.ReferenceId
+                                        )
                                 | Error error, _ -> return Error error
                                 | _, Error error -> return Error error
                         }
@@ -4613,7 +4758,11 @@ module Branch =
                             | Ok returnValue ->
                                 let directoryIds = returnValue.ReturnValue
                                 t |> setProgressTaskValue showOutput 100.0
-                                return Ok(showOutput, parseResult, parameters, currentBranch, currentBranch, directoryIds)
+
+                                match! resolveDownloadReferenceForDirectoryIds currentBranch directoryIds parseResult with
+                                | Error error -> return Error error
+                                | Ok downloadReferenceId ->
+                                    return Ok(showOutput, parseResult, parameters, currentBranch, currentBranch, directoryIds, downloadReferenceId)
                             | Error error -> return Error error
                         }
 
@@ -4747,6 +4896,7 @@ module Branch =
                         (parseResult: ParseResult)
                         (newBranch: BranchDto)
                         (directoryIds: IEnumerable<DirectoryVersionId>)
+                        (downloadReferenceId: ReferenceId)
                         =
                         task {
                             match savedAcceptedPhase with
@@ -4827,6 +4977,7 @@ module Branch =
                                                         OrganizationName = graceIds.OrganizationName,
                                                         RepositoryId = graceIds.RepositoryIdString,
                                                         RepositoryName = graceIds.RepositoryName,
+                                                        ReferenceId = downloadReferenceId,
                                                         CorrelationId = graceIds.CorrelationId
                                                     )
 
@@ -4966,7 +5117,8 @@ module Branch =
                          parameters: SwitchParameters,
                          currentBranch: BranchDto,
                          newBranch: BranchDto,
-                         directoryIds: IEnumerable<DirectoryVersionId>)
+                         directoryIds: IEnumerable<DirectoryVersionId>,
+                         downloadReferenceId: ReferenceId)
                         =
                         task {
                             t |> startProgressTask showOutput
@@ -4980,7 +5132,7 @@ module Branch =
                                 && String.IsNullOrWhiteSpace(switchParameters.Blake3Hash)
 
                             if isSaveReferenceSwitch then
-                                let! result = runSavedReferenceWorkingDirectoryUpdate parseResult newBranch directoryIds
+                                let! result = runSavedReferenceWorkingDirectoryUpdate parseResult newBranch directoryIds downloadReferenceId
 
                                 match result with
                                 | Ok result ->
@@ -5023,6 +5175,7 @@ module Branch =
                                             OrganizationName = graceIds.OrganizationName,
                                             RepositoryId = graceIds.RepositoryIdString,
                                             RepositoryName = graceIds.RepositoryName,
+                                            ReferenceId = downloadReferenceId,
                                             CorrelationId = graceIds.CorrelationId
                                         )
 
@@ -5071,6 +5224,7 @@ module Branch =
                                                                 newGraceStatus
                                                                 graceStatusWithNewDirectoryVersionsFromServer
                                                                 newDirectoryVersionDtos
+                                                                getDownloadUriParameters.ReferenceId
                                                                 (getCorrelationId parseResult)
                                                         //logToAnsiConsole Colors.Verbose $"Succeeded calling updateWorkingDirectory."
 
@@ -5668,6 +5822,7 @@ module Branch =
                                             OwnerId = graceIds.OwnerIdString,
                                             OrganizationId = graceIds.OrganizationIdString,
                                             RepositoryId = graceIds.RepositoryIdString,
+                                            ReferenceId = parentLatestPromotion.ReferenceId,
                                             CorrelationId = graceIds.CorrelationId
                                         )
 
@@ -6387,6 +6542,8 @@ module Branch =
             |> addOption Options.repositoryId
             |> addOption Options.referenceId
             |> addOption Options.initialPermissions
+            |> addOption Options.visibility
+            |> addOption Options.ownership
             |> addOption Options.doNotSwitch
 
         branchCreateCommand.Action <- new Create()

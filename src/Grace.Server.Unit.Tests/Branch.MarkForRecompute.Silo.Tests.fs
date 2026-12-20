@@ -7,6 +7,7 @@ open Grace.Types.Common
 open Grace.Types.PromotionSet
 open Grace.Types.Queue
 open Grace.Types.Reference
+open Grace.Types.Visibility
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Hosting
 open NodaTime
@@ -371,7 +372,10 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                             ownerId,
                             organizationId,
                             repositoryId,
-                            [| ReferenceType.Promotion |]
+                            [| ReferenceType.Promotion |],
+                            ResourceVisibility.Public,
+                            ResourceOwnership.RepositoryOwned,
+                            UserId String.Empty
                         )
                     Metadata = createdMetadata
                 }
@@ -398,7 +402,18 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                 appliedSetGrainId,
                 List<PromotionSetEvent>(
                     [
-                        setEvent (PromotionSetEventType.Created(appliedSetId, ownerId, organizationId, repositoryId, branchId))
+                        setEvent (
+                            PromotionSetEventType.Created(
+                                appliedSetId,
+                                ownerId,
+                                organizationId,
+                                repositoryId,
+                                branchId,
+                                ResourceVisibility.Public,
+                                ResourceOwnership.RepositoryOwned,
+                                Option.None
+                            )
+                        )
                         setEvent (PromotionSetEventType.StepsUpdated([ step ], earlierTerminal.ReferenceId))
                     ]
                 )

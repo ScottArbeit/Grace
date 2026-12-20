@@ -257,6 +257,7 @@ __all__ = [
     "PrepareLibraryContentParameters",
     "PrepareLibraryContentReadParameters",
     "ProblemDetails",
+    "PromoteParameters",
     "PromotionSetApprovalState",
     "PromotionSetApprovalSummary",
     "RebaseParameters",
@@ -290,6 +291,8 @@ __all__ = [
     "RepositoryStorageUsageScope",
     "RepositoryVisibility",
     "ResolveReferenceEventBoundaryParameters",
+    "ResourceOwnership",
+    "ResourceVisibility",
     "SaveDirectoryVersionsParameters",
     "ScopedOutboundUrl",
     "SearchVisibility",
@@ -600,6 +603,7 @@ from grace_sdk._generated.openapi.models.prepare_directory_version_zip_parameter
 from grace_sdk._generated.openapi.models.prepare_library_content_parameters import PrepareLibraryContentParameters as PrepareLibraryContentParameters
 from grace_sdk._generated.openapi.models.prepare_library_content_read_parameters import PrepareLibraryContentReadParameters as PrepareLibraryContentReadParameters
 from grace_sdk._generated.openapi.models.problem_details import ProblemDetails as ProblemDetails
+from grace_sdk._generated.openapi.models.promote_parameters import PromoteParameters as PromoteParameters
 from grace_sdk._generated.openapi.models.promotion_set_approval_state import PromotionSetApprovalState as PromotionSetApprovalState
 from grace_sdk._generated.openapi.models.promotion_set_approval_summary import PromotionSetApprovalSummary as PromotionSetApprovalSummary
 from grace_sdk._generated.openapi.models.rebase_parameters import RebaseParameters as RebaseParameters
@@ -633,6 +637,8 @@ from grace_sdk._generated.openapi.models.repository_storage_usage_return_value i
 from grace_sdk._generated.openapi.models.repository_storage_usage_scope import RepositoryStorageUsageScope as RepositoryStorageUsageScope
 from grace_sdk._generated.openapi.models.repository_visibility import RepositoryVisibility as RepositoryVisibility
 from grace_sdk._generated.openapi.models.resolve_reference_event_boundary_parameters import ResolveReferenceEventBoundaryParameters as ResolveReferenceEventBoundaryParameters
+from grace_sdk._generated.openapi.models.resource_ownership import ResourceOwnership as ResourceOwnership
+from grace_sdk._generated.openapi.models.resource_visibility import ResourceVisibility as ResourceVisibility
 from grace_sdk._generated.openapi.models.save_directory_versions_parameters import SaveDirectoryVersionsParameters as SaveDirectoryVersionsParameters
 from grace_sdk._generated.openapi.models.scoped_outbound_url import ScopedOutboundUrl as ScopedOutboundUrl
 from grace_sdk._generated.openapi.models.search_visibility import SearchVisibility as SearchVisibility

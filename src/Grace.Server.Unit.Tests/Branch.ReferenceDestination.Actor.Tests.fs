@@ -3,6 +3,7 @@ namespace Grace.Server.Tests
 open Grace.Types.Branch
 open Grace.Types.Common
 open Grace.Types.Reference
+open Grace.Types.Visibility
 open NUnit.Framework
 open Orleans
 open Orleans.Runtime
@@ -44,7 +45,10 @@ type BranchReferenceDestinationActorTests() =
                 ownerId,
                 organizationId,
                 repositoryId,
-                [ ReferenceType.Save ]
+                [ ReferenceType.Save ],
+                ResourceVisibility.Public,
+                ResourceOwnership.RepositoryOwned,
+                UserId String.Empty
             )
 
         List<BranchEvent>(
@@ -274,7 +278,7 @@ type BranchReferenceDestinationActorTests() =
             let referenceCommands =
                 [
                     BranchCommand.Assign(referenceIdFor 1, directoryVersionId, sha256Hash, blake3Hash, text), ReferenceType.Promotion
-                    BranchCommand.Promote(referenceIdFor 2, directoryVersionId, sha256Hash, blake3Hash, text, None), ReferenceType.Promotion
+                    BranchCommand.Promote(referenceIdFor 2, directoryVersionId, sha256Hash, blake3Hash, text, None, ReferenceId.Empty), ReferenceType.Promotion
                     BranchCommand.Commit(referenceIdFor 3, directoryVersionId, sha256Hash, blake3Hash, text, None), ReferenceType.Commit
                     BranchCommand.Checkpoint(referenceIdFor 4, directoryVersionId, sha256Hash, blake3Hash, text, None), ReferenceType.Checkpoint
                     BranchCommand.Save(referenceIdFor 5, directoryVersionId, sha256Hash, blake3Hash, text, None), ReferenceType.Save

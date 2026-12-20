@@ -18,6 +18,7 @@ open Grace.Types.Branch
 open Grace.Types.DirectoryVersion
 open Grace.Types.Reminder
 open Grace.Types.Repository
+open Grace.Types.Visibility
 open Grace.Types.Events
 open Grace.Types.Common
 open Grace.Types.Library
@@ -319,7 +320,10 @@ module Repository =
                                         ownerId,
                                         organizationId,
                                         repositoryId,
-                                        initialBranchPermissions
+                                        initialBranchPermissions,
+                                        ResourceVisibility.Private,
+                                        ResourceOwnership.RepositoryOwned,
+                                        UserId String.Empty
                                     )
 
                                 match! branchActor.Handle createInitialBranchCommand repositoryEvent.Metadata with
@@ -384,7 +388,9 @@ module Repository =
                                                 emptySha256Hash,
                                                 emptyBlake3Hash,
                                                 (getLocalizedString StringResourceName.InitialPromotionMessage),
-                                                None
+                                                None,
+                                                // The initial Promotion is the Repository's root, so it has no base.
+                                                ReferenceId.Empty
                                             ))
                                             repositoryEvent.Metadata
 

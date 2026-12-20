@@ -230,6 +230,9 @@ type ReviewRouteIntegrationTests() =
 
             let! snapshot = ReviewIntegrationHelpers.candidateGetAsync repositoryId promotionSetId
             Assert.That(snapshot.Identity.PromotionSetId, Is.EqualTo(promotionSetId))
+            Assert.That(snapshot.QueueState, Is.EqualTo(ProjectionSourceStates.NotAvailable))
+            Assert.That(snapshot.Diagnostics, Does.Contain("Queue state is unavailable for this candidate."))
+            Assert.That(snapshot.Diagnostics, Does.Contain("Review notes are not available for this candidate."))
             Assert.That(snapshot.PromotionSetStatus, Is.EqualTo("Ready"))
             Assert.That(snapshot.StepsComputationStatus, Is.EqualTo("NotComputed"))
 

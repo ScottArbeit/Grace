@@ -1249,11 +1249,15 @@ type EndpointAuthorizationTests() =
 
     /// Builds create download parameters for route calls.
     let createDownloadParameters (repositoryId: string) =
+        let fileVersion = AccessStorageTestData.createFileVersion "images/test.txt"
         let parameters = Parameters.Storage.GetDownloadUriParameters()
         parameters.OwnerId <- ownerId
         parameters.OrganizationId <- organizationId
         parameters.RepositoryId <- repositoryId
-        parameters.FileVersion <- AccessStorageTestData.createFileVersion "images/test.txt"
+        parameters.ReferenceId <- Guid.NewGuid()
+        parameters.RelativePath <- fileVersion.RelativePath
+        parameters.Sha256Hash <- fileVersion.Sha256Hash
+        parameters.Blake3Hash <- fileVersion.Blake3Hash
         parameters.CorrelationId <- generateCorrelationId ()
         parameters
 
@@ -1477,7 +1481,10 @@ type EndpointAuthorizationTests() =
                     OwnerId = ownerId,
                     OrganizationId = organizationId,
                     RepositoryId = repositoryId,
-                    FileVersion = file,
+                    ReferenceId = published.ReferenceId,
+                    RelativePath = file.RelativePath,
+                    Sha256Hash = file.Sha256Hash,
+                    Blake3Hash = file.Blake3Hash,
                     CorrelationId = generateCorrelationId ()
                 )
 
@@ -1750,7 +1757,7 @@ type EndpointAuthorizationTests() =
             use! save = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId parent root.DirectoryVersionId root.Sha256Hash
             save.EnsureSuccessStatusCode() |> ignore
             let! saved = BranchServerTestHelpers.getBranchAsync repositoryId (string parent.BranchId)
-            let! promoted = BranchServerTestHelpers.promoteLatestSaveAsync repositoryId saved
+            let! promoted = BranchServerTestHelpers.assignLatestSaveAsync repositoryId saved
             let! child = BranchServerTestHelpers.createBranchAsync repositoryId promoted $"Child{Guid.NewGuid():N}"
 
             let parameters =
@@ -1995,22 +2002,66 @@ type EndpointAuthorizationTests() =
                     return file
                 }
 
-            /// Asks for a download link as the reader.
+            let! denied = storeAsync "docs/private/nested/secret.txt" (Text.Encoding.UTF8.GetBytes($"denied {Guid.NewGuid():N}"))
+            let expected = Text.Encoding.UTF8.GetBytes($"sibling {Guid.NewGuid():N}")
+            let! sibling = storeAsync "docs/private.txt" expected
+
+            /// Builds one DirectoryVersion holding `children` and `files`, sized as both together, with Grace's hashes.
+            let directoryAt (path: string) (children: Grace.Types.Common.DirectoryVersion list) (files: FileVersion list) =
+                let relativePath = RelativePath path
+
+                let entries =
+                    [|
+                        for child in children do
+                            Grace.Shared.Services.DirectoryVersionPreimageEntry.Directory child.RelativePath child.Size child.Blake3Hash child.Sha256Hash
+                        for file in files do
+                            Grace.Shared.Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash
+                    |]
+
+                Grace.Types.Common.DirectoryVersion.CreateWithHashes
+                    (Guid.NewGuid())
+                    (Guid.Parse ownerId)
+                    (Guid.Parse organizationId)
+                    (Guid.Parse repositoryId)
+                    relativePath
+                    (Grace.Shared.Services.computeSha256ForDirectoryEntries relativePath entries)
+                    (Grace.Shared.Services.computeBlake3ForDirectory relativePath entries)
+                    (Collections.Generic.List<DirectoryVersionId>(
+                        children
+                        |> List.map (fun child -> child.DirectoryVersionId)
+                    ))
+                    (Collections.Generic.List<FileVersion>(files))
+                    ((children |> List.sumBy (fun child -> child.Size))
+                     + (files |> List.sumBy (fun file -> file.Size)))
+
+            // Downloads prove the file through a saved Reference, so save one tree that reaches both files.
+            let nested = directoryAt "docs/private/nested" [] [ denied ]
+            let privateDirectory = directoryAt "docs/private" [ nested ] []
+            let docs = directoryAt "docs" [ privateDirectory ] [ sibling ]
+            let root = directoryAt Constants.RootDirectoryPath [ docs ] []
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ nested; privateDirectory; docs; root ]
+            let! parentBranchId = BranchServerTestHelpers.stagingBranchId repositoryId
+            let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId parentBranchId
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"DirectoryDeny{Guid.NewGuid():N}"
+            use! saved = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch root.DirectoryVersionId root.Sha256Hash
+            saved.EnsureSuccessStatusCode() |> ignore
+            let! savedBranch = BranchServerTestHelpers.getBranchAsync repositoryId $"{branch.BranchId}"
+
+            /// Asks for a download link as the reader, proving the file through the saved Reference.
             let requestAsync (file: FileVersion) =
                 let download =
                     Parameters.Storage.GetDownloadUriParameters(
                         OwnerId = ownerId,
                         OrganizationId = organizationId,
                         RepositoryId = repositoryId,
-                        FileVersion = file,
+                        ReferenceId = savedBranch.LatestSave.ReferenceId,
+                        RelativePath = file.RelativePath,
+                        Sha256Hash = file.Sha256Hash,
+                        Blake3Hash = file.Blake3Hash,
                         CorrelationId = generateCorrelationId ()
                     )
 
                 reader.PostAsync("/storage/getDownloadUri", createJsonContent download)
-
-            let! denied = storeAsync "docs/private/nested/secret.txt" (Text.Encoding.UTF8.GetBytes($"denied {Guid.NewGuid():N}"))
-            let expected = Text.Encoding.UTF8.GetBytes($"sibling {Guid.NewGuid():N}")
-            let! sibling = storeAsync "docs/private.txt" expected
 
             // Keep the refused body out of NUnit diagnostics; check only that it carries no link.
             use! refused = requestAsync denied
@@ -2224,9 +2275,44 @@ type EndpointAuthorizationTests() =
 
             Assert.That(deniedDownload.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
 
-            let! allowedDownload = readerClient.PostAsync("/storage/getDownloadUri", createJsonContent (createDownloadParameters repositoryId))
+            let! unknownReferenceDownload = readerClient.PostAsync("/storage/getDownloadUri", createJsonContent (createDownloadParameters repositoryId))
 
-            Assert.That(allowedDownload.StatusCode, Is.EqualTo(HttpStatusCode.OK))
+            Assert.That(unknownReferenceDownload.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+
+            // A repository reader still gets a download URI when the request proves a visible Reference reaches the file.
+            let payload = Text.Encoding.UTF8.GetBytes($"access-storage-download-{Guid.NewGuid():N}")
+
+            let fileVersion =
+                FileVersion.CreateWithHashes
+                    (RelativePath $"images/access-download-{Guid.NewGuid():N}.txt")
+                    (BranchServerTestHelpers.sha256Hex payload)
+                    (BranchServerTestHelpers.blake3Hex payload)
+                    String.Empty
+                    false
+                    (int64 payload.Length)
+
+            let root = BranchServerTestHelpers.createRootDirectoryVersion repositoryId fileVersion
+            do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId payload fileVersion
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ root ]
+            let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"AccessStorageDownload{Guid.NewGuid():N}"
+
+            let! saveResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch root.DirectoryVersionId root.Sha256Hash
+
+            let! saveBody = saveResponse.Content.ReadAsStringAsync()
+            Assert.That(saveResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), saveBody)
+            let! savedBranch = BranchServerTestHelpers.getBranchAsync repositoryId $"{branch.BranchId}"
+
+            let reachableDownloadParameters = createDownloadParameters repositoryId
+            reachableDownloadParameters.ReferenceId <- savedBranch.LatestSave.ReferenceId
+            reachableDownloadParameters.RelativePath <- fileVersion.RelativePath
+            reachableDownloadParameters.Sha256Hash <- fileVersion.Sha256Hash
+            reachableDownloadParameters.Blake3Hash <- fileVersion.Blake3Hash
+
+            let! allowedDownload = readerClient.PostAsync("/storage/getDownloadUri", createJsonContent reachableDownloadParameters)
+
+            let! allowedDownloadBody = allowedDownload.Content.ReadAsStringAsync()
+            Assert.That(allowedDownload.StatusCode, Is.EqualTo(HttpStatusCode.OK), allowedDownloadBody)
 
             let! unauthUpload = unauthClient.PostAsync("/storage/getUploadUri", createJsonContent (createUploadParameters repositoryId))
 

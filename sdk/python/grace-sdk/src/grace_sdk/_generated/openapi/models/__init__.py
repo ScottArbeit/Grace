@@ -230,6 +230,7 @@ from grace_sdk._generated.openapi.models.prepare_directory_version_zip_parameter
 from grace_sdk._generated.openapi.models.prepare_library_content_parameters import PrepareLibraryContentParameters
 from grace_sdk._generated.openapi.models.prepare_library_content_read_parameters import PrepareLibraryContentReadParameters
 from grace_sdk._generated.openapi.models.problem_details import ProblemDetails
+from grace_sdk._generated.openapi.models.promote_parameters import PromoteParameters
 from grace_sdk._generated.openapi.models.promotion_set_approval_state import PromotionSetApprovalState
 from grace_sdk._generated.openapi.models.promotion_set_approval_summary import PromotionSetApprovalSummary
 from grace_sdk._generated.openapi.models.rebase_parameters import RebaseParameters
@@ -263,6 +264,8 @@ from grace_sdk._generated.openapi.models.repository_storage_usage_return_value i
 from grace_sdk._generated.openapi.models.repository_storage_usage_scope import RepositoryStorageUsageScope
 from grace_sdk._generated.openapi.models.repository_visibility import RepositoryVisibility
 from grace_sdk._generated.openapi.models.resolve_reference_event_boundary_parameters import ResolveReferenceEventBoundaryParameters
+from grace_sdk._generated.openapi.models.resource_ownership import ResourceOwnership
+from grace_sdk._generated.openapi.models.resource_visibility import ResourceVisibility
 from grace_sdk._generated.openapi.models.save_directory_versions_parameters import SaveDirectoryVersionsParameters
 from grace_sdk._generated.openapi.models.scoped_outbound_url import ScopedOutboundUrl
 from grace_sdk._generated.openapi.models.search_visibility import SearchVisibility

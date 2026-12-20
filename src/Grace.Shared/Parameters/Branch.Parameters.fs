@@ -39,6 +39,8 @@ module Branch =
         member val public ParentBranchName: BranchName = String.Empty with get, set
         member val public ReferenceId: ReferenceId = ReferenceId.Empty with get, set
         member val public InitialPermissions: ReferenceType seq = [ Commit; Checkpoint; Save; Tag ] with get, set
+        member val public Visibility = String.Empty with get, set
+        member val public Ownership = String.Empty with get, set
 
     /// Parameters for the /branch/assign endpoint.
     type AssignParameters() =
@@ -63,6 +65,14 @@ module Branch =
         member val public Sha256Hash: Sha256Hash = String.Empty with get, set
         member val public Blake3Hash: Blake3Hash = String.Empty with get, set
         member val public Message = String.Empty with get, set
+
+    /// Parameters for /branch/promote. BranchId names the receiving Branch. SourceBranchId names the child Branch whose
+    /// work is promoted, and BasedOn names the receiving Branch's Promotion that work started from, as the caller
+    /// observed it. The server verifies both before it records BasedOn on the new Promotion.
+    type PromoteParameters() =
+        inherit CreateReferenceParameters()
+        member val public SourceBranchId: BranchId = BranchId.Empty with get, set
+        member val public BasedOn: ReferenceId = ReferenceId.Empty with get, set
 
     /// Parameters for /branch/commit, including the stable Reference identity used for safe retries.
     type CommitReferenceParameters() =
@@ -101,6 +111,13 @@ module Branch =
     /// Parameters for the /branch/getReference endpoint.
     type GetReferenceParameters() =
         inherit BranchQueryParameters()
+
+    /// Parameters for the /branch/revealReference endpoint.
+    type RevealReferenceParameters() =
+        inherit BranchParameters()
+        member val public ReferenceId: ReferenceId = ReferenceId.Empty with get, set
+        member val public OperationId = String.Empty with get, set
+        member val public Reason = String.Empty with get, set
 
     /// Selects the branch root whose server-ordered Reference boundary will accompany Connect materialization.
     type GetReferenceMaterializationBoundaryParameters() =

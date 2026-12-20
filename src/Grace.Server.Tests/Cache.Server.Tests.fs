@@ -539,8 +539,9 @@ type CacheServerIntegrationTests() =
         zipGets
         |> Array.sumBy (fun request -> request.ResponseBytes)
 
-    /// Creates a public Repository with two separately readable files in one root. Returns the `docs` sibling's
-    /// FileVersion and bytes too, so a test can show that file stays readable when `src` is denied.
+    /// Creates a public Repository with two separately readable files in one root, saved under a visible Reference.
+    /// Returns the `docs` sibling's FileVersion, its bytes and that ReferenceId too, so a test can show that file stays
+    /// readable when `src` is denied.
     let createZipRoot () =
         task {
             let repositoryId = string (Guid.NewGuid())
@@ -581,18 +582,40 @@ type CacheServerIntegrationTests() =
             let! sibling, siblingFile, siblingPayload = upload "docs"
             let root = BranchServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId Constants.RootDirectoryPath [ child; sibling ]
             do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ child; sibling; root ]
-            return repositoryId, child, root, (siblingFile, siblingPayload)
+
+            // Direct ZIP reads and per-file downloads both prove the root through a visible Reference.
+            use! initial = BranchServerTestHelpers.getBranchByNameResponseAsync Client repositoryId Constants.InitialBranchName
+            initial.EnsureSuccessStatusCode() |> ignore
+            let! initialBranch = deserializeContent<GraceReturnValue<Grace.Types.Branch.BranchDto>> initial
+
+            let! rootBranchId =
+                BranchServerTestHelpers.createBranchWithVisibilityAsync
+                    Client
+                    repositoryId
+                    initialBranch.ReturnValue
+                    $"ZipRoot{Guid.NewGuid():N}"
+                    "Public"
+                    "RepositoryOwned"
+
+            let! rootBranch = BranchServerTestHelpers.waitForBranchAsync repositoryId rootBranchId
+            use! saved = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId rootBranch root.DirectoryVersionId root.Sha256Hash
+            saved.EnsureSuccessStatusCode() |> ignore
+            let! savedBranch = BranchServerTestHelpers.getBranchAsync repositoryId $"{rootBranch.BranchId}"
+            return repositoryId, child, root, (siblingFile, siblingPayload, savedBranch.LatestSave.ReferenceId)
         }
 
     /// Reads one permitted file's bytes through `/storage/getDownloadUri`, the per-file route Switch and Rebase use,
     /// which checks PathRead on that one path.
-    let downloadPermittedFile (caller: HttpClient) repositoryId (file: FileVersion) =
+    let downloadPermittedFile (caller: HttpClient) repositoryId (referenceId: ReferenceId) (file: FileVersion) =
         task {
             let parameters = Parameters.Storage.GetDownloadUriParameters()
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
-            parameters.FileVersion <- file
+            parameters.ReferenceId <- referenceId
+            parameters.RelativePath <- file.RelativePath
+            parameters.Sha256Hash <- file.Sha256Hash
+            parameters.Blake3Hash <- file.Blake3Hash
             parameters.CorrelationId <- generateCorrelationId ()
             use! response = caller.PostAsync("/storage/getDownloadUri", createJsonContent parameters)
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), "permitted file download URI")
@@ -795,7 +818,7 @@ type CacheServerIntegrationTests() =
                 Assert.That(branchResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), branchResponse.Content.ReadAsStringAsync().Result)
                 let! branchEnvelope = deserializeContent<GraceReturnValue<Grace.Types.Branch.BranchDto>> branchResponse
                 Assert.That(branchEnvelope.ReturnValue.LatestSave.DirectoryId, Is.Not.EqualTo(DirectoryVersionId.Empty))
-                let! promoted = BranchServerTestHelpers.promoteLatestSaveAsync (string repositoryId) branchEnvelope.ReturnValue
+                let! promoted = BranchServerTestHelpers.assignLatestSaveAsync (string repositoryId) branchEnvelope.ReturnValue
                 let rootDirectoryId = promoted.LatestPromotion.DirectoryId
                 Assert.That(rootDirectoryId, Is.EqualTo(branchEnvelope.ReturnValue.LatestSave.DirectoryId))
 
@@ -1045,6 +1068,24 @@ type CacheServerIntegrationTests() =
         task {
             let! repositoryId, child, root, _ = createZipRoot ()
 
+            // Direct ZIP reads require a visible Reference to the root.
+            use! initial = BranchServerTestHelpers.getBranchByNameResponseAsync Client repositoryId Constants.InitialBranchName
+            initial.EnsureSuccessStatusCode() |> ignore
+            let! branch = deserializeContent<GraceReturnValue<Grace.Types.Branch.BranchDto>> initial
+
+            let! zipBranchId =
+                BranchServerTestHelpers.createBranchWithVisibilityAsync
+                    Client
+                    repositoryId
+                    branch.ReturnValue
+                    $"Zip{Guid.NewGuid():N}"
+                    "Public"
+                    "RepositoryOwned"
+
+            let! zipBranch = BranchServerTestHelpers.waitForBranchAsync repositoryId zipBranchId
+            use! saved = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId zipBranch root.DirectoryVersionId root.Sha256Hash
+            saved.EnsureSuccessStatusCode() |> ignore
+
             let readerId = string (Guid.NewGuid())
             let groupId = string (Guid.NewGuid())
             do! changeReaderRole true readerId repositoryId
@@ -1119,7 +1160,7 @@ type CacheServerIntegrationTests() =
     [<TestCase("RevokeRole")>]
     member _.ZipAccessChangesBeforeDelivery(change: string) =
         task {
-            let! repositoryId, _, root, (siblingFile, siblingPayload) = createZipRoot ()
+            let! repositoryId, _, root, (siblingFile, siblingPayload, siblingReferenceId) = createZipRoot ()
             let userId = string (Guid.NewGuid())
             let groupId = string (Guid.NewGuid())
             do! changeReaderRole true userId repositoryId
@@ -1198,7 +1239,7 @@ type CacheServerIntegrationTests() =
             // The ZIP refusal must not cost the caller a file it may still read: the permitted sibling's bytes still
             // arrive, one file at a time.
             if change = "NoAccess" then
-                let! permitted = downloadPermittedFile caller repositoryId siblingFile
+                let! permitted = downloadPermittedFile caller repositoryId siblingReferenceId siblingFile
                 Assert.That(permitted, Is.EqualTo(siblingPayload), "permitted sibling bytes")
         }
 
@@ -1382,6 +1423,16 @@ type CacheServerIntegrationTests() =
             let directoryVersion = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId Constants.RootDirectoryPath []
 
             do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync directoryVersion
+
+            // Direct getZipFile serves only roots reachable from a visible Reference, so retain the root on a fresh branch.
+            let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! zipBranch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"CacheZip{Guid.NewGuid():N}"
+
+            let! zipSaveResponse =
+                BranchServerTestHelpers.saveReferenceResponseAsync repositoryId zipBranch directoryVersion.DirectoryVersionId directoryVersion.Sha256Hash
+
+            let! zipSaveBody = zipSaveResponse.Content.ReadAsStringAsync()
+            Assert.That(zipSaveResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), zipSaveBody)
 
             let callerId = string (Guid.NewGuid())
             do! changeReaderRole true callerId repositoryId

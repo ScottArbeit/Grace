@@ -3148,6 +3148,7 @@ type SharedGraceServerRestartScenarios() =
     let mutable lostOkContext: PhysicalDeletionRestartScenarios.Context option = None
     let mutable failedPassContext: PhysicalDeletionRestartScenarios.Context option = None
     let mutable wideReclaimContext: WideReclaimRestartScenario.Context option = None
+    let mutable accessControlAfterRestart: (unit -> System.Threading.Tasks.Task<unit>) option = None
     let mutable branchDeletionResendContext: BranchDeletionResendRestartScenario.Context option = None
 
     /// Requires preparation state produced by this fixture's one-time setup.
@@ -3166,8 +3167,10 @@ type SharedGraceServerRestartScenarios() =
             with
             | ex -> return raise (InvalidOperationException("Shared Grace.Server restart server-health preparation failed.", ex))
 
+            let! privateSave = PrivateDirectorySave.prepareAsync "RepositoryContributor"
+            do! PrivateDirectorySave.verifyAsync privateSave
             let! points = SavedPoints.prepareAsync ()
-            savedPoints <- Some points
+            savedPoints <- Some(points, privateSave)
 
             let! preparedAgentSession = AgentSessionRestartScenario.prepareAsync ()
             agentSessionContext <- Some preparedAgentSession
@@ -3207,6 +3210,13 @@ type SharedGraceServerRestartScenarios() =
 
             let! preparedWideReclaim = WideReclaimRestartScenario.prepareAsync ()
             wideReclaimContext <- Some preparedWideReclaim
+
+            try
+                let! verifyAccessControl = AccessControlRepositoryPartitionScenario.prepareAsync ()
+                accessControlAfterRestart <- Some verifyAccessControl
+            with
+            | ex -> accessControlAfterRestart <- Some(fun () -> System.Threading.Tasks.Task.FromException<unit>(ex))
+
             let! preparedBranchDeletionResend = BranchDeletionResendRestartScenario.prepareAsync ()
             branchDeletionResendContext <- Some preparedBranchDeletionResend
 
@@ -3241,9 +3251,18 @@ type SharedGraceServerRestartScenarios() =
             restartEvidence <- Some observedRestart
         }
 
+    /// Verifies persisted Branch grants and the paged query after the shared server restart.
+    [<Test>]
+    member _.PersistedScopesAndPagedBranchGrantQueryAgree() = (requireContext "AccessControl repository partition" accessControlAfterRestart) ()
+
     /// Reads the saved file and Reference and verifies full point routing against the retained store.
     [<Test>]
-    member _.SavedPointsSurviveRestart() = SavedPoints.verifyAsync (requireContext "Saved points" savedPoints)
+    member _.SavedPointsSurviveRestart() =
+        task {
+            let points, privateSave = requireContext "Saved points" savedPoints
+            do! SavedPoints.verifyAsync points
+            do! PrivateDirectorySave.verifyAsync privateSave
+        }
 
     /// Verifies fresh restart transitions, HTTP readiness, and `/healthz` after the shared restart.
     [<Test>]

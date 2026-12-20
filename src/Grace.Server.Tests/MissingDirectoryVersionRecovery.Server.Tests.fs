@@ -332,6 +332,47 @@ module MissingDirectoryVersionRecoveryHelpers =
             Assert.That(response.IsSuccessStatusCode, Is.True, $"Storing the copied grain document failed with {response.StatusCode}: {response.ErrorMessage}")
         }
 
+    /// Every stored DirectoryVersion whose Created event carries this id, read back from the repository's partition and
+    /// deserialized from the stored event, not from the document the caller wrote.
+    let storedDirectoryVersionsAsync (repositoryId: RepositoryId) (directoryVersionId: DirectoryVersionId) =
+        task {
+            use cosmos = AspireTestHost.createCosmosClient HostState.Value
+            let container = cosmos.GetContainer(HostState.Value.CosmosDatabaseName, HostState.Value.CosmosContainerName)
+
+            let partitionKey =
+                Microsoft
+                    .Azure
+                    .Cosmos
+                    .PartitionKeyBuilder()
+                    .Add(string repositoryId)
+                    .Add(Grace.Actors.Constants.StateName.DirectoryVersion)
+                    .Build()
+
+            let query =
+                Microsoft
+                    .Azure
+                    .Cosmos
+                    .QueryDefinition(
+                        "SELECT VALUE c.State[0].Event.created FROM c WHERE c.PartitionKey = @repositoryId AND c.PartitionKey2 = @grainType AND STRINGEQUALS(c.State[0].Event.created.DirectoryVersionId, @directoryVersionId, true)"
+                    )
+                    .WithParameter("@repositoryId", string repositoryId)
+                    .WithParameter("@grainType", Grace.Actors.Constants.StateName.DirectoryVersion)
+                    .WithParameter("@directoryVersionId", string directoryVersionId)
+
+            use iterator =
+                container.GetItemQueryIterator<JsonElement>(query, requestOptions = Microsoft.Azure.Cosmos.QueryRequestOptions(PartitionKey = partitionKey))
+
+            let directoryVersions = ResizeArray<DirectoryVersion>()
+
+            while iterator.HasMoreResults do
+                let! page = iterator.ReadNextAsync()
+
+                for created in page do
+                    directoryVersions.Add(JsonSerializer.Deserialize<DirectoryVersion>(created.GetRawText(), Constants.JsonSerializerOptions))
+
+            return directoryVersions.ToArray()
+        }
+
     /// The ids of the stored root DirectoryVersions with exactly this hash pair, read from the repository's partition.
     let rootDirectoryVersionIdsWithHashesAsync (repositoryId: RepositoryId) (sha256Hash: Sha256Hash) (blake3Hash: Blake3Hash) =
         task {
@@ -441,14 +482,11 @@ type MissingDirectoryVersionRecoveryServerTests() =
 
                 do! MissingDirectoryVersionRecoveryHelpers.copyDirectoryVersionDocumentAsync saved.RepositoryId a0 [ a0, a1; g0, g1 ]
 
-                let! a1Response = MissingDirectoryVersionRecoveryHelpers.getDirectoryVersionResponseAsync saved.RepositoryId a1
-                let! a1Body = a1Response.Content.ReadAsStringAsync()
-                Assert.That(a1Response.StatusCode, Is.EqualTo(HttpStatusCode.OK), a1Body)
-
-                let storedA1 =
-                    (deserialize<GraceReturnValue<DirectoryVersion.DirectoryVersionDto>> a1Body)
-                        .ReturnValue
-                        .DirectoryVersion
+                // No Reference reaches the synthetic `a`, so `/directory/get` doesn't show it to API callers (#1246); read
+                // the stored DirectoryVersion back from storage instead.
+                let! storedA1s = MissingDirectoryVersionRecoveryHelpers.storedDirectoryVersionsAsync saved.RepositoryId a1
+                Assert.That(storedA1s.Length, Is.EqualTo(1), "Exactly one stored DirectoryVersion carries the copied id.")
+                let storedA1 = storedA1s[0]
 
                 Assert.That(storedA1.DirectoryVersionId, Is.EqualTo(a1))
                 Assert.That(storedA1.Directories, Is.EqualTo([ g1 ]))

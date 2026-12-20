@@ -392,6 +392,11 @@ module Constants =
         [<Literal>]
         let GraceTextContentMaxCharacters = "grace__text_content__max_characters"
 
+        /// Lets Grace.Server create contributor-owned Branches and private PromotionSets. Read once at startup; off unless
+        /// `true`. Temporary: the change that opens Visibility after the Issue #655 audit deletes it.
+        [<Literal>]
+        let GraceContributorOwnedWorkEnabled = "grace__visibility__contributor_owned_work_enabled"
+
         /// The environment variable that contains the name of the Orleans cluster to use.
         [<Literal>]
         let OrleansClusterId = "grace__orleans__clusterid"

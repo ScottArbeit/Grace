@@ -5,6 +5,7 @@ open Grace.Shared.Constants
 open Grace.Shared.Utilities
 open Grace.Types.Reference
 open Grace.Types.Common
+open Grace.Types.Visibility
 open NodaTime
 open Orleans
 open System
@@ -37,7 +38,10 @@ module Branch =
             ownerId: OwnerId *
             organizationId: OrganizationId *
             repositoryId: RepositoryId *
-            initialPermissions: ReferenceType seq
+            initialPermissions: ReferenceType seq *
+            visibility: ResourceVisibility *
+            ownership: ResourceOwnership *
+            creatorUserId: UserId
         | Rebase of referenceId: ReferenceId * basedOn: ReferenceId
         | SetName of newName: BranchName
         | Assign of
@@ -46,13 +50,16 @@ module Branch =
             sha256Hash: Sha256Hash *
             blake3Hash: Blake3Hash *
             referenceText: ReferenceText
+        /// Creates a Promotion on this Branch. A non-empty basedOn is the verified Promotion on this Branch that the
+        /// promoted work started from; the Promotion records it as its BasedOn link. Only Repository bootstrap passes Empty.
         | Promote of
             referenceId: ReferenceId *
             directoryVersionId: DirectoryVersionId *
             sha256Hash: Sha256Hash *
             blake3Hash: Blake3Hash *
             referenceText: ReferenceText *
-            libraryAnchor: Library.LibraryAnchor option
+            libraryAnchor: Library.LibraryAnchor option *
+            basedOn: ReferenceId
         | Commit of
             referenceId: ReferenceId *
             directoryVersionId: DirectoryVersionId *
@@ -117,7 +124,10 @@ module Branch =
             ownerId: OwnerId *
             organizationId: OrganizationId *
             repositoryId: RepositoryId *
-            initialPermissions: ReferenceType seq
+            initialPermissions: ReferenceType seq *
+            visibility: ResourceVisibility *
+            ownership: ResourceOwnership *
+            creatorUserId: UserId
         | Rebased of basedOn: ReferenceId
         | NameSet of newName: BranchName
         | Assigned of
@@ -201,6 +211,8 @@ module Branch =
             RepositoryId: RepositoryId
             BasedOn: ReferenceDto
             UserId: UserId
+            Visibility: ResourceVisibility
+            Ownership: ResourceOwnership
             AssignEnabled: bool
             PromotionEnabled: bool
             CommitEnabled: bool
@@ -234,6 +246,8 @@ module Branch =
                 RepositoryId = RepositoryId.Empty
                 BasedOn = ReferenceDto.Default
                 UserId = UserId String.Empty
+                Visibility = ResourceVisibility.Private
+                Ownership = ResourceOwnership.RepositoryOwned
                 AssignEnabled = false
                 PromotionEnabled = false
                 CommitEnabled = false
@@ -275,12 +289,15 @@ module Branch =
             && referenceDto.DeletedAt.IsNone
             && String.IsNullOrEmpty referenceDto.DeleteReason
 
+        /// Reports whether a Reference is real enough to stand in a public Branch projection: it exists and carries both root hashes.
+        static member IsRealPublicReference(referenceDto: ReferenceDto) =
+            referenceDto.ReferenceId <> ReferenceId.Empty
+            && not (String.IsNullOrWhiteSpace(string referenceDto.Sha256Hash))
+            && not (String.IsNullOrWhiteSpace(string referenceDto.Blake3Hash))
+
         /// Reports whether a BranchDto can cross the public boundary with strict real References and canonical typed sentinels.
         static member IsValidPublicProjection(branchDto: BranchDto) =
-            let isRealReference (referenceDto: ReferenceDto) =
-                referenceDto.ReferenceId <> ReferenceId.Empty
-                && not (String.IsNullOrWhiteSpace(string referenceDto.Sha256Hash))
-                && not (String.IsNullOrWhiteSpace(string referenceDto.Blake3Hash))
+            let isRealReference = BranchDto.IsRealPublicReference
 
             let isTypedReferenceOrDefault expectedType (referenceDto: ReferenceDto) =
                 BranchDto.IsCanonicalReferenceDefault referenceDto
@@ -300,7 +317,17 @@ module Branch =
 
             let newBranchDto =
                 match branchEventType with
-                | Created (branchId, branchName, parentBranchId, basedOn, ownerId, organizationId, repositoryId, initialPermissions) ->
+                | Created (branchId,
+                           branchName,
+                           parentBranchId,
+                           basedOn,
+                           ownerId,
+                           organizationId,
+                           repositoryId,
+                           initialPermissions,
+                           visibility,
+                           ownership,
+                           creatorUserId) ->
                     let basedOnReferenceDto =
                         deserialize<ReferenceDto> (
                             branchEvent
@@ -319,6 +346,9 @@ module Branch =
                             OwnerId = ownerId
                             OrganizationId = organizationId
                             RepositoryId = repositoryId
+                            UserId = creatorUserId
+                            Visibility = visibility
+                            Ownership = ownership
                             CreatedAt = branchEvent.Metadata.Timestamp
                         }
 
