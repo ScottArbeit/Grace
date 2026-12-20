@@ -173,6 +173,50 @@ type StorageUsageReadTests() =
         node.Remove("EventTime") |> ignore
         node.ToJsonString()
 
+    /// True when a response body carries the byte count the test meter reports, as a JSON number or as a standalone number
+    /// in any property name or string value. A plain substring check also matches the count's digits inside
+    /// timestamps, correlation ids, and GUIDs, so each string is split into tokens and a token must equal the count.
+    let disclosesMeteredBytes (body: string) =
+        let meteredBytes = 2765m
+        let separators = " \t\r\n:;\"'()[]{}=/".ToCharArray()
+
+        let isMeteredBytes (text: string) =
+            text.Split(separators)
+            |> Array.exists (fun token ->
+                match
+                    Decimal.TryParse
+                        (
+                            token.TrimEnd([| '.'; ',' |]),
+                            Globalization.NumberStyles.AllowDecimalPoint
+                            ||| Globalization.NumberStyles.AllowThousands,
+                            Globalization.CultureInfo.InvariantCulture
+                        )
+                    with
+                | true, value -> value = meteredBytes
+                | _ -> false)
+
+        let rec carries (element: JsonElement) =
+            match element.ValueKind with
+            | JsonValueKind.Number ->
+                match element.TryGetDecimal() with
+                | true, value -> value = meteredBytes
+                | _ -> false
+            | JsonValueKind.String -> isMeteredBytes (element.GetString())
+            | JsonValueKind.Array -> element.EnumerateArray() |> Seq.exists carries
+            | JsonValueKind.Object ->
+                element.EnumerateObject()
+                |> Seq.exists (fun property ->
+                    isMeteredBytes property.Name
+                    || carries property.Value)
+            | _ -> false
+
+        // A plain-text body, such as the bare 403, is scanned as one string.
+        try
+            use document = JsonDocument.Parse body
+            carries document.RootElement
+        with
+        | :? JsonException -> isMeteredBytes body
+
     [<OneTimeSetUp>]
     member _.SetUp() =
         Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.DebugEnvironment, "Local")
@@ -199,7 +243,7 @@ type StorageUsageReadTests() =
             Assert.That(hiddenStatus, Is.EqualTo 403)
             Assert.That(missingStatus, Is.EqualTo hiddenStatus)
             Assert.That(missingBody, Is.EqualTo hiddenBody)
-            Assert.That(hiddenBody, Does.Not.Contain "2765")
+            Assert.That(disclosesMeteredBytes hiddenBody, Is.False, hiddenBody)
         }
 
     /// Direct and inherited administrators get the same partial reading, with two fresh decisions.
@@ -299,7 +343,7 @@ type StorageUsageReadTests() =
             Assert.That(reads, Is.EqualTo expectedReads)
             Assert.That(loads, Is.EqualTo expectedLoads)
             Assert.That(body, Does.Not.Contain "private")
-            Assert.That(body, Does.Not.Contain "2765")
+            Assert.That(disclosesMeteredBytes body, Is.False, body)
         }
 
     /// An OwnerAdmin sees the same 404 for a missing repository and one recorded under another owner or organization.
@@ -319,7 +363,7 @@ type StorageUsageReadTests() =
         task {
             let! status, body, _ = invoke true "OwnerAdmin" query "exists" "revoke-during-read"
             Assert.That(status, Is.EqualTo 403)
-            Assert.That(body, Does.Not.Contain "2765")
+            Assert.That(disclosesMeteredBytes body, Is.False, body)
         }
 
     /// A meter failure is a retryable 503 without private details.
@@ -468,6 +512,33 @@ type StorageUsageReadTests() =
             let! status, body, reads = invoke true "OwnerAdmin" query "exists" "loader-fails-second-check"
             Assert.That(status, Is.EqualTo 503, body)
             Assert.That(reads, Is.EqualTo 2, "The first check should have passed and both reads run.")
-            Assert.That(body, Does.Not.Contain "2765")
+            Assert.That(disclosesMeteredBytes body, Is.False, body)
             Assert.That(body, Does.Not.Contain "private")
         }
+
+    /// The byte-count check ignores the count's digits inside timestamps, GUIDs, and correlation ids, which a substring
+    /// check mistakes for the count, and still finds the count in numeric and string form anywhere in the body.
+    [<Test>]
+    member _.``the byte-count check ignores matching digits and finds the count``() =
+        let incidental =
+            """{"ReturnValue":null,"EventTime":"2026-12-19T10:00:41.2765037Z","CorrelationId":"Ab3-2765_x.2765.Qz9kLm0","Properties":{"Id":"0f8b8f7e-2765-4d0c-a1b4-0c5f1c4a9a01","Count":12765,"Ratio":41.2765,"Short":"41.2765Z","Plain":"27650 bytes"}}"""
+
+        Assert.That(incidental, Does.Contain "2765", "The fixture should hold the digits a substring check matches.")
+        Assert.That(disclosesMeteredBytes incidental, Is.False)
+        Assert.That(disclosesMeteredBytes "Forbidden at 2026-12-19T10:00:41.2765037Z", Is.False)
+
+        let disclosing =
+            [
+                """{"ReturnValue":{"RetainedLogicalBytes":2765}}"""
+                """{"ReturnValue":{"RetainedLogicalBytes":2765.0}}"""
+                """{"ReturnValue":[1,{"Nested":[2765]}]}"""
+                """{"ReturnValue":{"RetainedLogicalBytes":"2765"}}"""
+                """{"Error":"Repository uses 2765 bytes."}"""
+                """{"Error":"Repository uses 2,765 bytes (2765)."}"""
+                """{"Properties":{"2765":"name"}}"""
+                """{"EventTime":"2026-12-19T10:00:41.1234567Z","Properties":{"Bytes":"RetainedLogicalBytes=2765"}}"""
+                "Forbidden: 2765 bytes"
+            ]
+
+        for body in disclosing do
+            Assert.That(disclosesMeteredBytes body, Is.True, body)
