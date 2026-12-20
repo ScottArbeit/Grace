@@ -1982,7 +1982,8 @@ module Branch =
         }
 
     /// Checks that the parent Branch exists and that the caller can observe it. A parent outside the caller's audience
-    /// fails with the error a missing parent gets, so creating from it stores nothing and doesn't reveal it (Issue #1251).
+    /// fails with the error a missing parent gets, so creating from it, moving a Branch under it, or reassigning a deleted
+    /// Branch's children to it stores nothing and doesn't reveal it (Issue #1251).
     let private observableParentBranchExists (context: HttpContext) (graceIds: GraceIds) parentBranchId parentBranchName correlationId =
         task {
             match!
@@ -2788,7 +2789,8 @@ module Branch =
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: DeleteBranchParameters) =
                     // With no new parent named, reassigned children go to the deleted Branch's parent. A named new
-                    // parent must exist, so the children are never sent somewhere the caller did not ask for.
+                    // parent must exist, so the children are never sent somewhere the caller did not ask for, and the
+                    // caller must be able to observe it; a hidden one fails as missing (Issue #1251).
                     if
                         parameters.ReassignChildBranches
                         && not
@@ -2800,14 +2802,7 @@ module Branch =
                         [|
                             Guid.isValidAndNotEmptyGuid parameters.NewParentBranchId BranchError.InvalidBranchId
                             String.isValidGraceName parameters.NewParentBranchName BranchError.InvalidBranchName
-                            Branch.branchExists
-                                graceIds.OwnerId
-                                graceIds.OrganizationId
-                                graceIds.RepositoryId
-                                parameters.NewParentBranchId
-                                parameters.NewParentBranchName
-                                parameters.CorrelationId
-                                BranchError.ParentBranchDoesNotExist
+                            observableParentBranchExists context graceIds parameters.NewParentBranchId parameters.NewParentBranchName parameters.CorrelationId
                         |]
                     else
                         [||]
@@ -2867,14 +2862,7 @@ module Branch =
                             BranchError.EitherBranchIdOrBranchNameRequired
                         Guid.isValidAndNotEmptyGuid parameters.NewParentBranchId BranchError.InvalidBranchId
                         String.isValidGraceName parameters.NewParentBranchName BranchError.InvalidBranchName
-                        Branch.branchExists
-                            graceIds.OwnerId
-                            graceIds.OrganizationId
-                            graceIds.RepositoryId
-                            parameters.NewParentBranchId
-                            parameters.NewParentBranchName
-                            parameters.CorrelationId
-                            BranchError.ParentBranchDoesNotExist
+                        observableParentBranchExists context graceIds parameters.NewParentBranchId parameters.NewParentBranchName parameters.CorrelationId
                         Branch.parentBranchAllowsPromotions
                             graceIds.OwnerId
                             graceIds.OrganizationId
