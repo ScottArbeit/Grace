@@ -1865,10 +1865,10 @@ type WebhookDispatchUnitTests() =
                 Assert.That(transport.Requests, Has.Length.EqualTo(2)))
         }
 
-    /// Verifies that a scheduled retry whose source recheck cannot run keeps its schedule and is delivered on a later pass
-    /// once the source reads as visible again.
+    /// Verifies that a scheduled retry whose source recheck cannot run stays scheduled, moves past the pass's due time
+    /// without consuming an attempt, and is delivered on a later pass once the source reads as visible again.
     [<Test>]
-    member _.ScheduledRetryKeepsScheduleWhenSourceRecheckCannotRun() =
+    member _.ScheduledRetryDefersWhenSourceRecheckCannotRun() =
         task {
             let ownerId = Guid.NewGuid()
             let organizationId = Guid.NewGuid()
@@ -1907,7 +1907,7 @@ type WebhookDispatchUnitTests() =
 
             let stillScheduled = (WebhookStore.listDeliveries rule.Scope rule.WebhookRuleId true)[0]
 
-            let! delivered =
+            let! notYetDue =
                 WebhookDispatch.processScheduledRetriesAsync
                     WebhookDispatchTestHelpers.logger
                     WebhookDispatchTestHelpers.configuration
@@ -1918,12 +1918,198 @@ type WebhookDispatchUnitTests() =
                     10
                     CancellationToken.None
 
+            let! delivered =
+                WebhookDispatch.processScheduledRetriesAsync
+                    WebhookDispatchTestHelpers.logger
+                    WebhookDispatchTestHelpers.configuration
+                    WebhookDispatchTestHelpers.hostEnvironment
+                    transport
+                    WebhookDispatchTestHelpers.sourceVisible
+                    stillScheduled.NextAttemptAt.Value
+                    10
+                    CancellationToken.None
+
             Assert.Multiple (fun () ->
                 Assert.That(skipped.SkippedCount, Is.EqualTo(1))
                 Assert.That(stillScheduled.Status, Is.EqualTo(WebhookDeliveryStatus.RetryScheduled))
                 Assert.That(stillScheduled.AttemptCount, Is.EqualTo(1))
+                Assert.That(stillScheduled.LastAttemptAt, Is.EqualTo(delivery.LastAttemptAt))
+                Assert.That(stillScheduled.NextAttemptAt.Value, Is.GreaterThan(dueAt))
+                Assert.That(notYetDue.ProcessedCount + notYetDue.SkippedCount, Is.EqualTo(0), "The deferred retry is not due again at the same instant.")
                 Assert.That(delivered.DeliveredCount, Is.EqualTo(1))
                 Assert.That(transport.Requests, Has.Length.EqualTo(2)))
+        }
+
+    /// Verifies that a full default batch of overdue retries whose source checks are unavailable cannot hold back a later
+    /// eligible retry. Each unavailable retry moves past the pass's due time by the existing retry delay, even when that
+    /// delay is zero, without an attempt, an outbound request or a dead letter, and each pass checks at most the default
+    /// batch of sources.
+    [<Test>]
+    member _.UnavailableSourceChecksDeferWithoutBlockingLaterEligibleRetry() =
+        task {
+            let ownerId = Guid.NewGuid()
+            let organizationId = Guid.NewGuid()
+            let repositoryId = Guid.NewGuid()
+            let targetBranchId = Guid.NewGuid()
+            let batchSize = WebhookDispatch.DefaultMaxRetryDeliveriesPerTick
+
+            // Zero delay is the hardest case: a deferral that only adds the policy delay would not move the row at all.
+            let unavailableRule =
+                { WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId) with
+                    RetryPolicy = { MaxAttempts = 3; InitialDelaySeconds = 0; MaxDelaySeconds = 0 }
+                }
+
+            let eligibleRule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
+            WebhookStore.upsertRule unavailableRule |> ignore
+            WebhookStore.upsertRule eligibleRule |> ignore
+
+            let start = getCurrentInstant ()
+            let previousAttemptAt = start.Minus(Duration.FromMinutes(10.0))
+
+            /// Stores one overdue scheduled retry with its own payload and rule snapshot, after one earlier attempt.
+            let addScheduledRetry (rule: WebhookRule) (payloadJson: string) (nextAttemptAt: Instant) =
+                let delivery =
+                    { WebhookDelivery.Default with
+                        WebhookDeliveryId = Guid.NewGuid()
+                        WebhookRuleId = rule.WebhookRuleId
+                        EventName = rule.EventName
+                        EventVersion = rule.EventVersion
+                        DedupeKey = $"dedupe-{Guid.NewGuid()}"
+                        Status = WebhookDeliveryStatus.RetryScheduled
+                        AttemptCount = 1
+                        LastAttemptAt = Option.Some previousAttemptAt
+                        NextAttemptAt = Option.Some nextAttemptAt
+                        CreatedAt = previousAttemptAt
+                    }
+
+                WebhookStore.addDelivery delivery |> ignore
+
+                WebhookStore.addDeliveryPayload delivery.WebhookDeliveryId payloadJson
+                |> ignore
+
+                WebhookStore.addDeliveryRuleSnapshot delivery.WebhookDeliveryId rule
+                |> ignore
+
+                delivery
+
+            // The unavailable retries are all older than the eligible one, so oldest-first selection fills the batch with them.
+            let unavailable =
+                [ 0 .. batchSize - 1 ]
+                |> List.map (fun index ->
+                    addScheduledRetry
+                        unavailableRule
+                        $"{{\"unavailable\":{index}}}"
+                        (start
+                            .Minus(Duration.FromMinutes(5.0))
+                            .Plus(Duration.FromMilliseconds(float index))))
+
+            let eligible = addScheduledRetry eligibleRule "{\"eligible\":true}" (start.Minus(Duration.FromMinutes(1.0)))
+
+            let sourceChecks = ResizeArray<string>()
+
+            let unavailableUntilRecovered (recovered: bool) : DeliverySourceRecheck =
+                fun _ payloadJson ->
+                    sourceChecks.Add payloadJson
+
+                    if
+                        payloadJson.Contains("unavailable")
+                        && not recovered
+                    then
+                        Task.FromException<bool>(InvalidOperationException("source read unavailable"))
+                    else
+                        Task.FromResult true
+
+            let transport = WebhookDispatchTestHelpers.RecordingTransport([])
+
+            let drainOnce recheck =
+                WebhookDispatch.drainScheduledRetriesOnceAsync
+                    WebhookDispatchTestHelpers.logger
+                    WebhookDispatchTestHelpers.configuration
+                    WebhookDispatchTestHelpers.hostEnvironment
+                    transport
+                    recheck
+                    batchSize
+                    CancellationToken.None
+
+            let current (delivery: WebhookDelivery) =
+                WebhookStore.tryGetDelivery delivery.WebhookDeliveryId
+                |> Option.get
+
+            /// Checks that every unavailable retry is still waiting with its earlier attempt untouched.
+            let assertUnavailableStillAwaitRetry (afterPass: string) =
+                for delivery in unavailable do
+                    let stored = current delivery
+                    Assert.That(stored.Status, Is.EqualTo(WebhookDeliveryStatus.RetryScheduled), $"{afterPass}: status")
+                    Assert.That(stored.AttemptCount, Is.EqualTo(1), $"{afterPass}: a deferral must not consume an attempt")
+                    Assert.That(stored.LastAttemptAt, Is.EqualTo(Option.Some previousAttemptAt), $"{afterPass}: no attempt time")
+
+            // Pass 1: the batch holds only unavailable retries. Each one is checked once and deferred past this pass.
+            let! first = drainOnce (unavailableUntilRecovered false)
+            let afterFirst = getCurrentInstant ()
+
+            Assert.Multiple (fun () ->
+                Assert.That(sourceChecks, Has.Count.EqualTo(batchSize), "Pass 1 checks exactly one default batch of sources.")
+
+                Assert.That(
+                    sourceChecks
+                    |> Seq.exists (fun payloadJson -> payloadJson.Contains("eligible")),
+                    Is.False,
+                    "Pass 1 is filled by the older unavailable retries."
+                )
+
+                Assert.That(transport.Requests, Is.Empty, "An unavailable source check makes no outbound request.")
+                Assert.That(first.ProcessedCount, Is.EqualTo(0))
+                Assert.That(first.SkippedCount, Is.EqualTo(batchSize))
+                assertUnavailableStillAwaitRetry "after pass 1"
+
+                for delivery in unavailable do
+                    let stored = current delivery
+                    Assert.That(stored.NextAttemptAt.Value, Is.GreaterThan(start), "The deferred due time moves past the pass's due time.")
+                    Assert.That(stored.NextAttemptAt.Value, Is.GreaterThan(eligible.NextAttemptAt.Value))
+
+                Assert.That((current eligible).AttemptCount, Is.EqualTo(1), "The eligible retry was outside pass 1's batch."))
+
+            // Pass 2: the eligible retry is now the oldest due row and is delivered while the unavailable ones keep waiting.
+            sourceChecks.Clear()
+            let! second = drainOnce (unavailableUntilRecovered false)
+
+            Assert.Multiple (fun () ->
+                Assert.That(sourceChecks, Has.Count.LessThanOrEqualTo(batchSize), "Pass 2 checks at most one default batch of sources.")
+                Assert.That(sourceChecks[0], Is.EqualTo("{\"eligible\":true}"), "The eligible retry is selected first.")
+                Assert.That(second.DeliveredCount, Is.EqualTo(1))
+                Assert.That(transport.Requests, Has.Length.EqualTo(1))
+                Assert.That(transport.Requests[0].DeliveryId, Is.EqualTo(eligible.WebhookDeliveryId))
+                Assert.That((current eligible).Status, Is.EqualTo(WebhookDeliveryStatus.Succeeded))
+                Assert.That((current eligible).AttemptCount, Is.EqualTo(2))
+                assertUnavailableStillAwaitRetry "after pass 2")
+
+            // Once sources can be checked again, every deferred retry is delivered with its own next attempt.
+            let mutable recoveredDelivered = 0
+            let mutable passes = 0
+
+            while recoveredDelivered < batchSize && passes < 3 do
+                let! recovered =
+                    WebhookDispatch.processScheduledRetriesAsync
+                        WebhookDispatchTestHelpers.logger
+                        WebhookDispatchTestHelpers.configuration
+                        WebhookDispatchTestHelpers.hostEnvironment
+                        transport
+                        (unavailableUntilRecovered true)
+                        (afterFirst.Plus(Duration.FromMinutes(1.0)))
+                        batchSize
+                        CancellationToken.None
+
+                recoveredDelivered <- recoveredDelivered + recovered.DeliveredCount
+                passes <- passes + 1
+
+            Assert.Multiple (fun () ->
+                Assert.That(recoveredDelivered, Is.EqualTo(batchSize))
+                Assert.That(transport.Requests, Has.Length.EqualTo(batchSize + 1))
+
+                for delivery in unavailable do
+                    let stored = current delivery
+                    Assert.That(stored.Status, Is.EqualTo(WebhookDeliveryStatus.Succeeded))
+                    Assert.That(stored.AttemptCount, Is.EqualTo(2)))
         }
 
     /// Verifies the current-source rule for promotion-set.applied: a live PromotionSet and a live, visible terminal

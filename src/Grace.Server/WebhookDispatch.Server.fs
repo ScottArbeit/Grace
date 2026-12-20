@@ -647,6 +647,11 @@ module WebhookDispatch =
                             return AttemptFailed
         }
 
+    /// The number of due scheduled retries one retry pass selects, and so the most delivery source checks it makes, when
+    /// `grace:webhooks:retryProcessor:maxDeliveriesPerTick` is not configured.
+    [<Literal>]
+    let DefaultMaxRetryDeliveriesPerTick = 25
+
     /// Represents scheduled retry result used by Grace Server APIs and background services.
     type ScheduledRetryResult =
         {
@@ -659,9 +664,10 @@ module WebhookDispatch =
 
         static member Empty = { ProcessedCount = 0; DeliveredCount = 0; FailedCount = 0; RescheduledCount = 0; SkippedCount = 0 }
 
-    /// Attempts due scheduled retries. Each retry rechecks its source first: a hidden, deleted or unestablished source
-    /// dead-letters the delivery without an outbound attempt, and a recheck that cannot run leaves the retry scheduled
-    /// for the next pass.
+    /// Attempts up to `maxDeliveries` due scheduled retries, oldest first. Each retry rechecks its source first: a
+    /// hidden, deleted or unestablished source dead-letters the delivery without an outbound attempt. A recheck that
+    /// cannot run defers the retry past `dueAt` by its existing retry delay, without consuming an attempt or sending,
+    /// so unavailable sources cannot hold every pass's batch and later due retries still proceed.
     let processScheduledRetriesAsync
         (logger: ILogger)
         (configuration: IConfiguration)
@@ -702,11 +708,28 @@ module WebhookDispatch =
 
                             match sourceDecision with
                             | Error ex ->
+                                // Unavailable is not missing, and it is not an attempt. Move the retry behind this pass by
+                                // the delay its attempts so far already earned, so oldest-first selection reaches later due
+                                // retries instead of choosing the same unavailable rows on every pass.
+                                let delayedAt =
+                                    getCurrentInstant()
+                                        .Plus(Duration.FromSeconds(float (retryDelaySeconds (max 1 delivery.AttemptCount) rule.RetryPolicy)))
+
+                                let deferredUntil = if delayedAt > dueAt then delayedAt else dueAt.Plus(Duration.Epsilon)
+
                                 logger.LogWarning(
                                     ex,
-                                    "Could not recheck the source of webhook delivery {WebhookDeliveryId}; the retry stays scheduled.",
-                                    delivery.WebhookDeliveryId
+                                    "Could not recheck the source of webhook delivery {WebhookDeliveryId}; the retry is deferred to {NextAttemptAt}.",
+                                    delivery.WebhookDeliveryId,
+                                    deferredUntil
                                 )
+
+                                WebhookStore.upsertDelivery
+                                    { delivery with
+                                        NextAttemptAt = Option.Some deferredUntil
+                                        LastError = Option.Some(trimError "The delivery source could not be checked; the delivery is scheduled for retry.")
+                                    }
+                                |> ignore
 
                                 result <- { result with SkippedCount = result.SkippedCount + 1 }
                             | Ok false ->
@@ -842,7 +865,10 @@ type WebhookRetryHostedService
 
     let pollIntervalSeconds = max 1 (configuration.GetValue<int>("grace:webhooks:retryProcessor:pollIntervalSeconds", 30))
     let initialDelaySeconds = max 0 (configuration.GetValue<int>("grace:webhooks:retryProcessor:initialDelaySeconds", 5))
-    let maxDeliveriesPerTick = max 1 (configuration.GetValue<int>("grace:webhooks:retryProcessor:maxDeliveriesPerTick", 25))
+
+    let maxDeliveriesPerTick =
+        max 1 (configuration.GetValue<int>("grace:webhooks:retryProcessor:maxDeliveriesPerTick", WebhookDispatch.DefaultMaxRetryDeliveriesPerTick))
+
     let pollInterval = TimeSpan.FromSeconds(float pollIntervalSeconds)
     let initialDelay = TimeSpan.FromSeconds(float initialDelaySeconds)
 
