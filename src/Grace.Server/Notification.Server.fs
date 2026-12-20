@@ -157,6 +157,19 @@ module Notification =
                 return subscriptionPermission evaluation
         }
 
+    /// Checks whether the caller can observe the stored Branch under the Branch audience rule the Branch read routes apply.
+    /// `BranchAudience` keeps its reads for the life of the context it is given, and a SignalR connection's context lives as
+    /// long as the connection, so each registration decides with a context of its own and never reuses an earlier answer.
+    let internal canObserveCurrentBranchSubscription (services: IServiceProvider) principal (branchDto: Branch.BranchDto) =
+        task {
+            try
+                let registrationContext = Microsoft.AspNetCore.Http.DefaultHttpContext(RequestServices = services, User = principal)
+                let! isObservable = BranchAudience.canObserveBranch registrationContext branchDto
+                return if isObservable then Permitted else Refused
+            with
+            | ex -> return PermissionUnavailable ex
+        }
+
     /// Checks whether the caller can subscribe to library wakes for the stored repository identity.
     let internal canRegisterLibraryContentSubscription
         (evaluator: IGracePermissionEvaluator)
@@ -544,15 +557,22 @@ module Notification =
 
                 let correlationId = generateCorrelationId ()
                 let branchActorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
-                let! branchDto = branchActorProxy.Get correlationId
+                let services = this.Context.GetHttpContext().RequestServices
+                let evaluator = services.GetRequiredService<IGracePermissionEvaluator>()
 
-                let evaluator =
-                    this
-                        .Context
-                        .GetHttpContext()
-                        .RequestServices.GetRequiredService<IGracePermissionEvaluator>()
+                // A Branch with no history is refused like a hidden one before its projection is read, since reading
+                // a missing Branch's projection fails with an error a hidden Branch never gives.
+                let! permission =
+                    task {
+                        match! branchActorProxy.Exists correlationId with
+                        | false -> return Refused
+                        | true ->
+                            let! branchDto = branchActorProxy.Get correlationId
 
-                let! permission = canRegisterCurrentBranchSubscription evaluator this.Context.User repositoryId branchId branchDto
+                            match! canRegisterCurrentBranchSubscription evaluator this.Context.User repositoryId branchId branchDto with
+                            | Permitted -> return! canObserveCurrentBranchSubscription services this.Context.User branchDto
+                            | answer -> return answer
+                    }
 
                 match permission with
                 | Permitted -> ()

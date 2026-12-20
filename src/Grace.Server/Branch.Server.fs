@@ -3156,7 +3156,8 @@ module Branch =
             | ex -> return! AuthorizationMiddleware.permissionUnavailable context Operation.BranchRead branch ex earlyReturn context
         }
 
-    /// Both reads use the same Reference ordering and stored-root checks.
+    /// Both reads use the same Reference ordering and stored-root checks. For the default selector, the caller must observe
+    /// the Branch, and its latest Promotion and newest Rebase are used only if the caller can observe them.
     let private readBoundary forConnect : HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
@@ -3170,7 +3171,6 @@ module Branch =
 
                     let repositoryId = graceIds.RepositoryId
                     let branchId = graceIds.BranchId
-                    let! selected = readMaterializableSelection repositoryId branchId parameters correlationId
 
                     let usesDefault =
                         parameters.DirectoryVersionId = DirectoryVersionId.Empty
@@ -3187,72 +3187,100 @@ module Branch =
 
                         context |> result400BadRequest error
 
-                    // The default needs the Branch's latest Promotion and its newest Rebase, and takes the later; a cross-branch ID
-                    // needs the newest Rebase too. The Branch's fields can't prove no Rebase is newer than its Promotion: a Rebase onto
-                    // the Branch's own latest Promotion leaves BasedOn naming that Promotion. A Branch whose projection can't be
-                    // returned has no default root to offer.
-                    let! latestPromotion =
+                    // Only the default selector reads the Branch, and only it is gated here: whether an explicit selector reads
+                    // the Branch to decide the caller's audience is still an open decision, so explicit selectors behave as before.
+                    // For the default, a Branch whose projection can't be returned has no default root to offer, as before.
+                    let! defaultBranch =
                         if usesDefault then
                             task {
                                 try
                                     let actorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
                                     let! branchDto = actorProxy.Get correlationId
-                                    return Some branchDto.LatestPromotion
+                                    return Some branchDto
                                 with
                                 | :? InvalidOperationException -> return None
                             }
                         else
-                            Task.FromResult(Some Reference.ReferenceDto.Default)
-
-                    let projectionUnavailable = latestPromotion.IsNone
-
-                    let latestPromotion =
-                        latestPromotion
-                        |> Option.defaultValue Reference.ReferenceDto.Default
-
-                    let needsRebase =
-                        (usesDefault && not projectionUnavailable)
-                        || (selected
-                            |> Array.exists (fun referenceDto ->
-                                referenceDto.ReferenceId <> ReferenceId.Empty
-                                && referenceDto.BranchId <> branchId)
-                            && not (String.IsNullOrWhiteSpace parameters.ReferenceId))
-
-                    let! newestRebase =
-                        if needsRebase then
-                            getLatestRebase repositoryId branchId
-                        else
                             Task.FromResult None
 
-                    match selectMaterialization repositoryId branchId parameters selected latestPromotion newestRebase with
-                    | _ when projectionUnavailable -> return! noOrderedBoundary ()
-                    | Some (referenceId, selectedBoundary) ->
-                        let directoryVersionActor = DirectoryVersion.CreateActorProxy selectedBoundary.DirectoryId repositoryId correlationId
+                    if usesDefault && defaultBranch.IsNone then
+                        return! noOrderedBoundary ()
+                    else
+                        let! isHidden =
+                            match defaultBranch with
+                            | Some branchDto ->
+                                task {
+                                    let! isObservable = BranchAudience.canObserveBranch context branchDto
+                                    return not isObservable
+                                }
+                            | None -> Task.FromResult false
 
-                        let! directoryVersionDto = directoryVersionActor.Get correlationId
+                        // A Branch the caller can't observe gets the answer ValidateIds gives a Branch that doesn't exist.
+                        if isHidden then
+                            return! EntityNotFound.respond context
+                        else
+                            let! selected = readMaterializableSelection repositoryId branchId parameters correlationId
 
-                        match tryCreateCanonicalReferenceMaterializationBoundary selectedBoundary directoryVersionDto.DirectoryVersion with
-                        | Some boundary when forConnect -> return! connectRead context referenceId boundary directoryVersionDto.DirectoryVersion
-                        | Some boundary ->
-                            let returnValue =
-                                (GraceReturnValue.Create boundary correlationId)
-                                    .enhance(getParametersAsDictionary parameters)
-                                    .enhance(nameof RepositoryId, repositoryId)
-                                    .enhance(nameof BranchId, branchId)
-                                    .enhance ("Path", context.Request.Path.Value)
+                            // The default needs the Branch's latest Promotion and its newest Rebase, and takes the later; a cross-branch ID
+                            // needs the newest Rebase too. The Branch's fields can't prove no Rebase is newer than its Promotion: a Rebase onto
+                            // the Branch's own latest Promotion leaves BasedOn naming that Promotion. A Promotion takes its PromotionSet's
+                            // audience rather than the Branch's, so for the default, a Promotion or Rebase the caller can't observe is
+                            // treated as absent.
+                            let! latestPromotion =
+                                match defaultBranch with
+                                | Some branchDto -> getObservableReferenceInBranchOrDefault context branchDto branchDto.LatestPromotion
+                                | None -> Task.FromResult Reference.ReferenceDto.Default
 
-                            return! context |> result200Ok returnValue
-                        | None ->
-                            let error =
-                                (GraceError.Create "The selected Reference does not resolve to a complete durable root DirectoryVersion." correlationId)
-                                    .enhance(getParametersAsDictionary parameters)
-                                    .enhance(nameof RepositoryId, repositoryId)
-                                    .enhance(nameof BranchId, branchId)
-                                    .enhance(nameof DirectoryVersionId, selectedBoundary.DirectoryId)
-                                    .enhance ("Path", context.Request.Path.Value)
+                            let needsRebase =
+                                usesDefault
+                                || (selected
+                                    |> Array.exists (fun referenceDto ->
+                                        referenceDto.ReferenceId <> ReferenceId.Empty
+                                        && referenceDto.BranchId <> branchId)
+                                    && not (String.IsNullOrWhiteSpace parameters.ReferenceId))
 
-                            return! context |> result400BadRequest error
-                    | None -> return! noOrderedBoundary ()
+                            let! newestRebase =
+                                if needsRebase then
+                                    task {
+                                        let! newestRebase = getLatestRebase repositoryId branchId
+
+                                        match newestRebase, defaultBranch with
+                                        | Some rebaseReference, Some branchDto ->
+                                            let! observable = getObservableReferenceInBranchOrDefault context branchDto rebaseReference
+                                            return if observable.ReferenceId = ReferenceId.Empty then None else Some observable
+                                        | _ -> return newestRebase
+                                    }
+                                else
+                                    Task.FromResult None
+
+                            match selectMaterialization repositoryId branchId parameters selected latestPromotion newestRebase with
+                            | Some (referenceId, selectedBoundary) ->
+                                let directoryVersionActor = DirectoryVersion.CreateActorProxy selectedBoundary.DirectoryId repositoryId correlationId
+
+                                let! directoryVersionDto = directoryVersionActor.Get correlationId
+
+                                match tryCreateCanonicalReferenceMaterializationBoundary selectedBoundary directoryVersionDto.DirectoryVersion with
+                                | Some boundary when forConnect -> return! connectRead context referenceId boundary directoryVersionDto.DirectoryVersion
+                                | Some boundary ->
+                                    let returnValue =
+                                        (GraceReturnValue.Create boundary correlationId)
+                                            .enhance(getParametersAsDictionary parameters)
+                                            .enhance(nameof RepositoryId, repositoryId)
+                                            .enhance(nameof BranchId, branchId)
+                                            .enhance ("Path", context.Request.Path.Value)
+
+                                    return! context |> result200Ok returnValue
+                                | None ->
+                                    let error =
+                                        (GraceError.Create "The selected Reference does not resolve to a complete durable root DirectoryVersion." correlationId)
+                                            .enhance(getParametersAsDictionary parameters)
+                                            .enhance(nameof RepositoryId, repositoryId)
+                                            .enhance(nameof BranchId, branchId)
+                                            .enhance(nameof DirectoryVersionId, selectedBoundary.DirectoryId)
+                                            .enhance ("Path", context.Request.Path.Value)
+
+                                    return! context |> result400BadRequest error
+                            | None -> return! noOrderedBoundary ()
                 with
                 | ex ->
                     return!
@@ -3289,39 +3317,61 @@ module Branch =
                     let actorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId correlationId
                     let! branchDto = actorProxy.Get correlationId
 
-                    let! rootMatches =
-                        if parameters.DirectoryVersionId = DirectoryVersionId.Empty then
-                            Task.FromResult Array.empty
-                        else
-                            getReferencesByDirectoryVersionId graceIds.RepositoryId graceIds.BranchId parameters.DirectoryVersionId correlationId
+                    match! BranchAudience.canObserveBranch context branchDto with
+                    // A Branch the caller can't observe gets the answer ValidateIds gives a Branch that doesn't exist.
+                    | false -> return! EntityNotFound.respond context
+                    | true ->
+                        let! rootMatches =
+                            if parameters.DirectoryVersionId = DirectoryVersionId.Empty then
+                                Task.FromResult Array.empty
+                            else
+                                getReferencesByDirectoryVersionId graceIds.RepositoryId graceIds.BranchId parameters.DirectoryVersionId correlationId
 
-                    match
-                        tryResolveReferenceEventBoundary
-                            graceIds.RepositoryId
-                            graceIds.BranchId
-                            parameters
-                            rootMatches
-                            (latestEligibleSlots branchDto)
-                            branchDto.LatestReference
-                        with
-                    | Some boundary ->
-                        let returnValue =
-                            (GraceReturnValue.Create boundary correlationId)
-                                .enhance(getParametersAsDictionary parameters)
-                                .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                                .enhance(nameof BranchId, graceIds.BranchId)
-                                .enhance ("Path", context.Request.Path.Value)
+                        // Save, Commit and Checkpoint take the Branch's audience, but the latest Reference can be a Promotion,
+                        // which takes its PromotionSet's. When the caller can't observe it, the fallback is the latest
+                        // Reference the caller can observe; that query runs only in that case.
+                        let! latestReference =
+                            task {
+                                let! observable = getObservableReferenceInBranchOrDefault context branchDto branchDto.LatestReference
 
-                        return! context |> result200Ok returnValue
-                    | None ->
-                        let error =
-                            (GraceError.Create "The supplied local root cannot establish a Watch event boundary for this branch." correlationId)
-                                .enhance(getParametersAsDictionary parameters)
-                                .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                                .enhance(nameof BranchId, graceIds.BranchId)
-                                .enhance ("Path", context.Request.Path.Value)
+                                if observable.ReferenceId <> ReferenceId.Empty
+                                   || branchDto.LatestReference.ReferenceId = ReferenceId.Empty then
+                                    return observable
+                                else
+                                    let! latestVisible = getLatestVisibleReference context branchDto
 
-                        return! context |> result400BadRequest error
+                                    return
+                                        latestVisible
+                                        |> Option.defaultValue Reference.ReferenceDto.Default
+                            }
+
+                        match
+                            tryResolveReferenceEventBoundary
+                                graceIds.RepositoryId
+                                graceIds.BranchId
+                                parameters
+                                rootMatches
+                                (latestEligibleSlots branchDto)
+                                latestReference
+                            with
+                        | Some boundary ->
+                            let returnValue =
+                                (GraceReturnValue.Create boundary correlationId)
+                                    .enhance(getParametersAsDictionary parameters)
+                                    .enhance(nameof RepositoryId, graceIds.RepositoryId)
+                                    .enhance(nameof BranchId, graceIds.BranchId)
+                                    .enhance ("Path", context.Request.Path.Value)
+
+                            return! context |> result200Ok returnValue
+                        | None ->
+                            let error =
+                                (GraceError.Create "The supplied local root cannot establish a Watch event boundary for this branch." correlationId)
+                                    .enhance(getParametersAsDictionary parameters)
+                                    .enhance(nameof RepositoryId, graceIds.RepositoryId)
+                                    .enhance(nameof BranchId, graceIds.BranchId)
+                                    .enhance ("Path", context.Request.Path.Value)
+
+                            return! context |> result400BadRequest error
                 with
                 | ex ->
                     return!
@@ -3360,44 +3410,50 @@ module Branch =
 
                         context |> result400BadRequest error
 
-                    match tryParseReplayCursor graceIds.RepositoryId graceIds.BranchId cursorRepositoryId cursorBranchId parameters.EventCursor with
-                    | Error _ -> return! invalidCursor ()
-                    | Ok cursor ->
-                        let actorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId correlationId
-                        let! branchDto = actorProxy.Get correlationId
+                    let actorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId correlationId
+                    let! branchDto = actorProxy.Get correlationId
 
-                        let! queried =
-                            getReferencesCreatedAtOrAfter
-                                [|
-                                    ReferenceType.Save
-                                    ReferenceType.Commit
-                                    ReferenceType.Checkpoint
-                                |]
-                                graceIds.RepositoryId
-                                graceIds.BranchId
-                                (referenceReplayQueryLowerBound cursor)
-                                correlationId
-
-                        match
-                            replayReferenceEventsAfterCursor
-                                graceIds.RepositoryId
-                                graceIds.BranchId
-                                cursorRepositoryId
-                                cursorBranchId
-                                parameters.EventCursor
-                                queried
-                                (latestEligibleSlots branchDto)
-                            with
-                        | Ok replay ->
-                            let returnValue =
-                                (GraceReturnValue.Create replay correlationId)
-                                    .enhance(getParametersAsDictionary parameters)
-                                    .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                                    .enhance(nameof BranchId, graceIds.BranchId)
-                                    .enhance ("Path", context.Request.Path.Value)
-
-                            return! context |> result200Ok returnValue
+                    // The visibility check runs before the cursor is read, so a hidden Branch answers as a missing one whatever
+                    // the cursor. Save, Commit and Checkpoint take the Branch's audience, so an observable Branch's replay
+                    // needs no per-Reference check.
+                    match! BranchAudience.canObserveBranch context branchDto with
+                    | false -> return! EntityNotFound.respond context
+                    | true ->
+                        match tryParseReplayCursor graceIds.RepositoryId graceIds.BranchId cursorRepositoryId cursorBranchId parameters.EventCursor with
                         | Error _ -> return! invalidCursor ()
+                        | Ok cursor ->
+                            let! queried =
+                                getReferencesCreatedAtOrAfter
+                                    [|
+                                        ReferenceType.Save
+                                        ReferenceType.Commit
+                                        ReferenceType.Checkpoint
+                                    |]
+                                    graceIds.RepositoryId
+                                    graceIds.BranchId
+                                    (referenceReplayQueryLowerBound cursor)
+                                    correlationId
+
+                            match
+                                replayReferenceEventsAfterCursor
+                                    graceIds.RepositoryId
+                                    graceIds.BranchId
+                                    cursorRepositoryId
+                                    cursorBranchId
+                                    parameters.EventCursor
+                                    queried
+                                    (latestEligibleSlots branchDto)
+                                with
+                            | Ok replay ->
+                                let returnValue =
+                                    (GraceReturnValue.Create replay correlationId)
+                                        .enhance(getParametersAsDictionary parameters)
+                                        .enhance(nameof RepositoryId, graceIds.RepositoryId)
+                                        .enhance(nameof BranchId, graceIds.BranchId)
+                                        .enhance ("Path", context.Request.Path.Value)
+
+                                return! context |> result200Ok returnValue
+                            | Error _ -> return! invalidCursor ()
                 with
                 | ex ->
                     return!
