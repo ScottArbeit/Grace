@@ -9,7 +9,6 @@ open Grace.Actors
 open Grace.Actors.Constants
 open Grace.Actors.Context
 open Grace.Actors.Extensions.ActorProxy
-open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Actors.Types
@@ -113,7 +112,10 @@ module Diff =
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
 
-        /// Builds a ServerGraceIndex from a root DirectoryId.
+        /// Requests deactivation without exposing the inherited protected call to a task state machine.
+        member private this.DeactivateActorOnIdle() = this.DeactivateOnIdle()
+
+        /// Reuse the recursive read to check the root and every directory before comparing files.
         member private this.buildGraceIndex (directoryId: DirectoryVersionId) repositoryId correlationId =
             task {
                 this.correlationId <- correlationId
@@ -121,16 +123,27 @@ module Diff =
 
                 let directoryVersionActorProxy = ActorProxy.DirectoryVersion.CreateActorProxy directoryId repositoryId correlationId
 
-                let! directoryCreatedAt = directoryVersionActorProxy.GetCreatedAt correlationId
-                let! directoryVersionDtos = directoryVersionActorProxy.GetRecursiveDirectoryVersions false correlationId
+                let! directories = directoryVersionActorProxy.GetRecursiveDirectoryVersions false correlationId
+                let mutable createdAt = None
+                let mutable belongsToRepository = true
 
-                for directoryVersionDto in directoryVersionDtos do
-                    let directoryVersion = directoryVersionDto.DirectoryVersion
+                for dto in directories do
+                    let directory = dto.DirectoryVersion
+                    if directory.RepositoryId <> repositoryId then belongsToRepository <- false
 
-                    graceIndex.TryAdd(directoryVersion.RelativePath, directoryVersion)
+                    if directory.DirectoryVersionId = directoryId then
+                        createdAt <- Some directory.CreatedAt
+
+                    graceIndex.TryAdd(directory.RelativePath, directory)
                     |> ignore
 
-                return (graceIndex, directoryCreatedAt)
+                match belongsToRepository, createdAt with
+                | true, Some timestamp ->
+                    // Traversal can return a partial tree after a child read fails.
+                    match Grace.Actors.DirectoryVersion.validateRecursiveDirectoryVersionsComplete directoryId directories correlationId with
+                    | Error error -> return invalidOp error.Error
+                    | Ok _ -> return Some(graceIndex, timestamp)
+                | _ -> return None
             }
 
         /// Gets a Stream from object storage for a specific FileVersion, using a generated Uri.
@@ -206,7 +219,7 @@ module Diff =
                             deleteCachedStateReminderState.DeleteReason
                         )
 
-                        this.DeactivateOnIdle()
+                        this.DeactivateActorOnIdle()
                         return Ok()
                     | reminderType, state ->
                         return
@@ -219,176 +232,155 @@ module Diff =
                 }
 
             /// Computes a diff artifact and stores the resulting diff text for later retrieval.
-            member this.Compute correlationId : Task<GraceResult<string>> =
+            member this.Compute repositoryId correlationId =
                 this.correlationId <- correlationId
 
                 task {
                     try
-
-                        // If it's already populated, skip this.
-                        if diffDto.DirectoryVersionId1
-                           <> DiffDto.Default.DirectoryVersionId1 then
-                            return
-                                Ok(
-                                    (GraceReturnValue.Create<string> "DiffActor.Compute: already populated." correlationId)
-                                        .enhance("DirectoryVersionId1", $"{diffDto.DirectoryVersionId1}")
-                                        .enhance("DirectoryVersionId2", $"{diffDto.DirectoryVersionId2}")
-                                        .enhance("OwnerId", $"{diffDto.OwnerId}")
-                                        .enhance("OrganizationId", $"{diffDto.OrganizationId}")
-                                        .enhance("RepositoryId", $"{diffDto.RepositoryId}")
-                                        .enhance ("HasDifferences", $"{diffDto.HasDifferences}")
-                                )
+                        if repositoryId = RepositoryId.Empty then
+                            return None
+                        elif diffDto.DirectoryVersionId1
+                             <> DiffDto.Default.DirectoryVersionId1 then
+                            if diffDto.RepositoryId = repositoryId then
+                                return Some(Ok "DiffActor.Compute: already populated.")
+                            else
+                                return None
                         else
-                            let (directoryVersionId1, directoryVersionId2) = deconstructActorId ($"{this.GetGrainId().Key}")
+                            let directoryVersionId1, directoryVersionId2 = deconstructActorId (string (this.GetGrainId().Key))
+                            let! first = this.buildGraceIndex directoryVersionId1 repositoryId correlationId
+                            let! second = this.buildGraceIndex directoryVersionId2 repositoryId correlationId
 
-                            //logToConsole $"In DiffActor.Populate(); DirectoryVersionId1: {directoryVersionId1}; DirectoryVersionId2: {directoryVersionId2}"
+                            match first, second with
+                            | Some (graceIndex1, createdAt1), Some (graceIndex2, createdAt2) ->
+                                let repositoryActorProxy = Repository.CreateActorProxy repositoryId correlationId
+                                let! repositoryDto = repositoryActorProxy.Get correlationId
 
-                            let orleansContext = memoryCache.GetOrleansContextEntry(this.GetGrainId())
-                            let ownerId = orleansContext.Value[nameof OwnerId] :?> OwnerId
-                            let organizationId = orleansContext.Value[nameof OrganizationId] :?> OrganizationId
-                            let repositoryId = orleansContext.Value[nameof RepositoryId] :?> RepositoryId
-                            let repositoryActorProxy = Repository.CreateActorProxy organizationId repositoryId correlationId
-                            let! repositoryDto = repositoryActorProxy.Get correlationId
+                                if repositoryDto.RepositoryId <> repositoryId then
+                                    return None
+                                else
+                                    // Compare the GraceIndices.
+                                    let! differences =
+                                        task {
+                                            if createdAt1.CompareTo(createdAt2) > 0 then
+                                                return! scanForDifferences graceIndex1 graceIndex2
+                                            else
+                                                return! scanForDifferences graceIndex2 graceIndex1
+                                        }
 
-                            // Build a GraceIndex for each DirectoryId.
-                            let! (graceIndex1, createdAt1) = this.buildGraceIndex directoryVersionId1 repositoryId correlationId
+                                    /// Gets a Stream for a given RelativePath.
+                                    let getFileStream (graceIndex: ServerGraceIndex) (relativePath: RelativePath) (repositoryDto: RepositoryDto) =
+                                        task {
+                                            let relativeDirectoryPath = getRelativeDirectory relativePath Constants.RootDirectoryPath
+                                            //logToConsole $"In DiffActor.getFileStream(); relativePath: {relativePath}; relativeDirectoryPath: {relativeDirectoryPath}; graceIndex.Count: {graceIndex.Count}."
+                                            let directory = graceIndex[relativeDirectoryPath]
+                                            let fileVersion = directory.Files.First(fun f -> f.RelativePath = relativePath)
 
-                            let! (graceIndex2, createdAt2) = this.buildGraceIndex directoryVersionId2 repositoryId correlationId
+                                            let! uri = getUriWithReadSharedAccessSignatureForFileVersion repositoryDto fileVersion correlationId
+                                            let! uncompressedStream = this.getUncompressedStream repositoryDto fileVersion uri correlationId
+                                            return Ok(uncompressedStream, fileVersion)
+                                        }
 
-                            //logToConsole $"In DiffActor.Populate(); createdAt1: {createdAt1}; createdAt2: {createdAt2}."
+                                    // Process each difference.
+                                    let fileDiffs = ConcurrentBag<FileDiff>()
 
-                            // Compare the GraceIndices.
-                            let! differences =
-                                task {
-                                    if createdAt1.CompareTo(createdAt2) > 0 then
-                                        return! scanForDifferences graceIndex1 graceIndex2
-                                    else
-                                        return! scanForDifferences graceIndex2 graceIndex1
-                                }
+                                    do!
+                                        Parallel.ForEachAsync(
+                                            differences,
+                                            Constants.ParallelOptions,
+                                            (fun difference ct ->
+                                                ValueTask(
+                                                    task {
+                                                        match difference.DifferenceType with
+                                                        | Change ->
+                                                            // This is the only case that we need to generate file diffs for.
+                                                            match difference.FileSystemEntryType with
+                                                            | Directory -> () // Might have to revisit this.
+                                                            | File ->
+                                                                // Get streams for both file versions.
+                                                                let! result1 = getFileStream graceIndex1 difference.RelativePath repositoryDto
 
-                            //logToConsole $"In Actor.Populate(); got differences."
+                                                                let! result2 = getFileStream graceIndex2 difference.RelativePath repositoryDto
 
-                            diffDto <- { diffDto with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryDto.RepositoryId }
+                                                                match (result1, result2) with
+                                                                | (Ok (fileStream1, fileVersion1), Ok (fileStream2, fileVersion2)) ->
+                                                                    try
+                                                                        // Compare the streams using DiffPlex, and get the Inline and Side-by-Side diffs.
+                                                                        let! diffResults =
+                                                                            task {
+                                                                                if createdAt1.CompareTo(createdAt2) < 0 then
+                                                                                    return! diffTwoFiles fileStream1 fileStream2
+                                                                                else
+                                                                                    return! diffTwoFiles fileStream2 fileStream1
+                                                                            }
 
-                            /// Gets a Stream for a given RelativePath.
-                            let getFileStream (graceIndex: ServerGraceIndex) (relativePath: RelativePath) (repositoryDto: RepositoryDto) =
-                                task {
-                                    let relativeDirectoryPath = getRelativeDirectory relativePath Constants.RootDirectoryPath
-                                    //logToConsole $"In DiffActor.getFileStream(); relativePath: {relativePath}; relativeDirectoryPath: {relativeDirectoryPath}; graceIndex.Count: {graceIndex.Count}."
-                                    let directory = graceIndex[relativeDirectoryPath]
-                                    let fileVersion = directory.Files.First(fun f -> f.RelativePath = relativePath)
+                                                                        // Create a FileDiff with the DiffPlex results and corresponding Sha256Hash values.
+                                                                        let fileDiff =
+                                                                            if createdAt1.CompareTo(createdAt2) < 0 then
+                                                                                FileDiff.Create
+                                                                                    fileVersion1.RelativePath
+                                                                                    fileVersion1.Sha256Hash
+                                                                                    fileVersion1.CreatedAt
+                                                                                    fileVersion2.Sha256Hash
+                                                                                    fileVersion2.CreatedAt
+                                                                                    (fileVersion1.IsBinary || fileVersion2.IsBinary)
+                                                                                    diffResults.InlineDiff
+                                                                                    diffResults.SideBySideOld
+                                                                                    diffResults.SideBySideNew
+                                                                            else
+                                                                                FileDiff.Create
+                                                                                    fileVersion1.RelativePath
+                                                                                    fileVersion2.Sha256Hash
+                                                                                    fileVersion1.CreatedAt
+                                                                                    fileVersion1.Sha256Hash
+                                                                                    fileVersion2.CreatedAt
+                                                                                    (fileVersion1.IsBinary || fileVersion2.IsBinary)
+                                                                                    diffResults.InlineDiff
+                                                                                    diffResults.SideBySideOld
+                                                                                    diffResults.SideBySideNew
 
-                                    let! uri = getUriWithReadSharedAccessSignatureForFileVersion repositoryDto fileVersion correlationId
-                                    let! uncompressedStream = this.getUncompressedStream repositoryDto fileVersion uri correlationId
-                                    return Ok(uncompressedStream, fileVersion)
-                                }
+                                                                        fileDiffs.Add(fileDiff)
+                                                                    finally
+                                                                        if not <| isNull fileStream1 then fileStream1.Dispose()
+                                                                        if not <| isNull fileStream2 then fileStream2.Dispose()
+                                                                | (Error ex, _) -> raise ex
+                                                                | (_, Error ex) -> raise ex
+                                                        | Add -> ()
+                                                        | Delete -> ()
+                                                    }
+                                                ))
+                                        )
 
-                            // Process each difference.
-                            let fileDiffs = ConcurrentBag<FileDiff>()
+                                    // A failed write must leave the activation free to retry the computation.
+                                    let computed =
+                                        { DiffDto.Default with
+                                            OwnerId = repositoryDto.OwnerId
+                                            OrganizationId = repositoryDto.OrganizationId
+                                            FileDiffs = List<FileDiff>(fileDiffs)
+                                            HasDifferences = differences.Count <> 0
+                                            RepositoryId = repositoryDto.RepositoryId
+                                            DirectoryVersionId1 = directoryVersionId1
+                                            Directory1CreatedAt = createdAt1
+                                            DirectoryVersionId2 = directoryVersionId2
+                                            Directory2CreatedAt = createdAt2
+                                            Differences = differences
+                                        }
 
-                            do!
-                                Parallel.ForEachAsync(
-                                    differences,
-                                    Constants.ParallelOptions,
-                                    (fun difference ct ->
-                                        ValueTask(
-                                            task {
-                                                match difference.DifferenceType with
-                                                | Change ->
-                                                    // This is the only case that we need to generate file diffs for.
-                                                    match difference.FileSystemEntryType with
-                                                    | Directory -> () // Might have to revisit this.
-                                                    | File ->
-                                                        // Get streams for both file versions.
-                                                        let! result1 = getFileStream graceIndex1 difference.RelativePath repositoryDto
+                                    state.State <- computed
+                                    do! state.WriteStateAsync()
+                                    diffDto <- computed
 
-                                                        let! result2 = getFileStream graceIndex2 difference.RelativePath repositoryDto
+                                    let (deleteCachedStateReminderState: DeleteCachedStateReminderState) =
+                                        { DeleteReason = getDiscriminatedUnionCaseName ReminderTypes.DeleteCachedState; CorrelationId = correlationId }
 
-                                                        match (result1, result2) with
-                                                        | (Ok (fileStream1, fileVersion1), Ok (fileStream2, fileVersion2)) ->
-                                                            try
-                                                                // Compare the streams using DiffPlex, and get the Inline and Side-by-Side diffs.
-                                                                let! diffResults =
-                                                                    task {
-                                                                        if createdAt1.CompareTo(createdAt2) < 0 then
-                                                                            return! diffTwoFiles fileStream1 fileStream2
-                                                                        else
-                                                                            return! diffTwoFiles fileStream2 fileStream1
-                                                                    }
+                                    do!
+                                        (this :> IDiffActor).ScheduleReminderAsync
+                                            ReminderTypes.DeleteCachedState
+                                            (Duration.FromDays(float repositoryDto.DiffCacheDays))
+                                            (ReminderState.DiffDeleteCachedState deleteCachedStateReminderState)
+                                            correlationId
 
-                                                                // Create a FileDiff with the DiffPlex results and corresponding Sha256Hash values.
-                                                                let fileDiff =
-                                                                    if createdAt1.CompareTo(createdAt2) < 0 then
-                                                                        FileDiff.Create
-                                                                            fileVersion1.RelativePath
-                                                                            fileVersion1.Sha256Hash
-                                                                            fileVersion1.CreatedAt
-                                                                            fileVersion2.Sha256Hash
-                                                                            fileVersion2.CreatedAt
-                                                                            (fileVersion1.IsBinary || fileVersion2.IsBinary)
-                                                                            diffResults.InlineDiff
-                                                                            diffResults.SideBySideOld
-                                                                            diffResults.SideBySideNew
-                                                                    else
-                                                                        FileDiff.Create
-                                                                            fileVersion1.RelativePath
-                                                                            fileVersion2.Sha256Hash
-                                                                            fileVersion1.CreatedAt
-                                                                            fileVersion1.Sha256Hash
-                                                                            fileVersion2.CreatedAt
-                                                                            (fileVersion1.IsBinary || fileVersion2.IsBinary)
-                                                                            diffResults.InlineDiff
-                                                                            diffResults.SideBySideOld
-                                                                            diffResults.SideBySideNew
-
-                                                                fileDiffs.Add(fileDiff)
-                                                            finally
-                                                                if not <| isNull fileStream1 then fileStream1.Dispose()
-                                                                if not <| isNull fileStream2 then fileStream2.Dispose()
-                                                        | (Error ex, _) -> raise ex
-                                                        | (_, Error ex) -> raise ex
-                                                | Add -> ()
-                                                | Delete -> ()
-                                            }
-                                        ))
-                                )
-
-                            diffDto.FileDiffs.AddRange(fileDiffs.ToArray())
-
-                            diffDto <-
-                                { diffDto with
-                                    HasDifferences = differences.Count <> 0
-                                    RepositoryId = repositoryDto.RepositoryId
-                                    DirectoryVersionId1 = directoryVersionId1
-                                    Directory1CreatedAt = createdAt1
-                                    DirectoryVersionId2 = directoryVersionId2
-                                    Directory2CreatedAt = createdAt2
-                                    Differences = differences
-                                }
-
-                            state.State <- diffDto
-                            do! state.WriteStateAsync()
-
-                            let (deleteCachedStateReminderState: DeleteCachedStateReminderState) =
-                                { DeleteReason = getDiscriminatedUnionCaseName ReminderTypes.DeleteCachedState; CorrelationId = correlationId }
-
-                            do!
-                                (this :> IDiffActor).ScheduleReminderAsync
-                                    ReminderTypes.DeleteCachedState
-                                    (Duration.FromDays(float repositoryDto.DiffCacheDays))
-                                    (ReminderState.DiffDeleteCachedState deleteCachedStateReminderState)
-                                    correlationId
-
-                            return
-                                Ok(
-                                    (GraceReturnValue.Create<string> "DiffActor.Compute: populated." correlationId)
-                                        .enhance("DirectoryVersionId1", $"{diffDto.DirectoryVersionId1}")
-                                        .enhance("DirectoryVersionId2", $"{diffDto.DirectoryVersionId2}")
-                                        .enhance("OwnerId", $"{diffDto.OwnerId}")
-                                        .enhance("OrganizationId", $"{diffDto.OrganizationId}")
-                                        .enhance("RepositoryId", $"{diffDto.RepositoryId}")
-                                        .enhance ("HasDifferences", $"{diffDto.HasDifferences}")
-                                )
+                                    return Some(Ok "DiffActor.Compute: populated.")
+                            | _ -> return None
                     with
                     | ex ->
                         logToConsole $"Exception in DiffActor.Compute(): {ExceptionResponse.Create ex}"
@@ -408,35 +400,15 @@ module Diff =
                                 .AddTag("directoryVersionId2", $"{diffDto.DirectoryVersionId2}")
                             |> ignore
 
-                        return
-                            Error(
-                                (GraceError.Create "Exception while creating diff." correlationId)
-                                    .enhance("DirectoryVersionId1", $"{diffDto.DirectoryVersionId1}")
-                                    .enhance("DirectoryVersionId2", $"{diffDto.DirectoryVersionId2}")
-                                    .enhance("OwnerId", $"{diffDto.OwnerId}")
-                                    .enhance("OrganizationId", $"{diffDto.OrganizationId}")
-                                    .enhance("RepositoryId", $"{diffDto.RepositoryId}")
-                                    .enhance ("HasDifferences", $"{diffDto.HasDifferences}")
-                            )
+                        return Some(Error(GraceError.Create "Exception while creating diff." correlationId))
                 }
 
-            /// Returns the diff text previously computed by this diff actor.
-            member this.GetDiff correlationId =
+            /// Apply the same Repository check to cached reads and new computations.
+            member this.GetDiff repositoryId correlationId =
                 task {
-                    this.correlationId <- correlationId
+                    let! result = (this :> IDiffActor).Compute repositoryId correlationId
 
-                    if diffDto.DirectoryVersionId1.Equals(DiffDto.Default.DirectoryVersionId1) then
-                        let! populated = (this :> IDiffActor).Compute correlationId
-
-                        log.LogTrace(
-                            "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; In DiffActor.GetDiff(); was not previously computed.",
-                            getCurrentInstantExtended (),
-                            getMachineName,
-                            correlationId,
-                            populated
-                        )
-                    else
-                        logToConsole $"In Actor.GetDiff(), already populated."
-
-                    return diffDto
+                    return
+                        result
+                        |> Option.map (Result.map (fun _ -> diffDto))
                 }

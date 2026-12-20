@@ -142,7 +142,7 @@ module ReminderServerTestHelpers =
         Assert.That(reminder.State, Is.EqualTo(ReminderState.EmptyReminderState))
 
 /// Covers reminder server scenarios.
-[<NonParallelizable>]
+[<Parallelizable(ParallelScope.Self)>]
 type ReminderServer() =
 
     /// Verifies the create list get update reschedule and delete preserve explicit scheduling state scenario.

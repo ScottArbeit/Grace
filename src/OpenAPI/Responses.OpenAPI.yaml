@@ -21,6 +21,24 @@
                 CorrelationId: cli-20260604T181500Z-0001
                 Properties:
                   Path: /owner/get
+    MissingDirectoryVersions400:
+      description: >-
+        Bad Request. When the operation found DirectoryVersions the server does not have, or has condemned,
+        Properties.MissingDirectoryVersionIds lists them.
+      content:
+        application/json:
+          schema:
+            $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/MissingDirectoryVersionsError'
+          examples:
+            missingDirectoryVersions:
+              summary: DirectoryVersions the server does not have
+              value:
+                Error: DirectoryVersion 'src' references missing child DirectoryVersionIds '7d1c2f4e-3b8a-4c5d-9e6f-0a1b2c3d4e5f'.
+                EventTime: '2026-06-04T18:15:00Z'
+                CorrelationId: cli-20260604T181500Z-0001
+                Properties:
+                  MissingDirectoryVersionIds:
+                    - 7d1c2f4e-3b8a-4c5d-9e6f-0a1b2c3d4e5f
     '401':
       description: Unauthorized
       headers:
@@ -38,7 +56,9 @@
               summary: Framework authentication challenge
               value: ''
     '403':
-      description: Forbidden
+      description: >-
+        Forbidden. The caller doesn't have the permission this operation needs. When the organization, repository, or
+        branch named in the request is missing or hidden from the caller, the shared entity check answers 404 instead.
       content:
         text/plain:
           schema:
@@ -49,6 +69,97 @@
               value: Forbidden.
     '404':
       description: Not Found
+      content:
+        application/json:
+          schema:
+            $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/GraceError'
+    EntityNotFound:
+      description: >-
+        The organization, repository, or branch in the request doesn't exist, or the caller can't see it. Both cases get
+        this same 404 with the same body. Owner names are public, so an owner that doesn't exist is reported precisely. A
+        caller who can see the entity but doesn't have the permission an operation needs gets 403 instead.
+      content:
+        application/json:
+          schema:
+            $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/GraceError'
+          examples:
+            entityNotFound:
+              summary: Missing or hidden organization, repository, or branch
+              value:
+                Error: The organization, repository, or branch in this request doesn't exist, or you don't have access to it.
+                EventTime: '2026-12-07T18:15:00Z'
+                CorrelationId: cli-20261207T181500Z-0001
+                Properties: {}
+    LibraryContentReadNotFound:
+      description: >-
+        One of two answers. When the organization or repository in the request doesn't exist, or the caller can't see
+        it, the body is the shared EntityNotFound Grace error (application/json), the same answer either way. When the
+        caller may read the repository but the content revision isn't an accepted change for that item and content
+        version, or the content version has no content location, the handler sets 404 with no body and ASP.NET Core's
+        status code page writes a text/plain body.
+      content:
+        application/json:
+          schema:
+            $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/GraceError'
+          examples:
+            entityNotFound:
+              summary: Missing or hidden organization or repository
+              value:
+                Error: The organization, repository, or branch in this request doesn't exist, or you don't have access to it.
+                EventTime: '2026-12-07T18:15:00Z'
+                CorrelationId: cli-20261207T181500Z-0001
+                Properties: {}
+        text/plain:
+          schema:
+            type: string
+          examples:
+            contentNotFound:
+              summary: No accepted content revision or content location for the request
+              value: 'Status Code: 404; Not Found'
+    LibraryContentDownloadNotFound:
+      description: >-
+        The read token is invalid or expired, the content revision no longer matches the item and content version the
+        token was signed for, the content version has no content location, or its bytes can't be materialized. The
+        handler sets 404 with no body and ASP.NET Core's status code page writes a text/plain body. This route takes no
+        request body, so ValidateIds never answers it.
+      content:
+        text/plain:
+          schema:
+            type: string
+          examples:
+            contentNotFound:
+              summary: Invalid, expired or unmatched read token
+              value: 'Status Code: 404; Not Found'
+    '409':
+      description: Conflict
+      content:
+        application/json:
+          schema:
+            $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/GraceError'
+    '410':
+      description: Gone
+      content:
+        application/json:
+          schema:
+            $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/GraceError'
+    PreparedContentExpired410:
+      description: >-
+        Gone. The operation's prepared content can't be used any more: its upload finished at least 15 minutes ago, or
+        cleanup deleted it. Properties.ReasonCode is preparedContentExpired, the reason code a submit's receipt carries
+        for the same expiry. Prepare the content again under a new OperationId.
+      content:
+        application/json:
+          schema:
+            $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/GraceError'
+          examples:
+            preparedContentExpired:
+              summary: The operation's prepared content expired
+              value:
+                Error: The prepared Library content expired. Prepare it again under a new operation.
+                EventTime: '2026-06-04T18:15:00Z'
+                CorrelationId: cli-20260604T181500Z-0001
+                Properties:
+                  ReasonCode: preparedContentExpired
     '500':
       description: Internal Server Error
       content:

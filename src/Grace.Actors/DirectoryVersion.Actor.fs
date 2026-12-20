@@ -16,8 +16,11 @@ open Grace.Shared.Services
 open Grace.Shared.Utilities
 open Grace.Shared.Validation.Errors
 open Grace.Types.Events
+open Grace.Types.ManifestContributionAccounting
+open Grace.Types.ManifestContributionWorkflow
 open Grace.Types.Reminder
 open Grace.Types.Repository
+open Grace.Types.RepositoryContentCounter
 open Grace.Types.DirectoryVersion
 open Grace.Types.Common
 open Grace.Types.ContentBlockMetadata
@@ -122,8 +125,8 @@ module DirectoryVersion =
                     stopwatch.Stop()
 
                     if computedSha256Hash = fileVersion.Sha256Hash
-                       && (String.IsNullOrWhiteSpace fileVersion.Blake3Hash
-                           || computedBlake3Hash = fileVersion.Blake3Hash) then
+                       && not (String.IsNullOrWhiteSpace fileVersion.Blake3Hash)
+                       && computedBlake3Hash = fileVersion.Blake3Hash then
                         return Valid(fileVersion, computedSha256Hash, computedBlake3Hash, stopwatch.Elapsed.TotalMilliseconds)
                     else
                         return
@@ -194,58 +197,6 @@ module DirectoryVersion =
 
     /// Checks whether legacy file metadata is missing one of the expected hashes.
     let private hasMissingHash (value: string) = String.IsNullOrWhiteSpace value
-
-    /// Checks whether a legacy directory hash gap has already been validated.
-    let private hasValidatedLegacyDirectoryBlake3Gap (directoryVersion: DirectoryVersion) =
-        hasMissingHash directoryVersion.Blake3Hash
-        && not (hasMissingHash directoryVersion.Sha256Hash)
-        && directoryVersion.HashesValidated
-
-    /// Checks whether manifest-backed legacy file metadata lacks a Blake3 hash.
-    let private hasLegacyManifestBackedFileBlake3Gap (fileVersion: FileVersion) =
-        let contentReference = normalizeContentReference fileVersion
-
-        match contentReference.ReferenceType, contentReference.Manifest with
-        | FileContentReferenceType.FileManifest, Some manifest ->
-            hasMissingHash fileVersion.Blake3Hash
-            && not (String.IsNullOrWhiteSpace manifest.FileContentHash)
-            && ContentAddress.isValidAddress manifest.FileContentHash
-            && fileVersion.Size = manifest.Size
-        | _ -> false
-
-    /// Checks whether whole-file legacy metadata lacks a Blake3 hash.
-    let private hasLegacyWholeFileBlake3Gap (fileVersion: FileVersion) =
-        hasMissingHash fileVersion.Blake3Hash
-        && not (hasMissingHash fileVersion.Sha256Hash)
-        && isWholeFileContentReference fileVersion
-
-    /// Coordinates content reference identity logic for the DirectoryVersion actor.
-    let private contentReferenceIdentity (fileVersion: FileVersion) =
-        let contentReference = normalizeContentReference fileVersion
-
-        match contentReference.ReferenceType, contentReference.Manifest with
-        | FileContentReferenceType.FileManifest, Some manifest -> $"{contentReference.ReferenceType}:{manifest.ManifestAddress}"
-        | referenceType, _ -> $"{referenceType}"
-
-    /// Coordinates file identity logic for the DirectoryVersion actor.
-    let private fileIdentity (fileVersion: FileVersion) =
-        (fileVersion.RelativePath, fileVersion.Size, fileVersion.Sha256Hash, fileVersion.Blake3Hash, contentReferenceIdentity fileVersion)
-
-    /// Checks whether an unchanged whole-file legacy Blake3 gap can be accepted.
-    let private hasUnchangedLegacyWholeFileBlake3Gap (previouslyValidatedFiles: FileVersion seq) (fileVersion: FileVersion) =
-        hasLegacyWholeFileBlake3Gap fileVersion
-        && previouslyValidatedFiles
-           |> Seq.exists (fun previousFile ->
-               hasLegacyWholeFileBlake3Gap previousFile
-               && fileIdentity previousFile = fileIdentity fileVersion)
-
-    /// Checks whether an unchanged manifest-backed legacy Blake3 gap can be accepted.
-    let private hasUnchangedLegacyManifestBackedFileBlake3Gap (previouslyValidatedFiles: FileVersion seq) (fileVersion: FileVersion) =
-        hasLegacyManifestBackedFileBlake3Gap fileVersion
-        && previouslyValidatedFiles
-           |> Seq.exists (fun previousFile ->
-               hasLegacyManifestBackedFileBlake3Gap previousFile
-               && fileIdentity previousFile = fileIdentity fileVersion)
 
     /// Normalizes directory-version children and files before save-boundary validation.
     let normalizeDirectoryVersionForSaveBoundary (directoryVersion: DirectoryVersion) =
@@ -320,10 +271,7 @@ module DirectoryVersion =
                                 directoryVersion
                                 $"has child directory '{childDirectoryVersion.RelativePath}' without Sha256Hash."
                         )
-                elif
-                    hasMissingHash childDirectoryVersion.Blake3Hash
-                    && not (hasValidatedLegacyDirectoryBlake3Gap childDirectoryVersion)
-                then
+                elif hasMissingHash childDirectoryVersion.Blake3Hash then
                     error <-
                         Some(
                             directoryVersionHashError
@@ -342,11 +290,7 @@ module DirectoryVersion =
 
                 if hasMissingHash fileVersion.Sha256Hash then
                     error <- Some(directoryVersionHashError correlationId directoryVersion $"has child file '{fileVersion.RelativePath}' without Sha256Hash.")
-                elif
-                    hasMissingHash fileVersion.Blake3Hash
-                    && not (hasUnchangedLegacyManifestBackedFileBlake3Gap previouslyValidatedFiles fileVersion)
-                    && not (hasUnchangedLegacyWholeFileBlake3Gap previouslyValidatedFiles fileVersion)
-                then
+                elif hasMissingHash fileVersion.Blake3Hash then
                     error <- Some(directoryVersionHashError correlationId directoryVersion $"has child file '{fileVersion.RelativePath}' without Blake3Hash.")
 
                 fileIndex <- fileIndex + 1
@@ -379,23 +323,26 @@ module DirectoryVersion =
     let validateDirectoryVersionHashesWithChildren correlationId (directoryVersion: DirectoryVersion) (childDirectoryVersions: seq<DirectoryVersion>) =
         validateDirectoryVersionHashesWithChildrenAndPreviousFiles correlationId directoryVersion childDirectoryVersions Array.empty<FileVersion>
 
-    /// Returns child directory versions for validation data from the DirectoryVersion actor state or related storage.
-    let private getChildDirectoryVersionsForValidation repositoryId correlationId (directoryVersion: DirectoryVersion) =
+    /// Reads each child a new DirectoryVersion names, through `tryGetChild`, for save-boundary validation.
+    ///
+    /// `tryGetChild` returns None when the child's actor holds no state. An absent child and a condemned child (DeletedAt
+    /// set) are both missing: the answer lists every one in `MissingDirectoryVersionIds`, so the CLI can rebuild them all
+    /// before its single retry.
+    let collectChildDirectoryVersionsForValidation
+        (tryGetChild: DirectoryVersionId -> Task<DirectoryVersionDto option>)
+        correlationId
+        (directoryVersion: DirectoryVersion)
+        =
         task {
             let childDirectoryVersions = ResizeArray<DirectoryVersion>()
-            let mutable error: GraceError option = None
-            let mutable childIndex = 0
+            let missingChildDirectoryIds = ResizeArray<DirectoryVersionId>()
 
-            while childIndex < directoryVersion.Directories.Count
-                  && error.IsNone do
-                let childDirectoryId = directoryVersion.Directories[childIndex]
-                let childDirectoryActor = DirectoryVersion.CreateActorProxy childDirectoryId repositoryId correlationId
-                let! exists = childDirectoryActor.Exists correlationId
-
-                if not exists then
-                    error <- Some(directoryVersionHashError correlationId directoryVersion $"references missing child DirectoryVersionId '{childDirectoryId}'.")
-                else
-                    let! childDirectoryDto = childDirectoryActor.Get correlationId
+            for childDirectoryId in directoryVersion.Directories do
+                match! tryGetChild childDirectoryId with
+                | None -> missingChildDirectoryIds.Add childDirectoryId
+                | Some childDirectoryDto when MissingDirectoryVersionChecks.isMissingOrCondemned childDirectoryDto ->
+                    missingChildDirectoryIds.Add childDirectoryId
+                | Some childDirectoryDto ->
                     let childDirectoryVersion = normalizeDirectoryVersionForSaveBoundary childDirectoryDto.DirectoryVersion
 
                     if
@@ -408,12 +355,38 @@ module DirectoryVersion =
 
                     childDirectoryVersions.Add childDirectoryVersion
 
-                childIndex <- childIndex + 1
+            if missingChildDirectoryIds.Count = 0 then
+                return Ok(childDirectoryVersions.ToArray())
+            else
+                let missingIdsText =
+                    String.Join(
+                        ", ",
+                        missingChildDirectoryIds
+                        |> Seq.map (fun id -> $"'{id}'")
+                    )
 
-            match error with
-            | Some error -> return Error error
-            | None -> return Ok(childDirectoryVersions.ToArray())
+                return
+                    directoryVersionHashError correlationId directoryVersion $"references missing child DirectoryVersionIds {missingIdsText}."
+                    |> MissingDirectoryVersions.addTo missingChildDirectoryIds
+                    |> Error
         }
+
+    /// Returns child directory versions for validation data from the DirectoryVersion actor state or related storage.
+    let private getChildDirectoryVersionsForValidation repositoryId correlationId (directoryVersion: DirectoryVersion) =
+        /// Reads one child's state, returning None when its actor holds none.
+        let tryGetChild childDirectoryId =
+            task {
+                let childDirectoryActor = DirectoryVersion.CreateActorProxy childDirectoryId repositoryId correlationId
+                let! exists = childDirectoryActor.Exists correlationId
+
+                if not exists then
+                    return None
+                else
+                    let! childDirectoryDto = childDirectoryActor.Get correlationId
+                    return Some childDirectoryDto
+            }
+
+        collectChildDirectoryVersionsForValidation tryGetChild correlationId directoryVersion
 
     /// Coordinates manifest validation error logic for the DirectoryVersion actor.
     let private manifestValidationError correlationId (fileVersion: FileVersion) message =
@@ -468,10 +441,9 @@ module DirectoryVersion =
                 Error(manifestValidationError correlationId fileVersion "must include a ChunkingSuiteId before Save.")
             elif not (ContentAddress.isValidAddress manifest.FileContentHash) then
                 Error(manifestValidationError correlationId fileVersion "has an invalid FileContentHash before Save.")
-            elif
-                not (String.IsNullOrWhiteSpace fileVersion.Blake3Hash)
-                && fileVersion.Blake3Hash <> manifest.FileContentHash
-            then
+            elif String.IsNullOrWhiteSpace fileVersion.Blake3Hash then
+                Error(manifestValidationError correlationId fileVersion "must include FileVersion.Blake3Hash before Save.")
+            elif fileVersion.Blake3Hash <> manifest.FileContentHash then
                 Error(manifestValidationError correlationId fileVersion "must match FileVersion.Blake3Hash before Save.")
             elif manifest.Size <= 0L then
                 Error(manifestValidationError correlationId fileVersion "must have a positive size before Save.")
@@ -583,34 +555,375 @@ module DirectoryVersion =
                 | None -> Ok()
         }
 
-    /// Validates manifest references for save boundary before the operation continues.
+    /// Validates manifest references for save boundary before the operation continues. Each manifest record is read once.
     let private validateManifestReferencesForSaveBoundary repositoryId correlationId manifestReferences =
-        /// Returns scoped range presence data from the DirectoryVersion actor state or related storage.
-        let getScopedRangePresence storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress query =
-            task {
-                let dedupeIndexActor = orleansClient.CreateActorProxyWithCorrelationId<IDedupeIndexActor>("dedupe-index:v1", correlationId)
+        validateManifestReferencesForSaveBoundaryWithResolver
+            (DedupeIndexActor.scopedRangePresenceResolver correlationId)
+            repositoryId
+            correlationId
+            manifestReferences
 
-                match!
-                    dedupeIndexActor.TryGetFinalizedScopedContentBlockMetadata
-                        (
-                            storagePoolId,
-                            repositoryId,
-                            authorizedScope,
-                            manifestAddress,
-                            contentBlockAddress,
-                            correlationId
-                        )
-                    with
-                | Some metadata -> return Grace.Types.ContentBlockMetadata.rangePresence metadata query
-                | None -> return ContentBlockRangePresence.Absent
-            }
+    /// Reports whether physical deletion must wait or may clear the DirectoryVersion actor state.
+    type PhysicalDeletionDisposition =
+        | BlockedByIncomingRelationship
+        | OutgoingRelationshipStillPresent
+        /// A manifest's counter already holds its maximum unconfirmed removals; deletion stopped before releasing it
+        /// and retries later.
+        | WaitingForManifestCounterCapacity
+        | ReadyToClear
 
-        validateManifestReferencesForSaveBoundaryWithResolver getScopedRangePresence repositoryId correlationId manifestReferences
+    /// Reports whether the counter applied a manifest release or refused it because its pending list is full.
+    type ManifestReleaseOutcome =
+        | Released
+        | CounterAtCapacity
+
+    /// Supplies exact relationship and manifest-release effects to the restart-safe deletion loop.
+    type PhysicalDeletionDependencies =
+        {
+            EnumerateIncoming: RepositoryId -> DirectoryVersionId -> CancellationToken -> Task<ExactRelationship array>
+            Verify: ExactRelationship -> CancellationToken -> Task<ExactRelationshipPresence>
+            EnsureAbsent: ExactRelationship -> CancellationToken -> Task<ExactRelationshipWriteOutcome>
+            ReleaseManifest: DirectoryVersionManifestRelationship -> FileManifest -> EventMetadata -> CancellationToken -> Task<ManifestReleaseOutcome>
+            /// Tells the counter the manifest edge is gone, so it can drop the release's pending entry.
+            ConfirmManifestRelease: DirectoryVersionManifestRelationship -> EventMetadata -> CancellationToken -> Task
+        }
+
+    /// Builds the counter operation id for releasing one exact DirectoryVersion-manifest relationship. The release and
+    /// its confirmation use the same id.
+    let manifestReleaseOperationId (relationship: DirectoryVersionManifestRelationship) =
+        RepositoryContentCounterOperationId
+            $"directory-version:{relationship.DirectoryVersionId:N}:{relationship.StoragePoolId}:{relationship.ManifestAddress}:remove"
+
+    /// Caps each incoming page at one relationship for both retention and deletion.
+    let private oneIncomingRelationshipBound =
+        match ExactRelationshipReadBound.create 1 with
+        | Ok bound -> bound
+        | Error error -> invalidOp error
+
+    /// Stop on the first relationship. Empty pages prove absence only when the partition is exhausted.
+    let readIncomingRelationship (store: IExactRelationshipStore) repositoryId directoryVersionId (cancellationToken: CancellationToken) =
+        task {
+            let partition = ExactRelationshipPartition.IncomingDirectoryVersion(repositoryId, directoryVersionId)
+            let tokens = HashSet<string>(StringComparer.Ordinal)
+            let mutable token = None
+            let mutable reading = true
+            let mutable relationships = Array.empty
+
+            while reading do
+                cancellationToken.ThrowIfCancellationRequested()
+                let! page = store.EnumerateAsync(partition, oneIncomingRelationshipBound, token, cancellationToken)
+                relationships <- page.Relationships
+
+                match page.ContinuationToken with
+                | Some next when relationships.Length = 0 ->
+                    if
+                        String.IsNullOrWhiteSpace next
+                        || not (tokens.Add next)
+                    then
+                        invalidOp "Incoming relationship enumeration returned a blank or repeated continuation token."
+
+                    token <- Some next
+                | _ -> reading <- false
+
+            return relationships
+        }
+
+    /// Builds the shared repository, storage-pool, and manifest actor key.
+    let private manifestAccountingPrimaryKey (repositoryId: RepositoryId) (storagePoolId: StoragePoolId) (manifestAddress: ManifestAddress) =
+        $"{repositoryId:N}|{storagePoolId}|{manifestAddress}"
+
+    /// Reconstructs exact outgoing evidence from immutable DirectoryVersion actor state.
+    let private outgoingPhysicalDeletionEvidence (directoryVersionDto: DirectoryVersionDto) correlationId =
+        let directoryVersion = directoryVersionDto.DirectoryVersion
+
+        let manifestEvidence =
+            match getManifestReferencesForSaveBoundary directoryVersion correlationId with
+            | Error graceError -> invalidOp graceError.Error
+            | Ok manifestReferences ->
+                manifestReferences
+                |> Seq.map (fun manifestReference -> manifestReference.Manifest)
+                |> Seq.distinctBy (fun manifest -> manifest.StoragePoolId, manifest.ManifestAddress)
+                |> Seq.map (fun manifest ->
+                    ExactRelationship.DirectoryVersionManifest
+                        {
+                            RepositoryId = directoryVersion.RepositoryId
+                            StoragePoolId = manifest.StoragePoolId
+                            ManifestAddress = manifest.ManifestAddress
+                            DirectoryVersionId = directoryVersion.DirectoryVersionId
+                        },
+                    manifest)
+                |> Seq.toArray
+
+        let childEvidence =
+            directoryVersion.Directories
+            |> Seq.distinct
+            |> Seq.map (fun childDirectoryVersionId ->
+                ExactRelationship.ParentChild
+                    {
+                        RepositoryId = directoryVersion.RepositoryId
+                        ParentDirectoryVersionId = directoryVersion.DirectoryVersionId
+                        ChildDirectoryVersionId = childDirectoryVersionId
+                    })
+            |> Seq.toArray
+
+        manifestEvidence, childEvidence
+
+    /// Releases each manifest and removes each outgoing edge from current exact evidence, then verifies they are all
+    /// gone. `afterChildEdgeRemoved` runs once a `ParentChild` edge is absent, so a retry repeats it.
+    let private releaseOutgoingWith
+        (dependencies: PhysicalDeletionDependencies)
+        (afterChildEdgeRemoved: ParentChildRelationship -> Task)
+        (directoryVersionDto: DirectoryVersionDto)
+        (metadata: EventMetadata)
+        (cancellationToken: CancellationToken)
+        =
+        task {
+            let manifestEvidence, childEvidence = outgoingPhysicalDeletionEvidence directoryVersionDto metadata.CorrelationId
+            let mutable manifestIndex = 0
+            let mutable counterAtCapacity = false
+
+            while manifestIndex < manifestEvidence.Length
+                  && not counterAtCapacity do
+                cancellationToken.ThrowIfCancellationRequested()
+                let relationship, manifest = manifestEvidence[manifestIndex]
+
+                let manifestRelationship =
+                    match relationship with
+                    | ExactRelationship.DirectoryVersionManifest manifestRelationship -> manifestRelationship
+                    | _ -> invalidOp "DirectoryVersion physical deletion expected manifest evidence."
+
+                match! dependencies.Verify relationship cancellationToken with
+                | ExactRelationshipPresence.Absent ->
+                    // An earlier attempt may have released and removed the edge, then lost the confirmation.
+                    do! dependencies.ConfirmManifestRelease manifestRelationship metadata cancellationToken
+                | ExactRelationshipPresence.Present ->
+                    match! dependencies.ReleaseManifest manifestRelationship manifest metadata cancellationToken with
+                    | CounterAtCapacity -> counterAtCapacity <- true
+                    | Released ->
+                        let! _ = dependencies.EnsureAbsent relationship cancellationToken
+                        do! dependencies.ConfirmManifestRelease manifestRelationship metadata cancellationToken
+
+                manifestIndex <- manifestIndex + 1
+
+            if counterAtCapacity then
+                return WaitingForManifestCounterCapacity
+            else
+                let mutable childIndex = 0
+
+                while childIndex < childEvidence.Length do
+                    cancellationToken.ThrowIfCancellationRequested()
+                    let childEdge = childEvidence[childIndex]
+                    let! _ = dependencies.EnsureAbsent childEdge cancellationToken
+
+                    match childEdge with
+                    | ExactRelationship.ParentChild parentChild -> do! afterChildEdgeRemoved parentChild
+                    | _ -> invalidOp "DirectoryVersion physical deletion expected child evidence."
+
+                    childIndex <- childIndex + 1
+
+                let finalManifestEvidence, finalChildEvidence = outgoingPhysicalDeletionEvidence directoryVersionDto metadata.CorrelationId
+                let mutable allAbsent = true
+                let mutable finalManifestIndex = 0
+
+                while finalManifestIndex < finalManifestEvidence.Length
+                      && allAbsent do
+                    let relationship, _ = finalManifestEvidence[finalManifestIndex]
+
+                    match! dependencies.Verify relationship cancellationToken with
+                    | ExactRelationshipPresence.Absent -> ()
+                    | ExactRelationshipPresence.Present -> allAbsent <- false
+
+                    finalManifestIndex <- finalManifestIndex + 1
+
+                let mutable finalChildIndex = 0
+
+                while finalChildIndex < finalChildEvidence.Length
+                      && allAbsent do
+                    match! dependencies.Verify finalChildEvidence[finalChildIndex] cancellationToken with
+                    | ExactRelationshipPresence.Absent -> ()
+                    | ExactRelationshipPresence.Present -> allAbsent <- false
+
+                    finalChildIndex <- finalChildIndex + 1
+
+                return if allAbsent then ReadyToClear else OutgoingRelationshipStillPresent
+        }
+
+    /// Converges physical deletion from current exact evidence without recording deletion progress.
+    let convergePhysicalDeletionWith
+        (dependencies: PhysicalDeletionDependencies)
+        (directoryVersionDto: DirectoryVersionDto)
+        (metadata: EventMetadata)
+        cancellationToken
+        =
+        task {
+            let directoryVersion = directoryVersionDto.DirectoryVersion
+
+            let! incoming = dependencies.EnumerateIncoming directoryVersion.RepositoryId directoryVersion.DirectoryVersionId cancellationToken
+
+            if incoming.Length > 0 then
+                return BlockedByIncomingRelationship
+            else
+                return! releaseOutgoingWith dependencies (fun _ -> Task.CompletedTask) directoryVersionDto metadata cancellationToken
+        }
+
+    /// Reclaims a DirectoryVersion with no recorded incoming relationships. Background accounting can still be
+    /// recording a new Reference or parent when this check runs. Once `condemn` commits, retries skip the check
+    /// and subsequent Reference and Save validation rejects the directory.
+    /// Reclaim then releases each manifest, removes each child edge and calls
+    /// `scheduleChildReclaim` for that child, and verifies every outgoing edge is gone. Still reachable, it answers
+    /// `BlockedByIncomingRelationship` and changes nothing.
+    let reclaimWith
+        (dependencies: PhysicalDeletionDependencies)
+        (condemn: unit -> Task)
+        (scheduleChildReclaim: ParentChildRelationship -> Task)
+        (directoryVersionDto: DirectoryVersionDto)
+        (metadata: EventMetadata)
+        cancellationToken
+        =
+        task {
+            let directoryVersion = directoryVersionDto.DirectoryVersion
+            let condemned = directoryVersionDto.DeletedAt.IsSome
+
+            let! incoming =
+                if condemned then
+                    Task.FromResult Array.empty
+                else
+                    dependencies.EnumerateIncoming directoryVersion.RepositoryId directoryVersion.DirectoryVersionId cancellationToken
+
+            if incoming.Length > 0 then
+                return BlockedByIncomingRelationship
+            else
+                if not condemned then do! condemn ()
+                return! releaseOutgoingWith dependencies scheduleChildReclaim directoryVersionDto metadata cancellationToken
+        }
+
+    /// Derives a stable reminder id from a seed, so scheduling the same reclaim twice addresses one reminder.
+    let private deterministicReminderId (seed: string) =
+        let hash = SHA256.HashData(Encoding.UTF8.GetBytes(seed))
+        let guidBytes = hash[0..15]
+        guidBytes[7] <- (guidBytes[7] &&& 0x0Fuy) ||| 0x50uy
+        guidBytes[8] <- (guidBytes[8] &&& 0x3Fuy) ||| 0x80uy
+        ReminderId(guidBytes)
+
+    /// The reminder id for reclaiming a deleted Reference's root: one per Reference and root.
+    let rootReclaimReminderId (repositoryId: RepositoryId) (referenceId: ReferenceId) (rootDirectoryVersionId: DirectoryVersionId) =
+        deterministicReminderId $"grace.directory-version-reclaim.root.v1|{repositoryId:N}|{referenceId:N}|{rootDirectoryVersionId:N}"
+
+    /// The reminder id for reclaiming a child once its parent's edge is gone: one per parent and child.
+    let childReclaimReminderId (relationship: ParentChildRelationship) =
+        deterministicReminderId
+            $"grace.directory-version-reclaim.child.v1|{relationship.RepositoryId:N}|{relationship.ParentDirectoryVersionId:N}|{relationship.ChildDirectoryVersionId:N}"
+
+    /// Schedules a DirectoryVersion's physical-deletion reminder, due now, under a stable id. A reminder already
+    /// stored under that id is kept, so a retried hand-off schedules nothing new.
+    let scheduleReclaimAsync
+        (reminderId: ReminderId)
+        (directoryVersionId: DirectoryVersionId)
+        (ownerId: OwnerId)
+        (organizationId: OrganizationId)
+        (repositoryId: RepositoryId)
+        (deleteReason: DeleteReason)
+        (correlationId: CorrelationId)
+        =
+        task {
+            let directoryVersionGrainId =
+                (DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId)
+                    .GetGrainId()
+
+            let reminder =
+                ReminderDto.CreateWithId
+                    reminderId
+                    ActorName.DirectoryVersion
+                    $"{directoryVersionGrainId}"
+                    ownerId
+                    organizationId
+                    repositoryId
+                    ReminderTypes.PhysicalDeletion
+                    (getCurrentInstant ())
+                    (ReminderState.DirectoryVersionPhysicalDeletion { DeleteReason = deleteReason; CorrelationId = correlationId })
+                    correlationId
+
+            let reminderActor = Reminder.CreateActorProxy reminderId correlationId
+            let! _ = reminderActor.GetOrAdd reminder correlationId
+            ()
+        }
+        :> Task
+
+    /// The reclaim reminder that replaces `stored`: `requested`, created just after `stored` when the requester's clock
+    /// reads the same or an earlier instant. ReminderDto equality covers `CreatedAt`, and storage and grain calls keep
+    /// an Instant to the nanosecond, so the replacement never equals the reminder stored when it was chosen.
+    let reclaimReplacement (stored: ReminderDto) (requested: ReminderDto) =
+        if stored.ReminderId = requested.ReminderId
+           && requested.CreatedAt <= stored.CreatedAt then
+            { requested with CreatedAt = stored.CreatedAt.Plus Duration.Epsilon }
+        else
+            requested
+
+    /// Requests a DirectoryVersion's reclaim again, due now, after an incoming edge it may already have seen is gone.
+    /// A delivery whose DirectoryVersion saw that edge answers Ok, and the reminder service then deletes its reminder
+    /// only while it is still the one delivered. So this reads the stored reminder and saves a replacement that differs
+    /// from it, through `reminderActor`, which may first finish a delivery of the stored one: that delivery then keeps
+    /// the replacement. Use it only after the edge is gone; a hand-off that must not move a stored reminder uses
+    /// `scheduleReclaimAsync`.
+    let replaceReclaimWithAsync
+        (reminderActor: IReminderActor)
+        (directoryVersionActorId: string)
+        (reminderId: ReminderId)
+        (ownerId: OwnerId)
+        (organizationId: OrganizationId)
+        (repositoryId: RepositoryId)
+        (deleteReason: DeleteReason)
+        (correlationId: CorrelationId)
+        =
+        task {
+            let! stored = reminderActor.Get correlationId
+
+            let requested =
+                ReminderDto.CreateWithId
+                    reminderId
+                    ActorName.DirectoryVersion
+                    directoryVersionActorId
+                    ownerId
+                    organizationId
+                    repositoryId
+                    ReminderTypes.PhysicalDeletion
+                    (getCurrentInstant ())
+                    (ReminderState.DirectoryVersionPhysicalDeletion { DeleteReason = deleteReason; CorrelationId = correlationId })
+                    correlationId
+
+            do! reminderActor.Create (reclaimReplacement stored requested) correlationId
+        }
+        :> Task
+
+    /// Requests a DirectoryVersion's reclaim again under its stable id; see `replaceReclaimWithAsync`.
+    let replaceReclaimAsync
+        (reminderId: ReminderId)
+        (directoryVersionId: DirectoryVersionId)
+        (ownerId: OwnerId)
+        (organizationId: OrganizationId)
+        (repositoryId: RepositoryId)
+        (deleteReason: DeleteReason)
+        (correlationId: CorrelationId)
+        =
+        let directoryVersionGrainId =
+            (DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId)
+                .GetGrainId()
+
+        replaceReclaimWithAsync
+            (Reminder.CreateActorProxy reminderId correlationId)
+            $"{directoryVersionGrainId}"
+            reminderId
+            ownerId
+            organizationId
+            repositoryId
+            deleteReason
+            correlationId
 
     /// Implements the Orleans grain for directory version actor.
     type DirectoryVersionActor
         (
-            [<PersistentState(StateName.DirectoryVersion, Constants.GraceActorStorage)>] state: IPersistentState<List<DirectoryVersionEvent>>
+            [<PersistentState(StateName.DirectoryVersion, Constants.GraceActorStorage)>] state: IPersistentState<List<DirectoryVersionEvent>>,
+            exactRelationships: IExactRelationshipStore
         ) =
         inherit Grain()
 
@@ -621,6 +934,10 @@ module DirectoryVersion =
         let mutable directoryVersionDto = DirectoryVersionDto.Default
         let mutable currentCommand = String.Empty
 
+        /// What this activation knows about storage after its last state write. A failed write leaves it `Unknown`
+        /// until a later turn resolves it.
+        let mutable stateWrite = StateWriteOutcome.Known
+
         /// Gets the name of the blob file that holds the cached recursive directory version list.
         let getRecursiveDirectoryVersionsCacheFileName (directoryVersionId: DirectoryVersionId) = $"{directoryVersionId}.msgpack"
 
@@ -629,6 +946,175 @@ module DirectoryVersion =
 
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
+
+        /// Requests deactivation without exposing the inherited protected call to a task state machine.
+        member private this.DeactivateActorOnIdle() = this.DeactivateOnIdle()
+
+        /// Releases one direct manifest contribution before removing its exact relationship evidence. The counter keeps
+        /// the release pending until `ConfirmManifestRelease`, and answers `CounterAtCapacity` when its list is full.
+        member private this.ReleaseManifestContribution
+            (
+                relationship: DirectoryVersionManifestRelationship,
+                manifest: FileManifest,
+                metadata: EventMetadata,
+                cancellationToken: CancellationToken
+            ) =
+            let grainFactory = this.GrainFactory
+
+            task {
+                cancellationToken.ThrowIfCancellationRequested()
+
+                let counterActor =
+                    grainFactory.GetGrain<IRepositoryContentCounterActor>(
+                        manifestAccountingPrimaryKey relationship.RepositoryId relationship.StoragePoolId relationship.ManifestAddress
+                    )
+
+                match!
+                    counterActor.RemoveTrackedReference
+                        (manifestReleaseOperationId relationship)
+                        relationship.RepositoryId
+                        relationship.StoragePoolId
+                        relationship.ManifestAddress
+                        metadata
+                    with
+                | Error graceError -> return invalidOp graceError.Error
+                | Ok removal ->
+                    match removal.ReturnValue with
+                    | RepositoryContentCounterRemoval.AtCapacity _ -> return CounterAtCapacity
+                    | RepositoryContentCounterRemoval.Removed decision ->
+                        do! this.StartManifestReleaseWorkflow(relationship, manifest, decision, metadata)
+                        return Released
+            }
+
+        /// Tells the manifest's counter that this DirectoryVersion's manifest edge is gone, so it drops the pending release.
+        member private this.ConfirmManifestRelease(relationship: DirectoryVersionManifestRelationship, metadata: EventMetadata) =
+            let grainFactory = this.GrainFactory
+
+            task {
+                let counterActor =
+                    grainFactory.GetGrain<IRepositoryContentCounterActor>(
+                        manifestAccountingPrimaryKey relationship.RepositoryId relationship.StoragePoolId relationship.ManifestAddress
+                    )
+
+                match! counterActor.CompleteRelationshipChange (manifestReleaseOperationId relationship) metadata with
+                | Error graceError -> invalidOp graceError.Error
+                | Ok _ -> ()
+            }
+            :> Task
+
+        /// Starts the content-block release workflow when the counter's decision, applied or replayed, crossed 1 to 0.
+        member private this.StartManifestReleaseWorkflow
+            (
+                relationship: DirectoryVersionManifestRelationship,
+                manifest: FileManifest,
+                decision: RepositoryContentCounterDecision,
+                metadata: EventMetadata
+            ) =
+            let grainFactory = this.GrainFactory
+
+            task {
+                let decrementRevision =
+                    decision.Intents
+                    |> List.tryPick (function
+                        | RepositoryContentCounterIntent.DecrementManifestReferenceCount (repositoryId, storagePoolId, manifestAddress, counterRevision) when
+                            repositoryId = relationship.RepositoryId
+                            && storagePoolId = relationship.StoragePoolId
+                            && manifestAddress = relationship.ManifestAddress
+                            ->
+                            Some counterRevision
+                        | _ -> None)
+
+                match decrementRevision with
+                | None -> ()
+                | Some counterRevision ->
+                    let ranges =
+                        manifest.Blocks
+                        |> Seq.distinctBy (fun block -> block.Address)
+                        |> Seq.map (fun block -> { StoragePoolId = manifest.StoragePoolId; ContentBlockAddress = block.Address })
+                        |> Seq.toArray
+
+                    let workflowActor =
+                        grainFactory.GetGrain<IManifestContributionWorkflowActor>(
+                            manifestAccountingPrimaryKey relationship.RepositoryId relationship.StoragePoolId relationship.ManifestAddress
+                        )
+
+                    let workflowOperationId =
+                        ManifestContributionWorkflowOperationId
+                            $"directory-version:{relationship.DirectoryVersionId:N}:{relationship.StoragePoolId}:{relationship.ManifestAddress}:release"
+
+                    match!
+                        workflowActor.Start
+                            workflowOperationId
+                            relationship.RepositoryId
+                            relationship.StoragePoolId
+                            relationship.ManifestAddress
+                            ManifestContributionDirection.Decrement
+                            ranges
+                            counterRevision
+                            metadata
+                        with
+                    | Ok _ -> ()
+                    | Error graceError -> invalidOp graceError.Error
+            }
+
+        /// Supplies the exact relationship store and manifest counter to physical deletion.
+        member private this.PhysicalDeletionDependencies() : PhysicalDeletionDependencies =
+            {
+                EnumerateIncoming = readIncomingRelationship exactRelationships
+                Verify = fun relationship cancellationToken -> exactRelationships.VerifyAsync(relationship, cancellationToken)
+                EnsureAbsent = fun relationship cancellationToken -> exactRelationships.EnsureAbsentAsync(relationship, cancellationToken)
+                ReleaseManifest =
+                    fun relationship manifest metadata cancellationToken ->
+                        this.ReleaseManifestContribution(relationship, manifest, metadata, cancellationToken)
+                ConfirmManifestRelease = fun relationship metadata _ -> this.ConfirmManifestRelease(relationship, metadata)
+            }
+
+        /// Runs the paginated incoming check and restart-safe outgoing convergence for physical deletion.
+        member private this.ConvergePhysicalDeletion(metadata: EventMetadata, cancellationToken: CancellationToken) =
+            convergePhysicalDeletionWith (this.PhysicalDeletionDependencies()) directoryVersionDto metadata cancellationToken
+
+        /// Reclaims this DirectoryVersion if no retained Reference reaches it. Condemning persists `LogicalDeleted`, and
+        /// each removed child edge hands that child its own reclaim reminder.
+        member private this.Reclaim(metadata: EventMetadata, cancellationToken: CancellationToken) =
+            let directoryVersion = directoryVersionDto.DirectoryVersion
+
+            let condemn () =
+                task {
+                    let condemned: DirectoryVersionEvent =
+                        { Event = DirectoryVersionEventType.LogicalDeleted "Reclaimed: no retained Reference reaches it."; Metadata = metadata }
+
+                    // A failed write leaves this activation's state unresolved, so its next turn reads storage before
+                    // it releases anything or returns a snapshot for Reference or Save validation.
+                    match! this.ApplyEvent condemned with
+                    | Ok _ -> ()
+                    | Error graceError -> invalidOp graceError.Error
+                }
+                :> Task
+
+            let scheduleChildReclaim (relationship: ParentChildRelationship) =
+                scheduleReclaimAsync
+                    (childReclaimReminderId relationship)
+                    relationship.ChildDirectoryVersionId
+                    directoryVersion.OwnerId
+                    directoryVersion.OrganizationId
+                    relationship.RepositoryId
+                    $"Parent DirectoryVersion {relationship.ParentDirectoryVersionId} was reclaimed."
+                    metadata.CorrelationId
+
+            reclaimWith (this.PhysicalDeletionDependencies()) condemn scheduleChildReclaim directoryVersionDto metadata cancellationToken
+
+        /// Converts a retained physical-deletion disposition into a retryable actor error.
+        member private this.PhysicalDeletionError(disposition, correlationId) =
+            let message =
+                match disposition with
+                | BlockedByIncomingRelationship -> "DirectoryVersion physical deletion is blocked by a current incoming relationship."
+                | OutgoingRelationshipStillPresent -> "DirectoryVersion physical deletion retained state because outgoing exact evidence is still present."
+                | WaitingForManifestCounterCapacity ->
+                    "DirectoryVersion physical deletion is waiting for a manifest counter to confirm earlier removals; retry later."
+                | ReadyToClear -> invalidArg (nameof disposition) "Ready-to-clear physical deletion is not an error."
+
+            (GraceError.Create message correlationId)
+                .enhance ("IsRetryable", "true")
 
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
@@ -670,6 +1156,7 @@ module DirectoryVersion =
             member this.ReceiveReminderAsync(reminder: ReminderDto) : Task<Result<unit, GraceError>> =
                 task {
                     this.correlationId <- reminder.CorrelationId
+                    do! this.EnsureStateResolvedAsync()
 
                     match reminder.ReminderType, reminder.State with
                     | ReminderTypes.DeleteCachedState, ReminderState.DirectoryVersionDeleteCachedState reminderState ->
@@ -677,8 +1164,7 @@ module DirectoryVersion =
 
                         let directoryVersion = directoryVersionDto.DirectoryVersion
 
-                        let repositoryActorProxy =
-                            Repository.CreateActorProxy directoryVersion.OrganizationId directoryVersion.RepositoryId reminderState.CorrelationId
+                        let repositoryActorProxy = Repository.CreateActorProxy directoryVersion.RepositoryId reminderState.CorrelationId
 
                         let! repositoryDto = repositoryActorProxy.Get reminderState.CorrelationId
 
@@ -716,15 +1202,20 @@ module DirectoryVersion =
                     | ReminderTypes.DeleteZipFile, ReminderState.DirectoryVersionDeleteZipFile reminderState ->
                         this.correlationId <- reminderState.CorrelationId
 
-                        let directoryVersion = directoryVersionDto.DirectoryVersion
+                        // Reclaim can clear the DTO before delivery. Use the same identities that routed the reminder.
+                        let repositoryId = reminder.RepositoryId
+                        let directoryVersionId = this.GetPrimaryKey()
 
-                        let repositoryActorProxy =
-                            Repository.CreateActorProxy directoryVersion.OrganizationId directoryVersion.RepositoryId reminderState.CorrelationId
+                        let repositoryActorProxy = Repository.CreateActorProxy repositoryId reminderState.CorrelationId
 
                         let! repositoryDto = repositoryActorProxy.Get reminderState.CorrelationId
 
-                        // Delete zip file for this directory version.
-                        let blobName = getZipFileBlobName directoryVersion.DirectoryVersionId
+                        if repositoryId = Guid.Empty
+                           || directoryVersionId = Guid.Empty
+                           || repositoryDto.RepositoryId <> repositoryId then
+                            invalidOp "Cannot resolve the repository and directory version for ZIP cleanup."
+
+                        let blobName = getZipFileBlobName directoryVersionId
                         let! zipFileBlobClient = getAzureBlobClient repositoryDto blobName reminderState.CorrelationId
 
                         let! deleted = zipFileBlobClient.DeleteIfExistsAsync()
@@ -735,8 +1226,8 @@ module DirectoryVersion =
                                 getCurrentInstantExtended (),
                                 getMachineName,
                                 reminderState.CorrelationId,
-                                directoryVersionDto.DirectoryVersion.RepositoryId,
-                                directoryVersionDto.DirectoryVersion.DirectoryVersionId,
+                                repositoryId,
+                                directoryVersionId,
                                 reminderState.DeleteReason
                             )
                         else
@@ -745,8 +1236,8 @@ module DirectoryVersion =
                                 getCurrentInstantExtended (),
                                 getMachineName,
                                 reminderState.CorrelationId,
-                                directoryVersionDto.DirectoryVersion.RepositoryId,
-                                directoryVersionDto.DirectoryVersion.DirectoryVersionId,
+                                repositoryId,
+                                directoryVersionId,
                                 reminderState.DeleteReason
                             )
 
@@ -754,21 +1245,70 @@ module DirectoryVersion =
                     | ReminderTypes.PhysicalDeletion, ReminderState.DirectoryVersionPhysicalDeletion reminderState ->
                         this.correlationId <- reminderState.CorrelationId
 
-                        // Delete saved state for this actor.
-                        do! state.ClearStateAsync()
+                        let metadata = EventMetadata.New reminderState.CorrelationId "DirectoryVersionPhysicalDeletionReminder"
 
-                        log.LogInformation(
-                            "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; Deleted state for directory version; RepositoryId: {RepositoryId}; DirectoryVersionId: {DirectoryVersionId}; deleteReason: {deleteReason}.",
-                            getCurrentInstantExtended (),
-                            getMachineName,
-                            reminderState.CorrelationId,
-                            directoryVersionDto.DirectoryVersion.RepositoryId,
-                            directoryVersionDto.DirectoryVersion.DirectoryVersionId,
-                            reminderState.DeleteReason
-                        )
+                        if directoryVersionDto.DirectoryVersion.CreatedAt = DirectoryVersion.Default.CreatedAt then
+                            // Nothing is stored for this DirectoryVersion: an earlier reminder already deleted it, so
+                            // this one is complete. Converging again would query with an empty RepositoryId and fail
+                            // on every delivery, leaving the reminder due forever.
+                            log.LogInformation(
+                                "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; Physical-deletion reminder {ReminderId} found the directory version already deleted; Actor: {ActorId}.",
+                                getCurrentInstantExtended (),
+                                getMachineName,
+                                reminderState.CorrelationId,
+                                reminder.ReminderId,
+                                reminder.ActorId
+                            )
 
-                        this.DeactivateOnIdle()
-                        return Ok()
+                            return Ok()
+                        else
+                            match! this.Reclaim(metadata, CancellationToken.None) with
+                            | BlockedByIncomingRelationship ->
+                                // A retained Reference still reaches this DirectoryVersion, so this reminder is done.
+                                // Whichever deletion makes it unreachable schedules the next one.
+                                log.LogInformation(
+                                    "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; Kept directory version that a retained Reference still reaches; RepositoryId: {RepositoryId}; DirectoryVersionId: {DirectoryVersionId}.",
+                                    getCurrentInstantExtended (),
+                                    getMachineName,
+                                    reminderState.CorrelationId,
+                                    directoryVersionDto.DirectoryVersion.RepositoryId,
+                                    directoryVersionDto.DirectoryVersion.DirectoryVersionId
+                                )
+
+                                return Ok()
+                            | ReadyToClear when stateWrite <> StateWriteOutcome.Known ->
+                                // Storage holds the condemn, but no read has returned it yet. Clearing under an
+                                // out-of-date ETag would fail, so this waits for a later pass.
+                                return
+                                    Error(
+                                        (GraceError.Create
+                                            "DirectoryVersion state is still being confirmed after a failed write; retry."
+                                            reminderState.CorrelationId)
+                                            .enhance ("IsRetryable", "true")
+                                    )
+                            | ReadyToClear ->
+                                do! state.ClearStateAsync()
+
+                                log.LogInformation(
+                                    "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; Deleted state for directory version; RepositoryId: {RepositoryId}; DirectoryVersionId: {DirectoryVersionId}; deleteReason: {deleteReason}.",
+                                    getCurrentInstantExtended (),
+                                    getMachineName,
+                                    reminderState.CorrelationId,
+                                    directoryVersionDto.DirectoryVersion.RepositoryId,
+                                    directoryVersionDto.DirectoryVersion.DirectoryVersionId,
+                                    reminderState.DeleteReason
+                                )
+
+                                // This activation now reflects the deleted state, so a later reminder here completes too.
+                                directoryVersionDto <- DirectoryVersionDto.Default
+                                this.DeactivateActorOnIdle()
+                                return Ok()
+                            | disposition ->
+                                // Every other disposition, a full manifest counter included, is a retryable wait. This
+                                // grain calls no other reminder from its turn: the delivering reminder itself defers its
+                                // next attempt once this answer reaches it, so a reminder that is waiting on this grain
+                                // can never also be waited on by it.
+                                return Error(this.PhysicalDeletionError(disposition, reminderState.CorrelationId))
                     | reminderType, state ->
                         return
                             Error(
@@ -779,13 +1319,40 @@ module DirectoryVersion =
                             )
                 }
 
+        /// Resolves a state write whose outcome is unknown before this activation acts on its state, admits a new
+        /// reference, or answers a read of it. Storage then holds this activation's state, including the failed write,
+        /// so a condemn whose write failed is durable before anything is released. Until storage answers, this throws.
+        member private this.EnsureStateResolvedAsync() : Task =
+            task {
+                if stateWrite <> StateWriteOutcome.Known then
+                    let! knowledge =
+                        StateWriteOutcome.resolveAsync state stateWrite (fun (left: DirectoryVersionEvent) right ->
+                            StateWriteOutcome.sameMetadata left.Metadata right.Metadata)
+
+                    stateWrite <- knowledge
+
+                    directoryVersionDto <-
+                        state.State
+                        |> Seq.fold
+                            (fun directoryVersionDto directoryVersionEvent ->
+                                directoryVersionDto
+                                |> DirectoryVersionDto.UpdateDto directoryVersionEvent)
+                            DirectoryVersionDto.Default
+            }
+
         /// Applies one persisted DirectoryVersion event to this activation's in-memory state.
         member private this.ApplyEvent directoryVersionEvent =
             task {
                 try
+                    // A write waits until storage is known to hold this activation's state and its ETag is current.
+                    if stateWrite <> StateWriteOutcome.Known then
+                        invalidOp "DirectoryVersion state is still being confirmed after a failed write; retry."
+
                     // Add the event to the list of events, and save it to actor state.
                     state.State.Add(directoryVersionEvent)
+                    stateWrite <- StateWriteOutcome.Unknown
                     do! state.WriteStateAsync()
+                    stateWrite <- StateWriteOutcome.Known
 
                     // Update the Dto with the event.
                     directoryVersionDto <-
@@ -835,9 +1402,13 @@ module DirectoryVersion =
             member this.Exists correlationId =
                 this.correlationId <- correlationId
 
-                (directoryVersionDto.DirectoryVersion.DirectoryVersionId
-                 <> DirectoryVersion.Default.DirectoryVersionId)
-                |> returnTask
+                task {
+                    do! this.EnsureStateResolvedAsync()
+
+                    return
+                        directoryVersionDto.DirectoryVersion.DirectoryVersionId
+                        <> DirectoryVersion.Default.DirectoryVersionId
+                }
 
             /// Removes or invalidates delete data from the DirectoryVersion actor state.
             member this.Delete correlationId =
@@ -849,7 +1420,11 @@ module DirectoryVersion =
             /// Returns the current DirectoryVersion actor state snapshot.
             member this.Get correlationId =
                 this.correlationId <- correlationId
-                directoryVersionDto |> returnTask
+
+                task {
+                    do! this.EnsureStateResolvedAsync()
+                    return directoryVersionDto
+                }
 
             /// Returns the creation timestamp recorded for this directory version.
             member this.GetCreatedAt correlationId =
@@ -893,7 +1468,7 @@ module DirectoryVersion =
                 task {
                     try
                         let directoryVersion = directoryVersionDto.DirectoryVersion
-                        let repositoryActorProxy = Repository.CreateActorProxy directoryVersion.OrganizationId directoryVersion.RepositoryId correlationId
+                        let repositoryActorProxy = Repository.CreateActorProxy directoryVersion.RepositoryId correlationId
                         let! repositoryDto = repositoryActorProxy.Get correlationId
 
                         // Get the blob client for the cached recursive directory versions file.
@@ -1051,11 +1626,7 @@ module DirectoryVersion =
                                 )
                             | Ok completeSubdirectoryVersionsList ->
                                 // Save the recursive results to Azure Blob Storage only after completeness is known.
-                                let repositoryActorProxy =
-                                    Repository.CreateActorProxy
-                                        directoryVersionDto.DirectoryVersion.OrganizationId
-                                        directoryVersionDto.DirectoryVersion.RepositoryId
-                                        correlationId
+                                let repositoryActorProxy = Repository.CreateActorProxy directoryVersionDto.DirectoryVersion.RepositoryId correlationId
 
                                 let! repositoryDto = repositoryActorProxy.Get correlationId
 
@@ -1408,10 +1979,7 @@ module DirectoryVersion =
                                     | SetRecursiveSize recursiveSize -> return Ok(RecursiveSizeSet recursiveSize)
                                     | DeleteLogical deleteReason ->
                                         let repositoryActorProxy =
-                                            Repository.CreateActorProxy
-                                                directoryVersionDto.DirectoryVersion.OrganizationId
-                                                directoryVersionDto.DirectoryVersion.RepositoryId
-                                                metadata.CorrelationId
+                                            Repository.CreateActorProxy directoryVersionDto.DirectoryVersion.RepositoryId metadata.CorrelationId
 
                                         let! repositoryDto = repositoryActorProxy.Get metadata.CorrelationId
 
@@ -1428,13 +1996,33 @@ module DirectoryVersion =
 
                                         return Ok(LogicalDeleted deleteReason)
                                     | DeletePhysical ->
-                                        do! state.ClearStateAsync()
-                                        this.DeactivateOnIdle()
-                                        return Ok(PhysicalDeleted)
+                                        match! this.ConvergePhysicalDeletion(metadata, CancellationToken.None) with
+                                        | ReadyToClear -> return Ok PhysicalDeleted
+                                        | disposition -> return Error(this.PhysicalDeletionError(disposition, metadata.CorrelationId))
                                     | Undelete -> return Ok(Undeleted)
                                 }
 
                             match event with
+                            | Ok PhysicalDeleted ->
+                                let directoryVersion = directoryVersionDto.DirectoryVersion
+                                let directoryVersionEvent: DirectoryVersionEvent = { Event = PhysicalDeleted; Metadata = metadata }
+                                do! publishGraceEvent (GraceEvent.DirectoryVersionEvent directoryVersionEvent) metadata
+
+                                if stateWrite <> StateWriteOutcome.Known then
+                                    invalidOp "DirectoryVersion state is still being confirmed after a failed write; retry."
+
+                                do! state.ClearStateAsync()
+                                directoryVersionDto <- DirectoryVersionDto.Default
+                                this.DeactivateActorOnIdle()
+
+                                return
+                                    Ok(
+                                        (GraceReturnValue.Create "Directory version command succeeded." metadata.CorrelationId)
+                                            .enhance(nameof RepositoryId, directoryVersion.RepositoryId)
+                                            .enhance(nameof DirectoryVersionId, directoryVersion.DirectoryVersionId)
+                                            .enhance(nameof Sha256Hash, directoryVersion.Sha256Hash)
+                                            .enhance (nameof DirectoryVersionEventType, getDiscriminatedUnionFullName PhysicalDeleted)
+                                    )
                             | Ok event -> return! this.ApplyEvent { Event = event; Metadata = metadata }
                             | Error error -> return Error error
                         with
@@ -1447,6 +2035,7 @@ module DirectoryVersion =
                     try
                         this.correlationId <- metadata.CorrelationId
                         currentCommand <- getDiscriminatedUnionCaseName command
+                        do! this.EnsureStateResolvedAsync()
 
                         let normalizedCommand =
                             match command with
@@ -1569,7 +2158,17 @@ module DirectoryVersion =
                             archive.Dispose() // Dispose the archive before uploading to ensure it's properly flushed to the disk.
                             let! zipFileBlobClient = getAzureBlobClient repositoryDto zipFileBlobName correlationId
                             use tempZipFileStream = File.OpenRead(tempZipPath)
-                            let! response = zipFileBlobClient.UploadAsync(tempZipFileStream)
+                            let! sha256, blake3 = computeHashesForFile tempZipFileStream zipFileName
+                            let size = tempZipFileStream.Length
+                            tempZipFileStream.Position <- 0L
+
+                            let metadata = Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                            metadata["zip_sha256hash"] <- sha256
+                            metadata["zip_blake3hash"] <- blake3
+                            metadata["zip_size"] <- string size
+
+                            let options = BlobUploadOptions(Metadata = metadata)
+                            let! response = zipFileBlobClient.UploadAsync(tempZipFileStream, options)
                             ()
                         finally
                             // Step 5: Delete the local ZIP file
@@ -1578,7 +2177,7 @@ module DirectoryVersion =
 
                 task {
                     logToConsole $"In GetZipFileUri: DirectoryVersionId: {directoryVersion.DirectoryVersionId}; RelativePath: {directoryVersion.RelativePath}."
-                    let repositoryActorProxy = Repository.CreateActorProxy directoryVersion.OrganizationId directoryVersion.RepositoryId correlationId
+                    let repositoryActorProxy = Repository.CreateActorProxy directoryVersion.RepositoryId correlationId
                     let! repositoryDto = repositoryActorProxy.Get correlationId
 
                     let blobName = getZipFileBlobName directoryVersion.DirectoryVersionId

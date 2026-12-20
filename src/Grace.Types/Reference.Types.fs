@@ -39,7 +39,8 @@ module Reference =
             Blake3Hash: Blake3Hash *
             ReferenceType: ReferenceType *
             ReferenceText: ReferenceText *
-            Links: ReferenceLinkType seq
+            Links: ReferenceLinkType seq *
+            LibraryAnchor: Library.LibraryAnchor option
         | AddLink of link: ReferenceLinkType
         | RemoveLink of link: ReferenceLinkType
         | DeleteLogical of force: bool * DeleteReason: DeleteReason
@@ -64,7 +65,10 @@ module Reference =
             Blake3Hash: Blake3Hash *
             ReferenceType: ReferenceType *
             ReferenceText: ReferenceText *
-            Links: ReferenceLinkType seq
+            Links: ReferenceLinkType seq *
+            /// Internal metadata: the Library state the Reference was created against, when its creation path read the
+            /// Library catalog. Skippable so Created events stored before anchors existed still load, as Skip.
+            LibraryAnchor: System.Text.Json.Serialization.Skippable<Library.LibraryAnchor>
         | LinkAdded of link: ReferenceLinkType
         | LinkRemoved of link: ReferenceLinkType
         | LogicalDeleted of force: bool * DeleteReason: DeleteReason
@@ -142,39 +146,6 @@ module Reference =
                 DeleteReason = String.Empty
             }
 
-        /// Recovers full root directory hashes when an older reference stored only a SHA-256 prefix.
-        static member TryGetLegacyRootDirectoryHashRepair directoryId sha256Hash blake3Hash (directoryVersion: DirectoryVersion) =
-            let rootRelativePath = directoryVersion.RelativePath
-
-            let isRootDirectoryRelativePath =
-                rootRelativePath = Constants.RootDirectoryPath
-                || rootRelativePath = RelativePath "/"
-
-            let referenceSha256Hash = string sha256Hash
-            let rootSha256Hash = string directoryVersion.Sha256Hash
-
-            let referenceSha256MatchesRoot =
-                not (String.IsNullOrWhiteSpace referenceSha256Hash)
-                && rootSha256Hash.StartsWith(referenceSha256Hash, StringComparison.OrdinalIgnoreCase)
-
-            if
-                String.IsNullOrWhiteSpace(string blake3Hash)
-                && directoryVersion.DirectoryVersionId = directoryId
-                && isRootDirectoryRelativePath
-                && referenceSha256MatchesRoot
-                && not (String.IsNullOrWhiteSpace(string directoryVersion.Blake3Hash))
-            then
-                Some(directoryVersion.Sha256Hash, directoryVersion.Blake3Hash)
-            else
-                None
-
-        /// Returns a reference DTO with repaired root directory hashes when legacy data can be matched safely.
-        static member HydrateLegacyRootDirectoryHash directoryVersion referenceDto =
-            match ReferenceDto.TryGetLegacyRootDirectoryHashRepair referenceDto.DirectoryId referenceDto.Sha256Hash referenceDto.Blake3Hash directoryVersion
-                with
-            | Some (fullSha256Hash, blake3Hash) -> { referenceDto with Sha256Hash = fullSha256Hash; Blake3Hash = blake3Hash }, true
-            | None -> referenceDto, false
-
         /// Updates the ReferenceDto based on the ReferenceEvent.
         static member UpdateDto referenceEvent currentReferenceDto =
             let newReferenceDto =
@@ -189,7 +160,14 @@ module Reference =
                            blake3Hash,
                            referenceType,
                            referenceText,
-                           links) ->
+                           links,
+                           _) ->
+                    if String.IsNullOrWhiteSpace(string sha256Hash) then
+                        invalidArg (nameof Sha256Hash) "Reference Created events must include the root DirectoryVersion Sha256Hash."
+
+                    if String.IsNullOrWhiteSpace(string blake3Hash) then
+                        invalidArg (nameof Blake3Hash) "Reference Created events must include the root DirectoryVersion Blake3Hash."
+
                     { currentReferenceDto with
                         ReferenceId = referenceId
                         OwnerId = ownerId
@@ -251,3 +229,104 @@ module Reference =
                 | Undeleted -> { currentReferenceDto with DeletedAt = None; DeleteReason = String.Empty }
 
             { newReferenceDto with UpdatedAt = Some referenceEvent.Metadata.Timestamp }
+
+    /// Couples one materialized branch root to the opaque cursor of the Reference that supplies it.
+    [<CLIMutable; GenerateSerializer>]
+    type ReferenceMaterializationBoundaryDto =
+        {
+            RepositoryId: RepositoryId
+            BranchId: BranchId
+            DirectoryId: DirectoryVersionId
+            Sha256Hash: Sha256Hash
+            Blake3Hash: Blake3Hash
+            EventCursor: string
+        }
+
+        /// Represents an initialized boundary value for serializers and client-side validation.
+        static member Default =
+            {
+                RepositoryId = RepositoryId.Empty
+                BranchId = BranchId.Empty
+                DirectoryId = DirectoryVersionId.Empty
+                Sha256Hash = Sha256Hash String.Empty
+                Blake3Hash = Blake3Hash String.Empty
+                EventCursor = String.Empty
+            }
+
+    /// Classifies why a Watch replay cursor cannot name a valid interval in the requested branch's References. A cursor
+    /// newer than every Reference is valid: it replays nothing.
+    type ReferenceReplayCursorFailure =
+        | Malformed = 0
+        | UnsupportedVersion = 1
+        | RepositoryMismatch = 3
+        | BranchMismatch = 4
+
+    /// Describes a same-branch Reference that current-branch Watch clients may inspect after server-side recomputation.
+    [<CLIMutable; GenerateSerializer>]
+    type CurrentBranchReferenceNotification =
+        {
+            ReferenceId: ReferenceId
+            OwnerId: OwnerId
+            OrganizationId: OrganizationId
+            RepositoryId: RepositoryId
+            BranchId: BranchId
+            BranchName: BranchName
+            DirectoryId: DirectoryVersionId
+            Sha256Hash: Sha256Hash
+            Blake3Hash: Blake3Hash
+            ReferenceType: ReferenceType
+            ReferenceText: ReferenceText
+            CorrelationId: CorrelationId
+        }
+
+        /// Represents an initialized notification payload for serializers and tests.
+        static member Default =
+            {
+                ReferenceId = ReferenceId.Empty
+                OwnerId = OwnerId.Empty
+                OrganizationId = OrganizationId.Empty
+                RepositoryId = RepositoryId.Empty
+                BranchId = BranchId.Empty
+                BranchName = BranchName String.Empty
+                DirectoryId = DirectoryVersionId.Empty
+                Sha256Hash = Sha256Hash String.Empty
+                Blake3Hash = Blake3Hash String.Empty
+                ReferenceType = ReferenceType.Save
+                ReferenceText = ReferenceText String.Empty
+                CorrelationId = String.Empty
+            }
+
+        /// Reports whether the Reference can wake same-branch Watch clients for remote materialization.
+        static member IsEligibleReferenceType referenceType =
+            match referenceType with
+            | ReferenceType.Commit
+            | ReferenceType.Checkpoint
+            | ReferenceType.Save -> true
+            | ReferenceType.Promotion
+            | ReferenceType.Tag
+            | ReferenceType.External
+            | ReferenceType.Rebase -> false
+
+    /// Carries one eligible Reference together with its opaque cursor, which names the Reference's creation time.
+    [<CLIMutable; GenerateSerializer>]
+    type ReferenceReplayEventDto =
+        {
+            EventCursor: string
+            Reference: CurrentBranchReferenceNotification
+        }
+
+        /// Represents an initialized replay event for serializers and generated clients.
+        static member Default = { EventCursor = String.Empty; Reference = CurrentBranchReferenceNotification.Default }
+
+    /// Closes one Watch replay interval: the eligible References created after the client's cursor, oldest first.
+    [<CLIMutable; GenerateSerializer>]
+    type ReferenceReplayDto =
+        {
+            RepositoryId: RepositoryId
+            BranchId: BranchId
+            Events: ReferenceReplayEventDto array
+            ScannedThroughCursor: string
+        }
+
+        /// Represents an initialized replay response for serializers and generated clients.
+        static member Default = { RepositoryId = RepositoryId.Empty; BranchId = BranchId.Empty; Events = Array.empty; ScannedThroughCursor = String.Empty }

@@ -15,6 +15,8 @@ open Grace.Shared.Utilities
 open MessagePack
 open Microsoft.AspNetCore
 open Microsoft.AspNetCore.Hosting
+open Microsoft.AspNetCore.Hosting.Server
+open Microsoft.AspNetCore.Hosting.Server.Features
 open Microsoft.AspNetCore.Server.Kestrel.Core
 open Microsoft.Azure.Cosmos
 open Microsoft.Extensions.Configuration
@@ -22,6 +24,7 @@ open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Hosting
 open Microsoft.Extensions.Logging
 open Microsoft.Extensions.Caching.Memory
+open Microsoft.Extensions.Options
 open Orleans
 open Orleans.Clustering.AzureStorage
 open Orleans.Hosting
@@ -61,7 +64,22 @@ module OrleansFsharpFix =
 module Program =
 
     [<InternalsVisibleTo("Host")>]
+    [<InternalsVisibleTo("Grace.Server.Unit.Tests")>]
     do ()
+
+    /// Library Control requires exactly one /PartitionKey path.
+    let internal validateScalarCosmosPartitionKey containerName (paths: IReadOnlyList<string>) =
+        if
+            isNull paths || paths.Count <> 1
+            || not (String.Equals(paths[0], "/PartitionKey", StringComparison.Ordinal))
+        then
+            let actual = if isNull paths then "unavailable" else String.Join(", ", paths)
+
+            raise (
+                OrleansConfigurationException(
+                    $"Cosmos container '{containerName}' requires the single partition-key path /PartitionKey. Actual paths: {actual}."
+                )
+            )
 
     /// Represents file logger used by Grace Server APIs and background services.
     type FileLogger(name: string, minLevel: LogLevel, writer: StreamWriter, scopeProvider: unit -> IExternalScopeProvider) =
@@ -163,6 +181,68 @@ module Program =
             logToConsole $"Loading environment variables from {path}."
             DotEnv.Load(DotEnvOptions(envFilePaths = [| path |], ignoreExceptions = true))
 
+    /// Reads the Orleans silo and gateway ports a hosted test run assigns. Without them the silo keeps Orleans' default
+    /// ports, as DebugLocal and deployed servers do. Setting only one, or a value that isn't a port, stops startup.
+    let tryGetOrleansPorts (configuration: IConfiguration) =
+        let read name =
+            match configuration[getConfigKey name] with
+            | value when String.IsNullOrWhiteSpace value -> None
+            | value ->
+                match Int32.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture) with
+                | true, port when port >= 1 && port <= 65535 -> Some port
+                | _ -> invalidOp $"{name} must be a port number from 1 to 65535, not '{value}'."
+
+        match read EnvironmentVariables.OrleansSiloPort, read EnvironmentVariables.OrleansGatewayPort with
+        | Some siloPort, Some gatewayPort when siloPort = gatewayPort ->
+            invalidOp $"{EnvironmentVariables.OrleansSiloPort} and {EnvironmentVariables.OrleansGatewayPort} must be different ports."
+        | Some siloPort, Some gatewayPort -> Some(siloPort, gatewayPort)
+        | None, None -> None
+        | _ -> invalidOp $"Set both {EnvironmentVariables.OrleansSiloPort} and {EnvironmentVariables.OrleansGatewayPort}, or neither."
+
+    /// Describes each Orleans port that this silo doesn't hold alone. Orleans listens with
+    /// SO_REUSEADDR, so on Windows a second silo starts on a port another silo holds without an error, and the first
+    /// silo gets the connections, including clients of the second silo's cluster. Exactly one listener on a port means
+    /// this silo holds it alone.
+    let describeSharedOrleansPorts (listeners: System.Net.IPEndPoint seq) (siloPort: int) (gatewayPort: int) =
+        [
+            "silo", siloPort
+            "gateway", gatewayPort
+        ]
+        |> List.choose (fun (name, port) ->
+            match listeners
+                  |> Seq.filter (fun listener -> listener.Port = port)
+                  |> Seq.length
+                with
+            | 1 -> None
+            | count -> Some $"Orleans {name} port {port} has {count} listeners on this machine")
+
+    /// Binds the configured silo and gateway ports to loopback and stops startup if another listener shares either port.
+    /// The AppHost supplies a leased port pair for hosted tests whose single-silo clusters stay on this machine.
+    let useOrleansPorts (siloBuilder: ISiloBuilder) (siloPort: int) (gatewayPort: int) =
+        siloBuilder
+            .Configure<EndpointOptions>(fun (options: EndpointOptions) ->
+                options.AdvertisedIPAddress <- System.Net.IPAddress.Loopback
+                options.SiloPort <- siloPort
+                options.GatewayPort <- gatewayPort)
+            // Orleans binds both ports before the Active stage, where startup tasks run by default.
+            .AddStartupTask(fun _ _ ->
+                let listeners =
+                    System
+                        .Net
+                        .NetworkInformation
+                        .IPGlobalProperties
+                        .GetIPGlobalProperties()
+                        .GetActiveTcpListeners()
+
+                match describeSharedOrleansPorts listeners siloPort gatewayPort with
+                | [] -> Task.CompletedTask
+                | shared ->
+                    invalidOp (
+                        String.Join("; ", shared)
+                        + ". Another process shares the port, so clients of this cluster could reach another one. Stop the process listening on it."
+                    ))
+        |> ignore
+
     /// Configures and builds the generic host for the Grace server application.
     let createHostBuilder (args: string []) (configuration: IConfiguration) =
         let storageEndpoints = AzureEnvironment.storageEndpoints
@@ -187,6 +267,7 @@ module Program =
 
         let orleansClusterId = configuration[getConfigKey EnvironmentVariables.OrleansClusterId]
         let orleansServiceId = configuration[getConfigKey EnvironmentVariables.OrleansServiceId]
+        let orleansPorts = tryGetOrleansPorts configuration
 
         /// Lowers Azure Table retry timeouts during local or Azure debug runs so Orleans startup fails quickly.
         let createTableClientOptions () =
@@ -226,6 +307,65 @@ module Program =
                 poll 0
             | _ -> ()
 
+        /// Waits for local provisioning and checks the primary and Library Control layouts before Orleans can write state.
+        let waitForCosmosReady (client: CosmosClient) databaseName containerName primary scalar =
+            let local =
+                AzureEnvironment.debugEnvironment
+                |> Option.exists (fun value -> value.Equals("Local", StringComparison.OrdinalIgnoreCase))
+
+            if local || primary || scalar then
+                let sw = Stopwatch.StartNew()
+                let timeout = TimeSpan.FromSeconds(60.0)
+                let delay = TimeSpan.FromSeconds(1.0)
+
+                /// Repeats the container probe while the local emulator finishes starting its query extension.
+                let rec poll attempt =
+                    try
+                        use response =
+                            client
+                                .GetContainer(databaseName, containerName)
+                                .ReadContainerStreamAsync()
+                                .GetAwaiter()
+                                .GetResult()
+
+                        response.EnsureSuccessStatusCode() |> ignore
+
+                        if primary || scalar then
+                            use metadata = JsonDocument.Parse(response.Content)
+                            let key = metadata.RootElement.GetProperty("partitionKey")
+
+                            let paths =
+                                key.GetProperty("paths").EnumerateArray()
+                                |> Seq.map (fun path -> path.GetString())
+                                |> Seq.toArray
+
+                            if scalar then
+                                validateScalarCosmosPartitionKey containerName paths
+                            elif paths
+                                 <> [|
+                                     "/PartitionKey"
+                                     "/PartitionKey2"
+                                     "/PartitionKey3"
+                                 |]
+                                 || key.GetProperty("kind").GetString() <> "MultiHash"
+                                 || key.GetProperty("version").GetInt32() <> 2 then
+                                invalidOp
+                                    $"Cosmos container {containerName} requires MultiHash v2 on /PartitionKey, /PartitionKey2, /PartitionKey3 in order. Select a fresh container."
+
+                        logToConsole $"Cosmos DB container '{containerName}' ready after {attempt} attempt(s)."
+                    with
+                    | :? OrleansConfigurationException
+                    | :? InvalidOperationException -> reraise ()
+                    | ex ->
+                        if not local || sw.Elapsed >= timeout then
+                            logToConsole $"Cosmos DB endpoint was not ready after {timeout.TotalSeconds} seconds: {ex.Message}"
+                            reraise ()
+                        else
+                            Thread.Sleep(delay)
+                            poll (attempt + 1)
+
+                poll 0
+
         let logDirectory =
             let directoryValue = Environment.GetEnvironmentVariable EnvironmentVariables.GraceLogDirectory
 
@@ -246,11 +386,41 @@ module Program =
 
         logToConsole $"Grace Server logs will be written to {logFilePath}"
 
+        /// Applies the shared Cosmos client and fixed HPK-depth configuration to one Orleans storage purpose.
+        let configureCosmosGrainStorage containerName partitionKeyLevelCount (options: CosmosGrainStorageOptions) =
+            options.ContainerName <- containerName
+            options.DatabaseName <- configuration[getConfigKey EnvironmentVariables.AzureCosmosDBDatabaseName]
+            options.PartitionKeyLevelCount <- partitionKeyLevelCount
+            options.IsResourceCreationEnabled <- false
+
+            options.ConfigureCosmosClient (fun (serviceProvider: IServiceProvider) ->
+                let client = serviceProvider.GetRequiredService<CosmosClient>()
+                waitForCosmosReady client options.DatabaseName options.ContainerName false (partitionKeyLevelCount = 1)
+                ValueTask.FromResult(client))
+
+        /// Registers one parameterized document-id provider without creating a type per partition depth.
+        let registerLibraryDocumentProvider (siloBuilder: ISiloBuilder) name depth =
+            siloBuilder.Services.AddKeyedSingleton<IDocumentIdProvider>(
+                name,
+                Func<IServiceProvider, obj, IDocumentIdProvider> (fun serviceProvider _ ->
+                    LibraryPersistence.GraceDocumentIdProvider(serviceProvider.GetRequiredService<IOptions<ClusterOptions>>(), depth) :> IDocumentIdProvider)
+            )
+            |> ignore
+
         let hostBuilder = Host.CreateDefaultBuilder(args)
 
         hostBuilder
             .UseContentRoot(Directory.GetCurrentDirectory())
             .UseOrleans(fun siloBuilder ->
+                siloBuilder.Services.AddKeyedSingleton<IDocumentIdProvider, GraceDocumentIdProvider>(GraceActorStorage)
+                |> ignore
+
+                registerLibraryDocumentProvider siloBuilder LibraryPersistence.ControlStorageName 1
+                registerLibraryDocumentProvider siloBuilder LibraryPersistence.ChangesStorageName 2
+                registerLibraryDocumentProvider siloBuilder LibraryPersistence.CurrentStorageName 2
+                registerLibraryDocumentProvider siloBuilder LibraryPersistence.ReceiptsStorageName 3
+                registerLibraryDocumentProvider siloBuilder LibraryPersistence.BaselinesStorageName 3
+
                 siloBuilder
                     .Configure<ClusterMembershipOptions>(fun (options: ClusterMembershipOptions) ->
                         options.DefunctSiloExpiration <- TimeSpan.FromMinutes(5.0)
@@ -296,6 +466,7 @@ module Program =
                     .AddCosmosGrainStorage(
                         GraceActorStorage,
                         (fun (options: CosmosGrainStorageOptions) ->
+                            options.PartitionKeyLevelCount <- 3
                             options.ContainerName <- configuration[getConfigKey EnvironmentVariables.AzureCosmosDBContainerName]
                             options.DatabaseName <- configuration[getConfigKey EnvironmentVariables.AzureCosmosDBDatabaseName]
 
@@ -328,6 +499,7 @@ module Program =
                                             logToConsole "Creating custom HttpClient for Cosmos DB."
 
                                             let handler = new HttpClientHandler()
+
                                             handler.ServerCertificateCustomValidationCallback <- HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
 
                                             new HttpClient(handler, disposeHandler = true)
@@ -346,12 +518,38 @@ module Program =
 
                                         new CosmosClient(azureCosmosDBConnectionString, cosmosClientOptions)
 
-                                ValueTask.FromResult(cosmosClient))),
-                        typeof<GracePartitionKeyProvider>
+                                waitForCosmosReady cosmosClient options.DatabaseName options.ContainerName true false
+                                ValueTask.FromResult(cosmosClient)))
+                    )
+                    .AddCosmosGrainStorage(
+                        LibraryPersistence.ControlStorageName,
+                        fun options -> configureCosmosGrainStorage LibraryPersistence.ControlContainerName 1 options
+                    )
+                    .AddCosmosGrainStorage(
+                        LibraryPersistence.ChangesStorageName,
+                        fun options -> configureCosmosGrainStorage LibraryPersistence.ChangesContainerName 2 options
+                    )
+                    .AddCosmosGrainStorage(
+                        LibraryPersistence.CurrentStorageName,
+                        fun options -> configureCosmosGrainStorage LibraryPersistence.CurrentContainerName 2 options
+                    )
+                    .AddCosmosGrainStorage(
+                        LibraryPersistence.ReceiptsStorageName,
+                        fun options -> configureCosmosGrainStorage LibraryPersistence.ReceiptsContainerName 3 options
+                    )
+                    .AddCosmosGrainStorage(
+                        LibraryPersistence.BaselinesStorageName,
+                        fun options -> configureCosmosGrainStorage LibraryPersistence.BaselinesContainerName 3 options
                     )
                     .AddActivityPropagation()
 
                 |> ignore
+
+                match orleansPorts with
+                | Some (siloPort, gatewayPort) ->
+                    logToConsole $"Orleans silo port {siloPort} and gateway port {gatewayPort}, set by the hosted test run."
+                    useOrleansPorts siloBuilder siloPort gatewayPort
+                | None -> ()
 
                 let diffContainerName =
                     let configuredDiffContainerName = configuration[getConfigKey EnvironmentVariables.DiffContainerName]
@@ -445,6 +643,26 @@ module Program =
                 logToConsole "Configuration settings saved in memory cache."
 
                 use host = createHostBuilder args configuration
+
+                // A process started on port 0 records the port it bound, so whoever started it can reach it.
+                match configuration[EnvironmentVariables.GraceListenAddressFile] with
+                | path when not (String.IsNullOrWhiteSpace path) ->
+                    host
+                        .Services
+                        .GetRequiredService<IHostApplicationLifetime>()
+                        .ApplicationStarted
+                        .Register(fun () ->
+                            let addresses =
+                                host
+                                    .Services
+                                    .GetRequiredService<IServer>()
+                                    .Features
+                                    .Get<IServerAddressesFeature>()
+                                    .Addresses
+
+                            writeListenAddressFile path addresses)
+                    |> ignore
+                | _ -> ()
 
                 // Placing some much-used services into ApplicationContext where they're easy to find.
                 Context.setHostServiceProvider host.Services

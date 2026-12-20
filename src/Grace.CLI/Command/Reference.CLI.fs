@@ -160,7 +160,7 @@ module Reference =
 
         let referenceType =
             (new Option<String>(OptionName.ReferenceType, Required = false, Description = "The type of reference.", Arity = ArgumentArity.ExactlyOne))
-                .AcceptOnlyFromAmong(listCases<ReferenceType> ())
+                .AcceptOnlyFromAmong(ReferenceType.Names)
 
         let fullSha = HashOptions.deprecatedFullSha
 
@@ -449,6 +449,16 @@ module Reference =
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
 
+    /// Reads an explicit retry identity or allocates one stable ReferenceId for this CLI invocation.
+    let internal getOrCreateReferenceId (parseResult: ParseResult) =
+        let optionResult = parseResult.GetResult(Options.referenceId)
+
+        if isNull optionResult then
+            ReferenceId.NewGuid()
+        else
+            let referenceId = parseResult.GetValue(Options.referenceId)
+            if referenceId = ReferenceId.Empty then ReferenceId.NewGuid() else referenceId
+
     /// Builds command objects or parameters for execution.
     let buildAssignParameters (parseResult: ParseResult) : Parameters.Branch.AssignParameters =
         let graceIds = parseResult |> getNormalizedIdsAndNames
@@ -479,6 +489,7 @@ module Reference =
             RepositoryName = graceIds.RepositoryName,
             BranchId = graceIds.BranchIdString,
             BranchName = graceIds.BranchName,
+            ReferenceId = getOrCreateReferenceId parseResult,
             DirectoryVersionId = directoryVersionId,
             Sha256Hash = sha256Hash,
             Blake3Hash = blake3Hash,
@@ -617,18 +628,7 @@ module Reference =
             try
                 if parseResult |> verbose then printParseResult parseResult
 
-                let referenceId =
-                    if
-                        not
-                        <| isNull (parseResult.GetResult(Options.referenceId))
-                    then
-                        parseResult
-                            .GetValue(Options.referenceId)
-                            .ToString()
-                    else
-                        String.Empty
-
-                let graceIds = parseResult |> getNormalizedIdsAndNames
+                let referenceId = getOrCreateReferenceId parseResult
 
                 let validateIncomingParameters =
                     parseResult
@@ -637,6 +637,7 @@ module Reference =
 
                 match validateIncomingParameters with
                 | Ok _ ->
+                    let! graceIds = getDirectoryWriteIds parseResult
                     //let sha256Bytes = SHA256.HashData(Encoding.ASCII.GetBytes(rnd.NextInt64().ToString("x8")))
                     //let sha256Hash = Seq.fold (fun (sb: StringBuilder) currentByte ->
                     //    sb.Append(sprintf $"{currentByte:X2}")) (StringBuilder(sha256Bytes.Length)) sha256Bytes
@@ -731,6 +732,7 @@ module Reference =
                                             if newFileVersions.Count() > 0 then
                                                 let getUploadMetadataForFilesParameters =
                                                     GetUploadMetadataForFilesParameters(
+                                                        BranchId = graceIds.BranchIdString,
                                                         OwnerId = graceIds.OwnerIdString,
                                                         OwnerName = graceIds.OwnerName,
                                                         OrganizationId = graceIds.OrganizationIdString,
@@ -757,14 +759,7 @@ module Reference =
                                             let mutable lastDirectoryVersionUpload = newGraceStatus.LastSuccessfulDirectoryVersionUpload
 
                                             if newDirectoryVersions.Count > 0 then
-                                                let saveParameters = SaveDirectoryVersionsParameters()
-                                                saveParameters.OwnerId <- graceIds.OwnerIdString
-                                                saveParameters.OwnerName <- graceIds.OwnerName
-                                                saveParameters.OrganizationId <- graceIds.OrganizationIdString
-                                                saveParameters.OrganizationName <- graceIds.OrganizationName
-                                                saveParameters.RepositoryId <- graceIds.RepositoryIdString
-                                                saveParameters.RepositoryName <- graceIds.RepositoryName
-                                                saveParameters.CorrelationId <- graceIds.CorrelationId
+                                                let saveParameters = directoryWriteParameters graceIds graceIds.CorrelationId
                                                 saveParameters.DirectoryVersionId <- $"{newGraceStatus.RootDirectoryId}"
 
                                                 let! savedDirectoryVersionsResult =
@@ -821,6 +816,7 @@ module Reference =
                                                 OrganizationName = graceIds.OrganizationName,
                                                 RepositoryId = graceIds.RepositoryIdString,
                                                 RepositoryName = graceIds.RepositoryName,
+                                                ReferenceId = referenceId,
                                                 DirectoryVersionId = rootDirectoryId,
                                                 Sha256Hash = rootDirectorySha256Hash,
                                                 Blake3Hash = rootDirectoryBlake3Hash,
@@ -868,6 +864,7 @@ module Reference =
 
                         let getUploadMetadataForFilesParameters =
                             GetUploadMetadataForFilesParameters(
+                                BranchId = graceIds.BranchIdString,
                                 OwnerId = graceIds.OwnerIdString,
                                 OwnerName = graceIds.OwnerName,
                                 OrganizationId = graceIds.OrganizationIdString,
@@ -888,14 +885,7 @@ module Reference =
                             | Ok returnValue -> returnValue.ReturnValue
                             | Error error -> raise (InvalidOperationException($"Error uploading files to object storage: {error.Error}"))
 
-                        let saveParameters = SaveDirectoryVersionsParameters()
-                        saveParameters.OwnerId <- graceIds.OwnerIdString
-                        saveParameters.OwnerName <- graceIds.OwnerName
-                        saveParameters.OrganizationId <- graceIds.OrganizationIdString
-                        saveParameters.OrganizationName <- graceIds.OrganizationName
-                        saveParameters.RepositoryId <- graceIds.RepositoryIdString
-                        saveParameters.RepositoryName <- graceIds.RepositoryName
-                        saveParameters.CorrelationId <- graceIds.CorrelationId
+                        let saveParameters = directoryWriteParameters graceIds graceIds.CorrelationId
 
                         let! savedDirectoryVersionsResult = getSavedDirectoryVersionsForRootDirectory previousGraceStatus.RootDirectoryId graceIds.CorrelationId
 
@@ -927,6 +917,7 @@ module Reference =
                                 OrganizationName = graceIds.OrganizationName,
                                 RepositoryId = graceIds.RepositoryIdString,
                                 RepositoryName = graceIds.RepositoryName,
+                                ReferenceId = referenceId,
                                 DirectoryVersionId = rootDirectoryVersion.DirectoryVersionId,
                                 Sha256Hash = rootDirectoryVersion.Sha256Hash,
                                 Blake3Hash = rootDirectoryVersion.Blake3Hash,
@@ -948,6 +939,7 @@ module Reference =
                 if parseResult |> verbose then printParseResult parseResult
 
                 let validateIncomingParameters = parseResult |> ReferenceValidations
+                let referenceId = getOrCreateReferenceId parseResult
                 let graceIds = parseResult |> getNormalizedIdsAndNames
 
                 match validateIncomingParameters with
@@ -1011,15 +1003,11 @@ module Reference =
                                                 //        ReferenceId = $"{branchDto.LatestCommit}", CorrelationId = parameters.CorrelationId)
                                                 //let! referenceResult = Branch.GetReference(getReferenceParameters)
 
-                                                let referenceIds = List<ReferenceId>()
+                                                let referenceIds =
+                                                    concreteReferenceIds [ branchDto.LatestCommit
+                                                                           branchDto.LatestPromotion ]
 
-                                                if branchDto.LatestCommit <> ReferenceDto.Default then
-                                                    referenceIds.Add(branchDto.LatestCommit.ReferenceId)
-
-                                                if branchDto.LatestPromotion <> ReferenceDto.Default then
-                                                    referenceIds.Add(branchDto.LatestPromotion.ReferenceId)
-
-                                                if referenceIds.Count > 0 then
+                                                if referenceIds.Length > 0 then
                                                     let getReferencesByReferenceIdParameters =
                                                         Parameters.Repository.GetReferencesByReferenceIdParameters(
                                                             OwnerId = graceIds.OwnerIdString,
@@ -1055,7 +1043,7 @@ module Reference =
                                                             t2.StartTask()
 
                                                             let promotionParameters =
-                                                                Parameters.Branch.CreateReferenceParameters(
+                                                                Parameters.Branch.PromoteParameters(
                                                                     BranchId = $"{parentBranchDto.BranchId}",
                                                                     OwnerId = graceIds.OwnerIdString,
                                                                     OwnerName = graceIds.OwnerName,
@@ -1063,9 +1051,13 @@ module Reference =
                                                                     OrganizationName = graceIds.OrganizationName,
                                                                     RepositoryId = graceIds.RepositoryIdString,
                                                                     RepositoryName = graceIds.RepositoryName,
+                                                                    ReferenceId = referenceId,
                                                                     DirectoryVersionId = latestPromotableReference.DirectoryId,
                                                                     Sha256Hash = latestPromotableReference.Sha256Hash,
+                                                                    Blake3Hash = latestPromotableReference.Blake3Hash,
                                                                     Message = message,
+                                                                    SourceBranchId = branchDto.BranchId,
+                                                                    BasedOn = branchDto.BasedOn.ReferenceId,
                                                                     CorrelationId = graceIds.CorrelationId
                                                                 )
 
@@ -1085,6 +1077,7 @@ module Reference =
                                                                         OwnerName = graceIds.OwnerName,
                                                                         OrganizationId = graceIds.OrganizationIdString,
                                                                         OrganizationName = graceIds.OrganizationName,
+                                                                        ReferenceId = ReferenceId.NewGuid(),
                                                                         BasedOn = promotionReferenceId
                                                                     )
 
@@ -1440,6 +1433,7 @@ module Reference =
         let promoteCommand =
             new Command("promote", Description = "Promotes a commit into the parent branch.")
             |> addOption Options.message
+            |> addOption Options.referenceId
             |> addCommonOptions
 
         promoteCommand.Action <- new Promote()
@@ -1448,6 +1442,7 @@ module Reference =
         let commitCommand =
             new Command("commit", Description = "Create a commit.")
             |> addOption Options.messageRequired
+            |> addOption Options.referenceId
             |> addCommonOptions
 
         commitCommand.Action <- new Commit()
@@ -1456,6 +1451,7 @@ module Reference =
         let checkpointCommand =
             new Command("checkpoint", Description = "Create a checkpoint.")
             |> addOption Options.message
+            |> addOption Options.referenceId
             |> addCommonOptions
 
         checkpointCommand.Action <- new Checkpoint()
@@ -1464,6 +1460,7 @@ module Reference =
         let saveCommand =
             new Command("save", Description = "Create a save.")
             |> addOption Options.message
+            |> addOption Options.referenceId
             |> addCommonOptions
 
         saveCommand.Action <- new Save()
@@ -1472,6 +1469,7 @@ module Reference =
         let tagCommand =
             new Command("tag", Description = "Create a tag.")
             |> addOption Options.messageRequired
+            |> addOption Options.referenceId
             |> addCommonOptions
 
         tagCommand.Action <- new Tag()
@@ -1480,6 +1478,7 @@ module Reference =
         let createExternalCommand =
             new Command("create-external", Description = "Create an external reference.")
             |> addOption Options.messageRequired
+            |> addOption Options.referenceId
             |> addCommonOptions
 
         createExternalCommand.Action <- new CreateExternal()
@@ -1500,6 +1499,7 @@ module Reference =
             |> addOption Options.sha256Hash
             |> addOption Options.blake3Hash
             |> addOption Options.message
+            |> addOption Options.referenceId
             |> addCommonOptions
 
         assignCommand.Action <- new Assign()

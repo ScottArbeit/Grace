@@ -8,6 +8,7 @@ open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Server.Security
 open Grace.Server.Services
+open Grace.Server.Security
 open Grace.Server.Validations
 open Grace.Shared
 open Grace.Shared.Parameters.DirectoryVersion
@@ -22,9 +23,11 @@ open Grace.Types.Visibility
 open Grace.Shared.Utilities
 open Grace.Shared.Validation.Common
 open Grace.Shared.Validation.Errors
+open Grace.Shared.Validation.Library
 open Grace.Shared.Validation.Utilities
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
+open Microsoft.Extensions.Logging
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
@@ -34,6 +37,9 @@ open System.Text.Json
 open System.Threading.Tasks
 open Giraffe.ViewEngine.HtmlElements
 open System.IO
+open Grace.Shared.Parameters.Repository
+open Grace.Types.Usage
+open NodaTime
 
 /// Contains Grace Server directory version behavior and supporting helpers.
 module DirectoryVersion =
@@ -62,139 +68,429 @@ module DirectoryVersion =
         | 1 -> UniqueMatch boundedMatches[0]
         | _ -> AmbiguousMatches boundedMatches
 
-    /// Checks whether RBAC grants the requested operation over an authoritative Grace resource.
-    let private canPerformOperation (context: HttpContext) operation resource =
-        task {
-            let principals = PrincipalMapper.getPrincipals context.User
-            let claims = PrincipalMapper.getEffectiveClaims context.User
-            let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
+    /// How many DirectoryVersions one parent or Reference query names.
+    let internal reachabilityBatchSize = 32
 
-            match! evaluator.CheckAsync(principals, claims, operation, resource) with
-            | Allowed _ -> return true
-            | Denied _ -> return false
-        }
+    /// The most Branch-scope candidates a Reference query names in its Branch filter. Above this the query reads every
+    /// Reference on the batch and the server keeps the candidates' rows. On Azure, a filter over up to 64 candidates cost
+    /// a fraction of the unfiltered query; near 256 it cost about the same, and at 4,096 more.
+    let internal maxFilteredBranchScopeCandidates = 64
 
-    /// Checks whether RBAC already grants the caller elevated authority over the branch.
-    let private canAdministerBranch (context: HttpContext) (branchDto: BranchDto) =
-        let resource = Resource.Branch(branchDto.OwnerId, branchDto.OrganizationId, branchDto.RepositoryId, branchDto.BranchId)
-        canPerformOperation context Operation.BranchAdmin resource
-
-    /// Converts the authenticated HTTP principal into the reusable visibility audience facts.
-    let private getVisibilityCallerAudience (context: HttpContext) (branchDto: BranchDto) =
-        task {
-            let callerUserId =
-                PrincipalMapper.tryGetUserId context.User
-                |> Option.map UserId
-
-            let resource = Resource.Repository(branchDto.OwnerId, branchDto.OrganizationId, branchDto.RepositoryId)
-            let! hasRepositoryAdministration = canPerformOperation context Operation.RepositoryAdmin resource
-
-            return { VisibilityCallerAudience.Anonymous with UserId = callerUserId; HasRepositoryAdministration = hasRepositoryAdministration }
-        }
-
-    /// Projects branch durable visibility facts into the shared visibility helper resource shape.
-    let private branchVisibilityResource (branchDto: BranchDto) =
-        let creatorUserId = if branchDto.UserId = UserId String.Empty then None else Some branchDto.UserId
-
-        { AuthorityKey = branchDto.BranchId; Visibility = branchDto.Visibility; Ownership = branchDto.Ownership; CreatorUserId = creatorUserId }
-
-    /// Builds branch-scoped authority only after checking the exact branch resource being considered.
-    let private getBranchResourceAudience (context: HttpContext) (branchDto: BranchDto) =
-        task {
-            let! hasBranchAdministration = canAdministerBranch context branchDto
-
-            return { VisibilityResourceAudience.None with HasBranchAdministration = hasBranchAdministration }
-        }
-
-    /// Projects reference durable visibility facts into the shared visibility helper resource shape.
-    let private referenceVisibilityResource (referenceDto: ReferenceDto) =
+    /// The reads one request's DirectoryVersion visibility decisions use. Production binds them to Cosmos DB, the
+    /// actors and BranchAudience; tests bind them to fakes.
+    type ReachabilityReads =
         {
-            AuthorityKey = referenceDto.ReferenceId
-            Visibility = referenceDto.Visibility
-            Ownership = referenceDto.Ownership
-            CreatorUserId = referenceDto.CreatorUserId
+            /// The caller's Grace user id, when the request has one.
+            CallerUserId: UserId option
+            /// Lists the DirectoryVersions that name any of the given ones as a child.
+            ReadParents: DirectoryVersionId array -> Task<DirectoryVersionId array>
+            /// Reads the References rooted at the given DirectoryVersions with a filter, a page at a time, until the visitor
+            /// returns true, and reports whether it did.
+            ScanReferences: DirectoryVersionId array -> ReferenceRootFilter -> (ReferenceDto array -> Task<bool>) -> Task<bool>
+            /// Reports whether the caller has RepositoryAdmin over the Repository, checked once per request.
+            HasRepositoryAdministration: unit -> Task<bool>
+            /// Lists the Branches whose Branch-scope assignments may name the caller, read once per request.
+            BranchScopeCandidates: unit -> Task<Set<BranchId>>
+            /// Decides from the authoritative Branch, Reference and AccessControl state whether a Reference a query returned
+            /// is a live path the caller can observe.
+            ConfirmPath: ReferenceDto -> Task<bool>
         }
 
-    /// Checks branch and reference visibility before a reference can reach directory read, hash, recursive, or zip surfaces.
-    let private canObserveReferenceInBranch (context: HttpContext) (branchDto: BranchDto) (referenceDto: ReferenceDto) =
-        task {
-            let! caller = getVisibilityCallerAudience context branchDto
-            let! branchAudience = getBranchResourceAudience context branchDto
-            let branchResource = branchVisibilityResource branchDto
+    /// Decides whether the caller can observe DirectoryVersions in one Repository, for one request. A DirectoryVersion is
+    /// observable when a live Reference on a live Branch, both observable to the caller, has it as its root or as a
+    /// DirectoryVersion below that root. The walk goes up from the DirectoryVersion through the exact parent edges that
+    /// recursive reads follow down, a level at a time, and asks for the References rooted at what it reaches. It stops at
+    /// the first confirmed path and reads everything before it answers that none exists. Query rows only propose
+    /// candidates; the answer always comes from ConfirmPath. Its cost grows with the DirectoryVersion's ancestry and with
+    /// the References on it, not with the rest of the Repository.
+    type DirectoryVersionReachability(reads: ReachabilityReads) =
+        /// DirectoryVersions this request has shown observable. Anything below one of them is observable too.
+        let observable = HashSet<DirectoryVersionId>()
+        /// References this request has already decided, so a later query that returns them again costs no reads.
+        let decided = HashSet<ReferenceId>()
 
-            let branchObservable = VisibilityAuthorization.canObserveBranch caller (fun _ -> branchAudience) branchResource
+        /// Confirms rows in order and returns the root of the first confirmed path. `isCandidate` skips rows that can't be
+        /// a path without deciding them.
+        let confirmFirst (isCandidate: ReferenceDto -> bool) (rows: ReferenceDto array) =
+            task {
+                let mutable found = None
+                let mutable index = 0
 
-            if not branchObservable then
-                return false
-            else
-                let resource = referenceVisibilityResource referenceDto
-                return VisibilityAuthorization.canObserveBranchReference caller (fun _ -> branchAudience) resource
+                while found.IsNone && index < rows.Length do
+                    let row = rows[index]
+
+                    if row.DeletedAt.IsNone
+                       && isCandidate row
+                       && decided.Add row.ReferenceId then
+                        let! confirmed = reads.ConfirmPath row
+
+                        if confirmed then found <- Some row.DirectoryId
+
+                    index <- index + 1
+
+                return found
+            }
+
+        /// Reads one filtered query on the batch and returns the root of the first confirmed path.
+        let scanFor (batch: DirectoryVersionId array) filter isCandidate =
+            task {
+                let mutable found = None
+
+                let! _ =
+                    reads.ScanReferences batch filter (fun rows ->
+                        task {
+                            let! witness = confirmFirst isCandidate rows
+                            found <- witness
+                            return witness.IsSome
+                        })
+
+                return found
+            }
+
+        /// Finds a confirmed path rooted at one of the batch's DirectoryVersions among the References the caller might
+        /// observe without RepositoryAdmin or a Branch-scope role. It reads neither.
+        let findGrantFreePathRoot (batch: DirectoryVersionId array) = scanFor batch (ObservableWithoutBranchAuthority reads.CallerUserId) (fun _ -> true)
+
+        /// Finds a confirmed path rooted at one of the batch's DirectoryVersions that needs authority: with RepositoryAdmin
+        /// it reads every Reference on the batch; otherwise it reads the Branch-scope candidates and the References on them.
+        let findAuthorizedPathRoot (batch: DirectoryVersionId array) =
+            task {
+                match! reads.HasRepositoryAdministration() with
+                | true -> return! scanFor batch AllReferences (fun _ -> true)
+                | false ->
+                    let! candidates = reads.BranchScopeCandidates()
+
+                    if candidates.IsEmpty then
+                        return None
+                    elif candidates.Count
+                         <= maxFilteredBranchScopeCandidates then
+                        return! scanFor batch (OnBranches(Set.toArray candidates)) (fun _ -> true)
+                    else
+                        return! scanFor batch AllReferences (fun row -> candidates.Contains row.BranchId)
+            }
+
+        /// Returns the root of the first path `find` confirms over the DirectoryVersions, a batch at a time.
+        let firstPathRoot (find: DirectoryVersionId array -> Task<DirectoryVersionId option>) (directoryVersionIds: DirectoryVersionId array) =
+            task {
+                let batches =
+                    directoryVersionIds
+                    |> Array.chunkBySize reachabilityBatchSize
+
+                let mutable found = None
+                let mutable index = 0
+
+                while found.IsNone && index < batches.Length do
+                    let! batchRoot = find batches[index]
+                    found <- batchRoot
+                    index <- index + 1
+
+                return found
+            }
+
+        /// Counts the DirectoryVersions the walks visited.
+        member val Visited = 0 with get, set
+
+        /// Checks whether the caller can observe one DirectoryVersion. The first pass climbs the whole ancestry looking only
+        /// for paths that need no authority, so content reachable from public or the caller's own work never checks
+        /// RepositoryAdmin or reads Branch-scope candidates. Only when it finds none does the second pass look for paths that
+        /// need authority, over every DirectoryVersion the first pass reached.
+        member this.CanObserveAsync(directoryVersionId: DirectoryVersionId) =
+            task {
+                if observable.Contains directoryVersionId then
+                    return true
+                else
+                    let visited = HashSet<DirectoryVersionId>([ directoryVersionId ])
+                    let walked = List<DirectoryVersionId>()
+                    let mutable frontier = [| directoryVersionId |]
+                    let mutable pathRoot = None
+
+                    while pathRoot.IsNone && frontier.Length > 0 do
+                        this.Visited <- this.Visited + frontier.Length
+                        walked.AddRange frontier
+
+                        match frontier |> Array.tryFind observable.Contains with
+                        | Some known -> pathRoot <- Some known
+                        | None ->
+                            let! found = firstPathRoot findGrantFreePathRoot frontier
+                            pathRoot <- found
+
+                            if pathRoot.IsNone then
+                                let parents = List<DirectoryVersionId>()
+
+                                for batch in
+                                    frontier
+                                    |> Array.chunkBySize reachabilityBatchSize do
+                                    let! batchParents = reads.ReadParents batch
+
+                                    for parentId in batchParents do
+                                        if visited.Add parentId then parents.Add parentId
+
+                                frontier <- parents.ToArray()
+
+                    if pathRoot.IsNone then
+                        let! found = firstPathRoot findAuthorizedPathRoot (walked.ToArray())
+                        pathRoot <- found
+
+                    match pathRoot with
+                    | Some root ->
+                        observable.Add root |> ignore
+                        observable.Add directoryVersionId |> ignore
+                        return true
+                    | None -> return false
+            }
+
+        /// Checks whether the caller can observe every one of the DirectoryVersions, stopping at the first it can't.
+        member this.CanObserveAllAsync(directoryVersionIds: DirectoryVersionId seq) =
+            task {
+                let pending = Queue<DirectoryVersionId>(Seq.distinct directoryVersionIds)
+                let mutable allObservable = true
+
+                while allObservable && pending.Count > 0 do
+                    let! canObserve = this.CanObserveAsync(pending.Dequeue())
+                    allObservable <- canObserve
+
+                return allObservable
+            }
+
+        /// Resolves a hash prefix against the DirectoryVersions the caller can observe: `scan` reads every DirectoryVersion
+        /// that carries the prefix, and each is checked until two distinct observable ones settle the answer as ambiguous.
+        member this.ResolveHashPrefixAsync
+            (scan: (DirectoryVersion array -> Task<bool>) -> Task<unit>)
+            (hashPrefix: string)
+            (getHash: DirectoryVersion -> string)
+            =
+            task {
+                let checkedIds = HashSet<DirectoryVersionId>()
+                let observableMatches = List<DirectoryVersion>()
+
+                do!
+                    scan (fun page ->
+                        task {
+                            let mutable index = 0
+
+                            while observableMatches.Count < 2 && index < page.Length do
+                                let candidate = page[index]
+
+                                if hashMatchesPrefix hashPrefix (getHash candidate)
+                                   && checkedIds.Add candidate.DirectoryVersionId then
+                                    let! canObserve = this.CanObserveAsync(candidate.DirectoryVersionId)
+
+                                    if canObserve then observableMatches.Add candidate
+
+                                index <- index + 1
+
+                            return observableMatches.Count >= 2
+                        })
+
+                return resolveVisibleHashPrefix hashPrefix getHash observableMatches
+            }
+
+    /// The actor reads that confirm a candidate path. Production reads the Branch and Reference actors; tests supply them.
+    type internal PathConfirmationReads =
+        {
+            /// Reads a Branch's persisted events.
+            ReadBranchEvents: BranchId -> Task<IReadOnlyList<BranchEvent>>
+            /// Reads the stock Branch projection, BranchActor.Get, which raises when it can't return the Branch, such as
+            /// when its base is missing and nothing replaces it.
+            ReadBranchProjection: BranchId -> Task<BranchDto>
+            /// Reads a Reference's current state.
+            ReadReference: ReferenceId -> Task<ReferenceDto>
         }
 
-    /// Gets references in the repository that the caller can observe at response time.
-    let private getObservableReferences
+    /// Decides from authoritative state whether a Reference a query returned is a live path the caller can observe, for
+    /// one request. Cheapest checks run first, and each Branch is read at most once per request:
+    ///
+    /// 1. The Branch, folded from its persisted events, is live and in this Repository.
+    /// 2. The caller can observe the Branch and the row under the Branch-scope rule.
+    /// 3. The Reference actor still holds the Reference, live, on the same Branch and root, and the caller can observe it.
+    /// 4. The stock Branch projection accepts the Branch, as every Branch read does. It raises when the Branch's base is
+    ///    missing and nothing replaces it; that raise fails the request, as it does on the epic's whole-Repository scan.
+    ///
+    /// The projection is read only when it is all that stands between the path and a grant.
+    type internal PathConfirmation
+        (
+            context: HttpContext,
+            ownerId: OwnerId,
+            organizationId: OrganizationId,
+            repositoryId: RepositoryId,
+            reads: PathConfirmationReads,
+            work: DirectoryVersionReachabilityWork
+        ) =
+        let folded = Dictionary<BranchId, BranchDto option>()
+        let accepted = Dictionary<BranchId, bool>()
+
+        /// Reports whether a Branch is live and belongs to this Repository.
+        let isLiveHere (branchId: BranchId) (branchDto: BranchDto) =
+            branchDto.BranchId = branchId
+            && branchDto.DeletedAt.IsNone
+            && branchDto.OwnerId = ownerId
+            && branchDto.OrganizationId = organizationId
+            && branchDto.RepositoryId = repositoryId
+            && not (String.IsNullOrEmpty branchDto.BranchName)
+
+        /// Returns the Branch folded from its persisted events when it is live here.
+        let liveBranch (branchId: BranchId) =
+            task {
+                match folded.TryGetValue branchId with
+                | true, branch -> return branch
+                | false, _ ->
+                    work.BranchReads <- work.BranchReads + 1
+                    let! branchEvents = reads.ReadBranchEvents branchId
+                    let branchDto = foldPersistedBranchEvents branchEvents
+                    let branch = if isLiveHere branchId branchDto then Some branchDto else None
+                    folded[branchId] <- branch
+                    return branch
+            }
+
+        /// Reports whether the stock Branch projection still returns the Branch, live here. A raise propagates.
+        let projectionAccepts (branchId: BranchId) =
+            task {
+                match accepted.TryGetValue branchId with
+                | true, answer -> return answer
+                | false, _ ->
+                    work.BranchProjectionReads <- work.BranchProjectionReads + 1
+                    let! projected = reads.ReadBranchProjection branchId
+                    let answer = isLiveHere branchId projected
+                    accepted[branchId] <- answer
+                    return answer
+            }
+
+        /// Decides whether `row` is a live path the caller can observe.
+        member _.ConfirmAsync(row: ReferenceDto) =
+            task {
+                match! liveBranch row.BranchId with
+                | None -> return false
+                | Some branchDto ->
+                    match! BranchAudience.canObserveReferenceInBranch context branchDto row with
+                    | false -> return false
+                    | true ->
+                        work.ReferenceReads <- work.ReferenceReads + 1
+                        let! current = reads.ReadReference row.ReferenceId
+
+                        if current.ReferenceId <> row.ReferenceId
+                           || current.DeletedAt.IsSome
+                           || current.BranchId <> row.BranchId
+                           || current.DirectoryId <> row.DirectoryId then
+                            return false
+                        else
+                            match! BranchAudience.canObserveReferenceInBranch context branchDto current with
+                            | false -> return false
+                            | true -> return! projectionAccepts row.BranchId
+            }
+
+    /// One request's reachability decisions for one Repository, with the work they did.
+    type private RequestReachability = { Reachability: DirectoryVersionReachability; Work: DirectoryVersionReachabilityWork }
+
+    /// Returns the request's reachability decisions for the Repository, creating them on first use, so every check in one
+    /// request shares what it has already read and shown.
+    let private getRequestReachability
         (context: HttpContext)
         (ownerId: OwnerId)
         (organizationId: OrganizationId)
         (repositoryId: RepositoryId)
         (correlationId: CorrelationId)
         =
-        task {
-            let! branches = getBranches ownerId organizationId repositoryId Int32.MaxValue false correlationId
-            let visibleReferences = List<ReferenceDto>()
+        let key = $"Grace.Server.DirectoryVersion.Reachability:{repositoryId}"
 
-            for branchDto in branches do
-                let! branchReferences = getReferences repositoryId branchDto.BranchId Int32.MaxValue correlationId
+        match context.Items.TryGetValue key with
+        | true, (:? RequestReachability as existing) -> existing
+        | _ ->
+            let work = DirectoryVersionReachabilityWork()
+            let cancellationToken = context.RequestAborted
 
-                for referenceDto in
-                    branchReferences
-                    |> Seq.filter (fun referenceDto -> referenceDto.DeletedAt.IsNone) do
-                    let! canObserve = canObserveReferenceInBranch context branchDto referenceDto
+            let confirmation =
+                PathConfirmation(
+                    context,
+                    ownerId,
+                    organizationId,
+                    repositoryId,
+                    {
+                        ReadBranchEvents =
+                            fun branchId ->
+                                let branchActorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
+                                branchActorProxy.GetEvents correlationId
+                        ReadBranchProjection =
+                            fun branchId ->
+                                let branchActorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
+                                branchActorProxy.Get correlationId
+                        ReadReference =
+                            fun referenceId ->
+                                let referenceActorProxy = Reference.CreateActorProxy referenceId repositoryId correlationId
+                                referenceActorProxy.Get correlationId
+                    },
+                    work
+                )
 
-                    if canObserve then visibleReferences.Add(referenceDto)
+            let reads =
+                {
+                    CallerUserId =
+                        PrincipalMapper.tryGetUserId context.User
+                        |> Option.map UserId
+                    ReadParents = fun childIds -> readParentDirectoryVersionIds repositoryId childIds work correlationId cancellationToken
+                    ScanReferences =
+                        fun directoryIds filter visit ->
+                            scanReferencesOnDirectoryVersions repositoryId directoryIds filter visit work correlationId cancellationToken
+                    HasRepositoryAdministration =
+                        fun () ->
+                            task {
+                                let! caller = BranchAudience.getRepositoryCallerAudience context ownerId organizationId repositoryId
+                                return caller.HasRepositoryAdministration
+                            }
+                    BranchScopeCandidates =
+                        fun () ->
+                            task {
+                                try
+                                    return! BranchAudience.readBranchScopeCandidates context repositoryId
+                                with
+                                | ex ->
+                                    return
+                                        AuthorizationMiddleware.failVisibilityCheck
+                                            context
+                                            Operation.BranchRead
+                                            (Resource.Repository(ownerId, organizationId, repositoryId))
+                                            ex
+                            }
+                    ConfirmPath = confirmation.ConfirmAsync
+                }
 
-            return visibleReferences :> seq<ReferenceDto>
-        }
+            let created = { Reachability = DirectoryVersionReachability(reads); Work = work }
+            context.Items[ key ] <- box created
+            created
 
-    /// Loads the unique directory versions reachable from the caller-observable reference roots.
-    let private getObservableDirectoryVersions
+    /// Records the work one visibility check did, so measurements and operators can see what each read cost.
+    let private logReachabilityWork
         (context: HttpContext)
-        (ownerId: OwnerId)
-        (organizationId: OrganizationId)
         (repositoryId: RepositoryId)
-        (correlationId: CorrelationId)
+        (check: string)
+        (outcome: string)
+        (requestReachability: RequestReachability)
         =
-        task {
-            let! references = getObservableReferences context ownerId organizationId repositoryId correlationId
-            let directoryVersions = Dictionary<DirectoryVersionId, DirectoryVersion>()
+        let work = requestReachability.Work
+        let log = ApplicationContext.loggerFactory.CreateLogger("DirectoryVersion.Server")
 
-            for referenceDto in references do
-                let directoryVersionActorProxy = DirectoryVersion.CreateActorProxy referenceDto.DirectoryId repositoryId correlationId
-                let! recursiveDirectories = directoryVersionActorProxy.GetRecursiveDirectoryVersions false correlationId
-
-                for directoryVersionDto in recursiveDirectories do
-                    let directoryVersion = directoryVersionDto.DirectoryVersion
-                    directoryVersions[directoryVersion.DirectoryVersionId] <- directoryVersion
-
-            return directoryVersions.Values :> seq<DirectoryVersion>
-        }
-
-    /// Checks whether a directory version id is reachable from at least one caller-observable reference root.
-    let private canObserveDirectoryVersion
-        (context: HttpContext)
-        (ownerId: OwnerId)
-        (organizationId: OrganizationId)
-        (repositoryId: RepositoryId)
-        (directoryVersionId: DirectoryVersionId)
-        (correlationId: CorrelationId)
-        =
-        task {
-            let! directoryVersions = getObservableDirectoryVersions context ownerId organizationId repositoryId correlationId
-
-            return
-                directoryVersions
-                |> Seq.exists (fun directoryVersion -> directoryVersion.DirectoryVersionId = directoryVersionId)
-        }
+        log.LogInformation(
+            "DirectoryVersion visibility check. CorrelationId: {CorrelationId}; RepositoryId: {RepositoryId}; Check: {Check}; Outcome: {Outcome}; DirectoryVersionsVisited: {Visited}; ParentQueries: {ParentQueries}; ParentPages: {ParentPages}; ParentRows: {ParentRows}; ReferenceQueries: {ReferenceQueries}; ReferencePages: {ReferencePages}; ReferenceRows: {ReferenceRows}; HashQueries: {HashQueries}; HashPages: {HashPages}; HashRows: {HashRows}; BranchReads: {BranchReads}; BranchProjectionReads: {BranchProjectionReads}; ReferenceReads: {ReferenceReads}; RepositoryAdminChecked: {AdminChecked}; BranchScopeCandidatesRead: {CandidatesRead}; RequestCharge: {RequestCharge}",
+            getCorrelationId context,
+            repositoryId,
+            check,
+            outcome,
+            requestReachability.Reachability.Visited,
+            work.ParentQueries,
+            work.ParentPages,
+            work.ParentRows,
+            work.ReferenceQueries,
+            work.ReferencePages,
+            work.ReferenceRows,
+            work.HashQueries,
+            work.HashPages,
+            work.HashRows,
+            work.BranchReads,
+            work.BranchProjectionReads,
+            work.ReferenceReads,
+            context.Items.ContainsKey $"Grace.Server.BranchAudience.Caller:{repositoryId}",
+            context.Items.ContainsKey $"Grace.Server.BranchAudience.Candidates:{repositoryId}",
+            work.RequestCharge
+        )
 
     /// Implements directory-version reachability as an absent-candidate validation result.
     let private directoryIdIsObservable
@@ -209,7 +505,9 @@ module DirectoryVersion =
             task {
                 match Guid.TryParse repositoryIdText, Guid.TryParse directoryVersionIdText with
                 | (true, repositoryId), (true, directoryVersionId) ->
-                    let! isObservable = canObserveDirectoryVersion context ownerId organizationId repositoryId directoryVersionId correlationId
+                    let requestReachability = getRequestReachability context ownerId organizationId repositoryId correlationId
+                    let! isObservable = requestReachability.Reachability.CanObserveAsync directoryVersionId
+                    logReachabilityWork context repositoryId "id" (if isObservable then "observable" else "missing") requestReachability
 
                     return if isObservable then Ok() else Error DirectoryVersionError.DirectoryDoesNotExist
                 | _, (false, _) -> return Error DirectoryVersionError.InvalidDirectoryVersionId
@@ -231,16 +529,9 @@ module DirectoryVersion =
                 match Guid.TryParse repositoryIdText with
                 | false, _ -> return Error DirectoryVersionError.InvalidRepositoryId
                 | true, repositoryId ->
-                    let! directoryVersions = getObservableDirectoryVersions context ownerId organizationId repositoryId correlationId
-
-                    let observableDirectoryIds =
-                        directoryVersions
-                        |> Seq.map (fun directoryVersion -> directoryVersion.DirectoryVersionId)
-                        |> Set.ofSeq
-
-                    let allObservable =
-                        directoryVersionIds
-                        |> Seq.forall observableDirectoryIds.Contains
+                    let requestReachability = getRequestReachability context ownerId organizationId repositoryId correlationId
+                    let! allObservable = requestReachability.Reachability.CanObserveAllAsync directoryVersionIds
+                    logReachabilityWork context repositoryId "ids" (if allObservable then "observable" else "missing") requestReachability
 
                     return
                         if allObservable then
@@ -250,7 +541,38 @@ module DirectoryVersion =
             }
         )
 
-    /// Resolves a SHA-256 prefix only against directory versions reachable from caller-observable reference roots.
+    /// Resolves a hash prefix only against DirectoryVersions the caller can observe. Every DirectoryVersion carrying the
+    /// prefix is a candidate; hidden ones neither answer nor make the prefix ambiguous.
+    let private resolveObservableDirectoryVersionByHashPrefix
+        (context: HttpContext)
+        ownerId
+        organizationId
+        repositoryId
+        (hashFieldName: string)
+        (hashPrefix: string)
+        (getHash: DirectoryVersion -> string)
+        correlationId
+        =
+        task {
+            let requestReachability = getRequestReachability context ownerId organizationId repositoryId correlationId
+            let trimmedPrefix = hashPrefix.Trim()
+
+            let scan visit =
+                scanDirectoryVersionsByHashPrefix repositoryId hashFieldName trimmedPrefix visit requestReachability.Work correlationId context.RequestAborted
+
+            let! resolution = requestReachability.Reachability.ResolveHashPrefixAsync scan trimmedPrefix getHash
+
+            let outcome =
+                match resolution with
+                | NoMatches -> "missing"
+                | UniqueMatch _ -> "observable"
+                | AmbiguousMatches _ -> "ambiguous"
+
+            logReachabilityWork context repositoryId hashFieldName outcome requestReachability
+            return resolution
+        }
+
+    /// Resolves a SHA-256 prefix only against directory versions the caller can observe.
     let private resolveObservableDirectoryVersionBySha256Hash
         (context: HttpContext)
         ownerId
@@ -259,15 +581,17 @@ module DirectoryVersion =
         (sha256Hash: Sha256Hash)
         correlationId
         =
-        task {
-            let! directoryVersions = getObservableDirectoryVersions context ownerId organizationId repositoryId correlationId
+        resolveObservableDirectoryVersionByHashPrefix
+            context
+            ownerId
+            organizationId
+            repositoryId
+            (nameof DirectoryVersion.Default.Sha256Hash)
+            $"{sha256Hash}"
+            (fun directoryVersion -> $"{directoryVersion.Sha256Hash}")
+            correlationId
 
-            return
-                directoryVersions
-                |> resolveVisibleHashPrefix $"{sha256Hash}" (fun directoryVersion -> $"{directoryVersion.Sha256Hash}")
-        }
-
-    /// Resolves a BLAKE3 prefix only against directory versions reachable from caller-observable reference roots.
+    /// Resolves a BLAKE3 prefix only against directory versions the caller can observe.
     let private resolveObservableDirectoryVersionByBlake3Hash
         (context: HttpContext)
         ownerId
@@ -276,13 +600,18 @@ module DirectoryVersion =
         (blake3Hash: Blake3Hash)
         correlationId
         =
-        task {
-            let! directoryVersions = getObservableDirectoryVersions context ownerId organizationId repositoryId correlationId
+        resolveObservableDirectoryVersionByHashPrefix
+            context
+            ownerId
+            organizationId
+            repositoryId
+            (nameof DirectoryVersion.Default.Blake3Hash)
+            $"{blake3Hash}"
+            (fun directoryVersion -> $"{directoryVersion.Blake3Hash}")
+            correlationId
 
-            return
-                directoryVersions
-                |> resolveVisibleHashPrefix $"{blake3Hash}" (fun directoryVersion -> $"{directoryVersion.Blake3Hash}")
-        }
+    /// Quotes caller text as a JSON string, escaping only quotes, backslashes, and control characters.
+    let private relaxedJsonStringOptions = JsonSerializerOptions(Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping)
 
     /// Implements directory save depth for the server request pipeline.
     let private directorySaveDepth (relativePath: RelativePath) =
@@ -299,29 +628,100 @@ module DirectoryVersion =
                 )
                 .Length
 
-    /// Coordinates process command processing for Grace Server.
-    let processCommand<'T when 'T :> DirectoryVersionParameters>
+    /// Check all candidates before allowing the first write. The Branch is never stored on the content.
+    let private canStage (context: HttpContext) (parameters: DirectoryVersionParameters) =
+        task {
+            let ids = getGraceIds context
+            let correlationId = getCorrelationId context
+
+            let target, candidates =
+                match parameters with
+                | :? CreateParameters as single -> single.BranchId, Seq.singleton single.DirectoryVersion
+                | :? SaveDirectoryVersionsParameters as batch -> batch.BranchId, seq batch.DirectoryVersions
+                | _ -> String.Empty, Seq.empty
+
+            match Guid.TryParse target with
+            | true, branchId when branchId <> Guid.Empty ->
+                let! policy = PermissionEvaluatorDefaults.directoryWritePolicy ids branchId context.User correlationId
+
+                match policy with
+                | Some paths when
+                    candidates
+                    |> Seq.forall (fun node ->
+                        node.RepositoryId = ids.RepositoryId
+                        && Authorization.canStageDirectory paths node.RelativePath)
+                    ->
+                    let actor = Branch.CreateActorProxy branchId ids.RepositoryId correlationId
+                    let! branch = actor.Get correlationId
+
+                    return
+                        branch.BranchId = branchId
+                        && branch.RepositoryId = ids.RepositoryId
+                        && branch.OwnerId = ids.OwnerId
+                        && branch.OrganizationId = ids.OrganizationId
+                        && branch.DeletedAt.IsNone
+                | _ -> return false
+            | _ -> return false
+        }
+
+    /// Coordinates command processing for Grace Server. Each validation carries where its input came from, and only the
+    /// first failed validation, in order, is described in the error.
+    let private processCommandWithValidationOrigins<'T, 'Origin when 'T :> DirectoryVersionParameters>
         (context: HttpContext)
-        (validations: Validations<'T>)
+        (validations: 'T -> ('Origin * ValueTask<Result<unit, DirectoryVersionError>>) array)
+        (describeFailure: 'Origin -> DirectoryVersionError -> string)
         (command: 'T -> HttpContext -> Task<GraceResult<string>>)
         =
         task {
             try
                 use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
                 let! parameters = context |> parse<'T>
-                let validationResults = validations parameters
+                let validationsWithOrigins = validations parameters
+                let validationResults = validationsWithOrigins |> Array.map snd
                 let! validationsPassed = validationResults |> allPass
 
                 if validationsPassed then
-                    let! cmd = command parameters context
+                    let! allowed =
+                        task {
+                            try
+                                let! decision = canStage context parameters
+                                return Some decision
+                            with
+                            | _ -> return None
+                        }
 
-                    match cmd with
-                    | Ok graceReturnValue -> return! context |> result200Ok graceReturnValue
-                    | Error graceError -> return! context |> result400BadRequest graceError
+                    match allowed with
+                    | None ->
+                        return!
+                            (setStatusCode 503
+                             >=> text PermissionEvaluation.UnavailableMessage)
+                                earlyReturn
+                                context
+                    | Some false -> return! RequestErrors.FORBIDDEN "Forbidden." earlyReturn context
+                    | Some true ->
+                        match! command parameters context with
+                        | Ok graceReturnValue -> return! context |> result200Ok graceReturnValue
+                        | Error graceError -> return! context |> result400BadRequest graceError
                 else
-                    let! error = validationResults |> getFirstError
+                    let mutable errorMessage = None
+                    let mutable index = 0
 
-                    let graceError = GraceError.Create (DirectoryVersionError.getErrorMessage error) (getCorrelationId context)
+                    while errorMessage.IsNone
+                          && index < validationsWithOrigins.Length do
+                        let origin, validation = validationsWithOrigins[index]
+                        let! result = validation
+
+                        match result with
+                        | Error error -> errorMessage <- Some(describeFailure origin error)
+                        | Ok () -> ()
+
+                        index <- index + 1
+
+                    let errorMessage =
+                        errorMessage
+                        |> Option.defaultWith (fun () -> DirectoryVersionError.getErrorMessage (None: DirectoryVersionError option))
+
+                    let graceError = GraceError.Create errorMessage (getCorrelationId context)
 
                     graceError.Properties.Add("Path", context.Request.Path.Value)
                     return! context |> result400BadRequest graceError
@@ -330,16 +730,67 @@ module DirectoryVersion =
                 let graceError = GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context)
 
                 graceError.Properties.Add("Path", context.Request.Path.Value)
-                return! context |> result500ServerError graceError
+
+                return!
+                    context
+                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
         }
 
-    /// Coordinates process query processing for Grace Server.
-    let processQuery<'T, 'U when 'T :> DirectoryVersionParameters>
+    /// Coordinates process command processing for Grace Server.
+    let processCommand<'T when 'T :> DirectoryVersionParameters>
+        (context: HttpContext)
+        (validations: Validations<'T>)
+        (command: 'T -> HttpContext -> Task<GraceResult<string>>)
+        =
+        processCommandWithValidationOrigins
+            context
+            (fun parameters ->
+                validations parameters
+                |> Array.map (fun validation -> (), validation))
+            (fun () error -> DirectoryVersionError.getErrorMessage error)
+            command
+
+    /// Builds the GraceError for a failed DirectoryVersion query validation. When the query names one DirectoryVersion
+    /// and that DirectoryVersion does not exist, the error carries it as a typed missing DirectoryVersion.
+    let directoryVersionQueryValidationError
+        (correlationId: CorrelationId)
+        (error: DirectoryVersionError option)
+        (queriedDirectoryVersionIds: DirectoryVersionId seq)
+        =
+        let graceError = GraceError.Create (DirectoryVersionError.getErrorMessage error) correlationId
+
+        match error with
+        | Some DirectoryVersionError.DirectoryDoesNotExist ->
+            graceError
+            |> MissingDirectoryVersions.addTo queriedDirectoryVersionIds
+        | _ -> graceError
+
+    /// Checks a single DirectoryVersion read. When validation passed on a stale existence cache but the actor holds no
+    /// state, the read returns the default DTO; that is the same reclaimed DirectoryVersion, so it gets the typed missing
+    /// answer naming the queried ids instead of a 200 with an empty record.
+    let directoryVersionGetResult
+        (correlationId: CorrelationId)
+        (queriedDirectoryVersionIds: DirectoryVersionId seq)
+        (directoryVersionDto: DirectoryVersionDto)
+        : Result<DirectoryVersionDto, GraceError>
+        =
+        if directoryVersionDto.DirectoryVersion.DirectoryVersionId = DirectoryVersionId.Empty then
+            Error(directoryVersionQueryValidationError correlationId (Some DirectoryVersionError.DirectoryDoesNotExist) queriedDirectoryVersionIds)
+        else
+            Ok directoryVersionDto
+
+    /// Coordinates query processing for Grace Server, naming the DirectoryVersions the query asked for so a
+    /// DirectoryDoesNotExist answer can carry them as typed missing DirectoryVersions. `respond` writes a successful
+    /// answer, so a route can make a last check before its result leaves the server.
+    let private processQueryResponding<'T, 'U when 'T :> DirectoryVersionParameters>
         (context: HttpContext)
         (parameters: 'T)
         (validations: Validations<'T>)
         maxCount
         (query: QueryResult<IDirectoryVersionActor, 'U>)
+        (queriedDirectoryVersionIds: 'T -> DirectoryVersionId seq)
+        (checkQueryResult: CorrelationId -> DirectoryVersionId seq -> 'U -> Result<'U, GraceError>)
+        (respond: HttpContext -> GraceReturnValue<'U> -> Task<HttpContext option>)
         =
         task {
             use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
@@ -356,19 +807,24 @@ module DirectoryVersion =
 
                     let! queryResult = query context maxCount actorProxy
 
-                    let graceReturnValue = GraceReturnValue.Create queryResult correlationId
+                    match checkQueryResult correlationId (queriedDirectoryVersionIds parameters) queryResult with
+                    | Error graceError ->
+                        graceError.Properties[ "Path" ] <- context.Request.Path.Value
+                        return! context |> result400BadRequest graceError
+                    | Ok queryResult ->
+                        let graceReturnValue = GraceReturnValue.Create queryResult correlationId
 
-                    let graceIds = getGraceIds context
-                    graceReturnValue.Properties[ nameof OwnerId ] <- graceIds.OwnerId
-                    graceReturnValue.Properties[ nameof OrganizationId ] <- graceIds.OrganizationId
-                    graceReturnValue.Properties[ nameof RepositoryId ] <- graceIds.RepositoryId
-                    graceReturnValue.Properties[ nameof BranchId ] <- graceIds.BranchId
+                        let graceIds = getGraceIds context
+                        graceReturnValue.Properties[ nameof OwnerId ] <- graceIds.OwnerId
+                        graceReturnValue.Properties[ nameof OrganizationId ] <- graceIds.OrganizationId
+                        graceReturnValue.Properties[ nameof RepositoryId ] <- graceIds.RepositoryId
+                        graceReturnValue.Properties[ nameof BranchId ] <- graceIds.BranchId
 
-                    return! context |> result200Ok graceReturnValue
+                        return! respond context graceReturnValue
                 else
                     let! error = validationResults |> getFirstError
 
-                    let graceError = GraceError.Create (DirectoryVersionError.getErrorMessage error) correlationId
+                    let graceError = directoryVersionQueryValidationError correlationId error (queriedDirectoryVersionIds parameters)
 
                     graceError.Properties.Add("Path", context.Request.Path.Value)
                     return! context |> result400BadRequest graceError
@@ -376,8 +832,41 @@ module DirectoryVersion =
             | ex ->
                 return!
                     context
-                    |> result500ServerError (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
+                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                        ex
+                        (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
         }
+
+    /// Coordinates query processing for Grace Server, naming the DirectoryVersions the query asked for, and answers a
+    /// result with 200.
+    let private processQueryNamingDirectoryVersions<'T, 'U when 'T :> DirectoryVersionParameters>
+        (context: HttpContext)
+        (parameters: 'T)
+        (validations: Validations<'T>)
+        maxCount
+        (query: QueryResult<IDirectoryVersionActor, 'U>)
+        (queriedDirectoryVersionIds: 'T -> DirectoryVersionId seq)
+        (checkQueryResult: CorrelationId -> DirectoryVersionId seq -> 'U -> Result<'U, GraceError>)
+        =
+        processQueryResponding context parameters validations maxCount query queriedDirectoryVersionIds checkQueryResult (fun context graceReturnValue ->
+            context |> result200Ok graceReturnValue)
+
+    /// Coordinates process query processing for Grace Server.
+    let processQuery<'T, 'U when 'T :> DirectoryVersionParameters>
+        (context: HttpContext)
+        (parameters: 'T)
+        (validations: Validations<'T>)
+        maxCount
+        (query: QueryResult<IDirectoryVersionActor, 'U>)
+        =
+        processQueryNamingDirectoryVersions context parameters validations maxCount query (fun _ -> Seq.empty) (fun _ _ result -> Ok result)
+
+    /// Names the DirectoryVersion a single-id query reads, so a client that reads a reclaimed DirectoryVersion learns
+    /// it is missing.
+    let private queriedDirectoryVersionId (parameters: GetParameters) =
+        match Guid.TryParse(parameters.DirectoryVersionId) with
+        | true, directoryVersionId -> Seq.singleton directoryVersionId
+        | false, _ -> Seq.empty
 
     /// Create a new directory version.
     let Create: HttpHandler =
@@ -396,6 +885,7 @@ module DirectoryVersion =
                         String.isNotEmpty $"{parameters.DirectoryVersion.Sha256Hash}" DirectoryVersionError.Sha256HashIsRequired
                         String.isValidSha256Hash $"{parameters.DirectoryVersion.Sha256Hash}" DirectoryVersionError.InvalidSha256Hash
                         Repository.repositoryIdExists
+                            graceIds.OwnerId
                             graceIds.OrganizationId
                             $"{parameters.DirectoryVersion.RepositoryId}"
                             parameters.CorrelationId
@@ -405,7 +895,7 @@ module DirectoryVersion =
                 /// Implements command for the server request pipeline.
                 let command (parameters: CreateParameters) (context: HttpContext) =
                     task {
-                        let repositoryActorProxy = Repository.CreateActorProxy graceIds.OrganizationId graceIds.RepositoryId (getCorrelationId context)
+                        let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId (getCorrelationId context)
 
                         let! repositoryDto = repositoryActorProxy.Get(getCorrelationId context)
 
@@ -431,6 +921,7 @@ module DirectoryVersion =
                         Guid.isValidAndNotEmptyGuid $"{parameters.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
                         Guid.isValidAndNotEmptyGuid $"{parameters.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId
                         Repository.repositoryIdExists
+                            graceIds.OwnerId
                             graceIds.OrganizationId
                             $"{parameters.RepositoryId}"
                             parameters.CorrelationId
@@ -457,7 +948,7 @@ module DirectoryVersion =
                     }
 
                 let! parameters = context |> parse<GetParameters>
-                return! processQuery context parameters validations 1 query
+                return! processQueryNamingDirectoryVersions context parameters validations 1 query queriedDirectoryVersionId directoryVersionGetResult
             }
 
     /// Get a directory version and all of its children.
@@ -473,6 +964,7 @@ module DirectoryVersion =
                         Guid.isValidAndNotEmptyGuid $"{parameters.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
                         Guid.isValidAndNotEmptyGuid $"{parameters.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId
                         Repository.repositoryIdExists
+                            graceIds.OwnerId
                             graceIds.OrganizationId
                             $"{parameters.RepositoryId}"
                             parameters.CorrelationId
@@ -499,8 +991,9 @@ module DirectoryVersion =
                         return directoryVersionDtos :> IEnumerable<DirectoryVersionDto>
                     }
 
+
                 let! parameters = context |> parse<GetParameters>
-                return! processQuery context parameters validations 1 query
+                return! processQueryNamingDirectoryVersions context parameters validations 1 query queriedDirectoryVersionId (fun _ _ result -> Ok result)
             }
 
     /// Get a list of directory versions by directory ids.
@@ -515,6 +1008,7 @@ module DirectoryVersion =
                     [|
                         Guid.isValidAndNotEmptyGuid $"{parameters.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
                         Repository.repositoryIdExists
+                            graceIds.OwnerId
                             graceIds.OrganizationId
                             $"{parameters.RepositoryId}"
                             parameters.CorrelationId
@@ -571,6 +1065,7 @@ module DirectoryVersion =
                             String.isNotEmpty parameters.Sha256Hash DirectoryVersionError.Sha256HashIsRequired
                             String.isValidSha256HashPrefix parameters.Sha256Hash DirectoryVersionError.InvalidSha256Hash
                             Repository.repositoryIdExists
+                                graceIds.OwnerId
                                 graceIds.OrganizationId
                                 $"{parameters.RepositoryId}"
                                 parameters.CorrelationId
@@ -591,14 +1086,12 @@ module DirectoryVersion =
 
                         match resolution with
                         | NoMatches ->
-                            let graceReturnValue = GraceReturnValue.Create DirectoryVersion.Default correlationId
-
-                            graceReturnValue.Properties[ nameof OwnerId ] <- graceIds.OwnerId
-                            graceReturnValue.Properties[ nameof OrganizationId ] <- graceIds.OrganizationId
-                            graceReturnValue.Properties[ nameof RepositoryId ] <- graceIds.RepositoryId
-                            graceReturnValue.Properties[ nameof BranchId ] <- graceIds.BranchId
-
-                            return! context |> result200Ok graceReturnValue
+                            let graceError = GraceError.Create (DirectoryVersionError.getErrorMessage DirectoryVersionError.DirectoryDoesNotExist) correlationId
+                            graceError.Properties[ nameof OwnerId ] <- graceIds.OwnerId
+                            graceError.Properties[ nameof OrganizationId ] <- graceIds.OrganizationId
+                            graceError.Properties[ nameof RepositoryId ] <- graceIds.RepositoryId
+                            graceError.Properties[ nameof BranchId ] <- graceIds.BranchId
+                            return! context |> result400BadRequest graceError
                         | UniqueMatch directoryVersion ->
                             let graceReturnValue = GraceReturnValue.Create directoryVersion correlationId
 
@@ -624,7 +1117,9 @@ module DirectoryVersion =
                 | ex ->
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
             }
 
     /// Coordinates add grace ids processing for Grace Server.
@@ -658,6 +1153,7 @@ module DirectoryVersion =
                             String.isNotEmpty parameters.Blake3Hash DirectoryVersionError.Blake3HashIsRequired
                             String.isValidBlake3HashPrefix parameters.Blake3Hash DirectoryVersionError.InvalidBlake3Hash
                             Repository.repositoryIdExists
+                                graceIds.OwnerId
                                 graceIds.OrganizationId
                                 $"{parameters.RepositoryId}"
                                 parameters.CorrelationId
@@ -709,7 +1205,9 @@ module DirectoryVersion =
                 | ex ->
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
             }
 
     /// Get the Uri of the zip file for a directory version.
@@ -725,11 +1223,12 @@ module DirectoryVersion =
                         Guid.isValidAndNotEmptyGuid $"{parameters.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
                         Guid.isValidAndNotEmptyGuid $"{parameters.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId
                         Repository.repositoryIdExists
+                            graceIds.OwnerId
                             graceIds.OrganizationId
                             $"{parameters.RepositoryId}"
                             parameters.CorrelationId
                             DirectoryVersionError.RepositoryDoesNotExist
-                        DirectoryVersion.directoryIdExists
+                        DirectoryVersion.zipRootExists
                             (Guid.Parse(parameters.DirectoryVersionId))
                             repositoryId
                             parameters.CorrelationId
@@ -744,17 +1243,69 @@ module DirectoryVersion =
                     |]
 
                 /// Implements query for the server request pipeline.
-                let query (context: HttpContext) (maxCount: int) (actorProxy: IDirectoryVersionActor) =
+                let query (context: HttpContext) (maxCount: int) (actorProxy: IDirectoryVersionActor) = actorProxy.GetZipFileUri(getCorrelationId context)
+
+                /// The Repository the route guard checked.
+                let repositoryResource (_: HttpContext) =
+                    Task.FromResult(Grace.Types.Authorization.Resource.Repository(graceIds.OwnerId, graceIds.OrganizationId, graceIds.RepositoryId))
+
+                /// #1200: checks whole-root ZIP access again just before the URI is issued, so a change made while it was
+                /// prepared is honored, with the route guard's answers: 403, the not-found answer for a hidden
+                /// Repository, or 503 when the check can't run.
+                let respond (context: HttpContext) (graceReturnValue: GraceReturnValue<Uri>) =
                     task {
-                        let! zipFile = actorProxy.GetZipFileUri(getCorrelationId context)
-                        logToConsole $"In DirectoryVersion.GetZipFile: zipFile: {zipFile}."
-                        return zipFile
+                        do! enterRequestTestGate context "X-Grace-Test-Direct-Zip-Gate-Port" "direct-zip-ready"
+
+                        return!
+                            AuthorizationMiddleware.requiresWholeRootRead repositoryResource (fun context -> context |> result200Ok graceReturnValue) context
                     }
 
                 let! parameters = context |> parse<GetZipFileParameters>
                 context.Items[ nameof GetZipFileParameters ] <- parameters
-                return! processQuery context parameters validations 1 query
+                return! processQueryResponding context parameters validations 1 query (fun _ -> Seq.empty) (fun _ _ result -> Ok result) respond
             }
+
+    /// Combines the per-entry create results of one SaveDirectoryVersions request into the route's answer.
+    ///
+    /// The answer lists every missing DirectoryVersion the entries reported, except ids in the request itself: an entry
+    /// that failed for its own reason is not missing on the server, and resending it would not help.
+    let combineSaveDirectoryVersionsResults
+        (correlationId: CorrelationId)
+        (requestDirectoryVersionIds: DirectoryVersionId seq)
+        (results: GraceResult<string> seq)
+        : GraceResult<string>
+        =
+        let results = results |> Seq.toArray
+
+        let hasError =
+            results
+            |> Array.exists (fun result ->
+                match result with
+                | Ok _ -> false
+                | Error _ -> true)
+
+        if not hasError then
+            Ok(GraceReturnValue.Create "Uploaded new directory versions." correlationId)
+        else
+            let requestIds = HashSet<DirectoryVersionId>(requestDirectoryVersionIds)
+            let missingIds = List<DirectoryVersionId>()
+            let sb = stringBuilderPool.Get()
+
+            try
+                for result in results do
+                    match result with
+                    | Ok _ -> ()
+                    | Error error ->
+                        sb.Append($"{error.Error}; ") |> ignore
+
+                        for missingId in MissingDirectoryVersions.get error do
+                            if not (requestIds.Contains missingId) then missingIds.Add missingId
+
+                GraceError.Create (sb.ToString()) correlationId
+                |> MissingDirectoryVersions.addTo missingIds
+                |> Error
+            finally
+                stringBuilderPool.Return(sb)
 
     /// Save a list of directory versions.
     let SaveDirectoryVersions: HttpHandler =
@@ -763,30 +1314,44 @@ module DirectoryVersion =
                 let graceIds = getGraceIds context
                 let repositoryId = Guid.Parse(graceIds.RepositoryIdString)
 
-                /// Implements validations for the server request pipeline.
+                /// Runs each DirectoryVersions entry's validations in the route's order, paired with the entry index, the
+                /// field checked, and the entry itself.
                 let validations (parameters: SaveDirectoryVersionsParameters) =
-                    let mutable allValidations: ValueTask<Result<unit, DirectoryVersionError>> array = Array.Empty()
+                    parameters.DirectoryVersions
+                    |> Seq.mapi (fun index directoryVersion ->
+                        let origin field = struct (index, field, directoryVersion)
 
-                    for directoryVersion in parameters.DirectoryVersions do
-                        let validations =
-                            [|
-                                String.isNotEmpty $"{directoryVersion.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId
-                                Guid.isValidAndNotEmptyGuid $"{directoryVersion.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId
-                                String.isNotEmpty $"{directoryVersion.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
-                                Guid.isValidAndNotEmptyGuid $"{directoryVersion.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
-                                String.isNotEmpty $"{directoryVersion.Sha256Hash}" DirectoryVersionError.Sha256HashIsRequired
-                                String.isValidSha256Hash $"{directoryVersion.Sha256Hash}" DirectoryVersionError.InvalidSha256Hash
-                                String.isNotEmpty $"{directoryVersion.RelativePath}" DirectoryVersionError.RelativePathMustNotBeEmpty
-                                Repository.repositoryIdExists
-                                    graceIds.OrganizationId
-                                    $"{directoryVersion.RepositoryId}"
-                                    parameters.CorrelationId
-                                    DirectoryVersionError.RepositoryDoesNotExist
-                            |]
+                        [|
+                            origin (nameof directoryVersion.DirectoryVersionId),
+                            String.isNotEmpty $"{directoryVersion.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId
+                            origin (nameof directoryVersion.DirectoryVersionId),
+                            Guid.isValidAndNotEmptyGuid $"{directoryVersion.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId
+                            origin (nameof directoryVersion.RepositoryId),
+                            String.isNotEmpty $"{directoryVersion.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
+                            origin (nameof directoryVersion.RepositoryId),
+                            Guid.isValidAndNotEmptyGuid $"{directoryVersion.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
+                            origin (nameof directoryVersion.Sha256Hash),
+                            String.isNotEmpty $"{directoryVersion.Sha256Hash}" DirectoryVersionError.Sha256HashIsRequired
+                            origin (nameof directoryVersion.Sha256Hash),
+                            String.isValidSha256Hash $"{directoryVersion.Sha256Hash}" DirectoryVersionError.InvalidSha256Hash
+                            origin (nameof directoryVersion.RelativePath),
+                            String.isNotEmpty $"{directoryVersion.RelativePath}" DirectoryVersionError.RelativePathMustNotBeEmpty
+                            origin (nameof directoryVersion.RepositoryId),
+                            Repository.repositoryIdExists
+                                graceIds.OwnerId
+                                graceIds.OrganizationId
+                                $"{directoryVersion.RepositoryId}"
+                                parameters.CorrelationId
+                                DirectoryVersionError.RepositoryDoesNotExist
+                        |])
+                    |> Seq.concat
+                    |> Seq.toArray
 
-                        allValidations <- Array.append allValidations validations
-
-                    allValidations
+                /// Names the entry index and field that failed first, then the entry's caller-supplied path (JSON-quoted,
+                /// so quotes or newlines in it stay readable) and DirectoryVersionId.
+                let describeFailure (struct (index: int, field: string, directoryVersion: DirectoryVersion)) (error: DirectoryVersionError) =
+                    let relativePath = JsonSerializer.Serialize($"{directoryVersion.RelativePath}", relaxedJsonStringOptions)
+                    $"DirectoryVersions[{index}].{field} (RelativePath {relativePath}, DirectoryVersionId {directoryVersion.DirectoryVersionId}): {DirectoryVersionError.getErrorMessage error}"
 
                 /// Implements command for the server request pipeline.
                 let command (parameters: SaveDirectoryVersionsParameters) (context: HttpContext) =
@@ -794,68 +1359,185 @@ module DirectoryVersion =
                         let correlationId = getCorrelationId context
                         let results = ConcurrentQueue<GraceResult<string>>()
 
-                        let repositoryActorProxy = Repository.CreateActorProxy graceIds.OrganizationId graceIds.RepositoryId correlationId
-                        let! repositoryDto = repositoryActorProxy.Get(correlationId)
+                        let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
+
+                        let! repositoryDto = repositoryActorProxy.Get correlationId
 
                         let orderedDirectoryVersions =
                             parameters.DirectoryVersions
                             |> Seq.sortByDescending (fun directoryVersion -> directorySaveDepth directoryVersion.RelativePath)
                             |> Seq.toArray
 
+                        let candidatePaths =
+                            orderedDirectoryVersions
+                            |> Seq.collect (fun directoryVersion ->
+                                seq {
+                                    yield string directoryVersion.RelativePath
+
+                                    yield!
+                                        directoryVersion.Files
+                                        |> Seq.map (fun file -> string file.RelativePath)
+                                })
+
+                        let! libraryPath = Services.tryFindLibraryPath graceIds.RepositoryId correlationId candidatePaths
+
+                        match libraryPath with
+                        | Some path ->
+                            results.Enqueue(
+                                Error(
+                                    GraceError.Create
+                                        $"Path '{path}' belongs to the current Library policy and cannot be saved as version-controlled content."
+                                        correlationId
+                                )
+                            )
+                        | None -> ()
+
                         for directoryVersion in orderedDirectoryVersions do
-                            try
-                                // Check if the directory version exists. If it doesn't, create it.
-                                let directoryVersionActor = DirectoryVersion.CreateActorProxy directoryVersion.DirectoryVersionId repositoryId correlationId
+                            if libraryPath.IsNone then
+                                try
+                                    // Check if the directory version exists. If it doesn't, create it.
+                                    let directoryVersionActor = DirectoryVersion.CreateActorProxy directoryVersion.DirectoryVersionId repositoryId correlationId
 
-                                let! exists = directoryVersionActor.Exists parameters.CorrelationId
-                                //logToConsole $"In SaveDirectoryVersions: {dv.DirectoryId} exists: {exists}"
-                                if not <| exists then
-                                    if String.IsNullOrWhiteSpace $"{directoryVersion.Blake3Hash}" then
-                                        results.Enqueue(
-                                            Error(
-                                                GraceError.Create
-                                                    $"DirectoryVersion '{directoryVersion.RelativePath}' must include DirectoryVersion.Blake3Hash before Save."
-                                                    correlationId
+                                    let! exists = directoryVersionActor.Exists parameters.CorrelationId
+                                    //logToConsole $"In SaveDirectoryVersions: {dv.DirectoryId} exists: {exists}"
+                                    if not <| exists then
+                                        if String.IsNullOrWhiteSpace $"{directoryVersion.Blake3Hash}" then
+                                            results.Enqueue(
+                                                Error(
+                                                    GraceError.Create
+                                                        $"DirectoryVersion '{directoryVersion.RelativePath}' must include DirectoryVersion.Blake3Hash before Save."
+                                                        correlationId
+                                                )
                                             )
+                                        else
+                                            let! createResult =
+                                                directoryVersionActor.Handle
+                                                    (DirectoryVersionCommand.Create(directoryVersion, repositoryDto))
+                                                    (createMetadata context)
+
+                                            results.Enqueue(createResult)
+                                with
+                                | ex ->
+                                    let exceptionResponse = Utilities.ExceptionResponse.Create ex
+
+                                    logToConsole
+                                        $"****Error in SaveDirectoryVersions: directoryVersion.Directories.Count: {directoryVersion.Directories.Count}; directoryVersion.Files.Count: {directoryVersion.Files.Count}."
+
+                                    logToConsole $"{exceptionResponse}"
+
+                                    // The entry wasn't confirmed saved, so the save must fail and the caller retry it.
+                                    results.Enqueue(
+                                        Error(
+                                            GraceError.Create
+                                                $"DirectoryVersion '{directoryVersion.RelativePath}' ({directoryVersion.DirectoryVersionId}) wasn't saved; retry the save."
+                                                correlationId
                                         )
-                                    else
-                                        let! createResult =
-                                            directoryVersionActor.Handle
-                                                (DirectoryVersionCommand.Create(directoryVersion, repositoryDto))
-                                                (createMetadata context)
+                                    )
 
-                                        results.Enqueue(createResult)
-                            with
-                            | ex ->
-                                let exceptionResponse = Utilities.ExceptionResponse.Create ex
-
-                                logToConsole
-                                    $"****Error in SaveDirectoryVersions: directoryVersion.Directories.Count: {directoryVersion.Directories.Count}; directoryVersion.Files.Count: {directoryVersion.Files.Count}."
-
-                                logToConsole $"{exceptionResponse}"
-
-                        let firstError =
-                            results
-                            |> Seq.tryFind (fun result ->
-                                match result with
-                                | Ok _ -> false
-                                | Error _ -> true)
-
-                        match firstError with
-                        | None -> return Ok(GraceReturnValue.Create "Uploaded new directory versions." correlationId)
-                        | Some error ->
-                            let sb = stringBuilderPool.Get()
-
-                            try
-                                for result in results do
-                                    match result with
-                                    | Ok _ -> ()
-                                    | Error error -> sb.Append($"{error.Error}; ") |> ignore
-
-                                return Error(GraceError.Create (sb.ToString()) correlationId)
-                            finally
-                                stringBuilderPool.Return(sb)
+                        return
+                            combineSaveDirectoryVersionsResults
+                                correlationId
+                                (parameters.DirectoryVersions
+                                 |> Seq.map (fun directoryVersion -> directoryVersion.DirectoryVersionId))
+                                results
                     }
 
-                return! processCommand context validations command
+                return! processCommandWithValidationOrigins context validations describeFailure command
+            }
+
+    /// Binds a completed declaration count to the requested repository and its non-atomic read window.
+    type DirectoryVersionSizeDiagnostic =
+        {
+            Scope: UsageScope
+            DeclaredLogicalBytes: int64
+            DistinctContentCount: int64
+            EnumerationStartedAt: Instant
+            EnumerationFinishedAt: Instant
+        }
+
+    /// Rejects name resolution and incomplete identifiers before reading repository state.
+    let internal validateSizeDiagnosticParameters (parameters: GetRepositoryParameters) =
+        /// Accepts only explicit, non-empty repository scope identifiers.
+        let parseId (value: string) =
+            match Guid.TryParse value with
+            | true, id when id <> Guid.Empty -> Some id
+            | _ -> None
+
+        if isNull (box parameters) then
+            Error "A repository scope is required."
+        elif
+            [
+                parameters.OwnerName
+                parameters.OrganizationName
+                parameters.RepositoryName
+            ]
+            |> List.exists (String.IsNullOrEmpty >> not)
+        then
+            Error "Use explicit owner, organization and repository IDs; name selectors are not supported."
+        else
+            match parseId parameters.OwnerId, parseId parameters.OrganizationId, parseId parameters.RepositoryId with
+            | Some owner, Some organization, Some repository -> Ok { OwnerId = owner; OrganizationId = organization; RepositoryId = repository }
+            | _ -> Error "OwnerId, OrganizationId and RepositoryId must be non-empty GUIDs."
+
+    /// Requires an existing repository in the supplied scope before returning a completed read-only diagnostic.
+    let DiagnoseSize: HttpHandler =
+        fun next context ->
+            task {
+                let correlationId = Grace.Server.Services.getCorrelationId context
+
+                try
+                    let! parameters = context.BindJsonAsync<GetRepositoryParameters>()
+
+                    match validateSizeDiagnosticParameters parameters with
+                    | Error message -> return! RequestErrors.BAD_REQUEST (GraceError.Create message correlationId) next context
+                    | Ok scope ->
+                        let repositoryActor = Repository.CreateActorProxy scope.RepositoryId correlationId
+
+                        let! repository =
+                            (repositoryActor.Get correlationId)
+                                .WaitAsync(context.RequestAborted)
+
+                        if repository.RepositoryId <> scope.RepositoryId
+                           || repository.UpdatedAt.IsNone
+                           || repository.OwnerId <> scope.OwnerId
+                           || repository.OrganizationId <> scope.OrganizationId then
+                            return!
+                                RequestErrors.BAD_REQUEST
+                                    (GraceError.Create "Repository does not exist in the requested owner and organization scope." correlationId)
+                                    next
+                                    context
+                        else
+                            let! total, distinctCount, started, finished =
+                                readDirectoryVersionSize
+                                    Grace.Actors.DirectoryVersion.validateManifestBackedFileForSaveBoundary
+                                    scope
+                                    correlationId
+                                    context.RequestAborted
+
+                            let result =
+                                {
+                                    Scope = scope
+                                    DeclaredLogicalBytes = total
+                                    DistinctContentCount = distinctCount
+                                    EnumerationStartedAt = started
+                                    EnumerationFinishedAt = finished
+                                }
+
+                            return! json (GraceReturnValue.Create result correlationId) next context
+                with
+                | :? System.Text.Json.JsonException ->
+                    return! RequestErrors.BAD_REQUEST (GraceError.Create "The request body must be valid repository-scope JSON." correlationId) next context
+                | :? InvalidDataException as error -> return! RequestErrors.BAD_REQUEST (GraceError.Create error.Message correlationId) next context
+                | :? OperationCanceledException ->
+                    return!
+                        ServerErrors.SERVICE_UNAVAILABLE
+                            (GraceError.Create "DirectoryVersion enumeration was cancelled; no quantity was produced." correlationId)
+                            next
+                            context
+                | _ ->
+                    return!
+                        ServerErrors.SERVICE_UNAVAILABLE
+                            (GraceError.Create "DirectoryVersion enumeration failed; no quantity was produced." correlationId)
+                            next
+                            context
             }

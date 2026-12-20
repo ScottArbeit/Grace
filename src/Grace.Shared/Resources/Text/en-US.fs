@@ -29,6 +29,7 @@ module en_US =
         | BranchNameIsRequired -> "The BranchName must be provided."
         | CheckpointIsDisabled -> "This branch has disabled checkpoints."
         | CommitIsDisabled -> "This branch has disabled commits."
+        | ContributorOwnedWorkIsNotEnabled -> "Contributor-owned work isn't enabled on this server."
         | CreatingNewDirectoryVersions -> "Creating new directory versions, with updated SHA-256 hashes."
         | CreatingSaveReference -> "Creating a save reference to mark your current state before switching."
         | DeleteReasonIsRequired -> "The DeleteReason must be provided."
@@ -149,7 +150,7 @@ module en_US =
         | RelativePathMustNotBeEmpty -> "The relative path of the directory cannot be an empty string."
         | Repository -> "Repository"
         | RepositoryContainsBranches ->
-            "The repository cannot be deleted because it contains active branches. Specify --force if you would like to recursively delete all branches."
+            "The repository cannot be deleted because it contains active branches. Specify --force to delete it with its branches; undeleting it restores them."
         | RepositoryDoesNotExist -> "The repository was not found."
         | RepositoryIdAlreadyExists -> "A repository with the provided RepositoryId already exists."
         | RepositoryIdDoesNotExist -> "A repository with the provided RepositoryId does not exist."

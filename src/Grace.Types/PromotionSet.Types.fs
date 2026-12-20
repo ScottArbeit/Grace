@@ -115,17 +115,10 @@ module PromotionSet =
             OverrideContentArtifactId: ArtifactId option
         }
 
+    // PromotionPointer, PromotionSetStep and PromotionSetDto use Grace's Orleans JSON fallback.
+    // Without field IDs the generated Orleans codecs and copiers omit every record field.
     /// Represents the promotion pointer contract.
-    [<GenerateSerializer>]
-    type PromotionPointer =
-        {
-            [<Id(0u)>]
-            BranchId: BranchId
-            [<Id(1u)>]
-            ReferenceId: ReferenceId
-            [<Id(2u)>]
-            DirectoryVersionId: DirectoryVersionId
-        }
+    type PromotionPointer = { BranchId: BranchId; ReferenceId: ReferenceId; DirectoryVersionId: DirectoryVersionId }
 
     /// Represents promotion set approval policy snapshot.
     [<CLIMutable; GenerateSerializer>]
@@ -166,7 +159,6 @@ module PromotionSet =
             }
 
     /// Represents promotion set step.
-    [<GenerateSerializer>]
     type PromotionSetStep =
         {
             [<Id(0u)>]
@@ -190,7 +182,6 @@ module PromotionSet =
         }
 
     /// Represents promotion set dto.
-    [<GenerateSerializer>]
     type PromotionSetDto =
         {
             [<Id(0u)>]

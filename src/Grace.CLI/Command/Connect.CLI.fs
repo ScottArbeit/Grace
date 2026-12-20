@@ -13,24 +13,40 @@ open Grace.Types.Branch
 open Grace.Types.Organization
 open Grace.Types.Reference
 open Grace.Types.Repository
+open Grace.Types.DirectoryVersion
 open Grace.Types.Common
 open Grace.Shared.Validation.Common
 open Grace.Shared.Validation.Errors
 open System
-open System.Collections.Generic
 open System.CommandLine.Invocation
 open System.CommandLine.Parsing
 open System.IO
 open System.Threading.Tasks
+open System.Threading
 open System.CommandLine
 open Spectre.Console
 open Azure.Storage.Blobs
-open Azure.Storage.Blobs.Models
-open System.IO.Compression
 open Grace.CLI
 
 /// Groups the connect command parser, handlers, and output helpers.
 module Connect =
+
+    /// Marks a configuration write failure so Connect can preserve its existing error result shape without stack output.
+    exception private ConfigurationWriteFailure of exn
+
+    /// Writes configuration data while retaining the original exception for command-level projection.
+    let private saveConfigurationFileForCommand path configuration =
+        try
+            saveConfigFile path configuration
+        with
+        | ex -> raise (ConfigurationWriteFailure ex)
+
+    /// Updates configuration data while retaining the original exception for command-level projection.
+    let private updateConfigurationForCommand configuration =
+        try
+            updateConfiguration configuration
+        with
+        | ex -> raise (ConfigurationWriteFailure ex)
 
     /// Executes the common parameters command by binding ParseResult values to the SDK request and CLI output contract.
     type CommonParameters() =
@@ -133,7 +149,7 @@ module Connect =
 
         let referenceType =
             (new Option<String>(OptionName.ReferenceType, Required = false, Description = "The type of reference.", Arity = ArgumentArity.ExactlyOne))
-                .AcceptOnlyFromAmong(listCases<ReferenceType> ())
+                .AcceptOnlyFromAmong(ReferenceType.Names)
 
         let referenceId =
             new Option<ReferenceId>(OptionName.ReferenceId, [||], Required = false, Description = "The reference ID <Guid>.", Arity = ArgumentArity.ExactlyOne)
@@ -313,17 +329,25 @@ module Connect =
     let internal tryGetDirectoryIdFromBranch (referenceType: ReferenceType) (branchDto: BranchDto) =
         match referenceType with
         | ReferenceType.Promotion when
-            branchDto.LatestPromotion.DirectoryId
-            <> Guid.Empty
+            branchDto.LatestPromotion.ReferenceId
+            <> ReferenceId.Empty
             ->
             Some branchDto.LatestPromotion.DirectoryId
-        | ReferenceType.Commit when branchDto.LatestCommit.DirectoryId <> Guid.Empty -> Some branchDto.LatestCommit.DirectoryId
+        | ReferenceType.Commit when
+            branchDto.LatestCommit.ReferenceId
+            <> ReferenceId.Empty
+            ->
+            Some branchDto.LatestCommit.DirectoryId
         | ReferenceType.Checkpoint when
-            branchDto.LatestCheckpoint.DirectoryId
-            <> Guid.Empty
+            branchDto.LatestCheckpoint.ReferenceId
+            <> ReferenceId.Empty
             ->
             Some branchDto.LatestCheckpoint.DirectoryId
-        | ReferenceType.Save when branchDto.LatestSave.DirectoryId <> Guid.Empty -> Some branchDto.LatestSave.DirectoryId
+        | ReferenceType.Save when
+            branchDto.LatestSave.ReferenceId
+            <> ReferenceId.Empty
+            ->
+            Some branchDto.LatestSave.DirectoryId
         | _ -> None
 
     /// Resolves default directory version id from command options, configuration, or local state.
@@ -430,57 +454,51 @@ module Connect =
                 | None -> return Error(GraceError.Create "No downloadable version found for this branch." graceIds.CorrelationId)
         }
 
-    /// Coordinates existing file matches remote version behavior for this CLI command path.
-    let internal existingFileMatchesRemoteVersion localSha256Hash localBlake3Hash (fileVersion: FileVersion) =
-        localSha256Hash = fileVersion.Sha256Hash
-        && (String.IsNullOrWhiteSpace(string fileVersion.Blake3Hash)
-            || localBlake3Hash = fileVersion.Blake3Hash)
+    /// Resolves one server-ordered boundary together with the exact root selected for materialization.
+    let private resolveTargetMaterializationBoundary
+        (parseResult: ParseResult)
+        (graceIds: GraceIds)
+        (ownerDto: OwnerDto)
+        (organizationDto: OrganizationDto)
+        (repositoryDto: RepositoryDto)
+        (branchDto: BranchDto)
+        =
+        task {
+            let parameters =
+                Parameters.Branch.GetReferenceMaterializationBoundaryParameters(
+                    OwnerId = $"{ownerDto.OwnerId}",
+                    OwnerName = ownerDto.OwnerName,
+                    OrganizationId = $"{organizationDto.OrganizationId}",
+                    OrganizationName = organizationDto.OrganizationName,
+                    RepositoryId = $"{repositoryDto.RepositoryId}",
+                    RepositoryName = repositoryDto.RepositoryName,
+                    BranchId = $"{branchDto.BranchId}",
+                    BranchName = branchDto.BranchName,
+                    CorrelationId = graceIds.CorrelationId
+                )
 
-    /// Coordinates collect file conflicts behavior for this CLI command path.
-    let private collectFileConflicts (fileVersions: FileVersion array) (force: bool) =
-        let conflicts = ResizeArray<string>()
-        let filesToSkip = HashSet<RelativePath>()
+            match getDirectoryVersionSelection parseResult with
+            | UseDirectoryVersionId directoryVersionId -> parameters.DirectoryVersionId <- directoryVersionId
+            | UseReferenceId referenceId -> parameters.ReferenceId <- $"{referenceId}"
+            | UseReferenceType referenceType -> parameters.ReferenceType <- getDiscriminatedUnionCaseName referenceType
+            | UseDefault -> ()
 
-        /// Coordinates rec behavior for this CLI command path.
-        let rec loop index =
-            task {
-                if index >= fileVersions.Length then
-                    return conflicts, filesToSkip
+            match! Branch.GetReferenceMaterializationBoundary parameters with
+            | Error error -> return Error error
+            | Ok returnValue ->
+                let boundary = returnValue.ReturnValue
+
+                if boundary.RepositoryId
+                   <> repositoryDto.RepositoryId
+                   || boundary.BranchId <> branchDto.BranchId
+                   || boundary.DirectoryId = DirectoryVersionId.Empty
+                   || String.IsNullOrWhiteSpace(string boundary.Sha256Hash)
+                   || String.IsNullOrWhiteSpace(string boundary.Blake3Hash)
+                   || String.IsNullOrWhiteSpace boundary.EventCursor then
+                    return Error(GraceError.Create "The server returned an invalid materialization boundary." graceIds.CorrelationId)
                 else
-                    let fileVersion = fileVersions[index]
-                    let filePath = Path.Combine(Current().RootDirectory, fileVersion.RelativePath)
-
-                    if File.Exists(filePath) then
-                        try
-                            use stream = File.OpenRead(filePath)
-
-                            let! localHash = Grace.Shared.Services.computeSha256ForFile stream fileVersion.RelativePath
-
-                            let! localBlake3Hash =
-                                task {
-                                    if
-                                        localHash = fileVersion.Sha256Hash
-                                        && not (String.IsNullOrWhiteSpace(string fileVersion.Blake3Hash))
-                                    then
-                                        stream.Position <- 0L
-                                        let! localFileContentHash = Grace.Shared.Services.computeBlake3ForFile stream
-                                        return Blake3Hash $"{localFileContentHash}"
-                                    else
-                                        return Blake3Hash String.Empty
-                                }
-
-                            if existingFileMatchesRemoteVersion localHash localBlake3Hash fileVersion then
-                                filesToSkip.Add(fileVersion.RelativePath)
-                                |> ignore
-                            elif not force then
-                                conflicts.Add(fileVersion.RelativePath)
-                        with
-                        | _ -> if not force then conflicts.Add(fileVersion.RelativePath)
-
-                    return! loop (index + 1)
-            }
-
-        loop 0
+                    return Ok boundary
+        }
 
     /// Ensures required command context is present.
     let private ensureConfigurationFileExists () =
@@ -491,7 +509,7 @@ module Connect =
 
             if not <| File.Exists(graceConfigPath) then
                 GraceConfiguration()
-                |> saveConfigFile graceConfigPath
+                |> saveConfigurationFileForCommand graceConfigPath
 
     /// Reads reload configuration data needed by the command workflow without changing remote state.
     let private reloadConfiguration () =
@@ -504,7 +522,7 @@ module Connect =
         | Some serverAddress ->
             let newConfig = Current()
             newConfig.ServerUri <- serverAddress
-            updateConfiguration newConfig
+            updateConfigurationForCommand newConfig
             reloadConfiguration ()
         | None -> ()
 
@@ -625,15 +643,6 @@ module Connect =
                 | Error error -> Error error
         }
 
-    /// Builds command objects or parameters for execution.
-    let private buildFileVersionsByRelativePath (fileVersions: FileVersion array) =
-        let lookup = Dictionary<RelativePath, FileVersion>(fileVersions.Length, StringComparer.OrdinalIgnoreCase)
-
-        fileVersions
-        |> Seq.iter (fun fileVersion -> lookup[normalizeFilePath fileVersion.RelativePath] <- fileVersion)
-
-        lookup
-
     /// Writes human line data through the CLI output contract.
     let private writeHumanLine (parseResult: ParseResult) text =
         if
@@ -664,85 +673,216 @@ module Connect =
             RetrievedDefaultBranch = retrievedDefaultBranch
         }
 
-    /// Coordinates extract zip entries behavior for this CLI command path.
-    let private extractZipEntries
-        (parseResult: ParseResult)
-        (fileVersionsByRelativePath: Dictionary<RelativePath, FileVersion>)
-        (filesToSkip: HashSet<RelativePath>)
-        (zipFile: Stream)
+    /// Names the Connect error property that reports the already-persisted configuration outcome.
+    let internal configurationOutcomeProperty = "Connect.ConfigurationOutcome"
+
+    /// Names the Connect error property that reports the optional working-directory update outcome.
+    let internal updateOutcomeProperty = "Connect.UpdateOutcome"
+
+    /// Renders a failed optional update while preserving the successful configuration result in human and JSON output.
+    let internal renderConfiguredUpdateFailure (parseResult: ParseResult) (configuration: LocalOutputDto.ConnectDto) updateOutcome (error: GraceError) =
+        writeHumanLine parseResult $"[{Colors.Important}]Grace repository configuration remains saved.[/]"
+
+        error.enhance (configurationOutcomeProperty, "Configured")
+        |> ignore
+
+        error.enhance ("Connect.RepositoryId", configuration.RepositoryId)
+        |> ignore
+
+        error.enhance ("Connect.BranchId", configuration.BranchId)
+        |> ignore
+
+        error.enhance (updateOutcomeProperty, updateOutcome)
+        |> ignore
+
+        Error error |> renderOutput parseResult
+
+    /// Renders a successful optional update with configuration and update outcomes as separate envelope facts.
+    let internal renderConfiguredUpdateSuccess (parseResult: ParseResult) (configuration: LocalOutputDto.ConnectDto) updateOutcome correlationId =
+        let result = GraceReturnValue.Create { configuration with RetrievedDefaultBranch = true } correlationId
+
+        result.enhance (configurationOutcomeProperty, "Configured")
+        |> ignore
+
+        result.enhance ("Connect.RepositoryId", configuration.RepositoryId)
+        |> ignore
+
+        result.enhance ("Connect.BranchId", configuration.BranchId)
+        |> ignore
+
+        result.enhance (updateOutcomeProperty, updateOutcome)
+        |> ignore
+
+        Ok result |> renderOutput parseResult
+
+    /// Builds the exact target status selected by the server without retaining predecessor descendants.
+    let private createTargetStatus
+        (previousStatus: GraceStatus)
+        (boundary: ReferenceMaterializationBoundaryDto)
+        (directoryVersionDtos: DirectoryVersionDto seq)
         =
-        use zipFile = zipFile
-        use zipArchive = new ZipArchive(zipFile, ZipArchiveMode.Read)
+        let targetIndex = GraceIndex()
+        let mutable duplicateDirectoryId = None
 
-        writeHumanLine parseResult $"[{Colors.Important}]Streaming contents from .zip file.[/]"
-        writeHumanLine parseResult $"[{Colors.Important}]Starting to write files to disk.[/]"
+        for directoryVersionDto in directoryVersionDtos do
+            let directory = directoryVersionDto.DirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow
 
-        let additionalEntries = ResizeArray<string>()
+            if not (targetIndex.TryAdd(directory.DirectoryVersionId, directory)) then
+                duplicateDirectoryId <- Some directory.DirectoryVersionId
 
-        zipArchive.Entries
-        |> Seq.iter (fun entry ->
-            if not <| String.IsNullOrEmpty(entry.Name) then
-                let entryRelativePath = normalizeFilePath entry.FullName
+        match duplicateDirectoryId with
+        | Some directoryVersionId -> Error $"The server-selected DirectoryVersion graph repeats '{directoryVersionId}'."
+        | None ->
+            match targetIndex.TryGetValue(boundary.DirectoryId) with
+            | false, _ -> Error "The server-selected DirectoryVersion graph does not contain its selected root."
+            | true, rootDirectory when
+                rootDirectory.RelativePath
+                <> Constants.RootDirectoryPath
+                || rootDirectory.RepositoryId
+                   <> boundary.RepositoryId
+                || rootDirectory.Sha256Hash <> boundary.Sha256Hash
+                || rootDirectory.Blake3Hash <> boundary.Blake3Hash
+                ->
+                Error "The server-selected DirectoryVersion root does not match its materialization boundary."
+            | true, rootDirectory ->
+                if targetIndex.Values
+                   |> Seq.exists (fun directory -> directory.RepositoryId <> boundary.RepositoryId) then
+                    Error "The server-selected DirectoryVersion graph contains a directory from another repository."
+                else
+                    let targetStatus =
+                        {
+                            Index = targetIndex
+                            RootDirectoryId = rootDirectory.DirectoryVersionId
+                            RootDirectorySha256Hash = rootDirectory.Sha256Hash
+                            RootDirectoryBlake3Hash = rootDirectory.Blake3Hash
+                            LastSuccessfulDirectoryVersionUpload = previousStatus.LastSuccessfulDirectoryVersionUpload
+                            LastSuccessfulFileUpload = previousStatus.LastSuccessfulFileUpload
+                        }
 
-                match fileVersionsByRelativePath.TryGetValue(entryRelativePath) with
-                | true, fileVersion ->
-                    let objectFileName = getLocalObjectCacheFileName fileVersion.RelativePath fileVersion.Sha256Hash fileVersion.Blake3Hash
+                    match LocalStateDb.validateCompleteStatusTree targetStatus with
+                    | Error error -> Error $"The server-selected DirectoryVersion graph is incomplete: {error}"
+                    | Ok () -> Ok targetStatus
 
-                    let fileInfo = FileInfo(Path.Combine(Current().RootDirectory, fileVersion.RelativePath))
+    /// Creates the immutable prepared-content declaration for one exact Connect target status.
+    let private createPreparedManifest (targetStatus: GraceStatus) =
+        targetStatus.Index.Values
+        |> Seq.collect (fun directory ->
+            seq {
+                if directory.DirectoryVersionId
+                   <> targetStatus.RootDirectoryId then
+                    yield WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory directory.RelativePath
 
-                    let objectFileInfo = FileInfo(Path.Combine(Current().ObjectDirectory, fileVersion.RelativePath, objectFileName))
+                for file in directory.Files do
+                    yield WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(file.RelativePath, file.Sha256Hash, file.Blake3Hash)
+            })
+        |> WorkingDirectoryUpdateContracts.PreparedManifest.create
 
-                    Directory.CreateDirectory(fileInfo.DirectoryName)
-                    |> ignore
+    /// Projects the shared update outcome without mixing it with Connect configuration reporting.
+    let private renderWorkingDirectoryOutcome parseResult configuration correlationId outcome =
+        match outcome with
+        | WorkingDirectoryUpdateContracts.Outcome.Updated _ ->
+            writeHumanLine parseResult $"[{Colors.Important}]Updated the working directory to the selected root.[/]"
+            renderConfiguredUpdateSuccess parseResult configuration "Updated" correlationId
+        | WorkingDirectoryUpdateContracts.Outcome.Unchanged _ ->
+            writeHumanLine parseResult $"[{Colors.Deemphasized}]The working directory already matches the selected root.[/]"
+            renderConfiguredUpdateSuccess parseResult configuration "Unchanged" correlationId
+        | WorkingDirectoryUpdateContracts.Outcome.Rejected failure ->
+            GraceError.Create (WorkingDirectoryUpdateContracts.Failure.reason failure) correlationId
+            |> renderConfiguredUpdateFailure parseResult configuration "Rejected"
+        | WorkingDirectoryUpdateContracts.Outcome.UpdateIncomplete failure ->
+            GraceError.Create (WorkingDirectoryUpdateContracts.Failure.reason failure) correlationId
+            |> renderConfiguredUpdateFailure parseResult configuration "UpdateIncomplete"
+        | WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete (_, failure) ->
+            GraceError.Create (WorkingDirectoryUpdateContracts.Failure.reason failure) correlationId
+            |> renderConfiguredUpdateFailure parseResult configuration "FinalizationIncomplete"
 
-                    Directory.CreateDirectory(objectFileInfo.DirectoryName)
-                    |> ignore
+    /// Identifies the one selected ZIP stream source before shared staging and WDU execution.
+    type internal SelectedZipSource =
+        | DirectZip of UriWithSharedAccessSignature
+        | CacheZip of Uri
 
-                    let writeWorkingFile =
-                        not
-                        <| filesToSkip.Contains(fileVersion.RelativePath)
+    /// Selects the Cache source without evaluating the unchanged Direct ZIP lookup.
+    let internal selectZipSourceWith getDirectZip retrieval =
+        match retrieval with
+        | ConnectCache.Direct ->
+            task {
+                let! result = getDirectZip ()
+                return result |> Result.map DirectZip
+            }
+        | ConnectCache.Required cacheUri -> Task.FromResult(Ok(CacheZip cacheUri))
 
-                    let writeObjectFile = not objectFileInfo.Exists
+    /// Supplies the stream, staging, and prepared-content application seams for one selected Connect ZIP source.
+    type internal ZipApplicationDependencies =
+        {
+            OpenDirectZip: UriWithSharedAccessSignature -> CancellationToken -> Task<Stream>
+            UseCacheZip: Uri
+                -> string
+                -> string
+                -> string
+                -> CancellationToken
+                -> (Stream -> Task<Result<WorkingDirectoryUpdateContracts.Outcome, GraceError>>)
+                -> Task<Result<Result<WorkingDirectoryUpdateContracts.Outcome, GraceError>, GraceError>>
+            StageZip: Stream -> CancellationToken -> Task<Result<WorkingDirectoryUpdateContracts.PreparedContent, string>>
+            ApplyPreparedContent: WorkingDirectoryUpdateContracts.PreparedContent
+                -> string
+                -> bool
+                -> string
+                -> CancellationToken
+                -> Task<Result<WorkingDirectoryUpdateContracts.Outcome, GraceError>>
+        }
 
-                    if fileVersion.IsBinary then
-                        if writeWorkingFile then entry.ExtractToFile(fileInfo.FullName, true)
-                        if writeObjectFile then entry.ExtractToFile(objectFileInfo.FullName, true)
-                    else
-                        /// Coordinates uncompress and write to file behavior for this CLI command path.
-                        let uncompressAndWriteToFile (zipEntry: ZipArchiveEntry) (fileInfo: FileInfo) =
-                            use entryStream = zipEntry.Open()
-                            use fileStream = fileInfo.Create()
-                            use gzipStream = new GZipStream(entryStream, CompressionMode.Decompress)
-                            gzipStream.CopyTo(fileStream)
+    /// Routes one selected ZIP source through exact staging and one prepared-content application.
+    let internal applySelectedZipWith
+        (dependencies: ZipApplicationDependencies)
+        zipSource
+        repositoryId
+        directoryVersionId
+        eventCursor
+        force
+        correlationId
+        cancellationToken
+        =
+        task {
+            let stageAndApply zipFile =
+                task {
+                    match! dependencies.StageZip zipFile cancellationToken with
+                    | Error error -> return Error(GraceError.Create error correlationId)
+                    | Ok preparedContent -> return! dependencies.ApplyPreparedContent preparedContent eventCursor force correlationId cancellationToken
+                }
 
-                        if writeWorkingFile then uncompressAndWriteToFile entry fileInfo
-                        if writeObjectFile then uncompressAndWriteToFile entry objectFileInfo
+            match zipSource with
+            | DirectZip sourceUri ->
+                let! zipFile = dependencies.OpenDirectZip sourceUri cancellationToken
+                return! stageAndApply zipFile
+            | CacheZip cacheUri ->
+                let! result = dependencies.UseCacheZip cacheUri repositoryId directoryVersionId correlationId cancellationToken stageAndApply
 
-                    if parseResult |> verbose then
-                        writeHumanLine parseResult $"[{Colors.Important}]Wrote {fileVersion.RelativePath}.[/]"
-                | false, _ -> additionalEntries.Add(entry.FullName))
-
-        if additionalEntries.Count > 0
-           && (parseResult |> verbose) then
-            writeHumanLine parseResult $"[{Colors.Deemphasized}]Zip contained {additionalEntries.Count} additional entry(ies). Ignored.[/]"
-
-        writeHumanLine parseResult $"[{Colors.Important}]Finished writing files to disk.[/]"
+                match result with
+                | Error error -> return Error error
+                | Ok applicationResult -> return applicationResult
+        }
 
     /// Coordinates retrieve default branch and write behavior for this CLI command path.
     let private retrieveDefaultBranchAndWrite
         (parseResult: ParseResult)
+        (retrieval: ConnectCache.Retrieval)
         (graceIds: GraceIds)
         (ownerDto: OwnerDto)
         (organizationDto: OrganizationDto)
         (repositoryDto: RepositoryDto)
         (branchDto: BranchDto)
+        (configurationOutput: LocalOutputDto.ConnectDto)
+        (cancellationToken: CancellationToken)
         =
         task {
-            let! directoryVersionResult = resolveTargetDirectoryVersionId parseResult graceIds ownerDto organizationDto repositoryDto branchDto
+            cancellationToken.ThrowIfCancellationRequested()
+            let! boundaryResult = resolveTargetMaterializationBoundary parseResult graceIds ownerDto organizationDto repositoryDto branchDto
 
-            match directoryVersionResult with
-            | Error error -> return (Error error |> renderOutput parseResult)
-            | Ok directoryVersionId ->
+            match boundaryResult with
+            | Error error -> return renderConfiguredUpdateFailure parseResult configurationOutput "RetrievalFailed" error
+            | Ok boundary ->
+                let directoryVersionId = boundary.DirectoryId
+
                 let getDirectoryContentsParameters =
                     Parameters.DirectoryVersion.GetParameters(
                         OwnerId = $"{ownerDto.OwnerId}",
@@ -756,71 +896,135 @@ module Connect =
 
                 let! directoryVersionsResult = DirectoryVersion.GetDirectoryVersionsRecursive(getDirectoryContentsParameters)
 
-                let getZipFileParameters =
-                    Parameters.DirectoryVersion.GetZipFileParameters(
-                        OwnerId = $"{ownerDto.OwnerId}",
-                        OrganizationId = $"{organizationDto.OrganizationId}",
-                        RepositoryId = $"{repositoryDto.RepositoryId}",
-                        DirectoryVersionId = $"{directoryVersionId}",
-                        CorrelationId = graceIds.CorrelationId
-                    )
+                let! zipSourceResult =
+                    selectZipSourceWith
+                        (fun () ->
+                            task {
+                                let getZipFileParameters =
+                                    Parameters.DirectoryVersion.GetZipFileParameters(
+                                        OwnerId = $"{ownerDto.OwnerId}",
+                                        OrganizationId = $"{organizationDto.OrganizationId}",
+                                        RepositoryId = $"{repositoryDto.RepositoryId}",
+                                        DirectoryVersionId = $"{directoryVersionId}",
+                                        CorrelationId = graceIds.CorrelationId
+                                    )
 
-                writeHumanLine parseResult $"[{Colors.Important}]Retrieving zip file download uri.[/]"
-                let! getZipFileResult = DirectoryVersion.GetZipFile(getZipFileParameters)
-                writeHumanLine parseResult $"[{Colors.Important}]Finished getting zip file download uri.[/]"
+                                writeHumanLine parseResult $"[{Colors.Important}]Retrieving zip file download uri.[/]"
+                                let! getZipFileResult = DirectoryVersion.GetZipFile(getZipFileParameters)
+                                writeHumanLine parseResult $"[{Colors.Important}]Finished getting zip file download uri.[/]"
 
-                match (directoryVersionsResult, getZipFileResult) with
-                | (Ok directoryVerionsReturnValue, Ok getZipFileReturnValue) ->
+                                return
+                                    getZipFileResult
+                                    |> Result.map (fun returnValue -> returnValue.ReturnValue)
+                            })
+                        retrieval
+
+                match (directoryVersionsResult, zipSourceResult) with
+                | (Ok directoryVerionsReturnValue, Ok zipSource) ->
                     writeHumanLine parseResult $"[{Colors.Important}]Retrieved all DirectoryVersions.[/]"
 
                     let directoryVersionDtos = directoryVerionsReturnValue.ReturnValue
+                    let! currentStatus = readGraceStatusFile ()
 
-                    let fileVersions =
-                        directoryVersionDtos
-                        |> Seq.map (fun directoryVersionDto -> directoryVersionDto.DirectoryVersion)
-                        |> Seq.collect (fun dv -> dv.Files)
-                        |> Seq.toArray
-
-                    let force = parseResult.GetValue(Options.force)
-
-                    let! conflicts, filesToSkip = collectFileConflicts fileVersions force
-
-                    if conflicts.Count > 0 then
-                        writeHumanLine parseResult $"[{Colors.Error}]Found {conflicts.Count} conflicting file(s). Use --force to overwrite.[/]"
-
-                        if parseResult |> verbose then
-                            conflicts
-                            |> Seq.sort
-                            |> Seq.iter (fun conflict -> writeHumanLine parseResult $"[{Colors.Error}]{conflict}[/]")
-
+                    match createTargetStatus currentStatus boundary directoryVersionDtos with
+                    | Error error ->
                         return
-                            (Error(GraceError.Create "Conflicting files exist in the working directory." graceIds.CorrelationId)
-                             |> renderOutput parseResult)
-                    else
-                        let fileVersionsByRelativePath = buildFileVersionsByRelativePath fileVersions
+                            GraceError.Create error graceIds.CorrelationId
+                            |> renderConfiguredUpdateFailure parseResult configurationOutput "RetrievalFailed"
+                    | Ok targetStatus ->
+                        match createPreparedManifest targetStatus with
+                        | Error error ->
+                            return
+                                GraceError.Create error graceIds.CorrelationId
+                                |> renderConfiguredUpdateFailure parseResult configurationOutput "RetrievalFailed"
+                        | Ok manifest ->
+                            writeHumanLine parseResult $"[{Colors.Important}]Downloading and validating the selected zip file.[/]"
 
-                        let uriWithSharedAccessSignature = getZipFileReturnValue.ReturnValue
+                            let dependencies: ZipApplicationDependencies =
+                                {
+                                    OpenDirectZip =
+                                        fun sourceUri cancellationToken ->
+                                            let blobClient = BlobClient(sourceUri)
+                                            blobClient.OpenReadAsync(bufferSize = 64 * 1024, cancellationToken = cancellationToken)
+                                    UseCacheZip = ConnectCache.useVerifiedZip
+                                    StageZip = fun zipFile cancellationToken -> ConnectZipStaging.prepare manifest zipFile cancellationToken
+                                    ApplyPreparedContent =
+                                        fun preparedContent eventCursor force correlationId cancellationToken ->
+                                            task {
+                                                match
+                                                    WorkingDirectoryUpdateContracts.Target.create
+                                                        boundary.RepositoryId
+                                                        boundary.BranchId
+                                                        boundary.DirectoryId
+                                                        boundary.Sha256Hash
+                                                        boundary.Blake3Hash
+                                                    with
+                                                | Error error ->
+                                                    WorkingDirectoryUpdateContracts.PreparedContent.dispose preparedContent
+                                                    return Error(GraceError.Create error correlationId)
+                                                | Ok target ->
+                                                    let! outcome =
+                                                        WorkingDirectoryUpdate.Connect.run
+                                                            target
+                                                            currentStatus
+                                                            targetStatus
+                                                            preparedContent
+                                                            eventCursor
+                                                            force
+                                                            correlationId
+                                                            cancellationToken
+                                                            WorkingDirectoryUpdate.Connect.none
 
-                        // Download the .zip file to temp directory.
-                        let blobClient = BlobClient(uriWithSharedAccessSignature)
+                                                    return Ok outcome
+                                            }
+                                }
 
-                        let! zipFile = blobClient.OpenReadAsync(bufferSize = 64 * 1024)
-                        extractZipEntries parseResult fileVersionsByRelativePath filesToSkip zipFile
+                            let! outcomeResult =
+                                applySelectedZipWith
+                                    dependencies
+                                    zipSource
+                                    (string boundary.RepositoryId)
+                                    (string boundary.DirectoryId)
+                                    boundary.EventCursor
+                                    (parseResult.GetValue(Options.force))
+                                    graceIds.CorrelationId
+                                    cancellationToken
 
-                        writeHumanLine parseResult $"[{Colors.Important}]Creating Grace Index file.[/]"
-                        let! previousGraceStatus = readGraceStatusFile ()
-                        let! graceStatus = createNewGraceStatusFile previousGraceStatus parseResult
-                        do! writeGraceStatusFile graceStatus
-
-                        writeHumanLine parseResult $"[{Colors.Important}]Creating Grace Object Cache Index file.[/]"
-                        do! upsertObjectCache graceStatus.Index.Values
-                        return 0
-                | (Error error, _) -> return (Error error |> renderOutput parseResult)
-                | (_, Error error) -> return (Error error |> renderOutput parseResult)
+                            match outcomeResult with
+                            | Error error -> return renderConfiguredUpdateFailure parseResult configurationOutput "RetrievalFailed" error
+                            | Ok outcome -> return renderWorkingDirectoryOutcome parseResult configurationOutput graceIds.CorrelationId outcome
+                | (Error error, _) -> return renderConfiguredUpdateFailure parseResult configurationOutput "RetrievalFailed" error
+                | (_, Error error) -> return renderConfiguredUpdateFailure parseResult configurationOutput "RetrievalFailed" error
         }
 
-    /// Routes the connect command from parsed options through validation, the SDK call, and result rendering.
-    let private connectImpl (parseResult: ParseResult) : Task<int> =
+    /// Runs the materialization branch only when Connect explicitly requested retrieval.
+    let internal retrieveWhenRequested shouldRetrieve retrieve =
+        task {
+            if shouldRetrieve then
+                let! exitCode = retrieve ()
+                return Some exitCode
+            else
+                return None
+        }
+
+    /// Keeps post-configuration retrieval exceptions inside the separated Connect update result.
+    let private retrieveAfterConfiguration parseResult configurationOutput correlationId retrieve =
+        task {
+            try
+                return! retrieve ()
+            with
+            | :? OperationCanceledException ->
+                return
+                    GraceError.Create "Connect retrieval was cancelled." correlationId
+                    |> renderConfiguredUpdateFailure parseResult configurationOutput "RetrievalFailed"
+            | ex ->
+                return
+                    GraceError.Create $"{ExceptionResponse.Create ex}" correlationId
+                    |> renderConfiguredUpdateFailure parseResult configurationOutput "RetrievalFailed"
+        }
+
+    /// Routes one selected retrieval mode through validation, configuration, and the existing Connect workflow.
+    let private connectSelectedImpl retrieval (parseResult: ParseResult) (cancellationToken: CancellationToken) : Task<int> =
         task {
             if parseResult |> verbose then printParseResult parseResult
             ensureConfigurationFileExists ()
@@ -864,33 +1068,47 @@ module Connect =
                                 newConfig.BranchName <- branchDto.BranchName
                                 newConfig.DefaultBranchName <- repositoryDto.DefaultBranchName
                                 newConfig.ObjectStorageProvider <- repositoryDto.ObjectStorageProvider
-                                updateConfiguration newConfig
+                                updateConfigurationForCommand newConfig
                                 reloadConfiguration ()
                                 writeHumanLine parseResult $"[{Colors.Important}]Wrote new Grace configuration file.[/]"
 
                                 let retrieveDefaultBranch = parseResult.GetValue(Options.retrieveDefaultBranch)
+                                let configurationOutput = toConnectDto ownerDto organizationDto repositoryDto branchDto false
 
-                                if retrieveDefaultBranch then
-                                    let! retrieveExitCode = retrieveDefaultBranchAndWrite parseResult graceIds ownerDto organizationDto repositoryDto branchDto
+                                let! retrieveExitCode =
+                                    retrieveWhenRequested retrieveDefaultBranch (fun () ->
+                                        retrieveAfterConfiguration parseResult configurationOutput graceIds.CorrelationId (fun () ->
+                                            retrieveDefaultBranchAndWrite
+                                                parseResult
+                                                retrieval
+                                                graceIds
+                                                ownerDto
+                                                organizationDto
+                                                repositoryDto
+                                                branchDto
+                                                configurationOutput
+                                                cancellationToken))
 
-                                    if retrieveExitCode = 0 then
-                                        let output = toConnectDto ownerDto organizationDto repositoryDto branchDto true
-
-                                        return
-                                            GraceReturnValue.Create output (getCorrelationId parseResult)
-                                            |> Ok
-                                            |> renderOutput parseResult
-                                    else
-                                        return retrieveExitCode
-                                else
-                                    let output = toConnectDto ownerDto organizationDto repositoryDto branchDto false
-
+                                match retrieveExitCode with
+                                | Some exitCode -> return exitCode
+                                | None ->
                                     return
-                                        GraceReturnValue.Create output (getCorrelationId parseResult)
+                                        GraceReturnValue.Create configurationOutput (getCorrelationId parseResult)
                                         |> Ok
                                         |> renderOutput parseResult
                             | Error error -> return (Error error |> renderOutput parseResult)
                         | Error error -> return (Error error |> renderOutput parseResult)
+        }
+
+    /// Rejects invalid Cache selection before Connect creates or changes repository-local configuration.
+    let private connectImpl (parseResult: ParseResult) (cancellationToken: CancellationToken) : Task<int> =
+        task {
+            match ConnectCache.selectRetrieval parseResult (fun name -> Environment.GetEnvironmentVariable(name)) with
+            | Error error ->
+                return
+                    Error(GraceError.Create error (getCorrelationId parseResult))
+                    |> renderOutput parseResult
+            | Ok retrieval -> return! connectSelectedImpl retrieval parseResult cancellationToken
         }
 
     /// Executes the connect command by binding ParseResult values to the SDK request and CLI output contract.
@@ -901,8 +1119,12 @@ module Connect =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: Threading.CancellationToken) : Task<int> =
             task {
                 try
-                    return! connectImpl parseResult
+                    return! connectImpl parseResult cancellationToken
                 with
+                | ConfigurationWriteFailure ex ->
+                    return
+                        Error(GraceError.Create ex.Message (getCorrelationId parseResult))
+                        |> renderOutput parseResult
                 | :? OperationCanceledException -> return -1
                 | ex ->
                     let error = GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult)
@@ -929,6 +1151,8 @@ module Connect =
         connectCommand.Options.Add(Options.serverAddress)
         connectCommand.Options.Add(Options.retrieveDefaultBranch)
         connectCommand.Options.Add(Options.force)
+        connectCommand.Options.Add(ConnectCache.Options.cacheRequired)
+        connectCommand.Options.Add(ConnectCache.Options.cacheUri)
 
         connectCommand.Action <- Connect()
         connectCommand

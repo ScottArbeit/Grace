@@ -73,8 +73,9 @@ module PromotionSet =
             let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
 
             match! evaluator.CheckAsync(principals, claims, operation, resource) with
-            | Allowed _ -> return true
-            | Denied _ -> return false
+            | Decided (Allowed _) -> return true
+            | Decided (Denied _) -> return false
+            | CouldNotEvaluate ex -> return AuthorizationMiddleware.failVisibilityCheck context operation resource ex
         }
 
     /// Converts the authenticated request into caller facts for PromotionSet visibility checks.
@@ -108,6 +109,13 @@ module PromotionSet =
                 VisibilityAuthorization.canObservePromotionSet caller (fun _ -> VisibilityResourceAudience.None) (promotionSetVisibilityResource promotionSet)
         }
 
+    /// An active grain can answer by PromotionSetId without reading the requested Repository partition.
+    let private canObserveRequestedPromotionSet context repositoryId (promotionSet: PromotionSetDto) =
+        if promotionSet.RepositoryId <> repositoryId then
+            Task.FromResult false
+        else
+            canObservePromotionSet context promotionSet
+
     /// Builds the stable route-equivalent missing DTO for unused and hidden private PromotionSet ids.
     let internal missingPromotionSetDtoForRoute () = PromotionSetDto.Default
 
@@ -131,6 +139,21 @@ module PromotionSet =
         |> ignore
 
         graceReturnValue
+
+    /// Refuses a private or contributor-owned PromotionSet while this server's contributor-owned work setting is off
+    /// (Issue #1248). Either request alone asks for contributor-owned work.
+    let internal contributorOwnedPromotionSetRefusal (contributorOwnedWorkEnabled: bool) (parameters: CreatePromotionSetParameters) =
+        let asksForContributorOwnedWork =
+            match tryParseVisibilityInput parameters.Visibility, tryParseOwnershipInput parameters.Ownership with
+            | Some ResourceVisibility.Private, _
+            | _, Some ResourceOwnership.ContributorOwned -> true
+            | _ -> false
+
+        if asksForContributorOwnedWork
+           && not contributorOwnedWorkEnabled then
+            Some(BranchError.getErrorMessage BranchError.ContributorOwnedWorkIsNotEnabled)
+        else
+            Option.None
 
     /// Resolves create-time visibility into implemented public/private PromotionSet semantics.
     let internal resolvePromotionSetVisibility (parameters: CreatePromotionSetParameters) =
@@ -347,7 +370,7 @@ module PromotionSet =
                             if promotionSet.PromotionSetId = PromotionSetId.Empty then
                                 return false
                             else
-                                return! canObservePromotionSet context promotionSet
+                                return! canObserveRequestedPromotionSet context graceIds.RepositoryId promotionSet
                         }
                     else
                         Task.FromResult true
@@ -451,7 +474,7 @@ module PromotionSet =
                     context
                     |> result200Ok (hiddenPromotionSetReturnValue correlationId)
             else
-                let! isObservable = canObservePromotionSet context promotionSet
+                let! isObservable = canObserveRequestedPromotionSet context graceIds.RepositoryId promotionSet
 
                 if not isObservable then
                     return!
@@ -485,7 +508,7 @@ module PromotionSet =
                 if promotionSet.PromotionSetId = PromotionSetId.Empty then
                     Task.FromResult false
                 else
-                    canObservePromotionSet context promotionSet
+                    canObserveRequestedPromotionSet context graceIds.RepositoryId promotionSet
 
             let! events =
                 if isObservable then
@@ -537,55 +560,61 @@ module PromotionSet =
                 parameters.OrganizationId <- graceIds.OrganizationIdString
                 parameters.RepositoryId <- graceIds.RepositoryIdString
 
-                match parsePromotionSetIdOrNew parameters.PromotionSetId with
-                | Error validationError ->
+                match contributorOwnedPromotionSetRefusal (ApplicationContext.ContributorOwnedWorkEnabled()) parameters with
+                | Some refusal ->
                     return!
                         context
-                        |> result400BadRequest (GraceError.Create (QueueError.getErrorMessage validationError) (getCorrelationId context))
-                | Ok promotionSetId ->
-                    /// Implements validations for the server request pipeline.
-                    let validations (_: CreatePromotionSetParameters) =
-                        [|
-                            Guid.isValidAndNotEmptyGuid parameters.TargetBranchId QueueError.InvalidTargetBranchId
-                        |]
-
-                    match resolvePromotionSetVisibility parameters with
-                    | Error errorMessage ->
+                        |> result400BadRequest (GraceError.Create refusal (getCorrelationId context))
+                | Option.None ->
+                    match parsePromotionSetIdOrNew parameters.PromotionSetId with
+                    | Error validationError ->
                         return!
                             context
-                            |> result400BadRequest (GraceError.Create errorMessage (getCorrelationId context))
-                    | Ok (visibility, ownership) ->
-                        let creatorUserId =
-                            PrincipalMapper.tryGetUserId context.User
-                            |> Option.map UserId
+                            |> result400BadRequest (GraceError.Create (QueueError.getErrorMessage validationError) (getCorrelationId context))
+                    | Ok promotionSetId ->
+                        /// Implements validations for the server request pipeline.
+                        let validations (_: CreatePromotionSetParameters) =
+                            [|
+                                Guid.isValidAndNotEmptyGuid parameters.TargetBranchId QueueError.InvalidTargetBranchId
+                            |]
 
-                        let command =
-                            PromotionSetCommand.CreatePromotionSet(
-                                promotionSetId,
-                                graceIds.OwnerId,
-                                graceIds.OrganizationId,
-                                graceIds.RepositoryId,
-                                Guid.Parse(parameters.TargetBranchId),
-                                visibility,
-                                ownership,
-                                creatorUserId
-                            )
+                        match resolvePromotionSetVisibility parameters with
+                        | Error errorMessage ->
+                            return!
+                                context
+                                |> result400BadRequest (GraceError.Create errorMessage (getCorrelationId context))
+                        | Ok (visibility, ownership) ->
+                            let creatorUserId =
+                                PrincipalMapper.tryGetUserId context.User
+                                |> Option.map UserId
 
-                        let correlationId = getCorrelationId context
-                        let actorProxy = PromotionSet.CreateActorProxy promotionSetId graceIds.RepositoryId correlationId
-                        let! existingPromotionSet = actorProxy.Get correlationId
+                            let command =
+                                PromotionSetCommand.CreatePromotionSet(
+                                    promotionSetId,
+                                    graceIds.OwnerId,
+                                    graceIds.OrganizationId,
+                                    graceIds.RepositoryId,
+                                    Guid.Parse(parameters.TargetBranchId),
+                                    visibility,
+                                    ownership,
+                                    creatorUserId
+                                )
 
-                        if existingPromotionSet.PromotionSetId = PromotionSetId.Empty then
-                            return! processCommand context parameters validations promotionSetId false command
-                        else
-                            let! isObservable = canObservePromotionSet context existingPromotionSet
+                            let correlationId = getCorrelationId context
+                            let actorProxy = PromotionSet.CreateActorProxy promotionSetId graceIds.RepositoryId correlationId
+                            let! existingPromotionSet = actorProxy.Get correlationId
 
-                            if isObservable then
+                            if existingPromotionSet.PromotionSetId = PromotionSetId.Empty then
                                 return! processCommand context parameters validations promotionSetId false command
                             else
-                                return!
-                                    context
-                                    |> result200Ok (hiddenPromotionSetCreateReturnValue context parameters promotionSetId)
+                                let! isObservable = canObserveRequestedPromotionSet context graceIds.RepositoryId existingPromotionSet
+
+                                if isObservable then
+                                    return! processCommand context parameters validations promotionSetId false command
+                                else
+                                    return!
+                                        context
+                                        |> result200Ok (hiddenPromotionSetCreateReturnValue context parameters promotionSetId)
             }
 
     /// Gets a promotion set.
@@ -788,7 +817,7 @@ module PromotionSet =
                             if currentPromotionSet.PromotionSetId = PromotionSetId.Empty then
                                 Task.FromResult false
                             else
-                                canObservePromotionSet context currentPromotionSet
+                                canObserveRequestedPromotionSet context graceIds.RepositoryId currentPromotionSet
 
                         match tryGetConflictResolutionPrecheckError isObservable currentPromotionSet parameters.StepsComputationAttempt correlationId with
                         | Option.Some graceError -> return! context |> result400BadRequest graceError

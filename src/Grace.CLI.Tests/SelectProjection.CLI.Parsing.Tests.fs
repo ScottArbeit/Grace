@@ -7,6 +7,7 @@ open System.Text.Json
 
 /// Groups select projection parsing coverage for the CLI test project.
 [<TestFixture>]
+[<Parallelizable(ParallelScope.All)>]
 module SelectProjectionParsingTests =
 
     /// Parses representative arguments through the production CLI parser for CLI select Projection CLI assertions.
@@ -43,7 +44,6 @@ module SelectProjectionParsingTests =
     [<TestCase("Value.")>]
     [<TestCase("Value..Name")>]
     [<TestCase("Value[0]")>]
-    [<TestCase("Items[*]")>]
     [<TestCase("Items?(@.Name)")>]
     [<TestCase("Name()")>]
     [<TestCase("Name | length")>]

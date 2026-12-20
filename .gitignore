@@ -14,7 +14,6 @@
 /Play/
 /.vscode/
 **/[Cc]omponents
-**/dapr
 **/*[Aa]zurite*
 **/.env
 
@@ -178,6 +177,10 @@ AppPackages/
 # Others
 sql/
 *.[Cc]ache
+!src/Grace.Cache/
+!src/Grace.Cache/**
+src/Grace.Cache/**/bin/
+src/Grace.Cache/**/obj/
 ClientBin/
 [Ss]tyle[Cc]op.*
 ~$*
@@ -187,6 +190,8 @@ ClientBin/
 *.pfx
 *.publishsettings
 node_modules/
+sdk/typescript/grace/dist/
+sdk/rust/grace-sdk/target/
 .DS_Store
 *.bak
 

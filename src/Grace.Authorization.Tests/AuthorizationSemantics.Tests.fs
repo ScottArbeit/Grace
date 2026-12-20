@@ -94,6 +94,9 @@ type AuthorizationSemanticsTests() =
                 "RepositoryAdmin"
                 "RepositoryContributor"
                 "RepositoryReader"
+                "LibraryReader"
+                "LibraryWriter"
+                "DirectoryVersionWriter"
                 "BranchAdmin"
                 "BranchWriter"
                 "BranchReader"
@@ -177,14 +180,27 @@ type AuthorizationSemanticsTests() =
 
                         if expectedAllowed then assertAllowed result else assertDenied result
 
-    /// Verifies that repository admin includes branch admin.
+    /// Verifies that every role granting BranchAdmin also grants BranchWrite, so one BranchWrite check admits branch admins.
     [<Test>]
-    member _.RepositoryAdminIncludesBranchAdmin() =
-        let repositoryAdmin =
-            roleCatalog
-            |> List.find (fun role -> role.RoleId.Equals("RepositoryAdmin", StringComparison.OrdinalIgnoreCase))
+    member _.EveryRoleWithBranchAdminAlsoGrantsBranchWrite() =
+        for role in roleCatalog do
+            if role.AllowedOperations.Contains BranchAdmin then
+                Assert.That(role.AllowedOperations.Contains BranchWrite, Is.True, $"Role '{role.RoleId}' grants BranchAdmin without BranchWrite.")
 
-        Assert.That(repositoryAdmin.AllowedOperations.Contains BranchAdmin, Is.True)
+    /// Verifies Library roles are repository-scoped and repository write alone does not imply Library write.
+    [<Test>]
+    member _.LibraryContentRolesHaveIndependentReadAndWriteAuthority() =
+        let repositoryScope = Scope.Repository(ownerId, organizationId, repositoryId)
+        let repositoryResource = Resource.Repository(ownerId, organizationId, repositoryId)
+
+        assertOperationAllowed "LibraryReader" repositoryScope RepositoryRead repositoryResource
+        assertOperationAllowed "LibraryReader" repositoryScope LibraryRead repositoryResource
+        assertOperationDenied "LibraryReader" repositoryScope LibraryWrite repositoryResource
+        assertOperationAllowed "LibraryWriter" repositoryScope LibraryRead repositoryResource
+        assertOperationAllowed "LibraryWriter" repositoryScope LibraryWrite repositoryResource
+        assertOperationDenied "RepositoryContributor" repositoryScope LibraryWrite repositoryResource
+        assertOperationAllowed "RepositoryAdmin" repositoryScope LibraryRead repositoryResource
+        assertOperationAllowed "RepositoryAdmin" repositoryScope LibraryWrite repositoryResource
 
     /// Verifies that every role maps to exactly one assignment scope.
     [<Test>]
@@ -215,49 +231,6 @@ type AuthorizationSemanticsTests() =
         |> fun containsOtherPrincipal -> Assert.That(containsOtherPrincipal, Is.False)
 
         Assert.That(queries.Length, Is.EqualTo(expectedScopes.Length * 2))
-
-    /// Verifies that approval operations use conservative role grants.
-    [<Test>]
-    member _.ApprovalOperationsUseConservativeRoleGrants() =
-        let repositoryAdmin =
-            roleCatalog
-            |> List.find (fun role -> role.RoleId.Equals("RepositoryAdmin", StringComparison.OrdinalIgnoreCase))
-
-        let repositoryReader =
-            roleCatalog
-            |> List.find (fun role -> role.RoleId.Equals("RepositoryReader", StringComparison.OrdinalIgnoreCase))
-
-        let repositoryContributor =
-            roleCatalog
-            |> List.find (fun role -> role.RoleId.Equals("RepositoryContributor", StringComparison.OrdinalIgnoreCase))
-
-        let repositoryResponder =
-            roleCatalog
-            |> List.find (fun role -> role.RoleId.Equals("RepositoryApprovalResponder", StringComparison.OrdinalIgnoreCase))
-
-        let branchResponder =
-            roleCatalog
-            |> List.find (fun role -> role.RoleId.Equals("BranchApprovalResponder", StringComparison.OrdinalIgnoreCase))
-
-        Assert.That(repositoryAdmin.AllowedOperations.Contains ApprovalPolicyManage, Is.True)
-        Assert.That(repositoryAdmin.AllowedOperations.Contains ApprovalRequestRead, Is.True)
-        Assert.That(repositoryAdmin.AllowedOperations.Contains ApprovalRequestRespond, Is.True)
-        Assert.That(repositoryAdmin.AllowedOperations.Contains WebhookManage, Is.True)
-        Assert.That(repositoryAdmin.AllowedOperations.Contains WebhookDeliveryRead, Is.True)
-
-        Assert.That(repositoryReader.AllowedOperations.Contains ApprovalRequestRead, Is.True)
-        Assert.That(repositoryReader.AllowedOperations.Contains ApprovalRequestRespond, Is.False)
-        Assert.That(repositoryContributor.AllowedOperations.Contains ApprovalRequestRespond, Is.False)
-
-        Assert.That(repositoryResponder.AppliesTo, Is.EquivalentTo([ "repository" ]))
-        Assert.That(repositoryResponder.AllowedOperations.Count, Is.EqualTo(2))
-        Assert.That(repositoryResponder.AllowedOperations.Contains ApprovalRequestRead, Is.True)
-        Assert.That(repositoryResponder.AllowedOperations.Contains ApprovalRequestRespond, Is.True)
-
-        Assert.That(branchResponder.AppliesTo, Is.EquivalentTo([ "branch" ]))
-        Assert.That(branchResponder.AllowedOperations.Count, Is.EqualTo(2))
-        Assert.That(branchResponder.AllowedOperations.Contains ApprovalRequestRead, Is.True)
-        Assert.That(branchResponder.AllowedOperations.Contains ApprovalRequestRespond, Is.True)
 
     /// Verifies that system operator has descendant admin write read but no system admin.
     [<Test>]

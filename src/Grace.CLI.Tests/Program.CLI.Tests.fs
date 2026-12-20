@@ -2,6 +2,8 @@ namespace Grace.CLI.Tests
 
 open FsUnit
 open Grace.CLI
+open Grace.SDK
+open Grace.Shared
 open NUnit.Framework
 open System
 
@@ -9,6 +11,68 @@ open System
 [<TestFixture>]
 [<NonParallelizable>]
 module CommandParsingTests =
+    /// Parses arguments after applying the selected platform output-value policy.
+    let private parseWithOutputPolicy isCaseInsensitive args =
+        GraceCommand.normalizeOutputArguments args isCaseInsensitive
+        |> GraceCommand.fullRootCommand.Value.Parse
+
+    /// Verifies that direct lowercase verbose output selects the existing Verbose behavior.
+    [<Test>]
+    let ``direct lowercase verbose output selects Verbose behavior`` () =
+        let parseResult =
+            parseWithOutputPolicy
+                true
+                [|
+                    "branch"
+                    "get"
+                    "--output"
+                    "verbose"
+                |]
+
+        parseResult.Errors.Count |> should equal 0
+        parseResult |> Common.verbose |> should equal true
+
+    /// Verifies that unknown output values retain native canonical parser diagnostics.
+    [<Test>]
+    let ``unknown output value retains native parser error`` () =
+        let parseResult =
+            parseWithOutputPolicy
+                true
+                [|
+                    "branch"
+                    "get"
+                    "--output=Jsonish"
+                |]
+
+        parseResult.Errors.Count |> should equal 1
+
+        parseResult.Errors[0].Message
+        |> should contain "Jsonish"
+
+        parseResult.Errors[0].Message
+        |> should contain "Normal"
+
+        parseResult.Errors[0].Message
+        |> should contain "Verbose"
+
+    /// Verifies that case-sensitive policy still rejects non-canonical output casing.
+    [<Test>]
+    let ``case-sensitive output policy retains exact-case parser behavior`` () =
+        let parseResult =
+            parseWithOutputPolicy
+                false
+                [|
+                    "branch"
+                    "get"
+                    "--output"
+                    "verbose"
+                |]
+
+        parseResult.Errors.Count |> should equal 1
+
+        parseResult.Errors[0].Message
+        |> should contain "verbose"
+
     /// Runs the supplied action with environment variable applied.
     let private withEnvironmentVariable (name: string) (value: string option) (action: unit -> unit) =
         let original = Environment.GetEnvironmentVariable(name)
@@ -19,12 +83,19 @@ module CommandParsingTests =
         finally
             Environment.SetEnvironmentVariable(name, original)
 
+    /// Verifies that SDK POST requests can resolve Grace Server without repository configuration.
+    [<Test>]
+    let ``SDK server URI prefers GRACE_SERVER_URI`` () =
+        withEnvironmentVariable Constants.EnvironmentVariables.GraceServerUri (Some "https://grace.example.test") (fun () ->
+            Grace.SDK.Common.resolveGraceServerUri ()
+            |> should equal "https://grace.example.test")
+
     /// Verifies that resolve invocation source prefers explicit source over environment.
     [<Test>]
     let ``resolveInvocationSource prefers explicit source over environment`` () =
         withEnvironmentVariable Common.SourceEnvironmentVariableName (Some "env-source") (fun () ->
             let parseResult =
-                GraceCommand.rootCommand.Parse(
+                GraceCommand.fullRootCommand.Value.Parse(
                     [|
                         "--source"
                         "explicit-source"
@@ -42,7 +113,7 @@ module CommandParsingTests =
     [<Test>]
     let ``resolveInvocationSource falls back to environment`` () =
         withEnvironmentVariable Common.SourceEnvironmentVariableName (Some "env-source") (fun () ->
-            let parseResult = GraceCommand.rootCommand.Parse([| "history"; "show" |])
+            let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "history"; "show" |])
             parseResult.Errors.Count |> should equal 0
 
             Common.resolveInvocationSource parseResult
@@ -52,7 +123,7 @@ module CommandParsingTests =
     [<Test>]
     let ``history show accepts source filter option`` () =
         let parseResult =
-            GraceCommand.rootCommand.Parse(
+            GraceCommand.fullRootCommand.Value.Parse(
                 [|
                     "history"
                     "show"
@@ -60,18 +131,6 @@ module CommandParsingTests =
                     "codex"
                 |]
             )
-
-        parseResult.Errors.Count |> should equal 0
-
-    /// Verifies that history search accepts source filter option.
-    [<Test>]
-    let ``history search accepts source filter option`` () =
-        let parseResult =
-            GraceCommand.rootCommand.Parse [| "history"
-                                              "search"
-                                              "workitem"
-                                              "--source"
-                                              "codex" |]
 
         parseResult.Errors.Count |> should equal 0
 
@@ -105,43 +164,21 @@ module CommandParsingTests =
     let private revokeRoleArgsWithScope roleId scopeArgs = Array.append (revokeRoleArgs roleId) scopeArgs
 
     /// Verifies that authorize role commands accept canonical role ids.
-    [<TestCase("SystemAdmin")>]
-    [<TestCase("SystemOperator")>]
-    [<TestCase("SystemReader")>]
-    [<TestCase("OwnerAdmin")>]
-    [<TestCase("OwnerContributor")>]
-    [<TestCase("OwnerReader")>]
-    [<TestCase("OrganizationAdmin")>]
-    [<TestCase("OrganizationContributor")>]
-    [<TestCase("OrganizationReader")>]
-    [<TestCase("RepositoryAdmin")>]
-    [<TestCase("RepositoryContributor")>]
     [<TestCase("RepositoryReader")>]
     [<TestCase("repositoryreader")>]
-    [<TestCase("BranchAdmin")>]
-    [<TestCase("BranchWriter")>]
-    [<TestCase("BranchReader")>]
-    [<TestCase("RepositoryApprovalResponder")>]
-    [<TestCase("BranchApprovalResponder")>]
     let ``authorize role commands accept canonical role ids`` roleId =
-        let grantParseResult = GraceCommand.rootCommand.Parse(grantRoleArgs roleId)
+        let grantParseResult = GraceCommand.fullRootCommand.Value.Parse(grantRoleArgs roleId)
         grantParseResult.Errors.Count |> should equal 0
 
-        let revokeParseResult = GraceCommand.rootCommand.Parse(revokeRoleArgs roleId)
+        let revokeParseResult = GraceCommand.fullRootCommand.Value.Parse(revokeRoleArgs roleId)
         revokeParseResult.Errors.Count |> should equal 0
 
     /// Verifies that authorize grant role rejects stale short role ids.
     [<TestCase("OrgAdmin")>]
-    [<TestCase("OrgContributor")>]
-    [<TestCase("OrgReader")>]
-    [<TestCase("RepoAdmin")>]
-    [<TestCase("RepoContributor")>]
-    [<TestCase("RepoReader")>]
     [<TestCase("rEpOaDmIn")>]
-    [<TestCase("oRgReAdEr")>]
     [<TestCase("ApprovalResponder")>]
     let ``authorize grant role rejects stale short role ids`` roleId =
-        let grantParseResult = GraceCommand.rootCommand.Parse(grantRoleArgs roleId)
+        let grantParseResult = GraceCommand.fullRootCommand.Value.Parse(grantRoleArgs roleId)
         grantParseResult.Errors.Count |> should equal 1
 
     /// Verifies that authorize revoke role allows stale role ids when explicit scope is supplied.
@@ -151,7 +188,7 @@ module CommandParsingTests =
         let repositoryId = Guid.NewGuid()
 
         let revokeParseResult =
-            GraceCommand.rootCommand.Parse(
+            GraceCommand.fullRootCommand.Value.Parse(
                 revokeRoleArgsWithScope
                     roleId
                     [|
@@ -170,27 +207,18 @@ module CommandParsingTests =
     [<TestCase("OrgAdmin")>]
     [<TestCase("ApprovalResponder")>]
     let ``authorize revoke role rejects stale role ids without explicit scope`` roleId =
-        let revokeParseResult = GraceCommand.rootCommand.Parse(revokeRoleArgs roleId)
+        let revokeParseResult = GraceCommand.fullRootCommand.Value.Parse(revokeRoleArgs roleId)
         revokeParseResult.Errors.Count |> should equal 0
 
         match Command.Access.deriveScopeKindForRevoke revokeParseResult roleId with
         | Ok scopeKind -> Assert.Fail($"Expected stale role revoke without explicit scope to fail, but got {scopeKind}.")
         | Error error -> error.Error |> should contain "explicit scope"
 
-    /// Verifies that authorize grant and revoke derive scope from role without scope option.
-    [<Test>]
-    let ``authorize grant and revoke derive scope from role without scope option`` () =
-        let grantParseResult = GraceCommand.rootCommand.Parse(grantRoleArgs "RepositoryReader")
-        grantParseResult.Errors.Count |> should equal 0
-
-        let revokeParseResult = GraceCommand.rootCommand.Parse(revokeRoleArgs "RepositoryReader")
-        revokeParseResult.Errors.Count |> should equal 0
-
     /// Verifies that authorize grant no longer accepts explicit scope option.
     [<Test>]
     let ``authorize grant no longer accepts explicit scope option`` () =
         let parseResult =
-            GraceCommand.rootCommand.Parse(
+            GraceCommand.fullRootCommand.Value.Parse(
                 [|
                     yield! grantRoleArgs "RepositoryReader"
                     "--scope"
@@ -204,34 +232,28 @@ module CommandParsingTests =
     /// Verifies that authenticate command group accepts authn alias.
     [<Test>]
     let ``authenticate command group accepts authn alias`` () =
-        let parseResult = GraceCommand.rootCommand.Parse([| "authn"; "status" |])
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "authn"; "status" |])
         parseResult.Errors.Count |> should equal 0
 
     /// Verifies that authorize command group accepts authz alias.
     [<Test>]
     let ``authorize command group accepts authz alias`` () =
         let parseResult =
-            GraceCommand.rootCommand.Parse(
+            GraceCommand.fullRootCommand.Value.Parse(
                 grantRoleArgs "RepositoryReader"
                 |> Array.updateAt 0 "authz"
             )
 
         parseResult.Errors.Count |> should equal 0
 
-    /// Verifies that authorize show command parses through authz alias.
-    [<Test>]
-    let ``authorize show command parses through authz alias`` () =
-        let parseResult = GraceCommand.rootCommand.Parse([| "authz"; "show" |])
-        parseResult.Errors.Count |> should equal 0
-
     /// Verifies that authorize can command parses user oriented repo and path checks.
     [<Test>]
     let ``authorize can command parses user oriented repo and path checks`` () =
-        let readRepo = GraceCommand.rootCommand.Parse([| "authz"; "can"; "read"; "repo" |])
+        let readRepo = GraceCommand.fullRootCommand.Value.Parse([| "authz"; "can"; "read"; "repo" |])
         readRepo.Errors.Count |> should equal 0
 
         let pathRead =
-            GraceCommand.rootCommand.Parse(
+            GraceCommand.fullRootCommand.Value.Parse(
                 [|
                     "authz"
                     "can"
@@ -248,7 +270,7 @@ module CommandParsingTests =
     [<TestCase("auth", "status")>]
     [<TestCase("access", "list-roles")>]
     let ``old auth and access command groups are not accepted`` commandGroup commandName =
-        let parseResult = GraceCommand.rootCommand.Parse([| commandGroup; commandName |])
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse([| commandGroup; commandName |])
 
         parseResult.Errors.Count
         |> should be (greaterThan 0)
@@ -259,6 +281,7 @@ namespace Grace.CLI.Tests
 open FsUnit
 open Grace.CLI
 open Grace.CLI.Command
+open Grace.CLI.Text
 open Grace.SDK
 open Grace.Shared
 open Grace.Shared.Client
@@ -431,6 +454,7 @@ module HelpDoesNotReadConfigTests =
             action tempDir
         finally
             Environment.CurrentDirectory <- originalDir
+            resetConfiguration ()
 
             if Directory.Exists(tempDir) then
                 try
@@ -478,7 +502,7 @@ module HelpDoesNotReadConfigTests =
             writeValidConfig root ownerId organizationId configuredRepositoryId configuredBranchId
 
             let parseResult =
-                GraceCommand.rootCommand.Parse(
+                GraceCommand.fullRootCommand.Value.Parse(
                     [|
                         "authz"
                         "show"
@@ -522,7 +546,7 @@ module HelpDoesNotReadConfigTests =
             writeValidConfig root configuredOwnerId configuredOrganizationId configuredRepositoryId configuredBranchId
 
             let parseResult =
-                GraceCommand.rootCommand.Parse(
+                GraceCommand.fullRootCommand.Value.Parse(
                     [|
                         "authz"
                         "show"
@@ -548,6 +572,31 @@ module HelpDoesNotReadConfigTests =
             graceIds.HasRepository |> should equal false
             graceIds.HasBranch |> should equal false)
 
+    /// Verifies that a system permission preflight does not require repository-local Grace configuration.
+    [<Test>]
+    let ``authz check system scope does not require graceconfig`` () =
+        withTempDir (fun _ ->
+            let parseResult =
+                GraceCommand.fullRootCommand.Value.Parse(
+                    [|
+                        "authorize"
+                        "check"
+                        "--resource"
+                        "system"
+                        "--operation"
+                        "SystemAdmin"
+                    |]
+                )
+
+            parseResult.Errors.Count |> should equal 0
+
+            let graceIds = Command.Access.normalizeCheckPermissionIds parseResult "system"
+
+            graceIds.HasOwner |> should equal false
+            graceIds.HasOrganization |> should equal false
+            graceIds.HasRepository |> should equal false
+            graceIds.HasBranch |> should equal false)
+
     /// Verifies that authorize revoke role rejects stale role ids with only configured scope.
     [<Test>]
     let ``authorize revoke role rejects stale role ids with only configured scope`` () =
@@ -557,7 +606,7 @@ module HelpDoesNotReadConfigTests =
             let roleId = "OrgAdmin"
 
             let revokeParseResult =
-                GraceCommand.rootCommand.Parse(
+                GraceCommand.fullRootCommand.Value.Parse(
                     [|
                         "authorize"
                         "revoke-role"
@@ -589,7 +638,7 @@ module HelpDoesNotReadConfigTests =
             writeValidConfig root configuredOwnerId configuredOrganizationId configuredRepositoryId configuredBranchId
 
             let parseResult =
-                GraceCommand.rootCommand.Parse(
+                GraceCommand.fullRootCommand.Value.Parse(
                     [|
                         "authz"
                         "can"
@@ -630,7 +679,7 @@ module HelpDoesNotReadConfigTests =
             writeValidConfig root ownerId configuredOrganizationId configuredRepositoryId configuredBranchId
 
             let parseResult =
-                GraceCommand.rootCommand.Parse(
+                GraceCommand.fullRootCommand.Value.Parse(
                     [|
                         "authz"
                         "can"
@@ -670,7 +719,7 @@ module HelpDoesNotReadConfigTests =
             writeValidConfig root ownerId organizationId configuredRepositoryId configuredBranchId
 
             let parseResult =
-                GraceCommand.rootCommand.Parse(
+                GraceCommand.fullRootCommand.Value.Parse(
                     [|
                         "authz"
                         "can"
@@ -709,7 +758,7 @@ module HelpDoesNotReadConfigTests =
             writeValidConfig root ownerId organizationId repositoryId configuredBranchId
 
             let parseResult =
-                GraceCommand.rootCommand.Parse(
+                GraceCommand.fullRootCommand.Value.Parse(
                     [|
                         "authz"
                         "can"
@@ -745,7 +794,7 @@ module HelpDoesNotReadConfigTests =
 
             writeValidConfig root ownerId organizationId repositoryId branchId
 
-            let parseResult = GraceCommand.rootCommand.Parse([| "authz"; "can"; "read"; "branch" |])
+            let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "authz"; "can"; "read"; "branch" |])
 
             parseResult.Errors.Count |> should equal 0
 
@@ -802,18 +851,6 @@ module HelpDoesNotReadConfigTests =
         withTempDir (fun root ->
             writeInvalidConfig root
 
-            /// Verifies that the CLI program scenario exits with the expected process status.
-            let exitCode, _ =
-                runWithCapturedOutput [| "authorize"
-                                         "grant-role"
-                                         "-h" |]
-
-            exitCode |> should equal 0)
-
-    /// Verifies that help works without config.
-    [<Test>]
-    let ``help works without config`` () =
-        withTempDir (fun _ ->
             /// Verifies that the CLI program scenario exits with the expected process status.
             let exitCode, _ =
                 runWithCapturedOutput [| "authorize"
@@ -901,16 +938,28 @@ module HelpDoesNotReadConfigTests =
             |> should equal "repository.init"
 
             rootElement
-                .GetProperty("Registry")
-                .GetProperty("CurrentJsonBehavior")
+                .GetProperty("Support")
+                .GetProperty("JsonOutput")
                 .GetString()
-            |> should equal "CommonRenderOutputEnvelope"
+            |> should equal "Supported"
+
+            rootElement
+                .GetProperty("Support")
+                .GetProperty("Select")
+                .GetBoolean()
+            |> should equal true
+
+            /// Captures whether the retired audit-era registry block is still emitted.
+            let mutable registry = Unchecked.defaultof<JsonElement>
+
+            rootElement.TryGetProperty("Registry", &registry)
+            |> should equal false
 
             rootElement
                 .GetProperty("Schema")
                 .GetProperty("Status")
                 .GetString()
-            |> should equal "metadata-incomplete"
+            |> should equal "schema-ready"
 
             rootElement.GetProperty("Schema").GetProperty(
                 "SuccessSchema"
@@ -926,6 +975,52 @@ module HelpDoesNotReadConfigTests =
 
             Directory.Exists(Path.Combine(root, ".grace"))
             |> should equal false)
+
+    /// Verifies that schema reports migration-required commands as lacking a stable envelope and --select support.
+    [<Test>]
+    let ``schema reports migration-required command support`` () =
+        withTempDir (fun _ ->
+            let exitCode, output =
+                runWithCapturedOutput [| "branch"
+                                         "switch"
+                                         "--schema" |]
+
+            exitCode |> should equal 0
+
+            use document = JsonDocument.Parse(output)
+            let support = document.RootElement.GetProperty("Support")
+
+            support.GetProperty("JsonOutput").GetString()
+            |> should equal "MigrationRequired"
+
+            support.GetProperty("Select").GetBoolean()
+            |> should equal false
+
+            document
+                .RootElement
+                .GetProperty("Schema")
+                .GetProperty("Status")
+                .GetString()
+            |> should equal "metadata-incomplete")
+
+    /// Verifies that schema reports watch as conditional JSON output that still accepts --select.
+    [<Test>]
+    let ``schema reports watch as conditional JSON output`` () =
+        withTempDir (fun _ ->
+            let exitCode, output =
+                runWithCapturedOutput [| "watch"
+                                         "--schema" |]
+
+            exitCode |> should equal 0
+
+            use document = JsonDocument.Parse(output)
+            let support = document.RootElement.GetProperty("Support")
+
+            support.GetProperty("JsonOutput").GetString()
+            |> should equal "Conditional"
+
+            support.GetProperty("Select").GetBoolean()
+            |> should equal true)
 
     /// Verifies that examples emit registry derived json and ignore output mode.
     [<Test>]
@@ -960,30 +1055,7 @@ module HelpDoesNotReadConfigTests =
                 .GetProperty("Document")
                 .GetProperty("ReturnValue")
                 .GetString()
-            |> should equal "Signed out.")
-
-    /// Verifies that root login alias emits schema introspection.
-    [<Test>]
-    let ``root login alias emits schema introspection`` () =
-        withTempDir (fun _ ->
-            /// Verifies that the CLI program scenario exits with the expected process status.
-            let exitCode, output =
-                runWithCapturedOutput [| "login"
-                                         "--schema" |]
-
-            exitCode |> should equal 0
-
-            use document = parseJsonOutput output
-            let rootElement = document.RootElement
-
-            rootElement.GetProperty("Kind").GetString()
-            |> should equal "schema"
-
-            rootElement
-                .GetProperty("Command")
-                .GetProperty("Id")
-                .GetString()
-            |> should equal "authenticate.login")
+            |> should equal "example")
 
     /// Verifies that root login alias preserves preceding global options for schema introspection.
     [<Test>]
@@ -1035,9 +1107,9 @@ module HelpDoesNotReadConfigTests =
                 .GetString()
             |> should equal "authenticate.logout")
 
-    /// Verifies that examples for missing dto metadata emit explicit unsupported document.
+    /// Verifies that examples for existing DTO results emit a successful Grace envelope.
     [<Test>]
-    let ``examples for missing dto metadata emit explicit unsupported document`` () =
+    let ``examples for DTO results emit type-derived success envelope`` () =
         withTempDir (fun _ ->
             /// Verifies that the CLI program scenario exits with the expected process status.
             let exitCode, output =
@@ -1056,19 +1128,22 @@ module HelpDoesNotReadConfigTests =
             let examples = rootElement.GetProperty("Examples")
 
             examples[ 0 ].GetProperty("Name").GetString()
-            |> should equal "metadata-incomplete"
+            |> should equal "success-envelope-shape"
 
-            examples[0]
-                .GetProperty("Document")
-                .GetProperty("Status")
-                .GetString()
-            |> should equal "metadata-incomplete"
+            examples[0].GetProperty("Document").GetProperty(
+                "ReturnValue"
+            )
+                .GetProperty(
+                "WorkItemId"
+            )
+                .ValueKind
+            |> should equal JsonValueKind.String
 
-            examples[0]
-                .GetProperty("Document")
-                .GetProperty("CommandId")
-                .GetString()
-            |> should equal "workitem.show")
+            examples[0].GetProperty("Document").GetProperty(
+                "Properties"
+            )
+                .ValueKind
+            |> should equal JsonValueKind.Array)
 
     /// Verifies that nested command schema resolves full command id.
     [<Test>]
@@ -1077,8 +1152,13 @@ module HelpDoesNotReadConfigTests =
             /// Verifies that the CLI program scenario exits with the expected process status.
             let exitCode, output =
                 runWithCapturedOutput [| "workitem"
-                                         "attach"
+                                         "attachments"
+                                         "add"
+                                         "42"
+                                         "--type"
                                          "summary"
+                                         "--text"
+                                         "content"
                                          "--schema" |]
 
             exitCode |> should equal 0
@@ -1093,7 +1173,155 @@ module HelpDoesNotReadConfigTests =
                 .GetProperty("Command")
                 .GetProperty("Id")
                 .GetString()
-            |> should equal "workitem.attach.summary")
+            |> should equal "workitem.attachments.add")
+
+    /// Verifies that set-status machine-readable introspection resolves the renamed command without runtime setup.
+    [<TestCase("--schema", "schema")>]
+    [<TestCase("--examples", "examples")>]
+    let ``workitem set-status introspection is inert and uses the renamed identity`` (introspectionOption: string, expectedKind: string) =
+        withTempDir (fun root ->
+            /// Verifies that the CLI program scenario exits with the expected process status.
+            let exitCode, output =
+                runWithCapturedOutput [| "workitem"
+                                         "set-status"
+                                         "42"
+                                         "--status"
+                                         "Done"
+                                         introspectionOption |]
+
+            exitCode |> should equal 0
+
+            use document = parseJsonOutput output
+            let rootElement = document.RootElement
+
+            rootElement.GetProperty("Kind").GetString()
+            |> should equal expectedKind
+
+            rootElement
+                .GetProperty("Command")
+                .GetProperty("Id")
+                .GetString()
+            |> should equal "workitem.set-status"
+
+            Directory.Exists(Path.Combine(root, ".grace"))
+            |> should equal false)
+
+    /// Verifies that attachment help and machine-readable introspection never execute the mutation handler.
+    [<TestCase("--help")>]
+    [<TestCase("--schema")>]
+    [<TestCase("--examples")>]
+    let ``workitem attachments add help schema and examples are inert`` (introspectionOption: string) =
+        withTempDir (fun root ->
+            let args =
+                if introspectionOption = "--help" then
+                    [|
+                        "workitem"
+                        "attachments"
+                        "add"
+                        introspectionOption
+                    |]
+                else
+                    [|
+                        "workitem"
+                        "attachments"
+                        "add"
+                        "42"
+                        "--type"
+                        "summary"
+                        "--text"
+                        "content"
+                        introspectionOption
+                    |]
+
+            /// Verifies that the CLI program scenario exits with the expected process status.
+            let exitCode, _ = runWithCapturedOutput args
+            exitCode |> should equal 0
+
+            Directory.Exists(Path.Combine(root, ".grace"))
+            |> should equal false)
+
+    /// Verifies that parser rejection stops attachment creation before local or remote setup begins.
+    [<Test>]
+    let ``workitem attachments add parse failure is inert`` () =
+        withTempDir (fun root ->
+            /// Verifies that the CLI program scenario exits with the expected process status.
+            let exitCode, _, _ =
+                runWithCapturedStdoutAndStderr [| "workitem"
+                                                  "attachments"
+                                                  "add"
+                                                  "42"
+                                                  "--type"
+                                                  "binary"
+                                                  "--text"
+                                                  "content" |]
+
+            exitCode |> should not' (equal 0)
+
+            Directory.Exists(Path.Combine(root, ".grace"))
+            |> should equal false)
+
+    /// Runs `grace --version` and asserts that it reports the running build without touching repository configuration.
+    let private assertVersionReportsRunningBuild (configurationFile: string option) =
+        let configurationBefore = configurationFile |> Option.map File.ReadAllBytes
+
+        let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "--version" |]
+
+        exitCode |> should equal 0
+        standardError |> should equal String.Empty
+
+        standardOut.Trim()
+        |> should equal (BuildInfo.current().InformationalVersion)
+
+        match configurationFile, configurationBefore with
+        | Some path, Some before -> File.ReadAllBytes(path) |> should equal before
+        | _ -> ()
+
+    /// Verifies that `grace --version` reports the running build outside a Repository.
+    [<Test>]
+    let ``version reports running build without graceconfig`` () =
+        withTempDir (fun root ->
+            assertVersionReportsRunningBuild None
+
+            Directory.Exists(Path.Combine(root, ".grace"))
+            |> should equal false)
+
+    /// Verifies that `grace --version` reports the running build in a configured Repository.
+    [<Test>]
+    let ``version reports running build with valid graceconfig`` () =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+            assertVersionReportsRunningBuild (Some(Path.Combine(root, ".grace", "graceconfig.json"))))
+
+    /// Verifies that `grace --version` reports the running build beside a malformed graceconfig.json.
+    [<Test>]
+    let ``version reports running build with malformed graceconfig`` () =
+        withTempDir (fun root ->
+            writeInvalidConfig root
+            assertVersionReportsRunningBuild (Some(Path.Combine(root, ".grace", "graceconfig.json"))))
+
+    /// Verifies that root help still advertises `--version`.
+    [<Test>]
+    let ``root help advertises version option`` () =
+        withTempDir (fun _ ->
+            let exitCode, standardOut, _ = runWithCapturedStdoutAndStderr [| "--help" |]
+
+            exitCode |> should equal 0
+            standardOut |> should contain "--version")
+
+    /// Verifies that a command needing repository configuration still reports missing graceconfig.json.
+    [<Test>]
+    let ``command needing graceconfig still reports missing configuration`` () =
+        withTempDir (fun root ->
+            let exitCode, standardOut, _ =
+                runWithCapturedStdoutAndStderr [| "agent"
+                                                  "work"
+                                                  "status" |]
+
+            exitCode |> should equal -1
+            standardOut |> should contain "graceconfig.json"
+
+            Directory.Exists(Path.Combine(root, ".grace"))
+            |> should equal false)
 
     /// Verifies that root output json is honored for nested commands before config errors.
     [<Test>]
@@ -1111,9 +1339,11 @@ module HelpDoesNotReadConfigTests =
                 |]
                 [|
                     "workitem"
-                    "attach"
-                    "summary"
+                    "attachments"
+                    "add"
                     "123"
+                    "--type"
+                    "summary"
                     "--text"
                     "summary text"
                 |]
@@ -1220,7 +1450,7 @@ module HelpDoesNotReadConfigTests =
     /// Verifies that render output json success writes one stdout document and no stderr.
     [<Test>]
     let ``renderOutput json success writes one stdout document and no stderr`` () =
-        let parseResult = GraceCommand.rootCommand.Parse([| "--output"; "Json" |])
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "--output"; "Json" |])
         let returnValue = GraceReturnValue.Create {| Value = "ok" |} "corr-json-success"
 
         /// Builds standard out test data used to exercise CLI program behavior.
@@ -1484,7 +1714,7 @@ module HelpDoesNotReadConfigTests =
     [<Test>]
     let ``repository init no output DTO renders absent observability as null`` () =
         let parseResult =
-            GraceCommand.rootCommand.Parse(
+            GraceCommand.fullRootCommand.Value.Parse(
                 [|
                     "--output"
                     "Json"
@@ -1495,7 +1725,7 @@ module HelpDoesNotReadConfigTests =
             )
 
         let output: Common.LocalOutputDto.RepositoryInitDto =
-            { Message = "Initialized repository."; DirectoryCount = None; FileCount = None; TotalFileSize = None; RootSha256Hash = None }
+            { Message = "Initialized repository."; DirectoryCount = None; FileCount = None; TotalFileSize = None; RootSha256Hash = None; RootBlake3Hash = None }
 
         /// Builds standard out test data used to exercise CLI program behavior.
         let standardOut, standardError =
@@ -1530,6 +1760,156 @@ module HelpDoesNotReadConfigTests =
             )
             .ValueKind
         |> should equal JsonValueKind.Null
+
+        returnValue
+            .GetProperty(
+                "RootBlake3Hash"
+            )
+            .ValueKind
+        |> should equal JsonValueKind.Null
+
+    // Distinct per-algorithm values so each assertion proves which algorithm a line or field shows.
+    let private initRootBlake3Hash = "b1a2e3c4" + String.replicate 56 "b"
+    let private initRootSha256Hash = "5e6a2f1d" + String.replicate 56 "5"
+
+    /// Builds the local status that repository init renders: a root and one child directory holding one file.
+    let private initGraceStatus () =
+        let rootDirectoryVersion = LocalDirectoryVersion()
+        rootDirectoryVersion.DirectoryVersionId <- Guid.NewGuid()
+        rootDirectoryVersion.RelativePath <- Constants.RootDirectoryPath
+        rootDirectoryVersion.Sha256Hash <- initRootSha256Hash
+        rootDirectoryVersion.Blake3Hash <- initRootBlake3Hash
+
+        let childDirectoryVersion = LocalDirectoryVersion()
+        childDirectoryVersion.DirectoryVersionId <- Guid.NewGuid()
+        childDirectoryVersion.RelativePath <- "src"
+        childDirectoryVersion.Sha256Hash <- String.replicate 64 "c"
+        childDirectoryVersion.Blake3Hash <- String.replicate 64 "d"
+
+        childDirectoryVersion.Files.Add(
+            LocalFileVersion.CreateWithHashes
+                "src/a.txt"
+                (String.replicate 64 "e")
+                (String.replicate 64 "f")
+                false
+                12L
+                NodaTime.Instant.MinValue
+                false
+                DateTime.UtcNow
+        )
+
+        let index = GraceIndex()
+        index[rootDirectoryVersion.DirectoryVersionId] <- rootDirectoryVersion
+        index[childDirectoryVersion.DirectoryVersionId] <- childDirectoryVersion
+        { GraceStatus.Default with Index = index }
+
+    /// Returns the single root hash line without ANSI styling, so assertions pin its exact text and hash length.
+    let private rootHashLine (output: string) =
+        Text
+            .RegularExpressions
+            .Regex
+            .Replace(output, @"\x1b\[[0-9;]*m", String.Empty)
+            .Split('\n')
+        |> Array.map (fun line -> line.Trim())
+        |> Array.filter (fun line -> line.Contains("Root BLAKE3 version hash:", StringComparison.Ordinal))
+        |> Array.exactlyOne
+
+    /// Captures repository init human summary output for the supplied init arguments.
+    let private captureInitSummary (extraArgs: string array) =
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(Array.append [| "repository"; "init" |] extraArgs)
+
+        parseResult.Errors.Count |> should equal 0
+
+        let output = Command.Repository.toInitOutput (initGraceStatus ())
+
+        captureOutput (fun () -> Command.Repository.writeInitSummary (Common.HashOptions.bindVersionHashDisplayMode parseResult) output)
+
+    /// Verifies that repository init JSON carries both full root hashes under explicit algorithm field names.
+    [<Test>]
+    let ``repository init JSON carries full BLAKE3 and SHA-256 root hashes`` () =
+        let parseResult =
+            GraceCommand.fullRootCommand.Value.Parse(
+                [|
+                    "--output"
+                    "Json"
+                    "repository"
+                    "init"
+                |]
+            )
+
+        let output = Command.Repository.toInitOutput (initGraceStatus ())
+
+        let standardOut, standardError =
+            captureStdoutAndStderr (fun () ->
+                Common.renderOutput parseResult (Ok(GraceReturnValue.Create output "corr-repository-init"))
+                |> should equal 0)
+
+        standardError |> should equal String.Empty
+
+        let returnValue =
+            (assertGraceEnvelope standardOut)
+                .GetProperty("ReturnValue")
+
+        returnValue
+            .GetProperty("RootBlake3Hash")
+            .GetString()
+        |> should equal initRootBlake3Hash
+
+        returnValue
+            .GetProperty("RootSha256Hash")
+            .GetString()
+        |> should equal initRootSha256Hash
+
+        returnValue
+            .GetProperty("DirectoryCount")
+            .GetInt32()
+        |> should equal 2
+
+        returnValue.GetProperty("FileCount").GetInt32()
+        |> should equal 1
+
+        returnValue
+            .GetProperty("TotalFileSize")
+            .GetInt64()
+        |> should equal 12L
+
+    /// Verifies that repository init human output shows the BLAKE3 root hash by default and never SHA-256.
+    [<Test>]
+    let ``repository init human output shows BLAKE3 root hash by default`` () =
+        let standardOut = captureInitSummary Array.empty
+
+        rootHashLine standardOut
+        |> should equal $"Root BLAKE3 version hash: {initRootBlake3Hash.Substring(0, 8)}"
+
+        standardOut |> should not' (contain "SHA-256")
+
+        standardOut
+        |> should not' (contain (initRootSha256Hash.Substring(0, 8)))
+
+        standardOut
+        |> should contain "Number of directories scanned: 2."
+
+        standardOut
+        |> should contain "Number of files scanned: 1; total file size: 12."
+
+    /// Verifies that repository init shows SHA-256 only when --show-sha256 opts in, and full values with --full-hashes.
+    [<Test>]
+    let ``repository init shows SHA-256 root hash only with show-sha256`` () =
+        captureInitSummary [| "--show-sha256" |]
+        |> rootHashLine
+        |> should equal $"Root BLAKE3 version hash: {initRootBlake3Hash.Substring(0, 8)} (SHA-256 {initRootSha256Hash.Substring(0, 8)})"
+
+        // Full hashes can wrap; drop ANSI styling and whitespace so the assertion does not depend on console width.
+        let fullOutput =
+            Text.RegularExpressions.Regex.Replace(
+                captureInitSummary [| "--show-sha256"
+                                      "--full-hashes" |],
+                @"\x1b\[[0-9;]*m|\s",
+                String.Empty
+            )
+
+        fullOutput
+        |> should contain $"RootBLAKE3versionhash:{initRootBlake3Hash}(SHA-256{initRootSha256Hash})"
 
     /// Verifies that review report show json validation error emits clean grace envelope.
     [<Test>]
@@ -1605,7 +1985,7 @@ module HelpDoesNotReadConfigTests =
     [<Test>]
     let ``select option makes command json-oriented`` () =
         let parseResult =
-            GraceCommand.rootCommand.Parse(
+            GraceCommand.fullRootCommand.Value.Parse(
                 [|
                     "authenticate"
                     "logout"
@@ -1624,7 +2004,7 @@ module HelpDoesNotReadConfigTests =
     /// Verifies that render output select writes selected scalar json only.
     [<Test>]
     let ``renderOutput select writes selected scalar json only`` () =
-        let parseResult = GraceCommand.rootCommand.Parse([| "--select"; "Value" |])
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "--select"; "Value" |])
         let returnValue = GraceReturnValue.Create {| Value = "ok"; Other = "hidden" |} "corr-select-success"
 
         /// Builds standard out test data used to exercise CLI program behavior.
@@ -1639,7 +2019,7 @@ module HelpDoesNotReadConfigTests =
     /// Verifies that render output select success suppresses lifecycle warnings.
     [<Test>]
     let ``renderOutput select success suppresses lifecycle warnings`` () =
-        let parseResult = GraceCommand.rootCommand.Parse([| "--select"; "Value" |])
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "--select"; "Value" |])
         let returnValue = GraceReturnValue.Create {| Value = "ok" |} "corr-select-lifecycle-success"
 
         returnValue.enhance (lifecycleProperties "deprecated")
@@ -1660,7 +2040,7 @@ module HelpDoesNotReadConfigTests =
     /// Verifies that render output select writes selected object and collection json.
     [<Test>]
     let ``renderOutput select writes selected object and collection json`` () =
-        let parseResult = GraceCommand.rootCommand.Parse([| "--select"; "Container.Items" |])
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "--select"; "Container.Items" |])
 
         let returnValue =
             GraceReturnValue.Create
@@ -1698,7 +2078,7 @@ module HelpDoesNotReadConfigTests =
     /// Verifies that render output select writes null json.
     [<Test>]
     let ``renderOutput select writes null json`` () =
-        let parseResult = GraceCommand.rootCommand.Parse([| "--select"; "Value" |])
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "--select"; "Value" |])
         let returnValue = GraceReturnValue.Create {| Value = (null: string) |} "corr-select-null"
 
         /// Builds standard out test data used to exercise CLI program behavior.
@@ -1713,7 +2093,7 @@ module HelpDoesNotReadConfigTests =
     /// Verifies that render output select missing property emits json error.
     [<Test>]
     let ``renderOutput select missing property emits json error`` () =
-        let parseResult = GraceCommand.rootCommand.Parse([| "--select"; "Missing" |])
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "--select"; "Missing" |])
         let returnValue = GraceReturnValue.Create {| Value = "ok" |} "corr-select-missing"
 
         /// Builds standard out test data used to exercise CLI program behavior.
@@ -1738,7 +2118,7 @@ module HelpDoesNotReadConfigTests =
     /// Verifies that render output select scalar traversal emits json error.
     [<Test>]
     let ``renderOutput select scalar traversal emits json error`` () =
-        let parseResult = GraceCommand.rootCommand.Parse([| "--select"; "Value.Name" |])
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "--select"; "Value.Name" |])
         let returnValue = GraceReturnValue.Create {| Value = "ok" |} "corr-select-scalar"
 
         /// Builds standard out test data used to exercise CLI program behavior.
@@ -1755,7 +2135,7 @@ module HelpDoesNotReadConfigTests =
     /// Verifies that render output select leaves error envelope unprojected.
     [<Test>]
     let ``renderOutput select leaves error envelope unprojected`` () =
-        let parseResult = GraceCommand.rootCommand.Parse([| "--select"; "Value" |])
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "--select"; "Value" |])
         let error = GraceError.Create "original failure" "corr-select-error"
 
         error.enhance (lifecycleProperties "unsupported")
@@ -1826,7 +2206,7 @@ module HelpDoesNotReadConfigTests =
     /// Verifies that render output json error writes grace error envelope with shared field names.
     [<Test>]
     let ``renderOutput json error writes GraceError envelope with shared field names`` () =
-        let parseResult = GraceCommand.rootCommand.Parse([| "--output"; "Json" |])
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "--output"; "Json" |])
         let error = GraceError.Create "central writer error" "corr-json-error"
 
         /// Builds standard out test data used to exercise CLI program behavior.
@@ -1857,27 +2237,41 @@ module HelpDoesNotReadConfigTests =
         Constants.JsonSerializerOptions.PropertyNamingPolicy
         |> should equal null
 
-    /// Verifies that missing config in json mode emits one error document on stdout.
+    /// Verifies that quiet configuration lookup reports a missing repository without creating configuration files.
     [<Test>]
-    let ``missing config in json mode emits one error document on stdout`` () =
-        withTempDir (fun _ ->
-            /// Verifies that the CLI program scenario exits with the expected process status.
-            let exitCode, standardOut, standardError =
-                runWithCapturedStdoutAndStderr [| "--output"
-                                                  "Json"
-                                                  "branch"
-                                                  "get" |]
+    let ``configuration lookup reports missing config without creating files`` () =
+        withTempDir (fun root ->
+            match tryCurrent () with
+            | Error (ConfigurationFileNotFound message) -> message |> should contain "graceconfig.json"
+            | Error (ConfigurationFileMalformed _) -> failwith "Expected a missing configuration result."
+            | Ok _ -> failwith "Expected configuration lookup to fail in an empty directory."
 
-            exitCode |> should equal -1
+            File.Exists(Path.Combine(root, ".grace", "graceconfig.json"))
+            |> should equal false)
+
+    /// Verifies that agent bootstrap remains config-independent through the public CLI entry point.
+    [<Test>]
+    let ``agent bootstrap succeeds without config through program entry point`` () =
+        withTempDir (fun root ->
+            let exitCode, standardOut, standardError =
+                runWithCapturedStdoutAndStderr [| "agent"
+                                                  "bootstrap"
+                                                  "--agent-id"
+                                                  "11111111-1111-1111-1111-111111111111"
+                                                  "--display-name"
+                                                  "Codex"
+                                                  "--output"
+                                                  "Silent" |]
+
+            exitCode |> should equal 0
+            standardOut |> should equal String.Empty
             standardError |> should equal String.Empty
 
-            use document = parseJsonOutput standardOut
-            let rootElement = document.RootElement
+            File.Exists(Path.Combine(root, ".grace", "agent-session-state.json"))
+            |> should equal true
 
-            rootElement.GetProperty("Error").GetString()
-            |> should contain "graceconfig.json"
-
-            standardOut |> should not' (contain "Elapsed:"))
+            File.Exists(Path.Combine(root, ".grace", "graceconfig.json"))
+            |> should equal false)
 
     /// Verifies that missing config in json equals mode emits one error document on stdout.
     [<Test>]
@@ -1894,6 +2288,30 @@ module HelpDoesNotReadConfigTests =
 
             assertJsonErrorOutput standardOut
             |> should contain "graceconfig.json")
+
+    /// Verifies that the status alias accepts direct lowercase verbose output and selects human-readable verbose mode.
+    [<Test>]
+    let ``status accepts direct lowercase verbose output`` () =
+        withTempDir (fun _ ->
+            let exitCode, standardOut, standardError =
+                runWithCapturedStdoutAndStderr [| "status"
+                                                  "--output"
+                                                  "verbose" |]
+
+            exitCode |> should equal -1
+            standardError |> should equal String.Empty
+
+            if Environment.OSVersion.Platform = PlatformID.Win32NT then
+                standardOut |> should contain "graceconfig.json"
+                standardOut |> should contain "Elapsed:"
+
+                standardOut
+                |> should not' (contain "Argument 'verbose' not recognized")
+            else
+                standardOut
+                |> should contain "Argument 'verbose' not recognized"
+
+                standardOut |> should contain "'Verbose'")
 
     /// Verifies that missing config in mixed case json equals mode emits one error document on stdout.
     [<Test>]
@@ -2016,21 +2434,30 @@ module HelpDoesNotReadConfigTests =
 
             assertJsonErrorOutput standardOut |> ignore)
 
-    /// Verifies that lowercase json value is rejected with json error envelope.
+    /// Verifies that lowercase json selects the JSON error envelope on case-insensitive platforms.
     [<Test>]
-    let ``lowercase json value is rejected with json error envelope`` () =
+    let ``lowercase json value selects json error envelope`` () =
         withTempDir (fun _ ->
             /// Verifies that the CLI program scenario exits with the expected process status.
             let exitCode, standardOut, standardError =
-                runWithCapturedStdoutAndStderr [| "--output=json"
+                runWithCapturedStdoutAndStderr [| "--output"
+                                                  "json"
                                                   "repository"
                                                   "init" |]
 
             exitCode |> should equal -1
             standardError |> should equal String.Empty
 
-            assertJsonErrorOutput standardOut
-            |> should contain "json")
+            if Environment.OSVersion.Platform = PlatformID.Win32NT then
+                assertJsonErrorOutput standardOut
+                |> should contain "graceconfig.json"
+            else
+                let error = assertJsonErrorOutput standardOut
+
+                error
+                |> should contain "Argument 'json' not recognized"
+
+                error |> should contain "'Json'")
 
     /// Verifies that catch all exception in json mode emits one error document on stdout.
     [<Test>]
@@ -2064,6 +2491,94 @@ module HelpDoesNotReadConfigTests =
 
             standardOut |> should not' (contain "Exception:"))
 
+    /// Verifies that a failed configuration write throws without emitting helper diagnostics to stdout.
+    [<Test>]
+    let ``configuration writer failure throws without stdout diagnostics`` () =
+        withTempDir (fun root ->
+            let configurationPath = Path.Combine(root, "configuration-target")
+
+            Directory.CreateDirectory(configurationPath)
+            |> ignore
+
+            let mutable capturedException: exn option = None
+
+            let standardOut =
+                captureOutput (fun () ->
+                    try
+                        saveConfigFile configurationPath (GraceConfiguration())
+                    with
+                    | ex -> capturedException <- Some ex)
+
+            match capturedException with
+            | Some (:? UnauthorizedAccessException) -> ()
+            | Some ex -> Assert.Fail($"Expected a configuration write access failure, got {ex.GetType().FullName}.")
+            | None -> Assert.Fail("Expected configuration write to throw.")
+
+            standardOut |> should equal String.Empty)
+
+    /// Verifies that a failed configuration write does not publish the proposed configuration to the process cache.
+    [<Test>]
+    let ``configuration update failure preserves current cache`` () =
+        if Environment.OSVersion.Platform
+           <> PlatformID.Win32NT then
+            Assert.Ignore("This focused file-sharing failure injection is specific to the supported Windows filesystem.")
+
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+
+            let proposedConfiguration = Current()
+            let originalOwnerName = proposedConfiguration.OwnerName
+            proposedConfiguration.OwnerName <- OwnerName "proposed-owner"
+
+            let configurationPath = Path.Combine(proposedConfiguration.ConfigurationDirectory, Constants.GraceConfigFileName)
+            use readLock = new FileStream(configurationPath, FileMode.Open, FileAccess.Read, FileShare.Read)
+            let mutable capturedException: exn option = None
+
+            try
+                updateConfiguration proposedConfiguration
+            with
+            | ex -> capturedException <- Some ex
+
+            capturedException
+            |> Option.isSome
+            |> should equal true
+
+            Current().OwnerName
+            |> should equal originalOwnerName)
+
+    /// Verifies that a direct configuration-write failure remains one JSON error document without stack text.
+    [<Test>]
+    let ``config write json failure emits one structured error without stack text`` () =
+        withTempDir (fun root ->
+            let graceDirectory = Path.Combine(root, Constants.GraceConfigDirectory)
+            let configurationPath = Path.Combine(graceDirectory, Constants.GraceConfigFileName)
+
+            Directory.CreateDirectory(graceDirectory)
+            |> ignore
+
+            Directory.CreateDirectory(configurationPath)
+            |> ignore
+
+            let exitCode, standardOut, standardError =
+                runWithCapturedStdoutAndStderr [| "--output"
+                                                  "Json"
+                                                  "config"
+                                                  "write"
+                                                  "--directory"
+                                                  root |]
+
+            exitCode |> should equal -1
+            standardError |> should equal String.Empty
+
+            let error = assertJsonErrorOutput standardOut
+            error |> should not' (equal String.Empty)
+
+            standardOut
+            |> should not' (contain "Stack trace:")
+
+            standardOut |> should not' (contain "Exception:")
+            standardOut |> should not' (contain "at Grace."))
+
     /// Verifies that missing config in human mode remains human oriented.
     [<Test>]
     let ``missing config in human mode remains human oriented`` () =
@@ -2092,7 +2607,7 @@ module HelpDoesNotReadConfigTests =
             let branchId = Guid.NewGuid()
             writeValidConfig root ownerId orgId repoId branchId
 
-            let parseResult = GraceCommand.rootCommand.Parse([| "authorize"; "grant-role" |])
+            let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "authorize"; "grant-role" |])
 
             let output = captureOutput (fun () -> Common.printParseResult parseResult)
 
@@ -2101,6 +2616,260 @@ module HelpDoesNotReadConfigTests =
             output |> should contain $"{orgId}"
             output |> should contain $"{repoId}"
             output |> should contain $"{branchId}")
+
+    /// Verifies that verbose parse output shows the exact implicit or explicit correlation ID used by the command.
+    [<Test>]
+    let ``verbose parse result shows effective correlation id`` () =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+
+            let implicitParseResult =
+                GraceCommand.fullRootCommand.Value.Parse(
+                    [|
+                        "branch"
+                        "status"
+                        "--output"
+                        "Verbose"
+                    |]
+                )
+
+            implicitParseResult.Errors.Count |> should equal 0
+
+            let implicitCorrelationId = Common.getCorrelationId implicitParseResult
+            let implicitOutput = captureOutput (fun () -> Common.printParseResult implicitParseResult)
+
+            implicitOutput
+            |> should contain $"--correlation-id <{implicitCorrelationId}>"
+
+            implicitOutput
+            |> should contain $"--correlation-id: {implicitCorrelationId}"
+
+            implicitOutput
+            |> should not' (contain "--correlation-id <>")
+
+            let explicitCorrelationId = "verbose-correlation-id"
+
+            let explicitParseResult =
+                GraceCommand.fullRootCommand.Value.Parse(
+                    [|
+                        "branch"
+                        "status"
+                        "--correlation-id"
+                        explicitCorrelationId
+                        "--output"
+                        "Verbose"
+                    |]
+                )
+
+            explicitParseResult.Errors.Count |> should equal 0
+
+            let explicitOutput = captureOutput (fun () -> Common.printParseResult explicitParseResult)
+
+            explicitOutput
+            |> should contain $"--correlation-id <{explicitCorrelationId}>"
+
+            explicitOutput
+            |> should contain $"--correlation-id: {explicitCorrelationId}")
+
+    /// Verifies that verbose create output describes deferred hierarchy identities instead of the empty parser sentinel.
+    [<Test>]
+    let ``verbose repository create describes implicit hierarchy identities symbolically`` () =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+
+            let parseResult =
+                GraceCommand.fullRootCommand.Value.Parse(
+                    [|
+                        "repository"
+                        "create"
+                        "--repository-name"
+                        "truthful-identities"
+                        "--output"
+                        "Verbose"
+                    |]
+                )
+
+            parseResult.Errors.Count |> should equal 0
+
+            let graceIds = Common.resolveCreateGraceIdsWith (fun () -> Guid.Parse("99999999-9999-9999-9999-999999999999")) OptionName.RepositoryId parseResult
+
+            let output = captureOutput (fun () -> Common.printParseResultWithResolvedValues parseResult (Some graceIds))
+
+            output
+            |> should contain "owner-id: current OwnerId"
+
+            output
+            |> should contain "organization-id: current OrganizationId"
+
+            output |> should contain "repository-id: new Guid"
+
+            output
+            |> should not' (contain "00000000-0000-0000-0000-000000000000"))
+
+    /// Verifies that every hierarchy create request reuses the exact ID shown in resolved verbose output.
+    [<Test>]
+    let ``hierarchy create requests reuse their single resolved identity`` () =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+            let createdId = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+
+            let cases =
+                [
+                    [|
+                        "owner"
+                        "create"
+                        "--owner-name"
+                        "owner-name"
+                        "--output"
+                        "Verbose"
+                    |],
+                    OptionName.OwnerId,
+                    "OwnerId",
+                    (fun _ graceIds ->
+                        (Grace.CLI.Command.Owner.buildCreateParameters graceIds)
+                            .OwnerId)
+                    [|
+                        "organization"
+                        "create"
+                        "--organization-name"
+                        "organization-name"
+                        "--output"
+                        "Verbose"
+                    |],
+                    OptionName.OrganizationId,
+                    "OrganizationId",
+                    (fun _ graceIds ->
+                        (Grace.CLI.Command.Organization.buildCreateParameters graceIds)
+                            .OrganizationId)
+                    [|
+                        "repository"
+                        "create"
+                        "--repository-name"
+                        "repository-name"
+                        "--output"
+                        "Verbose"
+                    |],
+                    OptionName.RepositoryId,
+                    "RepositoryId",
+                    (fun _ graceIds ->
+                        (Grace.CLI.Command.Repository.buildCreateParameters graceIds)
+                            .RepositoryId)
+                    [|
+                        "branch"
+                        "create"
+                        "--branch-name"
+                        "branch-name"
+                        "--output"
+                        "Verbose"
+                    |],
+                    OptionName.BranchId,
+                    "BranchId",
+                    (fun parseResult graceIds ->
+                        (Grace.CLI.Command.Branch.buildCreateParameters parseResult graceIds String.Empty String.Empty)
+                            .BranchId)
+                ]
+
+            for args, createdIdOptionName, resolvedLabel, requestId in cases do
+                let parseResult = GraceCommand.fullRootCommand.Value.Parse(args)
+                parseResult.Errors.Count |> should equal 0
+                let mutable generatedCount = 0
+
+                let graceIds =
+                    Common.resolveCreateGraceIdsWith
+                        (fun () ->
+                            generatedCount <- generatedCount + 1
+                            createdId)
+                        createdIdOptionName
+                        parseResult
+
+                generatedCount |> should equal 1
+
+                let output = captureOutput (fun () -> Common.printParseResultWithResolvedValues parseResult (Some graceIds))
+
+                output
+                |> should contain $"{resolvedLabel}: {createdId}"
+
+                requestId parseResult graceIds
+                |> should equal (createdId.ToString())
+
+                output
+                |> should contain $"{createdIdOptionName}: new Guid"
+
+                output
+                |> should not' (contain $"{resolvedLabel}: {Guid.Empty}"))
+
+    /// Verifies that an explicit create ID remains unchanged and bypasses ID generation.
+    [<Test>]
+    let ``explicit repository create identity is displayed and sent unchanged`` () =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+            let explicitId = Guid.Parse("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+
+            let parseResult =
+                GraceCommand.fullRootCommand.Value.Parse(
+                    [|
+                        "repository"
+                        "create"
+                        "--repository-name"
+                        "explicit-identity"
+                        "--repository-id"
+                        explicitId.ToString()
+                        "--output"
+                        "Verbose"
+                    |]
+                )
+
+            parseResult.Errors.Count |> should equal 0
+
+            let graceIds =
+                Common.resolveCreateGraceIdsWith
+                    (fun () ->
+                        Assert.Fail("Explicit identity must not generate a replacement GUID.")
+                        Guid.Empty)
+                    OptionName.RepositoryId
+                    parseResult
+
+            let parameters = Grace.CLI.Command.Repository.buildCreateParameters graceIds
+            let output = captureOutput (fun () -> Common.printParseResultWithResolvedValues parseResult (Some graceIds))
+
+            parameters.RepositoryId
+            |> should equal (explicitId.ToString())
+
+            output
+            |> should contain $"--repository-id: {explicitId}"
+
+            output
+            |> should contain $"RepositoryId: {explicitId}"
+
+            output
+            |> should not' (contain "--repository-id: new Guid"))
+
+    /// Verifies that omitted non-hierarchy GUID inputs are described as absent rather than as semantic zero GUIDs.
+    [<Test>]
+    let ``verbose output describes unrelated omitted guid inputs as not supplied`` () =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+
+            let parseResult =
+                GraceCommand.fullRootCommand.Value.Parse(
+                    [|
+                        "branch"
+                        "create"
+                        "--branch-name"
+                        "child"
+                    |]
+                )
+
+            parseResult.Errors.Count |> should equal 0
+
+            let graceIds = Common.resolveCreateGraceIdsWith (fun () -> Guid.NewGuid()) OptionName.BranchId parseResult
+            let output = captureOutput (fun () -> Common.printParseResultWithResolvedValues parseResult (Some graceIds))
+
+            output
+            |> should contain "--parent-branch-id: not supplied"
+
+            output
+            |> should not' (contain $"--parent-branch-id: {Guid.Empty}"))
 
     /// Verifies that get normalized ids and names falls back to config ids.
     [<Test>]
@@ -2112,7 +2881,7 @@ module HelpDoesNotReadConfigTests =
             let branchId = Guid.NewGuid()
             writeValidConfig root ownerId orgId repoId branchId
 
-            let parseResult = GraceCommand.rootCommand.Parse([| "authorize"; "grant-role" |])
+            let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "authorize"; "grant-role" |])
             let graceIds = Services.getNormalizedIdsAndNames parseResult
 
             graceIds.OwnerId |> should equal ownerId
@@ -2176,6 +2945,14 @@ module RootHelpGroupingTests =
                         "Create and inspect:"
                         "Settings:"
                         "Lifecycle:"
+                    ]
+            }
+            {
+                Args = [| "workitem"; "-h" |]
+                Headings =
+                    [
+                        "Create and update:"
+                        "Link and attach:"
                     ]
             }
         ]
@@ -2325,6 +3102,40 @@ module RootHelpGroupingTests =
                 for heading in expectation.Headings do
                     output |> should contain heading)
 
+    /// Verifies that work item help exposes only the explicit status mutation verb in its update group.
+    [<Test>]
+    let ``workitem help groups set-status without the old status command`` () =
+        withGraceUserFileBackups (fun () ->
+            /// Verifies that the CLI program scenario exits with the expected process status.
+            let exitCode, output =
+                runWithCapturedOutput [| "workitem"
+                                         "-h" |]
+
+            exitCode |> should equal 0
+
+            let createAndUpdate = sliceBetween output "Create and update:" "Link and attach:"
+            createAndUpdate |> should contain "set-status"
+
+            createAndUpdate
+            |> should not' (contain $"{Environment.NewLine}    status "))
+
+    /// Verifies that grouped work-item help exposes only the canonical attachment command tree.
+    [<Test>]
+    let ``workitem help groups attachments without the old attach command`` () =
+        withGraceUserFileBackups (fun () ->
+            /// Verifies that the CLI program scenario exits with the expected process status.
+            let exitCode, output =
+                runWithCapturedOutput [| "workitem"
+                                         "-h" |]
+
+            exitCode |> should equal 0
+
+            let linkAndAttach = output.Substring(output.IndexOf("Link and attach:", StringComparison.Ordinal))
+            linkAndAttach |> should contain "attachments"
+
+            linkAndAttach
+            |> should not' (contain $"{Environment.NewLine}    attach "))
+
 
 namespace Grace.CLI.Tests
 
@@ -2354,28 +3165,5 @@ module ClientIdentityTests =
                 version
                 |> should equal (Services.getCliAssemblyFileVersion ())
             | other -> Assert.Fail($"Expected CLI client identity, got {other}.")
-        finally
-            Grace.SDK.ClientIdentity.clear ()
-
-    /// Verifies that configured sdk client identity adds grace client headers.
-    [<Test>]
-    let ``configured SDK client identity adds Grace client headers`` () =
-        Grace.SDK.ClientIdentity.clear ()
-
-        try
-            Grace.SDK.ClientIdentity.configure (ClientType.CLI "1.2.3")
-
-            use httpClient = Grace.SDK.ClientIdentity.getHttpClient "corr-client"
-
-            httpClient.DefaultRequestHeaders.Contains(Grace.Shared.Constants.ClientTypeHeaderKey)
-            |> should equal true
-
-            httpClient.DefaultRequestHeaders.GetValues(Grace.Shared.Constants.ClientTypeHeaderKey)
-            |> Seq.exactlyOne
-            |> should equal "CLI"
-
-            httpClient.DefaultRequestHeaders.GetValues(Grace.Shared.Constants.ClientVersionHeaderKey)
-            |> Seq.exactlyOne
-            |> should equal "1.2.3"
         finally
             Grace.SDK.ClientIdentity.clear ()

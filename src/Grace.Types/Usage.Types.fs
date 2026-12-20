@@ -1,24 +1,47 @@
 namespace Grace.Types
 
-open Grace.Shared
+open Grace.Shared.Utilities
 open Grace.Types.Common
 open NodaTime
 open Orleans
-open System
+open System.Runtime.Serialization
 
-/// Contains immutable usage fact contracts for Grace operations telemetry.
+/// Contains the usage contracts: repository scopes, the storage meter's durable state, and the storage usage answer.
 module Usage =
 
-    /// The durable identity of an immutable usage fact.
-    type UsageFactId = Guid
-
-    /// Identifies the known operational usage measurement carried by a usage fact.
-    type UsageFactKind =
-        | RepositoryStorageBytesMinute = 1
-
-    /// Identifies the Grace repository scope that owns a usage fact.
+    /// Names one counter zero crossing inside a repository's storage meter, so applying it twice counts it once.
     [<GenerateSerializer>]
-    type UsageFactScope =
+    type RepositoryStorageMeterChangeId =
+        {
+            [<Id(0u)>]
+            StoragePoolId: StoragePoolId
+            [<Id(1u)>]
+            ManifestAddress: ManifestAddress
+            [<Id(2u)>]
+            Revision: int64
+        }
+
+    /// The storage meter's durable state: a running total and the changes it applied that counters have not released.
+    /// It never grows with the number of retained manifests, only with changes still in flight.
+    [<GenerateSerializer>]
+    type RepositoryStorageMeterDto =
+        {
+            [<Id(0u)>]
+            Class: string
+            [<Id(1u)>]
+            RepositoryId: RepositoryId
+            [<Id(2u)>]
+            RetainedManifestBytes: int64
+            [<Id(3u)>]
+            AppliedChanges: RepositoryStorageMeterChangeId list
+        }
+
+        /// Represents a repository whose meter has applied nothing, which reads as zero retained bytes.
+        static member Default = { Class = nameof RepositoryStorageMeterDto; RepositoryId = RepositoryId.Empty; RetainedManifestBytes = 0L; AppliedChanges = [] }
+
+    /// Identifies the owner, organization, and repository that a usage read or size scan covers.
+    [<GenerateSerializer>]
+    type UsageScope =
         {
             OwnerId: OwnerId
             OrganizationId: OrganizationId
@@ -28,117 +51,85 @@ module Usage =
         /// Represents the deterministic empty scope used before caller input contributes identifiers.
         static member Empty = { OwnerId = OwnerId.Empty; OrganizationId = OrganizationId.Empty; RepositoryId = RepositoryId.Empty }
 
-    /// Identifies the Grace resource that produced a usage fact.
+    /// Names a class of content that Grace keeps for a repository and that counts toward its storage usage.
+    [<KnownType("GetKnownTypes")>]
+    type StorageContentClass =
+        /// Files stored as manifests of content blocks, Library content included.
+        | ManifestBackedFiles
+        /// Files stored whole, without a manifest.
+        | WholeFiles
+        /// Retained work item text at its original UTF-8 length.
+        | WorkItemText
+        /// Artifact payloads.
+        | ArtifactPayloads
+
+        /// Returns known nested union types for serializers.
+        static member GetKnownTypes() = GetKnownTypes<StorageContentClass>()
+
+    /// Says whether a storage usage answer counts every content class or only some of them.
+    [<KnownType("GetKnownTypes")>]
+    type StorageUsageCoverage =
+        | Partial
+        | Complete
+
+        /// Returns known nested union types for serializers.
+        static member GetKnownTypes() = GetKnownTypes<StorageUsageCoverage>()
+
+    /// The retained logical bytes for one content class; a class Grace does not count yet has no number, not zero.
     [<GenerateSerializer>]
-    type UsageFactResource =
+    type StorageContentClassUsage =
         {
-            StoragePoolId: StoragePoolId
+            [<Id(0u)>]
+            ContentClass: StorageContentClass
+            [<Id(1u)>]
+            Counted: bool
+            [<Id(2u)>]
+            RetainedLogicalBytes: int64 option
         }
 
-        /// Represents the deterministic empty resource used before caller input contributes identifiers.
-        static member Empty = { StoragePoolId = StoragePoolId String.Empty }
-
-    /// Captures one immutable raw operational usage measurement before downstream ledger projection.
+    /// The answer to `GET /usage/storage`: retained logical bytes by content class, with the coverage stated.
+    /// There is no total while coverage is partial, so a partial answer never passes for one.
     [<GenerateSerializer>]
-    type UsageFact =
+    type RepositoryStorageUsage =
         {
-            Class: string
-            UsageFactId: UsageFactId
-            CorrelationId: CorrelationId
-            FactKind: UsageFactKind
-            Scope: UsageFactScope
-            Resource: UsageFactResource
-            Quantity: int64
-            ObservedAt: Instant
+            [<Id(0u)>]
+            Scope: UsageScope
+            [<Id(1u)>]
+            MeasuredAt: Instant
+            [<Id(2u)>]
+            Coverage: StorageUsageCoverage
+            [<Id(3u)>]
+            ContentClasses: StorageContentClassUsage list
         }
 
-        /// Represents the deterministic empty fact used before caller input contributes usage evidence.
-        static member Empty =
+        /// The content classes Grace keeps for a repository, in the order an answer lists them.
+        static member AllContentClasses =
+            [
+                StorageContentClass.ManifestBackedFiles
+                StorageContentClass.WholeFiles
+                StorageContentClass.WorkItemText
+                StorageContentClass.ArtifactPayloads
+            ]
+
+        /// Builds the answer from the classes the meter counts; every other class reads as not counted yet.
+        static member Create scope measuredAt (counted: (StorageContentClass * int64) list) =
+            let classes =
+                RepositoryStorageUsage.AllContentClasses
+                |> List.map (fun contentClass ->
+                    match counted
+                          |> List.tryFind (fun (counter, _) -> counter = contentClass)
+                        with
+                    | Some (_, bytes) -> { ContentClass = contentClass; Counted = true; RetainedLogicalBytes = Some bytes }
+                    | None -> { ContentClass = contentClass; Counted = false; RetainedLogicalBytes = None })
+
             {
-                Class = nameof UsageFact
-                UsageFactId = UsageFactId.Empty
-                CorrelationId = String.Empty
-                FactKind = UsageFactKind.RepositoryStorageBytesMinute
-                Scope = UsageFactScope.Empty
-                Resource = UsageFactResource.Empty
-                Quantity = 0L
-                ObservedAt = Constants.DefaultTimestamp
+                Scope = scope
+                MeasuredAt = measuredAt
+                Coverage =
+                    if classes
+                       |> List.forall (fun usage -> usage.Counted) then
+                        StorageUsageCoverage.Complete
+                    else
+                        StorageUsageCoverage.Partial
+                ContentClasses = classes
             }
-
-        /// Normalizes an observation timestamp to the minute bucket used by repository storage facts.
-        static member NormalizeObservedAtToMinute(observedAt: Instant) =
-            let minuteTicks = Duration.FromMinutes(1.0).BclCompatibleTicks
-
-            Instant.FromUnixTimeTicks(
-                (observedAt.ToUnixTimeTicks() / minuteTicks)
-                * minuteTicks
-            )
-
-        /// Builds a repository storage fact with the timestamp normalized to the minute bucket Grace bills and replays.
-        static member RepositoryStorageBytesMinute
-            (
-                usageFactId: UsageFactId,
-                correlationId: CorrelationId,
-                ownerId: OwnerId,
-                organizationId: OrganizationId,
-                repositoryId: RepositoryId,
-                storagePoolId: StoragePoolId,
-                quantity: int64,
-                observedAt: Instant
-            ) =
-            {
-                Class = nameof UsageFact
-                UsageFactId = usageFactId
-                CorrelationId = correlationId
-                FactKind = UsageFactKind.RepositoryStorageBytesMinute
-                Scope = { OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId }
-                Resource = { StoragePoolId = storagePoolId }
-                Quantity = quantity
-                ObservedAt = UsageFact.NormalizeObservedAtToMinute observedAt
-            }
-
-        /// Validates the contract invariants required before a raw fact can enter a durable usage stream.
-        static member Validate(fact: UsageFact) =
-            let errors = ResizeArray<string>()
-
-            if isNull (box fact) then
-                errors.Add("UsageFact is required.")
-            else
-                if fact.Class <> nameof UsageFact then errors.Add("Class must be UsageFact.")
-
-                if fact.UsageFactId = UsageFactId.Empty then
-                    errors.Add("UsageFactId is required.")
-
-                if String.IsNullOrWhiteSpace fact.CorrelationId then
-                    errors.Add("CorrelationId is required.")
-
-                if not (Enum.IsDefined(typeof<UsageFactKind>, fact.FactKind)) then
-                    errors.Add($"FactKind '{int fact.FactKind}' is not supported.")
-
-                if isNull (box fact.Scope) then
-                    errors.Add("Scope is required.")
-                else
-                    if fact.Scope.OwnerId = OwnerId.Empty then
-                        errors.Add("Scope.OwnerId is required.")
-
-                    if fact.Scope.OrganizationId = OrganizationId.Empty then
-                        errors.Add("Scope.OrganizationId is required.")
-
-                    if fact.Scope.RepositoryId = RepositoryId.Empty then
-                        errors.Add("Scope.RepositoryId is required.")
-
-                if isNull (box fact.Resource) then
-                    errors.Add("Resource is required.")
-                else if String.IsNullOrWhiteSpace fact.Resource.StoragePoolId then
-                    errors.Add("Resource.StoragePoolId is required.")
-
-                if fact.Quantity <= 0L then errors.Add("Quantity must be greater than zero.")
-
-                if fact.ObservedAt
-                   <> UsageFact.NormalizeObservedAtToMinute fact.ObservedAt then
-                    errors.Add("ObservedAt must be normalized to a UTC minute boundary.")
-
-                if fact.ObservedAt = Constants.DefaultTimestamp then
-                    errors.Add("ObservedAt is required.")
-
-            if errors.Count = 0 then Ok() else Error(List.ofSeq errors)

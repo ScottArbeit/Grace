@@ -64,7 +64,7 @@ module ActorProxy =
         /// Creates an ActorProxy for a BranchName actor, and adds the correlationId to the server's MemoryCache so
         ///   it's available in the OnActivateAsync() method.
         let CreateActorProxy (repositoryId: RepositoryId) (branchName: BranchName) (correlationId: string) =
-            let grain = orleansClient.CreateActorProxyWithCorrelationId<IBranchNameActor>($"{repositoryId}|{branchName}", correlationId)
+            let grain = orleansClient.CreateActorProxyWithCorrelationId<IBranchNameActor>($"{repositoryId}|{normalizeNameForKey branchName}", correlationId)
             let orleansContext = Dictionary<string, obj>()
             orleansContext.Add(Constants.ActorNameProperty, ActorName.BranchName)
             orleansContext.Add(nameof RepositoryId, repositoryId)
@@ -115,28 +115,13 @@ module ActorProxy =
             else
                 $"{directoryVersionId2Text}{directoryVersionId1Text}"
 
-        /// Builds a typed actor proxy from the identifiers encoded in a primary key.
-        let CreateActorProxyForPrimaryKey (primaryKey: string) (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryId: RepositoryId) correlationId =
-            let grain = orleansClient.CreateActorProxyWithCorrelationId<IDiffActor>(primaryKey, correlationId)
-            let orleansContext = Dictionary<string, obj>()
-            orleansContext.Add(Constants.ActorNameProperty, ActorName.Diff)
-            orleansContext.Add(nameof OwnerId, ownerId)
-            orleansContext.Add(nameof OrganizationId, organizationId)
-            orleansContext.Add(nameof RepositoryId, repositoryId)
-            memoryCache.CreateOrleansContextEntry(grain.GetGrainId(), orleansContext)
-            grain
+        /// Reminder delivery uses the stored key. Diff requests pass the Repository directly to the grain.
+        let CreateActorProxyForPrimaryKey (primaryKey: string) correlationId =
+            orleansClient.CreateActorProxyWithCorrelationId<IDiffActor>(primaryKey, correlationId)
 
-        /// Creates an ActorProxy for a Diff actor, and adds the correlationId to the server's MemoryCache so
-        ///   it's available in the OnActivateAsync() method.
-        let CreateActorProxy
-            (directoryVersionId1: DirectoryVersionId)
-            (directoryVersionId2: DirectoryVersionId)
-            (ownerId: OwnerId)
-            (organizationId: OrganizationId)
-            (repositoryId: RepositoryId)
-            correlationId
-            =
-            CreateActorProxyForPrimaryKey (GetPrimaryKey directoryVersionId1 directoryVersionId2) ownerId organizationId repositoryId correlationId
+        /// Both orders of the same directory pair share a Diff.
+        let CreateActorProxy directoryVersionId1 directoryVersionId2 correlationId =
+            CreateActorProxyForPrimaryKey (GetPrimaryKey directoryVersionId1 directoryVersionId2) correlationId
 
     /// Groups Orleans actor helpers for directory version keys, proxies, state, or workflow transitions.
     module DirectoryVersion =
@@ -201,7 +186,9 @@ module ActorProxy =
         /// Creates an ActorProxy for an OrganizationName actor, and adds the correlationId to the server's MemoryCache so
         ///   it's available in the OnActivateAsync() method.
         let CreateActorProxy (ownerId: OwnerId) (organizationName: OrganizationName) (correlationId: string) =
-            let grain = orleansClient.CreateActorProxyWithCorrelationId<IOrganizationNameActor>($"{ownerId}|{organizationName}", correlationId)
+            let grain =
+                orleansClient.CreateActorProxyWithCorrelationId<IOrganizationNameActor>($"{ownerId}|{normalizeNameForKey organizationName}", correlationId)
+
             let orleansContext = Dictionary<string, obj>()
             orleansContext.Add(Constants.ActorNameProperty, ActorName.OrganizationName)
             memoryCache.CreateOrleansContextEntry(grain.GetGrainId(), orleansContext)
@@ -266,16 +253,11 @@ module ActorProxy =
 
     /// Groups Orleans actor helpers for repository keys, proxies, state, or workflow transitions.
     module Repository =
-        /// Creates an ActorProxy for a Repository actor, and adds the correlationId to the server's MemoryCache so
-        ///   it's available in the OnActivateAsync() method.
-        let CreateActorProxy (organizationId: OrganizationId) (repositoryId: RepositoryId) (correlationId: string) =
-            let grain = orleansClient.CreateActorProxyWithCorrelationId<IRepositoryActor>(repositoryId, correlationId)
-            let orleansContext = Dictionary<string, obj>()
-            orleansContext.Add(nameof OrganizationId, organizationId)
-            orleansContext.Add(nameof RepositoryId, repositoryId)
-            orleansContext.Add(Constants.ActorNameProperty, ActorName.Repository)
-            memoryCache.CreateOrleansContextEntry(grain.GetGrainId(), orleansContext)
-            grain
+        /// Creates an ActorProxy for a Repository actor with the correlationId. A Repository record lives in the partition
+        ///   named by its own ID, so the proxy needs nothing from the request; callers compare the recorded owner and
+        ///   organization with the request's.
+        let CreateActorProxy (repositoryId: RepositoryId) (correlationId: string) =
+            orleansClient.CreateActorProxyWithCorrelationId<IRepositoryActor>(repositoryId, correlationId)
 
     /// Groups Orleans actor helpers for repository name keys, proxies, state, or workflow transitions.
     module RepositoryName =
@@ -285,7 +267,12 @@ module ActorProxy =
         /// Creates an ActorProxy for a RepositoryName actor, and adds the correlationId to the server's MemoryCache so
         ///   it's available in the OnActivateAsync() method.
         let CreateActorProxy (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryName: RepositoryName) (correlationId: string) =
-            let grain = orleansClient.CreateActorProxyWithCorrelationId<IRepositoryNameActor>($"{ownerId}|{organizationId}|{repositoryName}", correlationId)
+            let grain =
+                orleansClient.CreateActorProxyWithCorrelationId<IRepositoryNameActor>(
+                    $"{ownerId}|{organizationId}|{normalizeNameForKey repositoryName}",
+                    correlationId
+                )
+
             let orleansContext = Dictionary<string, obj>()
             orleansContext.Add(nameof OrganizationId, organizationId)
             orleansContext.Add(Constants.ActorNameProperty, ActorName.RepositoryName)
@@ -493,3 +480,18 @@ module ActorProxy =
             orleansContext.Add(Constants.ActorNameProperty, ActorName.RepositoryPermission)
             memoryCache.CreateOrleansContextEntry(grain.GetGrainId(), orleansContext)
             grain
+
+    /// Groups Orleans actor helpers for repository Library proxies.
+    module RepositoryLibrary =
+        /// Creates an ActorProxy for a RepositoryLibrary actor and carries the caller CorrelationId across the grain call.
+        let CreateActorProxy (repositoryId: RepositoryId) (correlationId: string) =
+            orleansClient.CreateActorProxyWithCorrelationId<IRepositoryLibraryActor>(repositoryId, correlationId)
+
+    /// Groups Orleans actor helpers for repository storage meter keys and proxies.
+    module RepositoryStorageMeter =
+        /// Keys a repository's storage meter in the same "N" format as RepositoryContentCounter, so both share a partition.
+        let GetPrimaryKey (repositoryId: RepositoryId) = $"{repositoryId:N}"
+
+        /// Creates an ActorProxy for a RepositoryStorageMeter actor and carries the caller CorrelationId across the grain call.
+        let CreateActorProxy (repositoryId: RepositoryId) (correlationId: string) =
+            orleansClient.CreateActorProxyWithCorrelationId<IRepositoryStorageMeterActor>(GetPrimaryKey repositoryId, correlationId)

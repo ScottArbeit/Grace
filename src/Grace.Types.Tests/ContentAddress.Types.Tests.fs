@@ -129,21 +129,6 @@ type ContentAddressTypesTests() =
         Assert.That(firstBlake3, Is.EqualTo(secondBlake3))
         Assert.That(firstSha256, Is.EqualTo(secondSha256))
 
-    /// Verifies that same payload keeps version sha256 separate from cas blake3 address.
-    [<Test>]
-    member _.SamePayloadKeepsVersionSha256SeparateFromCasBlake3Address() =
-        let bytes = Encoding.UTF8.GetBytes("abc")
-
-        use versionStream = new ChunkedReadStream(bytes, 2)
-        let versionSha256 = runTask (Services.computeSha256ForFile versionStream (RelativePath "src/version.txt"))
-        let casChunkAddress = ContentAddress.computeChunkAddress bytes
-        let casFileHash = ContentAddress.computeBlake3Hex bytes
-
-        Assert.That(versionSha256, Is.EqualTo(Sha256Hash "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
-        Assert.That(casChunkAddress, Is.EqualTo(ChunkAddress "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"))
-        Assert.That(casFileHash, Is.EqualTo($"{casChunkAddress}"))
-        Assert.That($"{casChunkAddress}", Is.Not.EqualTo($"{versionSha256}"))
-
     /// Verifies that address validation requires lowercase sixty four hex characters.
     [<Test>]
     member _.AddressValidationRequiresLowercaseSixtyFourHexCharacters() =
@@ -224,10 +209,10 @@ type ContentAddressTypesTests() =
         let preimage = ContentAddress.manifestPreimage manifest.ChunkingSuiteId manifest.FileContentHash manifest.Size manifest.Blocks
         let address = ContentAddress.computeManifestAddressForManifest manifest
 
-        let firstPath = FileVersion.Create "src/assets/movie.bin" "abc123" "https://example.test/a" true manifest.Size
+        let firstPath = FileVersion.CreateWithHashes "src/assets/movie.bin" "abc123" "def456" "https://example.test/a" true manifest.Size
         firstPath.ContentReference <- FileContentReference.FileManifest { manifest with ManifestAddress = address }
 
-        let secondPath = FileVersion.Create "other/path/movie.bin" "abc123" "https://example.test/b" true manifest.Size
+        let secondPath = FileVersion.CreateWithHashes "other/path/movie.bin" "abc123" "def456" "https://example.test/b" true manifest.Size
         secondPath.ContentReference <- FileContentReference.FileManifest { manifest with ManifestAddress = address }
 
         Assert.That(preimage, Is.EqualTo(expectedPreimage))

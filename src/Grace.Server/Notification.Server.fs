@@ -8,7 +8,9 @@ open Grace.Actors.Extensions.ActorProxy
 open Grace.Actors.Services
 open Grace.Server.ApplicationContext
 open Grace.Server.DerivedComputation
+open Grace.Server.Security
 open Grace.Shared
+open Grace.Shared.Authorization
 open Grace.Shared.AzureEnvironment
 open Grace.Shared.Constants
 open Grace.Shared.Utilities
@@ -18,7 +20,9 @@ open Grace.Types.Events
 open Grace.Types.Queue
 open Grace.Types.Reference
 open Grace.Types.Review
+open Grace.Types.Library
 open Grace.Types.Common
+open Grace.Types.Authorization
 open Grace.Types.Validation
 open Grace.Types.Visibility
 open Grace.Types.WorkItem
@@ -28,7 +32,10 @@ open Microsoft.Extensions.Configuration
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Hosting
 open Microsoft.Extensions.Logging
+open Microsoft.Extensions.Logging.Abstractions
 open System
+open System.Collections.Generic
+open System.Diagnostics
 open System.Linq
 open System.Text.Json
 open System.Text.RegularExpressions
@@ -38,8 +45,299 @@ open System.Threading.Tasks
 /// Contains Grace Server notification behavior and supporting helpers.
 module Notification =
 
-    let log = loggerFactory.CreateLogger("Notification.Server")
+    let private nullNotificationLogger = NullLoggerFactory.Instance.CreateLogger("Notification.Server")
+
+    /// Resolves notification logging lazily so unit-shaped helpers do not require full server configuration at import time.
+    let private notificationLogger () =
+        try
+            if isNull loggerFactory then
+                nullNotificationLogger
+            else
+                loggerFactory.CreateLogger("Notification.Server")
+        with
+        | _ -> nullNotificationLogger
+
+    let log =
+        { new ILogger with
+            /// Delegates logging scope creation to the configured application logger when one is available.
+            member _.BeginScope<'TState>(state: 'TState) = (notificationLogger ()).BeginScope(state)
+            /// Reports whether notification diagnostics are enabled for the configured application logger.
+            member _.IsEnabled(logLevel) = (notificationLogger ()).IsEnabled(logLevel)
+
+            /// Writes notification diagnostics through the configured application logger when possible.
+            member _.Log(logLevel, eventId, state, ex, formatter) =
+                (notificationLogger ())
+                    .Log(logLevel, eventId, state, ex, formatter)
+        }
+
     let private defaultAzureCredential = lazy (DefaultAzureCredential())
+
+    /// Builds the SignalR group key for same-branch Reference notifications without colliding with raw GUID groups.
+    let internal currentBranchGroupKey (repositoryId: RepositoryId) (branchId: BranchId) = $"current-branch:{repositoryId:N}:{branchId:N}"
+
+    /// Builds the SignalR group key reserved for authorized library wake subscribers.
+    let internal libraryGroupKey (repositoryId: RepositoryId) = $"library:{repositoryId:N}"
+
+    // Every notification group name starts with the kind of resource it is for, so a repository and a branch that
+    // share an ID never share a group.
+
+    /// Builds the SignalR group key for repository-wide notifications.
+    let internal repositoryGroupKey (repositoryId: RepositoryId) = $"repository:{repositoryId:N}"
+
+    /// Builds the SignalR group key for notifications about the children of a parent branch.
+    let internal parentBranchGroupKey (parentBranchId: BranchId) = $"parent-branch:{parentBranchId:N}"
+
+    [<Literal>]
+    let private CurrentBranchGroupItemKey = "Grace.Notification.CurrentBranchGroup"
+
+    /// Replaces the current-branch SignalR group for a connection so branch changes cannot retain stale memberships.
+    let internal replaceCurrentBranchGroupMembership
+        (groups: IGroupManager)
+        connectionId
+        (items: IDictionary<obj, obj>)
+        repositoryId
+        branchId
+        cancellationToken
+        =
+        task {
+            let nextGroupKey = currentBranchGroupKey repositoryId branchId
+
+            let previousGroupKey =
+                match items.TryGetValue CurrentBranchGroupItemKey with
+                | true, (:? string as groupKey) when not (String.IsNullOrWhiteSpace(groupKey)) -> Some groupKey
+                | _ -> None
+
+            match previousGroupKey with
+            | Some groupKey when groupKey <> nextGroupKey -> do! groups.RemoveFromGroupAsync(connectionId, groupKey, cancellationToken)
+            | _ -> ()
+
+            do! groups.AddToGroupAsync(connectionId, nextGroupKey, cancellationToken)
+            items[CurrentBranchGroupItemKey] <- nextGroupKey
+        }
+
+    /// Clears per-connection current-branch bookkeeping while leaving SignalR to clean up group membership on disconnect.
+    let internal clearCurrentBranchGroupMembershipState (items: IDictionary<obj, obj>) =
+        match isNull items with
+        | true -> false
+        | false -> items.Remove CurrentBranchGroupItemKey
+
+    /// The answer to a SignalR subscription permission check. `PermissionUnavailable` means the check could not run;
+    /// the hub refuses with a retryable message instead of a permission error.
+    type internal SubscriptionPermission =
+        | Permitted
+        | Refused
+        | PermissionUnavailable of exn
+
+    /// Converts one evaluator answer into a subscription answer.
+    let private subscriptionPermission evaluation =
+        match evaluation with
+        | Decided (Allowed _) -> Permitted
+        | Decided (Denied _) -> Refused
+        | CouldNotEvaluate ex -> PermissionUnavailable ex
+
+    /// The message a client sees when a subscription's permission could not be checked; it says to retry.
+    let internal subscriptionPermissionUnavailableMessage = $"SignalR registration failed: {PermissionEvaluation.UnavailableMessage}"
+
+    /// Checks whether the caller can subscribe to same-branch notifications for the stored branch identity.
+    let internal canRegisterCurrentBranchSubscription
+        (evaluator: IGracePermissionEvaluator)
+        principal
+        (repositoryId: RepositoryId)
+        (branchId: BranchId)
+        (branchDto: Branch.BranchDto)
+        =
+        task {
+            if obj.ReferenceEquals(evaluator, null)
+               || branchDto.RepositoryId <> repositoryId
+               || branchDto.BranchId <> branchId then
+                return Refused
+            else
+                let principals = PrincipalMapper.getPrincipals principal
+                let claims = PrincipalMapper.getEffectiveClaims principal
+                let resource = Resource.Branch(branchDto.OwnerId, branchDto.OrganizationId, branchDto.RepositoryId, branchDto.BranchId)
+
+                let! evaluation = evaluator.CheckAsync(principals, claims, Operation.BranchRead, resource)
+                return subscriptionPermission evaluation
+        }
+
+    /// Checks whether the caller can subscribe to library wakes for the stored repository identity.
+    let internal canRegisterLibraryContentSubscription
+        (evaluator: IGracePermissionEvaluator)
+        principal
+        (repositoryId: RepositoryId)
+        (repositoryDto: Repository.RepositoryDto)
+        =
+        task {
+            if
+                obj.ReferenceEquals(evaluator, null)
+                || repositoryDto.RepositoryId <> repositoryId
+            then
+                return Refused
+            else
+                let principals = PrincipalMapper.getPrincipals principal
+                let claims = PrincipalMapper.getEffectiveClaims principal
+                let resource = Resource.Repository(repositoryDto.OwnerId, repositoryDto.OrganizationId, repositoryDto.RepositoryId)
+
+                let! evaluation = evaluator.CheckAsync(principals, claims, Operation.LibraryRead, resource)
+                return subscriptionPermission evaluation
+        }
+
+    /// Checks whether the caller can subscribe to repository-wide notifications for the stored repository identity.
+    let internal canRegisterRepositorySubscription
+        (evaluator: IGracePermissionEvaluator)
+        principal
+        (repositoryId: RepositoryId)
+        (repositoryDto: Repository.RepositoryDto)
+        =
+        task {
+            if
+                obj.ReferenceEquals(evaluator, null)
+                || repositoryDto.RepositoryId <> repositoryId
+            then
+                return Refused
+            else
+                let principals = PrincipalMapper.getPrincipals principal
+                let claims = PrincipalMapper.getEffectiveClaims principal
+                let resource = Resource.Repository(repositoryDto.OwnerId, repositoryDto.OrganizationId, repositoryDto.RepositoryId)
+
+                let! evaluation = evaluator.CheckAsync(principals, claims, Operation.RepositoryRead, resource)
+                return subscriptionPermission evaluation
+        }
+
+    /// Checks whether the caller can subscribe to a parent branch's notifications. `repositoryId` is the repository of
+    /// the connection's authorized current branch; the stored parent branch must belong to it, and read permission is
+    /// checked on the repository named by the stored parent branch.
+    let internal canRegisterParentBranchSubscription
+        (evaluator: IGracePermissionEvaluator)
+        principal
+        (repositoryId: RepositoryId)
+        (parentBranchId: BranchId)
+        (parentBranchDto: Branch.BranchDto)
+        =
+        task {
+            if obj.ReferenceEquals(evaluator, null)
+               || parentBranchDto.RepositoryId <> repositoryId
+               || parentBranchDto.BranchId <> parentBranchId then
+                return Refused
+            else
+                let principals = PrincipalMapper.getPrincipals principal
+                let claims = PrincipalMapper.getEffectiveClaims principal
+                let resource = Resource.Repository(parentBranchDto.OwnerId, parentBranchDto.OrganizationId, parentBranchDto.RepositoryId)
+
+                let! evaluation = evaluator.CheckAsync(principals, claims, Operation.RepositoryRead, resource)
+                return subscriptionPermission evaluation
+        }
+
+    /// The message a client sees when it may not join a repository's notification group.
+    let internal repositorySubscriptionRefusedMessage = "Repository SignalR registration requires repository read permission."
+
+    /// The message a client sees when it may not join a parent branch's notification group.
+    let internal parentBranchSubscriptionRefusedMessage = "Parent-branch SignalR registration requires repository read permission."
+
+    /// Reads the repository and branch of the connection's authorized current-branch registration, if it has one.
+    let internal tryGetCurrentBranchRegistration (items: IDictionary<obj, obj>) =
+        let tryParseId (text: string) =
+            match Guid.TryParseExact(text, "N") with
+            | true, id -> Some id
+            | false, _ -> None
+
+        match items with
+        | null -> None
+        | items ->
+            match items.TryGetValue CurrentBranchGroupItemKey with
+            | true, (:? string as groupKey) ->
+                match groupKey.Split(':') with
+                | [| "current-branch"; repositoryText; branchText |] ->
+                    match tryParseId repositoryText, tryParseId branchText with
+                    | Some repositoryId, Some branchId -> Some(repositoryId, branchId)
+                    | _ -> None
+                | _ -> None
+            | _ -> None
+
+    /// Joins a notification group when the subscription is permitted; otherwise raises the hub refusal. A check that
+    /// could not run raises the same refusal, so a caller cannot tell a stored resource it may not see from a missing one
+    /// by when the evaluator is down; the server log keeps the cause.
+    let private joinPermittedGroup (groups: IGroupManager) connectionId groupName refusedMessage subscription permission =
+        task {
+            match permission with
+            | Permitted -> do! groups.AddToGroupAsync(connectionId, groupName)
+            | Refused ->
+                log.LogWarning(
+                    "{CurrentInstant}: Node: {HostName}; ConnectionId: {ConnectionId} denied SignalR registration for {Subscription}.",
+                    getCurrentInstantExtended (),
+                    getMachineName,
+                    connectionId,
+                    subscription
+                )
+
+                raise (HubException(refusedMessage))
+            | PermissionUnavailable ex ->
+                log.LogWarning(
+                    ex,
+                    "{CurrentInstant}: Node: {HostName}; ConnectionId: {ConnectionId} could not check SignalR registration for {Subscription}.",
+                    getCurrentInstantExtended (),
+                    getMachineName,
+                    connectionId,
+                    subscription
+                )
+
+                raise (HubException(refusedMessage))
+        }
+
+    /// Adds a connection to a repository's notification group after checking repository read on the stored repository.
+    let internal registerRepositorySubscription
+        evaluator
+        principal
+        (groups: IGroupManager)
+        connectionId
+        (repositoryId: RepositoryId)
+        (repositoryDto: Repository.RepositoryDto)
+        =
+        task {
+            let! permission = canRegisterRepositorySubscription evaluator principal repositoryId repositoryDto
+
+            do!
+                joinPermittedGroup
+                    groups
+                    connectionId
+                    (repositoryGroupKey repositoryId)
+                    repositorySubscriptionRefusedMessage
+                    $"RepositoryId {repositoryId}"
+                    permission
+        }
+
+    /// Adds a connection to a parent branch's notification group. `branchId` must be the connection's authorized current
+    /// branch, which gives the repository to load the parent branch from; repository read is then checked on the
+    /// repository the stored parent branch names.
+    let internal registerParentBranchSubscription
+        evaluator
+        principal
+        (groups: IGroupManager)
+        connectionId
+        (items: IDictionary<obj, obj>)
+        (branchId: BranchId)
+        (parentBranchId: BranchId)
+        (loadParentBranch: RepositoryId -> Task<Branch.BranchDto>)
+        =
+        task {
+            let! permission =
+                task {
+                    match tryGetCurrentBranchRegistration items with
+                    | Some (repositoryId, currentBranchId) when currentBranchId = branchId ->
+                        let! parentBranchDto = loadParentBranch repositoryId
+                        return! canRegisterParentBranchSubscription evaluator principal repositoryId parentBranchId parentBranchDto
+                    | _ -> return Refused
+                }
+
+            do!
+                joinPermittedGroup
+                    groups
+                    connectionId
+                    (parentBranchGroupKey parentBranchId)
+                    parentBranchSubscriptionRefusedMessage
+                    $"ParentBranchId {parentBranchId} of BranchId {branchId}"
+                    permission
+        }
 
     /// Defines the contract for igrace client connection.
     type IGraceClientConnection =
@@ -47,8 +345,16 @@ module Notification =
         abstract member RegisterRepository: RepositoryId -> Task
         /// Defines the register parent branch operation for implementers.
         abstract member RegisterParentBranch: BranchId -> BranchId -> Task
+        /// Defines the register current branch operation for implementers.
+        abstract member RegisterCurrentBranch: RepositoryId -> BranchId -> Task
+        /// Defines the authorized library wake registration operation for implementers.
+        abstract member RegisterLibraryContent: RepositoryId -> Task
         /// Defines the notify repository operation for implementers.
         abstract member NotifyRepository: RepositoryId * ReferenceId -> Task
+        /// Defines the coarse library wake hint for implementers.
+        abstract member NotifyLibraryContentAvailable: LibraryContentAvailable -> Task
+        /// Defines the notify current branch reference operation for implementers.
+        abstract member NotifyCurrentBranchReference: Reference.CurrentBranchReferenceNotification -> Task
         /// Defines the notify on commit operation for implementers.
         abstract member NotifyOnCommit: BranchName * BranchName * BranchId * ReferenceId -> Task
         /// Defines the notify on checkpoint operation for implementers.
@@ -75,7 +381,25 @@ module Notification =
                 )
             }
 
-        /// Adds the current SignalR connection to the repository group used for repository-wide notifications.
+        /// Clears per-connection current-branch bookkeeping during normal SignalR disconnect.
+        override this.OnDisconnectedAsync(ex: Exception) =
+            let items = this.Context.Items
+            let connectionId = this.Context.ConnectionId
+            let cleared = clearCurrentBranchGroupMembershipState items
+            Branch.unregisterWatchSourceSubscription connectionId
+
+            if cleared then
+                log.LogInformation(
+                    "{CurrentInstant}: Node: {HostName}; ConnectionId: {ConnectionId} cleared current-branch SignalR subscription state on disconnect.",
+                    getCurrentInstantExtended (),
+                    getMachineName,
+                    connectionId
+                )
+
+            ``base``.OnDisconnectedAsync(ex)
+
+        /// Adds the current SignalR connection to the repository group used for repository-wide notifications after
+        /// repository read authorization on the stored repository.
         member this.RegisterRepository(repositoryId: RepositoryId) =
             task {
                 log.LogInformation(
@@ -86,10 +410,81 @@ module Notification =
                     repositoryId
                 )
 
-                do! this.Groups.AddToGroupAsync(this.Context.ConnectionId, $"{repositoryId}")
+                let correlationId = generateCorrelationId ()
+
+                try
+                    let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
+                    let! repositoryDto = repositoryActor.Get correlationId
+
+                    let evaluator =
+                        this
+                            .Context
+                            .GetHttpContext()
+                            .RequestServices.GetRequiredService<IGracePermissionEvaluator>()
+
+                    do! registerRepositorySubscription evaluator this.Context.User this.Groups this.Context.ConnectionId repositoryId repositoryDto
+                with
+                | :? HubException as hubException -> return raise hubException
+                | ex ->
+                    log.LogWarning(
+                        ex,
+                        "{CurrentInstant}: Node: {HostName}; ConnectionId: {ConnectionId} denied repository SignalR registration for RepositoryId: {RepositoryId}.",
+                        getCurrentInstantExtended (),
+                        getMachineName,
+                        this.Context.ConnectionId,
+                        repositoryId
+                    )
+
+                    return raise (HubException(repositorySubscriptionRefusedMessage))
             }
 
-        /// Adds the current SignalR connection to the parent-branch group used for branch notifications.
+        /// Adds the current SignalR connection to the library wake group after repository-scoped read authorization.
+        member this.RegisterLibraryContent(repositoryId: RepositoryId) =
+            task {
+                let correlationId = generateCorrelationId ()
+
+                try
+                    let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
+                    let! repositoryDto = repositoryActor.Get correlationId
+
+                    let evaluator =
+                        this
+                            .Context
+                            .GetHttpContext()
+                            .RequestServices.GetRequiredService<IGracePermissionEvaluator>()
+
+                    match! canRegisterLibraryContentSubscription evaluator this.Context.User repositoryId repositoryDto with
+                    | Permitted -> do! this.Groups.AddToGroupAsync(this.Context.ConnectionId, libraryGroupKey repositoryId)
+                    | Refused -> raise (HubException("Library-content SignalR registration requires library read permission."))
+                    | PermissionUnavailable ex ->
+                        log.LogWarning(
+                            ex,
+                            "{CurrentInstant}: Node: {HostName}; ConnectionId: {ConnectionId} could not check library SignalR registration for RepositoryId: {RepositoryId}.",
+                            getCurrentInstantExtended (),
+                            getMachineName,
+                            this.Context.ConnectionId,
+                            repositoryId
+                        )
+
+                        raise (HubException(subscriptionPermissionUnavailableMessage))
+                with
+                | :? HubException as hubException -> return raise hubException
+                | ex ->
+                    log.LogWarning(
+                        ex,
+                        "{CurrentInstant}: Node: {HostName}; ConnectionId: {ConnectionId} denied library SignalR registration for RepositoryId: {RepositoryId}.",
+                        getCurrentInstantExtended (),
+                        getMachineName,
+                        this.Context.ConnectionId,
+                        repositoryId
+                    )
+
+                    return raise (HubException("Library-content SignalR registration requires library read permission."))
+            }
+
+        /// Adds the current SignalR connection to the parent-branch group used for branch notifications. The connection
+        /// must have registered `branchId` as its current branch; repository read is checked on the stored parent branch's
+        /// repository.
         member this.RegisterParentBranch(branchId: BranchId, parentBranchId: BranchId) =
             task {
                 log.LogInformation(
@@ -100,8 +495,118 @@ module Notification =
                     parentBranchId
                 )
 
-                do! this.Groups.AddToGroupAsync(this.Context.ConnectionId, $"{parentBranchId}")
+                let correlationId = generateCorrelationId ()
+
+                try
+                    let evaluator =
+                        this
+                            .Context
+                            .GetHttpContext()
+                            .RequestServices.GetRequiredService<IGracePermissionEvaluator>()
+
+                    let loadParentBranch repositoryId =
+                        let parentBranchActor = Branch.CreateActorProxy parentBranchId repositoryId correlationId
+                        parentBranchActor.Get correlationId
+
+                    do!
+                        registerParentBranchSubscription
+                            evaluator
+                            this.Context.User
+                            this.Groups
+                            this.Context.ConnectionId
+                            this.Context.Items
+                            branchId
+                            parentBranchId
+                            loadParentBranch
+                with
+                | :? HubException as hubException -> return raise hubException
+                | ex ->
+                    log.LogWarning(
+                        ex,
+                        "{CurrentInstant}: Node: {HostName}; ConnectionId: {ConnectionId} denied parent-branch SignalR registration for ParentBranchId: {ParentBranchId}.",
+                        getCurrentInstantExtended (),
+                        getMachineName,
+                        this.Context.ConnectionId,
+                        parentBranchId
+                    )
+
+                    return raise (HubException(parentBranchSubscriptionRefusedMessage))
             }
+
+        /// Authorizes and replaces the current-branch subscription before optionally binding its delivery-only process identity.
+        member private this.RegisterCurrentBranchCore(repositoryId: RepositoryId, branchId: BranchId, sourceProcessId: Guid option) =
+            task {
+                log.LogInformation(
+                    "{CurrentInstant}: Node: {HostName}; ConnectionId: {ConnectionId} registering for current BranchId: {BranchId} in RepositoryId: {RepositoryId}.",
+                    getCurrentInstantExtended (),
+                    getMachineName,
+                    this.Context.ConnectionId,
+                    branchId,
+                    repositoryId
+                )
+
+                let correlationId = generateCorrelationId ()
+                let branchActorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
+                let! branchDto = branchActorProxy.Get correlationId
+
+                let evaluator =
+                    this
+                        .Context
+                        .GetHttpContext()
+                        .RequestServices.GetRequiredService<IGracePermissionEvaluator>()
+
+                let! permission = canRegisterCurrentBranchSubscription evaluator this.Context.User repositoryId branchId branchDto
+
+                match permission with
+                | Permitted -> ()
+                | PermissionUnavailable ex ->
+                    log.LogWarning(
+                        ex,
+                        "{CurrentInstant}: Node: {HostName}; ConnectionId: {ConnectionId} could not check current-branch SignalR registration for BranchId: {BranchId} in RepositoryId: {RepositoryId}.",
+                        getCurrentInstantExtended (),
+                        getMachineName,
+                        this.Context.ConnectionId,
+                        branchId,
+                        repositoryId
+                    )
+
+                    raise (HubException(subscriptionPermissionUnavailableMessage))
+                | Refused ->
+                    log.LogWarning(
+                        "{CurrentInstant}: Node: {HostName}; ConnectionId: {ConnectionId} denied current-branch SignalR registration for BranchId: {BranchId} in RepositoryId: {RepositoryId}.",
+                        getCurrentInstantExtended (),
+                        getMachineName,
+                        this.Context.ConnectionId,
+                        branchId,
+                        repositoryId
+                    )
+
+                    raise (HubException("Current-branch SignalR registration requires branch read permission."))
+
+                do! replaceCurrentBranchGroupMembership this.Groups this.Context.ConnectionId this.Context.Items repositoryId branchId CancellationToken.None
+
+                match sourceProcessId with
+                | Some processId -> Branch.registerWatchSourceSubscription this.Context.ConnectionId processId repositoryId branchId
+                | None -> Branch.unregisterWatchSourceSubscription this.Context.ConnectionId
+            }
+
+        /// Adds a source-unaware SignalR client to the current-branch group while preserving legacy delivery behavior.
+        member this.RegisterCurrentBranch(repositoryId: RepositoryId, branchId: BranchId) = this.RegisterCurrentBranchCore(repositoryId, branchId, None)
+
+        /// Adds a Watch connection to the current-branch group and binds a well-formed opaque process identity for live delivery optimization.
+        member this.RegisterCurrentBranchSource(repositoryId: RepositoryId, branchId: BranchId, sourceProcessId: string) =
+            let mutable processId = Guid.Empty
+
+            let parsedProcessId =
+                if
+                    Guid.TryParseExact(sourceProcessId, "N", &processId)
+                    && processId <> Guid.Empty
+                then
+                    Some processId
+                else
+                    None
+
+            this.RegisterCurrentBranchCore(repositoryId, branchId, parsedProcessId)
 
         /// Broadcasts repository-scoped notifications to clients registered for the repository group.
         member this.NotifyRepository((repositoryId: RepositoryId), (referenceId: ReferenceId)) =
@@ -117,7 +622,7 @@ module Notification =
                 do!
                     this
                         .Clients
-                        .Group($"{repositoryId}")
+                        .Group(repositoryGroupKey repositoryId)
                         .NotifyRepository(repositoryId, referenceId)
             }
             :> Task
@@ -138,7 +643,7 @@ module Notification =
                 do!
                     this
                         .Clients
-                        .Group($"{parentBranchId}")
+                        .Group(parentBranchGroupKey parentBranchId)
                         .NotifyOnSave(branchName, parentBranchName, parentBranchId, referenceId)
 
                 ()
@@ -161,7 +666,7 @@ module Notification =
                 do!
                     this
                         .Clients
-                        .Group($"{parentBranchId}")
+                        .Group(parentBranchGroupKey parentBranchId)
                         .NotifyOnCheckpoint(branchName, parentBranchName, parentBranchId, referenceId)
             }
             :> Task
@@ -182,7 +687,7 @@ module Notification =
                 do!
                     this
                         .Clients
-                        .Group($"{parentBranchId}")
+                        .Group(parentBranchGroupKey parentBranchId)
                         .NotifyOnCommit(branchName, parentBranchName, parentBranchId, referenceId)
             }
             :> Task
@@ -205,7 +710,7 @@ module Notification =
                         if envelope.RepositoryId = RepositoryId.Empty then
                             String.Empty
                         else
-                            $"{envelope.RepositoryId}"
+                            repositoryGroupKey envelope.RepositoryId
 
                     if String.IsNullOrWhiteSpace groupKey then
                         do! this.Clients.All.NotifyAutomationEvent(envelope)
@@ -219,6 +724,51 @@ module Notification =
                     logToConsole $"No SignalR clients connected."
             }
             :> Task
+
+    /// Attempts one repository-scoped library wake without making live delivery part of durable success.
+    let internal notifyLibraryContentAvailableClients (hubContext: IHubContext<NotificationHub, IGraceClientConnection>) (payload: LibraryContentAvailable) =
+        task {
+            try
+                if isNull hubContext then
+                    return false
+                else
+                    do!
+                        hubContext
+                            .Clients
+                            .Group(libraryGroupKey payload.RepositoryId)
+                            .NotifyLibraryContentAvailable(payload)
+
+                    return true
+            with
+            | ex ->
+                log.LogWarning(
+                    ex,
+                    "{CurrentInstant}: Node: {HostName}; Best-effort library wake failed for RepositoryId: {RepositoryId}; cursor: {Cursor}.",
+                    getCurrentInstantExtended (),
+                    getMachineName,
+                    payload.RepositoryId,
+                    payload.AvailableAfterCursor
+                )
+
+                return false
+        }
+
+    /// Broadcasts a same-branch Reference payload from trusted server-side event processing only.
+    let internal notifyCurrentBranchReferenceClients
+        (hubContext: IHubContext<NotificationHub, IGraceClientConnection>)
+        (payload: Reference.CurrentBranchReferenceNotification)
+        =
+        task {
+            if not <| isNull hubContext then
+                let groupKey = currentBranchGroupKey payload.RepositoryId payload.BranchId
+
+                let clients =
+                    match Branch.tryTakeWatchPublicationSourceConnection payload.RepositoryId payload.BranchId payload.ReferenceId with
+                    | Some connectionId -> hubContext.Clients.GroupExcept(groupKey, [| connectionId |])
+                    | None -> hubContext.Clients.Group(groupKey)
+
+                do! clients.NotifyCurrentBranchReference(payload)
+        }
 
     /// Implements route automation event for the server request pipeline.
     let routeAutomationEvent (serviceProvider: IServiceProvider) (envelope: AutomationEventEnvelope) =
@@ -246,7 +796,7 @@ module Notification =
                             if envelope.RepositoryId = RepositoryId.Empty then
                                 String.Empty
                             else
-                                $"{envelope.RepositoryId}"
+                                repositoryGroupKey envelope.RepositoryId
 
                         if String.IsNullOrWhiteSpace groupKey then
                             do! hubContext.Clients.All.NotifyAutomationEvent(envelope)
@@ -270,6 +820,147 @@ module Notification =
 
     /// Contains Grace Server subscriber behavior and supporting helpers.
     module Subscriber =
+
+        /// Carries only delivery metadata needed for structured diagnostics and activity correlation.
+        type GraceEventMessageMetadata = { MessageId: string; CorrelationId: string; DeliveryCount: int }
+
+        /// Supplies the parse, handler, and broker settlement effects for one testable delivery.
+        type GraceEventSettlementDependencies =
+            {
+                Parse: BinaryData -> Result<GraceEvent, string>
+                Handle: GraceEvent -> CancellationToken -> Task
+                Complete: CancellationToken -> Task
+                Abandon: CancellationToken -> Task
+                DeadLetter: string -> string -> CancellationToken -> Task
+            }
+
+        /// Distinguishes an unknown explicit settlement outcome from failures that occurred before settlement began.
+        type internal GraceEventSettlementFailureException(operation: string, innerException: Exception) =
+            inherit Exception($"GraceEvent {operation} settlement outcome is unknown.", innerException)
+
+            /// Names the one bounded settlement operation whose result is unknown.
+            member _.Operation = operation
+
+        /// Provides fixed bounded dead-letter evidence without retaining message payload or parser details.
+        [<Literal>]
+        let internal MalformedGraceEventDescription = "The Service Bus message body is not a supported GraceEvent."
+
+        /// Records one processor SDK callback with structured broker context and no custom delay or retry.
+        let internal handleProcessorErrorWith (logger: ILogger) (error: Exception) errorSource entityPath fullyQualifiedNamespace identifier =
+            logger.LogError(
+                error,
+                "Grace pub-sub processor fault. ErrorSource: {ErrorSource}; EntityPath: {EntityPath}; FullyQualifiedNamespace: {FullyQualifiedNamespace}; Identifier: {Identifier}.",
+                errorSource,
+                entityPath,
+                fullyQualifiedNamespace,
+                identifier
+            )
+
+            Task.CompletedTask
+
+        /// Completes the production processor callback after an unknown explicit settlement so the SDK cannot auto-abandon it.
+        let internal runProcessorMessageCallbackWith (logger: ILogger) (metadata: GraceEventMessageMetadata) (processDelivery: unit -> Task) =
+            task {
+                try
+                    do! processDelivery ()
+                with
+                | :? GraceEventSettlementFailureException as ex ->
+                    logger.LogError(
+                        ex,
+                        "GraceEvent {SettlementOperation} settlement failed for message {MessageId} (CorrelationId: {CorrelationId}); the processor callback completed without throwing so the SDK cannot attempt automatic abandonment.",
+                        ex.Operation,
+                        metadata.MessageId,
+                        metadata.CorrelationId
+                    )
+            }
+
+        /// Identifies deliveries whose valid Reference-created event enters manifest contribution accounting.
+        let internal isManifestContributionAccountingDelivery =
+            function
+            | GraceEvent.ReferenceEvent { Event = ReferenceEventType.Created _ } -> true
+            | _ -> false
+
+        /// Adds parsed Reference-created identity to the current manifest-accounting activity before handling begins.
+        let private enrichManifestContributionActivity graceEvent =
+            match graceEvent with
+            | GraceEvent.ReferenceEvent referenceEvent ->
+                match referenceEvent.Event with
+                | ReferenceEventType.Created (referenceId, _, _, repositoryId, _, directoryVersionId, _, _, referenceType, _, _, _) ->
+                    ManifestContributionTelemetry.enrichReferenceActivity $"{referenceId:D}" $"{repositoryId:D}" $"{directoryVersionId:D}" $"{referenceType}"
+                | _ -> ()
+            | _ -> ()
+
+        /// Processes one Service Bus delivery through exactly one truthful settlement intent.
+        let internal processGraceEventWith
+            (dependencies: GraceEventSettlementDependencies)
+            (metadata: GraceEventMessageMetadata)
+            (body: BinaryData)
+            (cancellationToken: CancellationToken)
+            =
+            task {
+                cancellationToken.ThrowIfCancellationRequested()
+                let stopwatch = Stopwatch.StartNew()
+
+                match dependencies.Parse body with
+                | Error _ ->
+                    cancellationToken.ThrowIfCancellationRequested()
+
+                    try
+                        do! dependencies.DeadLetter "MalformedGraceEvent" MalformedGraceEventDescription cancellationToken
+                    with
+                    | ex -> return raise (GraceEventSettlementFailureException("dead-letter", ex))
+                | Ok graceEvent ->
+                    let isManifestAccountingDelivery = isManifestContributionAccountingDelivery graceEvent
+
+                    use activity =
+                        if isManifestAccountingDelivery then
+                            ManifestContributionTelemetry.startMessageActivity metadata.MessageId metadata.CorrelationId metadata.DeliveryCount
+                        else
+                            null
+
+                    enrichManifestContributionActivity graceEvent
+
+                    let recordMessage stage outcome =
+                        if isManifestAccountingDelivery then
+                            stopwatch.Stop()
+                            ManifestContributionTelemetry.recordMessage stage outcome stopwatch.Elapsed.TotalMilliseconds
+
+                    let! handlerError =
+                        task {
+                            try
+                                do! dependencies.Handle graceEvent cancellationToken
+                                cancellationToken.ThrowIfCancellationRequested()
+                                return None
+                            with
+                            | :? OperationCanceledException as ex -> return raise ex
+                            | ex -> return Some ex
+                        }
+
+                    match handlerError with
+                    | None ->
+                        cancellationToken.ThrowIfCancellationRequested()
+
+                        try
+                            do! dependencies.Complete cancellationToken
+                        with
+                        | ex ->
+                            recordMessage ManifestContributionProcessingStage.Settle ManifestContributionMessageOutcome.SettlementFailed
+                            return raise (GraceEventSettlementFailureException("complete", ex))
+
+                        recordMessage ManifestContributionProcessingStage.Settle ManifestContributionMessageOutcome.Completed
+                    | Some _ ->
+                        cancellationToken.ThrowIfCancellationRequested()
+
+                        try
+                            do! dependencies.Abandon cancellationToken
+                        with
+                        | ex ->
+                            recordMessage ManifestContributionProcessingStage.Settle ManifestContributionMessageOutcome.SettlementFailed
+                            return raise (GraceEventSettlementFailureException("abandon", ex))
+
+                        recordMessage ManifestContributionProcessingStage.Handle ManifestContributionMessageOutcome.Abandoned
+            }
+
         /// Gets the ReferenceDto for the given ReferenceId.
         let getReferenceDto referenceId repositoryId correlationId =
             task {
@@ -287,13 +978,14 @@ module Notification =
             }
 
         /// Implements diff two directory versions for the server request pipeline.
-        let diffTwoDirectoryVersions directoryVersionId1 directoryVersionId2 ownerId organizationId repositoryId correlationId =
+        let diffTwoDirectoryVersions directoryVersionId1 directoryVersionId2 repositoryId correlationId =
             task {
-                let diffActorProxy = Diff.CreateActorProxy directoryVersionId1 directoryVersionId2 ownerId organizationId repositoryId correlationId
+                let diffActorProxy = Diff.CreateActorProxy directoryVersionId1 directoryVersionId2 correlationId
 
-                match! diffActorProxy.Compute correlationId with
-                | Ok result -> return ()
-                | Error graceError ->
+                match! diffActorProxy.Compute repositoryId correlationId with
+                | Some (Ok _) -> return ()
+                | None -> log.LogWarning("Diff inputs unavailable in Repository {RepositoryId}.", repositoryId)
+                | Some (Error graceError) ->
                     log.LogError(
                         "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; In Notification.Server.diffTwoDirectoryVersions: Error computing diff between DirectoryVersionId {DirectoryVersionId1} and {DirectoryVersionId2}:\n{GraceError}",
                         getCurrentInstantExtended (),
@@ -413,6 +1105,39 @@ module Notification =
                 ||| RegexOptions.CultureInvariant
             )
 
+        /// Reports whether a Reference creation should wake clients watching that same branch.
+        let internal shouldNotifyCurrentBranchReference referenceType = Reference.CurrentBranchReferenceNotification.IsEligibleReferenceType referenceType
+
+        /// Builds the same-branch Reference notification payload after branch state has been recomputed.
+        let internal createCurrentBranchReferenceNotification
+            referenceId
+            ownerId
+            organizationId
+            repositoryId
+            branchId
+            branchName
+            directoryId
+            sha256Hash
+            blake3Hash
+            referenceType
+            referenceText
+            correlationId
+            =
+            { Reference.CurrentBranchReferenceNotification.Default with
+                ReferenceId = referenceId
+                OwnerId = ownerId
+                OrganizationId = organizationId
+                RepositoryId = repositoryId
+                BranchId = branchId
+                BranchName = branchName
+                DirectoryId = directoryId
+                Sha256Hash = sha256Hash
+                Blake3Hash = blake3Hash
+                ReferenceType = referenceType
+                ReferenceText = referenceText
+                CorrelationId = correlationId
+            }
+
         /// Gets try get promotion set id from metadata data needed by the server flow.
         let private tryGetPromotionSetIdFromMetadata (metadata: EventMetadata) =
             match metadata.Properties.TryGetValue(nameof PromotionSetId) with
@@ -438,7 +1163,7 @@ module Notification =
                         if envelope.RepositoryId = RepositoryId.Empty then
                             String.Empty
                         else
-                            $"{envelope.RepositoryId}"
+                            repositoryGroupKey envelope.RepositoryId
 
                     if String.IsNullOrWhiteSpace groupKey then
                         do! hubContext.Clients.All.NotifyAutomationEvent(envelope)
@@ -595,6 +1320,7 @@ module Notification =
             | ArtifactEvent event -> Some event.Metadata
             | WorkItemEvent event -> Some event.Metadata
             | ApprovalRequestEvent event -> Some event.Metadata
+            | LibraryContentAvailableEvent _ -> None
 
         /// Reads the event correlation id without depending on each event arm's local logging binding.
         let private getProjectionCorrelationId graceEvent =
@@ -608,7 +1334,7 @@ module Notification =
                 match graceEvent with
                 | ReferenceEvent referenceEvent ->
                     match referenceEvent.Event with
-                    | ReferenceEventType.Created (referenceId, _, _, repositoryId, _, _, _, _, _, _, _links) ->
+                    | ReferenceEventType.Created (referenceId, _, _, repositoryId, _, _, _, _, _, _, _links, _) ->
                         if not (metadataAllowsPublicProjection referenceEvent.Metadata) then
                             return Some false
                         else
@@ -676,7 +1402,7 @@ module Notification =
                     | _ -> return None
                 | ReferenceEvent referenceEvent ->
                     match referenceEvent.Event with
-                    | ReferenceEventType.Created (_, _, _, repositoryId, branchId, _, _, _, referenceType, _, links) when
+                    | ReferenceEventType.Created (_, _, _, repositoryId, branchId, _, _, _, referenceType, _, links, _) when
                         referenceType = ReferenceType.Promotion
                         ->
                         match tryGetTerminalPromotionSetId links with
@@ -708,26 +1434,18 @@ module Notification =
                 match context with
                 | None -> ()
                 | Some (repositoryId, branchId, branchName, promotionSetId, stepsComputationAttempt) ->
-                    let! validationSets = getValidationSets repositoryId 500 false correlationId
+                    /// Select rules matching both the event and the Branch before retaining a set.
+                    let eligible (validationSet: ValidationSetDto) =
+                        validationSet.Rules
+                        |> List.exists (fun rule ->
+                            rule.EventTypes
+                            |> List.contains sourceEnvelope.EventType
+                            && matchesBranchGlob branchName rule.BranchNameGlob)
 
-                    let matchingValidationSets =
-                        validationSets
-                        |> List.filter (fun validationSet ->
-                            validationSet.Rules
-                            |> List.exists (fun rule ->
-                                rule.EventTypes
-                                |> List.contains sourceEnvelope.EventType
-                                && matchesBranchGlob branchName rule.BranchNameGlob))
+                    let! matchingValidationSets = getValidationSets repositoryId eligible correlationId
 
-                    let mutable index = 0
-
-                    while index < matchingValidationSets.Length do
-                        let validationSet = matchingValidationSets[index]
-                        let mutable validationIndex = 0
-
-                        while validationIndex < validationSet.Validations.Length do
-                            let validation = validationSet.Validations[validationIndex]
-
+                    for validationSet in matchingValidationSets do
+                        for validation in validationSet.Validations do
                             match validation.ExecutionMode with
                             | ValidationExecutionMode.AsyncCallback ->
                                 let payload =
@@ -794,10 +1512,169 @@ module Notification =
                                         graceError
                                     )
 
-                            validationIndex <- validationIndex + 1
-
-                        index <- index + 1
             }
+
+        /// Brings a Branch's References in line with the Branch's current delete-related history when Service Bus delivers
+        /// its LogicalDeleted or Undeleted event (#1405). Each Reference delete and undelete reuses the CorrelationId of
+        /// the Branch event it carries out, and the Reference refuses a CorrelationId it already stored, so a late or
+        /// duplicate delivery repeats nothing.
+        ///
+        /// - While the Branch is deleted, its current delete deletes every live Reference it hasn't already deleted, and
+        ///   deletes again every Reference an undone delete of this Branch deleted, first storing the undelete that undid
+        ///   it, so that Reference's retention starts with the current delete and a stale restore can't undo it.
+        /// - While the Branch is live, every Reference whose latest delete is an undone delete of this Branch is restored
+        ///   with the undelete that undid it. A Reference deleted on its own keeps its own delete.
+        /// - Once the Branch is erased, a LogicalDeleted event deletes the live References with what the event carries,
+        ///   and an Undeleted event restores nothing.
+        ///
+        /// A Reference left out of line, or a Branch deleted or undeleted during the delivery, fails it, so Service Bus
+        /// redelivers it and the redelivery reads the Branch again.
+        let internal reconcileReferencesOfBranch (branchEvent: Grace.Types.Branch.BranchEvent) =
+            task {
+                match branchEvent.Event with
+                | Grace.Types.Branch.BranchEventType.LogicalDeleted _
+                | Grace.Types.Branch.BranchEventType.Undeleted ->
+                    let correlationId = branchEvent.Metadata.CorrelationId
+
+                    /// Reads a property the Branch recorded on one of its events.
+                    let recorded (recordedEvent: Grace.Types.Branch.BranchEvent) name =
+                        match recordedEvent.Metadata.Properties.TryGetValue name with
+                        | true, value when not (String.IsNullOrWhiteSpace value) -> value
+                        | _ ->
+                            invalidOp
+                                $"The Branch {getDiscriminatedUnionCaseName recordedEvent.Event} event {recordedEvent.Metadata.CorrelationId} doesn't record {name}, so its References can't be brought in line."
+
+                    let repositoryId = Guid.Parse(recorded branchEvent (nameof RepositoryId))
+                    let branchId = Guid.Parse(recorded branchEvent (nameof BranchId))
+
+                    /// Reads whether the Branch is stored, and its LogicalDeleted and Undeleted events in order.
+                    let readBranchHistory () =
+                        task {
+                            let branchActorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
+                            let! events = branchActorProxy.GetEvents correlationId
+
+                            let deletionEvents =
+                                events
+                                |> Seq.filter (fun stored ->
+                                    match stored.Event with
+                                    | Grace.Types.Branch.BranchEventType.LogicalDeleted _
+                                    | Grace.Types.Branch.BranchEventType.Undeleted -> true
+                                    | _ -> false)
+                                |> Seq.toArray
+
+                            return events.Count > 0, deletionEvents
+                        }
+
+                    let! branchIsStored, deletionEvents = readBranchHistory ()
+                    let undoneBy, currentDeletes = Grace.Actors.Types.ReferenceCascade.deletionHistory deletionEvents
+
+                    // The delete the References follow: the Branch's current one, or, once the Branch is erased, the
+                    // delivered one.
+                    let deletion =
+                        if branchIsStored then
+                            List.tryLast currentDeletes
+                        else
+                            match branchEvent.Event with
+                            | Grace.Types.Branch.BranchEventType.LogicalDeleted _ -> Some branchEvent
+                            | _ -> None
+
+                    let! histories = getReferenceHistories repositoryId branchId correlationId
+                    let steps = Grace.Actors.Types.ReferenceCascade.plan deletion undoneBy histories
+
+                    let failedReferenceIds = System.Collections.Concurrent.ConcurrentBag<ReferenceId>()
+
+                    do!
+                        Parallel.ForEachAsync(
+                            steps,
+                            Constants.ParallelOptions,
+                            (fun (referenceId, step) _ ->
+                                ValueTask(
+                                    task {
+                                        let referenceActorProxy = Reference.CreateActorProxy referenceId repositoryId correlationId
+
+                                        /// Sends one command with the Branch event's CorrelationId and the given metadata
+                                        /// properties, and reports whether the Reference reads as `shouldBeDeleted`
+                                        /// afterward. A listing that hasn't caught up shows a step this cascade already
+                                        /// took, and the Reference refuses its CorrelationId again.
+                                        let send command (stepCorrelationId: CorrelationId) (properties: (string * string) list) shouldBeDeleted =
+                                            task {
+                                                let metadata = EventMetadata.New stepCorrelationId GraceSystemUser
+                                                metadata.Properties[ nameof RepositoryId ] <- $"{repositoryId}"
+
+                                                for name, value in properties do
+                                                    metadata.Properties[ name ] <- value
+
+                                                match! referenceActorProxy.Handle command metadata with
+                                                | Ok _ -> return true
+                                                | Error error ->
+                                                    let! deleted = referenceActorProxy.IsDeleted correlationId
+
+                                                    if deleted <> shouldBeDeleted then
+                                                        log.LogWarning(
+                                                            "{CurrentInstant}: CorrelationId: {CorrelationId}; Reference {ReferenceId} of branch {BranchId} wasn't brought in line with the branch: {Error}",
+                                                            getCurrentInstantExtended (),
+                                                            correlationId,
+                                                            referenceId,
+                                                            branchId,
+                                                            error
+                                                        )
+
+                                                    return deleted = shouldBeDeleted
+                                            }
+
+                                        /// Deletes the Reference with the given Branch LogicalDeleted event. A resend of that
+                                        /// same delete from the Branch's physical-deletion reminder carries the delete's own
+                                        /// time, and the Reference's retention counts from it (#1405, decision 13A).
+                                        let deleteWith (deletion: Grace.Types.Branch.BranchEvent) =
+                                            let retentionStart =
+                                                match branchEvent.Metadata.Properties.TryGetValue Grace.Actors.Types.ReferenceCascade.RetentionStartsAt with
+                                                | true, value when branchEvent.Metadata.CorrelationId = deletion.Metadata.CorrelationId ->
+                                                    [
+                                                        Grace.Actors.Types.ReferenceCascade.RetentionStartsAt, value
+                                                    ]
+                                                | _ -> []
+
+                                            send
+                                                (ReferenceCommand.DeleteLogical(true, $"Branch {recorded deletion (nameof BranchName)} is being deleted."))
+                                                deletion.Metadata.CorrelationId
+                                                ([
+                                                    "RepositoryLogicalDeleteDays", recorded deletion "RepositoryLogicalDeleteDays"
+                                                 ]
+                                                 @ retentionStart)
+                                                true
+
+                                        let! inLine =
+                                            match step with
+                                            | Grace.Actors.Types.ReferenceCascade.DeleteWith deletion -> deleteWith deletion
+                                            | Grace.Actors.Types.ReferenceCascade.RestoreWith undeleteCorrelationId ->
+                                                send ReferenceCommand.Undelete undeleteCorrelationId [] false
+                                            | Grace.Actors.Types.ReferenceCascade.RedeleteWith (undeleteCorrelationId, deletion) ->
+                                                task {
+                                                    match! send ReferenceCommand.Undelete undeleteCorrelationId [] false with
+                                                    | true -> return! deleteWith deletion
+                                                    | false -> return false
+                                                }
+
+                                        if not inLine then failedReferenceIds.Add referenceId
+                                    }
+                                    :> Task
+                                ))
+                        )
+
+                    if not failedReferenceIds.IsEmpty then
+                        invalidOp
+                            $"References {String.Join(',', failedReferenceIds)} of branch {branchId} weren't brought in line with it; the event is redelivered."
+
+                    // A delete or undelete stored during this delivery may have been carried out before this delivery's
+                    // own steps, so the References are read again on redelivery.
+                    let! _, deletionEventsAfter = readBranchHistory ()
+
+                    if deletionEventsAfter.Length
+                       <> deletionEvents.Length then
+                        invalidOp $"Branch {branchId} was deleted or undeleted while its References were brought in line; the event is redelivered."
+                | _ -> ()
+            }
+            :> Task
 
         let hubContext = lazy (serviceProvider.GetService<IHubContext<NotificationHub, IGraceClientConnection>>())
 
@@ -837,6 +1714,8 @@ module Notification =
                         getMachineName,
                         correlationId
                     )
+
+                    do! reconcileReferencesOfBranch branchEvent
                 | DirectoryVersionEvent directoryVersionEvent ->
                     let correlationId = directoryVersionEvent.Metadata.CorrelationId
 
@@ -866,7 +1745,6 @@ module Notification =
                     )
                 | ReferenceEvent referenceEvent ->
                     let correlationId = referenceEvent.Metadata.CorrelationId
-                    let repositoryId = Guid.Parse($"{referenceEvent.Metadata.Properties[nameof RepositoryId]}")
 
                     log.LogInformation(
                         "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; Received ReferenceEvent notification.",
@@ -874,6 +1752,8 @@ module Notification =
                         getMachineName,
                         correlationId
                     )
+
+                    do! ManifestContributionAccounting.handleReferenceEvent referenceEvent
 
                     match referenceEvent.Event with
                     | ReferenceEventType.Created (referenceId,
@@ -886,12 +1766,38 @@ module Notification =
                                                   blake3Hash,
                                                   referenceType,
                                                   referenceText,
-                                                  links) ->
+                                                  links,
+                                                  _) ->
                         let! currentReferenceProjection = currentReferenceAllowsPublicProjection repositoryId referenceId correlationId
                         let referenceAllowsPublicNotification = shouldNotifyReferenceCreatedProjection referenceEvent.Metadata currentReferenceProjection
 
                         if shouldRecordDerivedReferenceCreatedProjection referenceEvent.Metadata currentReferenceProjection then
                             do! DerivedComputation.handleReferenceEvent referenceEvent
+
+                        /// Emits the same-branch notification after Reference replay and branch recomputation complete.
+                        let emitCurrentBranchReference branchName =
+                            task {
+                                if shouldNotifyCurrentBranchReference referenceType then
+                                    let payload =
+                                        createCurrentBranchReferenceNotification
+                                            referenceId
+                                            ownerId
+                                            organizationId
+                                            repositoryId
+                                            branchId
+                                            branchName
+                                            directoryId
+                                            sha256Hash
+                                            blake3Hash
+                                            referenceType
+                                            referenceText
+                                            correlationId
+
+                                    if isNull hubContext then
+                                        log.LogWarning("No SignalR hub context available; cannot notify current branch clients of reference.")
+                                    else
+                                        do! notifyCurrentBranchReferenceClients hubContext payload
+                            }
 
                         match referenceType with
                         | ReferenceType.Promotion ->
@@ -920,24 +1826,11 @@ module Notification =
                                     diffTwoDirectoryVersions
                                         latestTwoPromotions[0].DirectoryId
                                         latestTwoPromotions[1].DirectoryId
-                                        branchDto.OwnerId
-                                        branchDto.OrganizationId
                                         branchDto.RepositoryId
                                         correlationId
 
                         | ReferenceType.Commit ->
                             let! branchDto = getBranchDto branchId repositoryId correlationId
-                            let! parentBranchDto = getBranchDto branchDto.ParentBranchId repositoryId correlationId
-
-                            if referenceAllowsPublicNotification
-                               && not <| isNull hubContext then
-                                do!
-                                    hubContext
-                                        .Clients
-                                        .Group($"{branchDto.ParentBranchId}")
-                                        .NotifyOnCommit(branchDto.BranchName, parentBranchDto.BranchName, parentBranchDto.ParentBranchId, referenceId)
-                            else
-                                log.LogWarning("No SignalR hub context available; cannot notify clients of commit.")
 
                             let directoryVersionActorProxy = DirectoryVersion.CreateActorProxy directoryId repositoryId correlationId
                             let! exists = directoryVersionActorProxy.Exists correlationId
@@ -954,87 +1847,67 @@ module Notification =
                                         diffTwoDirectoryVersions
                                             latestTwoCommits[0].DirectoryId
                                             latestTwoCommits[1].DirectoryId
-                                            branchDto.OwnerId
-                                            branchDto.OrganizationId
                                             branchDto.RepositoryId
                                             correlationId
 
+                            do! emitCurrentBranchReference branchDto.BranchName
+
+                            if branchDto.ParentBranchId
+                               <> Constants.DefaultParentBranchId then
                                 // Create the diff between the commit and the parent branch's most recent promotion.
-                                match! getLatestPromotion branchDto.RepositoryId branchDto.ParentBranchId with
-                                | Some latestPromotion ->
+                                if exists then
+                                    match! getLatestPromotion branchDto.RepositoryId branchDto.ParentBranchId with
+                                    | Some latestPromotion ->
+                                        do! diffTwoDirectoryVersions directoryId latestPromotion.DirectoryId branchDto.RepositoryId correlationId
+                                    | None -> ()
+
+                                let! parentBranchDto = getBranchDto branchDto.ParentBranchId repositoryId correlationId
+
+                                if referenceAllowsPublicNotification
+                                   && not <| isNull hubContext then
                                     do!
-                                        diffTwoDirectoryVersions
-                                            directoryId
-                                            latestPromotion.DirectoryId
-                                            branchDto.OwnerId
-                                            branchDto.OrganizationId
-                                            branchDto.RepositoryId
-                                            correlationId
-                                | None -> ()
+                                        hubContext
+                                            .Clients
+                                            .Group(parentBranchGroupKey branchDto.ParentBranchId)
+                                            .NotifyOnCommit(branchDto.BranchName, parentBranchDto.BranchName, parentBranchDto.ParentBranchId, referenceId)
+                                elif isNull hubContext then
+                                    log.LogWarning("No SignalR hub context available; cannot notify clients of commit.")
                         | ReferenceType.Checkpoint ->
                             let! branchDto = getBranchDto branchId repositoryId correlationId
-                            let! parentBranchDto = getBranchDto branchDto.ParentBranchId repositoryId correlationId
-
-                            if referenceAllowsPublicNotification
-                               && not <| isNull hubContext then
-                                do!
-                                    hubContext
-                                        .Clients
-                                        .Group($"{branchDto.ParentBranchId}")
-                                        .NotifyOnCheckpoint(branchDto.BranchName, parentBranchDto.BranchName, parentBranchDto.ParentBranchId, referenceId)
 
                             // Create the diff between the two most recent checkpoints.
                             let! checkpoints = getCheckpoints repositoryId branchId 2 correlationId
 
                             if checkpoints.Length = 2 then
-                                do!
-                                    diffTwoDirectoryVersions
-                                        checkpoints[0].DirectoryId
-                                        checkpoints[1].DirectoryId
-                                        branchDto.OwnerId
-                                        branchDto.OrganizationId
-                                        branchDto.RepositoryId
-                                        correlationId
+                                do! diffTwoDirectoryVersions checkpoints[0].DirectoryId checkpoints[1].DirectoryId branchDto.RepositoryId correlationId
 
                             // Create a diff between the checkpoint and the most recent commit.
                             match! getLatestCommit repositoryId branchId with
-                            | Some latestCommit ->
-                                do!
-                                    diffTwoDirectoryVersions
-                                        directoryId
-                                        latestCommit.DirectoryId
-                                        branchDto.OwnerId
-                                        branchDto.OrganizationId
-                                        branchDto.RepositoryId
-                                        correlationId
+                            | Some latestCommit -> do! diffTwoDirectoryVersions directoryId latestCommit.DirectoryId branchDto.RepositoryId correlationId
                             | None -> ()
+
+                            do! emitCurrentBranchReference branchDto.BranchName
+
+                            if branchDto.ParentBranchId
+                               <> Constants.DefaultParentBranchId then
+                                let! parentBranchDto = getBranchDto branchDto.ParentBranchId repositoryId correlationId
+
+                                if referenceAllowsPublicNotification
+                                   && not <| isNull hubContext then
+                                    do!
+                                        hubContext
+                                            .Clients
+                                            .Group(parentBranchGroupKey branchDto.ParentBranchId)
+                                            .NotifyOnCheckpoint(branchDto.BranchName, parentBranchDto.BranchName, parentBranchDto.ParentBranchId, referenceId)
 
                         | ReferenceType.Save ->
                             let! branchDto = getBranchDto branchId repositoryId correlationId
-                            let! parentBranchDto = getBranchDto branchDto.ParentBranchId repositoryId correlationId
-
-                            if referenceAllowsPublicNotification
-                               && not <| isNull hubContext then
-                                do!
-                                    hubContext
-                                        .Clients
-                                        .Group($"{branchDto.ParentBranchId}")
-                                        .NotifyOnSave(branchDto.BranchName, parentBranchDto.BranchName, parentBranchDto.ParentBranchId, referenceId)
-                            else
-                                log.LogWarning("No SignalR hub context available; cannot notify clients of save.")
 
                             // Create the diff between the new save and the previous save.
                             let! latestTwoSaves = getSaves branchDto.RepositoryId branchId 2 correlationId
 
                             if latestTwoSaves.Length = 2 then
-                                do!
-                                    diffTwoDirectoryVersions
-                                        latestTwoSaves[0].DirectoryId
-                                        latestTwoSaves[1].DirectoryId
-                                        branchDto.OwnerId
-                                        branchDto.OrganizationId
-                                        branchDto.RepositoryId
-                                        correlationId
+                                do! diffTwoDirectoryVersions latestTwoSaves[0].DirectoryId latestTwoSaves[1].DirectoryId branchDto.RepositoryId correlationId
 
                             // Create the diff between the new save and the most recent commit.
                             let mutable latestCommit = Reference.ReferenceDto.Default
@@ -1043,14 +1916,7 @@ module Notification =
                             | Some latest ->
                                 latestCommit <- latest
 
-                                do!
-                                    diffTwoDirectoryVersions
-                                        latestCommit.DirectoryId
-                                        directoryId
-                                        branchDto.OwnerId
-                                        branchDto.OrganizationId
-                                        branchDto.RepositoryId
-                                        correlationId
+                                do! diffTwoDirectoryVersions latestCommit.DirectoryId directoryId branchDto.RepositoryId correlationId
                             | None -> ()
 
                             // Create the diff between the new save and the most recent checkpoint,
@@ -1058,15 +1924,24 @@ module Notification =
                             match! getLatestCheckpoint branchDto.RepositoryId branchDto.BranchId with
                             | Some latestCheckpoint ->
                                 if latestCheckpoint.CreatedAt > latestCommit.CreatedAt then
-                                    do!
-                                        diffTwoDirectoryVersions
-                                            latestCheckpoint.DirectoryId
-                                            directoryId
-                                            branchDto.OwnerId
-                                            branchDto.OrganizationId
-                                            branchDto.RepositoryId
-                                            correlationId
+                                    do! diffTwoDirectoryVersions latestCheckpoint.DirectoryId directoryId branchDto.RepositoryId correlationId
                             | None -> ()
+
+                            do! emitCurrentBranchReference branchDto.BranchName
+
+                            if branchDto.ParentBranchId
+                               <> Constants.DefaultParentBranchId then
+                                let! parentBranchDto = getBranchDto branchDto.ParentBranchId repositoryId correlationId
+
+                                if referenceAllowsPublicNotification
+                                   && not <| isNull hubContext then
+                                    do!
+                                        hubContext
+                                            .Clients
+                                            .Group(parentBranchGroupKey branchDto.ParentBranchId)
+                                            .NotifyOnSave(branchDto.BranchName, parentBranchDto.BranchName, parentBranchDto.ParentBranchId, referenceId)
+                                elif isNull hubContext then
+                                    log.LogWarning("No SignalR hub context available; cannot notify clients of save.")
 
                         | ReferenceType.Tag
                         | ReferenceType.Rebase
@@ -1076,7 +1951,7 @@ module Notification =
                             do!
                                 hubContext
                                     .Clients
-                                    .Group($"{repositoryId}")
+                                    .Group(repositoryGroupKey repositoryId)
                                     .NotifyRepository(repositoryId, referenceId)
                     | _ -> ()
                 | RepositoryEvent repositoryEvent ->
@@ -1174,12 +2049,19 @@ module Notification =
                         getMachineName,
                         correlationId
                     )
+                | LibraryContentAvailableEvent payload ->
+                    if not (isNull hubContext) then
+                        let! _ = notifyLibraryContentAvailableClients hubContext payload
+                        ()
 
                 let! currentProjectionAllows = currentSourceAllowsPublicProjection graceEvent (getProjectionCorrelationId graceEvent)
 
                 match EventingPublisher.tryCreateEnvelopeWithCurrentVisibility currentProjectionAllows graceEvent with
                 | Some envelope ->
-                    do! emitAutomationEvent hubContext envelope
+                    // The terminal Reference supplies Watch's PromotionSetApplied payload. Keep Applied for webhook dispatch and validation.
+                    match graceEvent with
+                    | PromotionSetEvent { Event = PromotionSet.PromotionSetEventType.Applied _ } -> ()
+                    | _ -> do! emitAutomationEvent hubContext envelope
 
                     let configuration = serviceProvider.GetRequiredService<IConfiguration>()
                     let hostEnvironment = serviceProvider.GetService<IHostEnvironment>()
@@ -1220,38 +2102,59 @@ module Notification =
 
             /// Coordinates handle processor error processing for Grace Server.
             let handleProcessorError (args: ProcessErrorEventArgs) =
-                task {
-                    //subscriptionLog.LogError(
-                    //    args.Exception,
-                    //    "Grace pub-sub processor fault. ErrorSource: {ErrorSource}; EntityPath: {EntityPath}.",
-                    //    args.ErrorSource,
-                    //    args.EntityPath
-                    //)
-
-                    subscriptionLog.LogWarning("Azure Service Bus not ready; pausing for five seconds to retry.")
-                    do! Task.Delay(TimeSpan.FromSeconds(5.0))
-                }
-                :> Task
+                handleProcessorErrorWith subscriptionLog args.Exception args.ErrorSource args.EntityPath args.FullyQualifiedNamespace args.Identifier
 
             /// Coordinates process grace event processing for Grace Server.
             let processGraceEvent (args: ProcessMessageEventArgs) =
                 task {
-                    try
-                        use bodyStream = args.Message.Body.ToStream()
-                        let graceEvent = JsonSerializer.Deserialize<GraceEvent>(bodyStream, options = Constants.JsonSerializerOptions)
+                    /// Parses one body without exposing payload or serializer diagnostics to settlement evidence.
+                    let parse (body: BinaryData) =
+                        try
+                            use bodyStream = body.ToStream()
+                            let graceEvent = JsonSerializer.Deserialize<GraceEvent>(bodyStream, options = Constants.JsonSerializerOptions)
 
-                        do! handleEvent graceEvent
-                        do! args.CompleteMessageAsync(args.Message, args.CancellationToken)
-                    with
-                    | ex ->
-                        subscriptionLog.LogError(
-                            ex,
-                            "Failed to process GraceEvent message {MessageId} (CorrelationId: {CorrelationId}).",
-                            args.Message.MessageId,
-                            args.Message.CorrelationId
-                        )
+                            if isNull (box graceEvent) then
+                                Error "GraceEvent JSON must not be null."
+                            else
+                                Ok graceEvent
+                        with
+                        | :? JsonException -> Error "The message body is not valid GraceEvent JSON."
+                        | :? NotSupportedException -> Error "The message body is not a supported GraceEvent."
 
-                        do! args.AbandonMessageAsync(args.Message, cancellationToken = args.CancellationToken)
+                    let dependencies =
+                        {
+                            Parse = parse
+                            Handle =
+                                fun graceEvent cancellationToken ->
+                                    task {
+                                        try
+                                            cancellationToken.ThrowIfCancellationRequested()
+                                            do! handleEvent graceEvent
+                                        with
+                                        | :? OperationCanceledException as ex -> return raise ex
+                                        | ex ->
+                                            subscriptionLog.LogError(
+                                                ex,
+                                                "GraceEvent handler failed for message {MessageId} (CorrelationId: {CorrelationId}); abandoning for broker retry.",
+                                                args.Message.MessageId,
+                                                args.Message.CorrelationId
+                                            )
+
+                                            return raise ex
+                                    }
+                                    :> Task
+                            Complete = fun cancellationToken -> args.CompleteMessageAsync(args.Message, cancellationToken)
+                            Abandon = fun cancellationToken -> args.AbandonMessageAsync(args.Message, cancellationToken = cancellationToken)
+                            DeadLetter =
+                                fun reason description cancellationToken -> args.DeadLetterMessageAsync(args.Message, reason, description, cancellationToken)
+                        }
+
+                    let metadata =
+                        { MessageId = args.Message.MessageId; CorrelationId = args.Message.CorrelationId; DeliveryCount = args.Message.DeliveryCount }
+
+                    do!
+                        runProcessorMessageCallbackWith subscriptionLog metadata (fun () ->
+                            processGraceEventWith dependencies metadata args.Message.Body args.CancellationToken)
                 }
 
             /// Implements start azure service bus processor for the server request pipeline.

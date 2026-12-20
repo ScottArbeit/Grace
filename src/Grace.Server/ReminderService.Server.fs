@@ -38,13 +38,70 @@ module ReminderService =
         /// Serializes the reminder value for diagnostic logging.
         override this.ToString() = serialize this
 
+    /// Delivers one due reminder, then deletes it only when its handler answers Ok; an Error leaves it stored for the
+    /// next pass. An UploadSession reminder is read from its Reminder grain and handed straight to its UploadSession
+    /// grain, so no Reminder grain call is outstanding while the session handles it and the session may write that
+    /// Reminder without waiting on itself (#1276). It is then deleted only if it is still the one delivered; a delete
+    /// that storage does not confirm propagates to the caller, which logs it, and the reminder may still be stored or
+    /// may already be cleared. Every other reminder goes through the Reminder grain's Remind. A DirectoryVersion
+    /// reminder is then deleted only if it is still the one delivered, so a reclaim requested again after Remind
+    /// answered stays stored; any other is deleted.
+    let internal deliverDueReminder (reminderId: ReminderId) (correlationId: CorrelationId) =
+        task {
+            let reminderActorProxy = Reminder.CreateActorProxy reminderId correlationId
+            let! reminderDto = reminderActorProxy.Get correlationId
+
+            let! result =
+                if reminderDto.ActorName = ActorName.UploadSession then
+                    // Example ActorId: "uploadsessionactor/da3926330c394275813d95e390a5c374", the scoped primary key.
+                    let primaryKey = Guid.ParseExact(reminderDto.ActorId.Split("/")[1], "N")
+
+                    let uploadSessionActorProxy = UploadSession.CreateActorProxyForPrimaryKey primaryKey reminderDto.RepositoryId correlationId
+
+                    uploadSessionActorProxy.ReceiveReminderAsync reminderDto
+                else
+                    reminderActorProxy.Remind correlationId
+
+            match result with
+            | Ok () when
+                reminderDto.ActorName = ActorName.UploadSession
+                || reminderDto.ActorName = ActorName.DirectoryVersion
+                ->
+                // The Reminder grain was free while the session ran, so it may have been replaced under the same id. A
+                // DirectoryVersion reclaim may be requested again between Remind and this delete, after an edge its
+                // delivery saw is gone (#1401). Delete only what was delivered.
+                let! _ = reminderActorProxy.DeleteIfUnchanged reminderDto correlationId
+                ()
+            | Ok () -> do! reminderActorProxy.Delete correlationId
+            | Error _ -> ()
+
+            return result
+        }
+
     /// Represents reminder service used by Grace Server APIs and background services.
     type ReminderService() =
         inherit BackgroundService()
 
         let defaultReminderBatchSize = 1000
-        let timer = TimeSpan.FromSeconds(60.0)
+        let defaultReminderIntervalSeconds = 60
         let log = loggerFactory.CreateLogger("ReminderService.Server")
+
+        /// The longest interval PeriodicTimer accepts, in whole seconds (its limit is 4,294,967,294 milliseconds).
+        let maximumReminderIntervalSeconds = 4294967
+
+        /// How often the service looks for due reminders: `grace__reminder__interval__seconds` when it holds a whole
+        /// number of seconds from 1 to 4,294,967, otherwise 60 seconds.
+        let timer =
+            let mutable seconds = 0
+
+            let environmentValue = Configuration()[getConfigKey EnvironmentVariables.GraceReminderIntervalSeconds]
+
+            if Int32.TryParse(environmentValue, &seconds)
+               && seconds >= 1
+               && seconds <= maximumReminderIntervalSeconds then
+                TimeSpan.FromSeconds(float seconds)
+            else
+                TimeSpan.FromSeconds(float defaultReminderIntervalSeconds)
 
         let reminderBatchSize =
             let mutable reminderBatchSize = 0
@@ -71,7 +128,7 @@ module ReminderService =
                             """
                             SELECT TOP @maxCount c.id as Id, c.State.Reminder.ReminderId AS ReminderId, c.State.Reminder.CorrelationId AS CorrelationId
                             FROM c
-                            WHERE c.GrainType = @grainType
+                            WHERE c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                                 AND c.State.Reminder.ReminderTime < GetCurrentDateTime()
                                 ORDER BY c._ts ASC
@@ -97,8 +154,8 @@ module ReminderService =
 
         /// Processes reminders by:
         ///   1. retrieving them,
-        ///   2. calling .Remind() on each one to send the reminder to the source actor, and
-        ///   3. deleting the reminder from storage.
+        ///   2. delivering each one to its source actor (see deliverDueReminder), and
+        ///   3. deleting the reminder from storage when its handler answers Ok.
         let processReminders (cancellationToken: CancellationToken) =
             task {
                 let start = getCurrentInstant ()
@@ -131,19 +188,8 @@ module ReminderService =
                                                 // Insert random delay to smooth out the processing load.
                                                 do! Task.Delay(Random.Shared.Next(0, timer.Milliseconds))
 
-                                                let reminderActorProxy = Reminder.CreateActorProxy reminder.ReminderId reminder.CorrelationId
-
-                                                match! reminderActorProxy.Remind reminder.CorrelationId with
-                                                | Ok () ->
-                                                    let itemRequestOptions =
-                                                        ItemRequestOptions(
-                                                            PriorityLevel = PriorityLevel.Low,
-                                                            AddRequestHeaders =
-                                                                fun headers -> headers.Add(Constants.CorrelationIdHeaderKey, reminder.CorrelationId)
-                                                        )
-
-                                                    // Delete the reminder from storage to avoid reprocessing.
-                                                    do! reminderActorProxy.Delete reminder.CorrelationId
+                                                match! deliverDueReminder reminder.ReminderId reminder.CorrelationId with
+                                                | Ok () -> ()
                                                 | Error error ->
                                                     log.LogError(
                                                         "{CurrentInstant}: Node: {HostName}; Error processing reminder: {reminder.id}. {error}.",

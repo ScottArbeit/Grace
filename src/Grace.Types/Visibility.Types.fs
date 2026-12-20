@@ -1,15 +1,16 @@
 namespace Grace.Types
 
 open Grace.Shared.Utilities
-open Orleans
 open System
 open System.Runtime.Serialization
 
 /// Contains shared visibility and ownership contracts.
 module Visibility =
 
+    // Use Grace's Orleans JSON fallback for both unions. Generated codecs and copiers lose the case tag.
+
     /// Defines the repository, branch, reference, and promotion-set audience values that Grace implements today.
-    [<KnownType("GetKnownTypes"); GenerateSerializer>]
+    [<KnownType("GetKnownTypes")>]
     type ResourceVisibility =
         | Private
         | Public
@@ -37,7 +38,7 @@ module Visibility =
         override this.ToString() = getDiscriminatedUnionCaseName this
 
     /// Defines which principal family owns a branch, reference, or promotion-set workflow.
-    [<KnownType("GetKnownTypes"); GenerateSerializer>]
+    [<KnownType("GetKnownTypes")>]
     type ResourceOwnership =
         | RepositoryOwned
         | ContributorOwned

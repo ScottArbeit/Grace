@@ -3,6 +3,7 @@ namespace Grace.Server
 open Giraffe
 open Grace.Actors
 open Grace.Actors.Constants
+open Grace.Actors.Extensions
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Server.ApplicationContext
@@ -156,3 +157,57 @@ module Services =
 
     /// Adds common attributes to the current OpenTelemetry activity, and returns the result with a 500 Internal server error status.
     let result500ServerError<'T> = returnResult<'T> StatusCodes.Status500InternalServerError
+
+    /// Returns the first of the paths that the repository's current Library catalog owns. A save or reference checks
+    /// every path it holds, so this reads the catalog once and judges the paths in memory. A request with no paths
+    /// can't hold a Library path, so it doesn't read the catalog at all.
+    let tryFindLibraryPath (repositoryId: RepositoryId) correlationId (relativePaths: string seq) =
+        task {
+            if Seq.isEmpty relativePaths then
+                return None
+            else
+                let actor = ActorProxy.RepositoryLibrary.CreateActorProxy repositoryId correlationId
+                let! catalog = actor.GetCatalog correlationId
+                return Grace.Shared.Validation.Library.tryFindOwnedPath catalog relativePaths
+        }
+
+    /// Reads the repository's current Library catalog once for a new Reference. Returns the first of the paths the
+    /// catalog owns, and the Library anchor (committed cursor and catalog version) from that same read, so the
+    /// Reference records the Library state it was created against at no extra read.
+    let tryFindLibraryPathAndAnchor (repositoryId: RepositoryId) correlationId (relativePaths: string seq) =
+        task {
+            let actor = ActorProxy.RepositoryLibrary.CreateActorProxy repositoryId correlationId
+            let! anchoredCatalog = actor.GetAnchoredCatalog correlationId
+            return Grace.Shared.Validation.Library.tryFindOwnedPath anchoredCatalog.Catalog relativePaths, anchoredCatalog.Anchor
+        }
+
+    /// Pauses one GRACE_TESTING request at a named point until a hosted test releases it, so the test can change state
+    /// mid-request. Only a request carrying `headerName` with the port the test host injected is paused; every other
+    /// request, and every request outside GRACE_TESTING, passes through at no cost beyond reading two values.
+    let enterRequestTestGate (context: HttpContext) (headerName: string) (readyMessage: string) =
+        task {
+            match Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTestDescriptionClearPreAppendPort),
+                  context.Request.Headers.TryGetValue(headerName)
+                with
+            | configuredPort, (true, requestedPort) when
+                String.Equals(Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting), "1", StringComparison.Ordinal)
+                && not (String.IsNullOrWhiteSpace configuredPort)
+                && String.Equals(configuredPort, string requestedPort, StringComparison.Ordinal)
+                ->
+                match Int32.TryParse configuredPort with
+                | true, port when port > 0 && port <= 65535 ->
+                    use client = new Sockets.TcpClient(Sockets.AddressFamily.InterNetwork)
+                    use timeout = new Threading.CancellationTokenSource(TimeSpan.FromSeconds(20.0))
+                    do! client.ConnectAsync("127.0.0.1", port, timeout.Token)
+                    use stream = client.GetStream()
+                    use reader = new IO.StreamReader(stream, Encoding.UTF8, false, 1024, true)
+                    use writer = new IO.StreamWriter(stream, Encoding.UTF8, 1024, true)
+                    do! writer.WriteLineAsync(readyMessage.AsMemory(), timeout.Token)
+                    do! writer.FlushAsync(timeout.Token)
+                    let! release = reader.ReadLineAsync(timeout.Token)
+
+                    if release <> "release" then
+                        invalidOp "The request test gate received an invalid release."
+                | _ -> ()
+            | _ -> ()
+        }

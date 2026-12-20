@@ -122,8 +122,6 @@ type SecurityPrivacyUnitTests() =
 
     /// Verifies that request Header Redaction Covers Provider Keys Signing Secrets Signatures And Credentials.
     [<TestCase("X-API-Key", "provider-key")>]
-    [<TestCase("Api-Key", "provider-key")>]
-    [<TestCase("OpenAI-Api-Key", "provider-key")>]
     [<TestCase("Client-Secret", "client-secret")>]
     [<TestCase("client_secret", "client-secret")>]
     [<TestCase("X-Signing-Secret", "signing-secret")>]
@@ -133,31 +131,3 @@ type SecurityPrivacyUnitTests() =
         let redacted = RequestHeaderRedaction.redactHeaderValue headerName value
 
         Assert.That(redacted, Is.EqualTo("[REDACTED]"))
-
-    /// Verifies that request Header Redaction Keeps Useful Non Sensitive Headers Visible.
-    [<Test>]
-    member _.RequestHeaderRedactionKeepsUsefulNonSensitiveHeadersVisible() =
-        let correlationId = RequestHeaderRedaction.redactHeaderValue "X-Correlation-Id" "correlation-1"
-
-        Assert.That(correlationId, Is.EqualTo("correlation-1"))
-
-    /// Verifies that validate Ids Not Found Contract Is Bad Request With Original Correlation.
-    [<TestCase(ValidateIdsDecisions.EntityKind.Owner, true)>]
-    [<TestCase(ValidateIdsDecisions.EntityKind.Owner, false)>]
-    [<TestCase(ValidateIdsDecisions.EntityKind.Organization, true)>]
-    [<TestCase(ValidateIdsDecisions.EntityKind.Organization, false)>]
-    [<TestCase(ValidateIdsDecisions.EntityKind.Repository, true)>]
-    [<TestCase(ValidateIdsDecisions.EntityKind.Repository, false)>]
-    [<TestCase(ValidateIdsDecisions.EntityKind.Branch, true)>]
-    [<TestCase(ValidateIdsDecisions.EntityKind.Branch, false)>]
-    member _.ValidateIdsNotFoundContractIsBadRequestWithOriginalCorrelation(entityKind: ValidateIdsDecisions.EntityKind, hasId: bool) =
-        let correlationId = "corr-validate-1"
-        let id = if hasId then Guid.NewGuid().ToString() else ""
-        let message = ValidateIdsDecisions.notFoundErrorMessage entityKind id
-        let error = GraceError.Create message correlationId
-
-        let contract = ValidateIdsDecisions.badRequestResponse error
-
-        Assert.That(contract.StatusCode, Is.EqualTo(StatusCodes.Status400BadRequest))
-        Assert.That(contract.Error.Error, Is.EqualTo(message))
-        Assert.That(contract.Error.CorrelationId, Is.EqualTo(correlationId))

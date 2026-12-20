@@ -3,6 +3,8 @@ import { GraceRawClient } from "../internal/generated/grace-raw-client.js";
 import { createHash } from "node:crypto";
 import { stat, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import { promisify } from "node:util";
+import { gunzip } from "node:zlib";
 import { GraceError } from "./grace-error.js";
 import {
   DEFAULT_GRACE_BASE_URL,
@@ -132,6 +134,8 @@ export interface GraceDownloadFileResult {
   readonly transfer: GraceTransferStep;
 }
 
+const gunzipAsync = promisify(gunzip);
+
 export class GraceClient {
   public readonly contract: GraceClientContractMetadata;
   public readonly baseUrl: string;
@@ -252,7 +256,7 @@ export class GraceClient {
   public async downloadFile(request: GraceDownloadFileRequest): Promise<GraceDownloadFileResult> {
     await assertOutputPathIsWritable(request.outputPath, request.allowOverwrite ?? false);
     const correlationId = request.correlationId ?? (await resolveValue(this.correlationId));
-    const normalizedFileVersion = normalizeDownloadFileVersion(request.fileVersion);
+    const normalizedFileVersion = normalizeFileVersion(request.fileVersion);
 
     const uriRequest = await this.request<string>({
       body: createStorageParameters({ ...request, correlationId }, {
@@ -300,7 +304,10 @@ export class GraceClient {
       throw GraceError.fromResponse(response, transfer.body, transfer.lifecycle);
     }
 
-    const bytes = transfer.bytes ?? new Uint8Array();
+    const transferredBytes = transfer.bytes ?? new Uint8Array();
+    const bytes = isFileManifestReference(normalizedFileVersion.ContentReference)
+      ? await decodeAssembledFile(request.fileVersion.IsBinary === true, normalizedFileVersion.Sha256Hash, transferredBytes, response.headers)
+      : transferredBytes;
     await writeFile(request.outputPath, bytes);
     await emitProgress(request.onProgress, {
       bytesTransferred: bytes.byteLength,
@@ -457,14 +464,37 @@ function normalizeFileVersion(fileVersion: GraceFileVersion): GraceFileVersion {
   };
 }
 
-function normalizeDownloadFileVersion(fileVersion: GraceFileVersion): GraceFileVersion {
-  const normalizedFileVersion = normalizeFileVersion(fileVersion);
+/**
+ * Reports whether a FileVersion's bytes come from a FileManifest. Grace serializes ReferenceType in camelCase
+ * ("fileManifest"), so the comparison ignores case.
+ */
+function isFileManifestReference(reference: GraceFileContentReference | undefined): boolean {
+  return (reference?.ReferenceType ?? "").toLowerCase() === "filemanifest";
+}
 
-  if (normalizedFileVersion.ContentReference?.ReferenceType === "FileManifest") {
-    throw new Error("Manifest-backed downloads require ContentBlock request fields and are not supported by this facade yet.");
+/**
+ * Turns the file Grace assembled from a manifest-backed FileVersion into the file's own bytes. Grace stores a text
+ * file's assembled object gzip-compressed without a Content-Encoding header, so it is decompressed here unless the
+ * HTTP stack already decoded it. Grace omits IsBinary when it is false, so only an explicit true marks a binary file.
+ * The result must match the FileVersion's SHA-256 hash before anything is written.
+ */
+async function decodeAssembledFile(isBinary: boolean, sha256Hash: string, transferred: Uint8Array, headers: Headers): Promise<Uint8Array> {
+  const alreadyDecoded = (headers.get("Content-Encoding") ?? "").toLowerCase().includes("gzip");
+  let bytes = transferred;
+
+  if (!isBinary && !alreadyDecoded) {
+    try {
+      bytes = new Uint8Array(await gunzipAsync(transferred));
+    } catch {
+      throw new Error("Grace's assembled text file could not be decompressed.");
+    }
   }
 
-  return normalizedFileVersion;
+  if (createHash("sha256").update(bytes).digest("hex") !== sha256Hash.toLowerCase()) {
+    throw new Error("The downloaded file does not match its SHA-256 hash.");
+  }
+
+  return bytes;
 }
 
 function createStorageParameters(scope: GraceStorageScope & { readonly correlationId?: string }, body: Record<string, unknown>): Record<string, unknown> {

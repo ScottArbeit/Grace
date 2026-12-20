@@ -1,5 +1,7 @@
 namespace Grace.Server
 
+#nowarn "44"
+
 open Grace.Actors.Constants
 open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Interfaces
@@ -44,8 +46,6 @@ module Orleans =
                         //orleansContext
                         //|> Seq.iter (fun kvp -> logToConsole $"**** - {kvp.Key}: {kvp.Value}")
 
-                        /// Implements organization id for the server request pipeline.
-                        let organizationId () = $"{orleansContext[nameof OrganizationId]}"
                         /// Implements repository id for the server request pipeline.
                         let repositoryId () = $"{orleansContext[nameof RepositoryId]}"
                         /// Implements first grain key segment for the server request pipeline.
@@ -53,21 +53,25 @@ module Orleans =
 
                         let partitionKey =
                             match grainType with
-                            | StateName.AccessControl -> grainId.Key.ToString()
+                            | StateName.AccessControl -> Grace.Actors.AccessControl.getPartitionScope (grainId.Key.ToString())
                             | StateName.Branch -> repositoryId ()
                             | StateName.Diff -> repositoryId ()
                             | StateName.DirectoryAppearance -> repositoryId ()
                             | StateName.DirectoryVersion -> repositoryId ()
-                            | StateName.DedupeIndex -> StateName.DedupeIndex
+                            // Each dedupe index record is its own partition, so every read and write is a point operation.
+                            | StateName.DedupeManifest -> grainId.Key.ToString()
+                            | StateName.DedupeBlockWindows -> grainId.Key.ToString()
+                            | StateName.DedupeTokenPosting -> grainId.Key.ToString()
                             | StateName.FileAppearance -> repositoryId ()
                             | StateName.NamedSection -> repositoryId ()
                             | StateName.Organization -> StateName.Organization
                             | StateName.Owner -> StateName.Owner
                             | StateName.PersonalAccessToken -> grainId.Key.ToString()
                             | StateName.Policy -> repositoryId ()
-                            | StateName.PromotionSet -> grainId.Key.ToString()
+                            | StateName.PromotionSet -> repositoryId ()
                             | StateName.PromotionQueue -> repositoryId ()
                             | StateName.RepositoryContentCounter -> firstGrainKeySegment ()
+                            | StateName.RepositoryStorageMeter -> firstGrainKeySegment ()
                             | StateName.ValidationSet -> repositoryId ()
                             | StateName.ValidationResult -> repositoryId ()
                             | StateName.Artifact -> repositoryId ()
@@ -77,7 +81,8 @@ module Orleans =
                             | StateName.ManifestContributionWorkflow -> firstGrainKeySegment ()
                             | StateName.Reference -> repositoryId ()
                             | StateName.Reminder -> StateName.Reminder
-                            | StateName.Repository -> organizationId ()
+                            // Keyed by the grain's own ID, so no request can choose where a repository's record is read or written.
+                            | StateName.Repository -> $"{grainId.GetGuidKey()}"
                             | StateName.RepositoryPermission -> repositoryId ()
                             | StateName.Review -> repositoryId ()
                             | StateName.User -> StateName.User
@@ -99,6 +104,35 @@ module Orleans =
                         //    $"****GracePartitionKeyProvider: correlationId: {correlationid}; grainType: {grainType}; grainId: {grainId}; partitionKey: {partitionKey}."
 
                         return partitionKey
+                    }
+                )
+
+    /// Keeps the Orleans document id independent of the scope, persisted type and complete grain key.
+    type GraceDocumentIdProvider(options: Microsoft.Extensions.Options.IOptions<Orleans.Configuration.ClusterOptions>, scopes: Cosmos.IPartitionKeyProvider) =
+        let ids = Cosmos.DefaultDocumentIdProvider(options)
+
+        interface Cosmos.IDocumentIdProvider with
+            member _.GetDocumentIdentifiers(grainType, grainId) =
+                ValueTask<struct (string * string)>(
+                    task {
+                        let! scope = scopes.GetPartitionKey(grainType, grainId)
+                        return struct (ids.GetId(grainType, grainId), scope)
+                    }
+                )
+
+            member _.GetDocumentKey(grainType, grainId) =
+                ValueTask<Cosmos.CosmosDocumentKey>(
+                    task {
+                        let! scope = scopes.GetPartitionKey(grainType, grainId)
+
+                        let values =
+                            [|
+                                scope
+                                grainType
+                                grainId.Key.ToString()
+                            |]
+
+                        return Cosmos.CosmosDocumentKey(ids.GetId(grainType, grainId), values)
                     }
                 )
 

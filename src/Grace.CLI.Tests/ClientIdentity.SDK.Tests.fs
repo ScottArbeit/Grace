@@ -3,6 +3,7 @@ namespace Grace.CLI.Tests
 open Grace.CLI
 open Grace.SDK
 open Grace.Shared
+open Grace.Shared.Utilities
 open Grace.Types.Common
 open NUnit.Framework
 open Spectre.Console
@@ -73,7 +74,7 @@ type ClientIdentitySdkTests() =
             setAnsiConsoleOutput originalOut
 
     /// Parses output for test assertions.
-    let parseOutput outputFormat = GraceCommand.rootCommand.Parse([| "--output"; outputFormat |])
+    let parseOutput outputFormat = GraceCommand.fullRootCommand.Value.Parse([| "--output"; outputFormat |])
 
     /// Parses normal output for test assertions.
     let parseNormalOutput () = parseOutput "Normal"
@@ -181,6 +182,23 @@ type ClientIdentitySdkTests() =
 
         Assert.That(httpClient.DefaultRequestHeaders.GetValues(Constants.ClientTypeHeaderKey), Is.EquivalentTo([ "CLI" ]))
         Assert.That(httpClient.DefaultRequestHeaders.GetValues(Constants.ClientVersionHeaderKey), Is.Not.Empty)
+
+    /// Verifies that Watch delivery identity is emitted only while the current process explicitly configures it.
+    [<Test>]
+    member _.WatchProcessIdentityHeaderIsOptionalAndClearable() =
+        let processId = Guid.NewGuid()
+
+        use clientWithoutWatchIdentity = ClientIdentity.getHttpClient "corr-sdk-no-watch"
+        Assert.That(clientWithoutWatchIdentity.DefaultRequestHeaders.Contains(Constants.WatchProcessIdHeaderKey), Is.False)
+
+        ClientIdentity.configureWatchProcessId processId
+        use clientWithWatchIdentity = ClientIdentity.getHttpClient "corr-sdk-watch"
+
+        Assert.That(clientWithWatchIdentity.DefaultRequestHeaders.GetValues(Constants.WatchProcessIdHeaderKey), Is.EquivalentTo([ processId.ToString("N") ]))
+
+        ClientIdentity.clearWatchProcessId ()
+        use clientAfterClear = ClientIdentity.getHttpClient "corr-sdk-watch-cleared"
+        Assert.That(clientAfterClear.DefaultRequestHeaders.Contains(Constants.WatchProcessIdHeaderKey), Is.False)
 
     /// Verifies that lifecycle diagnostics are added to success and error results.
     [<Test>]
@@ -329,3 +347,28 @@ type ClientIdentitySdkTests() =
         Assert.That(output, Does.Contain("UnsupportedClientVersion"))
         Assert.That(output, Does.Contain(ClientIdentity.LifecycleStatusPropertyKey))
         Assert.That(output, Does.Not.Contain("http://example.test/update"))
+
+/// Covers how the SDK reads a 404 from Grace Server (#1117).
+[<Parallelizable(ParallelScope.All)>]
+type NotFoundResponseSdkTests() =
+
+    /// A missing or hidden organization, repository or branch comes back as a GraceError body; the caller sees its message.
+    [<Test>]
+    member _.``a 404 with a Grace error body keeps the server's message``() =
+        let message = "The organization, repository, or branch in this request doesn't exist, or you don't have access to it."
+        let body = serialize (GraceError.Create message "server-correlation")
+
+        let error = ResponseErrors.fromNotFoundBody "client-correlation" "repository/get" body
+
+        Assert.That(error.Error, Is.EqualTo message)
+        Assert.That(error.CorrelationId, Is.EqualTo "server-correlation")
+
+    /// A 404 for a route the server doesn't have carries no Grace error body, so it still names the endpoint.
+    [<TestCase("")>]
+    [<TestCase("Status Code: 404; Not Found")>]
+    [<TestCase("{}")>]
+    member _.``a 404 without a Grace error body names the missing endpoint``(body: string) =
+        let error = ResponseErrors.fromNotFoundBody "client-correlation" "repository/get" body
+
+        Assert.That(error.Error, Is.EqualTo "Server endpoint repository/get not found.")
+        Assert.That(error.CorrelationId, Is.EqualTo "client-correlation")

@@ -26,6 +26,7 @@ open Grace.Types.UploadSession
 open Grace.Types.Webhooks
 open Grace.Types.WorkItem
 open Grace.Types.Common
+open Grace.Types.Library
 open Grace.Shared.Utilities
 open NodaTime
 open Orleans
@@ -131,11 +132,18 @@ module Interfaces =
         /// Retrieves the most recent promotion from this branch.
         abstract member GetLatestPromotion: correlationId: CorrelationId -> Task<ReferenceDto>
 
-        /// Retrieves the parent branch for a given branch.
-        abstract member GetParentBranch: correlationId: CorrelationId -> Task<BranchDto>
+        /// Retrieves the parent branch when this branch records one, without resolving the root-parent sentinel as an actor.
+        abstract member GetParentBranch: correlationId: CorrelationId -> Task<BranchDto option>
 
         /// Validates incoming commands and converts them to events that are stored in the database.
         abstract member Handle: command: BranchCommand -> eventMetadata: EventMetadata -> Task<GraceResult<string>>
+
+        /// Checks the destination and changed paths in the same Branch turn as Reference creation.
+        abstract member HandleWithDirectoryPermissions:
+            command: BranchCommand ->
+            eventMetadata: EventMetadata ->
+            permissions: (RepositoryId * BranchId * string array * string array) option ->
+                Task<GraceResult<string>>
 
         /// Returns true if this branch has been deleted.
         abstract member IsDeleted: correlationId: CorrelationId -> Task<bool>
@@ -154,16 +162,19 @@ module Interfaces =
         /// Sets the BranchId that matches the BranchName.
         abstract member SetBranchId: branchId: BranchId -> correlationId: CorrelationId -> Task
 
+        /// Drops only the mapping owned by the Branch being physically erased.
+        abstract member ClearBranchId: branchId: BranchId -> correlationId: CorrelationId -> Task
+
     /// Defines the operations for the Diff actor.
     [<Interface>]
     type IDiffActor =
         inherit IGraceReminderWithStringKey
 
-        /// Populates the contents of the diff without returning the results.
-        abstract member Compute: correlationId: CorrelationId -> Task<GraceResult<string>>
+        /// Populate only for the Repository owning both inputs. None means the pair is unavailable in this Repository.
+        abstract member Compute: repositoryId: RepositoryId -> correlationId: CorrelationId -> Task<Result<string, GraceError> option>
 
-        /// Gets the results of the diff. If the diff has not already been computed, it will be computed.
-        abstract member GetDiff: correlationId: CorrelationId -> Task<DiffDto>
+        /// Return the same refusal or failure as Compute, or the Repository's Diff.
+        abstract member GetDiff: repositoryId: RepositoryId -> correlationId: CorrelationId -> Task<Result<DiffDto, GraceError> option>
 
     /// Defines the operations for the DirectoryAppearance actor.
     [<Interface>]
@@ -288,6 +299,9 @@ module Interfaces =
         /// Returns the OrganizationId for the given OrganizationName.
         abstract member GetOrganizationId: correlationId: CorrelationId -> Task<OrganizationId option>
 
+        /// Forgets the OrganizationId for the given OrganizationName.
+        abstract member ClearOrganizationId: correlationId: CorrelationId -> Task
+
     /// Defines the operations for the Owner actor.
     [<Interface>]
     type IOwnerActor =
@@ -338,6 +352,12 @@ module Interfaces =
         /// Returns the ReferenceType for this reference.
         abstract member GetReferenceType: correlationId: CorrelationId -> Task<ReferenceType>
 
+        /// Converges the existing automatic physical-deletion reminder for this Reference when its type is eligible.
+        abstract member EnsureAutomaticPhysicalDeletionReminderAsync: correlationId: CorrelationId -> Task
+
+        /// Republishes this actor's persisted Created event through its original deterministic broker envelope.
+        abstract member RepublishCreated: correlationId: CorrelationId -> Task<GraceResult<ReferenceDto>>
+
         /// Validates incoming commands and converts them to events that are stored in the database.
         abstract member Handle: command: ReferenceCommand -> eventMetadata: EventMetadata -> Task<GraceResult<ReferenceDto>>
 
@@ -352,8 +372,15 @@ module Interfaces =
         /// Creates a new reminder in the database.
         abstract member Create: reminder: ReminderDto -> correlationId: CorrelationId -> Task
 
+        /// Persists the requested reminder only when this stable Reminder actor has no durable record.
+        abstract member GetOrAdd: reminder: ReminderDto -> correlationId: CorrelationId -> Task<ReminderDto>
+
         /// Deletes the reminder from the database.
         abstract member Delete: correlationId: CorrelationId -> Task
+
+        /// Deletes the reminder only while it is still exactly `delivered`, checked and deleted in one turn, and reports
+        /// whether it deleted it. A reminder replaced under the same id after its delivery began stays stored.
+        abstract member DeleteIfUnchanged: delivered: ReminderDto -> correlationId: CorrelationId -> Task<bool>
 
         /// Returns true if the reminder exists in the database.
         abstract member Exists: correlationId: CorrelationId -> Task<bool>
@@ -503,7 +530,7 @@ module Interfaces =
     /// Defines the operations for the Artifact actor.
     [<Interface>]
     type IArtifactActor =
-        inherit IGrainWithGuidKey
+        inherit IGraceReminderWithGuidKey
 
         /// Returns true if this artifact already exists in the database.
         abstract member Exists: correlationId: CorrelationId -> Task<bool>
@@ -513,6 +540,9 @@ module Interfaces =
 
         /// Returns the list of events handled by this artifact.
         abstract member GetEvents: correlationId: CorrelationId -> Task<IReadOnlyList<ArtifactEvent>>
+
+        /// Serializes a retained generic WorkItem unlink with attachment lifecycle decisions.
+        abstract member UnlinkFromWorkItem: workItemId: WorkItemId -> repositoryId: RepositoryId -> eventMetadata: EventMetadata -> Task<GraceResult<string>>
 
         /// Validates incoming commands and converts them to events that are stored in the database.
         abstract member Handle: command: ArtifactCommand -> eventMetadata: EventMetadata -> Task<GraceResult<string>>
@@ -632,34 +662,81 @@ module Interfaces =
         abstract member MergePhysicalRanges:
             merge: MergeContentBlockPhysicalRanges -> eventMetadata: EventMetadata -> Task<GraceResult<ContentBlockMetadataDecision>>
 
-    /// Defines the operations for the cluster-scoped dedupe discovery index actor.
+        /// Commit a finalized block's ranges and retire the matching upload intent in the same state write.
+        abstract member MergeAndReleaseUploadHold:
+            merge: MergeContentBlockPhysicalRanges ->
+            repositoryId: RepositoryId ->
+            uploadSessionId: UploadSessionId ->
+            finalizeOperationId: UploadSessionOperationId ->
+            eventMetadata: EventMetadata ->
+                Task<GraceResult<ContentBlockMetadataDecision>>
+
+        /// Applies one deterministic manifest-retention delta without serializing a new command union case across Orleans.
+        abstract member AdjustActiveManifestCount:
+            adjust: AdjustContentBlockActiveManifestCount -> eventMetadata: EventMetadata -> Task<GraceResult<ContentBlockMetadataDecision>>
+
+        /// Records that an upload session holds this block's bytes for its unfinished upload. Holding again is a no-op; a
+        /// session that released its hold cannot hold again. Publishes nothing to DedupeIndex.
+        abstract member AcquireUploadHold:
+            repositoryId: RepositoryId -> uploadSessionId: UploadSessionId -> eventMetadata: EventMetadata -> Task<Result<unit, GraceError>>
+
+        /// Releases an unfinished session's hold or a block omitted from the completed manifest. Retires the session
+        /// even when no hold arrived first. Releasing again is a no-op. Publishes nothing to DedupeIndex.
+        abstract member ReleaseUploadHold:
+            repositoryId: RepositoryId -> uploadSessionId: UploadSessionId -> eventMetadata: EventMetadata -> Task<Result<unit, GraceError>>
+
+        /// Releases an included block only after this session's finalize merge has committed on this block.
+        abstract member ReleaseCompletedUploadHold:
+            repositoryId: RepositoryId ->
+            uploadSessionId: UploadSessionId ->
+            finalizeOperationId: UploadSessionOperationId ->
+            eventMetadata: EventMetadata ->
+                Task<Result<unit, GraceError>>
+
+    /// Defines the operations for one manifest record, keyed by `DedupeIndex.manifestRecordKey`: the authoritative fact
+    /// that a repository finalized a manifest under each listed scope, and the manifest's blocks.
     [<Interface>]
-    type IDedupeIndexActor =
+    type IDedupeManifestActor =
         inherit IGrainWithStringKey
 
-        /// Registers a finalized manifest after upload-session state has been persisted.
-        abstract member RegisterFinalizedManifest:
-            registration: DedupeIndex.FinalizedManifestRegistration -> correlationId: CorrelationId -> Task<DedupeIndex.DedupeIndexRecord array>
+        /// Adds the record's scope to the stored record. Registering a scope the record already lists changes nothing.
+        abstract member Register: record: DedupeIndex.DedupeManifestRecord -> correlationId: CorrelationId -> Task
 
-        /// Publishes dedupe index candidates after authoritative ContentBlock metadata has been persisted.
-        abstract member WriteAfterAuthoritativeMetadata:
-            metadata: ContentBlockMetadata -> correlationId: CorrelationId -> Task<DedupeIndex.DedupeIndexRecord array>
+        /// Returns the record, or None when no Finalize wrote it.
+        abstract member Get: correlationId: CorrelationId -> Task<DedupeIndex.DedupeManifestRecord option>
 
-        /// Returns the current dedupe index snapshot for bounded discovery.
-        abstract member Snapshot: correlationId: CorrelationId -> Task<DedupeIndex.DedupeIndexRecord array>
+    /// Defines the operations for one block's block-window record, keyed by `DedupeIndex.blockWindowsKey`. Its upkeep is
+    /// driven by one-way hints and is safe to repeat.
+    [<Interface>]
+    type IDedupeBlockWindowsActor =
+        inherit IGrainWithStringKey
 
-        /// Returns the current dedupe index state for server-side authorization gates.
-        abstract member SnapshotState: correlationId: CorrelationId -> Task<DedupeIndex.DedupeIndexState>
+        /// Hints that a Finalize accepted this block, with its chunk addresses and a manifest that contains it. One-way, so
+        /// Finalize never waits for index upkeep.
+        [<Orleans.Concurrency.OneWay>]
+        abstract member IndexBlock: manifestAddress: ManifestAddress -> chunkAddresses: ChunkAddress array -> correlationId: CorrelationId -> Task
 
-        /// Returns finalized metadata for one scoped manifest/block authorization lookup without snapshotting the full index.
-        abstract member TryGetFinalizedScopedContentBlockMetadata:
-            storagePoolId: StoragePoolId *
-            repositoryId: RepositoryId *
-            authorizedScope: string *
-            manifestAddress: ManifestAddress *
-            contentBlockAddress: ContentBlockAddress *
-            correlationId: CorrelationId ->
-                Task<ContentBlockMetadata option>
+        /// Hints that the block's authoritative metadata changed. One-way, so a metadata write never waits for index upkeep.
+        [<Orleans.Concurrency.OneWay>]
+        abstract member MetadataChanged: metadata: ContentBlockMetadata -> correlationId: CorrelationId -> Task
+
+        /// Returns the block's chunk addresses and current windows, for discovery.
+        abstract member Get: correlationId: CorrelationId -> Task<DedupeIndex.DedupeBlockWindowsState>
+
+    /// Defines the operations for one protected chunk token's posting, keyed by `DedupeIndex.tokenPostingKey`.
+    [<Interface>]
+    type IDedupeTokenPostingActor =
+        inherit IGrainWithStringKey
+
+        /// Adds a window reference. Adding one the posting already holds changes nothing.
+        abstract member AddReference: reference: DedupeIndex.DedupePostingReference -> correlationId: CorrelationId -> Task
+
+        /// Drops references discovery found stale. One-way, so discovery never waits for the write.
+        [<Orleans.Concurrency.OneWay>]
+        abstract member RemoveReferences: references: DedupeIndex.DedupePostingReference array -> correlationId: CorrelationId -> Task
+
+        /// Returns the posting's window references.
+        abstract member Get: correlationId: CorrelationId -> Task<DedupeIndex.DedupePostingReference array>
 
     /// Defines the operations for the UploadSession actor.
     [<Interface>]
@@ -708,6 +785,9 @@ module Interfaces =
         /// Returns the current state of the work item.
         abstract member Get: correlationId: CorrelationId -> Task<WorkItemDto>
 
+        /// Returns the actor-only state required to hydrate immutable description text at the server boundary.
+        abstract member GetState: correlationId: CorrelationId -> Task<WorkItemState>
+
         /// Returns the list of events handled by this work item.
         abstract member GetEvents: correlationId: CorrelationId -> Task<IReadOnlyList<WorkItemEvent>>
 
@@ -731,11 +811,83 @@ module Interfaces =
         /// Returns a record with the current state of the repository.
         abstract member Get: correlationId: CorrelationId -> Task<RepositoryDto>
 
+        /// Returns the current state of the repository when its first event created it with this name, ignoring case,
+        /// the test a cold by-name lookup applies; otherwise RepositoryDto.Default. A request by name reads this instead
+        /// of Get, so a cached name for an erased repository can't answer for a new one that reuses its ID (#1155).
+        abstract member GetIfCreatedAs: repositoryName: string -> correlationId: CorrelationId -> Task<RepositoryDto>
+
         /// Returns the object storage provider for this repository.
         abstract member GetObjectStorageProvider: correlationId: CorrelationId -> Task<ObjectStorageProvider>
 
         /// Processes commands by checking that they're valid, and then converting them into events.
         abstract member Handle: command: RepositoryCommand -> eventMetadata: EventMetadata -> Task<GraceResult<string>>
+
+    /// Defines the bounded repository owner for the Library catalog and serialized Library changes.
+    [<Interface>]
+    type IRepositoryLibraryActor =
+        inherit IGrainWithGuidKey
+
+        /// Starts or replays the repository-bound upload session used by one Library content operation. A replay whose
+        /// session can no longer be consumed, because its window passed or cleanup deleted it, is
+        /// Error preparedContentExpired: the operation's content must be prepared again under a new operation (#1145).
+        abstract member PrepareContent: start: StartUploadSession -> correlationId: CorrelationId -> Task<Result<UploadSessionDto, string>>
+
+        /// Creates the initial empty catalog from immutable repository creation facts when control state is absent.
+        abstract member InitializeCatalog: libraryCatalog: LibraryCatalogDto -> correlationId: CorrelationId -> Task
+
+        /// Reads the current authoritative Library catalog.
+        abstract member GetCatalog: correlationId: CorrelationId -> Task<LibraryCatalogDto>
+
+        /// Reads the current authoritative Library catalog with the committed cursor from the same control read, so a
+        /// Reference can record the Library state it was created against without a second Library read.
+        abstract member GetAnchoredCatalog: correlationId: CorrelationId -> Task<LibraryAnchoredCatalogDto>
+
+        /// Decides and persists one idempotent catalog add or remove after the caller supplies version-control emptiness evidence.
+        abstract member ChangeCatalog:
+            addLibrary: bool ->
+            expectedVersion: LibraryCatalogVersion ->
+            libraryPath: string ->
+            operationId: LibraryOperationId ->
+            requestHash: string ->
+            principalId: PrincipalId ->
+            authorization: LibraryWriteAuthorization ->
+            outgoingSystemEmpty: bool ->
+            correlationId: CorrelationId ->
+                Task<Result<LibraryCatalogChangeResultDto, string>>
+
+        /// Repairs prior accepted work, then submits one deterministic command against the actor-owned catalog policy.
+        abstract member Submit:
+            command: LibraryChangeCommand ->
+            principalId: PrincipalId ->
+            authorization: LibraryWriteAuthorization ->
+            correlationId: CorrelationId ->
+                Task<Result<LibraryOperationReceiptDto, string>>
+
+        /// Returns the immutable accepted change at one repository-bound public revision.
+        abstract member GetAcceptedChange: contentRevision: LibraryCursor -> correlationId: CorrelationId -> Task<LibraryChangeDto option>
+
+        /// Builds or reuses a manifest-last baseline and returns its first bounded page.
+        abstract member StartBootstrap: pageSize: int -> correlationId: CorrelationId -> Task<LibraryBootstrapPageDto>
+
+        /// Returns one later bounded page from an immutable published baseline.
+        abstract member ContinueBootstrap:
+            bootstrapId: LibraryBootstrapId ->
+            pageToken: LibraryPageToken ->
+            pageSize: int ->
+            correlationId: CorrelationId ->
+                Task<LibraryBootstrapPageDto option>
+
+        /// Returns committed accepted changes after one repository-bound cursor, or an error when the cursor isn't one
+        /// this repository issued or is ahead of the committed cursor.
+        abstract member GetChanges: afterCursor: LibraryCursor -> pageSize: int -> correlationId: CorrelationId -> Task<Result<LibraryChangePageDto, string>>
+
+        /// Returns the retained immutable-content location for a current content identity.
+        abstract member GetContentLocation:
+            contentVersionId: LibraryContentVersionId -> correlationId: CorrelationId -> Task<LibraryContentLocationDocument option>
+
+        /// Repairs any pending accepted operation without admitting another command.
+        abstract member Repair: correlationId: CorrelationId -> Task
+
 
     /// Defines the operations for the AccessControl actor.
     [<Interface>]
@@ -776,6 +928,59 @@ module Interfaces =
         /// Validates incoming commands and converts them to persisted events and zero-crossing intents.
         abstract member Handle: command: RepositoryContentCounterCommand -> eventMetadata: EventMetadata -> Task<GraceResult<RepositoryContentCounterDecision>>
 
+        /// Adds one reference whose exact transition remains replayable until its dependent workflow and receipt complete.
+        abstract member AddTrackedReference:
+            operationId: RepositoryContentCounterOperationId ->
+            repositoryId: RepositoryId ->
+            storagePoolId: StoragePoolId ->
+            manifestAddress: ManifestAddress ->
+            logicalSize: int64 ->
+            eventMetadata: EventMetadata ->
+                Task<GraceResult<RepositoryContentCounterDecision>>
+
+        /// Returns the storage meter changes this counter committed that the repository's meter has not released.
+        abstract member GetPendingMeterChanges: correlationId: CorrelationId -> Task<RepositoryStorageMeterChange list>
+
+        /// Durably removes meter changes the repository's storage meter has applied. Unknown revisions are ignored.
+        abstract member ReleaseMeterChanges: revisions: int64 list -> correlationId: CorrelationId -> Task
+
+        /// Releases the tracked add identity after its dependent workflow and receipt are durable.
+        abstract member CompleteTrackedReference:
+            operationId: RepositoryContentCounterOperationId -> eventMetadata: EventMetadata -> Task<GraceResult<RepositoryContentCounterDecision>>
+
+        /// Removes one reference and keeps the change pending until `CompleteRelationshipChange`, so a retry replays it.
+        /// Answers `AtCapacity`, changing nothing, when the counter already holds its maximum unconfirmed removals.
+        abstract member RemoveTrackedReference:
+            operationId: RepositoryContentCounterOperationId ->
+            repositoryId: RepositoryId ->
+            storagePoolId: StoragePoolId ->
+            manifestAddress: ManifestAddress ->
+            eventMetadata: EventMetadata ->
+                Task<GraceResult<RepositoryContentCounterRemoval>>
+
+        /// Drops a removal's pending entry once its caller has removed the manifest edge. Unknown or already confirmed
+        /// ids succeed and change nothing.
+        abstract member CompleteRelationshipChange:
+            operationId: RepositoryContentCounterOperationId -> eventMetadata: EventMetadata -> Task<GraceResult<RepositoryContentCounterDecision>>
+
+        /// Atomically replaces a proven positive logical count without emitting physical contribution intents.
+        abstract member ReconcilePositiveCount:
+            command: RepositoryContentCounterRepairCommand -> eventMetadata: EventMetadata -> Task<GraceResult<RepositoryContentCounterDecision>>
+
+    /// Defines the operations for a repository's storage meter, keyed by the repository ID in "N" format.
+    /// The meter reads zero crossings from RepositoryContentCounter actors; it never decides what Grace keeps.
+    [<Interface>]
+    type IRepositoryStorageMeterActor =
+        inherit IGrainWithStringKey
+
+        /// Hints that a counter committed a meter change. One-way, so a counter never waits on the meter.
+        [<Orleans.Concurrency.OneWay>]
+        abstract member NotifyPendingChange: storagePoolId: StoragePoolId -> manifestAddress: ManifestAddress -> Task
+
+        /// Applies every committed change it can reach, then returns the retained logical bytes of manifest-backed files.
+        /// Fails when a counter with pending changes could not be read, so a read never undercounts silently.
+        abstract member ReadRetainedManifestBytes: correlationId: CorrelationId -> Task<int64>
+
     /// Defines the operations for the ManifestContributionWorkflow actor.
     [<Interface>]
     type IManifestContributionWorkflowActor =
@@ -804,6 +1009,7 @@ module Interfaces =
             manifestAddress: ManifestAddress ->
             direction: ManifestContributionDirection ->
             ranges: ManifestContributionWorkflowRange array ->
+            counterRevision: int64 ->
             eventMetadata: EventMetadata ->
                 Task<GraceResult<ManifestContributionWorkflowDecision>>
 
@@ -832,6 +1038,9 @@ module Interfaces =
 
         /// Returns the RepositoryId for the given RepositoryName.
         abstract member GetRepositoryId: correlationId: CorrelationId -> Task<RepositoryId option>
+
+        /// Forgets the RepositoryId for the given RepositoryName.
+        abstract member ClearRepositoryId: correlationId: CorrelationId -> Task
 
     /// Defines the operations for the PersonalAccessToken actor.
     [<Interface>]

@@ -27,6 +27,7 @@ module Errors =
         | CannotSpecifyBothForceAndReassignChildBranches
         | CheckpointIsDisabled
         | CommitIsDisabled
+        | ContributorOwnedWorkIsNotEnabled
         | DuplicateCorrelationId
         | EitherBranchIdOrBranchNameRequired
         | EitherDirectoryVersionIdOrSha256HashRequired
@@ -51,6 +52,11 @@ module Errors =
         | InvalidRepositoryName
         | InvalidBlake3Hash
         | InvalidSha256Hash
+        | PromoteSourceAndBaseAreRequired
+        | PromoteSourceIsNotAChild
+        | PromoteSourceIsNotBasedOnSuppliedPromotion
+        | PromotedWorkIsNotFromSuppliedBase
+        | PromotionAlreadyExistsWithDifferentContent
         | PromotionIsDisabled
         | PromotionNotAvailableBecauseThereAreNoPromotableReferences
         | MessageIsRequired
@@ -88,6 +94,7 @@ module Errors =
                 "You cannot specify both --force and --reassign-child-branches. Use --force to delete child branches, or --reassign-child-branches to move them to a new parent."
             | CheckpointIsDisabled -> getLocalizedString StringResourceName.CheckpointIsDisabled
             | CommitIsDisabled -> getLocalizedString StringResourceName.CommitIsDisabled
+            | ContributorOwnedWorkIsNotEnabled -> getLocalizedString StringResourceName.ContributorOwnedWorkIsNotEnabled
             | DuplicateCorrelationId -> getLocalizedString StringResourceName.DuplicateCorrelationId
             | EitherBranchIdOrBranchNameRequired -> getLocalizedString StringResourceName.EitherBranchIdOrBranchNameIsRequired
             | EitherDirectoryVersionIdOrSha256HashRequired -> getLocalizedString StringResourceName.EitherDirectoryVersionIdOrSha256HashRequired
@@ -112,6 +119,13 @@ module Errors =
             | InvalidRepositoryName -> getLocalizedString StringResourceName.InvalidRepositoryName
             | InvalidBlake3Hash -> getLocalizedString StringResourceName.InvalidBlake3Hash
             | InvalidSha256Hash -> getLocalizedString StringResourceName.InvalidSha256Hash
+            | PromoteSourceAndBaseAreRequired ->
+                "Promote requires SourceBranchId, the child Branch whose work is promoted, and BasedOn, the receiving Branch's Promotion that work started from."
+            | PromoteSourceIsNotAChild -> "The source Branch is not a child of the receiving Branch."
+            | PromoteSourceIsNotBasedOnSuppliedPromotion -> "The source Branch is not based on the supplied BasedOn Promotion."
+            | PromotedWorkIsNotFromSuppliedBase ->
+                "The promoted root is not a Commit or Promotion the source Branch made since it was based on the supplied BasedOn Promotion."
+            | PromotionAlreadyExistsWithDifferentContent -> "A Promotion with this ReferenceId already exists with a different root, message, or base."
             | PromotionIsDisabled -> getLocalizedString StringResourceName.PromotionIsDisabled
             | PromotionNotAvailableBecauseThereAreNoPromotableReferences ->
                 getLocalizedString StringResourceName.PromotionNotAvailableBecauseThereAreNoPromotableReferences

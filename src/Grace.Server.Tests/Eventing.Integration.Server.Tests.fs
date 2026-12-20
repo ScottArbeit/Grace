@@ -30,12 +30,14 @@ module private EventingIntegrationHelpers =
                 App = app
                 Client = Client
                 GraceServerBaseAddress = graceServerBaseAddress
+                CosmosConnectionString = String.Empty
+                CosmosDatabaseName = String.Empty
+                CosmosContainerName = String.Empty
                 ServiceBusConnectionString = serviceBusConnectionString
                 ServiceBusTopic = serviceBusTopic
                 ServiceBusServerSubscription = serviceBusServerSubscription
+                RunId = Microsoft.FSharp.Core.Option.None
                 ServiceBusTestSubscription = serviceBusTestSubscription
-                OperationalFactsTopic = operationalFactsTopic
-                OperationsSqlConnectionString = operationsSqlConnectionString
             }
         | Microsoft.FSharp.Core.Option.None -> failwith "Aspire test host has not started."
 
@@ -112,7 +114,8 @@ module private EventingIntegrationHelpers =
             let! response = Client.PostAsync(route, createJsonContent parameters)
             let! (body: string) = response.Content.ReadAsStringAsync()
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
-            return deserialize<'T> body
+            let envelope = deserialize<GraceReturnValue<'T>> body
+            return envelope.ReturnValue
         }
 
     /// Builds a deterministic enabled rule for integration setup fixture for the server integration eventing Integration assertions.
@@ -153,7 +156,8 @@ module private EventingIntegrationHelpers =
                         Blake3Hash String.Empty,
                         referenceType,
                         $"{referenceType}-reference",
-                        Seq.empty
+                        Seq.empty,
+                        System.Text.Json.Serialization.Skippable.Skip
                     )
                 Metadata = eventMetadata
             }
@@ -322,7 +326,7 @@ type ServiceBusEventingIntegrationTests() =
                 AspireTestHost.waitForGraceEventAsync
                     state
                     (TimeSpan.FromSeconds(15.0))
-                    $"duplicate PromotionSet Applied echo for dedupe key {dedupeKey}"
+                    "duplicate PromotionSet Applied echo"
                     (EventingIntegrationHelpers.promotionSetAppliedEventMatches duplicateMetadata.CorrelationId terminalReferenceId)
 
             do! EventingIntegrationHelpers.assertDeliveryCountRemainsAsync rule 1 (TimeSpan.FromSeconds(5.0))
@@ -350,7 +354,7 @@ type ServiceBusEventingIntegrationTests() =
                 AspireTestHost.waitForGraceEventAsync
                     state
                     (TimeSpan.FromSeconds(45.0))
-                    $"quick-scan ValidationResultEvent for ReferenceId {referenceId}"
+                    "quick-scan ValidationResultEvent"
                     (EventingIntegrationHelpers.validationResultMatches
                         correlationId
                         "quick-scan"
@@ -385,7 +389,7 @@ type ServiceBusEventingIntegrationTests() =
                 AspireTestHost.waitForGraceEventAsync
                     state
                     (TimeSpan.FromSeconds(45.0))
-                    $"quick-scan ValidationResultEvent for supported ReferenceId {supportedReferenceId}"
+                    "quick-scan ValidationResultEvent for the supported Reference"
                     (EventingIntegrationHelpers.validationResultMatches
                         supportedCorrelationId
                         "quick-scan"
@@ -407,7 +411,7 @@ type ServiceBusEventingIntegrationTests() =
                 AspireTestHost.waitForGraceEventAsync
                     state
                     (TimeSpan.FromSeconds(15.0))
-                    "unsupported save ReferenceEvent echo on the Service Bus test subscription"
+                    "unsupported save ReferenceEvent echo"
                     (EventingIntegrationHelpers.referenceEventMatches unsupportedCorrelationId)
 
             let! unsupportedQuickScan =

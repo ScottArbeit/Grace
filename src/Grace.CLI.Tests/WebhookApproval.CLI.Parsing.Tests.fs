@@ -2,8 +2,10 @@ namespace Grace.CLI.Tests
 
 open FsUnit
 open Grace.CLI
+open Grace.CLI.CommandOutputContract
 open NUnit.Framework
 open System
+open System.CommandLine
 
 /// Groups webhook approval command parsing coverage for the CLI test project.
 [<Parallelizable(ParallelScope.All)>]
@@ -28,12 +30,12 @@ module WebhookApprovalCommandParsingTests =
 
     /// Asserts that parses matches the expected contract.
     let private assertParses (args: string array) =
-        let parseResult = GraceCommand.rootCommand.Parse(withIds args)
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIds args)
         parseResult.Errors |> should be Empty
 
     /// Asserts that does not parse matches the expected contract.
     let private assertDoesNotParse (args: string array) =
-        let parseResult = GraceCommand.rootCommand.Parse(args)
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(args)
 
         parseResult.Errors.Count
         |> should be (greaterThan 0)
@@ -315,3 +317,80 @@ module WebhookApprovalCommandParsingTests =
                        "--subject"
                        "promotion" |]
         )
+
+    /// Verifies that every webhook and approval leaf command registers an output contract and common options.
+    [<Test>]
+    let ``webhook and approval commands register output contracts and common scope options`` () =
+        let root = GraceCommand.fullRootCommand.Value
+
+        let rootRecursiveOptionNames =
+            root.Options
+            |> Seq.filter (fun opt -> opt.Recursive)
+            |> Seq.map (fun opt -> opt.Name)
+            |> Set.ofSeq
+
+        rootRecursiveOptionNames
+        |> Set.contains "--output"
+        |> should equal true
+
+        rootRecursiveOptionNames
+        |> Set.contains "--correlation-id"
+        |> should equal true
+
+        let registeredIds =
+            CommandOutputContract.entries
+            |> List.map (fun entry -> entry.Identity.CommandId)
+            |> Set.ofList
+
+        let webhookAndApprovalLeaves =
+            CommandOutputContract.discoverLeafCommands root
+            |> List.filter (fun identity ->
+                match identity.CommandPath with
+                | "webhook" :: _
+                | "approval" :: _ -> true
+                | _ -> false)
+
+        Assert.That(webhookAndApprovalLeaves, Is.Not.Empty)
+
+        let expectedCommonOptions =
+            [
+                "--owner-name"
+                "--owner-id"
+                "--organization-name"
+                "--organization-id"
+                "--repository-name"
+                "--repository-id"
+                "--branch-id"
+            ]
+
+        let findLeafCommand (path: string list) =
+            let mutable current: Command = root :> Command
+
+            for segment in path do
+                current <-
+                    current.Subcommands
+                    |> Seq.find (fun sub -> sub.Name.Equals(segment, StringComparison.Ordinal))
+
+            current
+
+        let missingContracts = ResizeArray<string>()
+        let missingOptions = ResizeArray<string>()
+
+        for leaf in webhookAndApprovalLeaves do
+            if not (registeredIds.Contains(leaf.CommandId)) then
+                missingContracts.Add(leaf.CommandId)
+
+            let command = findLeafCommand leaf.CommandPath
+
+            let optionNames =
+                command.Options
+                |> Seq.map (fun opt -> opt.Name)
+                |> Set.ofSeq
+
+            for requiredCommonOption in expectedCommonOptions do
+                if not (optionNames.Contains(requiredCommonOption)) then
+                    missingOptions.Add($"{leaf.CommandId} missing {requiredCommonOption}")
+
+        Assert.That(missingContracts, Is.Empty, $"""Webhook/approval commands missing from CommandOutputContract: {String.Join(", ", missingContracts)}""")
+
+        Assert.That(missingOptions, Is.Empty, $"""Webhook/approval commands missing common scope options: {String.Join(", ", missingOptions)}""")

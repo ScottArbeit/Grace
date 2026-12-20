@@ -25,7 +25,9 @@ open Grace.Types.UploadSession
 open Grace.Types.Repository
 open Grace.Types.Common
 open Grace.Types.Reference
+open Grace.Types.Library
 open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
 open System
 open System.Collections.Concurrent
@@ -45,8 +47,6 @@ module StorageParameterContracts = Grace.Shared.Parameters.Storage
 
 /// Contains Grace Server storage behavior and supporting helpers.
 module Storage =
-
-    let log = ApplicationContext.loggerFactory.CreateLogger("Storage.Server")
 
     /// Normalizes normalize whole file content reference data for stable server comparisons.
     let private normalizeWholeFileContentReference (fileVersion: FileVersion) =
@@ -69,9 +69,6 @@ module Storage =
     /// Builds the object key for readable whole-file content returned by storage materialization.
     let private getReadableWholeFileContentObjectKey (repositoryDto: RepositoryDto) (fileVersion: FileVersion) correlationId =
         task { return getWholeFileContentObjectKey fileVersion }
-
-    /// Builds the object key for a content block within its storage-account shard.
-    let private getContentBlockObjectKey (contentBlockAddress: ContentBlockAddress) = StorageKeys.contentBlockObjectKey contentBlockAddress
 
     /// Implements append shard evidence fragment for the server request pipeline.
     let private appendShardEvidenceFragment (storageAccountName: StorageAccountName) (uri: Uri) =
@@ -106,10 +103,6 @@ module Storage =
             Ok()
         else
             Error(invalidManifestAddressError correlationId)
-
-    /// Implements expected content block storage placement for the server request pipeline.
-    let private expectedContentBlockStoragePlacement (route: StoragePoolRouting.StoragePoolRoute) (contentBlockAddress: ContentBlockAddress) eTag =
-        StoragePoolRouting.storagePlacementForObjectKey route.Shard (getContentBlockObjectKey contentBlockAddress) eTag
 
     /// Implements expected content block staging placement for the server request pipeline.
     let private expectedContentBlockStagingPlacement
@@ -158,62 +151,6 @@ module Storage =
             else
                 Ok()
 
-    /// Implements content block payload validation error for the server request pipeline.
-    let private contentBlockPayloadValidationError contentBlockAddress error correlationId =
-        GraceError.Create $"ContentBlock payload for {contentBlockAddress} is invalid: {error}." correlationId
-
-    /// Validates validate content block payload inputs before server processing continues.
-    let private validateContentBlockPayload contentBlockAddress (payload: byte array) correlationId =
-        if isNull payload then
-            Error(GraceError.Create "ContentBlock payload is required." correlationId)
-        elif payload.LongLength = 0L then
-            Error(GraceError.Create "ContentBlock payload must not be empty." correlationId)
-        else
-            match ContentBlockFormat.decode payload with
-            | Error error -> Error(contentBlockPayloadValidationError contentBlockAddress error correlationId)
-            | Ok decodedBlock ->
-                match ContentBlockFormat.validateAddress contentBlockAddress decodedBlock with
-                | Error error -> Error(contentBlockPayloadValidationError contentBlockAddress error correlationId)
-                | Ok () -> Ok()
-
-    /// Implements decode content block payload for the server request pipeline.
-    let private decodeContentBlockPayload contentBlockAddress (payload: byte array) correlationId =
-        match ContentBlockFormat.decode payload with
-        | Error error -> Error(contentBlockPayloadValidationError contentBlockAddress error correlationId)
-        | Ok decodedBlock ->
-            match ContentBlockFormat.validateAddress contentBlockAddress decodedBlock with
-            | Error error -> Error(contentBlockPayloadValidationError contentBlockAddress error correlationId)
-            | Ok () -> Ok decodedBlock
-
-    /// Implements content block payloads are equivalent for the server request pipeline.
-    let private contentBlockPayloadsAreEquivalent (expected: ContentBlockFormat.DecodedContentBlock) (actual: ContentBlockFormat.DecodedContentBlock) =
-        expected.Address = actual.Address
-        && expected.Payload.SequenceEqual(actual.Payload)
-        && expected.Chunks.Length = actual.Chunks.Length
-        && Array.forall2
-            (fun (expectedChunk: ContentBlockFormat.ContentBlockChunk) (actualChunk: ContentBlockFormat.ContentBlockChunk) ->
-                expectedChunk.LogicalOffset = actualChunk.LogicalOffset
-                && expectedChunk.PhysicalOffset = actualChunk.PhysicalOffset
-                && expectedChunk.Length = actualChunk.Length
-                && expectedChunk.Address = actualChunk.Address
-                && expectedChunk.Bytes.SequenceEqual(actualChunk.Bytes))
-            expected.Chunks
-            actual.Chunks
-
-    /// Coordinates read content block payload from placement processing for Grace Server.
-    let private readContentBlockPayloadFromPlacement (placement: ContentBlockStoragePlacement) correlationId =
-        task {
-            try
-                match! getAzureContentBlockClientForPlacement placement correlationId with
-                | Error error -> return Error error
-                | Ok blobClient ->
-                    let! downloadResult = blobClient.DownloadContentAsync()
-                    return Ok(downloadResult.Value.Content.ToArray(), Some(downloadResult.Value.Details.ETag.ToString()))
-            with
-            | :? RequestFailedException as ex ->
-                return Error(GraceError.Create $"ContentBlock payload could not be read from object storage: {ex.Message}" correlationId)
-        }
-
     /// Coordinates delete content block payload best effort processing for Grace Server.
     let private deleteContentBlockPayloadBestEffort placement correlationId =
         task {
@@ -224,9 +161,6 @@ module Storage =
 
     /// Coordinates delete content block staging payload processing for Grace Server.
     let private deleteContentBlockStagingPayload placement correlationId = deleteContentBlockPayloadBestEffort placement correlationId
-
-    /// Represents materialized content block used by Grace Server APIs and background services.
-    type private MaterializedContentBlock = { StoragePlacement: ContentBlockStoragePlacement }
 
     /// Issues a SAS URI for an already-routed content-block placement and rejects missing placement metadata.
     let private createAzureContentBlockSasUriForPlacement (placement: ContentBlockStoragePlacement) permission correlationId =
@@ -241,66 +175,6 @@ module Storage =
                     { RepositoryId = RepositoryId.Empty; StoragePoolId = StoragePoolId String.Empty; Shard = shard }
 
                 return! createAzureContentBlockSasUriForObjectKey route placement.ObjectKey permission correlationId
-        }
-
-    /// Determines whether existing blob conflict.
-    let private isExistingBlobConflict (ex: RequestFailedException) =
-        ex.Status = int HttpStatusCode.Conflict
-        || ex.Status = int HttpStatusCode.PreconditionFailed
-        || String.Equals(ex.ErrorCode, "BlobAlreadyExists", StringComparison.OrdinalIgnoreCase)
-
-    /// Implements materialize validated content block for the server request pipeline.
-    let private materializeValidatedContentBlock
-        (route: StoragePoolRouting.StoragePoolRoute)
-        (contentBlockAddress: ContentBlockAddress)
-        (payload: byte array)
-        correlationId
-        =
-        task {
-            let finalPlacement = expectedContentBlockStoragePlacement route contentBlockAddress None
-
-            match validateContentBlockPayload contentBlockAddress payload correlationId with
-            | Error error -> return Error error
-            | Ok () ->
-                match! getAzureContentBlockClientForPlacement finalPlacement correlationId with
-                | Error error -> return Error error
-                | Ok finalBlobClient ->
-                    try
-                        use payloadStream = new MemoryStream(payload, writable = false)
-                        let conditions = BlobRequestConditions()
-                        conditions.IfNoneMatch <- ETag.All
-                        let uploadOptions = BlobUploadOptions()
-                        uploadOptions.Conditions <- conditions
-                        let! uploadResult = finalBlobClient.UploadAsync(payloadStream, uploadOptions)
-
-                        return
-                            Ok { StoragePlacement = expectedContentBlockStoragePlacement route contentBlockAddress (Some(uploadResult.Value.ETag.ToString())) }
-                    with
-                    | :? RequestFailedException as ex when isExistingBlobConflict ex ->
-                        match! readContentBlockPayloadFromPlacement finalPlacement correlationId with
-                        | Error error -> return Error error
-                        | Ok (existingPayload, existingETag) ->
-                            match decodeContentBlockPayload contentBlockAddress existingPayload correlationId,
-                                  decodeContentBlockPayload contentBlockAddress payload correlationId
-                                with
-                            | Error error, _ ->
-                                return
-                                    Error(
-                                        GraceError.Create
-                                            $"Existing final ContentBlock {contentBlockAddress} is invalid and cannot be treated as a successful upload: {error.Error}"
-                                            correlationId
-                                    )
-                            | _, Error error -> return Error error
-                            | Ok existingBlock, Ok stagedBlock when not (contentBlockPayloadsAreEquivalent existingBlock stagedBlock) ->
-                                return
-                                    Error(
-                                        GraceError.Create
-                                            $"Existing final ContentBlock {contentBlockAddress} does not match the staged validated payload."
-                                            correlationId
-                                    )
-                            | Ok _, Ok _ -> return Ok { StoragePlacement = expectedContentBlockStoragePlacement route contentBlockAddress existingETag }
-                    | :? RequestFailedException as ex ->
-                        return Error(GraceError.Create $"ContentBlock payload could not be materialized to final CAS storage: {ex.Message}" correlationId)
         }
 
     /// Resolves resolve storage ids data from request or repository state.
@@ -353,6 +227,11 @@ module Storage =
     let internal createEventMetadata (context: HttpContext) correlationId =
         let metadata = { createMetadata context with CorrelationId = correlationId }
         metadata.Properties[ "Path" ] <- $"{context.Request.Path}"
+        let ids = getGraceIds context
+
+        if ids.HasBranch then
+            metadata.Properties[ nameof BranchId ] <- string ids.BranchId
+
         metadata
 
     /// Represents upload session request context used by Grace Server APIs and background services.
@@ -423,24 +302,33 @@ module Storage =
         else
             Ok()
 
-    /// Validates validate upload session scope inputs before server processing continues.
-    let private validateUploadSessionScope requestContext (parameters: UploadSessionStorageParameters) correlationId requireExistingSession =
+    /// The upload middleware has validated any supplied BranchId against the Repository.
+    let private uploadBranch (parameters: UploadParameters) =
+        if String.IsNullOrEmpty parameters.BranchId then
+            None
+        else
+            Some(Guid.Parse parameters.BranchId)
+
+    /// Bind all subsequent operations to the Branch and RelativePath recorded at Start.
+    let private validateUploadSessionScope requestContext (parameters: UploadSessionStorageParameters) correlationId =
         task {
             let! sessionForScope = loadSessionForScope requestContext.UploadSessionActor correlationId
 
             match validateUploadSessionRepositoryId requestContext.RequestRepositoryId sessionForScope correlationId with
             | Error error -> return Error error
             | Ok () when
-                requireExistingSession
-                && (sessionForScope.UploadSessionId = UploadSessionId.Empty
-                    || sessionForScope.LifecycleState = UploadSessionLifecycleState.NotStarted)
+                (sessionForScope.UploadSessionId = UploadSessionId.Empty
+                 || sessionForScope.LifecycleState = UploadSessionLifecycleState.NotStarted)
                 ->
                 return Error(GraceError.Create "UploadSession must be started before this operation." correlationId)
             | Ok () when
-                sessionForScope.UploadSessionId
-                <> UploadSessionId.Empty
-                && sessionForScope.AuthorizedScope
-                   <> parameters.AuthorizedScope
+                sessionForScope.BranchId
+                <> uploadBranch parameters
+                ->
+                return Error(GraceError.Create "UploadSession BranchId must match the original request." correlationId)
+            | Ok () when
+                sessionForScope.AuthorizedScope
+                <> parameters.AuthorizedScope
                 ->
                 return
                     Error(
@@ -482,10 +370,9 @@ module Storage =
         storagePoolId
         (keyChunkAddresses: ChunkAddress array)
         (hints: ContentBlockReuseRangeHint array)
-        (records: DedupeIndex.DedupeIndexRecord array)
+        (discovery: DiscoverContentBlocksResult)
         =
         let boundHints = ResizeArray<ContentBlockReuseRangeHint>()
-        let discovery = DedupeIndex.discover storagePoolId keyChunkAddresses (getCurrentInstant ()) records
 
         let discoveredHints =
             discovery.CandidateContentBlocks
@@ -561,7 +448,7 @@ module Storage =
 
                     match command with
                     | UploadSessionCommand.Start _ -> return Ok requestContext
-                    | _ -> return! validateUploadSessionScope requestContext parameters correlationId false
+                    | _ -> return! validateUploadSessionScope requestContext parameters correlationId
                 }
 
             match scopeValidation with
@@ -874,7 +761,7 @@ module Storage =
                         | Some authoritativeMetadata when not (rangeMatches claimedRange authoritativeMetadata) ->
                             if firstError.IsNone then
                                 firstError <- Some(GraceError.Create $"{staleOrIncompleteMessage} {claimedRange.ContentBlockAddress}." correlationId)
-                        | Some authoritativeMetadata -> validatedCandidates.Add(claimedRange, authoritativeMetadata)
+                        | Some authoritativeMetadata -> validatedCandidates.Add((claimedRange, authoritativeMetadata))
 
                     candidateIndex <- candidateIndex + 1
 
@@ -1097,7 +984,7 @@ module Storage =
                 events
                 |> Seq.tryPick (fun uploadSessionEvent ->
                     match uploadSessionEvent.Event with
-                    | UploadSessionEventType.Finalized (finalizeOperationId, manifestAddress) when finalizeOperationId = operationId -> Some manifestAddress
+                    | UploadSessionEventType.Finalized (finalizeOperationId, manifest) when finalizeOperationId = operationId -> Some manifest.ManifestAddress
                     | _ -> None)
 
             return operationAlreadyApplied, finalizedManifestAddress
@@ -1336,15 +1223,17 @@ module Storage =
                     return
                         Error(
                             GraceError.Create
-                                $"UploadSession must be active before issuing a ContentBlock upload URI; current state is {session.LifecycleState}."
+                                $"UploadSession must be active before issuing a ContentBlock upload URI; session {parameters.UploadSessionId} in repository {repositoryId} is currently {session.LifecycleState}."
                                 correlationId
                         )
                 else
                     match validateUploadSessionRepositoryId repositoryId session correlationId with
                     | Error error -> return Error error
                     | Ok () ->
-                        if session.AuthorizedScope
-                           <> parameters.AuthorizedScope then
+                        if session.BranchId <> uploadBranch parameters then
+                            return Error(GraceError.Create "UploadSession BranchId must match the original request." correlationId)
+                        elif session.AuthorizedScope
+                             <> parameters.AuthorizedScope then
                             return
                                 Error(
                                     GraceError.Create
@@ -1487,11 +1376,7 @@ module Storage =
                     else
                         Ok()
 
-    /// Attempts to find finalized scoped content block metadata and returns an option or result instead of throwing.
-    let internal tryFindFinalizedScopedContentBlockMetadata storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress state =
-        DedupeIndex.tryFindFinalizedScopedContentBlockMetadata storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress state
-
-    /// Validates the public ContentBlock download proof tuple before reachability lookup or cache read-through.
+    /// Validate the supplied proof before reading any state.
     let private validateContentBlockDownloadRequestShape (parameters: GetContentBlockDownloadUriParameters) correlationId =
         if String.IsNullOrWhiteSpace parameters.AuthorizedScope then
             Error(GraceError.Create "AuthorizedScope is required for ContentBlock manifest download authorization." correlationId)
@@ -1507,21 +1392,29 @@ module Storage =
         else
             validateManifestAddress correlationId parameters.ManifestAddress
 
-    /// Resolves finalized ContentBlock placement only after request shape and visible-root proof have passed.
-    let private tryResolveContentBlockDownloadStoragePlacement repositoryId (parameters: GetContentBlockDownloadUriParameters) correlationId =
+    /// Validates validate manifest for content block download inputs before server processing continues. `scopedLookup`
+    /// returns the block's finalized metadata for the storage pool, repository, scope, manifest, and block it is given.
+    let private validateManifestForContentBlockDownload
+        (scopedLookup: CorrelationId
+                           -> StoragePoolId
+                           -> RepositoryId
+                           -> RelativePath
+                           -> ManifestAddress
+                           -> ContentBlockAddress
+                           -> Task<ContentBlockMetadata option>)
+        repositoryId
+        (parameters: GetContentBlockDownloadUriParameters)
+        correlationId
+        =
         task {
-            let dedupeIndexActor = DedupeIndexActor.CreateActorProxy correlationId
-
             match!
-                dedupeIndexActor.TryGetFinalizedScopedContentBlockMetadata
-                    (
-                        parameters.StoragePoolId,
-                        repositoryId,
-                        parameters.AuthorizedScope,
-                        parameters.ManifestAddress,
-                        parameters.ContentBlockAddress,
-                        correlationId
-                    )
+                scopedLookup
+                    correlationId
+                    parameters.StoragePoolId
+                    repositoryId
+                    parameters.AuthorizedScope
+                    parameters.ManifestAddress
+                    parameters.ContentBlockAddress
                 with
             | Some metadata -> return Ok metadata.StoragePlacement
             | None ->
@@ -1681,8 +1574,8 @@ module Storage =
                     match! StorageDownloadRequestBinding.bindGetDownloadUriParameters context correlationId with
                     | Error error -> return! context |> result400BadRequest error
                     | Ok parameters ->
-                        let organizationId, repositoryId = resolveStorageIds graceIds parameters
-                        let repositoryActor = Repository.CreateActorProxy organizationId repositoryId correlationId
+                        let _, repositoryId = resolveStorageIds graceIds parameters
+                        let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                         let! repositoryDto = repositoryActor.Get correlationId
 
                         match validateRepositoryExistsForStorageRequest repositoryId repositoryDto correlationId,
@@ -1729,8 +1622,11 @@ module Storage =
                                     return! context.WriteStringAsync $"{downloadUri}"
                 with
                 | ex ->
-                    context.SetStatusCode StatusCodes.Status500InternalServerError
-                    return! context.WriteTextAsync $"Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
+                    match AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context ex with
+                    | Some unavailable -> return! unavailable earlyReturn context
+                    | None ->
+                        context.SetStatusCode StatusCodes.Status500InternalServerError
+                        return! context.WriteTextAsync $"Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
             }
 
     /// Handles the Grace Server get content block upload uri request.
@@ -1777,8 +1673,20 @@ module Storage =
                     return! context.WriteTextAsync $"{getCurrentInstantExtended ()} Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
             }
 
-    /// Handles the Grace Server get content block download uri request.
-    let GetContentBlockDownloadUri: HttpHandler =
+    /// Handles the content block download uri request with the scoped metadata lookup and the read SAS signer it is
+    /// given.
+    let internal getContentBlockDownloadUriWith
+        (validatePlan: HttpContext -> RepositoryId -> GetContentBlockDownloadUriParameters -> CorrelationId -> Task<Result<unit, GraceError>>)
+        (scopedLookup: CorrelationId
+                           -> StoragePoolId
+                           -> RepositoryId
+                           -> RelativePath
+                           -> ManifestAddress
+                           -> ContentBlockAddress
+                           -> Task<ContentBlockMetadata option>)
+        (signReadUri: ContentBlockStoragePlacement -> CorrelationId -> Task<Result<Uri, GraceError>>)
+        : HttpHandler
+        =
         fun (next: HttpFunc) (context: HttpContext) ->
             task {
                 let correlationId = getCorrelationId context
@@ -1796,24 +1704,34 @@ module Storage =
                         match validateContentBlockDownloadRequestShape parameters correlationId with
                         | Error error -> return! context |> result400BadRequest error
                         | Ok () ->
-                            match! validateReachableContentBlockDownloadPlan context repositoryId parameters correlationId with
+                            match! validatePlan context repositoryId parameters correlationId with
                             | Error error -> return! context |> result400BadRequest error
                             | Ok () ->
-                                match! tryResolveContentBlockDownloadStoragePlacement repositoryId parameters correlationId with
+                                match! validateManifestForContentBlockDownload scopedLookup repositoryId parameters correlationId with
                                 | Error error -> return! context |> result400BadRequest error
                                 | Ok storagePlacement ->
-                                    match! createAzureContentBlockSasUriForPlacement storagePlacement azureBlobReadPermissions correlationId with
+                                    match! signReadUri storagePlacement correlationId with
                                     | Error error -> return! context |> result400BadRequest error
                                     | Ok downloadUri ->
                                         context.SetStatusCode StatusCodes.Status200OK
                                         return! context.WriteStringAsync downloadUri.AbsoluteUri
                 with
                 | ex ->
-                    context.SetStatusCode StatusCodes.Status500InternalServerError
-                    logToConsole $"Exception in GetContentBlockDownloadUri: {(ExceptionResponse.Create ex)}"
+                    match AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context ex with
+                    | Some unavailable -> return! unavailable earlyReturn context
+                    | None ->
+                        context.SetStatusCode StatusCodes.Status500InternalServerError
+                        logToConsole $"Exception in GetContentBlockDownloadUri: {(ExceptionResponse.Create ex)}"
 
-                    return! context.WriteTextAsync $"{getCurrentInstantExtended ()} Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
+                        return! context.WriteTextAsync $"{getCurrentInstantExtended ()} Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
             }
+
+    /// Handles the Grace Server get content block download uri request.
+    let GetContentBlockDownloadUri: HttpHandler =
+        getContentBlockDownloadUriWith
+            validateReachableContentBlockDownloadPlan
+            DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadata
+            (fun placement correlationId -> createAzureContentBlockSasUriForPlacement placement azureBlobReadPermissions correlationId)
 
     /// Discovers reusable ContentBlocks for key chunks without exposing a per-chunk existence oracle.
     let DiscoverContentBlocks: HttpHandler =
@@ -1843,8 +1761,8 @@ module Storage =
                             )
                     else
                         let graceIds = getGraceIds context
-                        let organizationId, repositoryId = resolveStorageIds graceIds parameters
-                        let repositoryActor = Repository.CreateActorProxy organizationId repositoryId correlationId
+                        let _, repositoryId = resolveStorageIds graceIds parameters
+                        let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                         let! repositoryDto = repositoryActor.Get correlationId
 
                         match validateRepositoryExistsForStorageRequest repositoryId repositoryDto correlationId with
@@ -1853,9 +1771,7 @@ module Storage =
                             match resolveRepositoryDedupeStoragePoolId repositoryDto correlationId with
                             | Error error -> return! context |> result400BadRequest error
                             | Ok storagePoolId ->
-                                let dedupeIndexActor = DedupeIndexActor.CreateActorProxy correlationId
-                                let! snapshot = dedupeIndexActor.Snapshot correlationId
-                                let result = DedupeIndex.discover storagePoolId keyChunkAddresses (getCurrentInstant ()) snapshot
+                                let! result = DedupeIndexActor.discover correlationId storagePoolId keyChunkAddresses
 
                                 return!
                                     context
@@ -1866,7 +1782,9 @@ module Storage =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create (getErrorMessage StorageError.ObjectStorageException) correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create (getErrorMessage StorageError.ObjectStorageException) correlationId)
             }
 
     /// Handles the Grace Server start manifest upload session request.
@@ -1880,7 +1798,7 @@ module Storage =
                     let! parameters = context.BindJsonAsync<StartManifestUploadSessionParameters>()
                     let ownerId = resolveOwnerId graceIds parameters
                     let organizationId, repositoryId = resolveStorageIds graceIds parameters
-                    let repositoryActor = Repository.CreateActorProxy organizationId repositoryId correlationId
+                    let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                     let! repositoryDto = repositoryActor.Get correlationId
 
                     match validateRepositoryExistsForStorageRequest repositoryId repositoryDto correlationId with
@@ -1910,8 +1828,10 @@ module Storage =
                                                     FileContentHash = parameters.FileContentHash
                                                     ExpectedSize = parameters.ExpectedSize
                                                     ChunkingSuiteId = parameters.ChunkingSuiteId
+                                                    BranchId = uploadBranch parameters
                                                     SamplingPolicySnapshot = parameters.SamplingPolicySnapshot
                                                     OperationId = parameters.OperationId
+                                                    LibraryPreparation = None
                                                 }
 
                                         return! handleUploadSessionCommand context parameters command correlationId
@@ -1922,7 +1842,7 @@ module Storage =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{exceptionResponse}" correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.Create $"{exceptionResponse}" correlationId)
             }
 
     /// Handles the Grace Server issue dedupe discovery request.
@@ -1960,16 +1880,15 @@ module Storage =
                             )
                     else
                         let! requestContext = createUploadSessionRequestContext context parameters correlationId
-                        let! scopeValidation = validateUploadSessionScope requestContext parameters correlationId true
+                        let! scopeValidation = validateUploadSessionScope requestContext parameters correlationId
 
                         match scopeValidation with
                         | Error error -> return! context |> result400BadRequest error
                         | Ok requestContext ->
                             let storagePoolId = requestContext.SessionForScope.StoragePoolId
-                            let dedupeIndexActor = DedupeIndexActor.CreateActorProxy correlationId
-                            let! records = dedupeIndexActor.Snapshot correlationId
+                            let! discovery = DedupeIndexActor.discover correlationId storagePoolId keyChunkAddresses
 
-                            match validateIssuedDedupeDiscoveryHints correlationId storagePoolId keyChunkAddresses hints records with
+                            match validateIssuedDedupeDiscoveryHints correlationId storagePoolId keyChunkAddresses hints discovery with
                             | Error error -> return! context |> result400BadRequest error
                             | Ok boundHints ->
                                 let command =
@@ -1999,7 +1918,7 @@ module Storage =
                     else
                         return!
                             context
-                            |> result500ServerError (GraceError.Create exceptionText correlationId)
+                            |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.Create exceptionText correlationId)
             }
 
     /// Handles the Grace Server claim reuse ranges request.
@@ -2026,7 +1945,7 @@ module Storage =
                             )
                     else
                         let! requestContext = createUploadSessionRequestContext context parameters correlationId
-                        let! scopeValidation = validateUploadSessionScope requestContext parameters correlationId true
+                        let! scopeValidation = validateUploadSessionScope requestContext parameters correlationId
 
                         match scopeValidation with
                         | Error error -> return! context |> result400BadRequest error
@@ -2095,7 +2014,7 @@ module Storage =
                     else
                         return!
                             context
-                            |> result500ServerError (GraceError.Create exceptionText correlationId)
+                            |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.Create exceptionText correlationId)
             }
 
     /// Handles the Grace Server register content block upload request.
@@ -2130,7 +2049,7 @@ module Storage =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{exceptionResponse}" correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.Create $"{exceptionResponse}" correlationId)
             }
 
     /// Handles the Grace Server confirm content block upload request.
@@ -2147,7 +2066,7 @@ module Storage =
                     | Ok normalizedContentBlockAddress ->
                         parameters.ContentBlockAddress <- normalizedContentBlockAddress
                         let! requestContext = createUploadSessionRequestContext context parameters correlationId
-                        let! scopeValidation = validateUploadSessionScope requestContext parameters correlationId true
+                        let! scopeValidation = validateUploadSessionScope requestContext parameters correlationId
 
                         match scopeValidation with
                         | Error error -> return! context |> result400BadRequest error
@@ -2215,35 +2134,22 @@ module Storage =
                                                             do! deleteContentBlockStagingPayload parameters.StoragePlacement correlationId
                                                             return! context |> result400BadRequest error
                                                         | Ok () ->
-                                                            match!
-                                                                materializeValidatedContentBlock
-                                                                    route
-                                                                    parameters.ContentBlockAddress
-                                                                    stagedPayload
-                                                                    correlationId
-                                                                with
-                                                            | Error error ->
-                                                                do! deleteContentBlockStagingPayload parameters.StoragePlacement correlationId
-                                                                return! context |> result400BadRequest error
-                                                            | Ok finalMaterialization ->
-                                                                let command =
-                                                                    UploadSessionCommand.ConfirmBlockUploaded
-                                                                        {
-                                                                            OperationId = parameters.OperationId
-                                                                            ContentBlockAddress = parameters.ContentBlockAddress
-                                                                            Payload = stagedPayload
-                                                                            StoragePlacement = finalMaterialization.StoragePlacement
-                                                                        }
+                                                            // No final placement exists yet. Only the session can admit the write.
+                                                            let command =
+                                                                UploadSessionCommand.ConfirmBlockUploaded
+                                                                    {
+                                                                        OperationId = parameters.OperationId
+                                                                        ContentBlockAddress = parameters.ContentBlockAddress
+                                                                        Payload = stagedPayload
+                                                                        StoragePlacement = ContentBlockStoragePlacement.Empty
+                                                                    }
 
-                                                                let! result = requestContext.UploadSessionActor.Handle command requestContext.Metadata
+                                                            let! result = requestContext.UploadSessionActor.Handle command requestContext.Metadata
+                                                            do! deleteContentBlockStagingPayload parameters.StoragePlacement correlationId
 
-                                                                match result with
-                                                                | Ok returnValue ->
-                                                                    do! deleteContentBlockStagingPayload parameters.StoragePlacement correlationId
-                                                                    return! context |> result200Ok returnValue
-                                                                | Error error ->
-                                                                    do! deleteContentBlockStagingPayload parameters.StoragePlacement correlationId
-                                                                    return! context |> result400BadRequest error
+                                                            match result with
+                                                            | Ok returnValue -> return! context |> result200Ok returnValue
+                                                            | Error error -> return! context |> result400BadRequest error
                 with
                 | ex ->
                     let exceptionResponse = ExceptionResponse.Create ex
@@ -2251,7 +2157,7 @@ module Storage =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{exceptionResponse}" correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.Create $"{exceptionResponse}" correlationId)
             }
 
     /// Handles the Grace Server finalize manifest upload request.
@@ -2263,7 +2169,7 @@ module Storage =
                 try
                     let! parameters = context.BindJsonAsync<FinalizeManifestUploadParameters>()
                     let! requestContext = createUploadSessionRequestContext context parameters correlationId
-                    let! scopeValidation = validateUploadSessionScope requestContext parameters correlationId true
+                    let! scopeValidation = validateUploadSessionScope requestContext parameters correlationId
 
                     match scopeValidation with
                     | Error error -> return! context |> result400BadRequest error
@@ -2336,7 +2242,7 @@ module Storage =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{exceptionResponse}" correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.Create $"{exceptionResponse}" correlationId)
             }
 
     /// Gets an upload URI for the specified file version that can be used by a Grace client.
@@ -2349,14 +2255,17 @@ module Storage =
 
                 try
                     let! parameters = context.BindJsonAsync<GetUploadUriParameters>()
-                    let organizationId, repositoryId = resolveStorageIds graceIds parameters
-                    let repositoryActor = Repository.CreateActorProxy organizationId repositoryId correlationId
+                    let _, repositoryId = resolveStorageIds graceIds parameters
+                    let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                     let! repositoryDto = repositoryActor.Get correlationId
 
                     for fileVersion in parameters.FileVersions do
                         let blobName = getWholeFileContentObjectKey fileVersion
                         let! uploadUri = getUriWithWriteSharedAccessSignature repositoryDto blobName correlationId
                         uris.Add(fileVersion.RelativePath, uploadUri)
+
+                    // Program installs the logger factory after Startup constructs the routes.
+                    let log = ApplicationContext.loggerFactory.CreateLogger("Storage.Server")
 
                     if log.IsEnabled(LogLevel.Debug) then
                         let sb = stringBuilderPool.Get()
@@ -2411,8 +2320,8 @@ module Storage =
                                 context
                                 |> result400BadRequest (GraceError.Create (getErrorMessage VersionHashError.InvalidBlake3Hash) correlationId)
                         else
-                            let organizationId, repositoryId = resolveStorageIds graceIds parameters
-                            let repositoryActor = Repository.CreateActorProxy organizationId repositoryId correlationId
+                            let _, repositoryId = resolveStorageIds graceIds parameters
+                            let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                             let! repositoryDto = repositoryActor.Get correlationId
 
                             let uploadMetadata = ConcurrentQueue<StorageParameterContracts.UploadMetadata>()
@@ -2468,7 +2377,9 @@ module Storage =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create (getErrorMessage StorageError.ObjectStorageException) correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create (getErrorMessage StorageError.ObjectStorageException) correlationId)
             }
 
     /// Deletes all documents from Cosmos DB. After calling, the web connection will time-out, but the method will continue to run until Cosmos DB is empty.

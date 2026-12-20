@@ -12,13 +12,19 @@
     },
     {
       "classification": "intentionallyExcludedOperationalSurface",
-      "reason": "Operational liveness, metrics, root HTML, and SignalR notification surfaces are runtime operations, not the public JSON API contract.",
+      "reason": "Operational liveness, metrics, root HTML, SignalR notifications, and internal SystemAdmin diagnostics and repairs are runtime operations, not the public JSON API contract.",
       "traceIds": [ "B-024", "B-041", "surf-host", "surf-startup-admin" ],
       "routes": [
         { "method": "GET", "path": "/" },
         { "method": "GET", "path": "/healthz" },
         { "method": "GET", "path": "/metrics" },
-        { "method": "GET", "path": "/notifications" }
+        { "method": "GET", "path": "/notifications" },
+        { "method": "POST", "path": "/admin/directory-version-size/diagnose" },
+        { "method": "POST", "path": "/admin/text-content-size/diagnose" },
+        { "method": "POST", "path": "/admin/artifact-size/diagnose" },
+        { "method": "POST", "path": "/admin/library-content-size/diagnose" },
+        { "method": "POST", "path": "/admin/manifest-contribution/diagnose" },
+        { "method": "POST", "path": "/admin/manifest-contribution/repair" }
       ]
     },
     {
@@ -93,17 +99,12 @@
       "reason": "Additional branch and repository management routes are implemented server operations but are not part of the current public OpenAPI surface.",
       "traceIds": [ "B-020", "B-024", "drift-003" ],
       "routes": [
-        { "method": "POST", "path": "/branch/assign" },
-        { "method": "POST", "path": "/branch/createExternal" },
         { "method": "POST", "path": "/branch/enableAssign" },
         { "method": "POST", "path": "/branch/enableAutoRebase" },
         { "method": "POST", "path": "/branch/enableExternal" },
         { "method": "POST", "path": "/branch/getDiffsForReferenceType" },
         { "method": "POST", "path": "/branch/getEvents" },
         { "method": "POST", "path": "/branch/getExternals" },
-        { "method": "POST", "path": "/branch/getRecursiveSize" },
-        { "method": "POST", "path": "/branch/getVersion" },
-        { "method": "POST", "path": "/branch/listContents" },
         { "method": "POST", "path": "/branch/revealReference" },
         { "method": "POST", "path": "/branch/setPromotionMode" },
         { "method": "POST", "path": "/branch/updateParentBranch" },

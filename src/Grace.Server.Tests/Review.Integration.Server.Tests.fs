@@ -72,16 +72,6 @@ module private ReviewIntegrationHelpers =
             return body
         }
 
-    /// Posts status contains to the running test server.
-    let postStatusContainsAsync<'P> route (parameters: 'P) (expectedStatus: HttpStatusCode) expectedText =
-        task {
-            let! response = postAsync route (createJsonContent parameters)
-            let! body = response.Content.ReadAsStringAsync()
-            Assert.That(response.StatusCode, Is.EqualTo(expectedStatus), body)
-            Assert.That(body, Does.Contain(expectedText))
-            return body
-        }
-
     /// Posts ok body contains to the running test server.
     let postOkBodyContainsAsync<'P> route (parameters: 'P) expectedText =
         task {
@@ -175,21 +165,10 @@ module private ReviewIntegrationHelpers =
         candidateScoped (CandidateProjectionParameters()) repositoryId candidateId
         |> postOkReturnAsync<CandidateProjectionSnapshotResult, CandidateProjectionParameters> "/review/candidate/get"
 
-    /// Defines candidate get current failure behavior for the surrounding tests used by the server integration review Integration scenario.
-    let candidateGetCurrentFailureAsync repositoryId candidateId =
-        candidateScoped (CandidateProjectionParameters()) repositoryId candidateId
-        |> fun parameters -> postStatusContainsAsync "/review/candidate/get" parameters HttpStatusCode.InternalServerError "deriveCandidateRequiredActions"
-
     /// Defines candidate required actions behavior for the surrounding tests used by the server integration review Integration scenario.
     let candidateRequiredActionsAsync repositoryId candidateId =
         candidateScoped (CandidateProjectionParameters()) repositoryId candidateId
         |> postOkReturnAsync<CandidateRequiredActionsResult, CandidateProjectionParameters> "/review/candidate/required-actions"
-
-    /// Defines candidate required actions current failure behavior for the surrounding tests used by the server integration review Integration scenario.
-    let candidateRequiredActionsCurrentFailureAsync repositoryId candidateId =
-        candidateScoped (CandidateProjectionParameters()) repositoryId candidateId
-        |> fun parameters ->
-            postStatusContainsAsync "/review/candidate/required-actions" parameters HttpStatusCode.InternalServerError "deriveCandidateRequiredActions"
 
     /// Defines candidate attestations behavior for the surrounding tests used by the server integration review Integration scenario.
     let candidateAttestationsAsync repositoryId candidateId =
@@ -201,15 +180,10 @@ module private ReviewIntegrationHelpers =
         candidateScoped (CandidateProjectionParameters()) repositoryId candidateId
         |> postOkReturnAsync<ReviewModels.ReviewReportResult, CandidateProjectionParameters> "/review/report/get"
 
-    /// Defines review report current failure behavior for the surrounding tests used by the server integration review Integration scenario.
-    let reviewReportCurrentFailureAsync repositoryId candidateId =
-        candidateScoped (CandidateProjectionParameters()) repositoryId candidateId
-        |> fun parameters -> postStatusContainsAsync "/review/report/get" parameters HttpStatusCode.InternalServerError "deriveCandidateRequiredActions"
-
     /// Defines retry behavior for the surrounding tests used by the server integration review Integration scenario.
     let retryAsync repositoryId candidateId =
         let parameters = candidateScoped (CandidateProjectionParameters()) repositoryId candidateId
-        postBadRequestContainsAsync<CandidateProjectionParameters> "/review/candidate/retry" parameters "no policy snapshot is currently available"
+        postBadRequestContainsAsync<CandidateProjectionParameters> "/review/candidate/retry" parameters "no policy snapshot is currently available."
 
     /// Defines cancel behavior for the surrounding tests used by the server integration review Integration scenario.
     let cancelAsync repositoryId candidateId =
@@ -220,7 +194,7 @@ module private ReviewIntegrationHelpers =
     let gateRerunAsync repositoryId candidateId =
         let parameters = candidateScoped (CandidateGateRerunParameters()) repositoryId candidateId
         parameters.Gate <- "required-validation"
-        postOkBodyContainsAsync<CandidateGateRerunParameters> "/review/candidate/gate-rerun" parameters "deterministic promotion-set recompute"
+        postOkReturnAsync<CandidateActionResult, CandidateGateRerunParameters> "/review/candidate/gate-rerun" parameters
 
     /// Defines deepen stub behavior for the surrounding tests used by the server integration review Integration scenario.
     let deepenStubAsync repositoryId promotionSetId =
@@ -254,13 +228,36 @@ type ReviewRouteIntegrationTests() =
 
             Assert.That(identitySourceSections, Does.Contain("identity"))
 
-            let! candidate = ReviewIntegrationHelpers.candidateGetAsync repositoryId promotionSetId
-            Assert.That(candidate.Identity.PromotionSetId, Is.EqualTo(promotionSetId))
-            Assert.That(candidate.QueueState, Is.EqualTo(ProjectionSourceStates.NotAvailable))
-            Assert.That(candidate.RequiredActions, Does.Contain("RetryComputation"))
-            Assert.That(candidate.RequiredActions, Does.Contain("ConfirmValidationSummary"))
-            Assert.That(candidate.Diagnostics, Does.Contain("Queue state is unavailable for this candidate."))
-            Assert.That(candidate.Diagnostics, Does.Contain("Review notes are not available for this candidate."))
+            let! snapshot = ReviewIntegrationHelpers.candidateGetAsync repositoryId promotionSetId
+            Assert.That(snapshot.Identity.PromotionSetId, Is.EqualTo(promotionSetId))
+            Assert.That(snapshot.QueueState, Is.EqualTo(ProjectionSourceStates.NotAvailable))
+            Assert.That(snapshot.Diagnostics, Does.Contain("Queue state is unavailable for this candidate."))
+            Assert.That(snapshot.Diagnostics, Does.Contain("Review notes are not available for this candidate."))
+            Assert.That(snapshot.PromotionSetStatus, Is.EqualTo("Ready"))
+            Assert.That(snapshot.StepsComputationStatus, Is.EqualTo("NotComputed"))
+
+            Assert.That(
+                snapshot.RequiredActions,
+                Is.EqualTo(
+                    [
+                        "RetryComputation"
+                        "ConfirmValidationSummary"
+                    ]
+                )
+            )
+
+            Assert.That(
+                snapshot.SourceStates
+                |> List.map (fun source -> source.Section),
+                Is.EqualTo(
+                    [
+                        "identity"
+                        "promotionSet"
+                        "queue"
+                        "review"
+                    ]
+                )
+            )
 
             do! ReviewIntegrationHelpers.checkpointAsync repositoryId promotionSetId reviewedUpToReferenceId policySnapshotId
 
@@ -270,10 +267,9 @@ type ReviewRouteIntegrationTests() =
 
             let! _ = ReviewIntegrationHelpers.resolveMissingFindingAsync repositoryId promotionSetId (Guid.NewGuid().ToString())
 
-            let! requiredActions = ReviewIntegrationHelpers.candidateRequiredActionsAsync repositoryId promotionSetId
-            Assert.That(requiredActions.Identity.PromotionSetId, Is.EqualTo(promotionSetId))
-            Assert.That(requiredActions.RequiredActions, Does.Contain("RetryComputation"))
-            Assert.That(requiredActions.RequiredActions, Does.Contain("ConfirmValidationSummary"))
+            let! actions = ReviewIntegrationHelpers.candidateRequiredActionsAsync repositoryId promotionSetId
+            Assert.That(actions.Identity.PromotionSetId, Is.EqualTo(promotionSetId))
+            Assert.That(actions.RequiredActions, Is.EqualTo(snapshot.RequiredActions))
 
             let! attestations = ReviewIntegrationHelpers.candidateAttestationsAsync repositoryId promotionSetId
             Assert.That(attestations.Identity.CandidateId, Is.EqualTo(promotionSetId))
@@ -302,11 +298,29 @@ type ReviewRouteIntegrationTests() =
             Assert.That(attestationSourceSections[2], Is.EqualTo("checkpoint"))
 
             let! report = ReviewIntegrationHelpers.reviewReportAsync repositoryId promotionSetId
-            Assert.That(report.SectionOrder[0], Is.EqualTo(ReviewModels.ReviewReportSections.CandidateAndPromotionSet))
-            Assert.That(report.SectionOrder[1], Is.EqualTo(ReviewModels.ReviewReportSections.QueueAndRequiredActions))
+            Assert.That(report.SectionOrder, Is.EqualTo(ReviewModels.ReviewReportSections.Ordered))
+
+            Assert.That(
+                report.Sections
+                |> List.map (fun section -> section.Section),
+                Is.EqualTo(report.SectionOrder)
+            )
+
+            let entry key =
+                report.Sections
+                |> List.collect (fun section -> section.Entries)
+                |> List.find (fun item -> item.Key = key)
+                |> fun item -> item.Values
+
+            Assert.That(entry "PromotionSetId", Is.EqualTo([ promotionSetId ]))
+            Assert.That(entry "LatestCheckpoint", Is.EqualTo([ attestations.Attestations[1].Detail ]))
+
             let! _ = ReviewIntegrationHelpers.retryAsync repositoryId promotionSetId
             let! _ = ReviewIntegrationHelpers.cancelAsync repositoryId promotionSetId
-            let! _ = ReviewIntegrationHelpers.gateRerunAsync repositoryId promotionSetId
+            let! rerun = ReviewIntegrationHelpers.gateRerunAsync repositoryId promotionSetId
+            Assert.That(rerun.Identity.PromotionSetId, Is.EqualTo(promotionSetId))
+            Assert.That(rerun.Action, Is.EqualTo("gate-rerun"))
+            Assert.That(rerun.AppliedOperations, Is.EqualTo([ "PromotionSet.RecomputeStepsIfStale" ]))
             let! _ = ReviewIntegrationHelpers.deepenStubAsync repositoryId promotionSetId
 
             return ()

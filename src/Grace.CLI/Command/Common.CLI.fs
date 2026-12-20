@@ -9,6 +9,7 @@ open Grace.Shared.Validation.Errors
 open Grace.Shared.Client.Configuration
 open Grace.Shared.Resources.Text
 open Grace.Types.Common
+open Grace.Types.Reference
 open Grace.Types.Webhooks
 open Grace.Shared.Utilities
 open Spectre.Console
@@ -31,6 +32,16 @@ module Common =
 
     /// Clears process-local lifecycle warning suppression so tests and repeated invocations can render warnings again.
     let resetLifecycleWarningSuppression () = renderedLifecycleWarnings <- HashSet<string>(StringComparer.OrdinalIgnoreCase)
+
+    /// Selects concrete typed-slot Reference IDs so canonical absence sentinels never reach a Reference mutation or lookup boundary.
+    let concreteReferenceIds (references: seq<ReferenceDto>) =
+        references
+        |> Seq.choose (fun referenceDto ->
+            if referenceDto.ReferenceId = ReferenceId.Empty then
+                None
+            else
+                Some referenceDto.ReferenceId)
+        |> Seq.toList
 
     /// Executes the parameter base command by binding ParseResult values to the SDK request and CLI output contract.
     type ParameterBase() =
@@ -84,6 +95,7 @@ module Common =
                 FileCount: int option
                 TotalFileSize: int64 option
                 RootSha256Hash: string option
+                RootBlake3Hash: string option
             }
 
         /// Models connect dto values passed between the parser and common handlers.
@@ -151,6 +163,43 @@ module Common =
                 NewDirectoryVersions: MaintenanceScanDirectoryVersionDto array
             }
 
+        /// Models one durable Watch journal row emitted by maintenance show-journal.
+        type MaintenanceJournalRowDto =
+            {
+                Sequence: int64
+                CreatedAtUnixTicks: int64
+                State: string
+                DifferenceType: string
+                FileSystemEntryType: string
+                RelativePath: string option
+                QuarantineReason: string option
+            }
+
+        /// Models filtered durable Watch journal diagnostics for maintenance show-journal.
+        type MaintenanceShowJournalDto =
+            {
+                DbPath: string
+                AppliedThroughSequence: int64
+                AllocatedSequence: int64
+                TotalRows: int64
+                RowCount: int
+                StateFilter: string
+                PathFilter: string option
+                Limit: int
+                Rows: MaintenanceJournalRowDto array
+            }
+
+        /// Models the scoped durable Watch journal reset result for maintenance clear-journal.
+        type MaintenanceClearJournalDto =
+            {
+                DbPath: string
+                RowsDeleted: int64
+                AppliedThroughSequenceBefore: int64
+                AppliedThroughSequenceAfter: int64
+                AllocatedSequenceBefore: int64
+                AllocatedSequenceAfter: int64
+            }
+
         /// Defines structured data exchanged by CLI helpers.
         type DoctorCheckDto = { Id: string; Category: string; Title: string; Description: string; DefaultEnabled: bool; SupportsOffline: bool }
 
@@ -186,6 +235,35 @@ module Common =
         | Minimal
         | Silent
         | Verbose
+
+        /// Every output format, in declaration order.
+        static member All =
+            [|
+                Normal
+                Json
+                Minimal
+                Silent
+                Verbose
+            |]
+
+        /// The name Grace accepts for this output format on the command line.
+        member this.Name =
+            match this with
+            | Normal -> nameof OutputFormat.Normal
+            | Json -> nameof OutputFormat.Json
+            | Minimal -> nameof OutputFormat.Minimal
+            | Silent -> nameof OutputFormat.Silent
+            | Verbose -> nameof OutputFormat.Verbose
+
+        /// Every output format name, in declaration order, so option validation doesn't reflect over the union at startup.
+        static member Names =
+            OutputFormat.All
+            |> Array.map (fun format -> format.Name)
+
+        /// Parses an output format name case-insensitively without reflection; None when the name isn't an output format.
+        static member TryParse(value: string) =
+            OutputFormat.All
+            |> Array.tryFind (fun format -> String.Equals(format.Name, value, StringComparison.OrdinalIgnoreCase))
 
     /// Adds an option (i.e. parameter) to a command, so you can do cool stuff like `|> addOption Options.someOption |> addOption Options.anotherOption`.
     let addOption (option: Option) (command: Command) =
@@ -229,7 +307,7 @@ module Common =
                 Recursive = true,
                 DefaultValueFactory = (fun _ -> "Normal")
             ))
-                .AcceptOnlyFromAmong(listCases<OutputFormat> ())
+                .AcceptOnlyFromAmong(OutputFormat.Names)
 
         let schema =
             new Option<bool>(
@@ -314,6 +392,13 @@ module Common =
             else
                 blake3Display
 
+        /// Formats the root version hash summary line: BLAKE3 by default, with SHA-256 only when --show-sha256 asks for it.
+        /// A missing BLAKE3 value renders as unavailable; SHA-256 never stands in for it.
+        let formatRootVersionHashSummary (hashDisplayMode: VersionHashDisplayMode) (blake3Hash: Blake3Hash option) (sha256Hash: Sha256Hash option) =
+            let blake3Hash = blake3Hash |> Option.defaultValue String.Empty
+            let sha256Hash = sha256Hash |> Option.defaultValue String.Empty
+            $"Root BLAKE3 version hash: {formatVersionHashPair hashDisplayMode blake3Hash sha256Hash}"
+
         /// Evaluates is hex against parsed options and command state.
         let private isHex value =
             value
@@ -360,14 +445,13 @@ module Common =
 
         /// Defines the shared explicit option value parser option used by multiple Grace commands.
         let private explicitOptionValue (optionName: string) algorithm (parseResult: ParseResult) =
-            let result = parseResult.GetResult(optionName)
+            let result = getResultByName parseResult optionName
 
             if isNull result then
                 None
             else
-                match
-                    parseResult.GetValue<string>(optionName)
-                    |> normalizeVersionHashPrefix algorithm optionName
+                match getValueByName<string> parseResult optionName
+                      |> normalizeVersionHashPrefix algorithm optionName
                     with
                 | Ok normalized -> Some normalized
                 | Error _ -> None
@@ -396,19 +480,21 @@ module Common =
         /// Normalizes bind version hash display mode values used by hash-based version lookup and display options.
         let bindVersionHashDisplayMode (parseResult: ParseResult) =
             /// Evaluates has option against parsed options and command state.
-            let hasOption (optionName: string) = not <| isNull (parseResult.GetResult(optionName))
+            let hasOption (optionName: string) =
+                not
+                <| isNull (getResultByName parseResult optionName)
 
             let fullHashes =
                 hasOption OptionName.FullHashes
-                && parseResult.GetValue<bool>(OptionName.FullHashes)
+                && getValueByName<bool> parseResult OptionName.FullHashes
 
             let showSha256 =
                 hasOption OptionName.ShowSha256
-                && parseResult.GetValue<bool>(OptionName.ShowSha256)
+                && getValueByName<bool> parseResult OptionName.ShowSha256
 
             let deprecatedFullSha =
                 hasOption OptionName.FullSha
-                && parseResult.GetValue<bool>(OptionName.FullSha)
+                && getValueByName<bool> parseResult OptionName.FullSha
 
             { FullHashes = fullHashes || deprecatedFullSha; ShowSha256 = showSha256 || deprecatedFullSha; UsedDeprecatedFullSha = deprecatedFullSha }
 
@@ -453,7 +539,7 @@ module Common =
         if isNull parseResult then
             None
         else
-            let result = parseResult.GetResult(OptionName.Source)
+            let result = getResultByName parseResult OptionName.Source
 
             if isNull result then
                 None
@@ -464,7 +550,7 @@ module Common =
                     if optionResult.Implicit then
                         None
                     else
-                        parseResult.GetValue<string>(OptionName.Source)
+                        getValueByName<string> parseResult OptionName.Source
                         |> normalizeSource
                 with
                 | :? InvalidOperationException -> None
@@ -481,8 +567,8 @@ module Common =
     module Validations =
         /// Checks that a given name option is a valid Grace name. If the option is not present, it does not return an error.
         let mustBeAValidGraceName<'T when 'T :> IErrorDiscriminatedUnion> (parseResult: ParseResult) (optionName: string) (error: 'T) =
-            let result = parseResult.GetResult(optionName)
-            let value = parseResult.GetValue<string>(optionName)
+            let result = getResultByName parseResult optionName
+            let value = getValueByName<string> parseResult optionName
 
             if result <> null
                && not <| Constants.GraceNameRegex.IsMatch(value) then
@@ -491,7 +577,7 @@ module Common =
                 Ok(parseResult)
 
         let ``Option must be present`` (optionName: string) (error: IErrorDiscriminatedUnion) (parseResult: ParseResult) =
-            let result = parseResult.GetResult(optionName)
+            let result = getResultByName parseResult optionName
 
             if isNull result then
                 Error(GraceError.Create (getErrorMessage error) (parseResult |> getCorrelationId))
@@ -519,9 +605,9 @@ module Common =
 
             // Only perform this validation if the command has an OwnerId option.
             if command.Options.Any(fun option -> option.Name = OptionName.OwnerId) then
-                let ownerIdResult = parseResult.GetResult(OptionName.OwnerId) :?> OptionResult
-                let ownerId = parseResult.GetValue<Guid>(OptionName.OwnerId)
-                let ownerName = parseResult.GetValue<string>(OptionName.OwnerName)
+                let ownerIdResult = getResultByName parseResult OptionName.OwnerId :?> OptionResult
+                let ownerId = getValueByName<Guid> parseResult OptionName.OwnerId
+                let ownerName = getValueByName<string> parseResult OptionName.OwnerName
 
                 let isOk =
                     ownerIdResult.Implicit
@@ -540,8 +626,8 @@ module Common =
             let command = parseResult.CommandResult.Command
             // Only perform this validation if the command has an OrganizationId option.
             if command.Options.Any(fun option -> option.Name = OptionName.OrganizationId) then
-                let organizationId = parseResult.GetValue<Guid>(OptionName.OrganizationId)
-                let organizationName = parseResult.GetValue<string>(OptionName.OrganizationName)
+                let organizationId = getValueByName<Guid> parseResult OptionName.OrganizationId
+                let organizationName = getValueByName<string> parseResult OptionName.OrganizationName
 
                 if
                     organizationId = Guid.Empty
@@ -561,8 +647,8 @@ module Common =
             let command = parseResult.CommandResult.Command
             // Only perform this validation if the command has a RepositoryId option.
             if command.Options.Any(fun option -> option.Name = OptionName.RepositoryId) then
-                let repositoryId = parseResult.GetValue<Guid>(OptionName.RepositoryId)
-                let repositoryName = parseResult.GetValue<string>(OptionName.RepositoryName)
+                let repositoryId = getValueByName<Guid> parseResult OptionName.RepositoryId
+                let repositoryName = getValueByName<string> parseResult OptionName.RepositoryName
 
                 if
                     repositoryId = Guid.Empty
@@ -579,8 +665,8 @@ module Common =
             let command = parseResult.CommandResult.Command
             // Only perform this validation if the command has a BranchId option.
             if command.Options.Any(fun option -> option.Name = OptionName.BranchId) then
-                let branchId = parseResult.GetValue<Guid>(OptionName.BranchId)
-                let branchName = parseResult.GetValue<string>(OptionName.BranchName)
+                let branchId = getValueByName<Guid> parseResult OptionName.BranchId
+                let branchName = getValueByName<string> parseResult OptionName.BranchName
 
                 if
                     branchId = Guid.Empty
@@ -619,10 +705,7 @@ module Common =
                 // The command had an output option set, so we check if it matches the expected output format.
                 let formatFromCommand = parseResult.GetValue<string>(Options.output)
 
-                if outputFormat = discriminatedUnionFromString<OutputFormat>(
-                    formatFromCommand
-                )
-                    .Value then
+                if outputFormat = OutputFormat.TryParse(formatFromCommand).Value then
                     true
                 else
                     false
@@ -636,7 +719,7 @@ module Common =
         if isNull parseResult then
             None
         else
-            let result = parseResult.GetResult(OptionName.Select)
+            let result = getResultByName parseResult OptionName.Select
 
             if isNull result then
                 None
@@ -696,21 +779,73 @@ module Common =
             OptionName.BranchName
         ]
 
+    /// Describes how an omitted hierarchy identity is presented before command-time resolution.
+    type internal HierarchyIdentityDefaultDisplay = { OptionAlias: string; CurrentDisplay: string; CreateDisplay: string; CreateParentCommand: string }
+
+    /// Defines the shared, configuration-independent hierarchy identity presentation used by help and verbose output.
+    let internal hierarchyIdentityDefaultDisplays =
+        [
+            { OptionAlias = OptionName.OwnerId; CurrentDisplay = "current OwnerId"; CreateDisplay = "new Guid"; CreateParentCommand = "owner" }
+            {
+                OptionAlias = OptionName.OrganizationId
+                CurrentDisplay = "current OrganizationId"
+                CreateDisplay = "new Guid"
+                CreateParentCommand = "organization"
+            }
+            { OptionAlias = OptionName.RepositoryId; CurrentDisplay = "current RepositoryId"; CreateDisplay = "new Guid"; CreateParentCommand = "repository" }
+            { OptionAlias = OptionName.BranchId; CurrentDisplay = "current BranchId"; CreateDisplay = "new Guid"; CreateParentCommand = "branch" }
+        ]
+
+    /// Returns the symbolic human display for an omitted GUID option without resolving configuration or generating an identity.
+    let private tryGetImplicitGuidDisplay (parseResult: ParseResult) (option: Option) (value: obj) =
+        let optionResult = getResultByName parseResult option.Name :?> OptionResult
+
+        if isNull optionResult
+           || not optionResult.Implicit
+           || not (value :? Guid)
+           || unbox<Guid> value <> Guid.Empty then
+            None
+        else
+            match hierarchyIdentityDefaultDisplays
+                  |> List.tryFind (fun display -> display.OptionAlias = option.Name)
+                with
+            | Some display ->
+                let isCreate = parseResult.CommandResult.Command.Name.Equals("create", StringComparison.OrdinalIgnoreCase)
+
+                let createsThisIdentity =
+                    isCreate
+                    && parseResult
+                        .CommandResult
+                        .Command
+                        .Parents
+                        .OfType<Command>()
+                        .Any(fun parent -> parent.Name.Equals(display.CreateParentCommand, StringComparison.OrdinalIgnoreCase))
+
+                if createsThisIdentity then
+                    Some display.CreateDisplay
+                else
+                    Some display.CurrentDisplay
+            | None -> Some "not supplied"
+
     /// Resolves shared CLI should show resolved values values from parse results, configuration, or Grace identifiers.
     let private shouldShowResolvedValues (parseResult: ParseResult) =
         resolvedValueOptionNames
         |> List.exists (isOptionPresent parseResult)
 
     /// Tries to map build resolved values text and returns a GraceError instead of throwing on unsupported input.
-    let private tryBuildResolvedValuesText (parseResult: ParseResult) =
+    let private tryBuildResolvedValuesText (parseResult: ParseResult) (resolvedGraceIds: GraceIds option) =
         if
             isNull parseResult
-            || not (configurationFileExists ())
+            || (resolvedGraceIds.IsNone
+                && not (configurationFileExists ()))
             || not (shouldShowResolvedValues parseResult)
         then
             None
         else
-            let graceIds = Services.getNormalizedIdsAndNames parseResult
+            let graceIds =
+                resolvedGraceIds
+                |> Option.defaultWith (fun () -> Services.getNormalizedIdsAndNames parseResult)
+
             let sb = stringBuilderPool.Get()
 
             try
@@ -740,8 +875,8 @@ module Common =
             finally
                 stringBuilderPool.Return sb
 
-    /// Prints the ParseResult with markup.
-    let printParseResult (parseResult: ParseResult) =
+    /// Prints the ParseResult with symbolic implicit GUIDs and optional command-resolved hierarchy values.
+    let printParseResultWithResolvedValues (parseResult: ParseResult) (resolvedGraceIds: GraceIds option) =
         if not <| isNull parseResult then
             let sb = stringBuilderPool.Get()
 
@@ -755,7 +890,7 @@ module Common =
 
                 /// Tries to map get value and returns a GraceError instead of throwing on unsupported input.
                 let tryGetValue (option: Option) =
-                    let result = parseResult.GetResult(option.Name)
+                    let result = getResultByName parseResult option.Name
 
                     if isNull result then
                         None
@@ -766,23 +901,48 @@ module Common =
                         with
                         | :? InvalidOperationException -> None
 
-                for option in optionList do
-                    match tryGetValue option with
-                    | Some value ->
-                        if option.ValueType.IsArray then
-                            sb.AppendLine($"{option.Name}: {serialize value}")
-                            |> ignore
-                        else
-                            sb.AppendLine($"{option.Name}: {value}") |> ignore
-                    | None -> ()
+                let mutable synopsis = parseResult.ToString()
 
-                AnsiConsole.MarkupLine($"[{Colors.Verbose}]{escapeBrackets (parseResult.ToString())}[/]")
+                for option in optionList do
+                    if option.Name = OptionName.CorrelationId then
+                        let correlationId = getCorrelationId parseResult
+
+                        synopsis <-
+                            synopsis.Replace(
+                                $"{option.Name} <{parseResult.GetValue(option.Name)}>",
+                                $"{option.Name} <{correlationId}>",
+                                StringComparison.Ordinal
+                            )
+
+                        sb.AppendLine($"{option.Name}: {correlationId}")
+                        |> ignore
+                    else
+                        match tryGetValue option with
+                        | Some value ->
+                            match tryGetImplicitGuidDisplay parseResult option value with
+                            | Some display ->
+                                synopsis <- synopsis.Replace($"{option.Name} <{value}>", $"{option.Name} <{display}>", StringComparison.Ordinal)
+
+                                sb.AppendLine($"{option.Name}: {display}")
+                                |> ignore
+                            | None ->
+                                if option.ValueType.IsArray then
+                                    sb.AppendLine($"{option.Name}: {serialize value}")
+                                    |> ignore
+                                else
+                                    sb.AppendLine($"{option.Name}: {value}") |> ignore
+                        | None when option.ValueType = typeof<Guid> ->
+                            sb.AppendLine($"{option.Name}: not supplied")
+                            |> ignore
+                        | None -> ()
+
+                AnsiConsole.MarkupLine($"[{Colors.Verbose}]{escapeBrackets synopsis}[/]")
                 AnsiConsole.WriteLine()
                 AnsiConsole.MarkupLine($"[{Colors.Verbose}]Parameter values:[/]")
                 AnsiConsole.MarkupLine($"[{Colors.Verbose}]{escapeBrackets (sb.ToString())}[/]")
                 AnsiConsole.WriteLine()
 
-                match tryBuildResolvedValuesText parseResult with
+                match tryBuildResolvedValuesText parseResult resolvedGraceIds with
                 | Some resolvedValues ->
                     AnsiConsole.MarkupLine($"[{Colors.Verbose}]Resolved values:[/]")
                     AnsiConsole.MarkupLine($"[{Colors.Verbose}]{escapeBrackets resolvedValues}[/]")
@@ -790,6 +950,30 @@ module Common =
                 | None -> ()
             finally
                 stringBuilderPool.Return sb
+
+    /// Prints the ParseResult with markup using configuration-backed hierarchy resolution when available.
+    let printParseResult (parseResult: ParseResult) = printParseResultWithResolvedValues parseResult None
+
+    /// Resolves one create-owned hierarchy identity exactly once while preserving explicit IDs and all parsed names.
+    let internal resolveCreateGraceIdsWith (newGuid: unit -> Guid) (createdIdOptionName: string) (parseResult: ParseResult) =
+        let graceIds = Services.getNormalizedIdsAndNames parseResult
+        let optionResult = getResultByName parseResult createdIdOptionName :?> OptionResult
+
+        if isNull optionResult || not optionResult.Implicit then
+            graceIds
+        else
+            let createdId = newGuid ()
+            let createdIdString = createdId.ToString()
+
+            match createdIdOptionName with
+            | OptionName.OwnerId -> { graceIds with OwnerId = createdId; OwnerIdString = createdIdString }
+            | OptionName.OrganizationId -> { graceIds with OrganizationId = createdId; OrganizationIdString = createdIdString }
+            | OptionName.RepositoryId -> { graceIds with RepositoryId = createdId; RepositoryIdString = createdIdString }
+            | OptionName.BranchId -> { graceIds with BranchId = createdId; BranchIdString = createdIdString }
+            | _ -> invalidArg (nameof createdIdOptionName) $"{createdIdOptionName} is not a create-owned hierarchy identity option."
+
+    /// Resolves one create-owned hierarchy identity for command output, local reporting, and request construction.
+    let resolveCreateGraceIds createdIdOptionName parseResult = resolveCreateGraceIdsWith Guid.NewGuid createdIdOptionName parseResult
 
     /// Prints AnsiConsole markup to the console.
     let writeMarkup (markup: IRenderable) =
@@ -971,9 +1155,10 @@ module Common =
     /// Prints output to the console, depending on the output format.
     let renderOutput (parseResult: ParseResult) (result: GraceResult<'T>) =
         let outputFormat =
-            discriminatedUnionFromString<OutputFormat>(
-                parseResult.GetValue(Options.output)
-            )
+            OutputFormat
+                .TryParse(
+                    parseResult.GetValue(Options.output)
+                )
                 .Value
 
         match result with
@@ -1009,6 +1194,18 @@ module Common =
                 0
         | Error error ->
             renderLifecycleWarningOnce parseResult outputFormat error.Properties
+
+            // A 400 reaches the CLI with the server's GraceError serialized inside Error, so a typed missing answer's ids
+            // would only appear inside that text. Lift them into this error's properties so JSON output carries them.
+            let error =
+                match Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error with
+                | [||] ->
+                    match Grace.CLI.Services.missingDirectoryVersionIds error with
+                    | [||] -> error
+                    | missingIds ->
+                        error
+                        |> Grace.Types.DirectoryVersion.MissingDirectoryVersions.addTo missingIds
+                | _ -> error
 
             let json =
                 if error.Error.Contains("Stack trace") then

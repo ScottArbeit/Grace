@@ -20,8 +20,8 @@ type VisibilityCallerAudience =
 /// Describes caller authority that must be evaluated against the exact resource being considered.
 type VisibilityResourceAudience =
     {
-        /// Caller has branch-scoped administration authority for this branch.
-        HasBranchAdministration: bool
+        /// Caller holds a role assigned at this Branch's own scope.
+        HasBranchScopeRole: bool
         /// Caller is an explicit reviewer for this resource.
         IsExplicitReviewer: bool
         /// Caller is an explicit maintainer for this resource.
@@ -29,12 +29,12 @@ type VisibilityResourceAudience =
     }
 
     /// No resource-specific authority has been established for the candidate.
-    static member None = { HasBranchAdministration = false; IsExplicitReviewer = false; IsExplicitMaintainer = false }
+    static member None = { HasBranchScopeRole = false; IsExplicitReviewer = false; IsExplicitMaintainer = false }
 
 /// Carries the persisted visibility facts shared by branches, references, and promotion sets.
 type VisibilityResource<'AuthorityKey> =
     {
-        /// Route-local identifier used to evaluate reviewer, maintainer, or branch administration authority per candidate.
+        /// Route-local identifier used to evaluate reviewer, maintainer, or Branch-scope role authority per candidate.
         AuthorityKey: 'AuthorityKey
         /// Public or private visibility recorded on the authoritative resource.
         Visibility: ResourceVisibility
@@ -75,7 +75,7 @@ type VisibleWindow<'Resource> =
 module VisibilityAuthorization =
 
     /// Determines whether the caller is part of the explicit or elevated audience for a contributor-owned hidden resource.
-    let private hasContributorAudience includeBranchAdministration (caller: VisibilityCallerAudience) resolveResourceAudience resource =
+    let private hasContributorAudience includeBranchScopeRole (caller: VisibilityCallerAudience) resolveResourceAudience resource =
         let resourceAudience = resolveResourceAudience resource
 
         let isCreator =
@@ -86,8 +86,8 @@ module VisibilityAuthorization =
         isCreator
         || resourceAudience.IsExplicitReviewer
         || resourceAudience.IsExplicitMaintainer
-        || (includeBranchAdministration
-            && resourceAudience.HasBranchAdministration)
+        || (includeBranchScopeRole
+            && resourceAudience.HasBranchScopeRole)
         || caller.HasRepositoryAdministration
         || caller.HasSecurityAdministration
 

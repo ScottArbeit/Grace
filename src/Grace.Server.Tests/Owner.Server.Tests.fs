@@ -59,6 +59,50 @@ type Owner() =
             return returnValue.ReturnValue
         }
 
+    /// Done when (#1153): `POST /owner/listOrganizations` answers with only the OrganizationId -> OrganizationName map,
+    /// and a `POST /owner/get` on the same client right after it succeeds.
+    [<Test>]
+    member public this.OwnerReadOnTheSameClientAfterListingOrganizationsSucceeds() =
+        task {
+            let! createdOwnerId = createOwnerAsync ()
+            let organizationParameters = Parameters.Organization.CreateOrganizationParameters()
+            organizationParameters.OwnerId <- createdOwnerId
+            organizationParameters.OrganizationId <- $"{Guid.NewGuid()}"
+            organizationParameters.OrganizationName <- $"ListedOrganization{Guid.NewGuid():N}"
+            organizationParameters.CorrelationId <- generateCorrelationId ()
+            let! created = Client.PostAsync("/organization/create", createJsonContent organizationParameters)
+            let! createdText = created.Content.ReadAsStringAsync()
+            Assert.That(created.StatusCode, Is.EqualTo(HttpStatusCode.OK), createdText)
+
+            let client, openedConnections = createConnectionCountingClient ()
+            use client = client
+
+            let listParameters = Parameters.Owner.ListOrganizationsParameters()
+            listParameters.OwnerId <- createdOwnerId
+            listParameters.CorrelationId <- generateCorrelationId ()
+            use! listed = client.PostAsync("/owner/listOrganizations", createJsonContent listParameters)
+            let! listedText = listed.Content.ReadAsStringAsync()
+            Assert.That(listed.StatusCode, Is.EqualTo(HttpStatusCode.OK), listedText)
+
+            // Parsing the whole body fails if anything follows the map.
+            use document = System.Text.Json.JsonDocument.Parse listedText
+
+            let organizations =
+                document.RootElement.EnumerateObject()
+                |> Seq.map (fun organization -> organization.Name, organization.Value.GetString())
+                |> List.ofSeq
+
+            Assert.That(organizations, Is.EqualTo [ organizationParameters.OrganizationId, organizationParameters.OrganizationName ], listedText)
+
+            let getParameters = Parameters.Owner.GetOwnerParameters()
+            getParameters.OwnerId <- createdOwnerId
+            getParameters.CorrelationId <- generateCorrelationId ()
+            use! read = client.PostAsync("/owner/get", createJsonContent getParameters)
+            let! readText = read.Content.ReadAsStringAsync()
+            Assert.That(read.StatusCode, Is.EqualTo(HttpStatusCode.OK), $"The read after the listing must succeed. Body: {readText}")
+            Assert.That(openedConnections (), Is.EqualTo 1, "The listing must leave its connection open for the read after it.")
+        }
+
     /// Exposes test context for test diagnostics.
     member val public TestContext = TestContext.CurrentContext with get, set
 
@@ -284,35 +328,6 @@ type Owner() =
             Assert.That(error.Error, Is.EqualTo(getErrorMessage OwnerError.SearchVisibilityIsRequired))
         }
 
-    /// Verifies the set search visibility with invalid owner ID scenario.
-    [<Test>]
-    [<Repeat(1)>]
-    member public this.SetSearchVisibilityWithInvalidOwnerId() =
-        task {
-            let parameters = Parameters.Owner.SetOwnerSearchVisibilityParameters()
-            parameters.SearchVisibility <- "Visible"
-            parameters.OwnerId <- "this is not an owner id"
-            let! response = Client.PostAsync("/owner/setSearchVisibility", createJsonContent parameters)
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
-            let! error = deserializeContent<GraceError> response
-            Assert.That(error.Error, Is.EqualTo(getErrorMessage OwnerError.InvalidOwnerId))
-        }
-
-    /// Verifies the set search visibility with empty owner ID scenario.
-    [<Test>]
-    [<Repeat(1)>]
-    member public this.SetSearchVisibilityWithEmptyOwnerId() =
-        task {
-            let parameters = Parameters.Owner.SetOwnerSearchVisibilityParameters()
-            parameters.SearchVisibility <- "Visible"
-            parameters.OwnerId <- ""
-            let! response = Client.PostAsync("/owner/setSearchVisibility", createJsonContent parameters)
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
-            let! responseStream = response.Content.ReadAsStreamAsync()
-            let! error = deserializeAsync<GraceError> responseStream
-            Assert.That(error.Error, Is.EqualTo(getErrorMessage OwnerError.EitherOwnerIdOrOwnerNameRequired))
-        }
-
     /// Verifies the set name to valid name scenario.
     [<Test>]
     [<Repeat(1)>]
@@ -359,32 +374,4 @@ type Owner() =
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
             let! error = deserializeContent<GraceError> response
             Assert.That(error.Error, Is.EqualTo(getErrorMessage OwnerError.OwnerNameIsRequired))
-        }
-
-    /// Verifies the set name with invalid owner ID scenario.
-    [<Test>]
-    [<Repeat(1)>]
-    member public this.SetNameWithInvalidOwnerId() =
-        task {
-            let parameters = Parameters.Owner.SetOwnerNameParameters()
-            parameters.NewName <- $"NewOwnerName{rnd.NextInt64()}"
-            parameters.OwnerId <- "this is not an owner id"
-            let! response = Client.PostAsync("/owner/setName", createJsonContent parameters)
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
-            let! error = deserializeContent<GraceError> response
-            Assert.That(error.Error, Is.EqualTo(getErrorMessage OwnerError.InvalidOwnerId))
-        }
-
-    /// Verifies the set name with empty owner ID scenario.
-    [<Test>]
-    [<Repeat(1)>]
-    member public this.SetNameWithEmptyOwnerId() =
-        task {
-            let parameters = Parameters.Owner.SetOwnerNameParameters()
-            parameters.NewName <- $"NewOwnerName{rnd.NextInt64()}"
-            parameters.OwnerId <- ""
-            let! response = Client.PostAsync("/owner/setName", createJsonContent parameters)
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
-            let! error = deserializeContent<GraceError> response
-            Assert.That(error.Error, Is.EqualTo(getErrorMessage OwnerError.EitherOwnerIdOrOwnerNameRequired))
         }

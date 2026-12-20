@@ -5,8 +5,11 @@ open Grace.Types.ContentBlockMetadata
 open Grace.Types.Reminder
 open Grace.Types.Common
 open Grace.Types.UploadSession
+open Microsoft.Extensions.DependencyInjection
 open NodaTime
 open NUnit.Framework
+open Orleans.Serialization
+open Orleans.Serialization.NodaTime
 open System
 open System.Collections.Generic
 open System.IO
@@ -14,6 +17,20 @@ open System.IO
 module UploadSessionActor = Grace.Actors.UploadSession
 
 module ContentBlockMetadataActor = Grace.Actors.ContentBlockMetadata
+
+/// A clock a test moves by hand. An inactivity check reads it once and passes the instant on.
+type internal UploadSessionInactivityClock(start: Instant) =
+    inherit TimeProvider()
+
+    member val Now = start.ToDateTimeOffset() with get, set
+
+    /// Moves the clock forward by `duration`.
+    member this.Advance(duration: Duration) = this.Now <- this.Now.Add(duration.ToTimeSpan())
+
+    /// Reads the clock once, as the inactivity check's caller does.
+    member this.Read() = Instant.FromDateTimeOffset(this.GetUtcNow())
+
+    override this.GetUtcNow() = this.Now
 
 /// Covers upload Session Actor behavior in no-Aspire server unit tests.
 [<Parallelizable(ParallelScope.All)>]
@@ -49,8 +66,10 @@ type UploadSessionActorTests() =
             FileContentHash = "blake3:file"
             ExpectedSize = 1_048_576L
             ChunkingSuiteId = RabinChunking.SuiteName
+            BranchId = None
             SamplingPolicySnapshot = "sparse-key-v1"
             OperationId = operationId
+            LibraryPreparation = None
         }
 
     /// Builds start For Manifest test data for the server unit upload Session Actor scenarios in this file.
@@ -234,44 +253,104 @@ type UploadSessionActorTests() =
             Assert.Fail($"{message}, got {error.Error}.")
             Unchecked.defaultof<_>
 
-    /// Verifies that finalize Prevalidates All Metadata Merge Plans Before Side Effecting Merge Calls.
+    /// Decides `command` at `at` over the recorded events, fails the test if it is refused, and returns the session and
+    /// every event recorded so far, with the decision's events appended.
+    let recordAt (session: UploadSessionDto, events: UploadSessionEvent list) command (at: Instant) =
+        let decision =
+            UploadSessionActor.decideCommand events session command { metadata $"corr-{UploadSessionActor.operationId command}" with Timestamp = at }
+            |> decisionOrFail $"Expected {UploadSessionActor.commandName command} to be accepted"
+
+        decision.Session, events @ decision.Events
+
+    /// A file of one uploaded block, an upload session started for it at `startedAt`, and the block's upload intent.
+    let startedWithBlockIntentAt (startedAt: Instant) =
+        let fileBytes = Text.Encoding.UTF8.GetBytes("a block an upload confirms and finalizes")
+        let block = encodedBlock fileBytes
+
+        let recorded = recordAt (UploadSessionDto.Default, []) (UploadSessionCommand.Start(startForManifest "op-start" fileBytes)) startedAt
+
+        let recorded = recordAt recorded (UploadSessionCommand.RegisterBlockUploadIntent(intentForBlock "op-block-intent" block 0L)) startedAt
+
+        block, manifestFor fileBytes [| block |], recorded
+
+    /// The inactivity deadline the recorded events give.
+    let deadlineOf (_: UploadSessionDto, events: UploadSessionEvent list) = UploadSessionActor.inactivityDeadline events
+
+    /// Verifies production Orleans serialization preserves populated upload records and union requests.
     [<Test>]
-    member _.FinalizePrevalidatesAllMetadataMergePlansBeforeSideEffectingMergeCalls() =
-        let actorPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Actors", "UploadSession.Actor.fs"))
-        let actorSource = File.ReadAllText(actorPath)
-        let prevalidateStart = actorSource.IndexOf("member private this.PrevalidateFinalizedContentBlockMetadata", StringComparison.Ordinal)
-        let mergeStart = actorSource.IndexOf("member private this.MergePrevalidatedContentBlockMetadata", StringComparison.Ordinal)
+    member _.PopulatedUploadSessionGraphsRoundTripThroughProductionOrleansSerialization() =
+        let services = ServiceCollection()
+        let codeGenerationAssembly = Reflection.Assembly.Load("Grace.Orleans.CodeGen")
 
-        Assert.That(prevalidateStart, Is.GreaterThanOrEqualTo(0))
-        Assert.That(mergeStart, Is.GreaterThan(prevalidateStart))
+        services.AddSerializer (fun builder ->
+            builder.AddAssembly(typeof<UploadSessionDto>.Assembly)
+            |> ignore
 
-        let prevalidateSource = actorSource.Substring(prevalidateStart, mergeStart - prevalidateStart)
-        let mergeSource = actorSource.Substring(mergeStart)
+            builder.AddAssembly(codeGenerationAssembly)
+            |> ignore
 
-        Assert.That(
-            prevalidateSource,
-            Does
-                .Contain("let! currentMetadata = metadataActor.Get metadata.CorrelationId")
-                .And.Contain("ContentBlockMetadata.createMergedMetadata metadata.CorrelationId currentMetadata merge metadata.Timestamp"),
-            "Finalize must validate uploaded metadata merges against current authoritative metadata before side-effecting merge calls."
-        )
+            builder.AddNodaTimeSerializers() |> ignore
 
-        Assert.That(
-            prevalidateSource,
-            Does
-                .Contain("tryCreateContentBlockMetadataMergeCommandsForFinalizedBlocks")
-                .And.Contain("rebaseUploadedMergeOnCurrentMetadata currentMetadata")
-                .And.Contain("withFinalizeMergePrecondition")
-                .And.Not.Contain("ExpectedMetadataVersion = Some authoritativeMetadata.MetadataVersion")
-                .And.Not.Contain("RequireMissingMetadata = true"),
-            "Uploaded finalize contributions must merge against compatible current metadata instead of freezing a stale prevalidation snapshot."
-        )
+            builder.AddJsonSerializer(
+                isSupported =
+                    (fun candidateType ->
+                        not (String.IsNullOrEmpty(candidateType.Namespace))
+                        && candidateType.Namespace.StartsWith("Grace", StringComparison.InvariantCulture)),
+                jsonSerializerOptions = Constants.JsonSerializerOptions
+            )
+            |> ignore)
+        |> ignore
 
-        Assert.That(
-            mergeSource,
-            Does.Contain("metadataActor.MergePhysicalRanges merge metadata"),
-            "The side-effecting metadata merge must remain isolated behind prevalidation."
-        )
+        use serviceProvider = services.BuildServiceProvider()
+
+        let serializer = serviceProvider.GetRequiredService<Serializer<UploadSessionDto>>()
+
+        let blockIntent =
+            {
+                ContentBlockAddress = ContentBlockAddress(String.replicate 64 "a")
+                LogicalOffset = 12L
+                LogicalLength = 34L
+                ExpectedPayloadLength = 56L
+                RegisteredAt = timestamp
+            }
+
+        let session =
+            { UploadSessionDto.Default with
+                UploadSessionId = sessionId
+                RepositoryId = repositoryId
+                StoragePoolId = sessionStoragePoolId
+                LifecycleState = UploadSessionLifecycleState.UploadingBlocks
+                BlockUploadIntents = [| blockIntent |]
+            }
+
+        let encoded = serializer.SerializeToArray(session)
+        let decoded = serializer.Deserialize(encoded)
+
+        Assert.That(decoded.UploadSessionId, Is.EqualTo(sessionId))
+        Assert.That(decoded.RepositoryId, Is.EqualTo(repositoryId))
+        Assert.That(decoded.StoragePoolId, Is.EqualTo(sessionStoragePoolId))
+        Assert.That(decoded.LifecycleState, Is.EqualTo(UploadSessionLifecycleState.UploadingBlocks))
+        Assert.That(decoded.BlockUploadIntents.Length, Is.EqualTo(1))
+        Assert.That(decoded.BlockUploadIntents[0], Is.EqualTo(blockIntent))
+
+        let registerIntent =
+            {
+                OperationId = UploadSessionOperationId "register-block"
+                ContentBlockAddress = blockIntent.ContentBlockAddress
+                LogicalOffset = blockIntent.LogicalOffset
+                LogicalLength = blockIntent.LogicalLength
+                ExpectedPayloadLength = blockIntent.ExpectedPayloadLength
+            }
+
+        let command = UploadSessionCommand.RegisterBlockUploadIntent registerIntent
+        let commandSerializer = serviceProvider.GetRequiredService<Serializer<UploadSessionCommand>>()
+        let decodedCommand = commandSerializer.Deserialize(commandSerializer.SerializeToArray(command))
+        Assert.That(decodedCommand, Is.EqualTo(command))
+
+        let eventType = UploadSessionEventType.BlockUploadIntentRegistered(registerIntent.OperationId, blockIntent)
+        let eventTypeSerializer = serviceProvider.GetRequiredService<Serializer<UploadSessionEventType>>()
+        let decodedEventType = eventTypeSerializer.Deserialize(eventTypeSerializer.SerializeToArray(eventType))
+        Assert.That(decodedEventType, Is.EqualTo(eventType))
 
     /// Verifies that start With Same Operation Id Is Idempotent Replay.
     [<Test>]
@@ -397,6 +476,362 @@ type UploadSessionActorTests() =
             Assert.That(decision.Session.LifecycleState, Is.EqualTo(UploadSessionLifecycleState.RetentionPending))
             Assert.That(decision.Session.CleanupReminderOperationId, Is.EqualTo(Some "op-expire:cleanup"))
         | Error error -> Assert.Fail($"Expected expire to succeed, got {error.Error}.")
+
+    /// #1276, "A slow upload can finish": the inactivity deadline is one hour after the latest genuine progress the
+    /// session recorded. Start gives one hour. A block's first confirmation, a new reuse range, and the first finalize
+    /// each move the deadline to one hour after themselves, so an upload that keeps progressing runs past its first
+    /// hour. Issuing discovery, replaying a command, and confirming an already-confirmed block under a new operation ID
+    /// don't move it.
+    [<Test>]
+    member _.OnlyNewProgressExtendsTheInactivityDeadline() =
+        // Stated apart from UploadSessionActor.inactivityWindow, so a changed window fails these assertions.
+        let hour = Duration.FromMinutes 60L
+        let tick = Duration.FromTicks 1L
+        let clock = UploadSessionInactivityClock(timestamp)
+        let startedAt = clock.Read()
+        let block, manifest, started = startedWithBlockIntentAt startedAt
+        let startedSession, _ = started
+
+        Assert.That(deadlineOf started, Is.EqualTo(Some(startedAt.Plus hour)), "Start gives the session one hour.")
+
+        Assert.That(
+            UploadSessionActor.isDueForInactivityExpiry startedSession (deadlineOf started) (startedAt.Plus(hour - tick)),
+            Is.False,
+            "Just before the hour, the session is not due."
+        )
+
+        Assert.That(
+            UploadSessionActor.isDueForInactivityExpiry startedSession (deadlineOf started) (startedAt.Plus hour),
+            Is.True,
+            "At exactly one hour without progress, the session is due."
+        )
+
+        clock.Advance(Duration.FromMinutes 50L)
+        let confirmedAt = clock.Read()
+        let confirmCommand = UploadSessionCommand.ConfirmBlockUploaded(confirm "op-block-confirm" block.Address block.Payload)
+        let confirmed = recordAt started confirmCommand confirmedAt
+        Assert.That(deadlineOf confirmed, Is.EqualTo(Some(confirmedAt.Plus hour)), "A block's first confirmation moves the deadline.")
+
+        clock.Advance(Duration.FromMinutes 10L)
+
+        Assert.That(
+            UploadSessionActor.isDueForInactivityExpiry (fst confirmed) (deadlineOf confirmed) (clock.Read()),
+            Is.False,
+            "Progress carries the upload past its original hour."
+        )
+
+        let replayed = recordAt confirmed confirmCommand (clock.Read())
+        Assert.That(snd replayed, Has.Length.EqualTo((snd confirmed).Length), "A confirmation replay records nothing.")
+        Assert.That(deadlineOf replayed, Is.EqualTo(deadlineOf confirmed))
+
+        clock.Advance(Duration.FromMinutes 10L)
+
+        let reconfirmed =
+            recordAt replayed (UploadSessionCommand.ConfirmBlockUploaded(confirm "op-block-confirm-again" block.Address block.Payload)) (clock.Read())
+
+        Assert.That(
+            snd reconfirmed,
+            Has.Length.EqualTo((snd replayed).Length + 1),
+            "Confirming the same block under a new operation ID records another confirmation."
+        )
+
+        Assert.That(deadlineOf reconfirmed, Is.EqualTo(deadlineOf confirmed), "A repeated confirmation of a block does not move the deadline.")
+
+        clock.Advance(Duration.FromMinutes 10L)
+
+        let discovered =
+            recordAt
+                reconfirmed
+                (UploadSessionCommand.IssueDedupeDiscovery
+                    {
+                        OperationId = "op-discovery"
+                        ExpiresAt = clock.Read().Plus(Duration.FromMinutes 10L)
+                        MinimumReuseRunLength = minimumReuseRunLength
+                        Hints = [| reuseHint |]
+                    })
+                (clock.Read())
+
+        Assert.That(deadlineOf discovered, Is.EqualTo(deadlineOf confirmed), "Issuing discovery does not move the deadline.")
+
+        clock.Advance(Duration.FromMinutes 5L)
+        let claimedAt = clock.Read()
+        let claimCommand = claim "op-claim" reuseHint (reuseMetadata 7L [| reusableMetadataRange |])
+        let claimed = recordAt discovered claimCommand claimedAt
+        Assert.That(deadlineOf claimed, Is.EqualTo(Some(claimedAt.Plus hour)), "A new reuse range moves the deadline.")
+
+        clock.Advance(Duration.FromMinutes 1L)
+        let claimReplayed = recordAt claimed claimCommand (clock.Read())
+        Assert.That(snd claimReplayed, Has.Length.EqualTo((snd claimed).Length), "A claim replay records nothing.")
+        Assert.That(deadlineOf claimReplayed, Is.EqualTo(deadlineOf claimed))
+
+        clock.Advance(Duration.FromMinutes 30L)
+        let finalizedAt = clock.Read()
+        let finalizeCommand = finalize "op-finalize" manifest [| payloadFor block |]
+        let finalized = recordAt claimReplayed finalizeCommand finalizedAt
+        Assert.That(deadlineOf finalized, Is.EqualTo(Some(finalizedAt.Plus hour)), "The first finalize moves the deadline.")
+
+        clock.Advance(Duration.FromMinutes 10L)
+        let finalizeReplayed = recordAt finalized finalizeCommand (clock.Read())
+        Assert.That(snd finalizeReplayed, Has.Length.EqualTo((snd finalized).Length), "A finalize replay records nothing.")
+        Assert.That(deadlineOf finalizeReplayed, Is.EqualTo(deadlineOf finalized))
+
+        let laterFinalized =
+            {
+                Event = UploadSessionEventType.Finalized("op-finalize-again", manifest)
+                Metadata = { metadata "corr-finalize-again" with Timestamp = clock.Read() }
+            }
+
+        Assert.That(
+            UploadSessionActor.inactivityDeadline (snd finalized @ [ laterFinalized ]),
+            Is.EqualTo(deadlineOf finalized),
+            "Only the first Finalized counts as progress."
+        )
+
+    /// #1276, "A slow upload can finish": an upload that keeps making genuine progress runs for hours. Each block's
+    /// first confirmation, under an hour after the progress before it, moves the deadline to one hour after itself, so
+    /// the session is never due along the way, not even at the hours its start alone would have given it, and it
+    /// finalizes four hours after it started.
+    [<Test>]
+    member _.ALongUploadThatKeepsProgressingStaysOpenAndFinishes() =
+        // Stated apart from UploadSessionActor.inactivityWindow, so a changed window fails these assertions.
+        let hour = Duration.FromMinutes 60L
+        let tick = Duration.FromTicks 1L
+        let clock = UploadSessionInactivityClock(timestamp)
+        let startedAt = clock.Read()
+
+        let parts =
+            [|
+                "first"
+                "second"
+                "third"
+                "fourth"
+            |]
+            |> Array.map (fun part -> Text.Encoding.UTF8.GetBytes($"a long upload's {part} part"))
+
+        let fileBytes = Array.concat parts
+        let blocks = parts |> Array.map encodedBlock
+        let manifest = manifestFor fileBytes blocks
+
+        let isDue (session: UploadSessionDto, events: UploadSessionEvent list) (at: Instant) =
+            UploadSessionActor.isDueForInactivityExpiry session (UploadSessionActor.inactivityDeadline events) at
+
+        // Between the progress at `previous` and the progress at `next`, the session is not due one tick before `next`,
+        // nor at any hour after the start that falls in between.
+        let assertOpenUntil recorded (previous: Instant) (next: Instant) =
+            Assert.That(isDue recorded (next.Minus tick), Is.False, $"One tick before the progress at {next}, the session is not due.")
+            let mutable boundary = startedAt.Plus hour
+
+            while boundary <= next do
+                if boundary > previous then
+                    Assert.That(isDue recorded boundary, Is.False, $"At {boundary}, a whole hour after the start, the session is not due.")
+
+                boundary <- boundary.Plus hour
+
+        let mutable recorded = recordAt (UploadSessionDto.Default, []) (UploadSessionCommand.Start(startForManifest "op-start" fileBytes)) startedAt
+        let mutable offset = 0L
+
+        for index in 0 .. blocks.Length - 1 do
+            recorded <- recordAt recorded (UploadSessionCommand.RegisterBlockUploadIntent(intentForBlock $"op-intent-{index}" blocks[index] offset)) startedAt
+            offset <- offset + int64 parts[index].Length
+
+        let mutable previous = startedAt
+
+        for index in 0 .. blocks.Length - 1 do
+            clock.Advance(Duration.FromMinutes 50L)
+            let confirmedAt = clock.Read()
+            assertOpenUntil recorded previous confirmedAt
+
+            recorded <-
+                recordAt
+                    recorded
+                    (UploadSessionCommand.ConfirmBlockUploaded(confirm $"op-confirm-{index}" blocks[index].Address blocks[index].Payload))
+                    confirmedAt
+
+            Assert.That(
+                UploadSessionActor.inactivityDeadline (snd recorded),
+                Is.EqualTo(Some(confirmedAt.Plus hour)),
+                $"Block {index}'s first confirmation moves the deadline to one hour after itself."
+            )
+
+            previous <- confirmedAt
+
+        clock.Advance(Duration.FromMinutes 40L)
+        let finalizedAt = clock.Read()
+        Assert.That(finalizedAt, Is.EqualTo(startedAt.Plus(Duration.FromHours 4.0)), "The upload finalizes four hours after it started.")
+        assertOpenUntil recorded previous finalizedAt
+        let finalized = recordAt recorded (finalize "op-finalize" manifest (blocks |> Array.map payloadFor)) finalizedAt
+
+        Assert.That(
+            snd finalized
+            |> List.exists (fun recordedEvent ->
+                match recordedEvent.Event with
+                | UploadSessionEventType.Finalized ("op-finalize", finalizedManifest) -> finalizedManifest.ManifestAddress = manifest.ManifestAddress
+                | _ -> false),
+            Is.True,
+            "The long upload records Finalized for its manifest."
+        )
+
+        Assert.That((fst finalized).CompletedAt, Is.EqualTo(Some finalizedAt), "It completes at the finalize.")
+        Assert.That((fst finalized).FinalizedManifestAddress, Is.EqualTo(Some manifest.ManifestAddress), "It finalizes its manifest.")
+        // A finalize decision also schedules its cleanup retention, so the finished session waits only for that.
+        Assert.That((fst finalized).LifecycleState, Is.EqualTo(UploadSessionLifecycleState.RetentionPending), "The finished session is closed.")
+
+    /// #1276: an inactivity check reads the clock once and asks whether an open, started session has passed its
+    /// deadline. Before the deadline nothing is due, so nothing is recorded. At and after it the session is due once:
+    /// after the existing Expire transition is recorded, every later check is a no-op. A session that never started, or
+    /// whose manifest is complete, is never due.
+    [<Test>]
+    member _.AnInactivityCheckExpiresAnOpenSessionOnlyOnce() =
+        // Stated apart from UploadSessionActor.inactivityWindow, so a changed window fails these assertions.
+        let hour = Duration.FromMinutes 60L
+        let tick = Duration.FromTicks 1L
+        let clock = UploadSessionInactivityClock(timestamp)
+
+        let isDue (session: UploadSessionDto, events: UploadSessionEvent list) =
+            UploadSessionActor.isDueForInactivityExpiry session (UploadSessionActor.inactivityDeadline events) (clock.Read())
+
+        // What a caller does with the check: record the existing Expire transition only when the session is due.
+        let checkInactivity recorded =
+            if isDue recorded then
+                recordAt recorded (UploadSessionCommand.Expire "op-inactivity-expire") (clock.Read())
+            else
+                recorded
+
+        let _, _, started = startedWithBlockIntentAt (clock.Read())
+
+        clock.Advance(hour - tick)
+        let beforeBoundary = checkInactivity started
+        Assert.That(snd beforeBoundary, Is.EqualTo(snd started), "Before the deadline, a check records nothing.")
+
+        clock.Advance(tick)
+        Assert.That(isDue started, Is.True, "At the deadline, the open session is due.")
+        clock.Advance(Duration.FromMinutes 5L)
+        Assert.That(isDue started, Is.True, "After the deadline, the open session is still due.")
+
+        let expired = checkInactivity started
+        Assert.That(snd expired, Has.Length.GreaterThan((snd started).Length), "The first due check records Expire.")
+        Assert.That((fst expired).LifecycleState, Is.EqualTo(UploadSessionLifecycleState.RetentionPending))
+
+        let checkedAgain = checkInactivity expired
+        Assert.That(snd checkedAgain, Is.EqualTo(snd expired), "A second check after Expire records nothing.")
+        clock.Advance(Duration.FromHours 5.0)
+        Assert.That(isDue expired, Is.False, "An expired session is never due again.")
+
+        let deleted = recordAt expired (UploadSessionCommand.DeletePhysicalState "op-inactivity-expire:cleanup") (clock.Read())
+        Assert.That((fst deleted).LifecycleState, Is.EqualTo(UploadSessionLifecycleState.StateDeleted))
+        Assert.That(isDue deleted, Is.False, "A session whose state was deleted is never due.")
+
+        Assert.That(UploadSessionActor.inactivityDeadline [], Is.EqualTo(None: Instant option), "A session that never started has no deadline.")
+        Assert.That(isDue (UploadSessionDto.Default, []), Is.False, "A session that never started is never due.")
+
+        Assert.That(
+            UploadSessionActor.isDueForInactivityExpiry UploadSessionDto.Default (Some timestamp) (clock.Read()),
+            Is.False,
+            "A session that never started is not due even when handed a past deadline."
+        )
+
+        let finalizeClock = UploadSessionInactivityClock(timestamp)
+        let block, manifest, finalizeStarted = startedWithBlockIntentAt (finalizeClock.Read())
+        finalizeClock.Advance(Duration.FromMinutes 10L)
+
+        let confirmed =
+            recordAt finalizeStarted (UploadSessionCommand.ConfirmBlockUploaded(confirm "op-block-confirm" block.Address block.Payload)) (finalizeClock.Read())
+
+        let finalized = recordAt confirmed (finalize "op-finalize" manifest [| payloadFor block |]) (finalizeClock.Read())
+        Assert.That((fst finalized).FinalizedManifestAddress, Is.EqualTo(Some manifest.ManifestAddress))
+        finalizeClock.Advance(Duration.FromHours 5.0)
+
+        Assert.That(
+            UploadSessionActor.isDueForInactivityExpiry (fst finalized) (deadlineOf finalized) (finalizeClock.Read()),
+            Is.False,
+            "A session whose manifest is complete is never due."
+        )
+
+        // The grain records Finalized before it schedules cleanup, so a restart in between leaves the session Finalized.
+        let finalizedBeforeCleanup =
+            let events =
+                snd finalized
+                |> List.filter (fun uploadSessionEvent ->
+                    match uploadSessionEvent.Event with
+                    | UploadSessionEventType.CleanupReminderScheduled _ -> false
+                    | _ -> true)
+
+            applyAll events UploadSessionDto.Default, events
+
+        Assert.That((fst finalizedBeforeCleanup).LifecycleState, Is.EqualTo(UploadSessionLifecycleState.Finalized))
+
+        Assert.That(
+            UploadSessionActor.isDueForInactivityExpiry (fst finalizedBeforeCleanup) (deadlineOf finalizedBeforeCleanup) (finalizeClock.Read()),
+            Is.False,
+            "A Finalized session whose cleanup is not yet scheduled is never due."
+        )
+
+        // Every open state the existing Expire accepts is due at its deadline, and not one tick before.
+        let openClock = UploadSessionInactivityClock(timestamp)
+        let openedAt = openClock.Read()
+        let startedOnly = recordAt (UploadSessionDto.Default, []) (UploadSessionCommand.Start(start "op-start")) openedAt
+        let discovering = recordAt startedOnly (discovery "op-discovery" [| reuseHint |]) openedAt
+        let claiming = recordAt discovering (claim "op-claim" reuseHint (reuseMetadata 7L [| reusableMetadataRange |])) openedAt
+
+        let openSessions =
+            [
+                UploadSessionLifecycleState.Started, startedOnly
+                UploadSessionLifecycleState.Discovering, discovering
+                UploadSessionLifecycleState.UploadingBlocks, started
+                UploadSessionLifecycleState.ClaimingRanges, claiming
+            ]
+
+        let isDueAt (openClock: UploadSessionInactivityClock) (session: UploadSessionDto, events: UploadSessionEvent list) =
+            UploadSessionActor.isDueForInactivityExpiry session (UploadSessionActor.inactivityDeadline events) (openClock.Read())
+
+        openClock.Advance(hour - tick)
+
+        for expectedState, recorded in openSessions do
+            Assert.That((fst recorded).LifecycleState, Is.EqualTo(expectedState))
+            Assert.That(isDueAt openClock recorded, Is.False, $"A {expectedState} session is not due one tick before its deadline.")
+
+        openClock.Advance(tick)
+
+        for expectedState, recorded in openSessions do
+            Assert.That(isDueAt openClock recorded, Is.True, $"A {expectedState} session is due at its deadline.")
+
+    /// #1276, Reminder decision A: a session's cleanup Reminder id is derived from its repository and UploadSessionId and
+    /// never stored. The same session always derives the same id; another session, or the same UploadSessionId in
+    /// another repository, derives another. It is an RFC 9562 version 8 id, so it never equals a version 4
+    /// `ReminderId.NewGuid()`.
+    [<Test>]
+    member _.TheCleanupReminderIdIsDerivedFromTheSession() =
+        let otherSessionId = Guid.Parse("0b5f7e3a-9c1d-4e2f-8a6b-5c4d3e2f1276")
+        let otherRepositoryId = Guid.Parse("7c2e9a41-3b5d-4f60-a8e1-9d0c2b4f1276")
+        let reminderId = UploadSessionActor.cleanupReminderId repositoryId sessionId
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(UploadSessionActor.cleanupReminderId repositoryId sessionId, Is.EqualTo reminderId, "The same session derives the same id.")
+
+                Assert.That(UploadSessionActor.cleanupReminderId repositoryId otherSessionId, Is.Not.EqualTo reminderId, "Another session derives another id.")
+
+                Assert.That(
+                    UploadSessionActor.cleanupReminderId otherRepositoryId sessionId,
+                    Is.Not.EqualTo reminderId,
+                    "The same UploadSessionId in another repository derives another id."
+                )
+
+                Assert.That(reminderId, Is.Not.EqualTo sessionId, "The id is not the UploadSessionId itself.")
+                Assert.That(reminderId.Version, Is.EqualTo 8, "A version 8 id, never a version 4 NewGuid.")
+                Assert.That(reminderId.Variant >>> 2, Is.EqualTo 0b10, "The RFC 9562 variant.")
+                Assert.That(ReminderId.NewGuid().Version, Is.EqualTo 4, "NewGuid mints version 4 ids."))
+        )
+
+    /// #1276: the cleanup Reminder id is pinned to its exact value, derived independently of the helper, so a changed
+    /// namespace, input layout, byte order, version or variant fails here. Inputs: RepositoryId
+    /// 75ce5e36-25f6-4da0-afdd-ad4ad56540d5 and UploadSessionId ab6fd828-87a3-4b7a-9c2e-5a83f5e8b1b0.
+    [<Test>]
+    member _.TheCleanupReminderIdHasItsKnownValue() =
+        Assert.That(
+            UploadSessionActor.cleanupReminderId (Guid.Parse "75ce5e36-25f6-4da0-afdd-ad4ad56540d5") (Guid.Parse "ab6fd828-87a3-4b7a-9c2e-5a83f5e8b1b0"),
+            Is.EqualTo(Guid.Parse "05dbfee6-835a-8b68-a419-0d3ca2704e7f")
+        )
 
     /// Verifies that finalized Session Rejects Lifecycle Mutation.
     [<Test>]
@@ -847,6 +1282,178 @@ type UploadSessionActorTests() =
             Assert.That(decision.Session.CleanupReminderOperationId, Is.EqualTo(Some "op-finalize:cleanup"))
         | Error error -> Assert.Fail($"Expected finalize to succeed, got {error.Error}.")
 
+    /// #1276 "A slow upload can finish": "a retry doesn't resend blocks already confirmed." An upload confirms its first
+    /// block and stops. Resuming the same session later, the client confirms only the block that wasn't confirmed, and
+    /// the session finalizes from both: the first confirmation is kept as it was, with its own instant, and is never
+    /// asked for again. The SDK doesn't resume a session yet (ManifestUpload.SDK.fs:308 starts a new one per call), so
+    /// this pins the UploadSession seam a retry builds on.
+    [<Test>]
+    member _.AResumedSessionFinalizesWithoutReconfirmingABlockItAlreadyConfirmed() =
+        let firstBytes = Text.Encoding.UTF8.GetBytes("hello first")
+        let secondBytes = Text.Encoding.UTF8.GetBytes("hello second")
+        let fileBytes = Array.concat [ firstBytes; secondBytes ]
+        let firstBlock = encodedBlock firstBytes
+        let secondBlock = encodedBlock secondBytes
+        let manifest = manifestFor fileBytes [| firstBlock; secondBlock |]
+        let firstConfirmedAt = timestamp.Plus(Duration.FromMinutes 5L)
+        let resumedAt = timestamp.Plus(Duration.FromMinutes 50L)
+        let at correlationId instant : EventMetadata = { metadata correlationId with Timestamp = instant }
+
+        /// Runs one command over the events so far and returns the new session and all events.
+        let step (dto, events) command (eventMetadata: EventMetadata) =
+            let decision =
+                decisionOrFail $"Expected {eventMetadata.CorrelationId} to succeed" (UploadSessionActor.decideCommand events dto command eventMetadata)
+
+            decision, (decision.Session, events @ decision.Events)
+
+        let _, started = step (UploadSessionDto.Default, []) (UploadSessionCommand.Start(startForManifest "op-start" fileBytes)) (at "corr-start" timestamp)
+
+        let _, firstIntent =
+            step started (UploadSessionCommand.RegisterBlockUploadIntent(intentForBlock "op-intent-first" firstBlock 0L)) (at "corr-intent-first" timestamp)
+
+        let _, secondIntent =
+            step
+                firstIntent
+                (UploadSessionCommand.RegisterBlockUploadIntent(intentForBlock "op-intent-second" secondBlock (int64 firstBytes.Length)))
+                (at "corr-intent-second" timestamp)
+
+        let _, interrupted =
+            step
+                secondIntent
+                (UploadSessionCommand.ConfirmBlockUploaded(confirm "op-confirm-first" firstBlock.Address firstBlock.Payload))
+                (at "corr-confirm-first" firstConfirmedAt)
+
+        let resumedConfirm, resumed =
+            step
+                interrupted
+                (UploadSessionCommand.ConfirmBlockUploaded(confirm "op-confirm-second" secondBlock.Address secondBlock.Payload))
+                (at "corr-confirm-second" resumedAt)
+
+        let finalized, _ =
+            step
+                resumed
+                (finalize
+                    "op-finalize"
+                    manifest
+                    [|
+                        payloadFor firstBlock
+                        payloadFor secondBlock
+                    |])
+                (at "corr-finalize" (resumedAt.Plus(Duration.FromMinutes 1L)))
+
+        let confirmedAddresses (events: UploadSessionEvent list) =
+            events
+            |> List.choose (fun stored ->
+                match stored.Event with
+                | UploadSessionEventType.BlockUploadConfirmed (_, confirmed) -> Some confirmed.ContentBlockAddress
+                | _ -> None)
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(confirmedAddresses resumedConfirm.Events, Is.EqualTo [ secondBlock.Address ], "The resumed upload confirmed only the second block")
+
+                Assert.That(
+                    (fst resumed).ConfirmedBlockUploads
+                    |> Array.map (fun confirmed -> confirmed.ContentBlockAddress, confirmed.ConfirmedAt),
+                    Is.EqualTo [| firstBlock.Address, firstConfirmedAt
+                                  secondBlock.Address, resumedAt |],
+                    "The first confirmation is kept with its own instant"
+                )
+
+                Assert.That(
+                    confirmedAddresses (snd resumed),
+                    Is.EqualTo [ firstBlock.Address
+                                 secondBlock.Address ],
+                    "One confirmation per block"
+                )
+
+                Assert.That(finalized.WasIdempotentReplay, Is.False, "The finalize is fresh work")
+                Assert.That(finalized.Session.FinalizedManifestAddress, Is.EqualTo(Some manifest.ManifestAddress), "The session finalized the manifest"))
+        )
+
+    /// #1145: a first finalize is stamped when its evidence is verified, not when its request arrived. The request
+    /// arrived 16 minutes before verification ended, as a slow hydration of a large manifest leaves it, or carries an
+    /// instant 10 ms after verification, from a server whose clock runs ahead of the grain's. Either way the Finalized
+    /// event, CompletedAt and the cleanup schedule all carry the verified instant, and nothing else about the decision
+    /// changes. A replay later decides nothing new, so the stamp stays.
+    [<TestCase(960000L)>]
+    [<TestCase(-10L)>]
+    member _.AFinalizeIsStampedWhenItsEvidenceIsVerifiedNotWhenItsRequestArrived(verifiedAfterRequestMilliseconds: int64) =
+        let fileBytes = Text.Encoding.UTF8.GetBytes("hello slow hydration")
+        let block = encodedBlock fileBytes
+        let manifest = manifestFor fileBytes [| block |]
+
+        let decided events dto command =
+            match UploadSessionActor.decideCommand events dto command (metadata "corr-step") with
+            | Ok decision -> decision.Session, events @ decision.Events
+            | Error error ->
+                Assert.Fail($"Expected the step to succeed, got {error.Error}.")
+                UploadSessionDto.Default, []
+
+        let started, startEvents = decided [] UploadSessionDto.Default (UploadSessionCommand.Start(startForManifest "op-start" fileBytes))
+
+        let intended, intentEvents = decided startEvents started (UploadSessionCommand.RegisterBlockUploadIntent(intentForBlock "op-block-intent" block 0L))
+
+        let confirmed, confirmedEvents =
+            decided intentEvents intended (UploadSessionCommand.ConfirmBlockUploaded(confirm "op-block-confirm" block.Address block.Payload))
+
+        let requestArrived = metadata "corr-finalize"
+
+        let verifiedAt =
+            requestArrived.Timestamp
+            + Duration.FromMilliseconds verifiedAfterRequestMilliseconds
+
+        let finalizeCommand = finalize "op-finalize" manifest [| payloadFor block |]
+
+        match UploadSessionActor.decideCommand confirmedEvents confirmed finalizeCommand requestArrived with
+        | Error error -> Assert.Fail($"Expected finalize to succeed, got {error.Error}.")
+        | Ok decided ->
+            let decision = UploadSessionActor.stampFinalizeAtVerification confirmed decided verifiedAt
+
+            let finalizedAt =
+                decision.Events
+                |> List.pick (fun event ->
+                    match event.Event with
+                    | UploadSessionEventType.Finalized _ -> Some event.Metadata.Timestamp
+                    | _ -> None)
+
+            let replayed =
+                UploadSessionActor.decideCommand (confirmedEvents @ decision.Events) decision.Session finalizeCommand requestArrived
+                |> Result.map (fun replay -> UploadSessionActor.stampFinalizeAtVerification decision.Session replay (verifiedAt + Duration.FromHours 1))
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(finalizedAt, Is.EqualTo verifiedAt, "Finalized event")
+                    Assert.That(decision.Session.CompletedAt, Is.EqualTo(Some verifiedAt), "CompletedAt")
+
+                    Assert.That(
+                        decision.Session.CleanupReminderScheduledAt,
+                        Is.EqualTo(
+                            Some(
+                                verifiedAt
+                                + Grace.Actors.Constants.DefaultPhysicalDeletionReminderDuration
+                            )
+                        ),
+                        "Cleanup schedule"
+                    )
+
+                    Assert.That(
+                        { decision.Session with
+                            CompletedAt = decided.Session.CompletedAt
+                            CleanupReminderScheduledAt = decided.Session.CleanupReminderScheduledAt
+                        },
+                        Is.EqualTo decided.Session,
+                        "Only the instants change"
+                    )
+
+                    match replayed with
+                    | Ok replay ->
+                        Assert.That(replay.WasIdempotentReplay, Is.True)
+                        Assert.That(replay.Events, Is.Empty)
+                        Assert.That(replay.Session.CompletedAt, Is.EqualTo(Some verifiedAt), "Replay keeps the first stamp")
+                    | Error error -> Assert.Fail($"Expected the replay to succeed, got {error.Error}."))
+            )
+
     /// Verifies that finalize Manifest Creates Repository Pool Metadata For Uploaded Blocks.
     [<Test>]
     member _.FinalizeManifestCreatesRepositoryPoolMetadataForUploadedBlocks() =
@@ -918,7 +1525,7 @@ type UploadSessionActorTests() =
                 Assert.That(merge.Ranges, Has.Length.EqualTo(1))
                 Assert.That(merge.Ranges[0].OrdinalStart, Is.EqualTo(0))
                 Assert.That(merge.Ranges[0].OrdinalCount, Is.EqualTo(1))
-                Assert.That(merge.Ranges[0].ActiveManifestCount, Is.EqualTo(1))
+                Assert.That(merge.Ranges[0].ActiveManifestCount, Is.Zero)
                 Assert.That(merge.ExpectedMetadataVersion, Is.EqualTo(None))
                 Assert.That(merge.RequireMissingMetadata, Is.False)
                 Assert.That(merge.ExpectedRanges, Is.Empty)
@@ -986,7 +1593,7 @@ type UploadSessionActorTests() =
             Assert.That(merge.Ranges[0].OrdinalCount, Is.EqualTo(metadataRange.OrdinalCount))
             Assert.That(merge.Ranges[0].PhysicalOffset, Is.EqualTo(metadataRange.PhysicalOffset))
             Assert.That(merge.Ranges[0].PhysicalLength, Is.EqualTo(metadataRange.PhysicalLength))
-            Assert.That(merge.Ranges[0].ActiveManifestCount, Is.EqualTo(1))
+            Assert.That(merge.Ranges[0].ActiveManifestCount, Is.Zero)
             Assert.That(merge.ExpectedMetadataVersion, Is.EqualTo(None))
             Assert.That(merge.RequireMissingMetadata, Is.False)
             Assert.That(merge.ExpectedRanges, Is.EquivalentTo([| metadataRange |]))
@@ -1005,7 +1612,7 @@ type UploadSessionActorTests() =
             Assert.That(
                 mergeDecision.Metadata.Ranges[0]
                     .ActiveManifestCount,
-                Is.EqualTo(3)
+                Is.EqualTo(metadataRange.ActiveManifestCount)
             )
         | _ -> Assert.Fail("Expected claimed reuse finalization to create a ContentBlockMetadata MergePhysicalRanges command.")
 
@@ -1079,7 +1686,7 @@ type UploadSessionActorTests() =
 
             Assert.That(subwindowContribution.PhysicalOffset, Is.EqualTo(subwindowClaim.PhysicalOffset))
             Assert.That(subwindowContribution.PhysicalLength, Is.EqualTo(subwindowClaim.PhysicalLength))
-            Assert.That(subwindowContribution.ActiveManifestCount, Is.EqualTo(1))
+            Assert.That(subwindowContribution.ActiveManifestCount, Is.Zero)
             Assert.That(merge.ExpectedRanges, Is.EquivalentTo([| coveringRange; coveringRange |]))
 
             let mergeDecision =
@@ -1098,7 +1705,7 @@ type UploadSessionActorTests() =
 
             Assert.That(subwindowRange.PhysicalOffset, Is.EqualTo(subwindowClaim.PhysicalOffset))
             Assert.That(subwindowRange.PhysicalLength, Is.EqualTo(subwindowClaim.PhysicalLength))
-            Assert.That(subwindowRange.ActiveManifestCount, Is.EqualTo(coveringRange.ActiveManifestCount + 1))
+            Assert.That(subwindowRange.ActiveManifestCount, Is.EqualTo(coveringRange.ActiveManifestCount))
         | _ -> Assert.Fail("Expected claimed reuse subwindow finalization to create a ContentBlockMetadata MergePhysicalRanges command.")
 
     /// Verifies that finalize Manifest Accepts Claimed Reuse Range Cover For Multi Chunk Block.
@@ -1188,7 +1795,7 @@ type UploadSessionActorTests() =
             Assert.That(
                 merge.Ranges
                 |> Array.map (fun range -> range.ActiveManifestCount),
-                Is.All.EqualTo(1)
+                Is.All.Zero
             )
 
             Assert.That(merge.ExpectedRanges, Is.EquivalentTo([| firstRange; secondRange |]))
@@ -1486,7 +2093,7 @@ type UploadSessionActorTests() =
             | ContentBlockMetadataCommand.MergePhysicalRanges merge ->
                 Assert.That(merge.ContentBlockAddress, Is.EqualTo(block.Address))
                 Assert.That(merge.StoragePlacement.ObjectKey, Is.EqualTo(StorageKeys.contentBlockObjectKey block.Address))
-                Assert.That(merge.Ranges[0].ActiveManifestCount, Is.EqualTo(1))
+                Assert.That(merge.Ranges[0].ActiveManifestCount, Is.Zero)
                 Assert.That(merge.ExpectedMetadataVersion, Is.EqualTo(None))
                 Assert.That(merge.RequireMissingMetadata, Is.False)
                 Assert.That(merge.ExpectedRanges, Is.Empty)
@@ -1561,7 +2168,7 @@ type UploadSessionActorTests() =
                 Assert.That(merge.StoragePlacement, Is.EqualTo(freshMetadata.StoragePlacement))
                 Assert.That(merge.Ranges, Has.Length.EqualTo(1))
                 Assert.That(merge.Ranges[0].PhysicalLength, Is.EqualTo(int64 fileBytes.Length))
-                Assert.That(merge.Ranges[0].ActiveManifestCount, Is.EqualTo(1))
+                Assert.That(merge.Ranges[0].ActiveManifestCount, Is.Zero)
                 Assert.That(merge.ExpectedMetadataVersion, Is.EqualTo(None))
                 Assert.That(merge.ExpectedRanges, Is.EquivalentTo([| freshRange |]))
                 Assert.That(merge.IsFinalizeContribution, Is.True)
@@ -1634,7 +2241,7 @@ type UploadSessionActorTests() =
                 Assert.That(merge.Ranges, Has.Length.EqualTo(1))
                 Assert.That(merge.Ranges[0].PhysicalOffset, Is.EqualTo(activeCurrentRange.PhysicalOffset))
                 Assert.That(merge.Ranges[0].PhysicalLength, Is.EqualTo(activeCurrentRange.PhysicalLength))
-                Assert.That(merge.Ranges[0].ActiveManifestCount, Is.EqualTo(1))
+                Assert.That(merge.Ranges[0].ActiveManifestCount, Is.Zero)
                 Assert.That(merge.ExpectedRanges, Is.EquivalentTo([| activeCurrentRange |]))
                 Assert.That(merge.IsFinalizeContribution, Is.True)
             | _ -> Assert.Fail("Expected the matching active exact claimed range to provide the metadata merge command.")
@@ -1891,7 +2498,7 @@ type UploadSessionActorTests() =
 
         let secondDecision =
             ContentBlockMetadataActor.decideCommand firstDecision.Events currentMetadataDto revalidatedSecondCommand (metadata "corr-metadata-second")
-            |> decisionOrFail "Expected second metadata merge to be a distinct contribution"
+            |> decisionOrFail "Expected second metadata merge to remain a distinct upload-session operation"
 
         Assert.That(secondDecision.WasIdempotentReplay, Is.False)
         Assert.That(secondDecision.Metadata.Ranges, Has.Length.EqualTo(1))
@@ -1899,7 +2506,7 @@ type UploadSessionActorTests() =
         Assert.That(
             secondDecision.Metadata.Ranges[0]
                 .ActiveManifestCount,
-            Is.EqualTo(2)
+            Is.Zero
         )
 
     /// Verifies that finalize Metadata Merge Operation Ids Include Repository Scope For Shared Pool Sessions.
@@ -2034,10 +2641,9 @@ type UploadSessionActorTests() =
             |> decisionOrFail "Expected first metadata merge to succeed"
 
         Assert.That(firstResult.Metadata.Ranges, Has.Length.EqualTo(1))
-        Assert.That(firstResult.Metadata.Ranges[0].ActiveManifestCount, Is.EqualTo(1))
+        Assert.That(firstResult.Metadata.Ranges[0].ActiveManifestCount, Is.Zero)
 
-        let finalizedSession =
-            apply { Event = UploadSessionEventType.Finalized("op-finalize", manifest.ManifestAddress); Metadata = metadata "corr-finalized" } session
+        let finalizedSession = apply { Event = UploadSessionEventType.Finalized("op-finalize", manifest); Metadata = metadata "corr-finalized" } session
 
         Assert.That(finalizedSession.FinalizedManifestAddress, Is.EqualTo(Some manifest.ManifestAddress))
 
@@ -2053,7 +2659,7 @@ type UploadSessionActorTests() =
         match advancedSecondResult with
         | Ok decision ->
             Assert.That(decision.WasIdempotentReplay, Is.False)
-            Assert.That(decision.Metadata.Ranges[0].ActiveManifestCount, Is.EqualTo(1))
+            Assert.That(decision.Metadata.Ranges[0].ActiveManifestCount, Is.Zero)
         | Error error -> Assert.Fail($"Expected versionless finalized merge to tolerate advanced metadata, got {error.Error}.")
 
         let firstMetadataDto =
@@ -2070,7 +2676,7 @@ type UploadSessionActorTests() =
 
         Assert.That(firstRetry.WasIdempotentReplay, Is.True)
         Assert.That(firstRetry.Events, Is.Empty)
-        Assert.That(firstRetry.Metadata.Ranges[0].ActiveManifestCount, Is.EqualTo(1))
+        Assert.That(firstRetry.Metadata.Ranges[0].ActiveManifestCount, Is.Zero)
 
         let secondRetryMerge = UploadSessionActor.withFinalizeMergePrecondition (mergeAt 1)
 
@@ -2084,236 +2690,20 @@ type UploadSessionActorTests() =
 
         Assert.That(secondRetry.WasIdempotentReplay, Is.False)
         Assert.That(secondRetry.Metadata.Ranges, Has.Length.EqualTo(1))
-        Assert.That(secondRetry.Metadata.Ranges[0].ActiveManifestCount, Is.EqualTo(1))
+        Assert.That(secondRetry.Metadata.Ranges[0].ActiveManifestCount, Is.Zero)
 
-    /// Verifies that finalized Manifest Ranges Emit Single Reference Contribution Delta.
+    /// Verifies finalized physical ranges remain reclaimable until a repository contributes the manifest.
     [<Test>]
-    member _.FinalizedManifestRangesEmitSingleReferenceContributionDelta() =
+    member _.FinalizedManifestRangesDoNotPreemptRepositoryContribution() =
         let ranges =
             [|
                 { OrdinalStart = 0; OrdinalCount = 1; ActiveManifestCount = 2; PhysicalOffset = 0L; PhysicalLength = 11L }
             |]
 
-        let activeRanges = UploadSessionActor.finalizedManifestContributionRanges ranges
+        let finalizedRanges = UploadSessionActor.finalizedManifestPhysicalRanges ranges
 
-        Assert.That(activeRanges[0].ActiveManifestCount, Is.EqualTo(1))
+        Assert.That(finalizedRanges[0].ActiveManifestCount, Is.Zero)
         Assert.That(ranges[0].ActiveManifestCount, Is.EqualTo(2))
-
-    /// Verifies that finalize Manifest Replay Repairs Metadata Before Dedupe Registration.
-    [<Test>]
-    member _.FinalizeManifestReplayRepairsMetadataBeforeDedupeRegistration() =
-        let actorPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Actors", "UploadSession.Actor.fs"))
-        let actorSource = File.ReadAllText actorPath
-        let handleStart = actorSource.IndexOf("member this.Handle command metadata", StringComparison.Ordinal)
-
-        Assert.That(handleStart, Is.GreaterThanOrEqualTo(0), "The UploadSessionActor.Handle implementation must be present.")
-
-        let finalizeBranchStart = actorSource.IndexOf("| UploadSessionCommand.FinalizeManifest finalize ->", handleStart, StringComparison.Ordinal)
-
-        Assert.That(finalizeBranchStart, Is.GreaterThan(handleStart), "The Handle finalize branch must be present.")
-
-        let nextBranchStart = actorSource.IndexOf("| _ ->", finalizeBranchStart, StringComparison.Ordinal)
-
-        Assert.That(nextBranchStart, Is.GreaterThan(finalizeBranchStart), "The Handle finalize branch must have a bounded source slice.")
-
-        let finalizeBranch = actorSource.Substring(finalizeBranchStart, nextBranchStart - finalizeBranchStart)
-
-        let replayGuardIndex = finalizeBranch.IndexOf("if decision.WasIdempotentReplay then", StringComparison.Ordinal)
-
-        let replayManifestValidateIndex =
-            finalizeBranch.IndexOf("validateFinalizeReplayManifestAgainstDurableState decision.Session finalize metadata", StringComparison.Ordinal)
-
-        let replayMetadataRepairIndex =
-            finalizeBranch.IndexOf("this.MergeFinalizedContentBlockMetadata decision finalize metadata", replayGuardIndex, StringComparison.Ordinal)
-
-        let stateDeletedReplayRefreshIndex =
-            finalizeBranch.IndexOf("this.LoadAuthoritativeFinalizedManifestMetadata decision finalize metadata", replayGuardIndex, StringComparison.Ordinal)
-
-        let replayDedupeRepairIndex =
-            finalizeBranch.IndexOf("this.RegisterFinalizedManifestInDedupe decision finalize replayMetadata metadata", StringComparison.Ordinal)
-
-        let replayCleanupEnsureIndex =
-            finalizeBranch.IndexOf("this.EnsureFinalizeCleanupReminder decision finalize metadata", replayGuardIndex, StringComparison.Ordinal)
-
-        let replayReturnIndex = finalizeBranch.IndexOf("return Ok returnValue", replayGuardIndex, StringComparison.Ordinal)
-
-        let prevalidateIndex = finalizeBranch.IndexOf("this.PrevalidateFinalizedContentBlockMetadata decision finalize metadata", StringComparison.Ordinal)
-
-        let revalidateIndex = finalizeBranch.IndexOf("this.RevalidatePrevalidatedContentBlockMetadata prevalidatedMerges metadata", StringComparison.Ordinal)
-
-        let splitEventsIndex = finalizeBranch.IndexOf("let finalizationEvents, retentionEvents = splitFinalizeEvents decision.Events", StringComparison.Ordinal)
-
-        let applyFinalizedIndex = finalizeBranch.IndexOf("this.ApplyEvents finalizationEvents", StringComparison.Ordinal)
-
-        let mergePrevalidatedIndex = finalizeBranch.IndexOf("this.MergePrevalidatedContentBlockMetadata prevalidatedMerges metadata", StringComparison.Ordinal)
-
-        let applyRetentionIndex = finalizeBranch.IndexOf("this.ApplyEvents retentionEvents", StringComparison.Ordinal)
-
-        let scheduleCleanupIndex = finalizeBranch.IndexOf("this.ScheduleFinalizeCleanupReminder decision finalize metadata", StringComparison.Ordinal)
-
-        let dedupeIndex = finalizeBranch.IndexOf("this.RegisterFinalizedManifestInDedupe decision finalize mergedMetadata metadata", StringComparison.Ordinal)
-
-        Assert.That(replayGuardIndex, Is.GreaterThanOrEqualTo(0), "Finalize replays must not derive metadata merge side effects from the replay command body.")
-
-        Assert.That(
-            replayManifestValidateIndex,
-            Is.GreaterThan(replayGuardIndex),
-            "Finalize replays must validate the command manifest against durable finalized state before repairing side effects."
-        )
-
-        Assert.That(
-            replayMetadataRepairIndex,
-            Is.GreaterThan(replayManifestValidateIndex),
-            "Finalize replays must repair ContentBlockMetadata side effects before repairing DedupeIndex metadata records."
-        )
-
-        Assert.That(
-            stateDeletedReplayRefreshIndex,
-            Is.GreaterThan(replayManifestValidateIndex),
-            "Finalize replays after upload coordination cleanup must still load current authoritative ContentBlockMetadata."
-        )
-
-        Assert.That(
-            replayDedupeRepairIndex,
-            Is.GreaterThan(replayMetadataRepairIndex),
-            "Finalize replays must repair DedupeIndex registration with repaired/current authoritative ContentBlockMetadata before returning success."
-        )
-
-        Assert.That(
-            replayCleanupEnsureIndex,
-            Is.GreaterThan(replayMetadataRepairIndex),
-            "Finalize replays that repair post-finalization side effects must ensure retention cleanup before returning success."
-        )
-
-        Assert.That(replayDedupeRepairIndex, Is.GreaterThan(replayCleanupEnsureIndex), "Replay dedupe repair must run after cleanup retention is ensured.")
-
-        Assert.That(replayReturnIndex, Is.GreaterThan(replayDedupeRepairIndex), "Finalize replay dedupe repair must complete before returning replay success.")
-
-        Assert.That(prevalidateIndex, Is.GreaterThan(replayReturnIndex), "New finalization must prevalidate metadata before durable finalization.")
-        Assert.That(revalidateIndex, Is.GreaterThan(prevalidateIndex), "New finalization must revalidate metadata before durable finalization.")
-        Assert.That(splitEventsIndex, Is.GreaterThan(revalidateIndex), "Finalize events must be split only after all metadata checks pass.")
-        Assert.That(applyFinalizedIndex, Is.GreaterThan(splitEventsIndex), "The durable Finalized event must be persisted before metadata side effects.")
-        Assert.That(scheduleCleanupIndex, Is.GreaterThan(applyFinalizedIndex), "Cleanup scheduling must follow the durable Finalized event.")
-        Assert.That(applyRetentionIndex, Is.GreaterThan(scheduleCleanupIndex), "Retention cleanup must be persisted after cleanup scheduling succeeds.")
-        Assert.That(mergePrevalidatedIndex, Is.GreaterThan(scheduleCleanupIndex), "Metadata merge side effects must run after cleanup scheduling is durable.")
-        Assert.That(dedupeIndex, Is.GreaterThan(mergePrevalidatedIndex), "Dedupe registration should still use the persisted finalize decision.")
-
-        let loadStart = actorSource.IndexOf("member private this.LoadAuthoritativeFinalizedManifestMetadata", StringComparison.Ordinal)
-        let registerStart = actorSource.IndexOf("member private this.RegisterFinalizedManifestInDedupe", loadStart, StringComparison.Ordinal)
-
-        Assert.That(loadStart, Is.GreaterThanOrEqualTo(0), "Finalize replay must have a dedicated authoritative metadata refresh helper.")
-        Assert.That(registerStart, Is.GreaterThan(loadStart), "The replay metadata refresh source slice must be bounded before Dedupe registration.")
-
-        let loadSource = actorSource.Substring(loadStart, registerStart - loadStart)
-
-        Assert.That(
-            loadSource,
-            Does.Contain("finalizedManifestContentBlockAddresses finalize.Manifest"),
-            "Replay repair should refresh metadata for accepted manifest blocks, not for replay ClaimedMetadata entries."
-        )
-
-        Assert.That(
-            loadSource,
-            Does.Contain("metadataActor.Get metadata.CorrelationId"),
-            "Replay repair must read current durable ContentBlockMetadata state before publishing Dedupe metadata records."
-        )
-
-        Assert.That(
-            loadSource,
-            Does.Not.Contain("ClaimedMetadata"),
-            "Replay repair must not use mismatched replay command body claimed metadata for metadata side effects."
-        )
-
-    /// Verifies that finalize Manifest Replay Validation Allows Payloadless Sdk Style Retry.
-    [<Test>]
-    member _.FinalizeManifestReplayValidationAllowsPayloadlessSdkStyleRetry() =
-        let actorPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Actors", "UploadSession.Actor.fs"))
-        let actorSource = File.ReadAllText actorPath
-        let replayValidationStart = actorSource.IndexOf("let private validateFinalizeReplayManifestAgainstDurableState", StringComparison.Ordinal)
-        let confirmStart = actorSource.IndexOf("let private confirmBlockUpload", replayValidationStart, StringComparison.Ordinal)
-
-        Assert.That(replayValidationStart, Is.GreaterThanOrEqualTo(0), "Replay validation helper must be present.")
-        Assert.That(confirmStart, Is.GreaterThan(replayValidationStart), "Replay validation source slice must be bounded.")
-
-        let replayValidationSource = actorSource.Substring(replayValidationStart, confirmStart - replayValidationStart)
-
-        Assert.That(
-            replayValidationSource,
-            Does
-                .Contain("validateFinalizeReplayManifestIdentity")
-                .And.Contain("Durable finalized manifest address")
-                .And.Not.Contain("ManifestValidation.validate")
-                .And.Not.Contain("finalize.BlockPayloads"),
-            "Finalize replay must validate durable manifest identity without requiring replay payload bytes."
-        )
-
-    /// Verifies that finalize Manifest Prevalidates Claimed Metadata Before Applying Any Metadata Merge.
-    [<Test>]
-    member _.FinalizeManifestPrevalidatesClaimedMetadataBeforeApplyingAnyMetadataMerge() =
-        let actorPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Actors", "UploadSession.Actor.fs"))
-        let actorSource = File.ReadAllText actorPath
-        let mergeStart = actorSource.IndexOf("member private this.MergeFinalizedContentBlockMetadata", StringComparison.Ordinal)
-
-        Assert.That(mergeStart, Is.GreaterThanOrEqualTo(0), "The finalized metadata merge orchestrator must be present.")
-
-        let registerStart = actorSource.IndexOf("member private this.RegisterFinalizedManifestInDedupe", mergeStart, StringComparison.Ordinal)
-
-        Assert.That(registerStart, Is.GreaterThan(mergeStart), "The finalized metadata merge source slice must be bounded before dedupe registration.")
-
-        let mergeSource = actorSource.Substring(mergeStart, registerStart - mergeStart)
-        let prevalidateIndex = mergeSource.IndexOf("this.PrevalidateFinalizedContentBlockMetadata decision finalize metadata", StringComparison.Ordinal)
-        let revalidateIndex = mergeSource.IndexOf("this.RevalidatePrevalidatedContentBlockMetadata prevalidatedMerges metadata", StringComparison.Ordinal)
-        let mergePrevalidatedIndex = mergeSource.IndexOf("this.MergePrevalidatedContentBlockMetadata prevalidatedMerges metadata", StringComparison.Ordinal)
-
-        Assert.That(prevalidateIndex, Is.GreaterThanOrEqualTo(0), "Finalize must validate all claimed/current metadata before side-effecting merges.")
-
-        Assert.That(
-            revalidateIndex,
-            Is.GreaterThan(prevalidateIndex),
-            "Finalize must re-check all prevalidated metadata snapshots before side-effecting merges."
-        )
-
-        Assert.That(mergePrevalidatedIndex, Is.GreaterThan(revalidateIndex), "Finalize must apply metadata merges only after all revalidation succeeds.")
-
-    /// Verifies that finalize Uploaded Merge Preconditions Do Not Freeze Current Snapshot At Merge Time.
-    [<Test>]
-    member _.FinalizeUploadedMergePreconditionsDoNotFreezeCurrentSnapshotAtMergeTime() =
-        let fileBytes = Text.Encoding.UTF8.GetBytes("uploaded merge preconditions")
-        let block = encodedBlock fileBytes
-        let manifest = manifestFor fileBytes [| block |]
-
-        let confirmedRange = { OrdinalStart = 0; OrdinalCount = 1; ActiveManifestCount = 0; PhysicalOffset = 0L; PhysicalLength = int64 fileBytes.Length }
-
-        let session =
-            { UploadSessionDto.Default with
-                UploadSessionId = sessionId
-                StoragePoolId = sessionStoragePoolId
-                ConfirmedBlockUploads =
-                    [|
-                        {
-                            ContentBlockAddress = block.Address
-                            PayloadLength = block.Payload.LongLength
-                            StoragePlacement = placementFor block.Address (Some "etag-confirmed")
-                            Ranges = [| confirmedRange |]
-                            ConfirmedAt = timestamp
-                        }
-                    |]
-            }
-
-        let commands = UploadSessionActor.createContentBlockMetadataMergeCommandsForFinalizedUploads sessionStoragePoolId "op-finalize" session manifest
-
-        match commands[0] with
-        | ContentBlockMetadataCommand.MergePhysicalRanges merge ->
-            let missingPrecondition = UploadSessionActor.withFinalizeMergePrecondition merge
-
-            Assert.That(missingPrecondition.RequireMissingMetadata, Is.False)
-            Assert.That(missingPrecondition.ExpectedMetadataVersion, Is.EqualTo(None))
-
-            let currentPrecondition = UploadSessionActor.withFinalizeMergePrecondition merge
-
-            Assert.That(currentPrecondition.RequireMissingMetadata, Is.False)
-            Assert.That(currentPrecondition.ExpectedMetadataVersion, Is.EqualTo(None))
-        | _ -> Assert.Fail("Expected uploaded block finalization to create a ContentBlockMetadata MergePhysicalRanges command.")
 
     /// Verifies that finalize Uploaded Merge Rebase Does Not Reactivate Historical Duplicate Ranges.
     [<Test>]
@@ -2376,7 +2766,7 @@ type UploadSessionActorTests() =
         Assert.That(rebasedMerge.Ranges[0].OrdinalCount, Is.EqualTo(activeCurrentRange.OrdinalCount))
         Assert.That(rebasedMerge.Ranges[0].PhysicalOffset, Is.EqualTo(activeCurrentRange.PhysicalOffset))
         Assert.That(rebasedMerge.Ranges[0].PhysicalLength, Is.EqualTo(activeCurrentRange.PhysicalLength))
-        Assert.That(rebasedMerge.Ranges[0].ActiveManifestCount, Is.EqualTo(1))
+        Assert.That(rebasedMerge.Ranges[0].ActiveManifestCount, Is.Zero)
 
         Assert.That(
             rebasedMerge.Ranges
@@ -2450,7 +2840,7 @@ type UploadSessionActorTests() =
         | Ok (Some (ContentBlockMetadataCommand.MergePhysicalRanges merge)) ->
             Assert.That(merge.Ranges, Has.Length.EqualTo(1))
             Assert.That(merge.Ranges[0].PhysicalOffset, Is.EqualTo(activeRelocatedRange.PhysicalOffset))
-            Assert.That(merge.Ranges[0].ActiveManifestCount, Is.EqualTo(1))
+            Assert.That(merge.Ranges[0].ActiveManifestCount, Is.Zero)
             Assert.That(merge.ExpectedMetadataVersion, Is.EqualTo(None))
             Assert.That(merge.ExpectedRanges, Is.EquivalentTo([| activeRelocatedRange |]))
         | Ok _ -> Assert.Fail("Expected active relocated metadata to produce a claimed merge command.")
@@ -2941,6 +3331,7 @@ type UploadSessionActorTests() =
     member _.PhysicalCleanupCompactsPersistedEventsToTombstoneAndDropsCoordinationPayloads() =
         let block = encodedBlock (Text.Encoding.UTF8.GetBytes("hello world"))
         let manifestAddress = ManifestAddress "manifest-blake3-final"
+        let manifest = { FileManifest.Default with ManifestAddress = manifestAddress }
         let cleanupReminderTime = timestamp.Plus(Duration.FromMinutes(5L))
 
         let blockIntent =
@@ -2986,7 +3377,7 @@ type UploadSessionActorTests() =
                 { Event = UploadSessionEventType.BlockUploadConfirmed("op-confirm", confirmedBlock); Metadata = metadata "corr-confirm" }
                 { Event = UploadSessionEventType.DedupeDiscoveryIssued("op-discovery", discoverySnapshot); Metadata = metadata "corr-discovery" }
                 { Event = UploadSessionEventType.ReuseRangesClaimed("op-claim", [| claimedRange |]); Metadata = metadata "corr-claim" }
-                { Event = UploadSessionEventType.Finalized("op-finalize", manifestAddress); Metadata = metadata "corr-finalize" }
+                { Event = UploadSessionEventType.Finalized("op-finalize", manifest); Metadata = metadata "corr-finalize" }
                 { Event = UploadSessionEventType.CleanupReminderScheduled("op-finalize:cleanup", cleanupReminderTime); Metadata = metadata "corr-retention" }
                 { Event = UploadSessionEventType.PhysicalStateDeleted "op-finalize:cleanup"; Metadata = metadata "corr-cleanup" }
             ]

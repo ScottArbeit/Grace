@@ -1,7 +1,6 @@
 namespace Grace.Shared
 
 open Microsoft.Extensions.Caching.Memory
-open Microsoft.FSharp.NativeInterop
 open Microsoft.FSharp.Reflection
 open NodaTime
 open NodaTime.Text
@@ -22,8 +21,6 @@ open System.Reflection
 open System.Collections.Concurrent
 open System.Buffers
 open Microsoft.Extensions.ObjectPool
-
-#nowarn "9"
 
 /// Contains combinators helpers.
 module Combinators =
@@ -136,6 +133,34 @@ module Utilities =
 
     /// Converts an environment variable name to a key used to look up the value in IConfiguration.
     let getConfigKey (environmentVariableName: string) = environmentVariableName.Replace("__", ":")
+
+    /// Records the HTTP addresses a started process bound, one per line, for whoever started it on port 0.
+    /// Side effect: creates the file's folder and replaces the file through a temporary sibling, so a reader never sees
+    /// a partial write.
+    let writeListenAddressFile (path: string) (addresses: string seq) =
+        let fullPath = Path.GetFullPath(path)
+
+        Directory.CreateDirectory(Path.GetDirectoryName(fullPath))
+        |> ignore
+
+        let temporaryPath = $"{fullPath}.{Guid.NewGuid():N}.tmp"
+        File.WriteAllLines(temporaryPath, addresses)
+        File.Move(temporaryPath, fullPath, true)
+
+    /// Reads the first http address recorded by writeListenAddressFile, or None while nothing is recorded yet.
+    let tryReadListenAddress (path: string) =
+        try
+            if File.Exists path then
+                File.ReadAllLines path
+                |> Array.tryPick (fun line ->
+                    match Uri.TryCreate(line.Trim(), UriKind.Absolute) with
+                    | true, uri when uri.Scheme = Uri.UriSchemeHttp -> Some uri
+                    | _ -> None)
+            else
+                None
+        with
+        // Windows can refuse a read while the writer replaces the file; callers read again.
+        | :? IOException -> None
 
     /// Gets the elapsed time since the start time, in milliseconds, right-aligned in a string of not less than 7 characters.
     ///
@@ -535,15 +560,6 @@ module Utilities =
         elif isBinary then "application/octet-stream"
         else "application/text"
 
-    // Borrowed with appreciation from https://bartoszsypytkowski.com/writing-high-performance-f-code/.
-    /// Allocates a stack buffer for small temporary spans.
-    let inline stackalloc<'a when 'a: unmanaged> (length: int) : Span<'a> =
-        let p =
-            NativePtr.stackalloc<'a> length
-            |> NativePtr.toVoidPtr
-
-        Span<'a>(p, length)
-
     let propertyLookupByType = ConcurrentDictionary<Type, PropertyInfo array>()
 
     /// Builds a dictionary from the property names and values of a set of parameters from the validated inputs used by this contract.
@@ -589,12 +605,12 @@ module Utilities =
 
     /// Gets an HttpClient instance from an enhanced, custom HttpClientFactory.
     let getHttpClient (correlationId: string) =
-        let traceIdBytes = stackalloc<byte> 16
-        let parentIdBytes = stackalloc<byte> 8
-        Random.Shared.NextBytes(traceIdBytes)
-        Random.Shared.NextBytes(parentIdBytes)
-        let traceId = byteArrayToString (traceIdBytes)
-        let parentId = byteArrayToString (parentIdBytes)
+        let traceIdBytes = Array.zeroCreate<byte> 16
+        let parentIdBytes = Array.zeroCreate<byte> 8
+        Random.Shared.NextBytes(Span<byte>(traceIdBytes))
+        Random.Shared.NextBytes(Span<byte>(parentIdBytes))
+        let traceId = byteArrayToString (Span<byte>(traceIdBytes))
+        let parentId = byteArrayToString (Span<byte>(parentIdBytes))
 
         let httpClient = new HttpClient(handler = socketsHttpHandler, disposeHandler = false)
 
@@ -627,6 +643,6 @@ module Utilities =
         let nameParts = Environment.MachineName.Split('-')
         // return the last two parts of the machine name with a hyphen in between
         if nameParts.Length > 1 then
-            $"{nameParts.[nameParts.Length - 2]}-{nameParts.[nameParts.Length - 1]}"
+            $"{nameParts[nameParts.Length - 2]}-{nameParts[nameParts.Length - 1]}"
         else
             Environment.MachineName

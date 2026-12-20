@@ -77,6 +77,10 @@ module internal NormalFileMaterialization =
             Error(error correlationId "Normal file download FileVersion is required.")
         elif fileVersion.Size < 0L then
             Error(error correlationId $"Normal file download target '{fileVersion.RelativePath}' has an invalid negative size.")
+        elif String.IsNullOrWhiteSpace fileVersion.Sha256Hash then
+            Error(error correlationId $"Normal file download target '{fileVersion.RelativePath}' must include FileVersion.Sha256Hash before materialization.")
+        elif String.IsNullOrWhiteSpace fileVersion.Blake3Hash then
+            Error(error correlationId $"Normal file download target '{fileVersion.RelativePath}' must include FileVersion.Blake3Hash before materialization.")
         elif isNull (box fileVersion.ContentReference) then
             Error(error correlationId $"Normal file download target '{fileVersion.RelativePath}' has no ContentReference.")
         else
@@ -92,15 +96,9 @@ module internal NormalFileMaterialization =
                     correlationId
                     $"Normal file download target '{fileVersion.RelativePath}' materialized {bytes.Length} bytes, but FileVersion.Size is {fileVersion.Size} bytes."
             )
-        elif
-            not (String.IsNullOrWhiteSpace fileVersion.Sha256Hash)
-            && not (String.Equals(sha256Hex bytes, fileVersion.Sha256Hash, StringComparison.OrdinalIgnoreCase))
-        then
+        elif not (String.Equals(sha256Hex bytes, fileVersion.Sha256Hash, StringComparison.OrdinalIgnoreCase)) then
             Error(error correlationId $"Normal file download target '{fileVersion.RelativePath}' materialized bytes do not match FileVersion.Sha256Hash.")
-        elif
-            not (String.IsNullOrWhiteSpace fileVersion.Blake3Hash)
-            && not (String.Equals(blake3Hex bytes, fileVersion.Blake3Hash, StringComparison.OrdinalIgnoreCase))
-        then
+        elif not (String.Equals(blake3Hex bytes, fileVersion.Blake3Hash, StringComparison.OrdinalIgnoreCase)) then
             Error(error correlationId $"Normal file download target '{fileVersion.RelativePath}' materialized bytes do not match FileVersion.Blake3Hash.")
         else
             Ok(copyBytes bytes)
@@ -521,40 +519,24 @@ module internal NormalFileMaterialization =
         _
         =
         task {
-            let dedupeIndexActor = DedupeIndexActor.CreateActorProxy correlationId
-            let metadata = ResizeArray<ContentBlockMetadata>()
-            let mutable firstError = None
-            let mutable index = 0
+            let! found =
+                DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadatas
+                    correlationId
+                    manifest.StoragePoolId
+                    repositoryDto.RepositoryId
+                    authorizedScope
+                    manifest.ManifestAddress
+                    contentBlockAddresses
 
-            while index < contentBlockAddresses.Length
-                  && Option.isNone firstError do
-                let contentBlockAddress = contentBlockAddresses[index]
-
-                match!
-                    dedupeIndexActor.TryGetFinalizedScopedContentBlockMetadata
-                        (
-                            manifest.StoragePoolId,
-                            repositoryDto.RepositoryId,
-                            authorizedScope,
-                            manifest.ManifestAddress,
-                            contentBlockAddress,
+            match Array.tryFindIndex Option.isNone found with
+            | Some index ->
+                return
+                    Error(
+                        error
                             correlationId
-                        )
-                    with
-                | Some record -> metadata.Add record
-                | None ->
-                    firstError <-
-                        Some(
-                            error
-                                correlationId
-                                $"Normal file download has no finalized StoragePool placement evidence for FileManifest block {contentBlockAddress}."
-                        )
-
-                index <- index + 1
-
-            match firstError with
-            | Some error -> return Error error
-            | None -> return Ok(metadata.ToArray())
+                            $"Normal file download has no finalized StoragePool placement evidence for FileManifest block {contentBlockAddresses[index]}."
+                    )
+            | None -> return Ok(found |> Array.choose id)
         }
 
     /// Implements materialize for download for the server request pipeline.
@@ -570,5 +552,20 @@ module internal NormalFileMaterialization =
             azureContentBlockPlacementPayloadReader
             fileVersion
             objectKey
+            correlationId
+            cancellationToken
+
+    /// Reconstructs exact verified immutable bytes for an already-authorized server response without publishing a filesystem object.
+    let materializeBytes (repositoryDto: RepositoryDto) (authorizedScope: string) (fileVersion: FileVersion) correlationId cancellationToken =
+        /// Resolves only finalized ContentBlock metadata reachable through the retained synchronized scope and manifest.
+        let metadataResolver manifest contentBlockAddresses correlationId cancellationToken =
+            finalizedManifestMetadataResolver repositoryDto authorizedScope manifest contentBlockAddresses correlationId cancellationToken
+
+        materializeBytesWithReaders
+            (azureObjectPayloadReader repositoryDto)
+            metadataResolver
+            azureContentBlockPlacementPayloadReader
+            fileVersion
+            $"synchronized/{fileVersion.Blake3Hash}"
             correlationId
             cancellationToken

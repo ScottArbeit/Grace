@@ -78,6 +78,51 @@ module PromotionSet =
                 || leftFile.Blake3Hash = rightFile.Blake3Hash)
         | _ -> false
 
+    /// The one answer for a pointer that does not name a live Promotion in the PromotionSet's Repository. A missing
+    /// Reference, one in another Repository, a deleted one, another Reference type, and a pointer whose Branch or root
+    /// differs from the Reference all get it, so the answer reveals nothing about a Reference the pointer doesn't match.
+    [<Literal>]
+    let InputPromotionNotFoundMessage = "The PromotionPointer does not identify a Promotion in this Repository."
+
+    /// The answer for a genuine input Promotion whose BasedOn link is missing or does not resolve to a live Promotion in
+    /// this Repository. Without its base, the Promotion's own change can't be computed.
+    [<Literal>]
+    let InputPromotionBaseUnverifiableMessage = "The base of this Promotion cannot be verified, so its change cannot be computed."
+
+    /// Checks that `referenceDto`, read for `pointer`, is a live Promotion in `repositoryId` whose Branch and root match
+    /// the pointer. Returns the Promotion's BasedOn Reference ID, which is empty when the Promotion has none.
+    let internal validateInputPromotion (repositoryId: RepositoryId) (pointer: PromotionPointer) (referenceDto: ReferenceDto) =
+        if referenceDto.ReferenceId <> pointer.ReferenceId
+           || referenceDto.RepositoryId <> repositoryId
+           || referenceDto.DeletedAt.IsSome
+           || referenceDto.ReferenceType
+              <> ReferenceType.Promotion
+           || referenceDto.BranchId <> pointer.BranchId
+           || referenceDto.DirectoryId
+              <> pointer.DirectoryVersionId
+           || referenceDto.DirectoryId = DirectoryVersionId.Empty then
+            Error InputPromotionNotFoundMessage
+        else
+            referenceDto.Links
+            |> Seq.tryPick (fun link ->
+                match link with
+                | ReferenceLinkType.BasedOn referenceId -> Option.Some referenceId
+                | _ -> Option.None)
+            |> Option.defaultValue ReferenceId.Empty
+            |> Ok
+
+    /// Returns the root of `basedOnReferenceDto`, read for `basedOnReferenceId`, when it is a live Promotion in
+    /// `repositoryId`; otherwise returns the empty DirectoryVersionId, which means the base can't be verified.
+    let internal verifiedBaseDirectoryVersionId (repositoryId: RepositoryId) (basedOnReferenceId: ReferenceId) (basedOnReferenceDto: ReferenceDto) =
+        if basedOnReferenceId <> ReferenceId.Empty
+           && basedOnReferenceDto.ReferenceId = basedOnReferenceId
+           && basedOnReferenceDto.RepositoryId = repositoryId
+           && basedOnReferenceDto.DeletedAt.IsNone
+           && basedOnReferenceDto.ReferenceType = ReferenceType.Promotion then
+            basedOnReferenceDto.DirectoryId
+        else
+            DirectoryVersionId.Empty
+
     type private StepConflictFile =
         {
             FilePath: RelativePath
@@ -153,6 +198,20 @@ module PromotionSet =
         guidBytes[6] <- (guidBytes[6] &&& 0x0Fuy) ||| 0x50uy
         guidBytes[8] <- (guidBytes[8] &&& 0x3Fuy) ||| 0x80uy
         Guid(guidBytes)
+
+    /// Derives one stable promotion Reference identity from every varying immutable input owned by a PromotionSet step.
+    let internal buildPromotionReferenceId (promotionSetId: PromotionSetId) (step: PromotionSetStep) (isTerminal: bool) =
+        [|
+            "grace.promotion-set.reference.v2"
+            canonicalGuid promotionSetId
+            canonicalGuid step.StepId
+            canonicalGuid step.AppliedDirectoryVersionId
+            step.Order.ToString(CultureInfo.InvariantCulture)
+            isTerminal.ToString().ToLowerInvariant()
+        |]
+        |> Array.map canonicalSegment
+        |> String.concat "|"
+        |> createDeterministicGuid
 
     /// Builds build generated approval request id data returned by the PromotionSet actor workflow.
     let internal buildGeneratedApprovalRequestId (request: ApprovalRequest) =
@@ -333,12 +392,6 @@ module PromotionSet =
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
 
-        /// Rebuilds the materialized PromotionSet projection from the persisted event stream before read decisions.
-        member private this.RefreshPromotionSetDto() =
-            promotionSetDto <-
-                state.State
-                |> Seq.fold (fun dto event -> PromotionSetDto.UpdateDto event dto) PromotionSetDto.Default
-
         /// Coordinates with actor metadata logic for the PromotionSet actor.
         member private this.WithActorMetadata(metadata: EventMetadata) =
             let properties = Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -422,7 +475,7 @@ module PromotionSet =
         /// Returns conflict resolution policy data from the PromotionSet actor state or related storage.
         member private this.GetConflictResolutionPolicy() =
             task {
-                let repositoryActorProxy = Repository.CreateActorProxy promotionSetDto.OrganizationId promotionSetDto.RepositoryId this.correlationId
+                let repositoryActorProxy = Repository.CreateActorProxy promotionSetDto.RepositoryId this.correlationId
                 let! repositoryDto = repositoryActorProxy.Get this.correlationId
                 return repositoryDto.ConflictResolutionPolicy
             }
@@ -430,7 +483,7 @@ module PromotionSet =
         /// Returns repository dto data from the PromotionSet actor state or related storage.
         member private this.GetRepositoryDto() =
             task {
-                let repositoryActorProxy = Repository.CreateActorProxy promotionSetDto.OrganizationId promotionSetDto.RepositoryId this.correlationId
+                let repositoryActorProxy = Repository.CreateActorProxy promotionSetDto.RepositoryId this.correlationId
                 return! repositoryActorProxy.Get this.correlationId
             }
 
@@ -550,66 +603,52 @@ module PromotionSet =
                 | Option.None -> return Ok()
             }
 
-        /// Coordinates hydrate step provenance logic for the PromotionSet actor.
+        /// Resolves a step's input Promotion and the base it was created from. The input must be a live Promotion in this
+        /// Repository whose Branch and root match the submitted pointer, and its stored BasedOn link must name a live
+        /// Promotion in this Repository. A base recorded by an earlier computation is kept, so later moves of either Branch
+        /// never change it.
         member private this.HydrateStepProvenance(step: PromotionSetStep) =
             task {
                 let referenceActorProxy = Reference.CreateActorProxy step.OriginalPromotion.ReferenceId promotionSetDto.RepositoryId this.correlationId
                 let! promotionReferenceDto = referenceActorProxy.Get this.correlationId
 
-                let promotionDirectoryVersionId =
-                    if promotionReferenceDto.ReferenceId
-                       <> ReferenceId.Empty then
-                        promotionReferenceDto.DirectoryId
-                    else
-                        step.OriginalPromotion.DirectoryVersionId
-
-                if promotionDirectoryVersionId = DirectoryVersionId.Empty then
+                match validateInputPromotion promotionSetDto.RepositoryId step.OriginalPromotion promotionReferenceDto with
+                | Error message ->
                     return
                         Error(
-                            (GraceError.Create "Original promotion did not include a directory version." this.correlationId)
-                                .enhance (nameof PromotionSetStepId, step.StepId)
+                            (GraceError.Create message this.correlationId)
+                                .enhance(nameof PromotionSetStepId, step.StepId)
+                                .enhance (nameof ReferenceId, step.OriginalPromotion.ReferenceId)
                         )
-                else
+                | Ok basedOnReferenceIdFromLink ->
                     let basedOnReferenceId =
                         if step.OriginalBasePromotionReferenceId
                            <> ReferenceId.Empty then
                             step.OriginalBasePromotionReferenceId
-                        elif promotionReferenceDto.ReferenceId
-                             <> ReferenceId.Empty then
-                            promotionReferenceDto.Links
-                            |> Seq.tryPick (fun link ->
-                                match link with
-                                | ReferenceLinkType.BasedOn referenceId -> Option.Some referenceId
-                                | _ -> Option.None)
-                            |> Option.defaultValue ReferenceId.Empty
                         else
-                            ReferenceId.Empty
+                            basedOnReferenceIdFromLink
 
                     let! basedOnDirectoryVersionId =
                         if step.OriginalBaseDirectoryVersionId
                            <> DirectoryVersionId.Empty then
                             Task.FromResult step.OriginalBaseDirectoryVersionId
-                        elif basedOnReferenceId <> ReferenceId.Empty then
+                        else
                             task {
                                 let basedOnReferenceActorProxy = Reference.CreateActorProxy basedOnReferenceId promotionSetDto.RepositoryId this.correlationId
-
                                 let! basedOnReferenceDto = basedOnReferenceActorProxy.Get this.correlationId
-
-                                if basedOnReferenceDto.ReferenceId = ReferenceId.Empty then
-                                    return promotionDirectoryVersionId
-                                else
-                                    return basedOnReferenceDto.DirectoryId
+                                return verifiedBaseDirectoryVersionId promotionSetDto.RepositoryId basedOnReferenceId basedOnReferenceDto
                             }
-                        else
-                            Task.FromResult promotionDirectoryVersionId
 
-                    return
-                        Ok
-                            { step with
-                                OriginalPromotion = { step.OriginalPromotion with DirectoryVersionId = promotionDirectoryVersionId }
-                                OriginalBasePromotionReferenceId = basedOnReferenceId
-                                OriginalBaseDirectoryVersionId = basedOnDirectoryVersionId
-                            }
+                    if basedOnDirectoryVersionId = DirectoryVersionId.Empty then
+                        return
+                            Error(
+                                (GraceError.Create InputPromotionBaseUnverifiableMessage this.correlationId)
+                                    .enhance(nameof PromotionSetStepId, step.StepId)
+                                    .enhance (nameof ReferenceId, step.OriginalPromotion.ReferenceId)
+                            )
+                    else
+                        return
+                            Ok { step with OriginalBasePromotionReferenceId = basedOnReferenceId; OriginalBaseDirectoryVersionId = basedOnDirectoryVersionId }
             }
 
         /// Attempts to get file version and returns no value when the required invariant is not met.
@@ -1609,6 +1648,7 @@ module PromotionSet =
 
             logActorActivation log this.IdentityString activateStartTime (getActorActivationMessage state.RecordExists)
 
+            // Project once per activation. Replaying InputPromotionsUpdated on every read would assign fresh StepIds.
             promotionSetDto <-
                 state.State
                 |> Seq.fold (fun dto event -> PromotionSetDto.UpdateDto event dto) promotionSetDto
@@ -1823,38 +1863,10 @@ module PromotionSet =
                                 | Error graceError -> return Error graceError
             }
 
-        /// Coordinates rollback created promotions logic for the PromotionSet actor.
-        member private this.RollbackCreatedPromotions(createdReferenceIds: List<ReferenceId>, rollbackReason: string, metadata: EventMetadata) =
-            task {
-                let mutable index = 0
-
-                while index < createdReferenceIds.Count do
-                    let referenceId = createdReferenceIds[index]
-                    let referenceActorProxy = Reference.CreateActorProxy referenceId promotionSetDto.RepositoryId this.correlationId
-                    let rollbackMetadata = this.WithActorMetadata metadata
-                    rollbackMetadata.Properties[ "ActorId" ] <- $"{referenceId}"
-
-                    match! referenceActorProxy.Handle (ReferenceCommand.DeleteLogical(true, rollbackReason)) rollbackMetadata with
-                    | Ok _ -> ()
-                    | Error graceError ->
-                        log.LogWarning(
-                            "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Failed to rollback reference {ReferenceId} for PromotionSetId {PromotionSetId}. Error: {GraceError}",
-                            getCurrentInstantExtended (),
-                            getMachineName,
-                            metadata.CorrelationId,
-                            referenceId,
-                            promotionSetDto.PromotionSetId,
-                            graceError
-                        )
-
-                    index <- index + 1
-
-                let branchActorProxy = Branch.CreateActorProxy promotionSetDto.TargetBranchId promotionSetDto.RepositoryId this.correlationId
-                do! branchActorProxy.MarkForRecompute metadata.CorrelationId
-            }
-
-        /// Builds promotion reference data needed by the PromotionSet actor.
-        member private this.CreatePromotionReference(step: PromotionSetStep, isTerminal: bool, metadata: EventMetadata) =
+        /// Writes the Promotion for one applied step. Besides its membership and terminal links, it records BasedOn: the
+        /// Promotion this step was computed against, so it can later serve as another PromotionSet's input. An empty
+        /// `basedOnReferenceId` means the target Branch had no Promotion to compute against, and no BasedOn is written.
+        member private this.CreatePromotionReference(step: PromotionSetStep, isTerminal: bool, basedOnReferenceId: ReferenceId, metadata: EventMetadata) =
             task {
                 let directoryVersionActorProxy =
                     DirectoryVersion.CreateActorProxy step.AppliedDirectoryVersionId promotionSetDto.RepositoryId this.correlationId
@@ -1869,12 +1881,15 @@ module PromotionSet =
                                 .enhance (nameof DirectoryVersionId, step.AppliedDirectoryVersionId)
                         )
                 else
-                    let referenceId: ReferenceId = Guid.NewGuid()
+                    let referenceId = buildPromotionReferenceId promotionSetDto.PromotionSetId step isTerminal
                     let links = ResizeArray<ReferenceLinkType>()
                     links.Add(ReferenceLinkType.IncludedInPromotionSet promotionSetDto.PromotionSetId)
 
                     if isTerminal then
                         links.Add(ReferenceLinkType.PromotionSetTerminal promotionSetDto.PromotionSetId)
+
+                    if basedOnReferenceId <> ReferenceId.Empty then
+                        links.Add(ReferenceLinkType.BasedOn basedOnReferenceId)
 
                     let referenceMetadata = this.WithActorMetadata metadata
                     referenceMetadata.Properties[ "ActorId" ] <- $"{referenceId}"
@@ -1884,6 +1899,11 @@ module PromotionSet =
 
                     promotionSetDto.CreatorUserId
                     |> Option.iter (fun creatorUserId -> referenceMetadata.Properties[ "InheritedCreatorUserId" ] <- $"{creatorUserId}")
+
+
+                    referenceMetadata.Properties[
+                        Grace.Actors.Reference.ReferenceCreatedRequiresBrokerAcceptanceProperty
+                    ] <- Boolean.TrueString
 
                     let referenceActorProxy = Reference.CreateActorProxy referenceId promotionSetDto.RepositoryId this.correlationId
                     let referenceText = ReferenceText $"PromotionSet {promotionSetDto.PromotionSetId} Step {step.Order}"
@@ -1900,7 +1920,8 @@ module PromotionSet =
                             directoryVersionDto.DirectoryVersion.Blake3Hash,
                             ReferenceType.Promotion,
                             referenceText,
-                            links
+                            links,
+                            Option<_>.None
                         )
 
                     match! referenceActorProxy.Handle referenceCommand referenceMetadata with
@@ -1908,46 +1929,21 @@ module PromotionSet =
                     | Error graceError -> return Error graceError
             }
 
-        /// Returns required validations for apply data from the PromotionSet actor state or related storage.
-        member private this.GetRequiredValidationsForApply() =
-            task {
-                let! validationSets = getValidationSets promotionSetDto.RepositoryId 500 false this.correlationId
-
-                return
-                    validationSets
-                    |> List.filter (fun validationSet -> validationSet.TargetBranchId = promotionSetDto.TargetBranchId)
-                    |> List.collect (fun validationSet -> validationSet.Validations)
-                    |> List.filter (fun validation -> validation.RequiredForApply)
-                    |> List.distinctBy (fun validation -> $"{validation.Name.Trim().ToLowerInvariant()}::{validation.Version.Trim().ToLowerInvariant()}")
-            }
-
         /// Validates required validations pass before the operation continues.
         member private this.EnsureRequiredValidationsPass(metadata: EventMetadata) =
             task {
-                let! requiredValidations = this.GetRequiredValidationsForApply()
+                let! requiredValidations = getRequiredValidations promotionSetDto.RepositoryId promotionSetDto.TargetBranchId this.correlationId
 
                 if requiredValidations.IsEmpty then
                     return Ok()
                 else
-                    let! scopedValidationResults =
-                        getValidationResultsForPromotionSetAttempt
+                    let! missingOrFailing =
+                        getMissingValidations
                             promotionSetDto.RepositoryId
                             promotionSetDto.PromotionSetId
                             promotionSetDto.StepsComputationAttempt
-                            5000
+                            requiredValidations
                             this.correlationId
-
-                    /// Checks whether has pass is true for the PromotionSet actor state.
-                    let hasPass (validationName: string) (validationVersion: string) =
-                        scopedValidationResults
-                        |> List.exists (fun validationResult ->
-                            String.Equals(validationResult.ValidationName, validationName, StringComparison.OrdinalIgnoreCase)
-                            && String.Equals(validationResult.ValidationVersion, validationVersion, StringComparison.OrdinalIgnoreCase)
-                            && validationResult.Output.Status = ValidationStatus.Pass)
-
-                    let missingOrFailing =
-                        requiredValidations
-                        |> List.filter (fun validation -> not <| hasPass validation.Name validation.Version)
 
                     if missingOrFailing.IsEmpty then
                         return Ok()
@@ -2226,10 +2222,18 @@ module PromotionSet =
                             let mutable applyError: GraceError option = Option.None
                             let mutable index = 0
 
+                            // Each step was computed against the step before it; the first against the target's terminal Promotion.
+                            let firstStepBasedOn =
+                                promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId
+                                |> Option.defaultValue ReferenceId.Empty
+
                             while index < orderedSteps.Length && applyError.IsNone do
                                 let step = orderedSteps[index]
                                 let isTerminal = index = (orderedSteps.Length - 1)
-                                let! createReferenceResult = this.CreatePromotionReference(step, isTerminal, metadata)
+
+                                let basedOnReferenceId = if index = 0 then firstStepBasedOn else createdReferenceIds[index - 1]
+
+                                let! createReferenceResult = this.CreatePromotionReference(step, isTerminal, basedOnReferenceId, metadata)
 
                                 match createReferenceResult with
                                 | Ok referenceId -> createdReferenceIds.Add(referenceId)
@@ -2239,10 +2243,9 @@ module PromotionSet =
 
                             match applyError with
                             | Option.None ->
-                                if promotionSetDto.Visibility = ResourceVisibility.Public then
-                                    let branchActorProxy =
-                                        Branch.CreateActorProxy promotionSetDto.TargetBranchId promotionSetDto.RepositoryId this.correlationId
+                                let branchActorProxy = Branch.CreateActorProxy promotionSetDto.TargetBranchId promotionSetDto.RepositoryId this.correlationId
 
+                                if promotionSetDto.Visibility = ResourceVisibility.Public then
                                     do! branchActorProxy.MarkForRecompute metadata.CorrelationId
 
                                 let terminalReferenceId = createdReferenceIds[createdReferenceIds.Count - 1]
@@ -2250,6 +2253,9 @@ module PromotionSet =
                                 match! this.ApplyEvent { Event = PromotionSetEventType.Applied terminalReferenceId; Metadata = metadata } with
                                 | Error graceError -> return Error graceError
                                 | Ok graceReturnValue ->
+                                    if promotionSetDto.Visibility = ResourceVisibility.Public then
+                                        do! branchActorProxy.MarkForRecompute metadata.CorrelationId
+
                                     let queueActorProxy =
                                         PromotionQueue.CreateActorProxy promotionSetDto.TargetBranchId promotionSetDto.RepositoryId this.correlationId
 
@@ -2272,13 +2278,6 @@ module PromotionSet =
 
                                     return Ok graceReturnValue
                             | Option.Some graceError ->
-                                do!
-                                    this.RollbackCreatedPromotions(
-                                        createdReferenceIds,
-                                        "PromotionSet apply failed. Rolling back previously created references.",
-                                        metadata
-                                    )
-
                                 match! this.ApplyEvent { Event = PromotionSetEventType.ApplyFailed graceError.Error; Metadata = metadata } with
                                 | Ok _ -> return Error graceError
                                 | Error applyFailureError -> return Error applyFailureError
@@ -2292,7 +2291,6 @@ module PromotionSet =
             /// Reports whether this PromotionSet actor has persisted state.
             member this.Exists correlationId =
                 this.correlationId <- correlationId
-                this.RefreshPromotionSetDto()
 
                 not
                 <| promotionSetDto.PromotionSetId.Equals(PromotionSetId.Empty)
@@ -2301,13 +2299,11 @@ module PromotionSet =
             /// Reports whether this PromotionSet actor state is marked logically deleted.
             member this.IsDeleted correlationId =
                 this.correlationId <- correlationId
-                this.RefreshPromotionSetDto()
                 promotionSetDto.DeletedAt.IsSome |> returnTask
 
             /// Returns the current PromotionSet actor state snapshot.
             member this.Get correlationId =
                 this.correlationId <- correlationId
-                this.RefreshPromotionSetDto()
                 promotionSetDto |> returnTask
 
             /// Returns the persisted PromotionSet event stream for replay or audit.
@@ -2345,7 +2341,6 @@ module PromotionSet =
                     currentCommand <- getDiscriminatedUnionCaseName command
                     this.correlationId <- metadata.CorrelationId
                     RequestContext.Set(Constants.CurrentCommandProperty, getDiscriminatedUnionCaseName command)
-                    this.RefreshPromotionSetDto()
 
                     match validateCommandForState state.State promotionSetDto command metadata with
                     | Error validationError -> return Error validationError
@@ -2384,10 +2379,7 @@ module PromotionSet =
             member this.Handle command metadata =
                 /// Checks whether command validation succeeded before emitting the domain event.
                 let isValid (promotionSetCommand: PromotionSetCommand) (eventMetadata: EventMetadata) =
-                    task {
-                        this.RefreshPromotionSetDto()
-                        return validateCommandForState state.State promotionSetDto promotionSetCommand eventMetadata
-                    }
+                    task { return validateCommandForState state.State promotionSetDto promotionSetCommand eventMetadata }
 
                 /// Runs PromotionSet command decisions, applies emitted events, and persists the result.
                 let processCommand (promotionSetCommand: PromotionSetCommand) (eventMetadata: EventMetadata) =

@@ -42,14 +42,32 @@ module Common =
         | Some guid -> guid
         | None -> failwith $"Property '{name}' was not a GUID value."
 
+    /// Writes one #1197 receipt line the way AspireTestHost's progress lines are written: to NUnit's progress stream and
+    /// to standard error, which dotnet test's console output shows for a passing test, so a Validate Full log prints it.
+    /// Callers pass only fixed-format messages built from literals, labels, and counts; never process output, paths,
+    /// URLs, identifiers, or timestamps.
+    let writeProgressReceipt (message: string) =
+        let receipt = $"Grace.Server.Tests progress: #1197 receipt {message}"
+        TestContext.Progress.WriteLine(receipt)
+        TestContext.Progress.Flush()
+        Console.Error.WriteLine(receipt)
+        Console.Error.Flush()
+
 /// Groups shared helpers for services.
 module Services =
     [<Literal>]
     let numberOfRepositories = 3
 
+    /// Index of the fixture-owned Repository reserved for the Assign hash-prefix tests. It sits after the shared
+    /// Repositories, so shared-Repository picks never reach it, and the fixture creates and deletes it with them.
+    [<Literal>]
+    let assignPrefixRepositoryIndex = numberOfRepositories
+
     let rnd = Random.Shared
 
     let mutable App: Aspire.Hosting.DistributedApplication option = None
+    /// Retains the full shared Aspire host contract for focused durable-state assertions.
+    let mutable HostState: TestHostState option = None
     let mutable Client: HttpClient = Unchecked.defaultof<HttpClient>
 
     let mutable ownerId = String.Empty
@@ -61,8 +79,6 @@ module Services =
     let mutable serviceBusTopic = String.Empty
     let mutable serviceBusServerSubscription = String.Empty
     let mutable serviceBusTestSubscription = String.Empty
-    let mutable operationalFactsTopic = String.Empty
-    let mutable operationsSqlConnectionString = String.Empty
     let mutable graceServerBaseAddress = String.Empty
     let mutable testUserId = String.Empty
     let mutable testUserClaims: string list = []
@@ -93,9 +109,53 @@ module Services =
                 .Length > 0)
         |> Seq.length
 
+    /// Creates a client for the test user that counts the connections it opens, so a test can prove that its
+    /// requests shared one connection: a client quietly reconnects after a server drops a connection.
+    let createConnectionCountingClient () =
+        let opened = ref 0
+        let handler = new SocketsHttpHandler(MaxConnectionsPerServer = 1)
+
+        handler.ConnectCallback <-
+            Func<SocketsHttpConnectionContext, CancellationToken, ValueTask<IO.Stream>> (fun context cancellationToken ->
+                Interlocked.Increment(&opened.contents) |> ignore
+
+                ValueTask<IO.Stream>(
+                    task {
+                        let socket = new Sockets.Socket(Sockets.SocketType.Stream, Sockets.ProtocolType.Tcp, NoDelay = true)
+
+                        try
+                            do! socket.ConnectAsync(context.DnsEndPoint, cancellationToken)
+                            return new Sockets.NetworkStream(socket, ownsSocket = true) :> IO.Stream
+                        with
+                        | ex ->
+                            socket.Dispose()
+
+                            Runtime
+                                .ExceptionServices
+                                .ExceptionDispatchInfo
+                                .Capture(ex)
+                                .Throw()
+
+                            return Unchecked.defaultof<IO.Stream>
+                    }
+                ))
+
+        let client = new HttpClient(handler, BaseAddress = Client.BaseAddress)
+        client.DefaultRequestHeaders.Add("x-grace-user-id", testUserId)
+        client, (fun () -> Volatile.Read(&opened.contents))
+
 open Services
 
 /// Defines the setup and teardown for all tests in the Grace.Server.Tests namespace.
+///
+/// Every fixture shares one Grace.Server and the owner, organization, and repositories created here. A fixture runs
+/// `Parallelizable(ParallelScope.Self)` when another fixture's result can't depend on what it writes. A fixture or test
+/// stays `NonParallelizable` when it uses state the whole run shares: the Service Bus test subscription (its receivers
+/// delete what they read), a Grace.Server or Redis restart, the paused reminder service, the description-clear test
+/// gate, an injected storage fault that another test's writes could trigger, a toggle on a shared Branch, the promotion
+/// rules on a shared Branch (approval policies, validation sets, policy snapshots, and the promotion sets they gate), or
+/// this process's SDK and CLI state (current directory, SDK configuration and token provider, Watch's registration). A
+/// fault scoped to a repository only one test writes, such as the lost storage acknowledgement, doesn't count.
 [<SetUpFixture>]
 type Setup() =
 
@@ -114,14 +174,13 @@ type Setup() =
             logToTestConsole "Grace.Server.Tests progress: Aspire setup ready."
 
             App <- Some hostState.App
+            HostState <- Some hostState
             Client <- hostState.Client
             graceServerBaseAddress <- hostState.GraceServerBaseAddress
             serviceBusConnectionString <- hostState.ServiceBusConnectionString
             serviceBusTopic <- hostState.ServiceBusTopic
             serviceBusServerSubscription <- hostState.ServiceBusServerSubscription
             serviceBusTestSubscription <- hostState.ServiceBusTestSubscription
-            operationalFactsTopic <- hostState.OperationalFactsTopic
-            operationsSqlConnectionString <- hostState.OperationsSqlConnectionString
             testUserClaims <- [ "engineering"; "contributors" ]
 
             Client.DefaultRequestHeaders.Add("x-grace-user-id", testUserId)
@@ -132,7 +191,6 @@ type Setup() =
             logToTestConsole
                 $"Service Bus topic: {serviceBusTopic}; subscription: {serviceBusServerSubscription}; test subscription: {serviceBusTestSubscription}"
 
-            logToTestConsole $"Operational facts topic: {operationalFactsTopic}"
 
             let! drained = AspireTestHost.drainServiceBusAsync hostState
 
@@ -178,8 +236,9 @@ type Setup() =
             logToTestConsole $"Owner Created event observed on Service Bus test subscription for {ownerId}."
 
             organizationId <- $"{Guid.NewGuid()}"
-            repositoryIds <- Array.init numberOfRepositories (fun _ -> $"{Guid.NewGuid()}")
-            repositoryDefaultBranchIds <- Array.zeroCreate numberOfRepositories
+            // The shared Repositories plus the one reserved for the Assign hash-prefix tests.
+            repositoryIds <- Array.init (numberOfRepositories + 1) (fun _ -> $"{Guid.NewGuid()}")
+            repositoryDefaultBranchIds <- Array.zeroCreate (numberOfRepositories + 1)
 
             let organizationParameters = Parameters.Organization.CreateOrganizationParameters()
             organizationParameters.OwnerId <- ownerId
@@ -320,10 +379,7 @@ type Setup() =
 
             if not (isNull Client) then Client.Dispose()
 
-            try
-                do! AspireTestHost.stopAsync App
-            with
-            | ex -> logCleanupFailure "apphost stop" ex.Message
+            do! AspireTestHost.stopAsync HostState
 
             logToTestConsole "Grace.Server.Tests progress: teardown concluded."
 

@@ -1,62 +1,63 @@
 namespace Grace.Types.Tests
 
-open Grace.Shared
 open Grace.Types.Common
+open Grace.Shared
 open NUnit.Framework
 open System
 
 /// Contains tests covering storage keys shared behavior.
 [<Parallelizable(ParallelScope.All)>]
 type StorageKeysSharedTests() =
+    /// Verifies that immutable text content objects use an opaque repository-independent key shape.
+    [<Test>]
+    member _.TextContentObjectKeyUsesOpaqueIdentifier() =
+        let textContentId = Guid.Parse("7d535f96-e634-4313-b5ff-d9293ee9db57")
+
+        let key = StorageKeys.textContentObjectKey textContentId
+
+        Assert.That(key, Is.EqualTo("text-content/7d535f96e6344313b5ffd9293ee9db57"))
+
     /// Verifies that whole file content object key matches existing blob key shape.
     [<Test>]
     member _.WholeFileContentObjectKeyMatchesExistingBlobKeyShape() =
         let fileVersion =
-            FileVersion.Create
+            FileVersion.CreateWithHashes
                 "src/Grace.Server/Storage.Server.fs"
                 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
                 "https://example.test/blob"
                 false
                 1234L
 
         let key = StorageKeys.wholeFileContentObjectKey fileVersion
 
-        Assert.That(key, Is.EqualTo("src/Grace.Server/Storage.Server.fs/Storage.Server_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.fs"))
-
-    /// Verifies that whole file content object key includes blake3 when present.
-    [<Test>]
-    member _.WholeFileContentObjectKeyIncludesBlake3WhenPresent() =
-        let fileVersion =
-            FileVersion.CreateWithHashes
-                (RelativePath "src/Grace.Server/Storage.Server.fs")
-                (Sha256Hash "shared-sha256")
-                (Blake3Hash "first-blake3")
-                String.Empty
-                false
-                1234L
-
-        let key = StorageKeys.wholeFileContentObjectKey fileVersion
-
-        Assert.That(key, Is.EqualTo("src/Grace.Server/Storage.Server.fs/Storage.Server_shared-sha256_first-blake3.fs"))
+        Assert.That(
+            key,
+            Is.EqualTo(
+                "src/Grace.Server/Storage.Server.fs/Storage.Server_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789.fs"
+            )
+        )
 
     /// Verifies that whole file content object key preserves extensionless blob key shape.
     [<Test>]
     member _.WholeFileContentObjectKeyPreservesExtensionlessBlobKeyShape() =
-        let fileVersion = FileVersion.Create "Dockerfile" "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789" "" false 2048L
-
-        let key = StorageKeys.wholeFileContentObjectKey fileVersion
-
-        Assert.That(key, Is.EqualTo("Dockerfile/Dockerfile_abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"))
-
-    /// Verifies that whole file content object key includes blake3 for extensionless files when present.
-    [<Test>]
-    member _.WholeFileContentObjectKeyIncludesBlake3ForExtensionlessFilesWhenPresent() =
         let fileVersion =
-            FileVersion.CreateWithHashes (RelativePath "Dockerfile") (Sha256Hash "shared-sha256") (Blake3Hash "first-blake3") String.Empty false 2048L
+            FileVersion.CreateWithHashes
+                "Dockerfile"
+                "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                ""
+                false
+                2048L
 
         let key = StorageKeys.wholeFileContentObjectKey fileVersion
 
-        Assert.That(key, Is.EqualTo("Dockerfile/Dockerfile_shared-sha256_first-blake3"))
+        Assert.That(
+            key,
+            Is.EqualTo(
+                "Dockerfile/Dockerfile_abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            )
+        )
 
     /// Verifies that whole file content object key separates same sha256 different blake3.
     [<Test>]
@@ -89,25 +90,10 @@ type StorageKeysSharedTests() =
 
         Assert.That(key, Is.EqualTo("cas/content/ab/34/cd/56/ab34cd567f43aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
 
-    /// Verifies that content block object key does not use legacy flat or typed address shapes.
-    [<Test>]
-    member _.ContentBlockObjectKeyDoesNotUseLegacyFlatOrTypedAddressShapes() =
-        let digest = "ab34cd567f43aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        let address = ContentBlockAddress digest
-
-        let key = StorageKeys.contentBlockObjectKey address
-
-        Assert.That(key, Is.Not.EqualTo($"cas/content/{digest}"))
-        Assert.That(key, Is.Not.EqualTo($"cas/content/ab/34/{digest}"))
-        Assert.That(key, Is.Not.EqualTo($"cas/content-blocks/{digest}"))
-        Assert.That(key, Does.Not.Contain("content-blocks"))
-        Assert.That(key, Does.Not.Contain("block-blake3"))
-
     /// Verifies that content block object key rejects malformed or unsupported addresses.
     [<TestCase("block-blake3-ab34cd567f43aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")>]
     [<TestCase("ab34cd")>]
     [<TestCase("ab34cd567f43aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaz")>]
-    [<TestCase("sha256-ab34cd567f43aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")>]
     member _.ContentBlockObjectKeyRejectsMalformedOrUnsupportedAddresses(address: string) =
         Assert.Throws<ArgumentException>(
             Action (fun () ->

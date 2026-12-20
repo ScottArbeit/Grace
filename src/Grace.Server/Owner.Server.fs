@@ -43,7 +43,7 @@ module Owner =
         (context: HttpContext)
         (validations: Validations<'T>)
         (command: 'T -> ValueTask<OwnerCommand>)
-        (postSuccess: unit -> Task<Result<unit, GraceError>>)
+        (postSuccess: unit -> Task<Result<unit, CreatorScopeAdminGrant.CreatorAdminGrantFailure>>)
         =
         task {
             let commandName = context.Items["Command"] :?> string
@@ -98,7 +98,9 @@ module Owner =
 
                             match! postSuccess () with
                             | Ok () -> return! context |> result200Ok graceReturnValue
-                            | Error graceError ->
+                            | Error failure ->
+                                let graceError = failure.GraceError
+
                                 graceError
                                     .enhance(parameterDictionary)
                                     .enhance(nameof OwnerId, graceIds.OwnerId)
@@ -106,7 +108,9 @@ module Owner =
                                     .enhance ("Path", context.Request.Path.Value)
                                 |> ignore
 
-                                return! context |> result500ServerError graceError
+                                return!
+                                    context
+                                    |> CreatorScopeAdminGrant.postSuccessFailureResult failure
                         | Error graceError ->
                             graceError
                                 .enhance(parameterDictionary)
@@ -186,13 +190,15 @@ module Owner =
     let processCommand<'T when 'T :> OwnerParameters> (context: HttpContext) (validations: Validations<'T>) (command: 'T -> ValueTask<OwnerCommand>) =
         processCommandWithPostSuccess context validations command (fun () -> Task.FromResult(Ok()))
 
-    /// Generic processor for all Owner queries.
-    let processQuery<'T, 'U when 'T :> OwnerParameters>
+    /// Runs an Owner query after its validations pass and sends `answer`'s body as the response's only body.
+    /// Validation failures answer 400 and exceptions answer 500, each with a GraceError.
+    let private processQueryAnswering<'T, 'U when 'T :> OwnerParameters>
         (context: HttpContext)
         (parameters: 'T)
         (validations: Validations<'T>)
         (maxCount: int)
         (query: QueryResult<IOwnerActor, 'U>)
+        (answer: 'U -> HttpContext -> Task<HttpContext option>)
         =
         task {
             use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
@@ -210,15 +216,7 @@ module Owner =
 
                     // Execute the query.
                     let! queryResult = query context maxCount actorProxy
-
-                    // Wrap the result in a GraceReturnValue.
-                    let graceReturnValue =
-                        (GraceReturnValue.Create queryResult correlationId)
-                            .enhance(parameterDictionary)
-                            .enhance(nameof OwnerId, graceIds.OwnerId)
-                            .enhance ("Path", context.Request.Path.Value)
-
-                    return! context |> result200Ok graceReturnValue
+                    return! answer queryResult context
                 else
                     let! error = validationResults |> getFirstError
 
@@ -239,6 +237,36 @@ module Owner =
 
                 return! context |> result500ServerError graceError
         }
+
+    /// Generic processor for Owner queries that answer with the query's result wrapped in a GraceReturnValue.
+    let processQuery<'T, 'U when 'T :> OwnerParameters>
+        (context: HttpContext)
+        (parameters: 'T)
+        (validations: Validations<'T>)
+        (maxCount: int)
+        (query: QueryResult<IOwnerActor, 'U>)
+        =
+        processQueryAnswering context parameters validations maxCount query (fun queryResult context ->
+            let graceIds = getGraceIds context
+
+            let graceReturnValue =
+                (GraceReturnValue.Create queryResult (getCorrelationId context))
+                    .enhance(getParametersAsDictionary parameters)
+                    .enhance(nameof OwnerId, graceIds.OwnerId)
+                    .enhance ("Path", context.Request.Path.Value)
+
+            context |> result200Ok graceReturnValue)
+
+    /// Processor for Owner queries whose documented answer is the query's result itself, with no GraceReturnValue
+    /// around it.
+    let processRawQuery<'T, 'U when 'T :> OwnerParameters>
+        (context: HttpContext)
+        (parameters: 'T)
+        (validations: Validations<'T>)
+        (maxCount: int)
+        (query: QueryResult<IOwnerActor, 'U>)
+        =
+        processQueryAnswering context parameters validations maxCount query (fun queryResult context -> context |> result200Ok queryResult)
 
     /// Create an owner.
     let Create: HttpHandler =
@@ -380,14 +408,11 @@ module Owner =
                         |]
 
                     /// Implements query for the server request pipeline.
-                    let query (context: HttpContext) (maxCount: int) (actorProxy: IOwnerActor) =
-                        task {
-                            let! organizations = actorProxy.ListOrganizations(getCorrelationId context)
-                            return! context.WriteJsonAsync(organizations)
-                        }
+                    let query (context: HttpContext) (maxCount: int) (actorProxy: IOwnerActor) = actorProxy.ListOrganizations(getCorrelationId context)
 
                     let! parameters = context |> parse<ListOrganizationsParameters>
-                    return! processQuery context parameters validations 1 query
+                    // The documented answer is the OrganizationId -> OrganizationName map itself.
+                    return! processRawQuery context parameters validations 1 query
                 with
                 | ex ->
                     return!

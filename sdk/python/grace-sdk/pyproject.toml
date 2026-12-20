@@ -8,6 +8,13 @@ version = "0.0.0.dev9"
 description = "Facade-first Grace Python SDK proof harness; supported facade behavior is deferred."
 requires-python = ">=3.11"
 authors = [{ name = "Grace" }]
+# Runtime libraries the generated client in grace_sdk/_generated/openapi imports, with the generator's minimums.
+dependencies = [
+  "pydantic>=2.11,<3",
+  "python-dateutil>=2.8.2",
+  "typing-extensions>=4.7.1",
+  "urllib3>=2.1.0,<3",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/grace_sdk"]

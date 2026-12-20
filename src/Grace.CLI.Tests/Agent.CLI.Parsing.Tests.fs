@@ -25,26 +25,11 @@ module AgentCommandParsingTests =
                 repositoryId.ToString()
             |]
 
-    /// Verifies that agent add summary accepts numeric work item identifier.
-    [<Test>]
-    let ``agent add-summary accepts numeric work item identifier`` () =
-        let parseResult =
-            GraceCommand.rootCommand.Parse(
-                withIds [| "agent"
-                           "add-summary"
-                           "--work-item-id"
-                           "123"
-                           "--summary-file"
-                           "C:\\temp\\missing-summary.md" |]
-            )
-
-        parseResult.Errors.Count |> should equal 0
-
     /// Verifies that agent add summary accepts guid work item identifier.
     [<Test>]
     let ``agent add-summary accepts guid work item identifier`` () =
         let parseResult =
-            GraceCommand.rootCommand.Parse(
+            GraceCommand.fullRootCommand.Value.Parse(
                 withIds [| "agent"
                            "add-summary"
                            "--work-item-id"
@@ -61,7 +46,7 @@ module AgentCommandParsingTests =
         let promotionSetId = Guid.NewGuid().ToString()
 
         let parseResult =
-            GraceCommand.rootCommand.Parse(
+            GraceCommand.fullRootCommand.Value.Parse(
                 withIds [| "agent"
                            "add-summary"
                            "--work-item-id"
