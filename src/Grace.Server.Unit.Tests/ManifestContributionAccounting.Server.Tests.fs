@@ -996,6 +996,67 @@ type ManifestContributionAccountingServerTests() =
             Assert.That(manifestWrites[0].ManifestAddress, Is.EqualTo(manifestAddress))
         }
 
+    /// #1401 15A: physical deletion of a DirectoryVersion sets its DeletedAt first and then removes its edges over
+    /// several deliveries, so Reference accounting can read it in between. Accounting writes no manifest edge or child
+    /// link out of a DirectoryVersion whose DeletedAt is set, and goes no further below it, so nothing it writes there
+    /// can outlast the deletion. A DirectoryVersion without DeletedAt is accounted as before, its link to a marked
+    /// child included, at no extra read.
+    [<TestCase("none", ExpectedResult = "manifests=g,root,x; links=root>x,x>g")>]
+    [<TestCase("x", ExpectedResult = "manifests=root; links=root>x")>]
+    [<TestCase("root", ExpectedResult = "manifests=; links=")>]
+    member _.AccountingWritesNothingOutOfADirectoryVersionWithDeletedAt(marked: string) =
+        task {
+            let childId = Guid.Parse("aaaaaaaa-15a0-4000-8000-aaaaaaaaaaaa")
+            let grandchildId = Guid.Parse("bbbbbbbb-15a0-4000-8000-bbbbbbbbbbbb")
+
+            let label id =
+                if id = currentDirectoryVersionId then "root"
+                elif id = childId then "x"
+                else "g"
+
+            let directory id (children: DirectoryVersionId list) =
+                let file, _ = manifestBackedFile ()
+                let dto = nestedDirectoryVersionDto id (RelativePath(label id)) (List<DirectoryVersionId>(children)) (List<FileVersion>([ file ]))
+
+                if label id = marked then
+                    { dto with DeletedAt = Some(getCurrentInstant ()) }
+                else
+                    dto
+
+            let directories =
+                dict [ currentDirectoryVersionId, directory currentDirectoryVersionId [ childId ]
+                       childId, directory childId [ grandchildId ]
+                       grandchildId, directory grandchildId [] ]
+
+            let edges = HashSet<ExactRelationship>()
+            let recording, effects, _ = lateRootAccounting edges (fun _ -> true) String.Empty
+            let manifests = ResizeArray<string>()
+
+            let dependencies =
+                { recording with
+                    GetDirectoryVersion =
+                        fun _ directoryVersionId _ ->
+                            effects.Add "directory-read"
+                            Task.FromResult directories[directoryVersionId]
+                    EnsureDirectoryVersionManifest =
+                        fun relationship _ _ _ ->
+                            manifests.Add(label relationship.DirectoryVersionId)
+                            Task.CompletedTask
+                }
+
+            do! handleReferenceCreatedWith dependencies CancellationToken.None (checkpointCreatedEvent ())
+
+            let links =
+                edges
+                |> Seq.choose (fun edge ->
+                    match edge with
+                    | ExactRelationship.ParentChild link -> Some $"{label link.ParentDirectoryVersionId}>{label link.ChildDirectoryVersionId}"
+                    | _ -> None)
+                |> Seq.sort
+
+            return $"""manifests={String.Join(",", Seq.sort manifests)}; links={String.Join(",", links)}"""
+        }
+
     /// #1401, normal path: a retained Reference costs one more Reference read after its root edge, and no extra write.
     /// The first delivery writes the edge; a duplicate finds it present. Both then account the tree as before.
     [<Test>]
