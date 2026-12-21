@@ -538,7 +538,8 @@ module private VisibilityBaseline =
         task {
             let file = FileVersion.CreateWithHashes (path) (sha256Hex payload) (blake3Hex payload) String.Empty true (int64 payload.Length)
 
-            let root = createRootDirectoryVersion repositoryId file
+            // Match the initial repository root so Diff sees a changed directory at the same path.
+            let root = createDirectoryVersionWithFile repositoryId Constants.RootDirectoryPath file
 
             let upload =
                 Parameters.Storage.GetUploadMetadataForFilesParameters(
