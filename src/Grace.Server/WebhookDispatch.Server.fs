@@ -208,7 +208,6 @@ module WebhookDispatch =
     /// The current-source reads served by the PromotionSet and Reference actors.
     let actorSourceReads =
         {
-
             ReadPromotionSet =
                 fun repositoryId promotionSetId correlationId ->
                     let actorProxy = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy promotionSetId repositoryId correlationId

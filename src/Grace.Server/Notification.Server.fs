@@ -1627,7 +1627,6 @@ module Notification =
             |> Option.map (fun metadata -> metadata.CorrelationId)
             |> Option.defaultValue String.Empty
 
-
         /// Re-reads the current source for public projection fanout. Returns `Some true` only for a source that is public
         /// now, or for an independent artifact, repository validation or standalone WorkItem, whose producer has no
         /// hidden-capable source. Returns `Some false` for a hidden or deleted source, and `None` when the source cannot be
