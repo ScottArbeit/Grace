@@ -194,9 +194,36 @@ module WebhookDispatch =
                    | ReferenceLinkType.PromotionSetTerminal promotionSetId -> promotionSetId = source.PromotionSetId
                    | _ -> false)
 
-    /// Reads the current PromotionSet and terminal Reference behind a delivery and applies
+    /// The current-source reads that public event processing and webhook delivery make before they publish. Each read
+    /// returns the actor's current state, and a read that cannot run raises rather than answering missing.
+    [<NoEquality; NoComparison>]
+    type CurrentSourceReads =
+        {
+            /// Reads a PromotionSet. A missing PromotionSet comes back with an empty PromotionSetId.
+            ReadPromotionSet: RepositoryId -> PromotionSetId -> CorrelationId -> Task<PromotionSetDto>
+            /// Reads a Reference. A missing Reference comes back with an empty ReferenceId.
+            ReadReference: RepositoryId -> ReferenceId -> CorrelationId -> Task<ReferenceDto>
+        }
+
+    /// The current-source reads served by the PromotionSet and Reference actors.
+    let actorSourceReads =
+        {
+
+            ReadPromotionSet =
+                fun repositoryId promotionSetId correlationId ->
+                    let actorProxy = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy promotionSetId repositoryId correlationId
+                    actorProxy.Get correlationId
+            ReadReference =
+                fun repositoryId referenceId correlationId ->
+                    let actorProxy = Grace.Actors.Extensions.ActorProxy.Reference.CreateActorProxy referenceId repositoryId correlationId
+                    actorProxy.Get correlationId
+        }
+
+    /// Reads, with `reads`, the current PromotionSet and terminal Reference behind a delivery and applies
     /// `promotionSetAppliedSourceAllowsDelivery`. Any event other than promotion-set.applied has no established source.
-    let recheckDeliverySourceAsync: DeliverySourceRecheck =
+    /// The PromotionSet is read once: a missing one comes back with another id, which ends the check before the terminal
+    /// Reference is read. Each call reads again, so initial delivery and every retry see current state.
+    let internal recheckDeliverySourceWith (reads: CurrentSourceReads) : DeliverySourceRecheck =
         fun eventName payloadJson ->
             task {
                 if not (String.Equals(eventName, ExternalWebhookEventRegistry.PromotionSetAppliedName, StringComparison.OrdinalIgnoreCase)) then
@@ -206,26 +233,18 @@ module WebhookDispatch =
                     | Option.None -> return false
                     | Option.Some source ->
                         let correlationId = generateCorrelationId ()
+                        let! promotionSet = reads.ReadPromotionSet source.RepositoryId source.PromotionSetId correlationId
 
-                        let promotionSetActorProxy =
-                            Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy source.PromotionSetId source.RepositoryId correlationId
-
-                        let! exists = promotionSetActorProxy.Exists correlationId
-
-                        if not exists then
+                        if promotionSet.PromotionSetId
+                           <> source.PromotionSetId then
                             return false
                         else
-                            let! promotionSet = promotionSetActorProxy.Get correlationId
-
-                            let referenceActorProxy =
-                                Grace.Actors.Extensions.ActorProxy.Reference.CreateActorProxy
-                                    source.TerminalPromotionReferenceId
-                                    source.RepositoryId
-                                    correlationId
-
-                            let! terminalReference = referenceActorProxy.Get correlationId
+                            let! terminalReference = reads.ReadReference source.RepositoryId source.TerminalPromotionReferenceId correlationId
                             return promotionSetAppliedSourceAllowsDelivery source (Option.Some promotionSet) terminalReference
             }
+
+    /// Rechecks a delivery's source from the PromotionSet and Reference actors.
+    let recheckDeliverySourceAsync: DeliverySourceRecheck = recheckDeliverySourceWith actorSourceReads
 
     /// Gets try get guid from metadata data needed by the server flow.
     let private tryGetGuidFromMetadata propertyName (metadata: EventMetadata) =

@@ -182,6 +182,8 @@ type NotificationHubEntryPointTests() =
             member _.CheckWithCallerVisibilityAsync(principals, claims, operation, resource, callerPrincipals) =
                 asked.Add operation
                 evaluator.CheckWithCallerVisibilityAsync(principals, claims, operation, resource, callerPrincipals)
+
+            member _.ReadScopeAssignmentsAsync(resource, correlationId) = evaluator.ReadScopeAssignmentsAsync(resource, correlationId)
         }
 
     /// The grain factory the hub reaches through `Repository.CreateActorProxy` and `Branch.CreateActorProxy`, over the
