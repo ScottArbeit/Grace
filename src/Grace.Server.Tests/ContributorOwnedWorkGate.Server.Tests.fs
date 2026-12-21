@@ -395,6 +395,18 @@ type ContributorOwnedWorkGateServer(startupSetting: string) =
                         let! branchId, response = createBranchAsync " private " ownership
                         attemptedBranchIds.Add((branchId, false))
                         do! assertBadRequestGraceError "A RepositoryOwned Branch in a Public Repository must be Public." response
+
+                    let! controlId, control = createBranchAsync "" ""
+                    attemptedBranchIds.Add((controlId, true))
+                    do! assertOk control
+                    let! read = getBranchResponseAsync Client repositoryId controlId
+                    do! assertOk read
+                    let! created = deserializeContent<GraceReturnValue<Branch.BranchDto>> read
+                    Assert.That(created.ReturnValue.Visibility, Is.EqualTo(ResourceVisibility.Public))
+
+            let! privateId, restored = createBranchAsync "Private" "RepositoryOwned"
+            attemptedBranchIds.Add((privateId, true))
+            do! assertOk restored
         }
 
     /// `grace branch create --ownership ContributorOwned` shows the server's refusal and fails.

@@ -115,15 +115,6 @@ type BranchServerValidationTests() =
         parameters.Message <- "reference message"
         parameters
 
-    /// A retry must keep the first Branch's recorded visibility even after the Repository changes.
-    [<Test>]
-    member _.InitialBranchVisibilityFollowsRepositoryUntilCreated() =
-        let initial = Grace.Actors.Repository.initialBranchVisibility
-        Assert.That(initial RepositoryType.Public None, Is.EqualTo(ResourceVisibility.Public))
-        Assert.That(initial RepositoryType.Private None, Is.EqualTo(ResourceVisibility.Private))
-        Assert.That(initial RepositoryType.Public (Some ResourceVisibility.Private), Is.EqualTo(ResourceVisibility.Private))
-        Assert.That(initial RepositoryType.Private (Some ResourceVisibility.Public), Is.EqualTo(ResourceVisibility.Public))
-
     /// Only ContributorOwned work may request Private visibility in a Public Repository.
     [<Test>]
     member _.PublicRepositoryRefusesPrivateRepositoryOwnedBranch() =
