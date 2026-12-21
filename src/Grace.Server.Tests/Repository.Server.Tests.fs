@@ -51,6 +51,12 @@ type Repository() =
     /// Grant the fixture client administrative access.
     let grantRepositoryAdminAsync repositoryId = grantRepositoryRoleAsync repositoryId testUserId "RepositoryAdmin"
 
+    /// Authenticate as a test user without inheriting the fixture client's bootstrap identity.
+    let clientFor (user: string) =
+        let client = new HttpClient(BaseAddress = Client.BaseAddress)
+        client.DefaultRequestHeaders.Add("x-grace-user-id", user)
+        client
+
     /// Builds a deterministic repository for integration setup fixture for the server integration repository assertions.
     let createRepositoryAsync () =
         task {
@@ -613,16 +619,16 @@ type Repository() =
             Assert.That(error.Error, Is.EqualTo(getErrorMessage RepositoryError.InvalidOwnerId))
         }
 
-    /// A contributor cannot change Repository settings or restore a Repository. The original administrator can.
+    /// A Repository grant must survive logical deletion without giving the administrator system access.
     [<Test>]
     member _.RepositoryAdministrationRequiresAdmin() =
         task {
             let! repo = createRepositoryAsync ()
-            do! grantRepositoryAdminAsync repo
             let user = string (Guid.NewGuid())
             do! grantRepositoryRoleAsync repo user "RepositoryContributor"
-            use contributor = new HttpClient(BaseAddress = Client.BaseAddress)
-            contributor.DefaultRequestHeaders.Add("x-grace-user-id", user)
+            use contributor = clientFor user
+            let adminId = string (Guid.NewGuid())
+            use admin = clientFor adminId
 
             /// Send the same change as each caller with a fresh correlation ID.
             let post (client: HttpClient) (expected: HttpStatusCode) route (request: #Parameters.Repository.RepositoryParameters) =
@@ -645,17 +651,23 @@ type Repository() =
 
             let! before = getRepositoryAsync repo
             do! changeSettings contributor HttpStatusCode.Forbidden
+            do! changeSettings admin HttpStatusCode.NotFound
             let! unchanged = getRepositoryAsync repo
             Assert.That(unchanged.AnonymousAccess, Is.EqualTo(before.AnonymousAccess))
             Assert.That(unchanged.LogicalDeleteDays, Is.EqualTo(before.LogicalDeleteDays))
             Assert.That(unchanged.RepositoryStatus, Is.EqualTo(before.RepositoryStatus))
 
+            do! grantRepositoryRoleAsync repo adminId "RepositoryAdmin"
+            let systemRoles = Parameters.Access.ListRoleAssignmentsParameters(ScopeKind = "system", CorrelationId = generateCorrelationId ())
+            use! systemResponse = admin.PostAsync("/authorize/list-role-assignments", createJsonContent systemRoles)
+            Assert.That(systemResponse.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
+
             do! deleteRepositoryAsync organizationId repo
             do! post contributor HttpStatusCode.Forbidden "undelete" (Parameters.Repository.UndeleteRepositoryParameters())
             let! deleted = getRepositoryAsync repo
             Assert.That(deleted.DeletedAt.IsSome, Is.True)
-            do! post Client HttpStatusCode.OK "undelete" (Parameters.Repository.UndeleteRepositoryParameters())
-            do! changeSettings Client HttpStatusCode.OK
+            do! post admin HttpStatusCode.OK "undelete" (Parameters.Repository.UndeleteRepositoryParameters())
+            do! changeSettings admin HttpStatusCode.OK
             let! restored = getRepositoryAsync repo
             Assert.That(restored.DeletedAt.IsNone, Is.True)
             Assert.That(restored.AnonymousAccess, Is.True)
@@ -669,14 +681,16 @@ type Repository() =
     member public this.SetStatusWithValidValues() =
         task {
             let! repo = createRepositoryAsync ()
-            do! grantRepositoryAdminAsync repo
+            let adminId = string (Guid.NewGuid())
+            do! grantRepositoryRoleAsync repo adminId "RepositoryAdmin"
+            use admin = clientFor adminId
             let parameters = Parameters.Repository.SetRepositoryStatusParameters()
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repo
             parameters.Status <- "Active"
 
-            let! response = Client.PostAsync("/repository/setStatus", createJsonContent parameters)
+            use! response = admin.PostAsync("/repository/setStatus", createJsonContent parameters)
             response.EnsureSuccessStatusCode() |> ignore
             let! returnValue = deserializeContent<GraceReturnValue<string>> response
             let ownerGuid = Common.requireGuidProperty (nameof OwnerId) returnValue.Properties[nameof OwnerId]
