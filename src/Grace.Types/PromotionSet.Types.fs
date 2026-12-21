@@ -278,6 +278,34 @@ module PromotionSet =
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<PromotionSetCommand>()
 
+    /// Names why conflict resolution blocked a PromotionSet. Each case carries only the step and, for a confidence
+    /// failure, the two numbers compared, so a Blocked reason can't hold a file path or a model provider's error text.
+    /// Those details belong in the step's conflict report.
+    [<KnownType("GetKnownTypes")>]
+    type PromotionSetBlockedReason =
+        | BinaryConflictRequiresOverrideContent
+        | BinaryConflictRequiresManualOverride
+        | ConflictsNotAllowedByPolicy of stepId: PromotionSetStepId
+        | ConfidenceBelowThreshold of stepId: PromotionSetStepId * confidence: float * threshold: float
+        | ModelResolutionFailed of stepId: PromotionSetStepId
+        | ModelResolutionReturnedNoContent of stepId: PromotionSetStepId
+        | ModelResolutionReturnedNoProposal of stepId: PromotionSetStepId
+
+        /// Returns known nested union types for serializers.
+        static member GetKnownTypes() = GetKnownTypes<PromotionSetBlockedReason>()
+
+        /// The sentence shown to a caller for this reason.
+        member this.Message =
+            match this with
+            | BinaryConflictRequiresOverrideContent -> "Binary file conflicts require manual override content."
+            | BinaryConflictRequiresManualOverride -> "Binary file conflicts require manual override and cannot be auto-merged."
+            | ConflictsNotAllowedByPolicy stepId -> $"Conflict detected at step {stepId}, and repository policy is NoConflicts."
+            | ConfidenceBelowThreshold (stepId, confidence, threshold) ->
+                sprintf "Conflict confidence %.2f is below threshold %.2f at step %O." confidence threshold stepId
+            | ModelResolutionFailed stepId -> $"Model resolution failed at step {stepId}."
+            | ModelResolutionReturnedNoContent stepId -> $"Model resolution did not return content at step {stepId}."
+            | ModelResolutionReturnedNoProposal stepId -> $"Model resolution did not return a proposal at step {stepId}."
+
     /// Represents promotion set event type.
     [<KnownType("GetKnownTypes")>]
     type PromotionSetEventType =
@@ -294,7 +322,7 @@ module PromotionSet =
         | RecomputeStarted of computedAgainstTerminal: ReferenceId
         | StepsUpdated of steps: PromotionSetStep list * computedAgainstTerminal: ReferenceId
         | RecomputeFailed of reason: string * computedAgainstTerminal: ReferenceId
-        | Blocked of reason: string * artifactId: ArtifactId option
+        | Blocked of reason: PromotionSetBlockedReason * artifactId: ArtifactId option
         | ApplyStarted
         | Applied of terminalPromotionReferenceId: ReferenceId
         | ApplyFailed of reason: string
@@ -416,7 +444,7 @@ module PromotionSet =
                     { currentDto with
                         Status = PromotionSetStatus.Blocked
                         StepsComputationStatus = StepsComputationStatus.ComputeFailed
-                        StepsComputationError = Some reason
+                        StepsComputationError = Some reason.Message
                     },
                     true
                 | ApplyStarted -> { currentDto with Status = PromotionSetStatus.Running }, false
