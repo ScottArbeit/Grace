@@ -344,7 +344,7 @@ type BranchActorReferenceRetryTests() =
                 |> Option.defaultValue ReferenceDto.Default
                 |> Task.FromResult
 
-            let! projected = projectLatestReferences branch durableBranch ReferenceId.Empty referenceTypes queriedReferences promotion readReference
+            let! projected, _ = projectLatestReferences branch durableBranch ReferenceId.Empty referenceTypes queriedReferences promotion readReference
             return projected, reads
         }
 
@@ -393,7 +393,7 @@ type BranchActorReferenceRetryTests() =
                 |> Option.defaultValue ReferenceDto.Default
                 |> Task.FromResult
 
-            let! projected =
+            let! projected, _ =
                 projectLatestReferences branch createdOnFirstBase currentRebase.ReferenceId [| ReferenceType.Rebase |] queriedReferences promotion readReference
 
             return projected, List.ofSeq reads
@@ -699,7 +699,8 @@ type BranchActorReferenceRetryTests() =
                 "The paged Promotion lookup, not the latest-by-type read, finds the Promotion."
             )
 
-    /// Verifies an exact Rebase retry repairs both latest Reference and BasedOn projections.
+    /// Verifies an exact Rebase retry repairs both latest Reference and BasedOn projections, and that a later Promotion
+    /// keeps the base.
     [<Test>]
     member _.ExactRebaseRetryRecoversProjectionWithoutReplacingANewerBase() =
         let basedOnReference = { persistedCommitAt (Guid.Parse("88888888-7291-4000-8000-888888888888")) earlier with ReferenceType = ReferenceType.Promotion }
@@ -730,20 +731,23 @@ type BranchActorReferenceRetryTests() =
             )
 
         let retryDisposition = classifyReferenceOperation retryCommand (Some rebaseReference)
-        let recovered, changed = reconcileRebaseProjection (branchProjection ReferenceDto.Default ReferenceDto.Default) rebaseReference basedOnReference
+
+        let recovered, latestRebase =
+            reconcileRebaseRetry (branchProjection ReferenceDto.Default ReferenceDto.Default) ReferenceDto.Default rebaseReference basedOnReference
 
         Assert.That(retryDisposition, Is.EqualTo(ReferenceOperationDisposition.MatchingRetry))
         Assert.That(shouldApplyReferenceEvent retryDisposition, Is.False, "An accepted-but-response-lost retry must not add another durable Rebase transition.")
-        Assert.That(changed, Is.True)
         Assert.That(recovered.LatestReference, Is.EqualTo(rebaseReference))
         Assert.That(recovered.BasedOn, Is.EqualTo(basedOnReference))
+        Assert.That(latestRebase, Is.EqualTo(rebaseReference))
 
-        let newerReference = persistedCommitAt (Guid.Parse("99999999-7291-4000-8000-999999999999")) later
-        let current = { branchProjection newerReference ReferenceDto.Default with BasedOn = newerReference }
-        let lateRecovery, lateChanged = reconcileRebaseProjection current rebaseReference basedOnReference
+        let newerPromotion =
+            { persistedCommitAt (Guid.Parse("99999999-7291-4000-8000-999999999999")) later with ReferenceType = ReferenceType.Promotion; CreatedAt = later }
 
-        Assert.That(lateChanged, Is.False)
-        Assert.That(lateRecovery.BasedOn, Is.EqualTo(newerReference))
+        let current = { branchProjection newerPromotion ReferenceDto.Default with BasedOn = newerPromotion; LatestPromotion = newerPromotion }
+        let lateRecovery, _ = reconcileRebaseRetry current ReferenceDto.Default rebaseReference basedOnReference
+
+        Assert.That(lateRecovery.BasedOn, Is.EqualTo(newerPromotion))
 
     /// Verifies failed and nonterminal PromotionSet References cannot affect the public Branch projection.
     [<Test>]
@@ -1244,8 +1248,8 @@ type BranchActorReferenceRetryTests() =
         }
 
     /// Two Rebases, then an exact retry of the first after its response was lost: the retry neither becomes the
-    /// activation's Rebase nor reconciles, so BasedOn stays on the second base, and so does a later recompute whose query
-    /// still returns the first Rebase (#1189).
+    /// activation's latest known Rebase nor reconciles, so BasedOn stays on the second base, and so does a later recompute
+    /// whose query still returns the first Rebase (#1189).
     [<Test>]
     member _.ExactRetryOfAnOlderRebaseKeepsTheNewerBase() =
         task {
@@ -1257,89 +1261,65 @@ type BranchActorReferenceRetryTests() =
                     secondRebase
                 ]
 
-            let afterFirst = currentRebaseAfterRebaseWrite ReferenceId.Empty firstRebase.ReferenceId (Some ReferenceOperationDisposition.NewReference)
-            let afterSecond = currentRebaseAfterRebaseWrite afterFirst secondRebase.ReferenceId (Some ReferenceOperationDisposition.NewReference)
-            let afterRetry = currentRebaseAfterRebaseWrite afterSecond firstRebase.ReferenceId (Some ReferenceOperationDisposition.MatchingRetry)
+            let afterFirst = currentRebaseAfterRebaseWrite ReferenceDto.Default firstRebase (Some ReferenceOperationDisposition.NewReference)
+            let afterSecond = currentRebaseAfterRebaseWrite afterFirst secondRebase (Some ReferenceOperationDisposition.NewReference)
+            let afterRetry = currentRebaseAfterRebaseWrite afterSecond firstRebase (Some ReferenceOperationDisposition.MatchingRetry)
 
-            Assert.That(afterRetry, Is.EqualTo(secondRebase.ReferenceId))
+            Assert.That(afterRetry, Is.EqualTo(secondRebase))
 
             // Rebased never advances LatestReference, so the Branch still names its creation base there.
             let rebasedTwice = { createdOnFirstBase with BasedOn = secondBase; LatestReference = firstBase }
-            let reads = List<ReferenceId>()
+            let reconciled, latestRebase = reconcileRebaseRetry rebasedTwice afterRetry firstRebase firstBase
 
-            let readReference referenceId =
-                reads.Add(referenceId)
+            Assert.That(reconciled, Is.EqualTo(rebasedTwice))
+            Assert.That(latestRebase, Is.EqualTo(secondRebase))
 
-                durable
-                |> List.tryFind (fun referenceDto -> referenceDto.ReferenceId = referenceId)
-                |> Option.defaultValue ReferenceDto.Default
-                |> Task.FromResult
-
-            let! retryIsCurrent = isRetriedRebaseCurrent rebasedTwice afterRetry firstRebase readReference
-
-            Assert.That(retryIsCurrent, Is.False)
-            Assert.That(reads, Is.EqualTo([ secondRebase.ReferenceId ]))
-
-            let lateRebaseCurrent =
-                durable
-                |> List.find (fun referenceDto -> referenceDto.ReferenceId = afterRetry)
-
-            let! projected, _ = projectRebase rebasedTwice lateRebaseCurrent None firstRebase durable
+            let! projected, _ = projectRebase reconciled latestRebase None firstRebase durable
 
             Assert.That(projected.BasedOn, Is.EqualTo(secondBase))
         }
 
-    /// Only a new Rebase Reference becomes the activation's Rebase on write. An exact retry reconciles when the
-    /// activation has no Rebase, already names it, or names one that is older or unusable, and reads only in the last case.
+    /// Decision 33A for an exact Rebase retry. Only a new Rebase Reference becomes the activation's latest known Rebase
+    /// on write. A retry that isn't older than that Rebase becomes it and competes for BasedOn with the latest Promotion
+    /// by transition time; a newer Save doesn't decide the base and stays LatestReference.
     [<Test>]
-    member _.RebaseRetryReconcilesOnlyWhenProvenCurrent() =
-        task {
-            for disposition in
-                [
-                    Some ReferenceOperationDisposition.MatchingRetry
-                    Some ReferenceOperationDisposition.ConflictingReference
-                    None
-                ] do
-                Assert.That(currentRebaseAfterRebaseWrite firstRebase.ReferenceId secondRebase.ReferenceId disposition, Is.EqualTo(firstRebase.ReferenceId))
+    member _.RebaseRetryComparesWithTheLatestKnownRebaseAndALaterPromotion() =
+        for disposition in
+            [
+                Some ReferenceOperationDisposition.MatchingRetry
+                Some ReferenceOperationDisposition.ConflictingReference
+                None
+            ] do
+            Assert.That(currentRebaseAfterRebaseWrite firstRebase secondRebase disposition, Is.EqualTo(firstRebase))
 
-            Assert.That(
-                currentRebaseAfterRebaseWrite firstRebase.ReferenceId secondRebase.ReferenceId (Some ReferenceOperationDisposition.NewReference),
-                Is.EqualTo(secondRebase.ReferenceId)
-            )
+        Assert.That(currentRebaseAfterRebaseWrite firstRebase secondRebase (Some ReferenceOperationDisposition.NewReference), Is.EqualTo(secondRebase))
 
-            let check currentRebaseId (stored: ReferenceDto list) =
-                task {
-                    let reads = List<ReferenceId>()
+        let onFirstBase = { createdOnFirstBase with LatestReference = firstBase }
 
-                    let readReference referenceId =
-                        reads.Add(referenceId)
+        for known, description in
+            [
+                ReferenceDto.Default, "No Rebase in this activation."
+                secondRebase, "The retried Rebase is the activation's."
+                firstRebase, "The activation's Rebase is older."
+            ] do
+            let reconciled, latestRebase = reconcileRebaseRetry onFirstBase known secondRebase secondBase
+            Assert.That((reconciled.BasedOn, latestRebase), Is.EqualTo((secondBase, secondRebase)), description)
 
-                        stored
-                        |> List.tryFind (fun referenceDto -> referenceDto.ReferenceId = referenceId)
-                        |> Option.defaultValue ReferenceDto.Default
-                        |> Task.FromResult
+        let newerSave = saveAt "a9a9a9a9-1189-4000-8000-a9a9a9a9a9a9" (secondRebase.CreatedAt.Plus(Duration.FromSeconds 1L))
+        let reconciled, _ = reconcileRebaseRetry { onFirstBase with LatestReference = newerSave; LatestSave = newerSave } firstRebase secondRebase secondBase
+        Assert.That((reconciled.BasedOn, reconciled.LatestReference), Is.EqualTo((secondBase, newerSave)), "A newer Save doesn't decide the base.")
 
-                    let! current = isRetriedRebaseCurrent createdOnFirstBase currentRebaseId secondRebase readReference
-                    return current, List.ofSeq reads
-                }
+        let laterPromotion = parentPromotionAt "e9e9e9e9-1189-4000-8000-e9e9e9e9e9e9" 5L
+        let promoted = { onFirstBase with BasedOn = laterPromotion; LatestPromotion = laterPromotion }
+        let reconciled, latestRebase = reconcileRebaseRetry promoted firstRebase secondRebase secondBase
+        Assert.That((reconciled.BasedOn, latestRebase), Is.EqualTo((laterPromotion, secondRebase)), "A later Promotion keeps the base.")
 
-            let! current, reads = check ReferenceId.Empty []
-            Assert.That((current, reads), Is.EqualTo((true, List.empty<ReferenceId>)), "No Rebase in this activation.")
+        let earlierPromotion = parentPromotionAt "e8e8e8e8-1189-4000-8000-e8e8e8e8e8e8" 3L
 
-            let! current, reads = check secondRebase.ReferenceId []
-            Assert.That((current, reads), Is.EqualTo((true, List.empty<ReferenceId>)), "The retried Rebase is the activation's.")
+        let reconciled, _ =
+            reconcileRebaseRetry { promoted with BasedOn = earlierPromotion; LatestPromotion = earlierPromotion } firstRebase secondRebase secondBase
 
-            let! current, reads = check firstRebase.ReferenceId [ firstRebase ]
-            Assert.That((current, reads), Is.EqualTo((true, [ firstRebase.ReferenceId ])), "The activation's Rebase is older.")
-
-            let newerElsewhere = { rebaseAt "c4c4c4c4-1189-4000-8000-c4c4c4c4c4c4" secondBase 6L with BranchId = Guid.NewGuid() }
-            let! current, _ = check newerElsewhere.ReferenceId [ newerElsewhere ]
-            Assert.That(current, Is.True, "The activation's Rebase is on another Branch.")
-
-            let newerDeleted = { rebaseAt "c5c5c5c5-1189-4000-8000-c5c5c5c5c5c5" secondBase 6L with DeletedAt = Some later }
-            let! current, _ = check newerDeleted.ReferenceId [ newerDeleted ]
-            Assert.That(current, Is.True, "The activation's Rebase is deleted.")
-        }
+        Assert.That(reconciled.BasedOn, Is.EqualTo(secondBase), "The retried Rebase is newer than the Promotion.")
 
     /// When the query already returns each slot's own Reference, or a type wasn't queried, recomputation reads no durable
     /// Reference and projects the query result.
@@ -4477,6 +4457,7 @@ type FreshRepositoryDefaultConnectTests() =
         (Grace.Actors.Branch.projectLatestReferences durable durable ReferenceId.Empty referenceTypes queried (Some latestPromotion) readReference)
             .GetAwaiter()
             .GetResult()
+        |> fst
 
     /// Default Connect through the real route after real Branch transitions: the Branch projection the transitions
     /// leave, over stored References. Default Connect reads the Branch once and opens one Rebase query, then offers the
@@ -5165,6 +5146,382 @@ type BranchExactSaveRetryTests() =
                         )
                     | Error failure -> Assert.Fail($"Expected replay success, got {failure}."))
             )
+        }
+
+/// One Branch's stored history, Reference grains and latest-Reference query for driving the real Branch grain across
+/// turns and activations (#1189). The Branch was created on `creationBase` with Save and Promotion enabled and then
+/// enabled auto-rebase, so recomputation reads Rebases. Each Reference the grain creates is one second newer than the
+/// last. A Rebase named in `LoseResponseOf` is stored but its caller sees a failure, as when a response is lost. The
+/// query returns every stored Reference except those `HiddenFromQuery` names, as when it hasn't caught up.
+type RebaseRetryWorld(repositoryId: RepositoryId, branchId: BranchId, creationBase: ReferenceDto, parentReferences: ReferenceDto list) =
+    let references = Dictionary<ReferenceId, ReferenceDto>()
+    let loseResponseOf = HashSet<ReferenceId>()
+    let hiddenFromQuery = HashSet<ReferenceId>()
+    let mutable clock = creationBase.CreatedAt.Plus(Duration.FromMinutes 1L)
+
+    let branchDocument =
+        StoredGrainDocument<List<BranchEvent>>(
+            (fun events -> box (ActorTestHarness.toCosmosGrainDocument events)),
+            (fun document -> ActorTestHarness.fromCosmosGrainDocument<List<BranchEvent>> (unbox<string> document)),
+            (fun () -> List<BranchEvent>())
+        )
+
+    do
+        for referenceDto in creationBase :: parentReferences do
+            references[referenceDto.ReferenceId] <- referenceDto
+
+        let createdMetadata = EventMetadata.New "rebase-retry-created" GraceSystemUser
+        createdMetadata.Properties[ "basedOnReferenceDto" ] <- Grace.Shared.Utilities.serialize creationBase
+
+        let created: BranchEvent =
+            {
+                Event =
+                    BranchEventType.Created(
+                        branchId,
+                        BranchName "rebase-retry",
+                        creationBase.BranchId,
+                        creationBase.ReferenceId,
+                        creationBase.OwnerId,
+                        creationBase.OrganizationId,
+                        repositoryId,
+                        [|
+                            ReferenceType.Promotion
+                            ReferenceType.Save
+                        |],
+                        ResourceVisibility.Public,
+                        ResourceOwnership.RepositoryOwned,
+                        UserId String.Empty
+                    )
+                Metadata = createdMetadata
+            }
+
+        let autoRebase: BranchEvent =
+            { Event = BranchEventType.EnabledAutoRebase true; Metadata = EventMetadata.New "rebase-retry-auto-rebase" GraceSystemUser }
+
+        branchDocument.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (List<BranchEvent>([ created; autoRebase ]))))
+
+    /// Stores a Create the first time, one second after the previous one, and answers a repeat with what it stored.
+    let create referenceCommand =
+        match referenceCommand with
+        | ReferenceCommand.Create (createdId,
+                                   createdOwnerId,
+                                   createdOrganizationId,
+                                   createdRepositoryId,
+                                   createdBranchId,
+                                   directoryId,
+                                   createdSha256Hash,
+                                   createdBlake3Hash,
+                                   referenceType,
+                                   referenceText,
+                                   links,
+                                   _) ->
+            if not (references.ContainsKey createdId) then
+                clock <- clock.Plus(Duration.FromSeconds 1L)
+
+                references[createdId] <- { ReferenceDto.Default with
+                                             ReferenceId = createdId
+                                             OwnerId = createdOwnerId
+                                             OrganizationId = createdOrganizationId
+                                             RepositoryId = createdRepositoryId
+                                             BranchId = createdBranchId
+                                             DirectoryId = directoryId
+                                             Sha256Hash = createdSha256Hash
+                                             Blake3Hash = createdBlake3Hash
+                                             ReferenceType = referenceType
+                                             ReferenceText = referenceText
+                                             Links = links
+                                             CreatedAt = clock
+                                             UpdatedAt = Some clock
+                                         }
+
+                createdId, true
+            else
+                createdId, false
+        | other -> failwith $"Unexpected Reference command {other}."
+
+    let referenceTurns = SimulatedGrainTurns("referenceactor", TimeSpan.FromSeconds 30.0)
+
+    /// A recording Reference grain over the stored References. Reference publication needs Service Bus, which the grain
+    /// test process doesn't have.
+    let referenceGrain (referenceId: ReferenceId) =
+        ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IReferenceActor> (fun methodInfo arguments ->
+            match methodInfo.Name with
+            | "Exists" -> box (Task.FromResult(references.ContainsKey referenceId))
+            | "Get" ->
+                match references.TryGetValue referenceId with
+                | true, referenceDto -> box (Task.FromResult referenceDto)
+                | _ -> box (Task.FromResult ReferenceDto.Default)
+            | "Handle" ->
+                let createdId, isNew = create (arguments[0] :?> ReferenceCommand)
+
+                if isNew && loseResponseOf.Contains createdId then
+                    box (Task.FromException<GraceResult<ReferenceDto>>(TimeoutException "The Reference was stored but its response was lost."))
+                else
+                    box (Task.FromResult(Ok(GraceReturnValue.Create references[createdId] "rebase-retry"): GraceResult<ReferenceDto>))
+            | name -> failwith $"Unexpected Reference call {name}.")
+
+    let grainFactory =
+        ActorTestHarness.grainFactory (fun grainInterface key ->
+            if grainInterface = typeof<Grace.Actors.Interfaces.IReferenceActor> then
+                let referenceId = unbox<Guid> key
+                let grainId = GrainId.Create(GrainType.Create("referenceactor"), GrainIdKeyExtensions.CreateGuidKey(referenceId))
+                box (ActorTestHarness.turnGated<IGatedReferenceActor> referenceTurns grainId (referenceGrain referenceId))
+            else
+                failwith $"Unexpected grain {grainInterface.Name}.")
+
+    /// Rebases whose Create is stored but whose caller sees a failure.
+    member _.LoseResponseOf = loseResponseOf
+
+    /// References the latest-Reference query doesn't return yet.
+    member _.HiddenFromQuery = hiddenFromQuery
+
+    /// The Reference stored under an ID.
+    member _.Reference referenceId = references[referenceId]
+
+    /// How many times the Branch's stored history was written.
+    member _.BranchWrites = branchDocument.Writes
+
+    /// Runs `body` with the actor context and the latest-Reference query pointed at this world. `activate` starts a
+    /// new activation of the real Branch grain over its stored history, as Orleans does after deactivation.
+    member _.Run(body: (unit -> Grace.Actors.Interfaces.IBranchActor) -> Task) =
+        task {
+
+            let activate () =
+                let grain = Grace.Actors.Branch.BranchActor(branchDocument.Activate())
+
+                ActorTestHarness.attachGrain
+                    grain
+                    (GrainId.Create(GrainType.Create("branch"), GrainIdKeyExtensions.CreateGuidKey(branchId)))
+                    grainFactory
+                    ignore
+
+                (grain.OnActivateAsync CancellationToken.None)
+                    .GetAwaiter()
+                    .GetResult()
+
+                grain :> Grace.Actors.Interfaces.IBranchActor
+
+            let container =
+                Grace.Server.Unit.Tests.RecordingReferenceContainer (fun queryDefinition options ->
+                    let visible =
+                        references.Values
+                        |> Seq.filter (fun referenceDto ->
+                            referenceDto.BranchId = branchId
+                            && not (hiddenFromQuery.Contains referenceDto.ReferenceId))
+                        |> Seq.toArray
+
+                    RecordedReferenceStorage.answer visible queryDefinition options)
+
+            let previousProvider = Grace.Actors.Context.actorStateStorageProvider
+            let previousContainer = Grace.Actors.Context.cosmosContainer
+
+            try
+                Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
+                Grace.Actors.Context.setCosmosContainer container
+                do! ActorTestHarness.withActorContext grainFactory (fun () -> body activate)
+            finally
+                Grace.Actors.Context.setActorStateStorageProvider previousProvider
+                Grace.Actors.Context.setCosmosContainer previousContainer
+        }
+
+/// Drives the real Branch grain's Handle and Get through Rebases, exact Rebase retries, a Save and a Promotion, across
+/// turns and activations, while the latest-Reference query lags (#1189, Decision 33A). A retried Rebase is compared with
+/// the latest Rebase the activation knows; a later Promotion keeps the base; a newer Save doesn't decide it.
+[<NonParallelizable>]
+type BranchRebaseRetryAcrossTurnsTests() =
+    let repositoryId = Guid.Parse("11111111-1189-4000-8000-0000000033a0")
+    let ownerId = Guid.Parse("22222222-1189-4000-8000-0000000033a0")
+    let organizationId = Guid.Parse("33333333-1189-4000-8000-0000000033a0")
+    let branchId = Guid.Parse("44444444-1189-4000-8000-0000000033a0")
+    let parentBranchId = Guid.Parse("55555555-1189-4000-8000-0000000033a0")
+    let start = Instant.FromUtc(2026, 12, 20, 12, 0, 0)
+
+    let firstRebaseId = Guid.Parse("c1c1c1c1-1189-4000-8000-0000000033a0")
+    let secondRebaseId = Guid.Parse("c2c2c2c2-1189-4000-8000-0000000033a0")
+    let saveId = Guid.Parse("d1d1d1d1-1189-4000-8000-0000000033a0")
+    let promotionId = Guid.Parse("e1e1e1e1-1189-4000-8000-0000000033a0")
+
+    /// A Promotion on the parent Branch that this Branch can be created or rebased on.
+    let parentPromotion (identity: string) (seconds: int64) =
+        let at = start.Plus(Duration.FromSeconds seconds)
+
+        { ReferenceDto.Default with
+            ReferenceId = Guid.Parse identity
+            OwnerId = ownerId
+            OrganizationId = organizationId
+            RepositoryId = repositoryId
+            BranchId = parentBranchId
+            DirectoryId = Guid.Parse identity
+            Sha256Hash = Sha256Hash $"parent-sha256-{seconds}"
+            Blake3Hash = Blake3Hash $"parent-blake3-{seconds}"
+            ReferenceType = ReferenceType.Promotion
+            ReferenceText = ReferenceText $"parent promotion {seconds}"
+            CreatedAt = at
+            UpdatedAt = Some at
+        }
+
+    let creationBase = parentPromotion "b0b0b0b0-1189-4000-8000-0000000033a0" 0L
+    let firstBase = parentPromotion "b1b1b1b1-1189-4000-8000-0000000033a0" 1L
+    let secondBase = parentPromotion "b2b2b2b2-1189-4000-8000-0000000033a0" 2L
+
+    let newWorld () = RebaseRetryWorld(repositoryId, branchId, creationBase, [ firstBase; secondBase ])
+
+    let metadata (correlationId: string) = EventMetadata.New correlationId "user:test"
+
+    let rebase referenceId (target: ReferenceDto) = BranchCommand.Rebase(referenceId, target.ReferenceId)
+
+    let save () =
+        BranchCommand.Save(
+            saveId,
+            Guid.Parse("d2d2d2d2-1189-4000-8000-0000000033a0"),
+            Sha256Hash "save-sha256",
+            Blake3Hash "save-blake3",
+            ReferenceText "save",
+            None
+        )
+
+    let promote () =
+        BranchCommand.Promote(
+            promotionId,
+            Guid.Parse("e2e2e2e2-1189-4000-8000-0000000033a0"),
+            Sha256Hash "promotion-sha256",
+            Blake3Hash "promotion-blake3",
+            ReferenceText "promotion",
+            None,
+            ReferenceId.Empty
+        )
+
+    /// Handles a command and fails the test unless the outcome is the expected one.
+    let handle (branch: Grace.Actors.Interfaces.IBranchActor) command (correlationId: string) (expectOk: bool) =
+        task {
+            let! result = branch.Handle command (metadata correlationId)
+            Assert.That(Result.isOk result, Is.EqualTo(expectOk), $"{correlationId}: {result}")
+        }
+
+    /// Rebases onto the first base, then onto the second, whose Rebase is stored but whose response is lost, so this
+    /// activation still has the first Rebase's base. Then `between` runs and a Get recomputes, so the next Get returns
+    /// what the exact retry of the second Rebase decided rather than another recomputation. Returns the Get before the
+    /// retry and the Get after it.
+    let rebaseLoseSecondThenRetry (world: RebaseRetryWorld) (branch: Grace.Actors.Interfaces.IBranchActor) (between: unit -> Task) =
+        task {
+            world.LoseResponseOf.Add secondRebaseId |> ignore
+            do! handle branch (rebase firstRebaseId firstBase) "rebase-first" true
+            do! handle branch (rebase secondRebaseId secondBase) "rebase-second" false
+            do! between ()
+            let! beforeRetry = branch.Get "get-before-retry"
+            do! handle branch (rebase secondRebaseId secondBase) "rebase-second-retry" true
+            let! afterRetry = branch.Get "get-after-retry"
+            return beforeRetry, afterRetry
+        }
+
+    /// A Save made after the second Rebase records work and doesn't decide the base: the exact retry of the second
+    /// Rebase, newer than the first Rebase the Branch knows, moves BasedOn to the second base while the query still
+    /// returns the first Rebase.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.NewerSaveDoesNotStopTheRetriedRebaseFromSettingTheBase() =
+        task {
+            let world = newWorld ()
+            world.HiddenFromQuery.Add secondRebaseId |> ignore
+            let observed = ref (BranchDto.Default, BranchDto.Default)
+
+            do!
+                world.Run (fun activate ->
+                    task {
+                        let branch = activate ()
+                        let! observedGets = rebaseLoseSecondThenRetry world branch (fun () -> handle branch (save ()) "save-after-second-rebase" true)
+                        observed.Value <- observedGets
+                    })
+
+            let beforeRetry, afterRetry = observed.Value
+            Assert.That(beforeRetry.BasedOn.ReferenceId, Is.EqualTo(firstBase.ReferenceId))
+            Assert.That(beforeRetry.LatestReference.ReferenceId, Is.EqualTo(saveId))
+            Assert.That(world.Reference(saveId).CreatedAt, Is.GreaterThan(world.Reference(secondRebaseId).CreatedAt))
+            Assert.That(afterRetry.LatestSave.ReferenceId, Is.EqualTo(saveId))
+            Assert.That(afterRetry.BasedOn.ReferenceId, Is.EqualTo(secondBase.ReferenceId), "The newer Save decided the Branch base.")
+            Assert.That(world.BranchWrites, Is.EqualTo(0), "Rebase, Save and the retry write no Branch history.")
+        }
+
+    /// Control: a Promotion made after the second Rebase takes precedence, so the exact retry of the second Rebase leaves
+    /// BasedOn on the Promotion.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.LaterPromotionKeepsTheBaseOverTheRetriedRebase() =
+        task {
+            let world = newWorld ()
+            world.HiddenFromQuery.Add secondRebaseId |> ignore
+            let observed = ref (BranchDto.Default, BranchDto.Default)
+
+            do!
+                world.Run (fun activate ->
+                    task {
+                        let branch = activate ()
+                        let! observedGets = rebaseLoseSecondThenRetry world branch (fun () -> handle branch (promote ()) "promote-after-second-rebase" true)
+                        observed.Value <- observedGets
+                    })
+
+            let beforeRetry, afterRetry = observed.Value
+            Assert.That(beforeRetry.BasedOn.ReferenceId, Is.EqualTo(promotionId))
+            Assert.That(world.Reference(promotionId).CreatedAt, Is.GreaterThan(world.Reference(secondRebaseId).CreatedAt))
+            Assert.That(afterRetry.LatestPromotion.ReferenceId, Is.EqualTo(promotionId))
+            Assert.That(afterRetry.BasedOn.ReferenceId, Is.EqualTo(promotionId), "The retried Rebase replaced a later Promotion as the base.")
+        }
+
+    /// After reactivation, the first Get learns the second Rebase from the query, so an exact retry of the older first
+    /// Rebase doesn't move BasedOn back. The Get after the retry doesn't recompute, so it shows what the retry decided.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RetryOfAnOlderRebaseAfterReactivationKeepsTheBaseTheQueryRestored() =
+        task {
+            let world = newWorld ()
+            let observed = ref (BranchDto.Default, BranchDto.Default)
+
+            do!
+                world.Run (fun activate ->
+                    task {
+                        let first = activate ()
+                        do! handle first (rebase firstRebaseId firstBase) "rebase-first" true
+                        do! handle first (rebase secondRebaseId secondBase) "rebase-second" true
+
+                        let reactivated = activate ()
+                        let! restored = reactivated.Get "get-after-reactivation"
+                        do! handle reactivated (rebase firstRebaseId firstBase) "rebase-first-retry" true
+                        let! afterRetry = reactivated.Get "get-after-retry"
+                        observed.Value <- (restored, afterRetry)
+                    })
+
+            let restored, afterRetry = observed.Value
+            Assert.That(restored.BasedOn.ReferenceId, Is.EqualTo(secondBase.ReferenceId))
+            Assert.That(afterRetry.BasedOn.ReferenceId, Is.EqualTo(secondBase.ReferenceId), "The older Rebase's retry moved BasedOn back.")
+        }
+
+    /// The limit of what survives reactivation. A new activation knows no Rebase until a Get reads the query. When an
+    /// exact retry of the older first Rebase arrives before that, and the query hasn't caught up with the second Rebase,
+    /// nothing the activation holds names the second Rebase, so BasedOn is the first base. A Get after the query catches
+    /// up restores the second base. Closing that window needs saved state, which Decision 33A rules out.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RetryOfAnOlderRebaseBeforeAnyGetAfterReactivationWaitsForTheQuery() =
+        task {
+            let world = newWorld ()
+            let observed = ref (BranchDto.Default, BranchDto.Default)
+
+            do!
+                world.Run (fun activate ->
+                    task {
+                        let first = activate ()
+                        do! handle first (rebase firstRebaseId firstBase) "rebase-first" true
+                        do! handle first (rebase secondRebaseId secondBase) "rebase-second" true
+
+                        let reactivated = activate ()
+                        world.HiddenFromQuery.Add secondRebaseId |> ignore
+                        do! handle reactivated (rebase firstRebaseId firstBase) "rebase-first-retry" true
+                        let! whileLagging = reactivated.Get "get-while-query-lags"
+                        world.HiddenFromQuery.Clear()
+                        do! reactivated.MarkForRecompute "mark-after-query-catches-up"
+                        let! caughtUp = reactivated.Get "get-after-query-catches-up"
+                        observed.Value <- (whileLagging, caughtUp)
+                    })
+
+            let whileLagging, caughtUp = observed.Value
+            Assert.That(whileLagging.BasedOn.ReferenceId, Is.EqualTo(firstBase.ReferenceId), "The documented limit changed; update this test and the PR.")
+            Assert.That(caughtUp.BasedOn.ReferenceId, Is.EqualTo(secondBase.ReferenceId))
         }
 
 /// Covers the `/branch/getReference` route: an authorized request answers the documented `GraceReturnValue` holding one

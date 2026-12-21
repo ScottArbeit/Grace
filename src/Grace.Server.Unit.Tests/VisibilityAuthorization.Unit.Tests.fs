@@ -517,7 +517,7 @@ type DirectoryVersionObservableRootScanTests() =
                 else
                     Some folded.LatestPromotion
 
-            let! rebuilt =
+            let! rebuilt, _ =
                 Grace.Actors.Branch.projectLatestReferences
                     folded
                     folded
@@ -843,7 +843,7 @@ type DirectoryVersionObservableRootScanTests() =
                 let queried = Dictionary<ReferenceType, ReferenceDto>()
                 queried[ReferenceType.Save] <- save
 
-                let! rebuilt =
+                let! rebuilt, _ =
                     Grace.Actors.Branch.projectLatestReferences persisted persisted ReferenceId.Empty [| ReferenceType.Save |] queried None (fun _ ->
                         Task.FromResult ReferenceDto.Default)
 
