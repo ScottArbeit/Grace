@@ -172,7 +172,8 @@ module Branch =
             (new Option<String>(
                 "--visibility",
                 Required = false,
-                Description = "Optional branch visibility: Private or Public. Defaults to repository policy.",
+                Description =
+                    "ContributorOwned Branches default to Private even in a Public Repository. RepositoryOwned Branches default to the Repository's visibility.",
                 Arity = ArgumentArity.ExactlyOne
             ))
                 .AcceptOnlyFromAmong("Private", "Public")
@@ -181,7 +182,7 @@ module Branch =
             (new Option<String>(
                 "--ownership",
                 Required = false,
-                Description = "Optional branch ownership boundary: RepositoryOwned or ContributorOwned.",
+                Description = "Optional branch ownership boundary: RepositoryOwned or ContributorOwned. Defaults to RepositoryOwned.",
                 Arity = ArgumentArity.ExactlyOne
             ))
                 .AcceptOnlyFromAmong("RepositoryOwned", "ContributorOwned")
