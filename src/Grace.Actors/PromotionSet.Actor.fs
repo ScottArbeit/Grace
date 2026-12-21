@@ -1694,7 +1694,10 @@ module PromotionSet =
                         )
                 }
 
-        /// Applies one persisted PromotionSet event to this activation's in-memory state.
+        /// Requests deactivation so the next call reloads the durable events and ETag together.
+        member private this.RetireActivation() = this.DeactivateOnIdle()
+
+        /// Persists a PromotionSet event before updating the projection and publishing it.
         member private this.ApplyEvent(promotionSetEvent: PromotionSetEvent) =
             task {
                 let normalizedMetadata = this.WithActorMetadata promotionSetEvent.Metadata
@@ -1702,8 +1705,18 @@ module PromotionSet =
                 let correlationId = normalizedMetadata.CorrelationId
 
                 try
-                    state.State.Add(normalizedEvent)
-                    do! state.WriteStateAsync()
+                    let events = state.State
+                    let index = events.Count
+                    events.Add(normalizedEvent)
+
+                    try
+                        do! state.WriteStateAsync()
+                    with
+                    | ex ->
+                        // The write may have committed. Discard only the local append.
+                        this.RetireActivation()
+                        events.RemoveAt(index)
+                        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(ex)
 
                     promotionSetDto <-
                         promotionSetDto
