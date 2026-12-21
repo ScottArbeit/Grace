@@ -1487,6 +1487,51 @@ module AspireTestHost =
             return address.Value
         }
 
+    /// Add a second server only to a dedicated test run. Reuse the primary's bindings, including late-bound
+    /// emulator references, but keep its HTTP address, logs and Orleans port lease independent across restarts.
+    let internal configurePeer (builder: IDistributedApplicationTestingBuilder) (primary: IResourceWithEnvironment) (runId: string) enabled =
+        if enabled then
+            if
+                String.IsNullOrWhiteSpace runId
+                || not (String.IsNullOrEmpty(Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTestFixedPorts)))
+            then
+                invalidOp "A peer requires a hosted run with dynamic ports."
+
+            let peer =
+                builder
+                    .CreateResourceBuilder(primary)
+                    .ApplicationBuilder.AddDotnetProject("grace-server-peer", "../Grace.Server/Grace.Server.fsproj")
+
+            for annotation in primary.Annotations do
+                match annotation with
+                | :? EnvironmentCallbackAnnotation
+                | :? WaitAnnotation -> peer.Resource.Annotations.Add annotation
+                | _ -> ()
+
+            let lease = Program.GetOrleansPortLease(runId + "-peer")
+
+            let file =
+                Program.GetGraceServerListenAddressFile(runId)
+                + ".peer"
+
+            peer
+                .WithEnvironment(Constants.EnvironmentVariables.OrleansSiloPort, string lease.SiloPort)
+                .WithEnvironment(Constants.EnvironmentVariables.OrleansGatewayPort, string lease.GatewayPort)
+                .WithEnvironment(Constants.EnvironmentVariables.GraceListenAddressFile, file)
+                .WithEnvironment(Constants.EnvironmentVariables.GraceLogDirectory, Path.Combine(Program.GetTestRunLogDirectory(runId), "peer"))
+                .WithEnvironment(fun (context: EnvironmentCallbackContext) ->
+                    context.EnvironmentVariables[ "ASPNETCORE_URLS" ] <- Program.GetGraceServerTestListenUrl file)
+            |> ignore
+
+    /// Read the actual advertised ports and the peer's address file from the two Aspire resources.
+    let internal peerEndpointsAsync (state: TestHostState) =
+        task {
+            let! primary = getEnvironmentVariablesAsync state.App graceServerResourceName
+            let! peer = getEnvironmentVariablesAsync state.App "grace-server-peer"
+            let key = Constants.EnvironmentVariables.OrleansSiloPort
+            return int primary[key], int peer[key], peer[Constants.EnvironmentVariables.GraceListenAddressFile]
+        }
+
     /// Defines start new host behavior for the surrounding tests used by the server integration aspire Test Host scenario.
     let private startNewHostAsync (bootstrapUserId: string) =
         let runId = TestRunResources.newRunId (TestRunResources.currentOwner ()) DateTimeOffset.UtcNow (Guid.NewGuid())
@@ -1565,6 +1610,7 @@ module AspireTestHost =
                 )
             |> ignore
 
+            configurePeer builder graceServerResource runId (Environment.GetEnvironmentVariable("GRACE_TEST_TWO_SERVERS") = "1")
             let! app = builder.BuildAsync()
             appToCleanup <- Some app
             logProgress "starting Aspire AppHost resources."

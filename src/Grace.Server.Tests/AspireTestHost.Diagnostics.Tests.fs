@@ -1476,6 +1476,112 @@ type TestRunIsolationTests() =
             if System.IO.Directory.Exists folder then
                 System.IO.Directory.Delete(folder, true)
 
+    /// Exercises the actual AppHost callbacks without starting either server or allocating emulator endpoints.
+    [<Test>]
+    member _.PeerSharesStorageAndClusterButOwnsItsListeners() =
+        task {
+            let environment =
+                [
+                    "GRACE_TESTING", "1"
+                    "GRACE_TEST_RUN_ID", liveRunId
+                    "GRACE_TEST_FIXED_PORTS", null
+                    "ASPIRE_RESOURCE_MODE", "Local"
+                ]
+
+            let! primary, peer =
+                readAppHostModelAsync environment (fun builder ->
+                    let primary =
+                        builder.Resources
+                        |> Seq.find (fun resource -> resource.Name = "grace-server")
+
+                    let configure enabled = AspireTestHost.configurePeer builder (primary :?> IResourceWithEnvironment) liveRunId enabled
+                    configure false
+
+                    Assert.That(
+                        builder.Resources
+                        |> Seq.exists (fun resource -> resource.Name = "grace-server-peer"),
+                        Is.False
+                    )
+
+                    configure true
+
+                    let peer =
+                        builder.Resources
+                        |> Seq.find (fun resource -> resource.Name = "grace-server-peer")
+
+                    let launch (resource: IResource) =
+                        use cancellation = new System.Threading.CancellationTokenSource()
+                        let variables = Dictionary<string, obj>()
+                        let context = EnvironmentCallbackContext(builder.ExecutionContext, resource, variables, cancellation.Token)
+
+                        for annotation in resource.Annotations.OfType<EnvironmentCallbackAnnotation>() do
+                            annotation.Callback.Invoke(context) |> ignore
+
+                        cancellation.Cancel()
+
+                        variables
+                        |> Seq.map (fun pair -> pair.Key, string pair.Value)
+                        |> Map.ofSeq
+
+                    let first = launch peer
+                    let file = first[Constants.EnvironmentVariables.GraceListenAddressFile]
+                    let endpoint = "http://127.0.0.1:54322"
+
+                    Assert.That(
+                        file,
+                        Is.EqualTo(
+                            Program.GetGraceServerListenAddressFile(liveRunId)
+                            + ".peer"
+                        )
+                    )
+
+                    Assert.That(System.IO.File.Exists file, Is.False)
+
+                    try
+                        Utilities.writeListenAddressFile file [ endpoint ]
+                        let restarted = launch peer
+                        Assert.That(restarted["ASPNETCORE_URLS"], Is.EqualTo(endpoint))
+
+                        for key in orleansPortSettings do
+                            Assert.That(restarted[key], Is.EqualTo(first[key]))
+
+                        let original = launch primary
+                        Assert.That(original["ASPNETCORE_URLS"], Is.EqualTo("http://127.0.0.1:0"))
+                        original, first
+                    finally
+                        System.IO.File.Delete file)
+
+            for key in
+                [
+                    Constants.EnvironmentVariables.OrleansClusterId
+                    Constants.EnvironmentVariables.OrleansServiceId
+                    Constants.EnvironmentVariables.AzureStorageConnectionString
+                    Constants.EnvironmentVariables.AzureCosmosDBDatabaseName
+                    Constants.EnvironmentVariables.LibrariesTokenSecret
+                ] do
+                Assert.That(
+                    not (String.IsNullOrWhiteSpace primary[key])
+                    && primary[key] = peer[key],
+                    Is.True,
+                    key
+                )
+
+            for key in
+                orleansPortSettings
+                @ [
+                    Constants.EnvironmentVariables.GraceListenAddressFile
+                    Constants.EnvironmentVariables.GraceLogDirectory
+                ] do
+                Assert.That(peer[key], Is.Not.EqualTo(primary[key]), key)
+
+            Assert.That(peer["ASPNETCORE_URLS"], Is.EqualTo("http://127.0.0.1:0"))
+
+            Assert.That(
+                OrleansPortExpectations.expectedOrleansPorts (Map.toSeq peer),
+                Is.Not.EqualTo(OrleansPortExpectations.expectedOrleansPorts (Map.toSeq primary))
+            )
+        }
+
     /// Two hosted test runs get different Orleans silo and gateway ports from the run pool, and a run that launches
     /// Grace.Server again, as a restart does, gets the same ports, so its membership row keeps the run's address. The
     /// ports a hosted test expects the silo to advertise come from those launch settings.
