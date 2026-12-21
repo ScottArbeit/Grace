@@ -1574,6 +1574,11 @@ type TestRunIsolationTests() =
                 ] do
                 Assert.That(peer[key], Is.Not.EqualTo(primary[key]), key)
 
+            for key in [ "TEMP"; "TMP"; "TMPDIR" ] do
+                Assert.That(peer[key], Is.Not.EqualTo(primary[key]))
+                Assert.That(System.IO.Directory.Exists peer[key], Is.True)
+                Assert.That(peer[key], Is.EqualTo(peer["TEMP"]))
+
             Assert.That(peer["ASPNETCORE_URLS"], Is.EqualTo("http://127.0.0.1:0"))
 
             Assert.That(

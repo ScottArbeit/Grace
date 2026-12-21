@@ -1451,24 +1451,29 @@ module AspireTestHost =
         }
 
     /// Reports whether Aspire last saw Grace.Server in a state it doesn't leave on its own.
-    let private hasGraceServerStopped (notificationService: ResourceNotificationService) =
+    let private hasGraceServerStopped resourceName (notificationService: ResourceNotificationService) =
         let mutable resourceEvent = Unchecked.defaultof<ResourceEvent>
 
-        notificationService.TryGetCurrentState(graceServerResourceName, &resourceEvent)
+        notificationService.TryGetCurrentState(resourceName, &resourceEvent)
         && not (isNull resourceEvent.Snapshot.State)
         && (resourceEvent.Snapshot.State.Text = KnownResourceStates.Exited
             || resourceEvent.Snapshot.State.Text = KnownResourceStates.Finished
             || resourceEvent.Snapshot.State.Text = KnownResourceStates.FailedToStart)
 
     /// Waits until a test run's Grace.Server records the address it bound, and fails as soon as it stops instead.
-    let private waitForGraceServerListenAddressAsync (notificationService: ResourceNotificationService) (addressFile: string) (ct: CancellationToken) =
+    let private waitForGraceServerListenAddressAsync
+        resourceName
+        (notificationService: ResourceNotificationService)
+        (addressFile: string)
+        (ct: CancellationToken)
+        =
         task {
             let mutable address = tryReadListenAddress addressFile
 
             let waitStarted = Stopwatch.StartNew()
 
             while address.IsNone do
-                if hasGraceServerStopped notificationService then
+                if hasGraceServerStopped resourceName notificationService then
                     invalidOp $"Grace.Server stopped before it recorded the address it bound in '{addressFile}'."
 
                 if ct.IsCancellationRequested then
@@ -1510,11 +1515,21 @@ module AspireTestHost =
 
             let lease = Program.GetOrleansPortLease(runId + "-peer")
 
+            let temp =
+                Directory
+                    .CreateDirectory(
+                        Path.Combine(Program.GetIsolatedRunTempDirectory(runId), "peer")
+                    )
+                    .FullName
+
             let file =
                 Program.GetGraceServerListenAddressFile(runId)
                 + ".peer"
 
             peer
+                .WithEnvironment("TEMP", temp)
+                .WithEnvironment("TMP", temp)
+                .WithEnvironment("TMPDIR", temp)
                 .WithEnvironment(Constants.EnvironmentVariables.OrleansSiloPort, string lease.SiloPort)
                 .WithEnvironment(Constants.EnvironmentVariables.OrleansGatewayPort, string lease.GatewayPort)
                 .WithEnvironment(Constants.EnvironmentVariables.GraceListenAddressFile, file)
@@ -1523,17 +1538,36 @@ module AspireTestHost =
                     context.EnvironmentVariables[ "ASPNETCORE_URLS" ] <- Program.GetGraceServerTestListenUrl file)
             |> ignore
 
-    /// Read the actual advertised ports and the peer's address file from the two Aspire resources.
-    let internal peerEndpointsAsync (state: TestHostState) =
+    /// Describes a readiness failure with Grace.Server's Aspire state and logs and this run's container diagnostics.
+    let private describeStartupFailure app notificationService resourceName env =
+        FixtureDiagnostics.describeHttpReadinessFailureAsync
+            {
+                DescribeState = fun () -> describeResourceState notificationService resourceName
+                GetGraceServerLogsAsync = fun () -> getResourceLogsAsync app resourceName
+                GetResourceLogSnapshotAsync = fun () -> getResourceLogSnapshotAsync app
+                GetDockerDiagnosticsAsync = tryGetDockerDiagnosticsAsync
+            }
+            env
+
+    /// Wait for the peer using its own Aspire state and logs, including on restart.
+    let internal readyPeerAsync (state: TestHostState) ct =
         task {
-            let! primary = getEnvironmentVariablesAsync state.App graceServerResourceName
-            let! peer = getEnvironmentVariablesAsync state.App "grace-server-peer"
-            let key = Constants.EnvironmentVariables.OrleansSiloPort
-            return int primary[key], int peer[key], peer[Constants.EnvironmentVariables.GraceListenAddressFile]
+            let name = "grace-server-peer"
+            let! env = getEnvironmentVariablesAsync state.App name
+            let notifications = state.App.Services.GetRequiredService<ResourceNotificationService>()
+
+            return!
+                FixtureDiagnostics.waitWithReadinessDiagnosticsAsync (describeStartupFailure state.App notifications name env) (fun () ->
+                    task {
+                        let! address = waitForGraceServerListenAddressAsync name notifications env[Constants.EnvironmentVariables.GraceListenAddressFile] ct
+                        use client = new HttpClient(BaseAddress = address)
+                        do! waitForGraceServerHttpReadyAsync client ct
+                        return address, int env[Constants.EnvironmentVariables.OrleansSiloPort]
+                    })
         }
 
     /// Defines start new host behavior for the surrounding tests used by the server integration aspire Test Host scenario.
-    let private startNewHostAsync (bootstrapUserId: string) =
+    let private startNewHostAsync withPeer (bootstrapUserId: string) =
         let runId = TestRunResources.newRunId (TestRunResources.currentOwner ()) DateTimeOffset.UtcNow (Guid.NewGuid())
         let mutable appToCleanup: DistributedApplication option = None
         let mutable topicToCleanup: (string * string) option = None
@@ -1610,7 +1644,7 @@ module AspireTestHost =
                 )
             |> ignore
 
-            configurePeer builder graceServerResource runId (Environment.GetEnvironmentVariable("GRACE_TEST_TWO_SERVERS") = "1")
+            configurePeer builder graceServerResource runId withPeer
             let! app = builder.BuildAsync()
             appToCleanup <- Some app
             logProgress "starting Aspire AppHost resources."
@@ -1694,16 +1728,7 @@ module AspireTestHost =
                 let! logLines = getResourceLogsAsync app graceServerResourceName
                 raise (Exception(FixtureDiagnostics.formatStartupFailure details env logLines, ex))
 
-            /// Describes a readiness failure with Grace.Server's Aspire state and logs and this run's container diagnostics.
-            let describeHttpReadinessFailureAsync =
-                FixtureDiagnostics.describeHttpReadinessFailureAsync
-                    {
-                        DescribeState = fun () -> describeResourceState notificationService graceServerResourceName
-                        GetGraceServerLogsAsync = fun () -> getResourceLogsAsync app graceServerResourceName
-                        GetResourceLogSnapshotAsync = fun () -> getResourceLogSnapshotAsync app
-                        GetDockerDiagnosticsAsync = tryGetDockerDiagnosticsAsync
-                    }
-                    env
+            let describeHttpReadinessFailureAsync = describeStartupFailure app notificationService graceServerResourceName env
 
             // A test run's Grace.Server binds port 0 and records the address it bound; fixed ports use the Aspire endpoint.
             let! endpointUri =
@@ -1714,7 +1739,7 @@ module AspireTestHost =
                     | Some addressFile when not (String.IsNullOrWhiteSpace addressFile) ->
                         return!
                             FixtureDiagnostics.waitWithReadinessDiagnosticsAsync describeHttpReadinessFailureAsync (fun () ->
-                                waitForGraceServerListenAddressAsync notificationService addressFile cts.Token)
+                                waitForGraceServerListenAddressAsync graceServerResourceName notificationService addressFile cts.Token)
                     | _ -> return app.GetEndpoint(graceServerResourceName, getEndpointName app graceServerResourceName)
                 }
 
@@ -1844,7 +1869,7 @@ module AspireTestHost =
                     ensureBootstrapCompatible bootstrapUserId
                     return state
                 | None ->
-                    let! state = startNewHostAsync bootstrapUserId
+                    let! state = startNewHostAsync false bootstrapUserId
                     sharedBootstrapUserId <- Some bootstrapUserId
                     sharedState <- Some state
                     return state
@@ -1867,7 +1892,7 @@ module AspireTestHost =
         | _ -> listener.Stop()
 
     /// Starts a fresh host owned only by an explicitly selected measurement fixture.
-    let startIsolatedAsync (bootstrapUserId: string) =
+    let private startDedicatedAsync withPeer (bootstrapUserId: string) =
         task {
             do! sharedStateLock.WaitAsync()
 
@@ -1877,8 +1902,14 @@ module AspireTestHost =
             finally
                 sharedStateLock.Release() |> ignore
 
-            return! startNewHostAsync bootstrapUserId
+            return! startNewHostAsync withPeer bootstrapUserId
         }
+
+    /// Keep measurement runs on their original single server.
+    let startIsolatedAsync bootstrapUserId = startDedicatedAsync false bootstrapUserId
+
+    /// Only the explicit peer fixture owns this pair.
+    let internal startPairAsync bootstrapUserId = startDedicatedAsync true bootstrapUserId
 
     /// Stops and disposes the test host before removing its cloud topic.
     let stopIsolatedAsync (state: TestHostState) =
@@ -2626,7 +2657,7 @@ module AspireTestHost =
         open Orleans.Serialization.NodaTime
 
         /// Runs `useClient` with a client connected to the hosted silo, then disconnects it.
-        let withClientAsync (state: TestHostState) (useClient: IClusterClient -> Task) =
+        let private connectAsync gateway (state: TestHostState) (useClient: IClusterClient -> Task) =
             task {
                 let! azureStorageConnectionString, clusterId, serviceId = getOrleansClientConfigurationAsync state
 
@@ -2639,9 +2670,18 @@ module AspireTestHost =
                                 options.ServiceId <- serviceId)
                             |> ignore
 
-                            clientBuilder.UseAzureStorageClustering (fun (options: Orleans.Clustering.AzureStorage.AzureStorageGatewayOptions) ->
-                                options.TableServiceClient <- TableServiceClient(azureStorageConnectionString))
-                            |> ignore
+                            match gateway with
+                            | Some port ->
+                                clientBuilder.UseStaticClustering(
+                                    [|
+                                        IPEndPoint(IPAddress.Loopback, port)
+                                    |]
+                                )
+                                |> ignore
+                            | None ->
+                                clientBuilder.UseAzureStorageClustering (fun (options: Orleans.Clustering.AzureStorage.AzureStorageGatewayOptions) ->
+                                    options.TableServiceClient <- TableServiceClient(azureStorageConnectionString))
+                                |> ignore
 
                             // The same codecs the silo registers, so grain results carrying NodaTime values decode here.
                             clientBuilder.Services.AddSerializer (fun serializerBuilder ->
@@ -2663,6 +2703,17 @@ module AspireTestHost =
                 do! host.StartAsync(startTimeout.Token)
                 do! useClient (host.Services.GetRequiredService<IClusterClient>())
                 do! host.StopAsync()
+            }
+
+        /// Discover gateways from the configured membership table.
+        let withClientAsync state useClient = connectAsync None state useClient
+
+        /// Keep the observer on the primary gateway when the peer goes away.
+        let internal withPrimaryAsync (state: TestHostState) (useClient: int -> IClusterClient -> Task) =
+            task {
+                let! env = getEnvironmentVariablesAsync state.App graceServerResourceName
+                let gateway = int env[Constants.EnvironmentVariables.OrleansGatewayPort]
+                do! connectAsync (Some gateway) state (useClient (int env[Constants.EnvironmentVariables.OrleansSiloPort]))
             }
 
     /// Resolves the live Azure Storage connection configured for a running Aspire test host.
