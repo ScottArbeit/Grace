@@ -3157,8 +3157,8 @@ module Branch =
             | ex -> return! AuthorizationMiddleware.permissionUnavailable context Operation.BranchRead branch ex earlyReturn context
         }
 
-    /// Both reads use the same Reference ordering and stored-root checks. For the default selector, the caller must observe
-    /// the Branch, and its latest Promotion and newest Rebase are used only if the caller can observe them.
+    /// Both reads use the same Reference ordering and stored-root checks. For every selector the caller must observe the
+    /// Branch, and a Reference on it is used only if the caller can observe it.
     let private readBoundary forConnect : HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
@@ -3188,49 +3188,58 @@ module Branch =
 
                         context |> result400BadRequest error
 
-                    // Only the default selector reads the Branch, and only it is gated here: whether an explicit selector reads
-                    // the Branch to decide the caller's audience is still an open decision, so explicit selectors behave as before.
-                    // For the default, a Branch whose projection can't be returned has no default root to offer, as before.
-                    let! defaultBranch =
-                        if usesDefault then
-                            task {
-                                try
-                                    let actorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
-                                    let! branchDto = actorProxy.Get correlationId
-                                    return Some branchDto
-                                with
-                                | :? InvalidOperationException -> return None
-                            }
-                        else
-                            Task.FromResult None
+                    // Every selector reads the Branch once and authorizes the caller against its audience before selecting
+                    // anything (decision 37A). A Branch whose projection can't be returned has no root to offer, the answer the
+                    // default selector has always given; whether that is the right answer is a separate review question.
+                    let! currentBranch =
+                        task {
+                            try
+                                let actorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
+                                let! branchDto = actorProxy.Get correlationId
+                                return Some branchDto
+                            with
+                            | :? InvalidOperationException -> return None
+                        }
 
-                    if usesDefault && defaultBranch.IsNone then
+                    if currentBranch.IsNone then
                         return! noOrderedBoundary ()
                     else
-                        let! isHidden =
-                            match defaultBranch with
-                            | Some branchDto ->
-                                task {
-                                    let! isObservable = BranchAudience.canObserveBranch context branchDto
-                                    return not isObservable
-                                }
-                            | None -> Task.FromResult false
+                        let branchDto = currentBranch.Value
+                        let! isObservable = BranchAudience.canObserveBranch context branchDto
 
                         // A Branch the caller can't observe gets the answer ValidateIds gives a Branch that doesn't exist.
-                        if isHidden then
+                        if not isObservable then
                             return! EntityNotFound.respond context
                         else
                             let! selected = readMaterializableSelection repositoryId branchId parameters correlationId
 
+                            // A Promotion takes its PromotionSet's audience rather than the Branch's, so a Reference on this
+                            // Branch that the caller can't observe is treated as absent. Deciding it reads no actor. A base on
+                            // another Branch, which only a Rebase on this Branch can name, is used as before.
+                            let! selected =
+                                task {
+                                    let kept = List<Reference.ReferenceDto>()
+
+                                    for referenceDto in selected do
+                                        if referenceDto.BranchId <> branchId then
+                                            kept.Add referenceDto
+                                        else
+                                            let! observable = getObservableReferenceInBranchOrDefault context branchDto referenceDto
+
+                                            if observable.ReferenceId <> ReferenceId.Empty then kept.Add observable
+
+                                    return kept.ToArray()
+                                }
+
                             // The default needs the Branch's latest Promotion and its newest Rebase, and takes the later; a cross-branch ID
                             // needs the newest Rebase too. The Branch's fields can't prove no Rebase is newer than its Promotion: a Rebase onto
-                            // the Branch's own latest Promotion leaves BasedOn naming that Promotion. A Promotion takes its PromotionSet's
-                            // audience rather than the Branch's, so for the default, a Promotion or Rebase the caller can't observe is
-                            // treated as absent.
+                            // the Branch's own latest Promotion leaves BasedOn naming that Promotion. A Promotion or Rebase the caller
+                            // can't observe is treated as absent.
                             let! latestPromotion =
-                                match defaultBranch with
-                                | Some branchDto -> getObservableReferenceInBranchOrDefault context branchDto branchDto.LatestPromotion
-                                | None -> Task.FromResult Reference.ReferenceDto.Default
+                                if usesDefault then
+                                    getObservableReferenceInBranchOrDefault context branchDto branchDto.LatestPromotion
+                                else
+                                    Task.FromResult Reference.ReferenceDto.Default
 
                             let needsRebase =
                                 usesDefault
@@ -3245,11 +3254,11 @@ module Branch =
                                     task {
                                         let! newestRebase = getLatestRebase repositoryId branchId
 
-                                        match newestRebase, defaultBranch with
-                                        | Some rebaseReference, Some branchDto ->
+                                        match newestRebase with
+                                        | Some rebaseReference ->
                                             let! observable = getObservableReferenceInBranchOrDefault context branchDto rebaseReference
                                             return if observable.ReferenceId = ReferenceId.Empty then None else Some observable
-                                        | _ -> return newestRebase
+                                        | None -> return None
                                     }
                                 else
                                     Task.FromResult None
