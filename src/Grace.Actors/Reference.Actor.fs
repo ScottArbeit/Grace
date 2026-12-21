@@ -659,6 +659,17 @@ module Reference =
 
                         return Ok()
                     | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState when
+                        stateWrite <> StateWriteOutcome.Known
+                        ->
+                        // Wait before testing the deletion identity or handing the root to reclaim.
+                        return
+                            Error(
+                                (GraceError.Create
+                                    "Reference state is still being confirmed after a failed write; retry."
+                                    physicalDeletionReminderState.CorrelationId)
+                                    .enhance ("IsRetryable", "true")
+                            )
+                    | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState when
                         reminder.ReminderId
                         <> automaticPhysicalDeletionReminderId physicalDeletionReminderState.RepositoryId (this.GetPrimaryKey())
                         && not (
@@ -772,15 +783,12 @@ module Reference =
                             )
                 }
 
-        /// Resolves a state write whose outcome is unknown before this activation acts on its state or answers a read of
-        /// it. Storage then holds this activation's state, including the failed write, so a logical delete whose write
-        /// failed is durable before a reminder decides anything from it. Until storage answers, this throws.
+        /// Rebuilds the snapshot from the winning events so the reminder checks the saved logical delete.
+        /// A lagging read leaves the tentative snapshot in place and blocks physical deletion.
         member private this.EnsureStateResolvedAsync() : Task =
             task {
                 if stateWrite <> StateWriteOutcome.Known then
-                    let! knowledge =
-                        StateWriteOutcome.resolveAsync state stateWrite (fun (left: ReferenceEvent) right ->
-                            StateWriteOutcome.sameMetadata left.Metadata right.Metadata)
+                    let! knowledge = StateWriteOutcome.resolveAsync state stateWrite
 
                     stateWrite <- knowledge
 

@@ -2631,12 +2631,18 @@ type ManifestContributionAccountingServerTests() =
 
     /// Reference creation leaves the root relationship to background accounting. A root already reclaimed or
     /// marked for deletion must still fail validation, including after interrupted writes and stale reads.
+    /// A stale activation can finish reclaim once it reads the winning condemn.
     [<TestCase("live-root")>]
     [<TestCase("reclaim-before-the-root-check")>]
     [<TestCase("reclaim-condemned-before-the-root-check")>]
     [<TestCase("condemn-reply-lost-before-the-root-check")>]
     [<TestCase("condemn-reply-lost-then-stale-read-before-the-root-check")>]
     [<TestCase("condemn-write-failed-then-release-interrupted")>]
+    [<TestCase("competing-condemn")>]
+    [<TestCase("competing-condemn-lagging-read")>]
+    [<TestCase("competing-condemn-failed-read")>]
+    [<TestCase("own-condemn")>]
+    [<TestCase("own-condemn-lagging-read")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ReferenceCreationDefersRootAccountingAndRefusesReclaimedRoots(case: string) =
         task {
@@ -2694,13 +2700,9 @@ type ManifestContributionAccountingServerTests() =
 
                     invokeOn (activateCounter ()) methodInfo arguments)
 
-            let activateDirectoryVersion (directoryVersionId: DirectoryVersionId) =
-                let grain =
-                    DirectoryVersionActor.DirectoryVersionActor(
-                        directoryDocuments[directoryVersionId]
-                            .Activate(),
-                        exactRelationships
-                    )
+            /// Keep the activation's storage view observable across reminder deliveries.
+            let activateWithState (directoryVersionId: DirectoryVersionId) state =
+                let grain = DirectoryVersionActor.DirectoryVersionActor(state, exactRelationships)
 
                 ActorTestHarness.attachGrain
                     grain
@@ -2713,6 +2715,13 @@ type ManifestContributionAccountingServerTests() =
                     .GetResult()
 
                 grain :> IDirectoryVersionActor
+
+            /// Load the latest committed events into a new activation.
+            let activateDirectoryVersion directoryVersionId =
+                activateWithState
+                    directoryVersionId
+                    (directoryDocuments[directoryVersionId]
+                        .Activate())
 
             /// Delivers the root's reclaim reminder to a fresh activation, as the reminder service would.
             let reclaimRoot () =
@@ -2790,6 +2799,89 @@ type ManifestContributionAccountingServerTests() =
                 ActorTestHarness.withActorContext factory.Value (fun () ->
                     task {
                         match case with
+                        | "competing-condemn"
+                        | "competing-condemn-lagging-read"
+                        | "competing-condemn-failed-read"
+                        | "own-condemn"
+                        | "own-condemn-lagging-read" ->
+                            let competing = case.StartsWith("competing-", StringComparison.Ordinal)
+                            let lag = case.EndsWith("-lagging-read", StringComparison.Ordinal)
+                            let doc = directoryDocuments[currentDirectoryVersionId]
+                            doc.EnforceEtag <- true
+                            let view = doc.Activate()
+                            let original = view.Etag
+                            let b = activateWithState currentDirectoryVersionId view
+                            let reminder = reclaimReminder currentDirectoryVersionId "writer-B"
+                            /// Redeliver the same reminder to B without reactivating it.
+                            let deliver () = b.ReceiveReminderAsync reminder
+                            let mutable reads = 0
+
+                            doc.BeforeRead <-
+                                fun () ->
+                                    reads <- reads + 1
+
+                                    if reads = 1
+                                       && case = "competing-condemn-failed-read" then
+                                        raise (TimeoutException "Recovery read failed.")
+
+                            if competing then
+                                // A commits with a distinct correlation ID even if both timestamps coincide.
+                                failNextRelease.Value <- true
+                                let! _ = Assert.ThrowsAsync<TimeoutException>(Func<Task>(fun () -> reclaimRoot () :> Task))
+                                Assert.That(failNextRelease.Value, Is.False)
+                                Assert.That(view.Etag, Is.EqualTo original)
+                            else
+                                doc.AfterCommit <- fun _ -> raise (TimeoutException "B lost its reply.")
+
+                            let! _ = Assert.ThrowsAsync<InvalidOperationException>(Func<Task>(fun () -> deliver () :> Task))
+                            let winner = doc.CurrentEtag
+                            let events = storedDirectoryVersionEvents doc
+                            Assert.That(events, Has.Length.EqualTo 2)
+                            Assert.That(events[1].Metadata.CorrelationId, Is.EqualTo(if competing then correlationId else "writer-B"))
+                            Assert.That(winner, Is.Not.EqualTo original)
+                            Assert.That(doc.Writes, Is.EqualTo 1)
+                            Assert.That(doc.RejectedWrites, Is.EqualTo(if competing then 1 else 0))
+                            if lag then doc.StaleReads <- 1
+
+                            if case = "competing-condemn-failed-read" then
+                                let! _ = Assert.ThrowsAsync<TimeoutException>(Func<Task>(fun () -> deliver () :> Task))
+                                Assert.That(doc.ClearAttempts, Is.Zero)
+                                Assert.That(present.Contains manifestEdge, Is.True)
+                            elif lag then
+                                match! deliver () with
+                                | Error error ->
+                                    Assert.That(error.Error, Does.Contain "still being confirmed")
+                                    Assert.That(error.Properties["IsRetryable"], Is.EqualTo "true")
+                                | Ok _ -> Assert.Fail("The unresolved activation cleared the root.")
+
+                                Assert.That(doc.ClearAttempts, Is.Zero)
+                                Assert.That(doc.CurrentEtag, Is.EqualTo winner)
+                                Assert.That(present.Contains manifestEdge, Is.True, "Wait for a confirmed condemn before release.")
+
+                                Assert.That(view.Etag, Is.EqualTo original)
+                                Assert.That(view.State[1].Metadata.CorrelationId, Is.EqualTo "writer-B")
+
+                            let! recovered = deliver ()
+
+                            match recovered with
+                            | Error error -> Assert.Fail($"B failed to recover: {error.Error}")
+                            | Ok () -> ()
+
+                            Assert.That(reads, Is.EqualTo(if lag || case = "competing-condemn-failed-read" then 2 else 1))
+
+                            Assert.That(
+                                doc.RejectedWrites,
+                                Is.EqualTo(
+                                    if case = "competing-condemn-failed-read" then 3
+                                    elif competing then 2
+                                    else 1
+                                )
+                            )
+
+                            Assert.That(doc.ClearAttempts, Is.EqualTo 1)
+                            Assert.That(doc.Document.IsNone, Is.True)
+                            Assert.That(doc.Writes, Is.EqualTo 1)
+
                         | "reclaim-before-the-root-check" ->
                             let! reclaimed = reclaimRoot ()
                             Assert.That(Result.isOk reclaimed, Is.True, $"The reclaim answered {reclaimed}.")
@@ -2942,11 +3034,16 @@ type ManifestContributionAccountingServerTests() =
     [<TestCase("save-expiry-after-a-lost-delete-reply")>]
     [<TestCase("save-expiry-after-a-lost-delete-reply-and-a-stale-read")>]
     [<TestCase("deletion-reminder-after-an-uncommitted-delete")>]
+    [<TestCase("losing-delete-reminder")>]
+    [<TestCase("losing-delete-reminder-lagging-read")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ReferencePhysicalDeletionHandsItsRootToReclaim(case: string) =
         task {
             let correlationId = $"reference-hand-off-{case}"
             let metadata = EventMetadata.New correlationId "unit-test"
+
+            let losing = case.StartsWith("losing-delete-reminder", StringComparison.Ordinal)
+            let reminderCorrelationId = if losing then $"{correlationId}-delete" else correlationId
 
             let rootEdge =
                 ExactRelationship.ReferenceRoot { RepositoryId = repositoryId; RootDirectoryVersionId = currentDirectoryVersionId; ReferenceId = referenceId }
@@ -2989,6 +3086,8 @@ type ManifestContributionAccountingServerTests() =
                 | "checkpoint-expiry"
                 | "save-expiry-after-a-lost-delete-reply"
                 | "save-expiry-after-a-lost-delete-reply-and-a-stale-read"
+                | "losing-delete-reminder"
+                | "losing-delete-reminder-lagging-read"
                 | "deletion-reminder-after-an-uncommitted-delete" -> [ created ]
                 | "save-expiry-redelivered-after-clear" -> []
                 | _ ->
@@ -3054,6 +3153,8 @@ type ManifestContributionAccountingServerTests() =
             let reminderId =
                 match case with
                 | "branch-cascade"
+                | "losing-delete-reminder"
+                | "losing-delete-reminder-lagging-read"
                 | "deletion-reminder-after-an-uncommitted-delete" -> Guid.NewGuid()
                 | _ -> Grace.Actors.Reference.automaticPhysicalDeletionReminderId repositoryId referenceId
 
@@ -3075,9 +3176,9 @@ type ManifestContributionAccountingServerTests() =
                             Sha256Hash = Sha256Hash "sha-current"
                             Blake3Hash = Blake3Hash "b3-current"
                             DeleteReason = case
-                            CorrelationId = correlationId
+                            CorrelationId = reminderCorrelationId
                         })
-                    correlationId
+                    reminderCorrelationId
 
             let answered = ref None
 
@@ -3108,6 +3209,30 @@ type ManifestContributionAccountingServerTests() =
                         let! reminderTarget =
                             task {
                                 match case with
+                                | _ when losing ->
+                                    // B scheduled this reminder, but only A's logical delete committed.
+                                    storedReference.EnforceEtag <- true
+                                    let! a = activateReference ()
+                                    let delete = ReferenceCommand.DeleteLogical(true, "Branch is being deleted.")
+                                    let winner = EventMetadata.New "writer-A" "unit-test"
+                                    winner.Properties[ "RepositoryLogicalDeleteDays" ] <- "30.00"
+                                    let! committed = a.Handle delete winner
+                                    Assert.That(Result.isOk committed, Is.True, $"A answered {committed}.")
+                                    let! rejected = deleteLogical ()
+                                    Assert.That(Result.isError rejected, Is.True)
+                                    Assert.That(storedReference.RejectedWrites, Is.EqualTo 1)
+
+                                    if case = "losing-delete-reminder-lagging-read" then
+                                        storedReference.StaleReads <- 1
+
+                                        match! grain.ReceiveReminderAsync reminder with
+                                        | Error error -> Assert.That(error.Properties["IsRetryable"], Is.EqualTo "true")
+                                        | Ok () -> Assert.Fail("The deletion reminder finished before reading the winning delete.")
+
+                                        Assert.That(present.Contains rootEdge, Is.True)
+                                        Assert.That(scheduled, Is.Empty)
+
+                                    return grain
                                 | "save-expiry-after-a-lost-delete-reply"
                                 | "save-expiry-after-a-lost-delete-reply-and-a-stale-read" ->
                                     // The branch delete's write commits, and its reply is lost.
@@ -3178,12 +3303,19 @@ type ManifestContributionAccountingServerTests() =
                             }
 
                         answered.Value <- Some result
+
+                        if losing then
+                            Assert.That(storedReference.RejectedWrites, Is.EqualTo 2)
+                            Assert.That(storedReference.Writes, Is.EqualTo 1)
+                            Assert.That(storedReference.ClearAttempts, Is.Zero)
                     })
 
             match case with
             | "save-expiry-after-branch-delete"
             | "save-expiry-after-a-lost-delete-reply"
             | "save-expiry-after-a-lost-delete-reply-and-a-stale-read"
+            | "losing-delete-reminder"
+            | "losing-delete-reminder-lagging-read"
             | "deletion-reminder-after-an-uncommitted-delete" ->
                 Assert.That(present.Contains rootEdge, Is.True, "The Reference keeps its root until its logical-delete period ends.")
                 Assert.That(storedReference.Document.IsSome, Is.True, "The Reference stays stored until its own deletion reminder.")
