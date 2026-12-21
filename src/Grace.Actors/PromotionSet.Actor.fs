@@ -2309,6 +2309,16 @@ module PromotionSet =
                 this.correlationId <- correlationId
                 promotionSetDto |> returnTask
 
+            /// A stored stream with no usable projection is still a record. Storage failures abort activation.
+            member this.GetStored correlationId =
+                this.correlationId <- correlationId
+
+                if not state.RecordExists && state.State.Count = 0 then
+                    Option.None
+                else
+                    Some promotionSetDto
+                |> returnTask
+
             /// Returns the persisted PromotionSet event stream for replay or audit.
             member this.GetEvents correlationId =
                 this.correlationId <- correlationId

@@ -405,6 +405,9 @@ module Interfaces =
         /// Returns the current state of the promotion set.
         abstract member Get: correlationId: CorrelationId -> Task<PromotionSetDto>
 
+        /// Returns None only when the actor loaded no record and has no events.
+        abstract member GetStored: correlationId: CorrelationId -> Task<PromotionSetDto option>
+
         /// Returns the list of events handled by this promotion set.
         abstract member GetEvents: correlationId: CorrelationId -> Task<IReadOnlyList<PromotionSetEvent>>
 
