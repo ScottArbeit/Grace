@@ -111,6 +111,32 @@ module DenialAnswer =
         | EntityVisibility.Visible -> DenialAnswer.Forbidden reason
         | EntityVisibility.Hidden -> DenialAnswer.NotFound
 
+/// The role assignments read once at each scope of one resource, so many callers can be decided against the same
+/// reads. It is a snapshot of one moment: use it for one delivery and read again for the next.
+[<NoEquality; NoComparison>]
+type ScopeAssignments = { ByScope: Map<Scope, RoleAssignment list> }
+
+/// Decisions made from role assignments already read.
+module ScopeAssignments =
+
+    /// The assignments read at `scope`. A scope that was not read raises, so a caller can't mistake it for no grants.
+    let at (scope: Scope) (scopeAssignments: ScopeAssignments) =
+        match scopeAssignments.ByScope.TryFind scope with
+        | Some assignments -> assignments
+        | None -> invalidArg (nameof scope) $"The assignments at {scope} were not read."
+
+    /// Decides one permission for the principals from the assignments at `resource`'s own scopes only, as the evaluator
+    /// would. A Path resource also needs path permissions, which are never read here, so it raises.
+    let check (principalSet: Principal list) (effectiveClaims: Set<string>) (operation: Operation) (resource: Resource) scopeAssignments =
+        match resource with
+        | Resource.Path _ -> invalidArg (nameof resource) "A Path check needs path permissions."
+        | _ ->
+            let assignments =
+                scopesForResource resource
+                |> List.collect (fun scope -> at scope scopeAssignments)
+
+            checkPermission (RoleCatalog.getAll ()) assignments List.empty principalSet effectiveClaims operation resource
+
 /// Defines the contract for igrace permission evaluator.
 type IGracePermissionEvaluator =
     /// Evaluates one permission. Any failure to evaluate is reported as `CouldNotEvaluate`, never as a denial.
@@ -128,6 +154,10 @@ type IGracePermissionEvaluator =
     abstract member CheckWithCallerVisibilityAsync:
         principalSet: Principal list * effectiveClaims: Set<string> * operation: Operation * resource: Resource * callerPrincipals: Principal list ->
             Task<PermissionEvaluation * EntityVisibility>
+
+    /// Reads the role assignments at each of `resource`'s scopes once, with the same reads a check makes, for deciding
+    /// many callers with `ScopeAssignments.check`. A read that fails raises; it never becomes a denial.
+    abstract member ReadScopeAssignmentsAsync: resource: Resource * correlationId: CorrelationId -> Task<ScopeAssignments>
 
 /// Contains Grace Server permission evaluator defaults behavior and supporting helpers.
 module PermissionEvaluatorDefaults =
@@ -230,6 +260,24 @@ type GracePermissionEvaluator
         /// reads.
         member this.CheckWithCallerVisibilityAsync(principalSet, effectiveClaims, operation, resource, callerPrincipals) =
             this.Evaluate(principalSet, effectiveClaims, operation, resource, callerPrincipals)
+
+        /// Reads each of the resource's scopes once, in parallel, as `Evaluate` does.
+        member _.ReadScopeAssignmentsAsync(resource, correlationId) =
+            task {
+                let scopes = scopesForResource resource
+
+                let! assignments =
+                    scopes
+                    |> List.map (fun scope -> getAssignmentsForScope (scope, correlationId))
+                    |> Task.WhenAll
+
+                return
+                    {
+                        ByScope =
+                            List.zip scopes (List.ofArray assignments)
+                            |> Map.ofList
+                    }
+            }
 
 /// The whole-root ZIP rule from #1200, shared by `/directory/getZipFile` and the Grace Cache routes: RepositoryRead,
 /// directly or through a group, and no `NoAccess` path rule in the Repository that applies to the caller's claims. Every

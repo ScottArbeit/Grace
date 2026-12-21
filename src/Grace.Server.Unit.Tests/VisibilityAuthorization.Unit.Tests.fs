@@ -198,6 +198,7 @@ type DirectoryVersionObservableRootScanTests() =
         { new IGracePermissionEvaluator with
             member _.CheckForRouteAsync(_, _, _, _) = failwith "Unexpected route check in direct handler."
             member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Unexpected caller visibility check in direct handler."
+            member _.ReadScopeAssignmentsAsync(_, _) = failwith "Unexpected shared assignment read."
 
             member _.CheckAsync(_, _, operation, _) =
                 Interlocked.Increment(&checks.contents) |> ignore

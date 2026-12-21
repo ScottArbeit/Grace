@@ -262,28 +262,63 @@ module Notification =
     let internal canObserveCurrentBranchForSubscription (services: IServiceProvider) principal (correlationId: CorrelationId) (branchDto: Branch.BranchDto) =
         decideAsOneRequest services principal correlationId (fun context -> BranchAudience.canObserveBranch context branchDto)
 
-    /// Decides at delivery whether one registered connection may receive a same-branch Reference: the connection's
-    /// identity must still hold BranchRead and observe the Reference through its Branch, by the Branch routes' rule.
+    /// Decides, from one delivery's assignments, whether one registered connection may receive a same-branch Reference:
+    /// the connection's own identity must hold BranchRead and observe the Reference through its Branch, by the Branch
+    /// routes' rule. Reads nothing; a decision that cannot run is `PermissionUnavailable`.
     let internal canReceiveCurrentBranchReference
-        (services: IServiceProvider)
-        principal
-        (correlationId: CorrelationId)
+        (assignments: ScopeAssignments)
+        (principal: Security.Claims.ClaimsPrincipal)
         (branchDto: Branch.BranchDto)
         (referenceDto: ReferenceDto)
         =
-        task {
-            try
-                let evaluator = services.GetService<IGracePermissionEvaluator>()
-                let! branchRead = canRegisterCurrentBranchSubscription evaluator principal referenceDto.RepositoryId referenceDto.BranchId branchDto
+        try
+            let principals = PrincipalMapper.getPrincipals principal
+            let claims = PrincipalMapper.getEffectiveClaims principal
+            let branch = Resource.Branch(branchDto.OwnerId, branchDto.OrganizationId, branchDto.RepositoryId, branchDto.BranchId)
 
-                match branchRead with
-                | Permitted ->
-                    return!
-                        decideAsOneRequest services principal correlationId (fun context ->
-                            BranchAudience.canObserveReferenceInBranch context branchDto referenceDto)
-                | other -> return other
-            with
-            | ex -> return PermissionUnavailable ex
+            match ScopeAssignments.check principals claims Operation.BranchRead branch assignments with
+            | Denied _ -> Refused
+            | Allowed _ ->
+                if BranchAudience.canObserveReferenceInBranchFrom assignments principal branchDto referenceDto then
+                    Permitted
+                else
+                    Refused
+        with
+        | ex -> PermissionUnavailable ex
+
+    /// Decides every candidate connection of one same-branch delivery. The Branch's five scopes are read once, only
+    /// when there is a candidate, and each connection is then decided from its own identity against those reads. A
+    /// read that fails leaves every candidate `PermissionUnavailable`, so nothing is sent on a guess. A Reference that
+    /// names another Branch than `branchDto` refuses every candidate without a read.
+    let private decideCurrentBranchCandidates
+        (services: IServiceProvider)
+        (correlationId: CorrelationId)
+        (branchDto: Branch.BranchDto)
+        (referenceDto: ReferenceDto)
+        (candidates: (string * Security.Claims.ClaimsPrincipal * int64) array)
+        =
+        task {
+            let decideEach decide =
+                candidates
+                |> Array.map (fun (connectionId, principal, generation) -> connectionId, generation, decide principal)
+
+            let evaluator = services.GetService<IGracePermissionEvaluator>()
+
+            if candidates.Length = 0 then
+                return Array.empty
+            elif obj.ReferenceEquals(evaluator, null)
+                 || branchDto.RepositoryId
+                    <> referenceDto.RepositoryId
+                 || branchDto.BranchId <> referenceDto.BranchId then
+                return decideEach (fun _ -> Refused)
+            else
+                let branch = Resource.Branch(branchDto.OwnerId, branchDto.OrganizationId, branchDto.RepositoryId, branchDto.BranchId)
+
+                try
+                    let! assignments = evaluator.ReadScopeAssignmentsAsync(branch, correlationId)
+                    return decideEach (fun principal -> canReceiveCurrentBranchReference assignments principal branchDto referenceDto)
+                with
+                | ex -> return decideEach (fun _ -> PermissionUnavailable ex)
         }
 
     /// Checks whether the caller can subscribe to library wakes for the stored repository identity.
@@ -891,9 +926,10 @@ module Notification =
     type internal CurrentBranchDeliveryResult = { Registered: int; Delivered: int; Withheld: int; Unavailable: int; Superseded: int; SourceExcluded: bool }
 
     /// Sends a same-branch Reference payload from trusted server-side event processing only. Each connection registered
-    /// on this node for the Branch is decided at delivery from its server-authenticated identity, with the permission
-    /// evaluator and the Branch-audience rule; the exact publishing Watch connection is excluded. A decision that cannot
-    /// run withholds that connection only.
+    /// on this node for the Branch is decided at delivery from its server-authenticated identity, by BranchRead and the
+    /// Branch-audience rule, against one read of the Branch's assignments made for this delivery alone; the exact
+    /// publishing Watch connection is excluded. A read that fails withholds every candidate, and a decision that cannot
+    /// run withholds its connection.
     let internal deliverCurrentBranchReference
         (hubContext: IHubContext<NotificationHub, IGraceClientConnection>)
         (services: IServiceProvider)
@@ -910,14 +946,7 @@ module Notification =
                 registered
                 |> Array.filter (fun (connectionId, _, _) -> Some connectionId <> sourceConnectionId)
 
-            let! decisions =
-                candidates
-                |> Array.map (fun (connectionId, principal, generation) ->
-                    task {
-                        let! permission = canReceiveCurrentBranchReference services principal correlationId branchDto referenceDto
-                        return connectionId, generation, permission
-                    })
-                |> Task.WhenAll
+            let! decisions = decideCurrentBranchCandidates services correlationId branchDto referenceDto candidates
 
             let permitted =
                 decisions
@@ -933,10 +962,11 @@ module Notification =
                     | PermissionUnavailable ex -> Some ex
                     | _ -> None)
 
-            for ex in unavailable do
+            // A failed shared read leaves every candidate with the same exception; log it once.
+            for ex in Seq.distinct unavailable do
                 log.LogWarning(
                     ex,
-                    "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Could not decide a current-branch recipient for ReferenceId: {ReferenceId}; it was withheld.",
+                    "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Could not decide current-branch recipients for ReferenceId: {ReferenceId}; they were withheld.",
                     getCurrentInstantExtended (),
                     getMachineName,
                     correlationId,
@@ -1383,11 +1413,10 @@ module Notification =
         /// Loads a promotion set and its target branch before broadcasting promotion-set notifications.
         let private getPromotionSetContext (repositoryId: RepositoryId) (promotionSetId: PromotionSetId) (correlationId: CorrelationId) =
             task {
-                let promotionSetActorProxy = PromotionSet.CreateActorProxy promotionSetId repositoryId correlationId
-                let! exists = promotionSetActorProxy.Exists correlationId
+                // One read: a missing PromotionSet comes back with another id.
+                let! promotionSet = WebhookDispatch.actorSourceReads.ReadPromotionSet repositoryId promotionSetId correlationId
 
-                if exists then
-                    let! promotionSet = promotionSetActorProxy.Get correlationId
+                if promotionSet.PromotionSetId = promotionSetId then
                     let! branch = getBranchDto promotionSet.TargetBranchId repositoryId correlationId
                     return Some(promotionSet, branch)
                 else
@@ -1439,14 +1468,13 @@ module Notification =
             && allowsPublicProjection promotionSet.Visibility promotionSet.Ownership
 
         /// Re-reads a PromotionSet before public projection so stale event metadata cannot publish hidden work.
-        let private currentPromotionSetAllowsPublicProjection repositoryId promotionSetId correlationId =
+        let private currentPromotionSetAllowsPublicProjection (reads: WebhookDispatch.CurrentSourceReads) repositoryId promotionSetId correlationId =
             task {
-                // Only the PromotionSet decides; its target Branch is not read.
-                let promotionSetActorProxy = PromotionSet.CreateActorProxy promotionSetId repositoryId correlationId
-                let! exists = promotionSetActorProxy.Exists correlationId
+                // Only the PromotionSet decides, from one read; its target Branch is not read. A missing PromotionSet comes
+                // back with another id.
+                let! promotionSet = reads.ReadPromotionSet repositoryId promotionSetId correlationId
 
-                if exists then
-                    let! promotionSet = promotionSetActorProxy.Get correlationId
+                if promotionSet.PromotionSetId = promotionSetId then
                     return Some(promotionSetDtoAllowsPublicProjection promotionSet)
                 else
                     return None
@@ -1460,9 +1488,9 @@ module Notification =
                 Some(referenceDtoAllowsPublicProjection referenceDto)
 
         /// Re-reads a Reference before public projection so SignalR, automation, and webhook fanout use current visibility.
-        let private currentReferenceAllowsPublicProjection repositoryId referenceId correlationId =
+        let private currentReferenceAllowsPublicProjection (reads: WebhookDispatch.CurrentSourceReads) repositoryId referenceId correlationId =
             task {
-                let! referenceDto = getReferenceDto referenceId repositoryId correlationId
+                let! referenceDto = reads.ReadReference repositoryId referenceId correlationId
                 return referenceProjectionOf referenceDto
             }
 
@@ -1602,22 +1630,28 @@ module Notification =
         /// Re-reads the current source for public projection fanout. Returns `Some true` only for a source that is public
         /// now, or for an independent artifact, repository validation or standalone WorkItem, whose producer has no
         /// hidden-capable source. Returns `Some false` for a hidden or deleted source, and `None` when the source cannot be
-        /// established or the event has no public projection; both suppress ordinary public fanout.
-        let private currentSourceAllowsPublicProjection graceEvent correlationId =
+        /// established or the event has no public projection; both suppress ordinary public fanout. Reads with `reads`; a
+        /// created Reference other than a Promotion has no automation projection, so it reads nothing.
+        let internal currentSourceAllowsPublicProjectionWith (reads: WebhookDispatch.CurrentSourceReads) graceEvent correlationId =
             task {
                 match graceEvent with
                 | ReferenceEvent referenceEvent ->
                     match referenceEvent.Event with
-                    | ReferenceEventType.Created (referenceId, _, _, repositoryId, _, _, _, _, _, _, _links, _) ->
+                    | ReferenceEventType.Created (referenceId, _, _, repositoryId, _, _, _, _, referenceType, _, _links, _) ->
                         if not (metadataAllowsPublicProjection referenceEvent.Metadata) then
                             return Some false
+                        elif referenceType <> ReferenceType.Promotion then
+                            // Only a Promotion's creation can produce an automation envelope, so this read would decide
+                            // nothing for a Save, Checkpoint, Commit or other type. Watch, derived work and public
+                            // notifications make their own reads of the Reference.
+                            return None
                         else
-                            return! currentReferenceAllowsPublicProjection repositoryId referenceId correlationId
+                            return! currentReferenceAllowsPublicProjection reads repositoryId referenceId correlationId
                     | ReferenceEventType.Revealed _ ->
                         match tryGetRepositoryIdFromMetadata referenceEvent.Metadata, tryGetMetadataGuid "TerminalPromotionReferenceId" referenceEvent.Metadata
                             with
                         | Some repositoryId, Some terminalReferenceId ->
-                            return! currentReferenceAllowsPublicProjection repositoryId terminalReferenceId correlationId
+                            return! currentReferenceAllowsPublicProjection reads repositoryId terminalReferenceId correlationId
                         | _ -> return Some false
                     | _ -> return None
                 | _ ->
@@ -1626,7 +1660,7 @@ module Notification =
                         match tryGetProjectionMetadata graceEvent
                               |> Option.bind tryGetRepositoryIdFromMetadata
                             with
-                        | Some repositoryId -> return! currentPromotionSetAllowsPublicProjection repositoryId promotionSetId correlationId
+                        | Some repositoryId -> return! currentPromotionSetAllowsPublicProjection reads repositoryId promotionSetId correlationId
                         | None -> return None
                     | IndependentArtifact
                     | RepositoryValidation
@@ -2341,7 +2375,8 @@ module Notification =
                         let! _ = notifyLibraryContentAvailableClients hubContext payload
                         ()
 
-                let! currentProjectionAllows = currentSourceAllowsPublicProjection graceEvent (getProjectionCorrelationId graceEvent)
+                let! currentProjectionAllows =
+                    currentSourceAllowsPublicProjectionWith WebhookDispatch.actorSourceReads graceEvent (getProjectionCorrelationId graceEvent)
 
                 match EventingPublisher.tryCreateEnvelopeWithCurrentVisibility currentProjectionAllows graceEvent with
                 | Some envelope ->

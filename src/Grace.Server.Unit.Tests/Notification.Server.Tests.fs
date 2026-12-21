@@ -17,6 +17,7 @@ open Microsoft.AspNetCore.Http
 open NodaTime
 open NUnit.Framework
 open System
+open System.Collections.Concurrent
 open System.Collections.Generic
 open System.IO
 open System.Security.Claims
@@ -56,6 +57,7 @@ type NotificationServerTests() =
 
             member _.CheckForRouteAsync(_, _, _, _) = failwith "Notification subscriptions don't use route checks."
             member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Notification subscriptions don't use route checks."
+            member _.ReadScopeAssignmentsAsync(_, _) = failwith "Unexpected shared assignment read."
         }
 
     /// A service provider that answers only the given services, for subscription audience checks without a host.
@@ -138,6 +140,38 @@ type NotificationServerTests() =
                 "test"
             )
         )
+
+    /// One role assignment naming a Watch user, as an AccessControl actor returns it.
+    let assignmentFor (userId: string) (roleId: string) (scope: Scope) =
+        {
+            Principal =
+                PrincipalMapper.getPrincipals (watchPrincipal userId)
+                |> List.head
+            Scope = scope
+            RoleId = roleId
+            Source = "test"
+            SourceDetail = Option.None
+            CreatedAt = Instant.MinValue
+        }
+
+    /// Grants `RepositoryReader`, and with it BranchRead, to each user at whatever Repository scope is read.
+    let repositoryReaders (userIds: string list) (scope: Scope) =
+        match scope with
+        | Scope.Repository _ ->
+            userIds
+            |> List.map (fun userId -> assignmentFor userId "RepositoryReader" scope)
+        | _ -> []
+
+    /// The real permission evaluator over an in-memory assignment store. Each scope read is recorded, and `grants` is
+    /// asked at the moment of the read, so a test can change a grant between deliveries.
+    let countingEvaluator (grants: Scope -> RoleAssignment list) (reads: ConcurrentQueue<Scope>) =
+        GracePermissionEvaluator(
+            (fun (scope, _) ->
+                reads.Enqueue scope
+                Task.FromResult(grants scope)),
+            (fun _ -> Task.FromResult [])
+        )
+        :> IGracePermissionEvaluator
 
     /// A Branch and live Save Reference with the given visibility facts, as delivery reads them.
     let deliverySource repositoryId branchId referenceId visibility ownership (creator: string) =
@@ -979,6 +1013,7 @@ type NotificationServerTests() =
 
                             member _.CheckForRouteAsync(_, _, _, _) = failwith "Subscriptions don't use route checks."
                             member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Subscriptions don't use route checks."
+                            member _.ReadScopeAssignmentsAsync(_, _) = failwith "Unexpected shared assignment read."
                         }
 
                     let roleReads = ref 0
@@ -1056,6 +1091,7 @@ type NotificationServerTests() =
                     member _.CheckAsync(_, _, _, _) = Task.FromResult(CouldNotEvaluate(InvalidOperationException "evaluator unavailable"))
                     member _.CheckForRouteAsync(_, _, _, _) = failwith "Subscriptions don't use route checks."
                     member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Subscriptions don't use route checks."
+                    member _.ReadScopeAssignmentsAsync(_, _) = failwith "Unexpected shared assignment read."
                 }
 
             let services = servicesOf [ typeof<IGracePermissionEvaluator>, box evaluator ]
@@ -1157,8 +1193,9 @@ type NotificationServerTests() =
 
         Assert.That(hubMethodNames, Does.Not.Contain("NotifyCurrentBranchReference"))
 
-    /// Verifies that each registered Watch connection is decided at delivery from its own identity: one BranchRead check
-    /// per recipient on the Branch, sent to exactly those connections, never to the whole group.
+    /// Verifies that each registered Watch connection is decided at delivery from its own identity against one read of
+    /// each of the Branch's five scopes: the two readers are reached, the identity without a grant is withheld, and the
+    /// hub is asked to reach exactly the permitted connections, never the whole group.
     [<Test>]
     member _.CurrentBranchDeliveryDecidesEachRegisteredConnectionAtDelivery() =
         task {
@@ -1166,38 +1203,43 @@ type NotificationServerTests() =
             let branchId = Guid.NewGuid()
             let first = $"watch-a-{Guid.NewGuid():N}"
             let second = $"watch-b-{Guid.NewGuid():N}"
+            let outsider = $"watch-c-{Guid.NewGuid():N}"
             registerCurrentBranchRecipient first (watchPrincipal "user-a") repositoryId branchId
             registerCurrentBranchRecipient second (watchPrincipal "user-b") repositoryId branchId
+            registerCurrentBranchRecipient outsider (watchPrincipal "user-c") repositoryId branchId
 
-            let observed = ResizeArray<Operation * Resource>()
-            let services = servicesOf [ typeof<IGracePermissionEvaluator>, box (evaluatorReturning (Allowed "allowed") observed) ]
+            let reads = ConcurrentQueue<Scope>()
+            let evaluator = countingEvaluator (repositoryReaders [ "user-a"; "user-b" ]) reads
+            let services = servicesOf [ typeof<IGracePermissionEvaluator>, box evaluator ]
 
             let branchDto, referenceDto =
                 deliverySource repositoryId branchId (Guid.NewGuid()) ResourceVisibility.Public ResourceOwnership.RepositoryOwned "user-a"
 
             let! result, reached, groupSends = deliverSaveAsync services branchDto referenceDto
 
-            unregisterCurrentBranchRecipient first
-            unregisterCurrentBranchRecipient second
+            for connectionId in [ first; second; outsider ] do
+                unregisterCurrentBranchRecipient connectionId
+
+            let branchScopes =
+                Grace.Shared.Authorization.scopesForResource (Resource.Branch(branchDto.OwnerId, branchDto.OrganizationId, repositoryId, branchId))
+                |> List.sort
 
             Assert.Multiple(
                 Action (fun () ->
                     Assert.That(reached, Is.EqualTo(Array.sort [| first; second |]))
                     Assert.That(groupSends, Is.EqualTo(0))
-                    Assert.That(result.Registered, Is.EqualTo(2))
+                    Assert.That(result.Registered, Is.EqualTo(3))
                     Assert.That(result.Delivered, Is.EqualTo(2))
-
-                    Assert.That(
-                        observed |> Seq.toArray,
-                        Is.EqualTo(
-                            Array.replicate 2 (Operation.BranchRead, Resource.Branch(branchDto.OwnerId, branchDto.OrganizationId, repositoryId, branchId))
-                        )
-                    ))
+                    Assert.That(result.Withheld, Is.EqualTo(1))
+                    Assert.That(result.Unavailable, Is.EqualTo(0))
+                    Assert.That(reads |> Seq.sort |> Seq.toList, Is.EqualTo(branchScopes), "Each Branch scope is read once for the delivery."))
             )
         }
 
-    /// Verifies that a private Branch's Watch reaches its creator, a RepositoryAdmin and a Branch-scope role holder, and
-    /// that every delivery reads their audience again instead of reusing an earlier decision.
+    /// Verifies that a private Branch's Watch reaches its creator, a RepositoryAdmin and a Branch-scope role holder but
+    /// not a reader outside its audience, with the Branch's own assignments read directly and no Cosmos DB query for
+    /// the caller's Branches. A grant changed between two deliveries shows in the second, because each delivery reads
+    /// the assignments again.
     [<Test>]
     member _.CurrentBranchDeliveryReachesPrivateAudienceAndDecidesAgainEachTime() =
         task {
@@ -1206,64 +1248,50 @@ type NotificationServerTests() =
             let creator = $"creator-{Guid.NewGuid():N}"
             let admin = $"admin-{Guid.NewGuid():N}"
             let roleHolder = $"role-{Guid.NewGuid():N}"
+            let outsider = $"outsider-{Guid.NewGuid():N}"
             registerCurrentBranchRecipient creator (watchPrincipal "creator-user") repositoryId branchId
             registerCurrentBranchRecipient admin (watchPrincipal "admin-user") repositoryId branchId
             registerCurrentBranchRecipient roleHolder (watchPrincipal "role-user") repositoryId branchId
+            registerCurrentBranchRecipient outsider (watchPrincipal "outsider-user") repositoryId branchId
 
-            let adminPrincipal =
-                PrincipalMapper.getPrincipals (watchPrincipal "admin-user")
-                |> List.head
+            // The Branch-scope role holder at the moment of each read; the test moves the grant between deliveries.
+            let branchRoleUser = ref "role-user"
 
-            let rolePrincipal =
-                PrincipalMapper.getPrincipals (watchPrincipal "role-user")
-                |> List.head
+            let grants (scope: Scope) =
+                match scope with
+                | Scope.Repository _ ->
+                    assignmentFor "admin-user" "RepositoryAdmin" scope
+                    :: repositoryReaders [ "creator-user"; "outsider-user" ] scope
+                | Scope.Branch (_, _, _, scopeBranchId) when scopeBranchId = branchId ->
+                    [
+                        assignmentFor branchRoleUser.Value "BranchReader" scope
+                    ]
+                | _ -> []
 
-            let adminChecks = ref 0
+            let reads = ConcurrentQueue<Scope>()
+            let evaluator = countingEvaluator grants reads
+            let cosmosQueries = ref 0
+            let branchScopeReads = ref 0
 
-            let evaluator =
-                { new IGracePermissionEvaluator with
-                    member _.CheckAsync(principals, _, operation, _) =
-                        if operation = Operation.RepositoryAdmin then
-                            Interlocked.Increment(&adminChecks.contents)
-                            |> ignore
-
-                        let allowed =
-                            operation = Operation.BranchRead
-                            || List.contains adminPrincipal principals
-
-                        Task.FromResult(Decided(if allowed then Allowed "allowed" else Denied "not admin"))
-
-                    member _.CheckForRouteAsync(_, _, _, _) = failwith "Delivery doesn't use route checks."
-                    member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Delivery doesn't use route checks."
-                }
-
-            let roleReads = ref 0
-
+            // Stands in for the Cosmos DB query and the Branch actor read used by the Branch routes. It answers from the
+            // same grants, so a query is never wrong here: the delivery must simply not run one.
             let roleReader =
                 { new IBranchScopeRoleReader with
                     member _.ReadCandidatesAsync(_, principals, _) =
-                        Interlocked.Increment(&roleReads.contents)
+                        Interlocked.Increment(&cosmosQueries.contents)
                         |> ignore
 
-                        Task.FromResult(
-                            if List.contains rolePrincipal principals then
-                                Set.singleton branchId
-                            else
-                                Set.empty
-                        )
+                        let holder =
+                            PrincipalMapper.getPrincipals (watchPrincipal branchRoleUser.Value)
+                            |> List.head
+
+                        Task.FromResult(if List.contains holder principals then Set.singleton branchId else Set.empty)
 
                     member _.ReadAssignmentsAsync(scope, _) =
-                        Interlocked.Increment(&roleReads.contents)
+                        Interlocked.Increment(&branchScopeReads.contents)
                         |> ignore
 
-                        Task.FromResult [ {
-                                              Principal = rolePrincipal
-                                              Scope = scope
-                                              RoleId = "BranchReader"
-                                              Source = "test"
-                                              SourceDetail = Option.None
-                                              CreatedAt = Instant.MinValue
-                                          } ]
+                        Task.FromResult(grants scope)
                 }
 
             let services =
@@ -1273,27 +1301,98 @@ type NotificationServerTests() =
             let branchDto, referenceDto =
                 deliverySource repositoryId branchId (Guid.NewGuid()) ResourceVisibility.Private ResourceOwnership.ContributorOwned "creator-user"
 
-            let! _, firstReached, _ = deliverSaveAsync services branchDto referenceDto
-            let adminChecksAfterFirst = adminChecks.Value
-            let roleReadsAfterFirst = roleReads.Value
-            let! _, secondReached, _ = deliverSaveAsync services branchDto referenceDto
+            let! first, firstReached, _ = deliverSaveAsync services branchDto referenceDto
+            let readsAfterFirst = reads.Count + branchScopeReads.Value
+            let queriesAfterFirst = cosmosQueries.Value
 
-            for connectionId in [ creator; admin; roleHolder ] do
+            // Revoke the role holder's Branch grant and give one to the outsider before the next delivery.
+            branchRoleUser.Value <- "outsider-user"
+            let! second, secondReached, _ = deliverSaveAsync services branchDto referenceDto
+
+            let readsForSecond =
+                reads.Count + branchScopeReads.Value
+                - readsAfterFirst
+
+            for connectionId in [ creator; admin; roleHolder; outsider ] do
                 unregisterCurrentBranchRecipient connectionId
 
-            let expected =
-                Array.sort [| creator
-                              admin
-                              roleHolder |]
+            TestContext.Out.WriteLine(
+                $"Private-Branch delivery to 4 recipients: {readsAfterFirst} assignment reads and {queriesAfterFirst} Cosmos DB queries; next delivery {readsForSecond} assignment reads and {cosmosQueries.Value - queriesAfterFirst} Cosmos DB queries."
+            )
 
             Assert.Multiple(
                 Action (fun () ->
-                    Assert.That(firstReached, Is.EqualTo(expected))
-                    Assert.That(secondReached, Is.EqualTo(expected))
-                    Assert.That(adminChecksAfterFirst, Is.GreaterThan(0))
-                    Assert.That(adminChecks.Value, Is.EqualTo(2 * adminChecksAfterFirst))
-                    Assert.That(roleReadsAfterFirst, Is.GreaterThan(0))
-                    Assert.That(roleReads.Value, Is.EqualTo(2 * roleReadsAfterFirst)))
+                    Assert.That(
+                        firstReached,
+                        Is.EqualTo(
+                            Array.sort [| creator
+                                          admin
+                                          roleHolder |]
+                        )
+                    )
+
+                    Assert.That(first.Withheld, Is.EqualTo(1), "The reader outside the private Branch's audience is withheld.")
+
+                    Assert.That(
+                        secondReached,
+                        Is.EqualTo(
+                            Array.sort [| creator
+                                          admin
+                                          outsider |]
+                        ),
+                        "The next delivery reflects the moved Branch grant."
+                    )
+
+                    Assert.That(second.Withheld, Is.EqualTo(1))
+                    Assert.That(cosmosQueries.Value, Is.EqualTo(0), "Delivery runs no Cosmos DB query for the caller's Branches.")
+                    Assert.That(readsAfterFirst, Is.EqualTo(5), "One read of each Branch scope serves every recipient.")
+                    Assert.That(readsForSecond, Is.EqualTo(5), "The next delivery reads the assignments again."))
+            )
+        }
+
+    /// Verifies that a delivery whose assignment read fails sends to no one and reports each candidate unavailable, and
+    /// that the next delivery, with the read working again, reaches them.
+    [<Test>]
+    member _.CurrentBranchDeliveryWithholdsEveryoneWhenAssignmentReadFails() =
+        task {
+            let repositoryId = Guid.NewGuid()
+            let branchId = Guid.NewGuid()
+            let first = $"fail-a-{Guid.NewGuid():N}"
+            let second = $"fail-b-{Guid.NewGuid():N}"
+            registerCurrentBranchRecipient first (watchPrincipal "user-a") repositoryId branchId
+            registerCurrentBranchRecipient second (watchPrincipal "user-b") repositoryId branchId
+
+            let failing = ref true
+
+            let evaluator =
+                GracePermissionEvaluator(
+                    (fun (scope, _) ->
+                        match scope with
+                        | Scope.Organization _ when failing.Value -> Task.FromException<RoleAssignment list>(TimeoutException "assignment read timed out")
+                        | _ -> Task.FromResult(repositoryReaders [ "user-a"; "user-b" ] scope)),
+                    (fun _ -> Task.FromResult [])
+                )
+
+            let services = servicesOf [ typeof<IGracePermissionEvaluator>, box evaluator ]
+
+            let branchDto, referenceDto =
+                deliverySource repositoryId branchId (Guid.NewGuid()) ResourceVisibility.Public ResourceOwnership.RepositoryOwned "user-a"
+
+            let! failed, failedReached, _ = deliverSaveAsync services branchDto referenceDto
+            failing.Value <- false
+            let! recovered, recoveredReached, _ = deliverSaveAsync services branchDto referenceDto
+
+            unregisterCurrentBranchRecipient first
+            unregisterCurrentBranchRecipient second
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(failedReached, Is.Empty)
+                    Assert.That(failed.Delivered, Is.EqualTo(0))
+                    Assert.That(failed.Unavailable, Is.EqualTo(2))
+                    Assert.That(failed.Withheld, Is.EqualTo(0))
+                    Assert.That(recoveredReached, Is.EqualTo(Array.sort [| first; second |]))
+                    Assert.That(recovered.Delivered, Is.EqualTo(2)))
             )
         }
 
@@ -1318,7 +1417,7 @@ type NotificationServerTests() =
             prepareWatchPublicationSource sourceProcessId repositoryId branchId referenceId
             |> ignore
 
-            let services = servicesOf [ typeof<IGracePermissionEvaluator>, box (evaluatorReturning (Allowed "allowed") (ResizeArray())) ]
+            let services = servicesOf [ typeof<IGracePermissionEvaluator>, box (countingEvaluator (repositoryReaders [ "watch-user" ]) (ConcurrentQueue())) ]
 
             let branchDto, referenceDto =
                 deliverySource repositoryId branchId referenceId ResourceVisibility.Public ResourceOwnership.RepositoryOwned "watch-user"
@@ -1358,7 +1457,7 @@ type NotificationServerTests() =
             let publishedBranchId = Guid.NewGuid()
             let connectionId = $"source-{Guid.NewGuid():N}"
             registerWatchSourceSubscription connectionId sourceProcessId repositoryId subscribedBranchId
-            let services = servicesOf [ typeof<IGracePermissionEvaluator>, box (evaluatorReturning (Allowed "allowed") (ResizeArray())) ]
+            let services = servicesOf [ typeof<IGracePermissionEvaluator>, box (countingEvaluator (repositoryReaders [ "watch-user" ]) (ConcurrentQueue())) ]
 
             let cases =
                 [|
@@ -1396,7 +1495,7 @@ type NotificationServerTests() =
             let currentBranchId = Guid.NewGuid()
             let original = $"original-{Guid.NewGuid():N}"
             let replacement = $"replacement-{Guid.NewGuid():N}"
-            let services = servicesOf [ typeof<IGracePermissionEvaluator>, box (evaluatorReturning (Allowed "allowed") (ResizeArray())) ]
+            let services = servicesOf [ typeof<IGracePermissionEvaluator>, box (countingEvaluator (repositoryReaders [ "watch-user" ]) (ConcurrentQueue())) ]
 
             let deliverToAsync branchId =
                 let branchDto, referenceDto =
@@ -1429,8 +1528,8 @@ type NotificationServerTests() =
             )
         }
 
-    /// Holds the BranchRead check for one Watch user on one Branch until the test releases it, so a delivery can be
-    /// paused mid-evaluation while that user's connection changes registration.
+    /// Holds the delivery's first assignment read for the previous Branch until the test releases it, so a delivery can
+    /// be paused while deciding its recipients as one Watch connection changes registration.
     member private _.HeldDeliveryAsync(change: string -> RepositoryId -> BranchId -> BranchId -> unit) =
         task {
             let repositoryId = Guid.NewGuid()
@@ -1439,33 +1538,26 @@ type NotificationServerTests() =
             let changing = $"changing-{Guid.NewGuid():N}"
             let staying = $"staying-{Guid.NewGuid():N}"
 
-            let changingPrincipal =
-                PrincipalMapper.getPrincipals (watchPrincipal "changing-user")
-                |> List.head
-
             let entered = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
             let release = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
             let held = ref 0
 
             let evaluator =
-                { new IGracePermissionEvaluator with
-                    member _.CheckAsync(principals, _, _, resource) =
+                GracePermissionEvaluator(
+                    (fun (scope, _) ->
                         task {
-                            let isHeldCheck =
-                                List.contains changingPrincipal principals
-                                && resource = Resource.Branch(Guid.Empty, Guid.Empty, repositoryId, previousBranchId)
+                            let isHeldRead =
+                                scope = Scope.Branch(Guid.Empty, Guid.Empty, repositoryId, previousBranchId)
                                 && Interlocked.Exchange(&held.contents, 1) = 0
 
-                            if isHeldCheck then
+                            if isHeldRead then
                                 entered.SetResult()
                                 do! release.Task
 
-                            return Decided(Allowed "allowed")
-                        }
-
-                    member _.CheckForRouteAsync(_, _, _, _) = failwith "Delivery doesn't use route checks."
-                    member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Delivery doesn't use route checks."
-                }
+                            return repositoryReaders [ "changing-user"; "staying-user" ] scope
+                        }),
+                    (fun _ -> Task.FromResult [])
+                )
 
             let services = servicesOf [ typeof<IGracePermissionEvaluator>, box evaluator ]
 
@@ -1554,23 +1646,15 @@ type NotificationServerTests() =
             )
         }
 
-    /// Measures the per-recipient cost of one public-Branch delivery with the real permission evaluator: role-assignment
-    /// reads grow linearly with registered connections, and the Branch-audience rule adds no read for public work.
+    /// Measures one public-Branch delivery with the real permission evaluator and distinct Watch identities: the
+    /// Branch's five scopes are read once whether 1 or 100 connections are registered, none are read with no
+    /// candidate, and every reader is still reached.
     [<Test>]
-    member _.CurrentBranchDeliveryCostIsLinearInRegisteredConnections() =
+    member _.CurrentBranchDeliveryReadsEachScopeOnceForAnyNumberOfConnections() =
         task {
-            let assignmentReads = ref 0
-
-            let evaluator =
-                GracePermissionEvaluator(
-                    (fun (_, _) ->
-                        Interlocked.Increment(&assignmentReads.contents)
-                        |> ignore
-
-                        Task.FromResult List.empty<RoleAssignment>),
-                    (fun (_, _) -> Task.FromResult List.empty)
-                )
-
+            let reads = ConcurrentQueue<Scope>()
+            let users = List.init 100 (fun index -> $"watch-user-{index}")
+            let evaluator = countingEvaluator (repositoryReaders users) reads
             let services = servicesOf [ typeof<IGracePermissionEvaluator>, box evaluator ]
 
             let measureAsync recipientCount =
@@ -1580,36 +1664,183 @@ type NotificationServerTests() =
 
                     let connectionIds = Array.init recipientCount (fun index -> $"cost-{index}-{Guid.NewGuid():N}")
 
-                    for connectionId in connectionIds do
-                        registerCurrentBranchRecipient connectionId (watchPrincipal "watch-user") repositoryId branchId
+                    connectionIds
+                    |> Array.iteri (fun index connectionId ->
+                        registerCurrentBranchRecipient connectionId (watchPrincipal $"watch-user-{index}") repositoryId branchId)
 
                     let branchDto, referenceDto =
-                        deliverySource repositoryId branchId (Guid.NewGuid()) ResourceVisibility.Public ResourceOwnership.RepositoryOwned "watch-user"
+                        deliverySource repositoryId branchId (Guid.NewGuid()) ResourceVisibility.Public ResourceOwnership.RepositoryOwned "watch-user-0"
 
-                    assignmentReads.Value <- 0
+                    reads.Clear()
                     let timer = Diagnostics.Stopwatch.StartNew()
-                    let! result, _, _ = deliverSaveAsync services branchDto referenceDto
+                    let! result, reached, _ = deliverSaveAsync services branchDto referenceDto
                     timer.Stop()
 
                     for connectionId in connectionIds do
                         unregisterCurrentBranchRecipient connectionId
 
-                    return result, assignmentReads.Value, timer.Elapsed
+                    return result, reached.Length, reads.Count, timer.Elapsed
                 }
 
-            let! one, readsForOne, _ = measureAsync 1
-            let! many, readsForMany, elapsedForMany = measureAsync 100
+            let! none, reachedNone, readsForNone, _ = measureAsync 0
+            let! one, reachedOne, readsForOne, _ = measureAsync 1
+            let! many, reachedMany, readsForMany, elapsedForMany = measureAsync 100
 
             TestContext.Out.WriteLine(
-                $"Current-branch delivery: {readsForOne} role-assignment reads for 1 recipient; {readsForMany} for 100 recipients in {elapsedForMany.TotalMilliseconds:F1} ms (in-memory reads)."
+                $"Current-branch delivery: {readsForNone} role-assignment reads for 0 recipients; {readsForOne} for 1; {readsForMany} for 100 in {elapsedForMany.TotalMilliseconds:F1} ms (in-memory reads)."
             )
 
             Assert.Multiple(
                 Action (fun () ->
-                    Assert.That(one.Registered, Is.EqualTo(1))
-                    Assert.That(many.Registered, Is.EqualTo(100))
-                    Assert.That(readsForOne, Is.GreaterThan(0))
-                    Assert.That(readsForMany, Is.EqualTo(100 * readsForOne)))
+                    Assert.That((none.Registered, reachedNone, readsForNone), Is.EqualTo((0, 0, 0)))
+                    Assert.That((one.Registered, one.Delivered, reachedOne), Is.EqualTo((1, 1, 1)))
+                    Assert.That((many.Registered, many.Delivered, reachedMany), Is.EqualTo((100, 100, 100)))
+                    Assert.That(readsForOne, Is.EqualTo(5), "One read of each Branch scope for one recipient.")
+                    Assert.That(readsForMany, Is.EqualTo(5), "One read of each Branch scope for 100 recipients."))
+            )
+        }
+
+    /// Counts the final public-fanout source reads over one stored PromotionSet and one stored Reference. An id that
+    /// names neither comes back as the actors answer a missing one, with an empty id.
+    member private _.CountingSourceReads(promotionSet: PromotionSet.PromotionSetDto, reference: ReferenceDto, calls: ConcurrentQueue<string>) =
+        {
+            Grace.Server.WebhookDispatch.CurrentSourceReads.ReadPromotionSet =
+                fun _ promotionSetId _ ->
+                    calls.Enqueue "PromotionSet.Get"
+
+                    Task.FromResult(
+                        if promotionSet.PromotionSetId = promotionSetId then
+                            promotionSet
+                        else
+                            PromotionSet.PromotionSetDto.Default
+                    )
+            Grace.Server.WebhookDispatch.CurrentSourceReads.ReadReference =
+                fun _ referenceId _ ->
+                    calls.Enqueue "Reference.Get"
+                    Task.FromResult(if reference.ReferenceId = referenceId then reference else ReferenceDto.Default)
+        }
+
+    /// Verifies that the final public-fanout source check makes no Reference read for a Save, Checkpoint or Commit,
+    /// which can't produce an automation envelope, and keeps the read for a terminal Promotion, which can.
+    [<Test>]
+    member this.FinalSourceCheckSkipsReferenceReadForSaveCheckpointAndCommit() =
+        task {
+            let repositoryId = Guid.NewGuid()
+            let promotionSetId = Guid.NewGuid()
+
+            let created referenceType links =
+                let referenceId = Guid.NewGuid()
+
+                let referenceEvent: ReferenceEvent =
+                    {
+                        Event =
+                            ReferenceEventType.Created(
+                                referenceId,
+                                Guid.NewGuid(),
+                                Guid.NewGuid(),
+                                repositoryId,
+                                Guid.NewGuid(),
+                                Guid.NewGuid(),
+                                Sha256Hash "sha256",
+                                Blake3Hash "blake3",
+                                referenceType,
+                                ReferenceText "final source check",
+                                links,
+                                System.Text.Json.Serialization.Skippable.Skip
+                            )
+                        Metadata = metadata $"corr-final-{referenceType}" repositoryId
+                    }
+
+                let referenceDto =
+                    { ReferenceDto.Default with
+                        ReferenceId = referenceId
+                        RepositoryId = repositoryId
+                        ReferenceType = referenceType
+                        Visibility = ResourceVisibility.Public
+                        Ownership = ResourceOwnership.RepositoryOwned
+                        Links = links
+                    }
+
+                GraceEvent.ReferenceEvent referenceEvent, referenceDto
+
+            let checkAsync referenceType links =
+                task {
+                    let graceEvent, referenceDto = created referenceType links
+                    let calls = ConcurrentQueue<string>()
+                    let reads = this.CountingSourceReads(PromotionSet.PromotionSetDto.Default, referenceDto, calls)
+                    let! allows = Subscriber.currentSourceAllowsPublicProjectionWith reads graceEvent "final-source-check"
+                    let envelope = Grace.Server.EventingPublisher.tryCreateEnvelopeWithCurrentVisibility allows graceEvent
+                    return calls.Count, envelope.IsSome
+                }
+
+            let! save = checkAsync ReferenceType.Save []
+            let! checkpoint = checkAsync ReferenceType.Checkpoint []
+            let! commit = checkAsync ReferenceType.Commit []
+
+            let! promotion =
+                checkAsync
+                    ReferenceType.Promotion
+                    [
+                        ReferenceLinkType.PromotionSetTerminal promotionSetId
+                    ]
+
+            TestContext.Out.WriteLine(
+                $"Final source check Reference reads: Save {fst save}, Checkpoint {fst checkpoint}, Commit {fst commit}, terminal Promotion {fst promotion}."
+            )
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(save, Is.EqualTo((0, false)), "Save")
+                    Assert.That(checkpoint, Is.EqualTo((0, false)), "Checkpoint")
+                    Assert.That(commit, Is.EqualTo((0, false)), "Commit")
+                    Assert.That(promotion, Is.EqualTo((1, true)), "A terminal Promotion keeps its read and its envelope."))
+            )
+        }
+
+    /// Verifies that the public-fanout check of a PromotionSet-owned event reads the PromotionSet once and decides from
+    /// its identity and deletion state: public and live allows, deleted or private suppresses, and missing is unknown.
+    [<Test>]
+    member this.PromotionSetSourceCheckReadsThePromotionSetOnce() =
+        task {
+            let repositoryId = Guid.NewGuid()
+            let promotionSetId = Guid.NewGuid()
+
+            let graceEvent =
+                let eventMetadata = metadata "corr-promotion-set-source" repositoryId
+                eventMetadata.Properties[ "ActorId" ] <- $"{promotionSetId}"
+                GraceEvent.PromotionSetEvent { Event = PromotionSet.PromotionSetEventType.Applied(Guid.NewGuid()); Metadata = eventMetadata }
+
+            let live =
+                { PromotionSet.PromotionSetDto.Default with
+                    PromotionSetId = promotionSetId
+                    RepositoryId = repositoryId
+                    Visibility = ResourceVisibility.Public
+                    Ownership = ResourceOwnership.RepositoryOwned
+                }
+
+            let checkAsync promotionSet =
+                task {
+                    let calls = ConcurrentQueue<string>()
+                    let reads = this.CountingSourceReads(promotionSet, ReferenceDto.Default, calls)
+                    let! allows = Subscriber.currentSourceAllowsPublicProjectionWith reads graceEvent "promotion-set-source-check"
+                    return allows, calls.ToArray()
+                }
+
+            let! publicLive = checkAsync live
+            let! deleted = checkAsync { live with DeletedAt = Some(Instant.FromUtc(2026, 12, 19, 10, 0)) }
+            let! hidden = checkAsync { live with Visibility = ResourceVisibility.Private; Ownership = ResourceOwnership.ContributorOwned }
+            let! missing = checkAsync PromotionSet.PromotionSetDto.Default
+
+            TestContext.Out.WriteLine($"PromotionSet source check actor calls: live {(snd publicLive).Length}, missing {(snd missing).Length}.")
+
+            let oneGet = [| "PromotionSet.Get" |]
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(publicLive, Is.EqualTo((Some true, oneGet)), "public and live")
+                    Assert.That(deleted, Is.EqualTo((Some false, oneGet)), "deleted")
+                    Assert.That(hidden, Is.EqualTo((Some false, oneGet)), "private")
+                    Assert.That(missing, Is.EqualTo((Option<bool>.None, oneGet)), "missing"))
             )
         }
 
@@ -1842,6 +2073,7 @@ type NotificationServerTests() =
 
                     member _.CheckForRouteAsync(_, _, _, _) = failwith "Notification subscriptions don't use route checks."
                     member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Notification subscriptions don't use route checks."
+                    member _.ReadScopeAssignmentsAsync(_, _) = failwith "Unexpected shared assignment read."
                 }
 
             let principal =
