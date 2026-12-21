@@ -162,18 +162,14 @@ type SignInOnlyRouteListTests() =
                               "getBranchesByBranchId"
                               "isEmpty"
                               "setAllowsLargeFiles"
-                              "setAnonymousAccess"
                               "setCheckpointDays"
                               "setDiffCacheDays"
                               "setDirectoryVersionCacheDays"
                               "setDefaultServerApiVersion"
                               "setConflictResolutionPolicy"
-                              "setLogicalDeleteDays"
                               "setName"
                               "setRecordSaves"
                               "setSaveDays"
-                              "setStatus"
-                              "undelete"
                           ]
                       gaps
                           "/owner"
