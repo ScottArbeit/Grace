@@ -1116,6 +1116,19 @@ module private VisibilityBaseline =
         TestContext.AddTestAttachment(path)
 
 
+/// Keep this record at namespace scope. Inside the private module System.Text.Json serializes it as {}.
+/// Watch entries identify the PromotionSet, terminal Reference and SHA-256 of the originating request's correlation ID.
+type DeliverySnapshot =
+    {
+        RuleId: Guid
+        ReaderStatus: int
+        ReaderBodySha256: string
+        Watch: (Guid * Guid * string) array
+        ReceiverPostCount: int
+        Receiver: (Guid * Guid * Guid) array
+        AuthorizedSucceeded: Guid array
+    }
+
 /// A repository rule observes both the public control and the later reveal, independent of the reader.
 module private VisibilityDelivery =
     open Grace.Types.Webhooks
@@ -1129,6 +1142,49 @@ module private VisibilityDelivery =
     let assertRefusal (expected: (HttpStatusCode * string) option) (actual: HttpStatusCode * string) =
         Assert.That(fst actual, Is.EqualTo(HttpStatusCode.Forbidden), "Reader delivery list must be forbidden.")
         Assert.That(expected |> Option.forall ((=) actual), Is.True, "Reader delivery refusal changed between snapshots.")
+
+    /// Compare text without retaining the original body or correlation ID.
+    let digest (text: string) =
+        text
+        |> Text.Encoding.UTF8.GetBytes
+        |> sha256Hex
+        |> string
+
+    /// The server stamps the Reference event with the request correlation ID returned in the response header.
+    let revealAsync (reviewer: HttpClient) (parameters: Parameters.Branch.RevealReferenceParameters) =
+        task {
+            use! response = reviewer.PostAsync("/branch/revealReference", createJsonContent parameters)
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), "/branch/revealReference")
+
+            let correlation =
+                response.Headers.GetValues(Constants.CorrelationIdHeaderKey)
+                |> Seq.exactlyOne
+
+            Assert.That(String.IsNullOrWhiteSpace correlation, Is.False, "Missing Reveal correlation ID.")
+            return digest correlation
+        }
+
+    /// A late private Apply can carry the same terminal Reference but cannot originate from the Reveal request.
+    let verifyReveal setId terminal correlation (snapshot: DeliverySnapshot) =
+        Assert.That(
+            snapshot.Watch
+            |> Array.contains (setId, terminal, correlation),
+            Is.True,
+            "Watch did not publish the terminal Reference from Reveal."
+        )
+
+    /// Read the two identifiers needed to match Watch to the Apply response.
+    let watchIdentity (event: AutomationEventEnvelope) =
+        use data = JsonDocument.Parse(event.DataJson)
+
+        data
+            .RootElement
+            .GetProperty("promotionSetId")
+            .GetGuid(),
+        data
+            .RootElement
+            .GetProperty("terminalPromotionReferenceId")
+            .GetGuid()
 
     /// Match a receiver POST to the rule's recorded delivery and to the terminal Reference from the apply.
     let verifySignals
@@ -1162,17 +1218,7 @@ module private VisibilityDelivery =
 
             let watched =
                 events
-                |> Array.filter (fun e ->
-                    use data = JsonDocument.Parse(e.DataJson)
-
-                    data
-                        .RootElement
-                        .GetProperty("promotionSetId")
-                        .GetGuid() = setId
-                    && data
-                        .RootElement
-                        .GetProperty("terminalPromotionReferenceId")
-                        .GetGuid() = terminal)
+                |> Array.filter (fun e -> watchIdentity e = (setId, terminal))
 
             Assert.That(watched.Length, Is.EqualTo 1, "Expected one matching reader Watch event.")
 
@@ -1278,16 +1324,81 @@ module private VisibilityDelivery =
             return Guid.Parse setId, terminal
         }
 
-    /// Exercise Watch under the reader's own identity throughout private apply and reveal.
-    let observeAsync
-        (contributor: HttpClient)
-        contributorId
+    /// Prepare the public sibling and both input Branches before comparing reader listings.
+    let prepareControlAsync (contributor: HttpClient) (reviewer: HttpClient) repositoryId (main: Branch.BranchDto) =
+        task {
+            let! branchId =
+                VisibilityBaseline.createBranchAsync contributor repositoryId main "PublicWebhookControl" "Public" "RepositoryOwned" [ ReferenceType.Promotion ]
+
+            let! response = getBranchResponseAsync contributor repositoryId branchId
+            let! sibling = VisibilityBaseline.readAsync<Branch.BranchDto> "Public sibling" response
+            let payload = Guid.NewGuid().ToByteArray()
+
+            // PromotionSets take only Promotions, so the public input is promoted from a source child.
+            let! work =
+                VisibilityBaseline.promotedWorkAsync
+                    contributor
+                    repositoryId
+                    sibling
+                    "PublicInput"
+                    "Public"
+                    "RepositoryOwned"
+                    "control.bin"
+                    "Public input"
+                    payload
+                    (fun _ _ _ _ -> Task.FromResult(()))
+
+            let publicId = string (Guid.NewGuid())
+
+            let create =
+                Parameters.PromotionSet.CreatePromotionSetParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    PromotionSetId = publicId,
+                    TargetBranchId = branchId,
+                    Visibility = "Public",
+                    Ownership = "RepositoryOwned",
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            do! VisibilityBaseline.postAsync reviewer "/promotion-set/create" create
+
+            let update =
+                Parameters.PromotionSet.UpdatePromotionSetInputPromotionsParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    PromotionSetId = publicId,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            update.PromotionPointers <-
+                [
+                    { BranchId = work.Receiving.BranchId; ReferenceId = work.Promotion.ReferenceId; DirectoryVersionId = work.Root.DirectoryVersionId }
+                ]
+
+            do! VisibilityBaseline.postAsync reviewer "/promotion-set/update-input-promotions" update
+
+            return
+                publicId,
+                payload,
+                [|
+                    Guid.Parse branchId
+                    work.Receiving.BranchId
+                    Guid.Parse work.SourceId
+                |]
+        }
+
+    /// Keep the same reader Watch and rule alive across the supplied scenario.
+    let withDeliveryAsync
         (reviewer: HttpClient)
         reviewerId
         (reader: HttpClient)
         readerId
         repositoryId
         (main: Branch.BranchDto)
+        (run: ((Guid * Guid) array -> Task<DeliverySnapshot>) -> Task<unit>)
         =
         task {
             let received = ConcurrentQueue<Guid * Guid * Guid>()
@@ -1359,12 +1470,15 @@ module private VisibilityDelivery =
                 client.PostAsync("/webhook/delivery/list", createJsonContent p)
 
             /// Authorization middleware returns plain text. Compare it exactly without printing it.
-            let snapshotAsync baseline (expected: (Guid * Guid) array) =
+            let mutable baseline = None
+
+            let snapshotAsync (expected: (Guid * Guid) array) =
                 task {
                     use! denied = listAsync reader
                     let! text = denied.Content.ReadAsStringAsync()
                     let refusal = denied.StatusCode, text
                     assertRefusal baseline refusal
+                    if baseline.IsNone then baseline <- Some refusal
                     let timer = Diagnostics.Stopwatch.StartNew()
                     let mutable history = [||]
                     let mutable doneWaiting = false
@@ -1405,115 +1519,114 @@ module private VisibilityDelivery =
                         "Reader Watch disconnected."
                     )
 
-                    verifySignals expected (received.ToArray()) history (watched.ToArray())
-                    return refusal
+                    let posts = received.ToArray()
+                    let deliveries = posts |> Array.distinct
+                    let events = watched.ToArray()
+                    verifySignals expected deliveries history events
+
+                    Assert.That(
+                        history
+                        |> Array.forall (fun d -> d.WebhookRuleId = Guid.Parse ruleId),
+                        Is.True,
+                        "Unexpected delivery rule."
+                    )
+
+                    return
+                        {
+                            RuleId = Guid.Parse ruleId
+                            ReaderStatus = int denied.StatusCode
+                            ReaderBodySha256 = digest text
+                            Watch =
+                                events
+                                |> Array.map (fun event ->
+                                    let setId, terminal = watchIdentity event
+                                    setId, terminal, digest event.CorrelationId)
+                            ReceiverPostCount = posts.Length
+                            Receiver = deliveries
+                            AuthorizedSucceeded =
+                                history
+                                |> Array.filter (fun d -> d.Status = WebhookDeliveryStatus.Succeeded)
+                                |> Array.map (fun d -> d.WebhookDeliveryId)
+                        }
                 }
 
             let! outcome =
                 task {
                     try
                         do! VisibilityBaseline.postAsync reviewer "/webhook/rule/enable" enable
-                        let! before = snapshotAsync None [||]
-
-                        let! branchId =
-                            VisibilityBaseline.createBranchAsync
-                                contributor
-                                repositoryId
-                                main
-                                "PublicWebhookControl"
-                                "Public"
-                                "RepositoryOwned"
-                                [ ReferenceType.Promotion ]
-
-                        let! response = getBranchResponseAsync contributor repositoryId branchId
-                        let! sibling = VisibilityBaseline.readAsync<Branch.BranchDto> "Public sibling" response
-                        let payload = Guid.NewGuid().ToByteArray()
-
-                        // PromotionSets take only Promotions, so the public input is promoted from a source child.
-                        let! work =
-                            VisibilityBaseline.promotedWorkAsync
-                                contributor
-                                repositoryId
-                                sibling
-                                "PublicInput"
-                                "Public"
-                                "RepositoryOwned"
-                                "control.bin"
-                                "Public input"
-                                payload
-                                (fun _ _ _ _ -> Task.FromResult(()))
-
-                        let publicId = string (Guid.NewGuid())
-
-                        let create =
-                            Parameters.PromotionSet.CreatePromotionSetParameters(
-                                OwnerId = ownerId,
-                                OrganizationId = organizationId,
-                                RepositoryId = repositoryId,
-                                PromotionSetId = publicId,
-                                TargetBranchId = branchId,
-                                Visibility = "Public",
-                                Ownership = "RepositoryOwned",
-                                CorrelationId = generateCorrelationId ()
-                            )
-
-                        do! VisibilityBaseline.postAsync reviewer "/promotion-set/create" create
-
-                        let update =
-                            Parameters.PromotionSet.UpdatePromotionSetInputPromotionsParameters(
-                                OwnerId = ownerId,
-                                OrganizationId = organizationId,
-                                RepositoryId = repositoryId,
-                                PromotionSetId = publicId,
-                                CorrelationId = generateCorrelationId ()
-                            )
-
-                        update.PromotionPointers <-
-                            [
-                                {
-                                    BranchId = work.Receiving.BranchId
-                                    ReferenceId = work.Promotion.ReferenceId
-                                    DirectoryVersionId = work.Root.DirectoryVersionId
-                                }
-                            ]
-
-                        do! VisibilityBaseline.postAsync reviewer "/promotion-set/update-input-promotions" update
-                        let! control = applyAsync reviewer repositoryId publicId
-                        let! privateId, _ = VisibilityBaseline.contributorWorkAsync contributorId contributor reviewerId reviewer repositoryId main payload
-                        let! hidden = applyAsync reviewer repositoryId privateId
-                        let! _ = snapshotAsync (Some before) [| control |]
-
-                        let reveal =
-                            Parameters.Branch.RevealReferenceParameters(
-                                OwnerId = ownerId,
-                                OrganizationId = organizationId,
-                                RepositoryId = repositoryId,
-                                BranchId = string main.BranchId,
-                                ReferenceId = snd hidden,
-                                OperationId = string (Guid.NewGuid()),
-                                Reason = "Visibility test",
-                                CorrelationId = generateCorrelationId ()
-                            )
-
-                        do! VisibilityBaseline.postAsync reviewer "/branch/revealReference" reveal
-                        let! _ = snapshotAsync (Some before) [| control; hidden |]
-
-                        // An ordinary client retry of the same Reveal replays the recorded operation and publishes nothing new.
-                        reveal.CorrelationId <- generateCorrelationId ()
-                        do! VisibilityBaseline.postAsync reviewer "/branch/revealReference" reveal
-                        let! _ = snapshotAsync (Some before) [| control; hidden |]
+                        do! run snapshotAsync
                         return None
                     with
                     | ex -> return Some ex
                 }
 
-            do! VisibilityBaseline.postAsync reviewer "/webhook/rule/disable" disable
-            do! app.StopAsync()
+            // Attempt both operations even if the first fails. Preserve the scenario failure and omit raw diagnostics.
+            let cleanupFailures = ResizeArray<string>()
+
+            try
+                do! VisibilityBaseline.postAsync reviewer "/webhook/rule/disable" disable
+            with
+            | _ -> cleanupFailures.Add("disable webhook rule")
+
+            try
+                do! app.StopAsync()
+            with
+            | _ -> cleanupFailures.Add("stop receiver")
+
+            if cleanupFailures.Count > 0 then
+                let failed = String.concat ", " cleanupFailures
+                TestContext.Error.WriteLine($"Visibility cleanup failed to {failed}.")
+
+                if outcome.IsNone then
+                    raise (AssertionException($"Visibility cleanup failed to {failed}."))
 
             match outcome with
             | Some ex -> return raise ex
             | None -> return ()
         }
+
+    /// Exercise Watch under the reader's own identity throughout private apply and reveal.
+    let observeAsync
+        (contributor: HttpClient)
+        contributorId
+        (reviewer: HttpClient)
+        reviewerId
+        (reader: HttpClient)
+        readerId
+        repositoryId
+        (main: Branch.BranchDto)
+        =
+        withDeliveryAsync reviewer reviewerId reader readerId repositoryId main (fun snapshotAsync ->
+            task {
+                let! _ = snapshotAsync [||]
+                let! publicId, payload, _ = prepareControlAsync contributor reviewer repositoryId main
+                let! control = applyAsync reviewer repositoryId publicId
+                let! privateId, _ = VisibilityBaseline.contributorWorkAsync contributorId contributor reviewerId reviewer repositoryId main payload
+                let! hidden = applyAsync reviewer repositoryId privateId
+                let! _ = snapshotAsync [| control |]
+
+                let reveal =
+                    Parameters.Branch.RevealReferenceParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        BranchId = string main.BranchId,
+                        ReferenceId = snd hidden,
+                        OperationId = string (Guid.NewGuid()),
+                        Reason = "Visibility test",
+                        CorrelationId = generateCorrelationId ()
+                    )
+
+                let! correlation = revealAsync reviewer reveal
+                let! revealed = snapshotAsync [| control; hidden |]
+                verifyReveal (fst hidden) (snd hidden) correlation revealed
+
+                // An ordinary client retry of the same Reveal replays the recorded operation and publishes nothing new.
+                reveal.CorrelationId <- generateCorrelationId ()
+                do! VisibilityBaseline.postAsync reviewer "/branch/revealReference" reveal
+                let! _ = snapshotAsync [| control; hidden |]
+                return ()
+            })
 
 /// Records what each seat lists and reads immediately before private work and after its private Apply.
 module private VisibilityApplyCheckpoint =
@@ -1745,10 +1858,10 @@ module private VisibilityApplyCheckpoint =
         }
 
     /// Public Save control, snapshot, private work and private Apply, snapshot. Only the reader is held to equality.
-    /// With reveal, the reviewer then reveals the terminal Reference on main and every seat is observed a third time,
+    /// With delivery enabled, the reviewer reveals the terminal Reference on main and every seat is observed a third time,
     /// which completes the nine snapshots (three seats at three moments) in one attachment.
-    let recordAsync
-        (reveal: bool)
+    let recordWithDeliveryAsync
+        (delivery: ((Guid * Guid) array -> Task<DeliverySnapshot>) option)
         (contributor: HttpClient)
         contributorId
         (reviewer: HttpClient)
@@ -1775,19 +1888,38 @@ module private VisibilityApplyCheckpoint =
             let sibling = Guid.Parse siblingId
             let observe = observeAsync repositoryId main.BranchId sibling
 
+            let! publicId, controlBranches, deliveryBefore =
+                task {
+                    match delivery with
+                    | None -> return "", [||], None
+                    | Some snapshot ->
+                        let! id, _, branches = VisibilityDelivery.prepareControlAsync contributor reviewer repositoryId main
+                        let! first = snapshot [||]
+                        return id, branches, Some first
+                }
+
             let! before = seats |> Array.map observe |> Task.WhenAll
 
             for view in before do
                 Assert.That(
                     (view.Branches
                      |> Array.map (fun branch -> branch.BranchId)
-                     |> Array.sort = Array.sort [| main.BranchId; sibling |]),
+                     |> Array.sort = Array.sort (Array.append [| main.BranchId; sibling |] controlBranches)),
                     Is.True,
-                    $"{view.Seat} lists main and the public sibling before private work."
+                    $"{view.Seat} lists exactly the public setup Branches before private work."
                 )
 
                 Assert.That((view.PublicControl.LatestReferenceId = controlReferenceId), Is.True, $"{view.Seat} sees the public control Save.")
                 Assert.That((view.Main = before[0].Main), Is.True, $"{view.Seat} main before private work")
+
+            let! publicControl =
+                task {
+                    match delivery with
+                    | Some _ ->
+                        let! control = VisibilityDelivery.applyAsync reviewer repositoryId publicId
+                        return [| control |]
+                    | None -> return [||]
+                }
 
             let! setId, save, privateBytes =
                 VisibilityBaseline.protectAsync "Contributor work" (fun () ->
@@ -1797,6 +1929,15 @@ module private VisibilityApplyCheckpoint =
                 VisibilityBaseline.protectAsync "Private Apply" (fun () -> VisibilityDelivery.applyAsync reviewer repositoryId setId)
 
             let! after = seats |> Array.map observe |> Task.WhenAll
+
+            let! deliveryAfter =
+                task {
+                    match delivery with
+                    | None -> return None
+                    | Some snapshot ->
+                        let! second = snapshot publicControl
+                        return Some second
+                }
 
             for previous, current in Array.zip before after do
                 Assert.That(current.Seat, Is.EqualTo(previous.Seat))
@@ -1860,7 +2001,7 @@ module private VisibilityApplyCheckpoint =
             let! _, terminalContent =
                 VisibilityBaseline.verifyContentAsync ("reviewer", reviewerId, reviewer) repositoryId terminalId terminalRoot "work.bin" privateBytes
 
-            if not reveal then
+            if delivery.IsNone then
                 VisibilityBaseline.attach
                     repositoryId
                     {|
@@ -1894,8 +2035,10 @@ module private VisibilityApplyCheckpoint =
                         CorrelationId = generateCorrelationId ()
                     )
 
-                do! VisibilityBaseline.postAsync reviewer "/branch/revealReference" revealParameters
+                let! revealCorrelation = VisibilityDelivery.revealAsync reviewer revealParameters
                 let! revealed = seats |> Array.map observe |> Task.WhenAll
+                let! deliveryRevealed = delivery.Value(Array.append publicControl [| appliedSetId, terminalId |])
+                VisibilityDelivery.verifyReveal appliedSetId terminalId revealCorrelation deliveryRevealed
 
                 for view in revealed do
                     let privateListed =
@@ -1972,8 +2115,11 @@ module private VisibilityApplyCheckpoint =
                 VisibilityBaseline.attach
                     repositoryId
                     {|
-                        // Each snapshot holds the seat's Branch listing, main and the public control Branch. The Watch,
-                        // webhook and remaining reads in Issue #1249 are not in this file yet.
+                        PublicApply = publicControl |> Array.exactlyOne
+                        DeliveryBeforePrivateWork = deliveryBefore.Value
+                        DeliveryAfterPrivateApply = deliveryAfter.Value
+                        DeliveryAfterReveal = deliveryRevealed
+                        RevealCorrelationSha256 = revealCorrelation
                         Scope = "Issue #1249 nine snapshots: three seats before private work, after private Apply, after Reveal"
                         RepositoryId = repositoryId
                         MainBranchId = main.BranchId
@@ -2002,6 +2148,15 @@ module private VisibilityApplyCheckpoint =
                             |}
                     |}
         }
+
+    /// Only the nine-snapshot test installs the webhook rule and continuous reader Watch.
+    let recordAsync reveal contributor contributorId reviewer reviewerId reader readerId repositoryId main =
+        let run delivery = recordWithDeliveryAsync delivery contributor contributorId reviewer reviewerId reader readerId repositoryId main
+
+        if reveal then
+            VisibilityDelivery.withDeliveryAsync reviewer reviewerId reader readerId repositoryId main (Some >> run)
+        else
+            run None
 
 /// Follows one repository through the public routes with three independent user identities.
 [<NonParallelizable>]
