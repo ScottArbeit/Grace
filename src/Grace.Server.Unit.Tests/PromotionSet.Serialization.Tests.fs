@@ -144,9 +144,25 @@ type PromotionSetSerializationTests() =
                 append (InputPromotionsUpdated [ pointer ])
                 append (StepsUpdated([ step ], terminal))
 
+                let report = Guid.NewGuid()
+
+                // Every case, so a reason that loses its step or numbers in the stored grain document fails here.
+                let reasons =
+                    [
+                        BinaryConflictRequiresOverrideContent
+                        BinaryConflictRequiresManualOverride
+                        ConflictsNotAllowedByPolicy step.StepId
+                        ModelResolutionFailed step.StepId
+                        ModelResolutionReturnedNoContent step.StepId
+                        ModelResolutionReturnedNoProposal step.StepId
+                        ConfidenceBelowThreshold(step.StepId, 0.25, 0.9)
+                    ]
+
                 if blocked then
                     append (RecomputeStarted(Guid.NewGuid()))
-                    append (PromotionSetEventType.Blocked("Binary conflict", Some(Guid.NewGuid())))
+
+                    for reason in reasons do
+                        append (PromotionSetEventType.Blocked(reason, Some report))
 
                 let document = ActorTestHarness.toCosmosGrainDocument events
                 let state = ActorTestHarness.fromCosmosGrainDocument<ResizeArray<PromotionSetEvent>> document
@@ -166,6 +182,16 @@ type PromotionSetSerializationTests() =
                 Assert.That(dto.Steps, Is.EqualTo([ step ]))
                 Assert.That(dto.Status, Is.EqualTo(if blocked then PromotionSetStatus.Blocked else Ready))
                 Assert.That(dto.StepsComputationStatus, Is.EqualTo(if blocked then ComputeFailed else Computed))
+
+                if blocked then
+                    let! history = (actor :> IPromotionSetActor).GetEvents "get"
+                    Assert.That(history.Count, Is.EqualTo(events.Count))
+
+                    for index, reason in List.indexed reasons do
+                        Assert.That(history[index + 4].Event, Is.EqualTo(PromotionSetEventType.Blocked(reason, Some report)))
+
+                    // The DTO shows the last Blocked reason as its sentence, with no file path or provider text to carry.
+                    Assert.That(dto.StepsComputationError, Is.EqualTo(Some $"Conflict confidence 0.25 is below threshold 0.90 at step {step.StepId}."))
 
                 use services = CounterOrleansSerialization.productionServices ()
                 let copier = services.GetRequiredService<DeepCopier>()

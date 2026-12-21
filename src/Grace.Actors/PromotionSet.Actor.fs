@@ -41,7 +41,7 @@ open System.Threading.Tasks
 module PromotionSet =
 
     type private RecomputeFailure =
-        | Blocked of reason: string * artifactId: ArtifactId option
+        | Blocked of reason: PromotionSetBlockedReason * artifactId: ArtifactId option
         | Failed of reason: string
 
     type private DirectorySnapshot = { DirectoriesByPath: Dictionary<RelativePath, DirectoryVersion>; FilesByPath: Dictionary<RelativePath, FileVersion> }
@@ -801,24 +801,24 @@ module PromotionSet =
                         return Ok(oursContent, theirsContent)
             }
 
-        /// Resolves resolve conflict with model data required by the PromotionSet actor workflow.
+        /// Keep file and provider diagnostics out of the Blocked reason returned to the caller.
         member private this.ResolveConflictWithModel(repositoryDto, conflictFile: StepConflictFile, metadata: EventMetadata) =
             task {
                 let modelProvider = this.GetConflictResolutionModelProvider()
                 let! baseTextResult = this.ReadTextFileVersion(repositoryDto, conflictFile.BaseFile, metadata.CorrelationId)
 
                 match baseTextResult with
-                | Error graceError -> return Error graceError.Error
+                | Error _ -> return Error()
                 | Ok baseTextOption ->
                     let! oursTextResult = this.ReadTextFileVersion(repositoryDto, conflictFile.OursFile, metadata.CorrelationId)
 
                     match oursTextResult with
-                    | Error graceError -> return Error graceError.Error
+                    | Error _ -> return Error()
                     | Ok oursTextOption ->
                         let! theirsTextResult = this.ReadTextFileVersion(repositoryDto, conflictFile.TheirsFile, metadata.CorrelationId)
 
                         match theirsTextResult with
-                        | Error graceError -> return Error graceError.Error
+                        | Error _ -> return Error()
                         | Ok theirsTextOption ->
                             let request: ConflictResolutionModelRequest =
                                 {
@@ -831,15 +831,7 @@ module PromotionSet =
                             let! modelResponseResult = modelProvider.SuggestResolution request
 
                             match modelResponseResult with
-                            | Error errorText ->
-                                return
-                                    Error(
-                                        sprintf
-                                            "Model resolution failed for file '%s' using provider '%s': %s"
-                                            conflictFile.FilePath
-                                            modelProvider.ProviderName
-                                            errorText
-                                    )
+                            | Error _ -> return Error()
                             | Ok modelResponse ->
                                 let modelResolutionSummary =
                                     match modelResponse.Explanation with
@@ -858,14 +850,13 @@ module PromotionSet =
                                         )
                                 else
                                     match modelResponse.ProposedContent with
-                                    | Option.None ->
-                                        return Error(sprintf "Model response for file '%s' did not include proposed content." conflictFile.FilePath)
+                                    | Option.None -> return Error()
                                     | Some proposedContent ->
                                         let! overrideFileVersionResult =
                                             this.CreateTextOverrideFileVersion(conflictFile.FilePath, proposedContent, repositoryDto, metadata)
 
                                         match overrideFileVersionResult with
-                                        | Error graceError -> return Error graceError.Error
+                                        | Error _ -> return Error()
                                         | Ok overrideFileVersion ->
                                             return
                                                 Ok(
@@ -1296,7 +1287,7 @@ module PromotionSet =
                                 let unresolvedConflicts = ResizeArray<StepConflictFile>()
                                 let conflictsNeedingModel = ResizeArray<StepConflictFile>()
                                 let mutable resolutionError: GraceError option = Option.None
-                                let mutable blockedReason: string option = Option.None
+                                let mutable blockedReason: PromotionSetBlockedReason option = Option.None
                                 let mutable conflictIndex = 0
 
                                 while conflictIndex < conflicts.Count
@@ -1331,7 +1322,7 @@ module PromotionSet =
                                                     resolutionMethodByPath[conflictFile.FilePath] <- ConflictResolutionMethod.ManualOverride
                                         | Option.None ->
                                             if conflictFile.IsBinary then
-                                                blockedReason <- Option.Some "Binary file conflicts require manual override content."
+                                                blockedReason <- Option.Some BinaryConflictRequiresOverrideContent
                                             else
                                                 manualAcceptedWithoutOverride.Add(conflictFile.FilePath)
                                                 |> ignore
@@ -1359,35 +1350,25 @@ module PromotionSet =
 
                                     if blockedReason.IsNone
                                        && hasUnresolvedBinaryConflict then
-                                        blockedReason <- Option.Some "Binary file conflicts require manual override and cannot be auto-merged."
+                                        blockedReason <- Option.Some BinaryConflictRequiresManualOverride
 
                                     if blockedReason.IsNone && hasUnresolvedConflicts then
                                         match conflictResolutionPolicy with
-                                        | ConflictResolutionPolicy.NoConflicts _ ->
-                                            blockedReason <- Option.Some $"Conflict detected at step {step.StepId}, and repository policy is NoConflicts."
+                                        | ConflictResolutionPolicy.NoConflicts _ -> blockedReason <- Option.Some(ConflictsNotAllowedByPolicy step.StepId)
                                         | ConflictResolutionPolicy.ConflictsAllowed _ -> ()
 
                                     if blockedReason.IsNone
                                        && conflictsNeedingModel.Count > 0 then
-                                        let mutable modelFailure: string option = Option.None
                                         let mutable modelIndex = 0
 
                                         while modelIndex < conflictsNeedingModel.Count
-                                              && modelFailure.IsNone do
+                                              && blockedReason.IsNone do
                                             let conflictFile = conflictsNeedingModel[modelIndex]
 
                                             let! modelResolutionResult = this.ResolveConflictWithModel(repositoryDto, conflictFile, metadata)
 
                                             match modelResolutionResult with
-                                            | Error errorText ->
-                                                modelFailure <-
-                                                    Option.Some(
-                                                        sprintf
-                                                            "Model resolution failed at step %O for file '%s': %s"
-                                                            step.StepId
-                                                            conflictFile.FilePath
-                                                            errorText
-                                                    )
+                                            | Error () -> blockedReason <- Option.Some(ModelResolutionFailed step.StepId)
                                             | Ok (modelOutcome, resolvedFileVersion) ->
                                                 outcomesByPath[conflictFile.FilePath] <- modelOutcome
                                                 modelResolvedFilesByPath[conflictFile.FilePath] <- resolvedFileVersion
@@ -1406,10 +1387,6 @@ module PromotionSet =
                                                     resolutionMethodByPath[conflictFile.FilePath] <- ConflictResolutionMethod.ModelSuggested
 
                                             modelIndex <- modelIndex + 1
-
-                                        match modelFailure with
-                                        | Option.Some reason -> blockedReason <- Option.Some reason
-                                        | Option.None -> ()
 
                                     if blockedReason.IsNone && hasUnresolvedConflicts then
                                         match conflictResolutionPolicy with
@@ -1438,30 +1415,12 @@ module PromotionSet =
                                                                 mergedFilesByPath.Remove(unresolvedConflict.FilePath)
                                                                 |> ignore
                                                         else
-                                                            blockedReason <-
-                                                                Option.Some(
-                                                                    sprintf
-                                                                        "Model resolution did not return content for conflicted file '%s' at step %O."
-                                                                        unresolvedConflict.FilePath
-                                                                        step.StepId
-                                                                )
+                                                            blockedReason <- Option.Some(ModelResolutionReturnedNoContent step.StepId)
                                                     else
                                                         blockedReason <-
-                                                            Option.Some(
-                                                                sprintf
-                                                                    "Conflict confidence %.2f is below threshold %.2f at step %O."
-                                                                    modelOutcome.Confidence
-                                                                    (float threshold)
-                                                                    step.StepId
-                                                            )
+                                                            Option.Some(ConfidenceBelowThreshold(step.StepId, modelOutcome.Confidence, float threshold))
                                                 else
-                                                    blockedReason <-
-                                                        Option.Some(
-                                                            sprintf
-                                                                "Model resolution did not return a proposal for conflicted file '%s' at step %O."
-                                                                unresolvedConflict.FilePath
-                                                                step.StepId
-                                                        )
+                                                    blockedReason <- Option.Some(ModelResolutionReturnedNoProposal step.StepId)
 
                                                 unresolvedIndex <- unresolvedIndex + 1
 
@@ -1476,11 +1435,11 @@ module PromotionSet =
                                     | Error graceError -> return Error(Failed graceError.Error)
                                     | Ok conflictAnalyses ->
                                         match blockedReason with
-                                        | Option.Some reasonText ->
+                                        | Option.Some reason ->
                                             let! artifactId =
                                                 this.CreateConflictArtifact(
                                                     step,
-                                                    reasonText,
+                                                    reason.Message,
                                                     confidence,
                                                     computedAgainstBaseDirectoryVersionId,
                                                     metadata,
@@ -1488,7 +1447,7 @@ module PromotionSet =
                                                     Option.Some conflictAnalyses
                                                 )
 
-                                            return Error(Blocked(reasonText, artifactId))
+                                            return Error(Blocked(reason, artifactId))
                                         | Option.None ->
                                             let resolutionReason =
                                                 if appliedByPolicy && confidence.IsSome then
@@ -1868,9 +1827,9 @@ module PromotionSet =
                                     with
                                 | Ok graceReturnValue -> return Ok graceReturnValue
                                 | Error graceError -> return Error graceError
-                            | Option.Some (Blocked (reasonText, artifactId)) ->
-                                match! this.ApplyEvent { Event = PromotionSetEventType.Blocked(reasonText, artifactId); Metadata = metadata } with
-                                | Ok _ -> return this.BuildError(reasonText, metadata.CorrelationId)
+                            | Option.Some (Blocked (reason, artifactId)) ->
+                                match! this.ApplyEvent { Event = PromotionSetEventType.Blocked(reason, artifactId); Metadata = metadata } with
+                                | Ok _ -> return this.BuildError(reason.Message, metadata.CorrelationId)
                                 | Error graceError -> return Error graceError
                             | Option.Some (Failed reasonText) ->
                                 match!
