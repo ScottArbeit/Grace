@@ -40,34 +40,8 @@ open System.Threading.Tasks
 /// Groups Orleans actor helpers for promotion set keys, proxies, state, or workflow transitions.
 module PromotionSet =
 
-    /// Only complete, path-free messages may be returned from historical Blocked events.
-    let private safeBlockedReason =
-        let step = "[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}"
-        let number = @"-?[0-9]+\.[0-9]{2}"
-
-        let formats =
-            [
-                @"Binary file conflicts require manual override content\."
-                @"Binary file conflicts require manual override and cannot be auto-merged\."
-                $@"Conflict detected at step {step}, and repository policy is NoConflicts\."
-                $@"Conflict confidence {number} is below threshold {number} at step {step}\."
-                $@"Model resolution (?:failed|did not return content|did not return a proposal) at step {step}\."
-            ]
-
-        System.Text.RegularExpressions.Regex(@"\A(?:" + String.concat "|" formats + @")\z", System.Text.RegularExpressions.RegexOptions.NonBacktracking)
-
-    /// Project a copy for replay and history reads, leaving the stored event and report link intact.
-    let private projectEvent (event: PromotionSetEvent) =
-        match event.Event with
-        | PromotionSetEventType.Blocked (reason, artifactId) when
-            isNull reason
-            || not (safeBlockedReason.IsMatch reason)
-            ->
-            { event with Event = PromotionSetEventType.Blocked("Conflict resolution was blocked.", artifactId) }
-        | _ -> event
-
     type private RecomputeFailure =
-        | Blocked of reason: string * artifactId: ArtifactId option
+        | Blocked of reason: PromotionSetBlockedReason * artifactId: ArtifactId option
         | Failed of reason: string
 
     type private DirectorySnapshot = { DirectoriesByPath: Dictionary<RelativePath, DirectoryVersion>; FilesByPath: Dictionary<RelativePath, FileVersion> }
@@ -1313,7 +1287,7 @@ module PromotionSet =
                                 let unresolvedConflicts = ResizeArray<StepConflictFile>()
                                 let conflictsNeedingModel = ResizeArray<StepConflictFile>()
                                 let mutable resolutionError: GraceError option = Option.None
-                                let mutable blockedReason: string option = Option.None
+                                let mutable blockedReason: PromotionSetBlockedReason option = Option.None
                                 let mutable conflictIndex = 0
 
                                 while conflictIndex < conflicts.Count
@@ -1348,7 +1322,7 @@ module PromotionSet =
                                                     resolutionMethodByPath[conflictFile.FilePath] <- ConflictResolutionMethod.ManualOverride
                                         | Option.None ->
                                             if conflictFile.IsBinary then
-                                                blockedReason <- Option.Some "Binary file conflicts require manual override content."
+                                                blockedReason <- Option.Some BinaryConflictRequiresOverrideContent
                                             else
                                                 manualAcceptedWithoutOverride.Add(conflictFile.FilePath)
                                                 |> ignore
@@ -1376,12 +1350,11 @@ module PromotionSet =
 
                                     if blockedReason.IsNone
                                        && hasUnresolvedBinaryConflict then
-                                        blockedReason <- Option.Some "Binary file conflicts require manual override and cannot be auto-merged."
+                                        blockedReason <- Option.Some BinaryConflictRequiresManualOverride
 
                                     if blockedReason.IsNone && hasUnresolvedConflicts then
                                         match conflictResolutionPolicy with
-                                        | ConflictResolutionPolicy.NoConflicts _ ->
-                                            blockedReason <- Option.Some $"Conflict detected at step {step.StepId}, and repository policy is NoConflicts."
+                                        | ConflictResolutionPolicy.NoConflicts _ -> blockedReason <- Option.Some(ConflictsNotAllowedByPolicy step.StepId)
                                         | ConflictResolutionPolicy.ConflictsAllowed _ -> ()
 
                                     if blockedReason.IsNone
@@ -1395,7 +1368,7 @@ module PromotionSet =
                                             let! modelResolutionResult = this.ResolveConflictWithModel(repositoryDto, conflictFile, metadata)
 
                                             match modelResolutionResult with
-                                            | Error () -> blockedReason <- Option.Some $"Model resolution failed at step {step.StepId}."
+                                            | Error () -> blockedReason <- Option.Some(ModelResolutionFailed step.StepId)
                                             | Ok (modelOutcome, resolvedFileVersion) ->
                                                 outcomesByPath[conflictFile.FilePath] <- modelOutcome
                                                 modelResolvedFilesByPath[conflictFile.FilePath] <- resolvedFileVersion
@@ -1442,18 +1415,12 @@ module PromotionSet =
                                                                 mergedFilesByPath.Remove(unresolvedConflict.FilePath)
                                                                 |> ignore
                                                         else
-                                                            blockedReason <- Option.Some $"Model resolution did not return content at step {step.StepId}."
+                                                            blockedReason <- Option.Some(ModelResolutionReturnedNoContent step.StepId)
                                                     else
                                                         blockedReason <-
-                                                            Option.Some(
-                                                                sprintf
-                                                                    "Conflict confidence %.2f is below threshold %.2f at step %O."
-                                                                    modelOutcome.Confidence
-                                                                    (float threshold)
-                                                                    step.StepId
-                                                            )
+                                                            Option.Some(ConfidenceBelowThreshold(step.StepId, modelOutcome.Confidence, float threshold))
                                                 else
-                                                    blockedReason <- Option.Some $"Model resolution did not return a proposal at step {step.StepId}."
+                                                    blockedReason <- Option.Some(ModelResolutionReturnedNoProposal step.StepId)
 
                                                 unresolvedIndex <- unresolvedIndex + 1
 
@@ -1468,11 +1435,11 @@ module PromotionSet =
                                     | Error graceError -> return Error(Failed graceError.Error)
                                     | Ok conflictAnalyses ->
                                         match blockedReason with
-                                        | Option.Some reasonText ->
+                                        | Option.Some reason ->
                                             let! artifactId =
                                                 this.CreateConflictArtifact(
                                                     step,
-                                                    reasonText,
+                                                    reason.Message,
                                                     confidence,
                                                     computedAgainstBaseDirectoryVersionId,
                                                     metadata,
@@ -1480,7 +1447,7 @@ module PromotionSet =
                                                     Option.Some conflictAnalyses
                                                 )
 
-                                            return Error(Blocked(reasonText, artifactId))
+                                            return Error(Blocked(reason, artifactId))
                                         | Option.None ->
                                             let resolutionReason =
                                                 if appliedByPolicy && confidence.IsSome then
@@ -1648,7 +1615,7 @@ module PromotionSet =
             // Project once per activation. Replaying InputPromotionsUpdated on every read would assign fresh StepIds.
             promotionSetDto <-
                 state.State
-                |> Seq.fold (fun dto event -> PromotionSetDto.UpdateDto (projectEvent event) dto) promotionSetDto
+                |> Seq.fold (fun dto event -> PromotionSetDto.UpdateDto event dto) promotionSetDto
 
             Task.CompletedTask
 
@@ -1847,9 +1814,9 @@ module PromotionSet =
                                     with
                                 | Ok graceReturnValue -> return Ok graceReturnValue
                                 | Error graceError -> return Error graceError
-                            | Option.Some (Blocked (reasonText, artifactId)) ->
-                                match! this.ApplyEvent { Event = PromotionSetEventType.Blocked(reasonText, artifactId); Metadata = metadata } with
-                                | Ok _ -> return this.BuildError(reasonText, metadata.CorrelationId)
+                            | Option.Some (Blocked (reason, artifactId)) ->
+                                match! this.ApplyEvent { Event = PromotionSetEventType.Blocked(reason, artifactId); Metadata = metadata } with
+                                | Ok _ -> return this.BuildError(reason.Message, metadata.CorrelationId)
                                 | Error graceError -> return Error graceError
                             | Option.Some (Failed reasonText) ->
                                 match!
@@ -2313,11 +2280,11 @@ module PromotionSet =
                     Some promotionSetDto
                 |> returnTask
 
-            /// Returns the event history with the same Blocked reasons as the replayed DTO.
+            /// Returns the persisted PromotionSet event stream for replay or audit.
             member this.GetEvents correlationId =
                 this.correlationId <- correlationId
 
-                state.State.ConvertAll(fun event -> projectEvent event) :> IReadOnlyList<PromotionSetEvent>
+                state.State :> IReadOnlyList<PromotionSetEvent>
                 |> returnTask
 
             member this.CreatePromotionSet

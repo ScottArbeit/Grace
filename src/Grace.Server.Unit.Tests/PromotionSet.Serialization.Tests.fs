@@ -146,29 +146,22 @@ type PromotionSetSerializationTests() =
 
                 let report = Guid.NewGuid()
 
-                let safe =
+                // Every case, so a reason that loses its step or numbers in the stored grain document fails here.
+                let reasons =
                     [
-                        "Binary file conflicts require manual override content."
-                        "Binary file conflicts require manual override and cannot be auto-merged."
-                        $"Conflict detected at step {step.StepId}, and repository policy is NoConflicts."
-                        $"Conflict confidence 0.25 is below threshold 0.90 at step {step.StepId}."
-                        $"Model resolution failed at step {step.StepId}."
-                        $"Model resolution did not return content at step {step.StepId}."
-                        $"Model resolution did not return a proposal at step {step.StepId}."
-                    ]
-
-                let historical =
-                    [
-                        $"Model resolution did not return content for conflicted file 'sample.txt' at step {step.StepId}."
-                        $"Model resolution did not return a proposal for conflicted file 'sample.txt' at step {step.StepId}."
-                        "Unrecognized reason"
-                        $"Model resolution failed at step {step.StepId} for file 'sample.txt': Model resolution failed for file 'sample.txt' using provider 'example': diagnostic"
+                        BinaryConflictRequiresOverrideContent
+                        BinaryConflictRequiresManualOverride
+                        ConflictsNotAllowedByPolicy step.StepId
+                        ModelResolutionFailed step.StepId
+                        ModelResolutionReturnedNoContent step.StepId
+                        ModelResolutionReturnedNoProposal step.StepId
+                        ConfidenceBelowThreshold(step.StepId, 0.25, 0.9)
                     ]
 
                 if blocked then
                     append (RecomputeStarted(Guid.NewGuid()))
 
-                    for reason in safe @ historical do
+                    for reason in reasons do
                         append (PromotionSetEventType.Blocked(reason, Some report))
 
                 let document = ActorTestHarness.toCosmosGrainDocument events
@@ -191,15 +184,14 @@ type PromotionSetSerializationTests() =
                 Assert.That(dto.StepsComputationStatus, Is.EqualTo(if blocked then ComputeFailed else Computed))
 
                 if blocked then
-                    let generic = "Conflict resolution was blocked."
                     let! history = (actor :> IPromotionSetActor).GetEvents "get"
-                    let expected = safe @ List.replicate historical.Length generic
                     Assert.That(history.Count, Is.EqualTo(events.Count))
-                    Assert.That(ActorTestHarness.toCosmosGrainDocument state, Is.EqualTo(document))
-                    Assert.That(dto.StepsComputationError, Is.EqualTo(Some generic))
 
-                    for index, reason in List.indexed expected do
+                    for index, reason in List.indexed reasons do
                         Assert.That(history[index + 4].Event, Is.EqualTo(PromotionSetEventType.Blocked(reason, Some report)))
+
+                    // The DTO shows the last Blocked reason as its sentence, with no file path or provider text to carry.
+                    Assert.That(dto.StepsComputationError, Is.EqualTo(Some $"Conflict confidence 0.25 is below threshold 0.90 at step {step.StepId}."))
 
                 use services = CounterOrleansSerialization.productionServices ()
                 let copier = services.GetRequiredService<DeepCopier>()
