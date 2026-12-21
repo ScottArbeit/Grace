@@ -1262,6 +1262,8 @@ type EndpointAuthorizationManifestTests() =
                             |> ignore
 
                             realEvaluator.CheckWithCallerVisibilityAsync(principals, claims, operation, resource, callerPrincipals)
+
+                        member _.ReadScopeAssignmentsAsync(resource, correlationId) = realEvaluator.ReadScopeAssignmentsAsync(resource, correlationId)
                     }
 
                 let context = Microsoft.AspNetCore.Http.DefaultHttpContext()

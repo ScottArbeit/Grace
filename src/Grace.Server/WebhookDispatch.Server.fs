@@ -20,6 +20,7 @@ open System.Net
 open System.Net.Http
 open System.Security.Cryptography
 open System.Text
+open System.Text.Json
 open System.Text.RegularExpressions
 open System.Threading
 open System.Threading.Tasks
@@ -121,6 +122,128 @@ module WebhookDispatch =
         }
 
         static member Empty = { DeliveryCount = 0; DeliveredCount = 0; FailedCount = 0; SkippedDuplicateCount = 0 }
+
+    /// The source a promotion-set.applied delivery publishes: the applied PromotionSet and its terminal Reference. It is
+    /// read back from the stored delivery payload, so a scheduled retry rechecks the same source without new durable state.
+    type PromotionSetAppliedDeliverySource = { RepositoryId: RepositoryId; PromotionSetId: PromotionSetId; TerminalPromotionReferenceId: ReferenceId }
+
+    /// Rechecks, immediately before an outbound attempt, whether a delivery's source may still be published. It receives
+    /// the external event name and the delivery payload, and answers `true` only for an established source that is
+    /// visible now. A hidden, deleted or unestablished source answers `false`.
+    type DeliverySourceRecheck = string -> string -> Task<bool>
+
+    /// How one enabled rule handled a committed event: an outbound attempt that succeeded or failed, a dedupe key the
+    /// rule already claimed, a source the per-delivery recheck refused, which leaves no delivery record, or a recheck that
+    /// could not run, which leaves the delivery scheduled for retry without an attempt.
+    type private RuleDeliveryOutcome =
+        | AttemptSucceeded
+        | AttemptFailed
+        | DuplicateDelivery
+        | SourceSuppressed
+        | SourceCheckDeferred
+
+    /// Reads the PromotionSet and terminal Reference named by a promotion-set.applied payload. Returns `None` when the
+    /// payload does not name all three ids, so the recheck treats the source as unestablished.
+    let internal tryReadPromotionSetAppliedDeliverySource (payloadJson: string) =
+        try
+            use document = JsonDocument.Parse(payloadJson)
+            let root = document.RootElement
+
+            /// Reads one non-empty GUID property from the payload's top-level object.
+            let tryReadGuid (name: string) =
+                let mutable property = Unchecked.defaultof<JsonElement>
+
+                if root.ValueKind = JsonValueKind.Object
+                   && root.TryGetProperty(name, &property)
+                   && property.ValueKind = JsonValueKind.String then
+                    match Guid.TryParse(property.GetString()) with
+                    | true, value when value <> Guid.Empty -> Option.Some value
+                    | _ -> Option.None
+                else
+                    Option.None
+
+            match tryReadGuid "repositoryId", tryReadGuid "promotionSetId", tryReadGuid "terminalPromotionReferenceId" with
+            | Option.Some repositoryId, Option.Some promotionSetId, Option.Some terminalPromotionReferenceId ->
+                Option.Some { RepositoryId = repositoryId; PromotionSetId = promotionSetId; TerminalPromotionReferenceId = terminalPromotionReferenceId }
+            | _ -> Option.None
+        with
+        | :? JsonException -> Option.None
+
+    /// Decides from current reads whether a promotion-set.applied source may be published now. The PromotionSet must
+    /// exist and not be logically deleted, and the terminal Reference must be live, publicly projectable, in the same
+    /// Repository, and linked as that PromotionSet's terminal. A private PromotionSet whose terminal Reference was
+    /// revealed still qualifies, because reveal publishes only the terminal Reference.
+    let internal promotionSetAppliedSourceAllowsDelivery
+        (source: PromotionSetAppliedDeliverySource)
+        (promotionSet: PromotionSetDto option)
+        (terminalReference: ReferenceDto)
+        =
+        match promotionSet with
+        | Option.None -> false
+        | Option.Some promotionSet ->
+            promotionSet.PromotionSetId = source.PromotionSetId
+            && promotionSet.RepositoryId = source.RepositoryId
+            && promotionSet.DeletedAt.IsNone
+            && terminalReference.ReferenceId = source.TerminalPromotionReferenceId
+            && terminalReference.RepositoryId = source.RepositoryId
+            && terminalReference.DeletedAt.IsNone
+            && (terminalReference.Visibility = ResourceVisibility.Public
+                || terminalReference.Ownership = ResourceOwnership.RepositoryOwned)
+            && terminalReference.Links
+               |> Seq.exists (function
+                   | ReferenceLinkType.PromotionSetTerminal promotionSetId -> promotionSetId = source.PromotionSetId
+                   | _ -> false)
+
+    /// The current-source reads that public event processing and webhook delivery make before they publish. Each read
+    /// returns the actor's current state, and a read that cannot run raises rather than answering missing.
+    [<NoEquality; NoComparison>]
+    type CurrentSourceReads =
+        {
+            /// Reads a PromotionSet. A missing PromotionSet comes back with an empty PromotionSetId.
+            ReadPromotionSet: RepositoryId -> PromotionSetId -> CorrelationId -> Task<PromotionSetDto>
+            /// Reads a Reference. A missing Reference comes back with an empty ReferenceId.
+            ReadReference: RepositoryId -> ReferenceId -> CorrelationId -> Task<ReferenceDto>
+        }
+
+    /// The current-source reads served by the PromotionSet and Reference actors.
+    let actorSourceReads =
+        {
+            ReadPromotionSet =
+                fun repositoryId promotionSetId correlationId ->
+                    let actorProxy = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy promotionSetId repositoryId correlationId
+                    actorProxy.Get correlationId
+            ReadReference =
+                fun repositoryId referenceId correlationId ->
+                    let actorProxy = Grace.Actors.Extensions.ActorProxy.Reference.CreateActorProxy referenceId repositoryId correlationId
+                    actorProxy.Get correlationId
+        }
+
+    /// Reads, with `reads`, the current PromotionSet and terminal Reference behind a delivery and applies
+    /// `promotionSetAppliedSourceAllowsDelivery`. Any event other than promotion-set.applied has no established source.
+    /// The PromotionSet is read once: a missing one comes back with another id, which ends the check before the terminal
+    /// Reference is read. Each call reads again, so initial delivery and every retry see current state.
+    let internal recheckDeliverySourceWith (reads: CurrentSourceReads) : DeliverySourceRecheck =
+        fun eventName payloadJson ->
+            task {
+                if not (String.Equals(eventName, ExternalWebhookEventRegistry.PromotionSetAppliedName, StringComparison.OrdinalIgnoreCase)) then
+                    return false
+                else
+                    match tryReadPromotionSetAppliedDeliverySource payloadJson with
+                    | Option.None -> return false
+                    | Option.Some source ->
+                        let correlationId = generateCorrelationId ()
+                        let! promotionSet = reads.ReadPromotionSet source.RepositoryId source.PromotionSetId correlationId
+
+                        if promotionSet.PromotionSetId
+                           <> source.PromotionSetId then
+                            return false
+                        else
+                            let! terminalReference = reads.ReadReference source.RepositoryId source.TerminalPromotionReferenceId correlationId
+                            return promotionSetAppliedSourceAllowsDelivery source (Option.Some promotionSet) terminalReference
+            }
+
+    /// Rechecks a delivery's source from the PromotionSet and Reference actors.
+    let recheckDeliverySourceAsync: DeliverySourceRecheck = recheckDeliverySourceWith actorSourceReads
 
     /// Gets try get guid from metadata data needed by the server flow.
     let private tryGetGuidFromMetadata propertyName (metadata: EventMetadata) =
@@ -231,12 +354,22 @@ module WebhookDispatch =
             | Option.None -> Option.None
         | _ -> Option.None
 
-    /// Selects the external webhook event projection supported for a Grace domain event.
-    let private tryCreateDispatchEvent graceEvent =
-        match graceEvent with
-        | GraceEvent.PromotionSetEvent promotionSetEvent -> tryCreatePromotionSetAppliedDispatchEvent promotionSetEvent
-        | GraceEvent.ReferenceEvent referenceEvent -> tryCreatePromotionSetAppliedDispatchEventFromReveal referenceEvent
-        | _ -> Option.None
+    /// Selects the external webhook event projection supported for a Grace domain event. Dispatch requires a current
+    /// source read that is public; a hidden, deleted or unestablished source (`None`) produces no delivery.
+    let private tryCreateDispatchEvent currentSourceAllowsProjection graceEvent =
+        let currentSourceAllowsPublicProjection =
+            match currentSourceAllowsProjection with
+            | Option.Some true -> true
+            | Option.Some false
+            | Option.None -> false
+
+        if not currentSourceAllowsPublicProjection then
+            Option.None
+        else
+            match graceEvent with
+            | GraceEvent.PromotionSetEvent promotionSetEvent -> tryCreatePromotionSetAppliedDispatchEvent promotionSetEvent
+            | GraceEvent.ReferenceEvent referenceEvent -> tryCreatePromotionSetAppliedDispatchEventFromReveal referenceEvent
+            | _ -> Option.None
 
     /// Computes hmac sha256 hex data used by Grace Server.
     let private hmacSha256Hex (key: string) (material: byte array) =
@@ -438,19 +571,32 @@ module WebhookDispatch =
             return updatedDelivery
         }
 
-    /// Coordinates deliver rule processing for Grace Server.
+    /// Delivers one committed event to one enabled rule. The source is rechecked immediately before the delivery is
+    /// claimed, so a source hidden or deleted after the event committed leaves no delivery record and sends nothing. A
+    /// recheck that cannot run is not a missing source: the delivery is claimed and scheduled for retry without an attempt.
     let private deliverRule
         (logger: ILogger)
         (configuration: IConfiguration)
         (hostEnvironment: IHostEnvironment)
         (transport: IOutboundWebhookTransport)
+        (recheckSource: DeliverySourceRecheck)
         (definition: ExternalWebhookEventDefinition)
         dedupeKey
         (payloadJson: string)
         (rule: WebhookRule)
-        cancellationToken
+        (cancellationToken: CancellationToken)
         =
         task {
+            let! sourceDecision =
+                task {
+                    try
+                        let! sourceAllowsDelivery = recheckSource definition.Name payloadJson
+                        return Ok sourceAllowsDelivery
+                    with
+                    | :? OperationCanceledException as ex when cancellationToken.IsCancellationRequested -> return raise ex
+                    | ex -> return Error ex
+                }
+
             let delivery =
                 { WebhookDelivery.Default with
                     WebhookDeliveryId = Guid.NewGuid()
@@ -462,9 +608,11 @@ module WebhookDispatch =
                     CreatedAt = getCurrentInstant ()
                 }
 
-            if WebhookStore.tryClaimDeliveryByRuleAndDedupe delivery
-               |> not then
-                return Choice2Of2 true
+            if sourceDecision = Ok false then
+                return SourceSuppressed
+            elif WebhookStore.tryClaimDeliveryByRuleAndDedupe delivery
+                 |> not then
+                return DuplicateDelivery
             else
                 WebhookStore.addDeliveryPayload delivery.WebhookDeliveryId payloadJson
                 |> ignore
@@ -472,25 +620,55 @@ module WebhookDispatch =
                 WebhookStore.addDeliveryRuleSnapshot delivery.WebhookDeliveryId rule
                 |> ignore
 
-                match validateDeliveryUrl hostEnvironment configuration rule with
-                | Error failure ->
-                    recordValidationFailure logger rule delivery failure
-                    return Choice1Of2 false
-                | Ok validatedUrl ->
-                    let! currentDelivery = sendDeliveryAttempt logger transport rule validatedUrl payloadJson delivery cancellationToken
+                match sourceDecision with
+                | Error ex ->
+                    // Unavailable is not missing: schedule the delivery without an attempt, so the retry pass rechecks
+                    // the source and sends, stops or keeps waiting by the same rules as any other retry.
+                    logger.LogWarning(
+                        ex,
+                        "Could not check the source of webhook delivery {WebhookDeliveryId} for {EventName}; it is scheduled for retry.",
+                        delivery.WebhookDeliveryId,
+                        delivery.EventName
+                    )
 
-                    match currentDelivery.Status with
-                    | WebhookDeliveryStatus.Succeeded -> return Choice1Of2 true
-                    | _ ->
-                        logger.LogWarning(
-                            "Webhook delivery {WebhookDeliveryId} for {EventName} finished with {WebhookDeliveryStatus}.",
-                            currentDelivery.WebhookDeliveryId,
-                            currentDelivery.EventName,
-                            currentDelivery.Status
-                        )
+                    WebhookStore.upsertDelivery
+                        { delivery with
+                            Status = WebhookDeliveryStatus.RetryScheduled
+                            NextAttemptAt =
+                                Option.Some(
+                                    getCurrentInstant()
+                                        .Plus(Duration.FromSeconds(float (retryDelaySeconds 1 rule.RetryPolicy)))
+                                )
+                            LastError = Option.Some(trimError "The delivery source could not be checked; the delivery is scheduled for retry.")
+                        }
+                    |> ignore
 
-                        return Choice1Of2 false
+                    return SourceCheckDeferred
+                | Ok _ ->
+                    match validateDeliveryUrl hostEnvironment configuration rule with
+                    | Error failure ->
+                        recordValidationFailure logger rule delivery failure
+                        return AttemptFailed
+                    | Ok validatedUrl ->
+                        let! currentDelivery = sendDeliveryAttempt logger transport rule validatedUrl payloadJson delivery cancellationToken
+
+                        match currentDelivery.Status with
+                        | WebhookDeliveryStatus.Succeeded -> return AttemptSucceeded
+                        | _ ->
+                            logger.LogWarning(
+                                "Webhook delivery {WebhookDeliveryId} for {EventName} finished with {WebhookDeliveryStatus}.",
+                                currentDelivery.WebhookDeliveryId,
+                                currentDelivery.EventName,
+                                currentDelivery.Status
+                            )
+
+                            return AttemptFailed
         }
+
+    /// The number of due scheduled retries one retry pass selects, and so the most delivery source checks it makes, when
+    /// `grace:webhooks:retryProcessor:maxDeliveriesPerTick` is not configured.
+    [<Literal>]
+    let DefaultMaxRetryDeliveriesPerTick = 25
 
     /// Represents scheduled retry result used by Grace Server APIs and background services.
     type ScheduledRetryResult =
@@ -504,12 +682,17 @@ module WebhookDispatch =
 
         static member Empty = { ProcessedCount = 0; DeliveredCount = 0; FailedCount = 0; RescheduledCount = 0; SkippedCount = 0 }
 
-    /// Coordinates process scheduled retries async processing for Grace Server.
+    /// Attempts up to `maxDeliveries` due scheduled retries, oldest first. Each retry rechecks its source first: a
+    /// hidden, deleted or unestablished source dead-letters the delivery without an outbound attempt. A recheck that
+    /// cannot run defers the retry past `dueAt` by its existing retry delay, without consuming an attempt or sending,
+    /// so unavailable sources cannot hold every pass's batch and later due retries still proceed. Cancellation, including
+    /// a recheck that fails after cancellation arrived, propagates without changing the retry.
     let processScheduledRetriesAsync
         (logger: ILogger)
         (configuration: IConfiguration)
         (hostEnvironment: IHostEnvironment)
         (transport: IOutboundWebhookTransport)
+        (recheckSource: DeliverySourceRecheck)
         dueAt
         maxDeliveries
         (cancellationToken: CancellationToken)
@@ -532,21 +715,71 @@ module WebhookDispatch =
                         match WebhookStore.tryGetDeliveryRuleSnapshot delivery.WebhookDeliveryId, WebhookStore.tryGetDeliveryPayload delivery.WebhookDeliveryId
                             with
                         | Some rule, Some payloadJson ->
-                            match validateDeliveryUrl hostEnvironment configuration rule with
-                            | Error failure ->
-                                recordValidationFailure logger rule delivery failure
+                            let! sourceDecision =
+                                task {
+                                    try
+                                        let! sourceAllowsDelivery = recheckSource delivery.EventName payloadJson
+                                        return Ok sourceAllowsDelivery
+                                    with
+                                    | :? OperationCanceledException as ex when cancellationToken.IsCancellationRequested -> return raise ex
+                                    // A read that fails after cancellation arrived is a cancellation, not an unavailable
+                                    // source, so the pass stops without deferring or otherwise changing the retry.
+                                    | _ when cancellationToken.IsCancellationRequested -> return raise (OperationCanceledException(cancellationToken))
+                                    | ex -> return Error ex
+                                }
+
+                            match sourceDecision with
+                            | Error ex ->
+                                // Unavailable is not missing, and it is not an attempt. Move the retry behind this pass by
+                                // the delay its attempts so far already earned, so oldest-first selection reaches later due
+                                // retries instead of choosing the same unavailable rows on every pass.
+                                let delayedAt =
+                                    getCurrentInstant()
+                                        .Plus(Duration.FromSeconds(float (retryDelaySeconds (max 1 delivery.AttemptCount) rule.RetryPolicy)))
+
+                                let deferredUntil = if delayedAt > dueAt then delayedAt else dueAt.Plus(Duration.Epsilon)
+
+                                logger.LogWarning(
+                                    ex,
+                                    "Could not recheck the source of webhook delivery {WebhookDeliveryId}; the retry is deferred to {NextAttemptAt}.",
+                                    delivery.WebhookDeliveryId,
+                                    deferredUntil
+                                )
+
+                                WebhookStore.upsertDelivery
+                                    { delivery with
+                                        NextAttemptAt = Option.Some deferredUntil
+                                        LastError = Option.Some(trimError "The delivery source could not be checked; the delivery is scheduled for retry.")
+                                    }
+                                |> ignore
+
+                                result <- { result with SkippedCount = result.SkippedCount + 1 }
+                            | Ok false ->
+                                WebhookStore.upsertDelivery
+                                    { delivery with
+                                        Status = WebhookDeliveryStatus.DeadLettered
+                                        NextAttemptAt = Option.None
+                                        LastError = Some(trimError "Retry stopped because the delivery source is no longer available.")
+                                    }
+                                |> ignore
 
                                 result <- { result with ProcessedCount = result.ProcessedCount + 1; FailedCount = result.FailedCount + 1 }
-                            | Ok validatedUrl ->
-                                let! updatedDelivery = sendDeliveryAttempt logger transport rule validatedUrl payloadJson delivery cancellationToken
+                            | Ok true ->
+                                match validateDeliveryUrl hostEnvironment configuration rule with
+                                | Error failure ->
+                                    recordValidationFailure logger rule delivery failure
 
-                                result <-
-                                    match updatedDelivery.Status with
-                                    | WebhookDeliveryStatus.Succeeded ->
-                                        { result with ProcessedCount = result.ProcessedCount + 1; DeliveredCount = result.DeliveredCount + 1 }
-                                    | WebhookDeliveryStatus.RetryScheduled ->
-                                        { result with ProcessedCount = result.ProcessedCount + 1; RescheduledCount = result.RescheduledCount + 1 }
-                                    | _ -> { result with ProcessedCount = result.ProcessedCount + 1; FailedCount = result.FailedCount + 1 }
+                                    result <- { result with ProcessedCount = result.ProcessedCount + 1; FailedCount = result.FailedCount + 1 }
+                                | Ok validatedUrl ->
+                                    let! updatedDelivery = sendDeliveryAttempt logger transport rule validatedUrl payloadJson delivery cancellationToken
+
+                                    result <-
+                                        match updatedDelivery.Status with
+                                        | WebhookDeliveryStatus.Succeeded ->
+                                            { result with ProcessedCount = result.ProcessedCount + 1; DeliveredCount = result.DeliveredCount + 1 }
+                                        | WebhookDeliveryStatus.RetryScheduled ->
+                                            { result with ProcessedCount = result.ProcessedCount + 1; RescheduledCount = result.RescheduledCount + 1 }
+                                        | _ -> { result with ProcessedCount = result.ProcessedCount + 1; FailedCount = result.FailedCount + 1 }
                         | _ ->
                             WebhookStore.upsertDelivery
                                 { delivery with
@@ -567,42 +800,58 @@ module WebhookDispatch =
             return result
         }
 
-    /// Coordinates dispatch committed event async processing for Grace Server.
-    let dispatchCommittedEventAsync
+    /// Dispatches a committed event to every enabled matching rule. The event-level current-source read gates the
+    /// whole dispatch, and `recheckSource` runs again for each rule just before its initial delivery.
+    let dispatchCommittedEventAsyncWithCurrentVisibility
         (logger: ILogger)
         (configuration: IConfiguration)
         (hostEnvironment: IHostEnvironment)
         (transport: IOutboundWebhookTransport)
+        (recheckSource: DeliverySourceRecheck)
+        currentSourceAllowsProjection
         (graceEvent: GraceEvent)
         (cancellationToken: CancellationToken)
         =
         task {
             try
-                match tryCreateDispatchEvent graceEvent with
+                match tryCreateDispatchEvent currentSourceAllowsProjection graceEvent with
                 | Option.None -> return DispatchResult.Empty
                 | Option.Some (definition, scope, dedupeKey, payloadJson) ->
                     let rules = WebhookStore.listEnabledRulesForEvent scope definition.Name definition.Version
                     let mutable deliveredCount = 0
                     let mutable failedCount = 0
                     let mutable duplicateCount = 0
+                    let mutable suppressedCount = 0
                     let mutable index = 0
 
                     while index < rules.Count do
                         cancellationToken.ThrowIfCancellationRequested()
 
-                        let! result = deliverRule logger configuration hostEnvironment transport definition dedupeKey payloadJson rules[index] cancellationToken
+                        let! result =
+                            deliverRule
+                                logger
+                                configuration
+                                hostEnvironment
+                                transport
+                                recheckSource
+                                definition
+                                dedupeKey
+                                payloadJson
+                                rules[index]
+                                cancellationToken
 
                         match result with
-                        | Choice1Of2 true -> deliveredCount <- deliveredCount + 1
-                        | Choice1Of2 false -> failedCount <- failedCount + 1
-                        | Choice2Of2 true -> duplicateCount <- duplicateCount + 1
-                        | Choice2Of2 false -> ()
+                        | AttemptSucceeded -> deliveredCount <- deliveredCount + 1
+                        | AttemptFailed -> failedCount <- failedCount + 1
+                        | DuplicateDelivery -> duplicateCount <- duplicateCount + 1
+                        | SourceSuppressed -> suppressedCount <- suppressedCount + 1
+                        | SourceCheckDeferred -> ()
 
                         index <- index + 1
 
                     return
                         {
-                            DeliveryCount = rules.Count - duplicateCount
+                            DeliveryCount = rules.Count - duplicateCount - suppressedCount
                             DeliveredCount = deliveredCount
                             FailedCount = failedCount
                             SkippedDuplicateCount = duplicateCount
@@ -614,16 +863,17 @@ module WebhookDispatch =
                 return DispatchResult.Empty
         }
 
-    /// Coordinates drain scheduled retries once async processing for Grace Server.
+    /// Runs one pass over scheduled retries that are due now, rechecking each delivery's source first.
     let drainScheduledRetriesOnceAsync
         (logger: ILogger)
         (configuration: IConfiguration)
         (hostEnvironment: IHostEnvironment)
         (transport: IOutboundWebhookTransport)
+        (recheckSource: DeliverySourceRecheck)
         maxDeliveries
         (cancellationToken: CancellationToken)
         =
-        processScheduledRetriesAsync logger configuration hostEnvironment transport (getCurrentInstant ()) maxDeliveries cancellationToken
+        processScheduledRetriesAsync logger configuration hostEnvironment transport recheckSource (getCurrentInstant ()) maxDeliveries cancellationToken
 
 /// Represents webhook retry hosted service used by Grace Server APIs and background services.
 type WebhookRetryHostedService
@@ -637,13 +887,23 @@ type WebhookRetryHostedService
 
     let pollIntervalSeconds = max 1 (configuration.GetValue<int>("grace:webhooks:retryProcessor:pollIntervalSeconds", 30))
     let initialDelaySeconds = max 0 (configuration.GetValue<int>("grace:webhooks:retryProcessor:initialDelaySeconds", 5))
-    let maxDeliveriesPerTick = max 1 (configuration.GetValue<int>("grace:webhooks:retryProcessor:maxDeliveriesPerTick", 25))
+
+    let maxDeliveriesPerTick =
+        max 1 (configuration.GetValue<int>("grace:webhooks:retryProcessor:maxDeliveriesPerTick", WebhookDispatch.DefaultMaxRetryDeliveriesPerTick))
+
     let pollInterval = TimeSpan.FromSeconds(float pollIntervalSeconds)
     let initialDelay = TimeSpan.FromSeconds(float initialDelaySeconds)
 
     /// Internal entry point used by tests to execute one webhook dispatch pass with supplied dependencies.
     member internal _.DrainOnceAsync(cancellationToken: CancellationToken) =
-        WebhookDispatch.drainScheduledRetriesOnceAsync logger configuration hostEnvironment transport maxDeliveriesPerTick cancellationToken
+        WebhookDispatch.drainScheduledRetriesOnceAsync
+            logger
+            configuration
+            hostEnvironment
+            transport
+            WebhookDispatch.recheckDeliverySourceAsync
+            maxDeliveriesPerTick
+            cancellationToken
 
     /// Runs the hosted webhook dispatcher loop until cancellation or host shutdown.
     override this.ExecuteAsync(stoppingToken: CancellationToken) =

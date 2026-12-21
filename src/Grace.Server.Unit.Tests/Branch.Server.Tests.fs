@@ -3323,6 +3323,7 @@ type ReferenceLibraryAnchorProofTests() =
                 { new Grace.Server.Security.IGracePermissionEvaluator with
                     member _.CheckForRouteAsync(_, _, _, _) = failwith "Unexpected route check in direct handler."
                     member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Unexpected caller visibility check in direct handler."
+                    member _.ReadScopeAssignmentsAsync(_, _) = failwith "Unexpected shared assignment read."
 
                     member _.CheckAsync(_, _, _, _) =
                         Task.FromResult(Grace.Server.Security.Decided(Grace.Types.Authorization.Denied "The test caller has no branch administration."))
@@ -4095,6 +4096,7 @@ type FreshRepositoryDefaultConnectTests() =
                 { new Grace.Server.Security.IGracePermissionEvaluator with
                     member _.CheckForRouteAsync(_, _, _, _) = failwith "Unexpected route check in the direct handler."
                     member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Unexpected caller visibility check in the direct handler."
+                    member _.ReadScopeAssignmentsAsync(_, _) = failwith "Unexpected shared assignment read."
 
                     member _.CheckAsync(_, _, _, _) =
                         Task.FromResult(Grace.Server.Security.Decided(Grace.Types.Authorization.Denied "The test caller has no Repository administration."))
@@ -5070,6 +5072,7 @@ type BranchGetReferenceRouteTests() =
                 { new Grace.Server.Security.IGracePermissionEvaluator with
                     member _.CheckForRouteAsync(_, _, _, _) = failwith "Unexpected route check in direct handler."
                     member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Unexpected caller visibility check in direct handler."
+                    member _.ReadScopeAssignmentsAsync(_, _) = failwith "Unexpected shared assignment read."
 
                     member _.CheckAsync(_, _, _, _) =
                         Task.FromResult(Grace.Server.Security.Decided(Grace.Types.Authorization.Denied "The test caller has no branch administration."))

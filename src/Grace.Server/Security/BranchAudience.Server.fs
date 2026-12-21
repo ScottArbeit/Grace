@@ -193,6 +193,44 @@ module BranchAudience =
                 return! decideWithBranchAudience context branchDto decide (fun observable -> observable.Length = liveReferences.Length)
         }
 
+    /// Decides, from assignments already read at the Branch's scopes, whether one identity can observe a live Reference
+    /// through its Branch, by the same rule as `canObserveReferenceInBranch`. RepositoryAdmin is checked from the
+    /// Repository's scopes only, and a Branch-scope role from the Branch's own assignments, so this runs no Cosmos DB
+    /// query and makes no read. Each rule only widens what the identity observes, so deciding with every fact at once
+    /// gives the same answer as the least-authority order.
+    let canObserveReferenceInBranchFrom
+        (assignments: ScopeAssignments)
+        (principal: Security.Claims.ClaimsPrincipal)
+        (branchDto: BranchDto)
+        (referenceDto: ReferenceDto)
+        =
+        let principals = PrincipalMapper.getPrincipals principal
+        let repository = Resource.Repository(branchDto.OwnerId, branchDto.OrganizationId, branchDto.RepositoryId)
+        let branchScope = Scope.Branch(branchDto.OwnerId, branchDto.OrganizationId, branchDto.RepositoryId, branchDto.BranchId)
+
+        let hasRepositoryAdministration =
+            match ScopeAssignments.check principals (PrincipalMapper.getEffectiveClaims principal) Operation.RepositoryAdmin repository assignments with
+            | Allowed _ -> true
+            | Denied _ -> false
+
+        let caller =
+            { VisibilityCallerAudience.Anonymous with
+                UserId =
+                    PrincipalMapper.tryGetUserId principal
+                    |> Option.map UserId
+                HasRepositoryAdministration = hasRepositoryAdministration
+            }
+
+        let audience =
+            { VisibilityResourceAudience.None with
+                HasBranchScopeRole =
+                    ScopeAssignments.at branchScope assignments
+                    |> List.exists (fun assignment -> principals |> List.contains assignment.Principal)
+            }
+
+        VisibilityAuthorization.canObserveBranch caller (fun _ -> audience) (branchResource branchDto)
+        && VisibilityAuthorization.canObserveBranchReference caller (fun _ -> audience) (referenceResource { referenceDto with DeletedAt = None })
+
     /// Checks whether the caller can observe one Reference through its Branch.
     let canObserveReferenceInBranch (context: HttpContext) (branchDto: BranchDto) (referenceDto: ReferenceDto) =
         task {

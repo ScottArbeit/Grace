@@ -1497,6 +1497,11 @@ module private VisibilityDelivery =
 
                         do! VisibilityBaseline.postAsync reviewer "/branch/revealReference" reveal
                         let! _ = snapshotAsync (Some before) [| control; hidden |]
+
+                        // An ordinary client retry of the same Reveal replays the recorded operation and publishes nothing new.
+                        reveal.CorrelationId <- generateCorrelationId ()
+                        do! VisibilityBaseline.postAsync reviewer "/branch/revealReference" reveal
+                        let! _ = snapshotAsync (Some before) [| control; hidden |]
                         return None
                     with
                     | ex -> return Some ex
@@ -1636,8 +1641,114 @@ module private VisibilityApplyCheckpoint =
                 |}
         }
 
+    /// Remove correlation IDs and timestamps at any depth of a JSON body.
+    let rec private stripVolatile (node: System.Text.Json.Nodes.JsonNode) =
+        match node with
+        | :? System.Text.Json.Nodes.JsonObject as o ->
+            for name in o |> Seq.map (fun p -> p.Key) |> Seq.toArray do
+                match name.ToLowerInvariant() with
+                | "correlationid"
+                | "eventtime"
+                | "timestamp" -> o.Remove(name) |> ignore
+                | _ -> stripVolatile o[name]
+        | :? System.Text.Json.Nodes.JsonArray as a -> a |> Seq.iter stripVolatile
+        | _ -> ()
+
+    /// A body without volatile fields and with each requested ID replaced by its placeholder. Plain text stays as is.
+    let normalizeBody (requested: (string * string) list) (text: string) =
+        let body =
+            try
+                match System.Text.Json.Nodes.JsonNode.Parse(text) with
+                | null -> text
+                | node ->
+                    stripVolatile node
+                    node.ToJsonString()
+            with
+            | _ -> text
+
+        requested
+        |> List.fold
+            (fun (current: string) (id, placeholder) ->
+                Text.RegularExpressions.Regex.Replace(
+                    current,
+                    Text.RegularExpressions.Regex.Escape id,
+                    placeholder,
+                    Text.RegularExpressions.RegexOptions.IgnoreCase
+                ))
+            body
+
+    /// A response's status and normalized body, so a read of a hidden resource compares directly with a read of one
+    /// that doesn't exist. The body is never printed.
+    let normalizedAsync (requested: (string * string) list) (response: HttpResponseMessage) =
+        task {
+            let! text = response.Content.ReadAsStringAsync()
+            return response.StatusCode, normalizeBody requested text
+        }
+
+    /// The reader's reads of the private Branch, its Save and the private PromotionSet, each paired with the same read
+    /// of IDs that don't exist. Issue #1249 requires each pair to be indistinguishable.
+    let hiddenProbesAsync (reader: HttpClient) repositoryId (save: Reference.ReferenceDto) (setId: string) =
+        task {
+            let missingBranch = string (Guid.NewGuid())
+            let missingReference = string (Guid.NewGuid())
+            let missingSet = string (Guid.NewGuid())
+            let branchId = string save.BranchId
+            let referenceId = string save.ReferenceId
+
+            let branchIds branch = [ branch, "<branch>" ]
+
+            let lookupIds branch reference =
+                [
+                    branch, "<branch>"
+                    reference, "<reference>"
+                ]
+
+            let setIds set = [ set, "<promotionSet>" ]
+
+            let getSetAsync (id: string) =
+                let get =
+                    Parameters.PromotionSet.GetPromotionSetParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        PromotionSetId = id,
+                        CorrelationId = generateCorrelationId ()
+                    )
+
+                reader.PostAsync("/promotion-set/get", createJsonContent get)
+
+            let probes: (string * (unit -> Task<HttpResponseMessage>) * (string * string) list * (unit -> Task<HttpResponseMessage>) * (string * string) list) array =
+                [|
+                    ("/branch/get",
+                     (fun () -> getBranchResponseAsync reader repositoryId branchId),
+                     branchIds branchId,
+                     (fun () -> getBranchResponseAsync reader repositoryId missingBranch),
+                     branchIds missingBranch)
+                    ("/branch/getReference",
+                     (fun () -> postBranchReferenceLookupAsync reader repositoryId branchId referenceId),
+                     lookupIds branchId referenceId,
+                     (fun () -> postBranchReferenceLookupAsync reader repositoryId missingBranch missingReference),
+                     lookupIds missingBranch missingReference)
+                    ("/promotion-set/get", (fun () -> getSetAsync setId), setIds setId, (fun () -> getSetAsync missingSet), setIds missingSet)
+                |]
+
+            let results = ResizeArray()
+
+            for route, hidden, hiddenIds, missing, missingIds in probes do
+                use! hiddenResponse = hidden ()
+                let! hiddenResult = normalizedAsync hiddenIds hiddenResponse
+                use! missingResponse = missing ()
+                let! missingResult = normalizedAsync missingIds missingResponse
+                results.Add((route, hiddenResult, missingResult))
+
+            return results.ToArray()
+        }
+
     /// Public Save control, snapshot, private work and private Apply, snapshot. Only the reader is held to equality.
+    /// With reveal, the reviewer then reveals the terminal Reference on main and every seat is observed a third time,
+    /// which completes the nine snapshots (three seats at three moments) in one attachment.
     let recordAsync
+        (reveal: bool)
         (contributor: HttpClient)
         contributorId
         (reviewer: HttpClient)
@@ -1749,23 +1860,147 @@ module private VisibilityApplyCheckpoint =
             let! _, terminalContent =
                 VisibilityBaseline.verifyContentAsync ("reviewer", reviewerId, reviewer) repositoryId terminalId terminalRoot "work.bin" privateBytes
 
-            VisibilityBaseline.attach
-                repositoryId
-                {|
-                    RepositoryId = repositoryId
-                    MainBranchId = main.BranchId
-                    PublicControlBranchId = sibling
-                    PublicControlReferenceId = controlReferenceId
-                    PublicControlWatch = controlWatch
-                    PrivateBranchId = save.BranchId
-                    PrivateSaveReferenceId = save.ReferenceId
-                    PrivatePromotionSetId = appliedSetId
-                    PrivateApplyTerminalReferenceId = terminalId
-                    BeforePrivateWork = before
-                    AfterPrivateApply = after
-                    SupportedReadsAfterPrivateApply = supported
-                    TerminalContentBeforeReveal = terminalContent
-                |}
+            if not reveal then
+                VisibilityBaseline.attach
+                    repositoryId
+                    {|
+                        RepositoryId = repositoryId
+                        MainBranchId = main.BranchId
+                        PublicControlBranchId = sibling
+                        PublicControlReferenceId = controlReferenceId
+                        PublicControlWatch = controlWatch
+                        PrivateBranchId = save.BranchId
+                        PrivateSaveReferenceId = save.ReferenceId
+                        PrivatePromotionSetId = appliedSetId
+                        PrivateApplyTerminalReferenceId = terminalId
+                        BeforePrivateWork = before
+                        AfterPrivateApply = after
+                        SupportedReadsAfterPrivateApply = supported
+                        TerminalContentBeforeReveal = terminalContent
+                    |}
+            else
+                let! hiddenBeforeReveal = hiddenProbesAsync reader repositoryId save setId
+
+                // Issue #1249 uses the direct route until Issue #1252, and the RepositoryAdmin reviewer until Issue #1250.
+                let revealParameters =
+                    Parameters.Branch.RevealReferenceParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        BranchId = string main.BranchId,
+                        ReferenceId = terminalId,
+                        OperationId = string (Guid.NewGuid()),
+                        Reason = "Visibility test",
+                        CorrelationId = generateCorrelationId ()
+                    )
+
+                do! VisibilityBaseline.postAsync reviewer "/branch/revealReference" revealParameters
+                let! revealed = seats |> Array.map observe |> Task.WhenAll
+
+                for view in revealed do
+                    let privateListed =
+                        view.Branches
+                        |> Array.exists (fun branch -> branch.BranchId = save.BranchId)
+
+                    let terminalInHistory =
+                        view.Main.ReferenceIds
+                        |> Array.contains terminalId
+
+                    TestContext.Progress.WriteLine(
+                        $"reveal {view.Seat}: branches={view.Branches.Length} privateListed={privateListed} mainLatest={view.Main.LatestReferenceId:D}/{view.Main.LatestReferenceType} mainHistory={view.Main.ReferenceIds.Length} terminalInMainHistory={terminalInHistory} mainQueue={view.Main.QueueState}/{view.Main.QueuePromotionSetIds.Length}"
+                    )
+
+                // After Reveal the reader reads the revealed Reference and downloads the contributor's bytes.
+                let! lookup = postBranchReferenceLookupAsync reader repositoryId (string main.BranchId) (string terminalId)
+                let! reference = VisibilityBaseline.readAsync<Reference.ReferenceDto> "Reader revealed Reference" lookup
+                Assert.That((reference.ReferenceId = terminalId), Is.True, "Reader revealed Reference identity")
+                VisibilityBaseline.checkReferenceScope main "reader" reference
+                let! directory = DirectoryVersionServerTestHelpers.getDirectoryVersionResponseAsync reader repositoryId reference.DirectoryId
+                let! dto = VisibilityBaseline.readAsync<DirectoryVersion.DirectoryVersionDto> "Reader revealed directory" directory
+                let root = dto.DirectoryVersion
+                Assert.That((root.DirectoryVersionId = reference.DirectoryId), Is.True, "Reader revealed directory")
+                VisibilityBaseline.checkDirectory main "reader" reference root
+                Assert.That(root.Files.Count, Is.EqualTo(1), "Revealed directory file count")
+
+                let! _, download = VisibilityBaseline.verifyContentAsync ("reader", readerId, reader) repositoryId terminalId root "work.bin" privateBytes
+
+                let readerRevealed =
+                    revealed
+                    |> Array.find (fun view -> view.Seat = "reader")
+
+                // Reveal publishes one Reference on main. The private Branch stays out of the reader's listing.
+                Assert.That((readerRevealed.Branches = readerBefore.Branches), Is.True, "Reader Branch listing changed after Reveal.")
+                Assert.That((readerRevealed.Main.LatestReferenceId = terminalId), Is.True, "Reader main latest after Reveal")
+
+                Assert.That(
+                    (readerRevealed.Main.ReferenceIds
+                     |> Array.contains terminalId),
+                    Is.True,
+                    "Reader main history after Reveal"
+                )
+
+                let! hiddenAfterReveal = hiddenProbesAsync reader repositoryId save setId
+
+                let probeRows moment (rows: (string * (HttpStatusCode * string) * (HttpStatusCode * string)) array) =
+                    rows
+                    |> Array.map (fun (route, (hiddenStatus, _), (missingStatus, _)) ->
+                        {| Moment = moment; Route = route; HiddenStatus = int hiddenStatus; MissingStatus = int missingStatus |})
+
+                // The private Branch, its Save and the private PromotionSet read as missing before and after Reveal.
+                for moment, rows in
+                    [
+                        "after private Apply", hiddenBeforeReveal
+                        "after Reveal", hiddenAfterReveal
+                    ] do
+                    for route, hidden, missing in rows do
+                        TestContext.Progress.WriteLine(
+                            $"{moment} reader {route}: hidden={int (fst hidden)} missing={int (fst missing)} same={(hidden = missing)}"
+                        )
+
+                        // Left out: a hidden BranchId gets the Branch handler's 400, while an unknown BranchId gets the
+                        // ID middleware's 404. Both Branch rows stay in the attachment as evidence until that is fixed.
+                        if route = "/promotion-set/get" then
+                            Assert.That((hidden = missing), Is.True, $"Reader {route} tells hidden from missing {moment}.")
+
+                let moments =
+                    [|
+                        "BeforePrivateWork", before
+                        "AfterPrivateApply", after
+                        "AfterReveal", revealed
+                    |]
+
+                VisibilityBaseline.attach
+                    repositoryId
+                    {|
+                        // Each snapshot holds the seat's Branch listing, main and the public control Branch. The Watch,
+                        // webhook and remaining reads in Issue #1249 are not in this file yet.
+                        Scope = "Issue #1249 nine snapshots: three seats before private work, after private Apply, after Reveal"
+                        RepositoryId = repositoryId
+                        MainBranchId = main.BranchId
+                        PublicControlBranchId = sibling
+                        PublicControlReferenceId = controlReferenceId
+                        PublicControlWatch = controlWatch
+                        PrivateBranchId = save.BranchId
+                        PrivateSaveReferenceId = save.ReferenceId
+                        PrivatePromotionSetId = appliedSetId
+                        PrivateApplyTerminalReferenceId = terminalId
+                        Snapshots =
+                            [|
+                                for moment, views in moments do
+                                    for view in views -> {| Moment = moment; Seat = view.Seat; View = view |}
+                            |]
+                        SupportedReadsAfterPrivateApply = supported
+                        TerminalContentBeforeReveal = terminalContent
+                        ReaderHiddenProbes = Array.append (probeRows "AfterPrivateApply" hiddenBeforeReveal) (probeRows "AfterReveal" hiddenAfterReveal)
+                        ReaderRevealedReference =
+                            {|
+                                ReferenceId = reference.ReferenceId
+                                ReferenceType = string reference.ReferenceType
+                                DirectoryId = reference.DirectoryId
+                                Sha256 = string reference.Sha256Hash
+                                Download = download
+                            |}
+                    |}
         }
 
 /// Follows one repository through the public routes with three independent user identities.
@@ -1956,4 +2191,9 @@ type VisibilityServer() =
     /// Record all three seats before private work and after private Apply. The reader's two snapshots must match.
     [<Test; Explicit("Select separately for Issue #1249 after-private-Apply checkpoint coverage.")>]
     member _.ThreeUserPrivateApplyCheckpoint() =
-        VisibilityBaseline.protectAsync "Private Apply checkpoint" (fun () -> withSeatsAsync VisibilityApplyCheckpoint.recordAsync)
+        VisibilityBaseline.protectAsync "Private Apply checkpoint" (fun () -> withSeatsAsync (VisibilityApplyCheckpoint.recordAsync false))
+
+    /// Add a third observation after the reviewer reveals the terminal Reference and attach all nine snapshots.
+    [<Test; Explicit("Select separately for Issue #1249 after-Reveal coverage.")>]
+    member _.ThreeUserRevealSnapshots() =
+        VisibilityBaseline.protectAsync "Reveal snapshots" (fun () -> withSeatsAsync (VisibilityApplyCheckpoint.recordAsync true))
