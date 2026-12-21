@@ -25,6 +25,7 @@
     <Compile Include="AppHostImages.Diagnostics.Tests.fs" />
     <Compile Include="AppHost.Wiring.Tests.fs" />
     <Compile Include="General.Server.Tests.fs" />
+    <Compile Include="TwoServer.Server.Tests.fs" />
     <Compile Include="DirectoryVersionSizeDiagnosis.Server.Tests.fs" />
     <Compile Include="TextContentSizeDiagnosis.Server.Tests.fs" />
     <Compile Include="ArtifactSizeDiagnosis.Server.Tests.fs" />
