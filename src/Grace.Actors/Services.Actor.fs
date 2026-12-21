@@ -6007,61 +6007,44 @@ module StateWriteOutcome =
         | Known
         /// The last write failed, and storage may or may not hold it.
         | Unknown
-        /// Storage holds this activation's state, but no read has returned it yet, so the ETag is out of date and the
-        /// next write must wait for a read that does.
-        | StoredButEtagStale
+        /// A conditional rewrite lost. Keep the original ETag across lagging or missing reads.
+        | AwaitingRead of originalEtag: string
 
-    /// Reads storage and keeps what it returns only if that is `expected`. A read that returns anything else came from a
-    /// replica that hasn't caught up: this restores `expected` and reports the ETag as still out of date.
-    let private refreshAsync (state: IPersistentState<List<'Event>>) (expected: List<'Event>) (sameEvent: 'Event -> 'Event -> bool) =
+    /// Both callers append one event per write. A different ETag alone could be an older replica.
+    /// Require a stored list that advanced past the pre-write count, whether this activation or another won.
+    let private refreshAsync (state: IPersistentState<List<'Event>>) originalEtag =
         task {
+            let intended = List<'Event>(state.State)
             do! state.ReadStateAsync()
-            let read = state.State
 
-            let holdsExpected =
-                not (isNull read)
-                && read.Count = expected.Count
-                && (expected.Count = 0
-                    || sameEvent read[read.Count - 1] expected[expected.Count - 1])
-
-            if holdsExpected then
+            if state.RecordExists
+               && not (String.IsNullOrEmpty state.Etag)
+               && state.Etag <> originalEtag
+               && not (isNull state.State)
+               && state.State.Count >= intended.Count then
                 return Known
             else
-                state.State <- expected
-                return StoredButEtagStale
+                state.State <- intended
+                return AwaitingRead originalEtag
         }
 
-    /// Learns what storage holds after a failed write, using the storage provider's ETag precondition. It writes this
-    /// activation's state again under the ETag from before the failed write. If that succeeds, the failed write never
-    /// landed and storage now holds this state. If the precondition fails, the failed write landed (or this write did,
-    /// and its own reply was lost), so storage holds this state either way, and a read refreshes the ETag. Only a read
-    /// that returns this state is trusted. A first write has no earlier ETag to test, so it is read back instead.
-    /// Writes whose reply arrives never come here, so a healthy write costs nothing more.
-    let resolveAsync (state: IPersistentState<List<'Event>>) (knowledge: Knowledge) (sameEvent: 'Event -> 'Event -> bool) =
+    /// Retry an ambiguous append under its original ETag. If another write already committed, read
+    /// the saved events before deciding what to do next. First writes have no ETag to retry against.
+    let resolveAsync (state: IPersistentState<List<'Event>>) (knowledge: Knowledge) =
         task {
             match knowledge with
             | Known -> return Known
-            | StoredButEtagStale -> return! refreshAsync state (List<'Event>(state.State)) sameEvent
+            | AwaitingRead originalEtag -> return! refreshAsync state originalEtag
             | Unknown ->
-                if String.IsNullOrEmpty state.Etag then
+                let originalEtag = state.Etag
+
+                if String.IsNullOrEmpty originalEtag then
                     do! state.ReadStateAsync()
                     return Known
                 else
-                    let intended = List<'Event>(state.State)
-
-                    let! landed =
-                        task {
-                            try
-                                do! state.WriteStateAsync()
-                                return false
-                            with
-                            | :? Orleans.Storage.InconsistentStateException -> return true
-                        }
-
-                    if landed then return! refreshAsync state intended sameEvent else return Known
+                    try
+                        do! state.WriteStateAsync()
+                        return Known
+                    with
+                    | :? Orleans.Storage.InconsistentStateException -> return! refreshAsync state originalEtag
         }
-
-    /// Two events are the same stored event when they carry the same metadata.
-    let sameMetadata (left: EventMetadata) (right: EventMetadata) =
-        left.CorrelationId = right.CorrelationId
-        && left.Timestamp = right.Timestamp

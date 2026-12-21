@@ -1300,6 +1300,13 @@ module DirectoryVersion =
                             )
 
                         return Ok()
+                    | ReminderTypes.PhysicalDeletion, ReminderState.DirectoryVersionPhysicalDeletion reminderState when stateWrite <> StateWriteOutcome.Known ->
+                        // An unconfirmed condemn cannot authorize releasing any outgoing relationships.
+                        return
+                            Error(
+                                (GraceError.Create "DirectoryVersion state is still being confirmed after a failed write; retry." reminderState.CorrelationId)
+                                    .enhance ("IsRetryable", "true")
+                            )
                     | ReminderTypes.PhysicalDeletion, ReminderState.DirectoryVersionPhysicalDeletion reminderState ->
                         this.correlationId <- reminderState.CorrelationId
 
@@ -1336,16 +1343,6 @@ module DirectoryVersion =
                                 )
 
                                 return Ok()
-                            | ReadyToClear when stateWrite <> StateWriteOutcome.Known ->
-                                // Storage holds the condemn, but no read has returned it yet. Clearing under an
-                                // out-of-date ETag would fail, so this waits for a later pass.
-                                return
-                                    Error(
-                                        (GraceError.Create
-                                            "DirectoryVersion state is still being confirmed after a failed write; retry."
-                                            reminderState.CorrelationId)
-                                            .enhance ("IsRetryable", "true")
-                                    )
                             | ReadyToClear ->
                                 do! state.ClearStateAsync()
 
@@ -1379,15 +1376,12 @@ module DirectoryVersion =
                             )
                 }
 
-        /// Resolves a state write whose outcome is unknown before this activation acts on its state, admits a new
-        /// reference, or answers a read of it. Storage then holds this activation's state, including the failed write,
-        /// so a condemn whose write failed is durable before anything is released. Until storage answers, this throws.
+        /// Rebuilds the snapshot from the winning events. Until a read confirms them, keep the tentative
+        /// snapshot for validation and defer reclaim and further writes.
         member private this.EnsureStateResolvedAsync() : Task =
             task {
                 if stateWrite <> StateWriteOutcome.Known then
-                    let! knowledge =
-                        StateWriteOutcome.resolveAsync state stateWrite (fun (left: DirectoryVersionEvent) right ->
-                            StateWriteOutcome.sameMetadata left.Metadata right.Metadata)
+                    let! knowledge = StateWriteOutcome.resolveAsync state stateWrite
 
                     stateWrite <- knowledge
 
