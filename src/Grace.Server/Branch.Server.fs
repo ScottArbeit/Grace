@@ -3745,7 +3745,7 @@ module Branch =
                             (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
             }
 
-    /// Reveals one private reference after revalidating graph completeness and hidden-link safety.
+    /// Reveals one private reference the caller can observe, after revalidating graph completeness and hidden-link safety.
     let RevealReference: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
             task {
@@ -3790,12 +3790,30 @@ module Branch =
                             let referenceActorProxy = Reference.CreateActorProxy parameters.ReferenceId repositoryId correlationId
                             let! referenceDto = referenceActorProxy.Get correlationId
 
+                            let referenceIsOnBranch =
+                                referenceDto.ReferenceId <> ReferenceId.Empty
+                                && referenceDto.RepositoryId = repositoryId
+                                && referenceDto.BranchId = graceIds.BranchId
+
+                            // The caller must observe the named Reference itself, whatever its links (Issue #1251). Reads
+                            // use the same Branch-reference rule, and a Reference the caller can't observe answers as
+                            // missing. It runs only for a Reference on this Branch, after the existence checks.
+                            let! referenceIsObservable =
+                                if referenceIsOnBranch then
+                                    BranchAudience.canObserveReferenceInBranch context branchDto referenceDto
+                                else
+                                    Task.FromResult false
+
                             if referenceDto.ReferenceId = ReferenceId.Empty then
                                 return!
                                     context
                                     |> result400BadRequest (badRequest (ReferenceError.getErrorMessage ReferenceError.ReferenceIdDoesNotExist))
                             elif referenceDto.RepositoryId <> repositoryId
                                  || referenceDto.BranchId <> graceIds.BranchId then
+                                return!
+                                    context
+                                    |> result400BadRequest (badRequest (ReferenceError.getErrorMessage ReferenceError.ReferenceIdDoesNotExist))
+                            elif not referenceIsObservable then
                                 return!
                                     context
                                     |> result400BadRequest (badRequest (ReferenceError.getErrorMessage ReferenceError.ReferenceIdDoesNotExist))
