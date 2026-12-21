@@ -860,20 +860,17 @@ module Branch =
         | Some ResourceOwnership.ContributorOwned when not contributorOwnedWorkEnabled -> Some BranchError.ContributorOwnedWorkIsNotEnabled
         | _ -> None
 
-    /// Resolves the branch visibility default from repository policy and explicit route input.
-    let private resolveBranchVisibility (repositoryType: RepositoryType) (ownership: ResourceOwnership) (visibilityInput: string) =
-        match tryParseVisibilityInput visibilityInput with
-        | Some visibility -> visibility
-        | None ->
-            match ownership, repositoryType with
-            | ResourceOwnership.ContributorOwned, _ -> ResourceVisibility.Private
-            | _, RepositoryType.Public -> ResourceVisibility.Public
-            | _, RepositoryType.Private -> ResourceVisibility.Private
+    /// Resolves validated inputs together so omitted ownership follows the same rule as explicit RepositoryOwned.
+    let internal resolveBranchVisibility repositoryType ownershipInput visibilityInput =
+        let ownership =
+            tryParseOwnershipInput ownershipInput
+            |> Option.defaultValue ResourceOwnership.RepositoryOwned
 
-    /// Resolves the branch ownership default from explicit route input.
-    let private resolveBranchOwnership ownershipInput =
-        tryParseOwnershipInput ownershipInput
-        |> Option.defaultValue ResourceOwnership.RepositoryOwned
+        match repositoryType, ownership, tryParseVisibilityInput visibilityInput with
+        | RepositoryType.Public, ResourceOwnership.RepositoryOwned, Some ResourceVisibility.Private ->
+            Error "A RepositoryOwned Branch in a Public Repository must be Public."
+        | RepositoryType.Public, ResourceOwnership.RepositoryOwned, _ -> Ok(ResourceVisibility.Public, ownership)
+        | _, _, visibility -> Ok(Option.defaultValue ResourceVisibility.Private visibility, ownership)
 
     /// Gets try get based on reference id data needed by the server flow.
     let tryGetBasedOnReferenceId (referenceDto: Reference.ReferenceDto) =
@@ -2064,6 +2061,32 @@ module Branch =
                 /// Implements command for the server request pipeline.
                 let command (parameters: CreateBranchParameters) =
                     task {
+                        /// Builds the command only after the parent and Repository policy have been checked.
+                        let create parentId basedOn visibility ownership creator =
+                            BranchCommand.Create(
+                                graceIds.BranchId,
+                                BranchName parameters.BranchName,
+                                parentId,
+                                basedOn,
+                                parameters.ReferenceId,
+                                graceIds.OwnerId,
+                                graceIds.OrganizationId,
+                                graceIds.RepositoryId,
+                                parameters.InitialPermissions,
+                                visibility,
+                                ownership,
+                                creator
+                            )
+
+                        // The command pipeline returns a recorded error before dispatching the placeholder.
+                        let refused () =
+                            create
+                                Constants.DefaultParentBranchId
+                                ReferenceId.Empty
+                                ResourceVisibility.Private
+                                ResourceOwnership.RepositoryOwned
+                                (UserId String.Empty)
+
                         match! (resolveBranchId
                                     graceIds.OwnerId
                                     graceIds.OrganizationId
@@ -2079,49 +2102,25 @@ module Branch =
                                 Grace.Actors.Extensions.ActorProxy.Repository.CreateActorProxy graceIds.RepositoryId parameters.CorrelationId
 
                             let! repositoryDto = repositoryActorProxy.Get parameters.CorrelationId
-                            let ownership = resolveBranchOwnership parameters.Ownership
-                            let visibility = resolveBranchVisibility repositoryDto.RepositoryType ownership parameters.Visibility
 
-                            let creatorUserId =
-                                PrincipalMapper.tryGetUserId context.User
-                                |> Option.map UserId
-                                |> Option.defaultValue (UserId String.Empty)
+                            match resolveBranchVisibility repositoryDto.RepositoryType parameters.Ownership parameters.Visibility with
+                            | Error message ->
+                                let error = GraceError.Create message parameters.CorrelationId
+                                error.Properties[ "Path" ] <- context.Request.Path.Value
+                                context.Items[ branchHashLookupErrorItemKey ] <- error
+                                return refused ()
+                            | Ok (visibility, ownership) ->
+                                let creator =
+                                    PrincipalMapper.tryGetUserId context.User
+                                    |> Option.map UserId
+                                    |> Option.defaultValue (UserId String.Empty)
 
-                            let parentBranchActorProxy = Branch.CreateActorProxy parentBranchId repositoryId parameters.CorrelationId
-
-                            let! parentBranch = parentBranchActorProxy.Get parameters.CorrelationId
-
-                            return
-                                BranchCommand.Create(
-                                    graceIds.BranchId,
-                                    (BranchName parameters.BranchName),
-                                    parentBranchId,
-                                    parentBranch.BasedOn.ReferenceId,
-                                    parameters.ReferenceId,
-                                    graceIds.OwnerId,
-                                    graceIds.OrganizationId,
-                                    graceIds.RepositoryId,
-                                    parameters.InitialPermissions,
-                                    visibility,
-                                    ownership,
-                                    creatorUserId
-                                )
+                                let parent = Branch.CreateActorProxy parentBranchId repositoryId parameters.CorrelationId
+                                let! parentBranch = parent.Get parameters.CorrelationId
+                                return create parentBranchId parentBranch.BasedOn.ReferenceId visibility ownership creator
                         | None ->
-                            return
-                                BranchCommand.Create(
-                                    graceIds.BranchId,
-                                    (BranchName parameters.BranchName),
-                                    Constants.DefaultParentBranchId,
-                                    ReferenceId.Empty, // This is fucked.
-                                    parameters.ReferenceId,
-                                    graceIds.OwnerId,
-                                    graceIds.OrganizationId,
-                                    graceIds.RepositoryId,
-                                    parameters.InitialPermissions,
-                                    ResourceVisibility.Private,
-                                    ResourceOwnership.RepositoryOwned,
-                                    UserId String.Empty
-                                )
+                            setParentBranchDoesNotExistError context parameters.CorrelationId
+                            return refused ()
                     }
                     |> ValueTask<BranchCommand>
 

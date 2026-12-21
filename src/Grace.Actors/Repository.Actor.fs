@@ -43,6 +43,13 @@ open Grace.Shared.Services
 /// Groups Orleans actor helpers for repository keys, proxies, state, or workflow transitions.
 module Repository =
 
+    /// A Repository Create retry must replay the same Branch command after a Repository visibility change.
+    let internal initialBranchVisibility repositoryType recordedVisibility =
+        match recordedVisibility, repositoryType with
+        | Some visibility, _ -> visibility
+        | None, RepositoryType.Public -> ResourceVisibility.Public
+        | None, RepositoryType.Private -> ResourceVisibility.Private
+
     /// Derives a versioned deterministic actor identity from existing durable Repository workflow identity.
     let internal buildInitialWorkflowId role (repositoryId: RepositoryId) =
         let seed = $"grace.repository.initial-{role}.v1|{repositoryId:N}"
@@ -302,6 +309,21 @@ module Repository =
                                 let initialPromotionReferenceId = initialPromotionReferenceId repositoryId
                                 let branchActor = Branch.CreateActorProxy branchId repositoryDto.RepositoryId this.correlationId
 
+                                let! recordedVisibility =
+                                    task {
+                                        if matchingCreatedRetry then
+                                            let! events = branchActor.GetEvents this.correlationId
+
+                                            return
+                                                events
+                                                |> Seq.tryPick (fun event ->
+                                                    match event.Event with
+                                                    | Grace.Types.Branch.BranchEventType.Created (_, _, _, _, _, _, _, _, visibility, _, _) -> Some visibility
+                                                    | _ -> None)
+                                        else
+                                            return None
+                                    }
+
                                 // Only allow promotions and tags on the initial branch.
                                 let initialBranchPermissions =
                                     [|
@@ -321,7 +343,7 @@ module Repository =
                                         organizationId,
                                         repositoryId,
                                         initialBranchPermissions,
-                                        ResourceVisibility.Private,
+                                        initialBranchVisibility repositoryDto.RepositoryType recordedVisibility,
                                         ResourceOwnership.RepositoryOwned,
                                         UserId String.Empty
                                     )

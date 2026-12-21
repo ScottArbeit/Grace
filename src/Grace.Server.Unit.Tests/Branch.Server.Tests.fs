@@ -115,6 +115,47 @@ type BranchServerValidationTests() =
         parameters.Message <- "reference message"
         parameters
 
+    /// A retry must keep the first Branch's recorded visibility even after the Repository changes.
+    [<Test>]
+    member _.InitialBranchVisibilityFollowsRepositoryUntilCreated() =
+        let initial = Grace.Actors.Repository.initialBranchVisibility
+        Assert.That(initial RepositoryType.Public None, Is.EqualTo(ResourceVisibility.Public))
+        Assert.That(initial RepositoryType.Private None, Is.EqualTo(ResourceVisibility.Private))
+        Assert.That(initial RepositoryType.Public (Some ResourceVisibility.Private), Is.EqualTo(ResourceVisibility.Private))
+        Assert.That(initial RepositoryType.Private (Some ResourceVisibility.Public), Is.EqualTo(ResourceVisibility.Public))
+
+    /// Only ContributorOwned work may request Private visibility in a Public Repository.
+    [<Test>]
+    member _.PublicRepositoryRefusesPrivateRepositoryOwnedBranch() =
+        let resolve = Grace.Server.Branch.resolveBranchVisibility
+
+        for ownership in
+            [
+                ""
+                " RepositoryOwned "
+                "repositoryowned"
+            ] do
+            Assert.That(
+                resolve RepositoryType.Public ownership " private "
+                |> Result.isError,
+                Is.True
+            )
+
+            Assert.That(
+                resolve RepositoryType.Public ownership "",
+                Is.EqualTo(Ok(ResourceVisibility.Public, ResourceOwnership.RepositoryOwned): Result<_, string>)
+            )
+
+            Assert.That(
+                resolve RepositoryType.Private ownership "Private",
+                Is.EqualTo(Ok(ResourceVisibility.Private, ResourceOwnership.RepositoryOwned): Result<_, string>)
+            )
+
+        Assert.That(
+            resolve RepositoryType.Public "ContributorOwned" "Private",
+            Is.EqualTo(Ok(ResourceVisibility.Private, ResourceOwnership.ContributorOwned): Result<_, string>)
+        )
+
     /// Verifies that reference root locator validation rejects empty locator before command resolution.
     [<Test>]
     member _.``reference root locator validation rejects empty locator before command resolution``() =
