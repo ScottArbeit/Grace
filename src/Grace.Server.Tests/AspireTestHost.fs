@@ -1509,7 +1509,9 @@ module AspireTestHost =
 
             for annotation in primary.Annotations do
                 match annotation with
-                | :? EnvironmentCallbackAnnotation
+                | :? EnvironmentCallbackAnnotation as environment ->
+                    // Aspire caches each annotation's first evaluation. Share the callback, but evaluate it for each server.
+                    peer.Resource.Annotations.Add(EnvironmentCallbackAnnotation(environment.Callback))
                 | :? WaitAnnotation -> peer.Resource.Annotations.Add annotation
                 | _ -> ()
 

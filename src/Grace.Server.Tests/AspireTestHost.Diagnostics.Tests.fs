@@ -1,5 +1,6 @@
 namespace Grace.Server.TestDiagnostics
 
+open Aspire.Hosting
 open Aspire.Hosting.ApplicationModel
 open Aspire.Hosting.Testing
 open Azure.Messaging.ServiceBus.Administration
@@ -1475,6 +1476,68 @@ type TestRunIsolationTests() =
         finally
             if System.IO.Directory.Exists folder then
                 System.IO.Directory.Delete(folder, true)
+
+    /// Evaluate the primary first so Aspire's callback cache participates in the peer launch.
+    [<Test>]
+    member _.PeerReceivesLocalSettingsAfterPrimaryLaunch() =
+        readAppHostModelAsync
+            [
+                "GRACE_TESTING", "1"
+                "GRACE_TEST_RUN_ID", liveRunId
+                "GRACE_TEST_FIXED_PORTS", null
+                "ASPIRE_RESOURCE_MODE", "Local"
+            ]
+            (fun builder ->
+                // Use inert settings so Aspire can resolve the entire environment without running containers.
+                let primary =
+                    builder
+                        .CreateResourceBuilder(builder.Resources |> Seq.head)
+                        .ApplicationBuilder.AddContainer("model-primary", "unused")
+                        .WithEnvironment(Constants.EnvironmentVariables.DebugEnvironment, "Local")
+                        .WithEnvironment(Constants.EnvironmentVariables.AzureStorageConnectionString, "UseDevelopmentStorage=true")
+                        .WithEnvironment(Constants.EnvironmentVariables.AzureCosmosDBConnectionString, "model-cosmos")
+
+                AspireTestHost.configurePeer builder primary.Resource liveRunId true
+
+                let peer =
+                    builder.Resources
+                    |> Seq.find (fun resource -> resource.Name = "grace-server-peer")
+
+                /// Gather settings the same way Aspire does before starting each process.
+                let launch resource =
+                    let result =
+                        ExecutionConfigurationBuilder
+                            .Create(resource)
+                            .WithEnvironmentVariablesConfig()
+                            .BuildAsync(
+                                builder.ExecutionContext,
+                                Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance,
+                                Threading.CancellationToken.None
+                            )
+                            .GetAwaiter()
+                            .GetResult()
+
+                    if not (isNull result.Exception) then raise result.Exception
+
+                    result.EnvironmentVariables
+                    |> Seq.map (fun pair -> pair.Key, string pair.Value)
+                    |> Map.ofSeq
+
+                let original = launch primary.Resource
+                let forwarded = launch peer
+
+                for key in
+                    [
+                        Constants.EnvironmentVariables.DebugEnvironment
+                        Constants.EnvironmentVariables.AzureStorageConnectionString
+                        Constants.EnvironmentVariables.AzureCosmosDBConnectionString
+                    ] do
+                    Assert.That(
+                        forwarded.ContainsKey key
+                        && forwarded[key] = original[key],
+                        Is.True,
+                        key
+                    ))
 
     /// Exercises the actual AppHost callbacks without starting either server or allocating emulator endpoints.
     [<Test>]
