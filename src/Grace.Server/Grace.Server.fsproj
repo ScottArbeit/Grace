@@ -50,6 +50,7 @@
 	</ItemGroup>
 	<ItemGroup>
 		<Compile Include="ApplicationContext.Server.fs" />
+		<Compile Include="EventPublication.Server.fs" />
 		<Compile Include="Services.Server.fs" />
 		<Compile Include="Validations.Server.fs" />
 		<Compile Include="Security\PrincipalMapper.Server.fs" />
