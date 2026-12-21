@@ -10,6 +10,8 @@ open NodaTime
 open NUnit.Framework
 open System
 open System.Collections.Generic
+open Microsoft.Extensions.DependencyInjection
+open Orleans.Serialization
 
 /// Covers work Item Attachment Unit behavior in no-Aspire server unit tests.
 [<Parallelizable(ParallelScope.All)>]
@@ -441,3 +443,26 @@ type WorkItemAttachmentUnitTests() =
         let ownedOther = { ArtifactMetadata.Default with WorkItemId = Some workItemId; ArtifactType = ArtifactType.ValidationOutput }
         Assert.That(Grace.Actors.Artifact.isOwnedReviewerAttachment unowned, Is.False)
         Assert.That(Grace.Actors.Artifact.isOwnedReviewerAttachment ownedOther, Is.False)
+
+    /// The Artifact actor returns optional metadata. Both local copies and remote reads must retain the union case and custom kind.
+    [<Test>]
+    member _.ArtifactTransportPreservesGetResultTypes() =
+        use services = CounterOrleansSerialization.productionServices ()
+        let copier = services.GetRequiredService<DeepCopier<ArtifactMetadata option>>()
+
+        for kind in
+            [
+                ArtifactType.Other "Other"
+                ArtifactType.Other "custom-output"
+                ArtifactMetadata.Default.ArtifactType
+                ArtifactType.AgentSummary
+                ArtifactType.ConflictReport
+                ArtifactType.Prompt
+                ArtifactType.ValidationOutput
+                ArtifactType.ReviewNotes
+            ] do
+            let result = Some(metadata defaultArtifactId kind "text/plain" 16L (Instant.FromUtc(2026, 1, 1, 0, 0)))
+            let copied = copier.Copy(result)
+            let received = CounterOrleansSerialization.roundTrip services result
+            Assert.That(copied.Value.ArtifactType, Is.EqualTo(kind), "Artifact.Get deep copy")
+            Assert.That(received.Value.ArtifactType, Is.EqualTo(kind), "Artifact.Get wire round trip")

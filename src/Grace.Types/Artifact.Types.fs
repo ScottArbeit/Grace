@@ -11,8 +11,8 @@ open System.Runtime.Serialization
 /// Contains artifact helpers.
 module Artifact =
 
-    /// Represents artifact type.
-    [<KnownType("GetKnownTypes"); GenerateSerializer>]
+    /// Use the Grace JSON fallback for this union. The generated Orleans codec loses the case and custom kind.
+    [<KnownType("GetKnownTypes")>]
     type ArtifactType =
         | AgentSummary
         | ConflictReport
