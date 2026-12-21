@@ -2828,6 +2828,167 @@ type WorkItemLinksAuthorizationIntegrationTests() =
             let! listedAfterUnlink = isLinkedAndListedAsync privateSummaryId
             Assert.That(listedAfterUnlink, Is.True)
 
+            // Logical deletion keeps the creator in the audience. Treating it as absence would refuse this delete.
+            let removeSource = Grace.Shared.Parameters.PromotionSet.DeletePromotionSetParameters()
+            removeSource.OwnerId <- ownerId
+            removeSource.OrganizationId <- organizationId
+            removeSource.RepositoryId <- repositoryId
+            removeSource.PromotionSetId <- string promotionSetId
+            removeSource.Force <- true
+            removeSource.DeleteReason <- "verify retained audience"
+            removeSource.CorrelationId <- generateCorrelationId ()
+            let! removed = adminClient.PostAsync("/promotion-set/delete", createJsonContent removeSource)
+            Assert.That(removed.StatusCode, Is.EqualTo HttpStatusCode.OK)
+            let! known = WorkItemIntegrationHelpers.deleteWorkItemAttachmentResponseAsync creatorClient repositoryId workItemId privatePromptId "known"
+            let! knownStatus, _ = observeAsync "creator deletes after source logical deletion" known
+            Assert.That(knownStatus, Is.EqualTo HttpStatusCode.OK)
+            let! hidden = WorkItemIntegrationHelpers.undeleteWorkItemAttachmentResponseAsync outsiderClient repositoryId workItemId privatePromptId
+            let! hiddenResult = observeAsync "outsider undeletes after source logical deletion" hidden
+            Assert.That(hiddenResult, Is.EqualTo((missingUndeleteStatus, missingUndeleteError)))
+
+            // A malformed stamp, empty stream or failed deserialization must never grant admin cleanup.
+            // Only a missing record permits it, and a contributor must still see the unknown-attachment response.
+            let host = WorkItemIntegrationHelpers.getSharedHostState ()
+            use cosmos = AspireTestHost.createCosmosClient host
+            let container = cosmos.GetContainer(host.CosmosDatabaseName, host.CosmosContainerName)
+            TestContext.Progress.WriteLine($"Fixture topic {host.ServiceBusTopic}")
+            let corrupt = string (Guid.NewGuid())
+
+            /// Copy real envelopes to fresh keys so the first actor activation reads the seeded history.
+            let copyHistory (grain: string) (original: Guid) (newWorkItem: Guid) (template: Guid) (newArtifact: Guid) (stamp: string) =
+                task {
+                    let query =
+                        QueryDefinition("SELECT * FROM c WHERE c.PartitionKey = @repo AND c.PartitionKey2 = @grain AND c.PartitionKey3 = @id")
+                            .WithParameter("@repo", repositoryId)
+                            .WithParameter("@grain", grain)
+                            .WithParameter("@id", $"{original:N}")
+
+                    use iterator = container.GetItemQueryIterator<JsonElement>(query)
+                    let! page = iterator.ReadNextAsync()
+                    let mutable json = (Seq.exactlyOne page.Resource).GetRawText()
+
+                    for previous, replacement in
+                        [
+                            Guid.Parse workItemId, newWorkItem
+                            template, newArtifact
+                        ] do
+                        json <-
+                            json
+                                .Replace($"{previous:N}", $"{replacement:N}")
+                                .Replace(string previous, string replacement)
+
+                    let copy = Nodes.JsonNode.Parse(json).AsObject()
+
+                    for key in
+                        [
+                            "_rid"
+                            "_self"
+                            "_etag"
+                            "_attachments"
+                            "_ts"
+                        ] do
+                        copy.Remove key |> ignore
+
+                    if grain = "Artifact" then
+                        let created = copy[ "State" ].AsArray()[0]
+                        let properties = (created["Metadata"]["Properties"]).AsObject()
+                        properties["PromotionSetId"] <- Nodes.JsonValue.Create stamp
+                    elif grain = "PromotionSet" then
+                        copy["id"] <- Nodes.JsonValue.Create(
+                            copy["id"]
+                                .GetValue<string>()
+                                .Replace($"{original:N}", $"{Guid.Parse stamp:N}")
+                        )
+
+                        copy["PartitionKey3"] <- Nodes.JsonValue.Create($"{Guid.Parse stamp:N}")
+
+                        if stamp = corrupt then
+                            copy["State"] <- Nodes.JsonValue.Create "invalid event stream"
+                        else
+                            copy["State"] <- Nodes.JsonArray()
+
+                    let key =
+                        PartitionKeyBuilder()
+                            .Add(repositoryId)
+                            .Add(grain)
+                            .Add(copy[ "PartitionKey3" ].GetValue<string>())
+                            .Build()
+
+                    let! _ = container.CreateItemAsync(copy, key)
+                    return ()
+                }
+
+            let unreadable = string (Guid.NewGuid())
+            let absent = string (Guid.NewGuid())
+
+            for stamp in
+                [
+                    "malformed"
+                    string Guid.Empty
+                    unreadable
+                    corrupt
+                    absent
+                ] do
+                let item, artifact = Guid.NewGuid(), Guid.NewGuid()
+
+                if stamp = unreadable || stamp = corrupt then
+                    do! copyHistory "PromotionSet" promotionSetId item privateSummaryId artifact stamp
+
+                do! copyHistory "WorkItem" (Guid.Parse workItemId) item privateSummaryId artifact stamp
+                do! copyHistory "Artifact" privateSummaryId item privateSummaryId artifact stamp
+                let! stamps = WorkItemIntegrationHelpers.getArtifactCreatedStampsAsync repositoryId artifact
+                Assert.That(stamps, Is.EqualTo([| Some stamp |]))
+                let! before = countEventsAsync artifact
+                let refused = if stamp = absent then outsiderClient else adminClient
+                let! denied = WorkItemIntegrationHelpers.deleteWorkItemAttachmentResponseAsync refused repositoryId (string item) artifact "refused"
+
+                if stamp = corrupt then
+                    Assert.That(int denied.StatusCode, Is.GreaterThanOrEqualTo 500)
+                else
+                    let! result = observeAsync $"refused delete {stamp}" denied
+                    Assert.That(result, Is.EqualTo((missingDeleteStatus, missingDeleteError)))
+
+                let! after = countEventsAsync artifact
+                Assert.That(after, Is.EqualTo before)
+
+                if stamp = absent then
+                    let! deleted = WorkItemIntegrationHelpers.deleteWorkItemAttachmentResponseAsync adminClient repositoryId (string item) artifact "cleanup"
+                    let! status, _ = observeAsync "admin deletes after confirmed absence" deleted
+                    Assert.That(status, Is.EqualTo HttpStatusCode.OK, "Admin delete with confirmed missing source")
+                    let! count = countEventsAsync artifact
+                    Assert.That(count, Is.EqualTo(before + 1))
+
+                // Undelete checks IsDeleted before loading the source. Use the deleted prompt when delete was refused.
+                let! item, artifact =
+                    task {
+                        if stamp = absent then
+                            return item, artifact
+                        else
+                            let deletedItem, deletedArtifact = Guid.NewGuid(), Guid.NewGuid()
+                            do! copyHistory "WorkItem" (Guid.Parse workItemId) deletedItem privatePromptId deletedArtifact stamp
+                            do! copyHistory "Artifact" privatePromptId deletedItem privatePromptId deletedArtifact stamp
+                            return deletedItem, deletedArtifact
+                    }
+
+                let! beforeRestore = countEventsAsync artifact
+                let! restore = WorkItemIntegrationHelpers.undeleteWorkItemAttachmentResponseAsync refused repositoryId (string item) artifact
+
+                if stamp = corrupt then
+                    Assert.That(int restore.StatusCode, Is.GreaterThanOrEqualTo 500)
+                else
+                    let! result = observeAsync $"refused undelete {stamp}" restore
+                    Assert.That(result, Is.EqualTo((missingUndeleteStatus, missingUndeleteError)))
+
+                let! afterRestore = countEventsAsync artifact
+                Assert.That(afterRestore, Is.EqualTo beforeRestore)
+
+                if stamp = absent then
+                    let! restored = WorkItemIntegrationHelpers.undeleteWorkItemAttachmentResponseAsync adminClient repositoryId (string item) artifact
+                    let! status, _ = observeAsync "admin undeletes after confirmed absence" restored
+                    Assert.That(status, Is.EqualTo HttpStatusCode.OK)
+                    let! count = countEventsAsync artifact
+                    Assert.That(count, Is.EqualTo(beforeRestore + 1))
+
             let evidencePath = Path.Combine(TestContext.CurrentContext.WorkDirectory, $"issue-1378-attachment-visibility-{repositoryId}.json")
 
             let evidence =

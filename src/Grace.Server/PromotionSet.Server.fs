@@ -78,6 +78,10 @@ module PromotionSet =
             | CouldNotEvaluate ex -> return AuthorizationMiddleware.failVisibilityCheck context operation resource ex
         }
 
+    /// Checks repository administration even when no PromotionSet remains to supply the scope.
+    let internal hasRepositoryAdministration context ownerId organizationId repositoryId =
+        canPerformOperation context Operation.RepositoryAdmin (Resource.Repository(ownerId, organizationId, repositoryId))
+
     /// Converts the authenticated request into caller facts for PromotionSet visibility checks.
     let private getVisibilityCallerAudience (context: HttpContext) (promotionSet: PromotionSetDto) =
         task {
@@ -85,8 +89,7 @@ module PromotionSet =
                 PrincipalMapper.tryGetUserId context.User
                 |> Option.map UserId
 
-            let resource = Resource.Repository(promotionSet.OwnerId, promotionSet.OrganizationId, promotionSet.RepositoryId)
-            let! hasRepositoryAdministration = canPerformOperation context Operation.RepositoryAdmin resource
+            let! hasRepositoryAdministration = hasRepositoryAdministration context promotionSet.OwnerId promotionSet.OrganizationId promotionSet.RepositoryId
 
             return { VisibilityCallerAudience.Anonymous with UserId = callerUserId; HasRepositoryAdministration = hasRepositoryAdministration }
         }

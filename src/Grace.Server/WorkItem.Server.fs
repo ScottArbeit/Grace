@@ -2522,7 +2522,7 @@ module WorkItem =
     /// Reads the source PromotionSet stamped on an Artifact's accepted Created event. The Artifact actor accepts one Create,
     /// so later submissions under the same correlation ID can't change the source. A Created event without the stamp, such as
     /// one written before AddSummary stamped it, has no source. A stamp that isn't a Guid yields PromotionSetId.Empty, which
-    /// never loads, so the attachment stays hidden.
+    /// is rejected before looking up the source.
     let internal tryGetArtifactSourcePromotionSetId (events: IReadOnlyList<ArtifactEvent>) =
         events
         |> Seq.tryFind (fun artifactEvent -> String.Equals(artifactEvent.Event, ArtifactEventNames.Created, StringComparison.OrdinalIgnoreCase))
@@ -2537,17 +2537,27 @@ module WorkItem =
                     | _ -> Some PromotionSetId.Empty
                 | _ -> Option.None)
 
-    /// Reports whether the caller may observe the PromotionSet an attachment came from. An attachment with no source is
-    /// repository work, and a source that can't be loaded is treated as hidden, like the WorkItem link list.
-    let private canObserveAttachmentSource (context: HttpContext) (repositoryId: RepositoryId) (artifactActorProxy: IArtifactActor) correlationId =
+    /// Keep the source audience even after logical deletion. Only confirmed absence permits admin cleanup.
+    let private canManageAttachmentSource (context: HttpContext) (ids: GraceIds) (artifactActorProxy: IArtifactActor) correlationId =
         task {
             let! events = artifactActorProxy.GetEvents correlationId
 
             match tryGetArtifactSourcePromotionSetId events with
             | None -> return true
+            | Some id when id = PromotionSetId.Empty -> return false
             | Some promotionSetId ->
-                let! promotionSet = tryGetObservablePromotionSet context repositoryId correlationId promotionSetId
-                return promotionSet.IsSome
+                let source = PromotionSet.CreateActorProxy promotionSetId ids.RepositoryId correlationId
+
+                match! source.GetStored correlationId with
+                | None -> return! Grace.Server.PromotionSet.hasRepositoryAdministration context ids.OwnerId ids.OrganizationId ids.RepositoryId
+                | Some dto when
+                    dto.PromotionSetId = promotionSetId
+                    && dto.OwnerId = ids.OwnerId
+                    && dto.OrganizationId = ids.OrganizationId
+                    && dto.RepositoryId = ids.RepositoryId
+                    ->
+                    return! Grace.Server.PromotionSet.canObservePromotionSet context dto
+                | Some _ -> return false
         }
 
     /// Logically deletes one exact owned attachment while retaining bytes and the work-item link for recovery. A caller
@@ -2599,7 +2609,7 @@ module WorkItem =
 
                             let! isObservable =
                                 if isEligible then
-                                    canObserveAttachmentSource context graceIds.RepositoryId artifactActorProxy correlationId
+                                    canManageAttachmentSource context graceIds artifactActorProxy correlationId
                                 else
                                     Task.FromResult false
 
@@ -2696,7 +2706,7 @@ module WorkItem =
 
                         let! isObservable =
                             if isEligible then
-                                canObserveAttachmentSource context graceIds.RepositoryId artifactActorProxy correlationId
+                                canManageAttachmentSource context graceIds artifactActorProxy correlationId
                             else
                                 Task.FromResult false
 
