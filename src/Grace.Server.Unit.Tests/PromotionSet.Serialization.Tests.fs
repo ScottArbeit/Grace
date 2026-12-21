@@ -144,9 +144,32 @@ type PromotionSetSerializationTests() =
                 append (InputPromotionsUpdated [ pointer ])
                 append (StepsUpdated([ step ], terminal))
 
+                let report = Guid.NewGuid()
+
+                let safe =
+                    [
+                        "Binary file conflicts require manual override content."
+                        "Binary file conflicts require manual override and cannot be auto-merged."
+                        $"Conflict detected at step {step.StepId}, and repository policy is NoConflicts."
+                        $"Conflict confidence 0.25 is below threshold 0.90 at step {step.StepId}."
+                        $"Model resolution failed at step {step.StepId}."
+                        $"Model resolution did not return content at step {step.StepId}."
+                        $"Model resolution did not return a proposal at step {step.StepId}."
+                    ]
+
+                let historical =
+                    [
+                        $"Model resolution did not return content for conflicted file 'sample.txt' at step {step.StepId}."
+                        $"Model resolution did not return a proposal for conflicted file 'sample.txt' at step {step.StepId}."
+                        "Unrecognized reason"
+                        $"Model resolution failed at step {step.StepId} for file 'sample.txt': Model resolution failed for file 'sample.txt' using provider 'example': diagnostic"
+                    ]
+
                 if blocked then
                     append (RecomputeStarted(Guid.NewGuid()))
-                    append (PromotionSetEventType.Blocked("Binary conflict", Some(Guid.NewGuid())))
+
+                    for reason in safe @ historical do
+                        append (PromotionSetEventType.Blocked(reason, Some report))
 
                 let document = ActorTestHarness.toCosmosGrainDocument events
                 let state = ActorTestHarness.fromCosmosGrainDocument<ResizeArray<PromotionSetEvent>> document
@@ -166,6 +189,17 @@ type PromotionSetSerializationTests() =
                 Assert.That(dto.Steps, Is.EqualTo([ step ]))
                 Assert.That(dto.Status, Is.EqualTo(if blocked then PromotionSetStatus.Blocked else Ready))
                 Assert.That(dto.StepsComputationStatus, Is.EqualTo(if blocked then ComputeFailed else Computed))
+
+                if blocked then
+                    let generic = "Conflict resolution was blocked."
+                    let! history = (actor :> IPromotionSetActor).GetEvents "get"
+                    let expected = safe @ List.replicate historical.Length generic
+                    Assert.That(history.Count, Is.EqualTo(events.Count))
+                    Assert.That(ActorTestHarness.toCosmosGrainDocument state, Is.EqualTo(document))
+                    Assert.That(dto.StepsComputationError, Is.EqualTo(Some generic))
+
+                    for index, reason in List.indexed expected do
+                        Assert.That(history[index + 4].Event, Is.EqualTo(PromotionSetEventType.Blocked(reason, Some report)))
 
                 use services = CounterOrleansSerialization.productionServices ()
                 let copier = services.GetRequiredService<DeepCopier>()
