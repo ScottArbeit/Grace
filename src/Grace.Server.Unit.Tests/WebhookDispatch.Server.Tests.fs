@@ -2207,7 +2207,8 @@ type WebhookDispatchUnitTests() =
 
     /// Verifies the actor reads behind the promotion-set.applied source recheck on an initial delivery and on its
     /// scheduled retry: each recheck reads the PromotionSet once and then the terminal Reference, the first attempt fails
-    /// and the retry succeeds. A missing PromotionSet stops after its one read and leaves no delivery.
+    /// and the retry succeeds. A missing PromotionSet stops after its one read and leaves no delivery, while a PromotionSet
+    /// read that fails leaves the delivery scheduled without an attempt.
     [<Test>]
     member _.DeliverySourceRecheckReadsPromotionSetOnceOnInitialDeliveryAndRetry() =
         task {
@@ -2305,7 +2306,37 @@ type WebhookDispatchUnitTests() =
                 )
 
             let missingCalls = calls.ToArray()
+
+            // A PromotionSet read that fails is not a missing source: the delivery is kept and scheduled without an attempt.
+            let failingReads =
+                { reads with ReadPromotionSet = fun _ _ _ -> Task.FromException<PromotionSetDto>(TimeoutException "PromotionSet read timed out") }
+
+            let failedReadPromotionSetId = Guid.NewGuid()
+
+            let! failedRead =
+                WebhookDispatch.dispatchCommittedEventAsyncWithCurrentVisibility
+                    WebhookDispatchTestHelpers.logger
+                    WebhookDispatchTestHelpers.configuration
+                    WebhookDispatchTestHelpers.hostEnvironment
+                    transport
+                    (WebhookDispatch.recheckDeliverySourceWith failingReads)
+                    (Option.Some true)
+                    (WebhookDispatchTestHelpers.appliedEvent ownerId organizationId repositoryId targetBranchId failedReadPromotionSetId terminalReferenceId)
+                    CancellationToken.None
+
             let deliveries = WebhookStore.listDeliveries rule.Scope rule.WebhookRuleId true
+
+            let delivered =
+                deliveries
+                |> Seq.filter (fun delivery -> delivery.WebhookDeliveryId = scheduled.WebhookDeliveryId)
+                |> Seq.exactlyOne
+
+            let deferred =
+                deliveries
+                |> Seq.filter (fun delivery ->
+                    delivery.WebhookDeliveryId
+                    <> scheduled.WebhookDeliveryId)
+                |> Seq.exactlyOne
 
             TestContext.Out.WriteLine(
                 $"Webhook source recheck actor calls: initial {initialCalls.Length} ({String.Join(',', initialCalls)}); retry {retryCalls.Length} ({String.Join(',', retryCalls)}); missing PromotionSet {missingCalls.Length}."
@@ -2324,8 +2355,11 @@ type WebhookDispatchUnitTests() =
                 Assert.That(initial.FailedCount, Is.EqualTo(1))
                 Assert.That(retried.DeliveredCount, Is.EqualTo(1))
                 Assert.That(missing.DeliveryCount, Is.EqualTo(0))
-                Assert.That(deliveries, Has.Count.EqualTo(1), "The missing source leaves no delivery.")
-                Assert.That(deliveries[0].Status, Is.EqualTo(WebhookDeliveryStatus.Succeeded))
+                Assert.That(deliveries, Has.Count.EqualTo(2), "The missing source leaves no delivery; the failed read leaves one.")
+                Assert.That(delivered.Status, Is.EqualTo(WebhookDeliveryStatus.Succeeded))
+                Assert.That(failedRead.DeliveredCount + failedRead.FailedCount, Is.EqualTo(0), "A failed read makes no attempt.")
+                Assert.That(deferred.Status, Is.EqualTo(WebhookDeliveryStatus.RetryScheduled), "A failed read is retried, not dropped as missing.")
+                Assert.That(deferred.AttemptCount, Is.EqualTo(0))
                 Assert.That(transport.Requests, Has.Length.EqualTo(2)))
         }
 
