@@ -1886,7 +1886,7 @@ module Application =
                                route "/setAllowsLargeFiles" Repository.SetAllowsLargeFiles
                                |> addMetadata typeof<Repository.SetAllowsLargeFilesParameters>
 
-                               route "/setAnonymousAccess" Repository.SetAnonymousAccess
+                               route "/setAnonymousAccess" (composeHandlers requireRepositoryAdmin Repository.SetAnonymousAccess)
                                |> addMetadata typeof<Repository.SetAnonymousAccessParameters>
 
                                route "/setCheckpointDays" Repository.SetCheckpointDays
@@ -1907,7 +1907,7 @@ module Application =
                                route "/setDescription" (composeHandlers requireRepositoryAdmin Repository.SetDescription)
                                |> addMetadata typeof<Repository.SetRepositoryDescriptionParameters>
 
-                               route "/setLogicalDeleteDays" Repository.SetLogicalDeleteDays
+                               route "/setLogicalDeleteDays" (composeHandlers requireRepositoryAdmin Repository.SetLogicalDeleteDays)
                                |> addMetadata typeof<Repository.SetLogicalDeleteDaysParameters>
 
                                route "/setName" Repository.SetName
@@ -1919,13 +1919,13 @@ module Application =
                                route "/setSaveDays" Repository.SetSaveDays
                                |> addMetadata typeof<Repository.SetSaveDaysParameters>
 
-                               route "/setStatus" Repository.SetStatus
+                               route "/setStatus" (composeHandlers requireRepositoryAdmin Repository.SetStatus)
                                |> addMetadata typeof<Repository.SetRepositoryStatusParameters>
 
                                route "/setVisibility" (composeHandlers requireRepositoryAdmin Repository.SetVisibility)
                                |> addMetadata typeof<Repository.SetRepositoryVisibilityParameters>
 
-                               route "/undelete" Repository.Undelete
+                               route "/undelete" (composeHandlers requireRepositoryAdmin Repository.Undelete)
                                |> addMetadata typeof<Repository.UndeleteRepositoryParameters> ]
                     ]
                 subRoute
