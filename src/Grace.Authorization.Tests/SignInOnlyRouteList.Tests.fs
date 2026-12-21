@@ -115,16 +115,14 @@ type SignInOnlyRouteListTests() =
     let publicKey = OpenByDesign "Publishes the public key that verifies signed artifact grants."
     let serviceProbe = OpenByDesign "Service root and health probe; return no tenant data."
 
-    let notificationsGap =
-        KnownGap(
-            1244,
-            "Connecting needs only sign-in. RegisterRepository and RegisterParentBranch join a group with no permission check; RegisterCurrentBranch already checks BranchRead and RegisterLibraryContent already checks LibraryRead."
-        )
+    let notifications =
+        OpenByDesign
+            "Sign-in allows a hub connection. RegisterRepository and RegisterParentBranch require RepositoryRead. The parent Branch must belong to the same Repository as the connection's registered current Branch. RegisterCurrentBranch requires BranchRead and RegisterLibraryContent requires LibraryRead."
 
     /// Issue #1254: every sign-in-only route not approved as an exemption goes on the list as a known gap under #1253.
     let knownGap = KnownGap(1253, "Reaches no permission check; a child of #1253 proposes its permission.")
 
-    /// The approved exemptions and the #1244 gap, from Issue #1254's approved exemption list. Not derived from the manifest.
+    /// Approved exemptions from Issue #1254, updated for Issue #1244. Not derived from the manifest.
     let approvedRoutes =
         [
             route "GET" "/" AllowAnonymous serviceProbe
@@ -145,7 +143,7 @@ type SignInOnlyRouteListTests() =
             route "GET" "/cache/artifact-grant-validation-key" AllowAnonymous publicKey
             route "POST" "/cache/redeemDirectoryVersionZipFill" AllowAnonymous cacheFillRedemption
             route "GET" "/libraries/content/%s" AllowAnonymous libraryContentLink
-            route "GET" "/notifications" Authenticated notificationsGap
+            route "GET" "/notifications" Authenticated notifications
         ]
 
     /// The known gaps under #1253, grouped as #1253 counts them. Not derived from the manifest.
