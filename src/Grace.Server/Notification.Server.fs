@@ -709,18 +709,22 @@ module Notification =
 
                 let correlationId = generateCorrelationId ()
                 let branchActorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
-                let! branchDto = branchActorProxy.Get correlationId
-
                 let services = this.Context.GetHttpContext().RequestServices
                 let evaluator = services.GetRequiredService<IGracePermissionEvaluator>()
 
-                let! branchRead = canRegisterCurrentBranchSubscription evaluator this.Context.User repositoryId branchId branchDto
-
-                // Registration admits only the Branch's audience; each delivery decides again for the connection.
+                // A Branch with no history is refused like a hidden one before its projection is read, since reading
+                // a missing Branch's projection fails with an error a hidden Branch never gives.
                 let! permission =
-                    match branchRead with
-                    | Permitted -> canObserveCurrentBranchForSubscription services this.Context.User correlationId branchDto
-                    | other -> Task.FromResult other
+                    task {
+                        match! branchActorProxy.Exists correlationId with
+                        | false -> return Refused
+                        | true ->
+                            let! branchDto = branchActorProxy.Get correlationId
+
+                            match! canRegisterCurrentBranchSubscription evaluator this.Context.User repositoryId branchId branchDto with
+                            | Permitted -> return! canObserveCurrentBranchForSubscription services this.Context.User correlationId branchDto
+                            | answer -> return answer
+                    }
 
                 match permission with
                 | Permitted -> ()

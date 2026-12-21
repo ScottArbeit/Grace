@@ -187,7 +187,7 @@ type NotificationHubEntryPointTests() =
         }
 
     /// The grain factory the hub reaches through `Repository.CreateActorProxy` and `Branch.CreateActorProxy`, over the
-    /// stored test repository, its current branch, and that branch's parent.
+    /// stored test repository, its current branch, and that branch's parent. Each stored Branch exists.
     let storedGrains () =
         let branchTurns = SimulatedGrainTurns("branch", TimeSpan.FromSeconds 30.0)
 
@@ -207,6 +207,7 @@ type NotificationHubEntryPointTests() =
             let grain =
                 ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IBranchActor> (fun methodInfo _ ->
                     match methodInfo.Name with
+                    | "Exists" -> box (Task.FromResult true)
                     | "Get" -> box (Task.FromResult stored)
                     | name -> failwith $"Unexpected Branch call {name}.")
 

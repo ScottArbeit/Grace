@@ -4304,9 +4304,15 @@ type FreshRepositoryDefaultConnectTests() =
 
     let defaultParameters () = GetReferenceMaterializationBoundaryParameters()
 
-    /// Runs the real GetReferenceMaterializationBoundary handler over these Branch and DirectoryVersion grains and returns
-    /// the status, the body, and how many times the route read the Branch. Reading the Branch's events fails the test.
-    let runRoute (parameters: GetReferenceMaterializationBoundaryParameters) (branchGet: unit -> Task<BranchDto>) (roots: DirectoryVersion list) =
+    /// Runs the real GetReferenceMaterializationBoundary handler over these Branch and DirectoryVersion grains, as the
+    /// signed-in caller when one is given, and returns the status, the body, and how many times the route read the
+    /// Branch. Reading the Branch's events fails the test. The caller holds no RepositoryAdmin and no Branch-scope role.
+    let runRouteAs
+        (caller: string option)
+        (parameters: GetReferenceMaterializationBoundaryParameters)
+        (branchGet: unit -> Task<BranchDto>)
+        (roots: DirectoryVersion list)
+        =
         task {
             let branchGets = ref 0
 
@@ -4347,15 +4353,44 @@ type FreshRepositoryDefaultConnectTests() =
                     else
                         failwith $"Unexpected grain {grainInterface.Name}.")
 
+            let evaluator =
+                { new Grace.Server.Security.IGracePermissionEvaluator with
+                    member _.CheckForRouteAsync(_, _, _, _) = failwith "Unexpected route check in the direct handler."
+                    member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Unexpected caller visibility check in the direct handler."
+                    member _.ReadScopeAssignmentsAsync(_, _) = failwith "Unexpected shared assignment read."
+
+                    member _.CheckAsync(_, _, _, _) =
+                        Task.FromResult(Grace.Server.Security.Decided(Grace.Types.Authorization.Denied "The test caller has no Repository administration."))
+                }
+
             use services =
                 ServiceCollection()
                     .AddGiraffe()
                     .AddSingleton<Json.ISerializer>(Json.Serializer(Grace.Shared.Constants.JsonSerializerOptions))
+                    .AddSingleton<Grace.Server.Security.IGracePermissionEvaluator>(evaluator)
+                    .AddSingleton<Grace.Server.Security.IBranchScopeRoleReader>(
+                        { new Grace.Server.Security.IBranchScopeRoleReader with
+                            member _.ReadCandidatesAsync(_, _, _) = Task.FromResult Set.empty
+                            member _.ReadAssignmentsAsync(_, _) = Task.FromResult []
+                        }
+                    )
                     .BuildServiceProvider()
 
             let context = DefaultHttpContext()
             context.RequestServices <- services
             context.Items[ Grace.Shared.Constants.CorrelationId ] <- "fresh-connect-1191"
+
+            caller
+            |> Option.iter (fun userId ->
+                context.User <-
+                    System.Security.Claims.ClaimsPrincipal(
+                        System.Security.Claims.ClaimsIdentity(
+                            [
+                                System.Security.Claims.Claim(Grace.Server.Security.PrincipalMapper.GraceUserIdClaim, userId)
+                            ],
+                            "test"
+                        )
+                    ))
 
             context.Items[ nameof GraceIds ] <-
                 { GraceIds.Default with
@@ -4397,6 +4432,9 @@ type FreshRepositoryDefaultConnectTests() =
 
             return context.Response.StatusCode, Encoding.UTF8.GetString(response.ToArray()), branchGets.Value
         }
+
+    /// Runs the route with no signed-in caller.
+    let runRoute parameters branchGet roots = runRouteAs None parameters branchGet roots
 
     let decodeBoundary body =
         (Grace.Shared.Utilities.deserialize<GraceReturnValue<ReferenceMaterializationBoundaryDto>> body)
@@ -4760,7 +4798,8 @@ type FreshRepositoryDefaultConnectTests() =
         }
 
     /// The explicit Promotion selector is unchanged by the default's precedence: with a Rebase newer than every
-    /// Promotion, it still offers the newest Promotion, reads no Branch and opens no Rebase query.
+    /// Promotion, it still offers the newest Promotion, reads the Branch once to authorize the caller (decision 37A),
+    /// and opens no Rebase query.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ExplicitPromotionSelectionIgnoresANewerRebase() =
         task {
@@ -4768,7 +4807,10 @@ type FreshRepositoryDefaultConnectTests() =
             let parameters = GetReferenceMaterializationBoundaryParameters()
             parameters.ReferenceType <- "Promotion"
 
-            let noBranchRead () = Task.FromException<BranchDto>(InvalidOperationException("The explicit Promotion selector reads no Branch."))
+            let live =
+                projection [ created
+                             promoted initialPromotion
+                             promoted laterPromotion ]
 
             let! (status, body, branchGets), container =
                 RecordedReferenceStorage.withStoredReferences
@@ -4777,13 +4819,13 @@ type FreshRepositoryDefaultConnectTests() =
                         laterPromotion
                         rebase
                     |]
-                    (fun () -> runRoute parameters noBranchRead [ emptyRoot; laterRoot; savedRoot ])
+                    (fun () -> runRoute parameters (fun () -> Task.FromResult live) [ emptyRoot; laterRoot; savedRoot ])
 
             Assert.That(status, Is.EqualTo(200), body)
             let boundary = decodeBoundary body
             Assert.That(boundary.DirectoryId, Is.EqualTo(laterRootId))
             Assert.That(boundary.EventCursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor laterPromotion.CreatedAt))
-            Assert.That(branchGets, Is.EqualTo(0))
+            Assert.That(branchGets, Is.EqualTo(1))
 
             Assert.That(
                 RecordedReferenceStorage.queriesRead container
@@ -4860,7 +4902,7 @@ type FreshRepositoryDefaultConnectTests() =
     /// The explicit Promotion selector through the real route, over stored rows: the initial Promotion, then 500 steps of
     /// a PromotionSet that failed before writing a terminal. The route opens one Promotion query, newest first, in
     /// 100-row pages from the Repository and Reference prefix, with no TOP; it reads all six pages to reach the initial Promotion
-    /// and offers it, without reading the Branch.
+    /// and offers it, after one Branch read that authorizes the caller (decision 37A).
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ExplicitPromotionRoutePagesOneBoundedPartitionQuery() =
         task {
@@ -4880,16 +4922,18 @@ type FreshRepositoryDefaultConnectTests() =
             let parameters = GetReferenceMaterializationBoundaryParameters()
             parameters.ReferenceType <- "Promotion"
 
-            let noBranchRead () = Task.FromException<BranchDto>(InvalidOperationException("The explicit Promotion selector reads no Branch."))
+            let live =
+                projection [ created
+                             promoted initialPromotion ]
 
             let! (status, body, branchGets), container =
                 RecordedReferenceStorage.withStoredReferences (Array.append [| initialPromotion |] steps) (fun () ->
-                    runRoute parameters noBranchRead [ emptyRoot ])
+                    runRoute parameters (fun () -> Task.FromResult live) [ emptyRoot ])
 
             let queries = RecordedReferenceStorage.queriesRead container
 
             Assert.That(status, Is.EqualTo(200), body)
-            Assert.That(branchGets, Is.EqualTo(0))
+            Assert.That(branchGets, Is.EqualTo(1))
             let boundary = decodeBoundary body
             Assert.That(boundary.DirectoryId, Is.EqualTo(emptyRootId))
             Assert.That(boundary.EventCursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor initialPromotion.CreatedAt))
@@ -4912,6 +4956,70 @@ type FreshRepositoryDefaultConnectTests() =
 
             Assert.That(parameters["@partitionKey"], Is.EqualTo(string repositoryId))
             Assert.That(parameters["@grainType"], Is.EqualTo(Grace.Actors.Constants.StateName.Reference))
+        }
+
+    /// An explicit selector on a contributor-owned private Branch (decision 37A). An outside reader with no Repository
+    /// administration and no Branch-scope role gets the answer a missing Branch gets, after one Branch read and before
+    /// any Reference query. The Branch's creator gets the newest Promotion, as an authorized selection always has.
+    [<TestCase("outside-reader")>]
+    [<TestCase("creator")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ExplicitSelectorAuthorizesTheCallerAgainstTheBranchBeforeSelecting(caller: string) =
+        task {
+            let creatorUserId = "creator-1313"
+
+            let contributorCreated =
+                BranchEventType.Created(
+                    branchId,
+                    BranchName "contributor-1313",
+                    DefaultParentBranchId,
+                    ReferenceId.Empty,
+                    ownerId,
+                    organizationId,
+                    repositoryId,
+                    [| ReferenceType.Promotion |],
+                    ResourceVisibility.Private,
+                    ResourceOwnership.ContributorOwned,
+                    UserId creatorUserId
+                )
+
+            let live =
+                projection [ contributorCreated
+                             promoted initialPromotion
+                             promoted laterPromotion ]
+
+            let parameters = GetReferenceMaterializationBoundaryParameters()
+            parameters.ReferenceType <- "Promotion"
+            let callerUserId = if caller = "creator" then creatorUserId else "outsider-1313"
+
+            let! (status, body, branchGets), container =
+                RecordedReferenceStorage.withStoredReferences [| initialPromotion; laterPromotion |] (fun () ->
+                    runRouteAs (Some callerUserId) parameters (fun () -> Task.FromResult live) [ emptyRoot; laterRoot ])
+
+            let queries = RecordedReferenceStorage.queriesRead container
+            Assert.That(branchGets, Is.EqualTo(1))
+
+            if caller = "creator" then
+                Assert.That(status, Is.EqualTo(200), body)
+                let boundary = decodeBoundary body
+                Assert.That(boundary.DirectoryId, Is.EqualTo(laterRootId))
+                Assert.That(boundary.EventCursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor laterPromotion.CreatedAt))
+
+                Assert.That(
+                    queries
+                    |> Array.map (fun query -> query.ReferenceType),
+                    Is.EqualTo([| "Promotion" |])
+                )
+            else
+                Assert.That(status, Is.EqualTo(404), body)
+
+                Assert.That(
+                    (Grace.Shared.Utilities.deserialize<GraceError> body)
+                        .Error,
+                    Is.EqualTo(Grace.Server.Security.EntityNotFound.Message)
+                )
+
+                Assert.That(queries, Is.Empty, "No Reference is selected for a caller who can't observe the Branch.")
         }
 
     /// A reactivated main branch whose Promotion query found nothing folds to a projection Branch.Get refuses to return.
