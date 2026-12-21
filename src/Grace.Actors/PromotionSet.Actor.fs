@@ -1525,7 +1525,8 @@ module PromotionSet =
                                             | Error graceError -> return Error(Failed graceError.Error)
             }
 
-        /// Builds conflict artifact data needed by the PromotionSet actor.
+        /// Stores a step's conflict report as an Artifact: its metadata, then its payload. Returns the ArtifactId only when
+        /// both writes succeed; otherwise returns None, so callers never name a report that can't be read.
         member private this.CreateConflictArtifact
             (
                 step: PromotionSetStep,
@@ -1610,8 +1611,9 @@ module PromotionSet =
                         match! this.UploadArtifactPayload(blobPath, reportJson, metadata) with
                         | Ok () -> return Option.Some artifactId
                         | Error uploadError ->
+                            // The metadata stays, but without its payload the report can't be read, so it isn't named.
                             log.LogWarning(
-                                "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Conflict artifact metadata was created but payload upload failed for PromotionSetId {PromotionSetId}; ArtifactId {ArtifactId}. Error: {GraceError}.",
+                                "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Conflict artifact metadata was created but payload upload failed for PromotionSetId {PromotionSetId}; ArtifactId {ArtifactId} will not be recorded as the conflict report. Error: {GraceError}.",
                                 getCurrentInstantExtended (),
                                 getMachineName,
                                 metadata.CorrelationId,
@@ -1620,7 +1622,7 @@ module PromotionSet =
                                 uploadError
                             )
 
-                            return Option.Some artifactId
+                            return Option.None
                     | Error graceError ->
                         log.LogWarning(
                             "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Failed to persist conflict artifact metadata for PromotionSetId {PromotionSetId}. Error: {GraceError}.",
