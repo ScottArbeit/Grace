@@ -1601,8 +1601,11 @@ module PromotionSet =
 
                     let artifactActorProxy = Artifact.CreateActorProxy artifactId promotionSetDto.RepositoryId this.correlationId
 
-                    match! artifactActorProxy.Handle (ArtifactCommand.Create(ArtifactCreated.FromMetadata artifactMetadata)) (this.WithActorMetadata metadata)
-                        with
+                    // Stamp the owning PromotionSet at creation so public fanout re-checks it without relying on ActorId.
+                    let artifactEventMetadata = this.WithActorMetadata metadata
+                    artifactEventMetadata.Properties[ nameof PromotionSetId ] <- $"{promotionSetDto.PromotionSetId}"
+
+                    match! artifactActorProxy.Handle (ArtifactCommand.Create(ArtifactCreated.FromMetadata artifactMetadata)) artifactEventMetadata with
                     | Ok _ ->
                         match! this.UploadArtifactPayload(blobPath, reportJson, metadata) with
                         | Ok () -> return Option.Some artifactId
