@@ -1116,13 +1116,15 @@ module private VisibilityBaseline =
         TestContext.AddTestAttachment(path)
 
 
-/// Keep only synthetic identifiers and the result of the exact refusal comparison.
+/// Keep this record at namespace scope. Inside the private module System.Text.Json serializes it as {}.
+/// Watch entries identify the PromotionSet, terminal Reference and SHA-256 of the originating request's correlation ID.
 type DeliverySnapshot =
     {
         RuleId: Guid
         ReaderStatus: int
-        MatchesFirstRefusal: bool
-        Watch: (Guid * Guid) array
+        ReaderBodySha256: string
+        Watch: (Guid * Guid * string) array
+        ReceiverPostCount: int
         Receiver: (Guid * Guid * Guid) array
         AuthorizedSucceeded: Guid array
     }
@@ -1140,6 +1142,36 @@ module private VisibilityDelivery =
     let assertRefusal (expected: (HttpStatusCode * string) option) (actual: HttpStatusCode * string) =
         Assert.That(fst actual, Is.EqualTo(HttpStatusCode.Forbidden), "Reader delivery list must be forbidden.")
         Assert.That(expected |> Option.forall ((=) actual), Is.True, "Reader delivery refusal changed between snapshots.")
+
+    /// Compare text without retaining the original body or correlation ID.
+    let digest (text: string) =
+        text
+        |> Text.Encoding.UTF8.GetBytes
+        |> sha256Hex
+        |> string
+
+    /// The server stamps the Reference event with the request correlation ID returned in the response header.
+    let revealAsync (reviewer: HttpClient) (parameters: Parameters.Branch.RevealReferenceParameters) =
+        task {
+            use! response = reviewer.PostAsync("/branch/revealReference", createJsonContent parameters)
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), "/branch/revealReference")
+
+            let correlation =
+                response.Headers.GetValues(Constants.CorrelationIdHeaderKey)
+                |> Seq.exactlyOne
+
+            Assert.That(String.IsNullOrWhiteSpace correlation, Is.False, "Missing Reveal correlation ID.")
+            return digest correlation
+        }
+
+    /// A late private Apply can carry the same terminal Reference but cannot originate from the Reveal request.
+    let verifyReveal setId terminal correlation (snapshot: DeliverySnapshot) =
+        Assert.That(
+            snapshot.Watch
+            |> Array.contains (setId, terminal, correlation),
+            Is.True,
+            "Watch did not publish the terminal Reference from Reveal."
+        )
 
     /// Read the two identifiers needed to match Watch to the Apply response.
     let watchIdentity (event: AutomationEventEnvelope) =
@@ -1487,7 +1519,8 @@ module private VisibilityDelivery =
                         "Reader Watch disconnected."
                     )
 
-                    let deliveries = received.ToArray() |> Array.distinct
+                    let posts = received.ToArray()
+                    let deliveries = posts |> Array.distinct
                     let events = watched.ToArray()
                     verifySignals expected deliveries history events
 
@@ -1502,11 +1535,17 @@ module private VisibilityDelivery =
                         {
                             RuleId = Guid.Parse ruleId
                             ReaderStatus = int denied.StatusCode
-                            MatchesFirstRefusal = (Some refusal = baseline)
-                            Watch = events |> Array.map watchIdentity
+                            ReaderBodySha256 = digest text
+                            Watch =
+                                events
+                                |> Array.map (fun event ->
+                                    let setId, terminal = watchIdentity event
+                                    setId, terminal, digest event.CorrelationId)
+                            ReceiverPostCount = posts.Length
                             Receiver = deliveries
                             AuthorizedSucceeded =
                                 history
+                                |> Array.filter (fun d -> d.Status = WebhookDeliveryStatus.Succeeded)
                                 |> Array.map (fun d -> d.WebhookDeliveryId)
                         }
                 }
@@ -1521,8 +1560,25 @@ module private VisibilityDelivery =
                     | ex -> return Some ex
                 }
 
-            do! VisibilityBaseline.postAsync reviewer "/webhook/rule/disable" disable
-            do! app.StopAsync()
+            // Attempt both operations even if the first fails. Preserve the scenario failure and omit raw diagnostics.
+            let cleanupFailures = ResizeArray<string>()
+
+            try
+                do! VisibilityBaseline.postAsync reviewer "/webhook/rule/disable" disable
+            with
+            | _ -> cleanupFailures.Add("disable webhook rule")
+
+            try
+                do! app.StopAsync()
+            with
+            | _ -> cleanupFailures.Add("stop receiver")
+
+            if cleanupFailures.Count > 0 then
+                let failed = String.concat ", " cleanupFailures
+                TestContext.Error.WriteLine($"Visibility cleanup failed to {failed}.")
+
+                if outcome.IsNone then
+                    raise (AssertionException($"Visibility cleanup failed to {failed}."))
 
             match outcome with
             | Some ex -> return raise ex
@@ -1561,8 +1617,9 @@ module private VisibilityDelivery =
                         CorrelationId = generateCorrelationId ()
                     )
 
-                do! VisibilityBaseline.postAsync reviewer "/branch/revealReference" reveal
-                let! _ = snapshotAsync [| control; hidden |]
+                let! correlation = revealAsync reviewer reveal
+                let! revealed = snapshotAsync [| control; hidden |]
+                verifyReveal (fst hidden) (snd hidden) correlation revealed
 
                 // An ordinary client retry of the same Reveal replays the recorded operation and publishes nothing new.
                 reveal.CorrelationId <- generateCorrelationId ()
@@ -1801,7 +1858,7 @@ module private VisibilityApplyCheckpoint =
         }
 
     /// Public Save control, snapshot, private work and private Apply, snapshot. Only the reader is held to equality.
-    /// With reveal, the reviewer then reveals the terminal Reference on main and every seat is observed a third time,
+    /// With delivery enabled, the reviewer reveals the terminal Reference on main and every seat is observed a third time,
     /// which completes the nine snapshots (three seats at three moments) in one attachment.
     let recordWithDeliveryAsync
         (delivery: ((Guid * Guid) array -> Task<DeliverySnapshot>) option)
@@ -1978,9 +2035,10 @@ module private VisibilityApplyCheckpoint =
                         CorrelationId = generateCorrelationId ()
                     )
 
-                do! VisibilityBaseline.postAsync reviewer "/branch/revealReference" revealParameters
+                let! revealCorrelation = VisibilityDelivery.revealAsync reviewer revealParameters
                 let! revealed = seats |> Array.map observe |> Task.WhenAll
                 let! deliveryRevealed = delivery.Value(Array.append publicControl [| appliedSetId, terminalId |])
+                VisibilityDelivery.verifyReveal appliedSetId terminalId revealCorrelation deliveryRevealed
 
                 for view in revealed do
                     let privateListed =
@@ -2061,6 +2119,7 @@ module private VisibilityApplyCheckpoint =
                         DeliveryBeforePrivateWork = deliveryBefore.Value
                         DeliveryAfterPrivateApply = deliveryAfter.Value
                         DeliveryAfterReveal = deliveryRevealed
+                        RevealCorrelationSha256 = revealCorrelation
                         Scope = "Issue #1249 nine snapshots: three seats before private work, after private Apply, after Reveal"
                         RepositoryId = repositoryId
                         MainBranchId = main.BranchId
