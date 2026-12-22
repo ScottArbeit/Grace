@@ -57,13 +57,66 @@ type CacheFillError =
     | TupleConflict
     | RecoveryRequired
 
-/// Coalesces exact fills and limits only distinct active network retrievals.
+/// Limits distinct permit fills and shares verified artifact work after redemption.
 type CacheFillCoordinator(store: CacheArtifactStore, processKey: CacheProcessKey, serverUri: Uri, httpClient: HttpClient, maxConcurrentFills: int) =
 
     let capacity = new SemaphoreSlim(maxConcurrentFills, maxConcurrentFills)
     let fills = ConcurrentDictionary<string, Lazy<Task<Result<DirectoryVersionZipCacheArtifact, CacheFillError>>>>(StringComparer.Ordinal)
 
-    /// Redeems, retrieves, verifies, and commits one immutable artifact without honoring a disconnected request token.
+    let downloads = ConcurrentDictionary<CacheArtifactTuple, Lazy<Task<Result<DirectoryVersionZipCacheArtifact, CacheFillError>>>>()
+
+    /// The winning operation removes itself even when every waiter has disconnected.
+    let join (operations: ConcurrentDictionary<'key, Lazy<Task<'result>>>) key start =
+        let operation =
+            operations.GetOrAdd(
+                key,
+                fun _ ->
+                    lazy
+                        (task {
+                            let owner = operations[key]
+
+                            try
+                                return! start ()
+                            finally
+                                operations.TryRemove(System.Collections.Generic.KeyValuePair(key, owner))
+                                |> ignore
+                        })
+            )
+
+        operation.Value
+
+    /// Recheck after joining so late redemptions reuse verified bytes. Publication owns recovery decisions.
+    let retrieve (source: DirectoryVersionZipFillSource) tuple =
+        task {
+            let artifact = source.Artifact
+
+            match CacheArtifactStore.inspect store tuple with
+            | Hit _ -> return Ok artifact
+            | _ ->
+                try
+                    use! sourceResponse = httpClient.GetAsync(Uri(source.SourceUri), HttpCompletionOption.ResponseHeadersRead)
+
+                    if not sourceResponse.IsSuccessStatusCode then
+                        return Error SourceFailed
+                    else
+                        use! sourceStream = sourceResponse.Content.ReadAsStreamAsync()
+
+                        match CacheArtifactStore.stage store tuple sourceStream with
+                        | Error _ -> return Error IntegrityFailed
+                        | Ok staged ->
+                            match CacheArtifactStore.publishStaged store staged with
+                            | Filled
+                            | Hit _ -> return Ok artifact
+                            | CacheArtifactOutcome.Conflict _ -> return Error TupleConflict
+                            | CacheArtifactOutcome.RecoveryRequired _ -> return Error CacheFillError.RecoveryRequired
+                            | CacheArtifactOutcome.Rejected _
+                            | CacheArtifactOutcome.Absent -> return Error IntegrityFailed
+                with
+                | :? HttpRequestException
+                | :? IOException -> return Error SourceFailed
+        }
+
+    /// Admits and redeems each distinct permit before sharing any artifact work.
     let execute repositoryId directoryVersionId permit =
         task {
             if not (capacity.Wait(0)) then
@@ -101,37 +154,17 @@ type CacheFillCoordinator(store: CacheArtifactStore, processKey: CacheProcessKey
                                || artifact.DirectoryVersionId <> directoryVersionId then
                                 return Error RedemptionFailed
                             else
-                                try
-                                    use! sourceResponse = httpClient.GetAsync(Uri(source.SourceUri), HttpCompletionOption.ResponseHeadersRead)
+                                let tuple =
+                                    {
+                                        Kind = CacheArtifactGrantContract.ArtifactKind
+                                        CanonicalIdentity =
+                                            CacheArtifactStore.canonicalIdentity artifact.RepositoryId artifact.DirectoryVersionId artifact.Blake3Hash
+                                        RepositoryId = artifact.RepositoryId
+                                        DirectoryVersionId = artifact.DirectoryVersionId
+                                        ExpectedBlake3 = artifact.Blake3Hash
+                                    }
 
-                                    if not sourceResponse.IsSuccessStatusCode then
-                                        return Error SourceFailed
-                                    else
-                                        use! sourceStream = sourceResponse.Content.ReadAsStreamAsync()
-
-                                        let tuple =
-                                            {
-                                                Kind = CacheArtifactGrantContract.ArtifactKind
-                                                CanonicalIdentity =
-                                                    CacheArtifactStore.canonicalIdentity artifact.RepositoryId artifact.DirectoryVersionId artifact.Blake3Hash
-                                                RepositoryId = artifact.RepositoryId
-                                                DirectoryVersionId = artifact.DirectoryVersionId
-                                                ExpectedBlake3 = artifact.Blake3Hash
-                                            }
-
-                                        match CacheArtifactStore.stage store tuple sourceStream with
-                                        | Error _ -> return Error IntegrityFailed
-                                        | Ok staged ->
-                                            match CacheArtifactStore.publishStaged store staged with
-                                            | Filled
-                                            | Hit _ -> return Ok artifact
-                                            | CacheArtifactOutcome.Conflict _ -> return Error TupleConflict
-                                            | CacheArtifactOutcome.RecoveryRequired _ -> return Error CacheFillError.RecoveryRequired
-                                            | CacheArtifactOutcome.Rejected _
-                                            | CacheArtifactOutcome.Absent -> return Error IntegrityFailed
-                                with
-                                | :? HttpRequestException
-                                | :? IOException -> return Error SourceFailed
+                                return! join downloads tuple (fun () -> retrieve source tuple)
                 finally
                     capacity.Release() |> ignore
         }
@@ -147,18 +180,8 @@ type CacheFillCoordinator(store: CacheArtifactStore, processKey: CacheProcessKey
 
             let key = $"{repositoryId}/{directoryVersionId}/{permitIdentity}"
 
-            let operation =
-                fills.GetOrAdd(
-                    key,
-                    (fun _ -> Lazy<Task<Result<DirectoryVersionZipCacheArtifact, CacheFillError>>>(fun () -> execute repositoryId directoryVersionId permit))
-                )
-
-            let fill = operation.Value
-
-            try
-                return! fill.WaitAsync(waiterCancellation)
-            finally
-                if fill.IsCompleted then fills.TryRemove(key) |> ignore
+            let fill = join fills key (fun () -> execute repositoryId directoryVersionId permit)
+            return! fill.WaitAsync(waiterCancellation)
         }
 
     /// Joins one exact process-owned fill without a detachable waiter token.
