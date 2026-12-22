@@ -173,7 +173,7 @@ module Branch =
                 "--visibility",
                 Required = false,
                 Description =
-                    "ContributorOwned Branches default to Private even in a Public Repository. RepositoryOwned Branches default to the Repository's visibility.",
+                    "ContributorOwned Branches default to Private even in a Public Repository. RepositoryOwned Branches default to the Repository's visibility. A Public Repository does not allow Private RepositoryOwned Branches.",
                 Arity = ArgumentArity.ExactlyOne
             ))
                 .AcceptOnlyFromAmong("Private", "Public")

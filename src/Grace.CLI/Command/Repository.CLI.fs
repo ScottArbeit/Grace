@@ -114,7 +114,7 @@ module Repository =
             (new Option<RepositoryType>(
                 OptionName.Visibility,
                 Required = true,
-                Description = "The visibility of the repository.",
+                Description = "The default visibility for new RepositoryOwned Branches. Existing Branches and permissions stay the same.",
                 Arity = ArgumentArity.ExactlyOne
             ))
                 .AcceptOnlyFromAmong(RepositoryType.Names)
@@ -237,7 +237,7 @@ module Repository =
             new Option<bool>(
                 OptionName.AnonymousAccess,
                 Required = true,
-                Description = "Enable or disable anonymous access for the repository.",
+                Description = "The anonymous access setting to store for the Repository. Permission checks ignore this setting.",
                 Arity = ArgumentArity.ExactlyOne
             )
 
@@ -2208,7 +2208,10 @@ module Repository =
         repositoryCommand.Subcommands.Add(getBranchesCommand)
 
         let setVisibilityCommand =
-            new Command("set-visibility", Description = "Sets the visibility of the repository.")
+            new Command(
+                "set-visibility",
+                Description = "Sets the default visibility for new RepositoryOwned Branches without changing existing Branches or permissions."
+            )
             |> addOption Options.visibility
             |> addCommonOptions
 
@@ -2224,7 +2227,7 @@ module Repository =
         repositoryCommand.Subcommands.Add(setStatusCommand)
 
         let setAnonymousAccessCommand =
-            new Command("set-anonymous-access", Description = "Sets the anonymous access status of the repository.")
+            new Command("set-anonymous-access", Description = "Stores the Repository's anonymous access setting. Permission checks ignore this setting.")
             |> addOption Options.anonymousAccess
             |> addCommonOptions
 
