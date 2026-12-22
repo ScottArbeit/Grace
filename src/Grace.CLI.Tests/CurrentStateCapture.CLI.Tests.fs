@@ -372,11 +372,12 @@ module CurrentStateCaptureCliTests =
             Assert.That(file.Sha256Hash, Is.EqualTo(sha256Hash bytes))
             Assert.That(file.Size, Is.EqualTo(bytes.LongLength)))
 
-    /// A switch that updates a sibling must keep an unchanged file link connected to its original file.
-    [<Test>]
-    let updateWorkingDirectoryPreservesUnchangedFileLink () =
-        withTempRepo (fun root _ ->
-            let content = Path.Combine(root, "content.txt")
+    /// A sibling update keeps a working link but restores cached bytes when the linked file is gone.
+    [<TestCase(false, TestName = "updateWorkingDirectoryPreservesUnchangedFileLink")>]
+    [<TestCase(true, TestName = "updateWorkingDirectoryReplacesBrokenFileLink")>]
+    let updateWorkingDirectoryFileLink (removeContent: bool) =
+        withTempRepo (fun root configuration ->
+            let content = Path.Combine((if removeContent then configuration.GraceDirectory else root), "content.txt")
             let link = Path.Combine(root, "link.txt")
             let sibling = Path.Combine(root, "sibling.txt")
             File.WriteAllText(content, "followed bytes")
@@ -407,13 +408,21 @@ module CurrentStateCaptureCliTests =
             let previous, _ = buildSaveDirectoryVersions empty Array.empty
             let dto = { DirectoryVersionDto.Default with DirectoryVersion = directory }
 
+            if removeContent then File.Delete(content)
+
             updateWorkingDirectory previous incoming [| dto |] ReferenceId.Empty correlationId
             |> fun task -> task.GetAwaiter().GetResult()
 
             Assert.That(File.ReadAllText(sibling), Is.EqualTo("incoming"))
-            Assert.That(FileInfo(link).LinkTarget, Is.EqualTo(content))
-            File.WriteAllText(content, "later edit")
-            Assert.That(File.ReadAllText(link), Is.EqualTo("later edit")))
+
+            if removeContent then
+                Assert.That(FileInfo(link).LinkTarget, Is.Null)
+                Assert.That(File.ReadAllText(link), Is.EqualTo("followed bytes"))
+                Assert.That(File.Exists(content), Is.False)
+            else
+                Assert.That(FileInfo(link).LinkTarget, Is.EqualTo(content))
+                File.WriteAllText(content, "later edit")
+                Assert.That(File.ReadAllText(link), Is.EqualTo("later edit")))
 
     /// Asserts that every directory version carries the owner, organization, and repository the CLI is configured for.
     let private assertConfiguredIdentity (configuration: GraceConfiguration) (directoryVersions: DirectoryVersion seq) =
