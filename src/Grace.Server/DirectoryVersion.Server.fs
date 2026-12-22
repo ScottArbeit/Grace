@@ -380,7 +380,16 @@ module DirectoryVersion =
             }
 
     /// One request's reachability decisions for one Repository, with the work they did.
-    type private RequestReachability = { Reachability: DirectoryVersionReachability; Work: DirectoryVersionReachabilityWork }
+    type internal RequestReachability = { Reachability: DirectoryVersionReachability; Work: DirectoryVersionReachabilityWork }
+
+    /// Keep all reads for one Repository on the same request-local walk.
+    let private reachabilityKey (repositoryId: RepositoryId) = $"Grace.Server.DirectoryVersion.Reachability:{repositoryId}"
+
+    /// Bind the request's visibility reads and counters together for subsequent checks of either root.
+    let internal bindRequestReachability (context: HttpContext) repositoryId reads work =
+        let created = { Reachability = DirectoryVersionReachability(reads); Work = work }
+        context.Items[ reachabilityKey repositoryId ] <- box created
+        created
 
     /// Returns the request's reachability decisions for the Repository, creating them on first use, so every check in one
     /// request shares what it has already read and shown.
@@ -391,9 +400,7 @@ module DirectoryVersion =
         (repositoryId: RepositoryId)
         (correlationId: CorrelationId)
         =
-        let key = $"Grace.Server.DirectoryVersion.Reachability:{repositoryId}"
-
-        match context.Items.TryGetValue key with
+        match context.Items.TryGetValue(reachabilityKey repositoryId) with
         | true, (:? RequestReachability as existing) -> existing
         | _ ->
             let work = DirectoryVersionReachabilityWork()
@@ -454,9 +461,7 @@ module DirectoryVersion =
                     ConfirmPath = confirmation.ConfirmAsync
                 }
 
-            let created = { Reachability = DirectoryVersionReachability(reads); Work = work }
-            context.Items[ key ] <- box created
-            created
+            bindRequestReachability context repositoryId reads work
 
     /// Records the work one visibility check did, so measurements and operators can see what each read cost.
     let private logReachabilityWork
@@ -494,7 +499,7 @@ module DirectoryVersion =
         )
 
     /// Decide reachability for a single DirectoryVersion and record the work for this check.
-    let private canObserveDirectoryId context ownerId organizationId repositoryId directoryVersionId correlationId =
+    let internal canObserveDirectoryId context ownerId organizationId repositoryId directoryVersionId correlationId =
         task {
             let requestReachability = getRequestReachability context ownerId organizationId repositoryId correlationId
             let! isObservable = requestReachability.Reachability.CanObserveAsync directoryVersionId
@@ -611,7 +616,7 @@ module DirectoryVersion =
         }
 
     /// Resolves a SHA-256 prefix only against directory versions the caller can observe.
-    let private resolveObservableDirectoryVersionBySha256Hash
+    let internal resolveObservableDirectoryVersionBySha256Hash
         (context: HttpContext)
         ownerId
         organizationId
@@ -630,7 +635,7 @@ module DirectoryVersion =
             correlationId
 
     /// Resolves a BLAKE3 prefix only against directory versions the caller can observe.
-    let private resolveObservableDirectoryVersionByBlake3Hash
+    let internal resolveObservableDirectoryVersionByBlake3Hash
         (context: HttpContext)
         ownerId
         organizationId

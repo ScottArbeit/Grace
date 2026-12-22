@@ -4,6 +4,7 @@ open Giraffe
 open Grace.Actors.Extensions.ActorProxy
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
+open Grace.Server.Security
 open Grace.Server.Services
 open Grace.Server.Validations
 open Grace.Shared
@@ -82,7 +83,20 @@ module Diff =
         graceError.Properties.Add($"DirectoryVersionId2", $"{parameters.DirectoryVersionId2}")
         context |> result400BadRequest graceError
 
-    /// Read a Diff only when its Repository matches the authorized request.
+    /// Check both resolved inputs before computing or returning even a cached Diff.
+    let private canObserveInputs (context: HttpContext) (parameters: DiffParameters) =
+        task {
+            let ids = getGraceIds context
+
+            /// Share the DirectoryVersion reader's request-local ancestry and audience checks.
+            let observe id =
+                Grace.Server.DirectoryVersion.canObserveDirectoryId context ids.OwnerId ids.OrganizationId ids.RepositoryId id (getCorrelationId context)
+
+            let! first = observe parameters.DirectoryVersionId1
+            if first then return! observe parameters.DirectoryVersionId2 else return false
+        }
+
+    /// Read a Diff only when both inputs are visible in the authorized Repository.
     let processQuery<'T when 'T :> DiffParameters> (context: HttpContext) (parameters: 'T) (validations: Validations<'T>) =
         task {
             let correlationId = getCorrelationId context
@@ -94,16 +108,21 @@ module Diff =
                 let! validationsPassed = validationResults |> allPass
 
                 if validationsPassed then
-                    let actorProxy = Diff.CreateActorProxy parameters.DirectoryVersionId1 parameters.DirectoryVersionId2 correlationId
+                    let! observable = canObserveInputs context parameters
 
-                    match! actorProxy.GetDiff graceIds.RepositoryId correlationId with
-                    | None -> return! diffBadRequest context parameters (getErrorMessage DiffError.DirectoryDoesNotExist)
-                    | Some (Error error) -> return! context |> result500ServerError error
-                    | Some (Ok diff) ->
-                        let returnValue = GraceReturnValue.Create diff correlationId
-                        returnValue.Properties.Add($"DirectoryVersionId1", $"{parameters.DirectoryVersionId1}")
-                        returnValue.Properties.Add($"DirectoryVersionId2", $"{parameters.DirectoryVersionId2}")
-                        return! context |> result200Ok returnValue
+                    if not observable then
+                        return! diffBadRequest context parameters (getErrorMessage DiffError.DirectoryDoesNotExist)
+                    else
+                        let actorProxy = Diff.CreateActorProxy parameters.DirectoryVersionId1 parameters.DirectoryVersionId2 correlationId
+
+                        match! actorProxy.GetDiff graceIds.RepositoryId correlationId with
+                        | None -> return! diffBadRequest context parameters (getErrorMessage DiffError.DirectoryDoesNotExist)
+                        | Some (Error error) -> return! context |> result500ServerError error
+                        | Some (Ok diff) ->
+                            let returnValue = GraceReturnValue.Create diff correlationId
+                            returnValue.Properties.Add($"DirectoryVersionId1", $"{parameters.DirectoryVersionId1}")
+                            returnValue.Properties.Add($"DirectoryVersionId2", $"{parameters.DirectoryVersionId2}")
+                            return! context |> result200Ok returnValue
                 else
                     let! error = validationResults |> getFirstError
                     return! diffBadRequest context parameters (getErrorOptionMessage error)
@@ -111,7 +130,9 @@ module Diff =
             | ex ->
                 return!
                     context
-                    |> result500ServerError (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context))
+                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                        ex
+                        (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context))
         }
 
     /// Populates the diff actor, without returning the diff. This is meant to be used when generating the diff through reacting to an event.
@@ -147,16 +168,21 @@ module Diff =
                     if validationsPassed then
                         let correlationId = getCorrelationId context
 
-                        let actorProxy = Diff.CreateActorProxy parameters.DirectoryVersionId1 parameters.DirectoryVersionId2 correlationId
+                        let! observable = canObserveInputs context parameters
 
-                        match! actorProxy.Compute repositoryId correlationId with
-                        | None -> return! diffBadRequest context parameters (getErrorMessage DiffError.DirectoryDoesNotExist)
-                        | Some (Error error) -> return! context |> result500ServerError error
-                        | Some (Ok message) ->
-                            let returnValue = GraceReturnValue.Create message correlationId
-                            returnValue.Properties.Add($"DirectoryVersionId1", $"{parameters.DirectoryVersionId1}")
-                            returnValue.Properties.Add($"DirectoryVersionId2", $"{parameters.DirectoryVersionId2}")
-                            return! context |> result200Ok returnValue
+                        if not observable then
+                            return! diffBadRequest context parameters (getErrorMessage DiffError.DirectoryDoesNotExist)
+                        else
+                            let actorProxy = Diff.CreateActorProxy parameters.DirectoryVersionId1 parameters.DirectoryVersionId2 correlationId
+
+                            match! actorProxy.Compute repositoryId correlationId with
+                            | None -> return! diffBadRequest context parameters (getErrorMessage DiffError.DirectoryDoesNotExist)
+                            | Some (Error error) -> return! context |> result500ServerError error
+                            | Some (Ok message) ->
+                                let returnValue = GraceReturnValue.Create message correlationId
+                                returnValue.Properties.Add($"DirectoryVersionId1", $"{parameters.DirectoryVersionId1}")
+                                returnValue.Properties.Add($"DirectoryVersionId2", $"{parameters.DirectoryVersionId2}")
+                                return! context |> result200Ok returnValue
                     else
                         let! error = validationResults |> getFirstError
                         return! diffBadRequest context parameters (getErrorOptionMessage error)
@@ -164,7 +190,9 @@ module Diff =
                 | ex ->
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context))
             }
 
     /// Retrieves the contents of the diff.
@@ -232,9 +260,23 @@ module Diff =
                         let graceIds = getGraceIds context
                         let repositoryId = Guid.Parse(graceIds.RepositoryIdString)
 
-                        let! directoryVersionResolution1 = getDirectoryVersionResolutionBySha256Hash repositoryId parameters.Sha256Hash1 correlationId
+                        let! directoryVersionResolution1 =
+                            Grace.Server.DirectoryVersion.resolveObservableDirectoryVersionBySha256Hash
+                                context
+                                graceIds.OwnerId
+                                graceIds.OrganizationId
+                                repositoryId
+                                parameters.Sha256Hash1
+                                correlationId
 
-                        let! directoryVersionResolution2 = getDirectoryVersionResolutionBySha256Hash repositoryId parameters.Sha256Hash2 correlationId
+                        let! directoryVersionResolution2 =
+                            Grace.Server.DirectoryVersion.resolveObservableDirectoryVersionBySha256Hash
+                                context
+                                graceIds.OwnerId
+                                graceIds.OrganizationId
+                                repositoryId
+                                parameters.Sha256Hash2
+                                correlationId
 
                         match directoryVersionResolution1, directoryVersionResolution2 with
                         | UniqueMatch directoryVersion1, UniqueMatch directoryVersion2 ->
@@ -275,7 +317,9 @@ module Diff =
                 | ex ->
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
             }
 
     /// Retrieves a diff taken by comparing two DirectoryVersions by BLAKE3 hash or unique BLAKE3 prefix.
@@ -302,9 +346,23 @@ module Diff =
                         let graceIds = getGraceIds context
                         let repositoryId = Guid.Parse(graceIds.RepositoryIdString)
 
-                        let! directoryVersionResolution1 = getDirectoryVersionResolutionByBlake3Hash repositoryId parameters.Blake3Hash1 correlationId
+                        let! directoryVersionResolution1 =
+                            Grace.Server.DirectoryVersion.resolveObservableDirectoryVersionByBlake3Hash
+                                context
+                                graceIds.OwnerId
+                                graceIds.OrganizationId
+                                repositoryId
+                                parameters.Blake3Hash1
+                                correlationId
 
-                        let! directoryVersionResolution2 = getDirectoryVersionResolutionByBlake3Hash repositoryId parameters.Blake3Hash2 correlationId
+                        let! directoryVersionResolution2 =
+                            Grace.Server.DirectoryVersion.resolveObservableDirectoryVersionByBlake3Hash
+                                context
+                                graceIds.OwnerId
+                                graceIds.OrganizationId
+                                repositoryId
+                                parameters.Blake3Hash2
+                                correlationId
 
                         match directoryVersionResolution1, directoryVersionResolution2 with
                         | UniqueMatch directoryVersion1, UniqueMatch directoryVersion2 ->
@@ -345,5 +403,7 @@ module Diff =
                 | ex ->
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
             }

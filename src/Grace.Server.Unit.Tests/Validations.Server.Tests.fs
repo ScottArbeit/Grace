@@ -833,9 +833,41 @@ type DiffPopulateComposition() =
     /// The Diff grain's Compute result when it populated the diff for the authorized Repository.
     let populatedForAuthorizedRepository (_: CorrelationId) : Result<string, GraceError> option = Some(Ok "DiffActor.Compute: populated.")
 
+    /// Give each root a distinct live Reference. An unavailable check on the second root must stop Compute.
+    let bindRoots (context: HttpContext) unavailable =
+        let reads: Grace.Server.DirectoryVersion.ReachabilityReads =
+            {
+                CallerUserId = None
+                ReadParents = fun _ -> Task.FromResult Array.empty
+                ScanReferences =
+                    fun ids _ visit ->
+                        ids
+                        |> Array.map (fun id -> { Grace.Types.Reference.ReferenceDto.Default with ReferenceId = Guid.NewGuid(); DirectoryId = id })
+                        |> visit
+                ConfirmPath =
+                    fun row ->
+                        if unavailable
+                           && row.DirectoryId = directoryVersionId2 then
+                            Grace.Server.Security.AuthorizationMiddleware.failVisibilityCheck
+                                context
+                                Grace.Types.Authorization.Operation.BranchRead
+                                (Grace.Types.Authorization.Resource.Repository(ownerId, organizationId, repositoryId))
+                                (TimeoutException "permission store detail")
+
+                        Task.FromResult(
+                            row.DirectoryId = directoryVersionId1
+                            || row.DirectoryId = directoryVersionId2
+                        )
+                HasRepositoryAdministration = fun () -> failwith "Unexpected RepositoryAdmin check."
+                BranchScopeCandidates = fun () -> failwith "Unexpected Branch role lookup."
+            }
+
+        Grace.Server.DirectoryVersion.bindRequestReachability context repositoryId reads (Grace.Actors.Services.DirectoryVersionReachabilityWork())
+        |> ignore
+
     /// Runs POST /diff/populate through the real handler for two DirectoryVersions of the authorized Repository, with
     /// the Diff grain answering Compute as given. Returns the status code, the response body, and the grain calls made.
-    let runPopulate (compute: CorrelationId -> Result<string, GraceError> option) =
+    let runPopulate unavailable (compute: CorrelationId -> Result<string, GraceError> option) =
         task {
             let calls = List<string>()
             let turns = SimulatedGrainTurns("diff-populate", TimeSpan.FromSeconds 30.0)
@@ -899,7 +931,15 @@ type DiffPopulateComposition() =
                                 HasRepository = true
                             }
 
-                        let! _ = Grace.Server.Diff.Populate (fun ctx -> Task.FromResult(Some ctx)) context
+                        let previous = Grace.Server.ApplicationContext.loggerFactory
+
+                        try
+                            Grace.Server.ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
+                            bindRoots context unavailable
+                            let! _ = Grace.Server.Diff.Populate (fun ctx -> Task.FromResult(Some ctx)) context
+                            ()
+                        finally
+                            Grace.Server.ApplicationContext.loggerFactory <- previous
 
                         context.Response.Body.Position <- 0L
                         use reader = new StreamReader(context.Response.Body)
@@ -917,7 +957,7 @@ type DiffPopulateComposition() =
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.PopulateForTheAuthorizedRepositoryAnswersTheNormalEnvelope() =
         task {
-            let! statusCode, body, calls = runPopulate populatedForAuthorizedRepository
+            let! statusCode, body, calls = runPopulate false populatedForAuthorizedRepository
             use document = Text.Json.JsonDocument.Parse body
             let properties = document.RootElement.GetProperty("Properties")
 
@@ -965,7 +1005,7 @@ type DiffPopulateComposition() =
         task {
             let failed callCorrelationId = Some(Error(GraceError.Create "Exception while creating diff." callCorrelationId))
 
-            let! statusCode, body, _ = runPopulate failed
+            let! statusCode, body, _ = runPopulate false failed
 
             Assert.Multiple(
                 Action (fun () ->
@@ -981,8 +1021,21 @@ type DiffPopulateComposition() =
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.RefusedDiffAnswersMissingDirectory() =
         task {
-            let! statusCode, body, _ = runPopulate (fun _ -> None)
+            let! statusCode, body, calls = runPopulate false (fun _ -> None)
+            Assert.That(calls, Does.Contain "Diff.Compute")
             Assert.That(statusCode, Is.EqualTo(StatusCodes.Status400BadRequest), body)
+        }
+
+    /// Permission evaluation failed before Compute. The caller gets the retryable error without storage details.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.UnavailableSecondRootAnswersServiceUnavailable() =
+        task {
+            let! statusCode, body, calls = runPopulate true populatedForAuthorizedRepository
+            Assert.That(statusCode, Is.EqualTo(StatusCodes.Status503ServiceUnavailable), body)
+            Assert.That(calls, Does.Not.Contain "Diff.Compute")
+            let error = Text.Json.JsonSerializer.Deserialize<GraceError>(body, Grace.Shared.Constants.JsonSerializerOptions)
+            Assert.That(error.Error, Is.EqualTo Grace.Server.Security.PermissionEvaluation.UnavailableMessage)
+            Assert.That(body, Does.Not.Contain "permission store detail")
         }
 
 /// Exercises the real Diff actor with stored state and directory reads under test control.
