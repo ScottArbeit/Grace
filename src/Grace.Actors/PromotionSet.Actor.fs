@@ -44,7 +44,13 @@ module PromotionSet =
     type BlockedInputs = { Base: DirectoryVersionId; Accumulated: DirectoryVersionId; Incoming: DirectoryVersionId }
 
     /// The total includes every detected conflict, even when no path fits in the stored sample.
-    type BlockedDetails = { StepId: PromotionSetStepId; Paths: RelativePath list; TotalCount: int; Inputs: BlockedInputs option }
+    type BlockedDetails =
+        {
+            StepId: PromotionSetStepId
+            Paths: RelativePath list
+            TotalCount: int
+            Inputs: System.Text.Json.Serialization.Skippable<BlockedInputs>
+        }
 
     /// Keep a prefix of the detection order. Cosmos stores compact UTF-8 JSON, including array delimiters,
     /// quotes, escapes and commas. Stop at the first path that would exceed either budget.
@@ -195,7 +201,7 @@ module PromotionSet =
         }
 
     /// Traverse only ordinary reads. Recursive DirectoryVersion calls can populate a cache and schedule deletion.
-    let private readInput repositoryId correlationId label root =
+    let private readInput repositoryId correlationId (token: Threading.CancellationToken) label root =
         task {
             let files = Dictionary<RelativePath, FileVersion>(StringComparer.OrdinalIgnoreCase)
             let pending = Stack<DirectoryVersionId>()
@@ -205,11 +211,13 @@ module PromotionSet =
 
             try
                 while pending.Count > 0 && failure.IsNone do
+                    token.ThrowIfCancellationRequested()
                     let id = pending.Pop()
 
                     let! dto =
-                        (DirectoryVersion.CreateActorProxy id repositoryId correlationId)
-                            .Get correlationId
+                        ((DirectoryVersion.CreateActorProxy id repositoryId correlationId)
+                            .Get correlationId)
+                            .WaitAsync(token)
 
                     let version = dto.DirectoryVersion
 
@@ -222,11 +230,11 @@ module PromotionSet =
                     then
                         failure <- Some $"The {label} DirectoryVersion or a descendant is unavailable."
                     else
-                        for child in version.Directories do
+                        for child in Seq.rev version.Directories do
                             pending.Push child
 
                         for file in version.Files do
-                            files.Add(file.RelativePath, file)
+                            files[file.RelativePath] <- file
             with
             | _ -> failure <- Some $"Could not read the {label} DirectoryVersion."
 
@@ -237,9 +245,9 @@ module PromotionSet =
         }
 
     /// Compare exactly the original three snapshots in the same order and with the same equivalence as computation.
-    let private reconstruct repositoryId correlationId (inputs: BlockedInputs) =
+    let private reconstruct repositoryId correlationId token (inputs: BlockedInputs) =
         task {
-            let read = readInput repositoryId correlationId
+            let read = readInput repositoryId correlationId token
             let! original = read "base" inputs.Base
             let! accumulated = read "accumulated" inputs.Accumulated
             let! incoming = read "incoming" inputs.Incoming
@@ -765,13 +773,37 @@ module PromotionSet =
                     return Error(graceError)
             }
 
+        /// Bound the payload read by the same deadline as the metadata and retained inputs.
+        member private this.DownloadReport (artifact: ArtifactMetadata) (token: Threading.CancellationToken) =
+            task {
+                let! repo = this.GetRepositoryDto().WaitAsync(token)
+
+                let! uri =
+                    (getUriWithReadSharedAccessSignature repo artifact.BlobPath this.correlationId)
+                        .WaitAsync(token)
+
+                let! blob = BlobClient(uri).DownloadContentAsync(token)
+                return blob.Value.Content.ToString()
+            }
+
         /// Only a scoped, live report for this block can supply proposals or file contents.
-        member private this.TryReadReport(id, details: BlockedDetails, blockedId, path) =
+        member private this.TryReadReport
+            (
+                id,
+                details: BlockedDetails,
+                blockedId,
+                path,
+                download: ArtifactMetadata -> Threading.CancellationToken -> Task<string>,
+                token: Threading.CancellationToken
+            ) =
             task {
                 try
+                    token.ThrowIfCancellationRequested()
+
                     let! metadata =
-                        (Artifact.CreateActorProxy id promotionSetDto.RepositoryId this.correlationId)
-                            .Get this.correlationId
+                        ((Artifact.CreateActorProxy id promotionSetDto.RepositoryId this.correlationId)
+                            .Get this.correlationId)
+                            .WaitAsync(token)
 
                     match metadata with
                     | Some artifact when
@@ -782,9 +814,7 @@ module PromotionSet =
                         && not artifact.IsDeleted
                         && artifact.ArtifactType = ArtifactType.ConflictReport
                         ->
-                        let! repo = this.GetRepositoryDto()
-                        let! uri = getUriWithReadSharedAccessSignature repo artifact.BlobPath this.correlationId
-                        let! blob = BlobClient(uri).DownloadContentAsync()
+                        let! payload = (download artifact token).WaitAsync(token)
 
                         let report =
                             deserialize<{| promotionSetId: Guid
@@ -792,7 +822,7 @@ module PromotionSet =
                                            blockedCorrelationId: string
                                            inventory: ConflictEntry list
                                            conflicts: ConflictAnalysis list |}> (
-                                blob.Value.Content.ToString()
+                                payload
                             )
 
                         if report.promotionSetId
@@ -834,7 +864,15 @@ module PromotionSet =
             }
 
         /// A missing report never initiates a recomputation. The saved prefix remains available on read failures.
-        member private this.ReadInventory(request: ConflictInspectionRequest, details: BlockedDetails, blockedId, artifactId: ArtifactId option) =
+        member internal this.ReadInventory
+            (
+                request: ConflictInspectionRequest,
+                details: BlockedDetails,
+                blockedId,
+                artifactId: ArtifactId option,
+                download,
+                token: Threading.CancellationToken
+            ) =
             task {
                 let summary =
                     request.PageSize = 0
@@ -848,7 +886,7 @@ module PromotionSet =
                 else
                     let! report =
                         match artifactId with
-                        | Some id -> this.TryReadReport(id, details, blockedId, request.Path)
+                        | Some id -> this.TryReadReport(id, details, blockedId, request.Path, download, token)
                         | _ -> Task.FromResult Option.None
 
                     match report with
@@ -857,8 +895,8 @@ module PromotionSet =
                         let status = if artifactId.IsSome then "Unavailable" else status
 
                         let! result =
-                            match details.Inputs with
-                            | Some inputs -> reconstruct promotionSetDto.RepositoryId this.correlationId inputs
+                            match System.Text.Json.Serialization.Skippable.toOption details.Inputs with
+                            | Some inputs -> reconstruct promotionSetDto.RepositoryId this.correlationId token inputs
                             | _ -> Task.FromResult(Error "The original inputs were not recorded.")
 
                         match result with
@@ -870,17 +908,21 @@ module PromotionSet =
                             return entries, status, Option.None
                         | _ ->
                             let reason =
-                                match result with
-                                | Error message -> message
-                                | _ -> "The retained inputs no longer match the saved conflicts."
+                                if token.IsCancellationRequested then
+                                    "Conflict inspection reached its time limit."
+                                else
+                                    match result with
+                                    | Error message -> message
+                                    | _ -> "The retained inputs no longer match the saved conflicts."
 
-                            return
-                                sample,
-                                status,
-                                Some(
+                            let recovery =
+                                match details.Inputs with
+                                | System.Text.Json.Serialization.Skippable.Skip -> reason
+                                | _ ->
                                     reason
                                     + $" Retry grace promotion-set conflicts show --promotion-set {promotionSetDto.PromotionSetId} --all."
-                                )
+
+                            return sample, status, Some recovery
             }
 
         /// Returns artifact text data from the PromotionSet actor state or related storage.
@@ -1796,7 +1838,7 @@ module PromotionSet =
                                                     |> blockedPaths
                                                 TotalCount = conflicts.Count
                                                 Inputs =
-                                                    Some
+                                                    System.Text.Json.Serialization.Skippable.Include
                                                         {
                                                             Base = step.OriginalBaseDirectoryVersionId
                                                             Accumulated = computedAgainstBaseDirectoryVersionId
@@ -2711,7 +2753,10 @@ module PromotionSet =
                             ->
                             return Option.None
                         | Some details ->
-                            let! entries, status, recovery = this.ReadInventory(request, details, item.Metadata.CorrelationId, artifact)
+                            use deadline = new Threading.CancellationTokenSource(min 30000 maxStepTimeMilliseconds)
+
+                            let! entries, status, recovery =
+                                this.ReadInventory(request, details, item.Metadata.CorrelationId, artifact, this.DownloadReport, deadline.Token)
 
                             let page =
                                 if not (String.IsNullOrEmpty request.Path) then

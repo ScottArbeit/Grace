@@ -217,7 +217,13 @@ type PromotionSetSerializationTests() =
                     stored[5] <- { stored[5] with
                                      BlockedDetails =
                                          System.Text.Json.Serialization.Skippable.ofOption (
-                                             Some { StepId = failedStep; Paths = paths; TotalCount = paths.Length; Inputs = Option.None }
+                                             Some
+                                                 {
+                                                     StepId = failedStep
+                                                     Paths = paths
+                                                     TotalCount = paths.Length
+                                                     Inputs = System.Text.Json.Serialization.Skippable.Skip
+                                                 }
                                          )
                                  }
 
@@ -290,6 +296,7 @@ type PromotionSetSerializationTests() =
     /// Start with only Created. The actor must write its first failed computation before any StepsUpdated.
     [<TestCase("binary");
       TestCase("three");
+      TestCase("nested");
       TestCase("mixed");
       TestCase("count");
       TestCase("escaped");
@@ -364,6 +371,15 @@ type PromotionSetSerializationTests() =
 
         let mutable reads = 0
         let mutable unavailable = false
+        let mutable inspectOnly = false
+        let mutable recursiveReads = 0
+
+        let childIds =
+            [ original; receiving; input ]
+            |> List.map (fun r -> r.DirectoryId, Guid.NewGuid())
+            |> Map.ofList
+
+        let mutable reportMetadata: Grace.Types.Artifact.ArtifactMetadata option = Option.None
         let mutable active = Unchecked.defaultof<IPromotionSetActor>
         let mutable reports = 0
 
@@ -407,13 +423,19 @@ type PromotionSetSerializationTests() =
                 elif kind = typeof<IDirectoryVersionActor> then
                     let directory = DirectoryVersion(RepositoryId = repo, DirectoryVersionId = key, RelativePath = Grace.Shared.Constants.RootDirectoryPath)
 
+                    let parent =
+                        childIds
+                        |> Map.tryPick (fun parent child -> if child = key then Some parent else Option.None)
+
+                    let root = defaultArg parent key
+
                     let hash =
                         String.replicate
                             64
-                            (if key = original.DirectoryId then "a"
+                            (if root = original.DirectoryId then "a"
                              elif key = first.DirectoryId then "d"
                              elif key = second.DirectoryId then "e"
-                             elif key = receiving.DirectoryId then "b"
+                             elif root = receiving.DirectoryId then "b"
                              else "c")
 
                     let add path binary =
@@ -421,6 +443,14 @@ type PromotionSetSerializationTests() =
 
                     for path in List.rev paths do
                         add path (path <> "private.txt")
+
+                    if scenario = "nested" then
+                        if parent.IsNone then
+                            directory.Files.Clear()
+                            directory.Directories.Add childIds[key]
+                        else
+                            directory.RelativePath <- "nested"
+                            add "PRIVATE.BIN" true
 
                     let entries =
                         directory.Files
@@ -445,15 +475,33 @@ type PromotionSetSerializationTests() =
                                             dto
                                     )
                                 )
-                            | "GetRecursiveDirectoryVersions" -> box (Task.FromResult [| dto |])
+                            | "GetRecursiveDirectoryVersions" ->
+                                recursiveReads <- recursiveReads + 1
+                                if inspectOnly then failwith "Inspection called a cache-writing traversal"
+
+                                if scenario = "nested" then
+                                    let child = DirectoryVersion(RepositoryId = repo, DirectoryVersionId = childIds[key], RelativePath = "nested")
+
+                                    for path in [ "private.bin"; "PRIVATE.BIN" ] do
+                                        child.Files.Add(FileVersion(RelativePath = path, IsBinary = true, Sha256Hash = hash, Blake3Hash = hash, Size = 1L))
+
+                                    box (
+                                        Task.FromResult [| dto
+                                                           { dto with DirectoryVersion = child } |]
+                                    )
+                                else
+                                    box (Task.FromResult [| dto |])
                             | other -> failwith other)
                     )
                 elif kind = typeof<IArtifactActor> then
                     box (
                         ActorTestHarness.turnGated<IFirstBlockedArtifactActor> turns grainId
-                        <| ActorTestHarness.dispatchProxy<IArtifactActor> (fun _ _ ->
-                            reports <- reports + 1
-                            failwith "Report unavailable")
+                        <| ActorTestHarness.dispatchProxy<IArtifactActor> (fun methodInfo _ ->
+                            if methodInfo.Name = "Get" then
+                                box (Task.FromResult reportMetadata)
+                            else
+                                reports <- reports + 1
+                                failwith "Report unavailable")
                     )
                 else
                     failwith kind.Name)
@@ -560,7 +608,12 @@ type PromotionSetSerializationTests() =
 
                     Assert.That(details.Paths, Is.EqualTo(expected))
                     Assert.That(saved.GetProperty("TotalCount").GetInt32(), Is.EqualTo(paths.Length))
-                    let roots = details.Inputs.Value
+
+                    let roots =
+                        details.Inputs
+                        |> System.Text.Json.Serialization.Skippable.toOption
+                        |> Option.get
+
                     Assert.That(roots.Base, Is.EqualTo(original.DirectoryId))
                     Assert.That(roots.Accumulated, Is.EqualTo(if scenario = "three" then second.DirectoryId else receiving.DirectoryId))
                     Assert.That(roots.Incoming, Is.EqualTo(input.DirectoryId))
@@ -582,11 +635,95 @@ type PromotionSetSerializationTests() =
                     Assert.That((List.last current.Steps).StepId, Is.EqualTo(details.StepId), "First blocked step was orphaned by replay")
                     let request = { BlockedCorrelationId = "first"; Offset = 0; PageSize = 100; Path = "" }
 
+                    if scenario = "nested" then
+                        let previousRecursive = recursiveReads
+                        inspectOnly <- true
+                        reads <- 0
+                        let! nested = restarted.InspectConflicts request "nested"
+                        Assert.That(nested.Value.Complete, Is.True)
+                        Assert.That(nested.Value.Entries.Head.RelativePath, Is.EqualTo "private.bin")
+                        Assert.That(reads, Is.EqualTo 6)
+                        Assert.That(recursiveReads, Is.EqualTo previousRecursive)
+                        let reportId = Guid.NewGuid()
+
+                        let metadata =
+                            { Grace.Types.Artifact.ArtifactMetadata.Default with
+                                ArtifactId = reportId
+                                OwnerId = current.OwnerId
+                                OrganizationId = current.OrganizationId
+                                RepositoryId = repo
+                                ArtifactType = Grace.Types.Artifact.ArtifactType.ConflictReport
+                            }
+
+                        reportMetadata <- Some metadata
+                        let mutable downloads = 0
+                        let mutable readable = true
+                        let mutable reportBlock = "first"
+
+                        let download (_: Grace.Types.Artifact.ArtifactMetadata) (_: CancellationToken) =
+                            downloads <- downloads + 1
+
+                            if not readable then
+                                Task.FromException<string>(IO.IOException("unavailable"))
+                            else
+                                let analysis =
+                                    {
+                                        FilePath = "private.bin"
+                                        OriginalHunks =
+                                            [
+                                                { StartLine = 1; EndLine = 1; OursContent = "ours"; TheirsContent = "theirs" }
+                                            ]
+                                        ProposedResolution = Some { ModelResolution = "proposal"; Confidence = 0.5; Accepted = Some false }
+                                        ResolutionMethod = ConflictResolutionMethod.ModelSuggested
+                                    }
+
+                                Task.FromResult(
+                                    Grace.Shared.Utilities.serialize
+                                        {|
+                                            promotionSetId = id
+                                            stepId = details.StepId
+                                            blockedCorrelationId = Some reportBlock
+                                            inventory = Some nested.Value.Entries
+                                            conflicts = [ analysis ]
+                                        |}
+                                )
+
+                        let read path token =
+                            (restarted :?> Grace.Actors.PromotionSet.PromotionSetActor)
+                                .ReadInventory({ request with Path = path }, details, "first", Some reportId, download, token)
+
+                        let! inventory, status, _ = read "" CancellationToken.None
+                        Assert.That(status, Is.EqualTo "Available")
+                        Assert.That(inventory.Head.Analysis.IsNone, Is.True)
+                        Assert.That(inventory.Head.Proposed, Is.EqualTo(Some true))
+                        Assert.That({ inventory.Head with Proposed = Option.None; Accepted = Option.None }, Is.EqualTo nested.Value.Entries.Head)
+                        let! selected, _, _ = read "private.bin" CancellationToken.None
+                        Assert.That(selected.Head.Analysis.Value.OriginalHunks.Head.OursContent, Is.EqualTo "ours")
+                        Assert.That(selected.Head.Analysis.Value.ProposedResolution.Value.ModelResolution, Is.EqualTo "proposal")
+                        Assert.That(reads, Is.EqualTo 6)
+                        reportMetadata <- Some { metadata with RepositoryId = Guid.NewGuid() }
+                        let! foreign, _, _ = read "" CancellationToken.None
+                        Assert.That(foreign, Is.EqualTo nested.Value.Entries)
+                        Assert.That(downloads, Is.EqualTo 2)
+                        reportMetadata <- Some metadata
+                        reportBlock <- "older"
+                        let! stale, _, _ = read "" CancellationToken.None
+                        Assert.That(stale, Is.EqualTo nested.Value.Entries)
+                        readable <- false
+                        let! recovered, _, _ = read "" CancellationToken.None
+                        Assert.That(recovered, Is.EqualTo nested.Value.Entries)
+                        Assert.That(reads, Is.EqualTo 24)
+                        let! _, _, recovery = read "" (CancellationToken true)
+                        Assert.That(recovery.Value, Does.Contain("time"))
+                        Assert.That(reads, Is.EqualTo 24)
+                        Assert.That(recursiveReads, Is.EqualTo previousRecursive)
+                        inspectOnly <- false
+
                     if scenario = "three" then
                         active <- restarted
                         let before = document.Document.Value
 
-                        let invoke allowed inspection =
+                        let invoke (expectedStatus: int) allowed inspection =
                             task {
                                 use activity = new Diagnostics.Activity("inspect")
                                 activity.Start() |> ignore
@@ -597,7 +734,12 @@ type PromotionSetSerializationTests() =
                                         member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "visibility"
                                         member _.ReadScopeAssignmentsAsync(_, _) = failwith "assignment"
 
-                                        member _.CheckAsync(_, _, op, _) =
+                                        member _.CheckAsync(_, _, op, resource) =
+                                            Assert.That(
+                                                resource,
+                                                Is.EqualTo(Grace.Types.Authorization.Resource.Repository(current.OwnerId, current.OrganizationId, repo))
+                                            )
+
                                             let decision =
                                                 if allowed
                                                    && op = Grace.Types.Authorization.Operation.RepositoryRead then
@@ -639,19 +781,51 @@ type PromotionSetSerializationTests() =
                                 context.Response.Body <- output
                                 let! _ = Grace.Server.PromotionSet.Get earlyReturn context
                                 let body = Text.Encoding.UTF8.GetString(output.ToArray())
-                                Assert.That(context.Response.StatusCode, Is.EqualTo 200, body)
+                                Assert.That(context.Response.StatusCode, Is.EqualTo expectedStatus, body)
                                 return body
                             }
 
                         reads <- 0
-                        let! ordinary = invoke false Option.None
+                        let! ordinary = invoke 200 false Option.None
                         Assert.That(ordinary, Does.Contain(string id))
                         Assert.That(ordinary, Does.Not.Contain("ConflictInspection"))
-                        let! denied = invoke false (Some request)
+                        let! denied = invoke 200 false (Some request)
                         Assert.That(denied, Does.Not.Contain(string id))
                         Assert.That(denied, Does.Not.Contain("private."))
                         Assert.That(reads, Is.Zero)
-                        let! accepted = invoke true (Some request)
+                        let summaryRequest = { request with BlockedCorrelationId = ""; PageSize = 0 }
+                        let! limited = invoke 200 false (Some summaryRequest)
+                        Assert.That(limited, Does.Contain(string id))
+                        Assert.That(limited, Does.Not.Contain("ConflictInspection"))
+                        Assert.That(limited, Does.Not.Contain("private."))
+                        let! _ = invoke 400 true (Some { request with BlockedCorrelationId = "stale" })
+                        let! _ = invoke 400 true (Some { request with PageSize = 1001 })
+                        let! _ = invoke 400 true (Some { request with BlockedCorrelationId = ""; Offset = 1 })
+                        let raw = unbox<string> before
+                        let oldDetails = sprintf """{"StepId":"%O","Paths":["private.001"],"TotalCount":107}""" details.StepId
+                        document.Document <- Some(box (raw.Replace(saved.GetRawText(), oldDetails)))
+                        let! historical = activate ()
+                        let! oldPage = historical.InspectConflicts request "historical"
+                        Assert.That(oldPage.Value.AvailableCount, Is.EqualTo 1)
+                        Assert.That(oldPage.Value.Recovery.Value, Does.Not.Contain("Retry"))
+                        let json = System.Text.Json.Nodes.JsonNode.Parse raw
+
+                        (json["State"][3])
+                            .AsObject()
+                            .Remove("BlockedDetails")
+                        |> ignore
+
+                        document.Document <- Some(box (json.ToJsonString()))
+                        let! legacy = activate ()
+                        active <- legacy
+                        let! fallback = invoke 200 true (Some summaryRequest)
+                        Assert.That(fallback, Does.Contain(string id))
+                        Assert.That(fallback, Does.Not.Contain("ConflictInspection"))
+                        let! _ = invoke 400 true (Some request)
+                        document.Document <- Some before
+                        active <- restarted
+                        Assert.That(reads, Is.Zero)
+                        let! accepted = invoke 200 true (Some request)
                         Assert.That(accepted, Does.Contain("private.001"))
                         Assert.That(accepted, Does.Not.Contain("private.107"))
                         Assert.That(reads, Is.EqualTo 3)

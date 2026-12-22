@@ -489,6 +489,13 @@ module PromotionSet =
                             match parameters.ConflictInspection with
                             | Option.None -> return Ok Option.None
                             | Some request ->
+                                // A summary may fall back to exactly what ordinary Get already exposes.
+                                let summary =
+                                    request.PageSize = 0
+                                    && request.Offset = 0
+                                    && String.IsNullOrEmpty request.Path
+                                    && String.IsNullOrEmpty request.BlockedCorrelationId
+
                                 let! allowed =
                                     canPerformOperation
                                         context
@@ -496,7 +503,7 @@ module PromotionSet =
                                         (Resource.Repository(promotionSet.OwnerId, promotionSet.OrganizationId, promotionSet.RepositoryId))
 
                                 if not allowed then
-                                    return Error Option.None
+                                    return if summary then Ok Option.None else Error Option.None
                                 elif request.Offset < 0
                                      || request.PageSize < 0
                                      || request.PageSize > 1000
@@ -511,7 +518,7 @@ module PromotionSet =
                                 else
                                     let! page = actorProxy.InspectConflicts request correlationId
 
-                                    if page.IsNone then
+                                    if page.IsNone && not summary then
                                         return Error(Some "The blocked computation changed or has no recorded details. Refresh the conflict summary.")
                                     else
                                         return Ok page
