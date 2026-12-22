@@ -133,6 +133,16 @@ module Access =
             | Some parsed -> Ok { PrincipalType = parsed; PrincipalId = principalId }
             | None -> Error(GraceError.Create $"Invalid PrincipalType '{principalType}'." correlationId)
 
+    /// Queue publication is delegated only to a Service. Administrative input never binds the running processor.
+    let internal parseRolePrincipal roleId principalType principalId correlationId =
+        match parsePrincipal principalType principalId correlationId with
+        | Ok principal when
+            String.Equals(roleId, Authorization.RoleCatalog.QueueProcessor, StringComparison.OrdinalIgnoreCase)
+            && principal.PrincipalType <> PrincipalType.Service
+            ->
+            Error(GraceError.Create "QueueProcessor requires a Service principal." correlationId)
+        | result -> result
+
     /// Normalizes normalize scope kind data for stable server comparisons.
     let private normalizeScopeKind (scopeKind: string) =
         let value =
@@ -318,7 +328,7 @@ module Access =
             | None -> Error(GraceError.Create $"Invalid Operation '{operation}'." correlationId)
 
     /// Validates grant-role scope parameters before constructing the RBAC role scope.
-    let private parseRoleScope (roleId: string) (requestedScopeKind: string) (parameters: AccessParameters) (correlationId: CorrelationId) =
+    let internal parseRoleScope (roleId: string) (requestedScopeKind: string) (parameters: AccessParameters) (correlationId: CorrelationId) =
         if String.IsNullOrWhiteSpace roleId then
             Error(GraceError.Create "RoleId is required." correlationId)
         else
@@ -387,7 +397,7 @@ module Access =
                     match parseRoleScope parameters.RoleId parameters.ScopeKind parameters correlationId with
                     | Error error -> Error error
                     | Ok scope ->
-                        match parsePrincipal parameters.PrincipalType parameters.PrincipalId correlationId with
+                        match parseRolePrincipal parameters.RoleId parameters.PrincipalType parameters.PrincipalId correlationId with
                         | Error error -> Error error
                         | Ok principal -> Ok(scope, principal)
 
@@ -435,7 +445,7 @@ module Access =
                 match parseRevokeRoleScope parameters.RoleId parameters.ScopeKind parameters correlationId with
                 | Error error -> return! context |> result400BadRequest error
                 | Ok scope ->
-                    match parsePrincipal parameters.PrincipalType parameters.PrincipalId correlationId with
+                    match parseRolePrincipal parameters.RoleId parameters.PrincipalType parameters.PrincipalId correlationId with
                     | Error error -> return! context |> result400BadRequest error
                     | Ok principal ->
                         if String.IsNullOrWhiteSpace parameters.RoleId then

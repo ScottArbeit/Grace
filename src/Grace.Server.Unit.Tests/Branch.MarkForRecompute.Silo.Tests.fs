@@ -1,6 +1,7 @@
 namespace Grace.Server.Tests
 
 open Grace.Actors.Interfaces
+open Grace.Types.Authorization
 open Grace.Shared.Utilities
 open Grace.Types.Branch
 open Grace.Types.Common
@@ -291,6 +292,28 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     member val OnMarked: unit -> Task = (fun () -> Task.CompletedTask) with get, set
     member _.Stored = references.ToArray()
     member _.Roots = roots
+
+    /// Recreate the queue actor from its serialized document between completed turns.
+    member val ReactivateQueue: unit -> Task = (fun () -> failwith "Queue not attached.") with get, set
+
+    /// Observe incoming Apply commands even when the grain rejects one or the caller loses the reply.
+    member val ApplyCalls = ConcurrentQueue<string>()
+
+    /// Only the test host supplies this binding. No request metadata participates.
+    member val Processor: Principal option = Option.None with get, set
+
+    /// Simulate a failed Repository assignment lookup before dispatch.
+    member val FailGrantRead = false with get, set
+
+    /// Observe publisher and inherited attribution at the Reference boundary.
+    member val TerminalMetadata = ConcurrentQueue<EventMetadata>()
+
+    /// Count every terminal creation, including duplicate writes with the same ReferenceId.
+    member _.TerminalCount =
+        references
+        |> Seq.filter (isTerminalOf appliedSetId)
+        |> Seq.length
+
     member _.RepositoryId = repositoryId
     member _.BranchId = branchId
     member _.AppliedSetId = appliedSetId
@@ -389,6 +412,15 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
             let! started = InProcessSilo.Start(responseTimeout)
             silo <- started
             let siloFactory = silo.GrainFactory
+            // The record has no parameterless constructor for the fixture's missing-document fallback.
+            let scopeKey = Grace.Actors.AccessControl.getScopeKey (Scope.Repository(ownerId, organizationId, repositoryId))
+
+            silo.Storage.Seed(
+                siloFactory
+                    .GetGrain<IAccessControlActor>(scopeKey)
+                    .GetGrainId(),
+                Grace.Actors.AccessControl.AccessControlState.Empty
+            )
 
             let branchGrainId =
                 siloFactory
@@ -473,7 +505,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                                 branchId,
                                 ResourceVisibility.Public,
                                 ResourceOwnership.RepositoryOwned,
-                                Option.None
+                                Option.Some(UserId "original-creator")
                             )
                         )
                         setEvent (PromotionSetEventType.StepsUpdated(steps, earlierTerminal.ReferenceId))
@@ -537,6 +569,16 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
             InProcessSilo.Incoming <-
                 Func<_, _> (fun context ->
                     task {
+                        if isAppliedSet context.TargetId
+                           && context.MethodName = "Handle" then
+                            match context.Request.GetArgument(0) :?> PromotionSetCommand with
+                            | PromotionSetCommand.Apply _ ->
+                                this.ApplyCalls.Enqueue(
+                                    (context.Request.GetArgument(1) :?> EventMetadata)
+                                        .Principal
+                                )
+                            | _ -> ()
+
                         if isBranch context.TargetId
                            && context.MethodName = "MarkForRecompute"
                            && this.FailMark > 0
@@ -575,7 +617,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                     :> Task)
 
             let queueTurns = SimulatedGrainTurns($"promotionqueue/{branchId:N}", responseTimeout)
-            let queueGrain = lazy (Grace.Actors.PromotionQueue.PromotionQueueActor(queueDocument.Activate()))
+            let mutable queueGrain = lazy (failwith "Queue not attached.": Grace.Actors.PromotionQueue.PromotionQueueActor)
 
             let referenceGrain (referenceId: ReferenceId) =
                 ActorTestHarness.dispatchProxy<IReferenceActor> (fun methodInfo arguments ->
@@ -614,7 +656,11 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
 
                             task {
                                 if threeSteps then do! this.OnStored(references.Count - 1)
-                                if isTerminalOf appliedSetId stored then do! this.OnTerminalStored()
+
+                                if isTerminalOf appliedSetId stored then
+                                    this.TerminalMetadata.Enqueue metadata
+                                    do! this.OnTerminalStored()
+
                                 return (Ok(GraceReturnValue.Create stored metadata.CorrelationId): GraceResult<ReferenceDto>)
                             }
                             |> box
@@ -753,16 +799,26 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                 else
                     failwith $"Unexpected grain {grainInterface.Name} {key}."
 
-            let factory = ActorTestHarness.grainFactory resolve
+            let factory =
+                ActorTestHarness.grainFactory (fun grain key ->
+                    if grain = typeof<IAccessControlActor> then
+                        if this.FailGrantRead then failwith "Repository assignments unavailable"
+                        box (siloFactory.GetGrain<IAccessControlActor>(unbox<string> key))
+                    else
+                        resolve grain key)
 
             let resolver =
                 { new Grace.Actors.IApprovalPolicySnapshotResolver with
                     member _.GetCurrentApprovalPoliciesForPromotionApply(_, _, _, _, _) = Task.FromResult([]: PromotionSetApprovalPolicySnapshot list)
                 }
 
-            let services =
+            use services =
                 ServiceCollection()
                     .AddSingleton<Grace.Actors.IApprovalPolicySnapshotResolver>(resolver)
+                    .AddTransient<Grace.Server.PromotionSet.QueueProcessorIdentity>(fun _ ->
+                        match this.Processor with
+                        | Option.Some principal -> Grace.Server.PromotionSet.QueueProcessorIdentity principal
+                        | Option.None -> Unchecked.defaultof<_>)
                     .BuildServiceProvider()
 
             container <-
@@ -789,17 +845,24 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
             let previousProvider = Grace.Actors.Context.actorStateStorageProvider
             let previousContainer = Grace.Actors.Context.cosmosContainer
             let previousServices = Grace.Actors.Context.hostServiceProvider
+            let previousServerServices = Grace.Server.ApplicationContext.serviceProvider
 
             try
                 Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
                 Grace.Actors.Context.setCosmosContainer container
                 Grace.Actors.Context.setHostServiceProvider services
+                Grace.Server.ApplicationContext.serviceProvider <- services
 
                 do!
                     ActorTestHarness.withActorContext factory (fun () ->
                         task {
-                            ActorTestHarness.attachGrain queueGrain.Value (grainId "promotionqueue" branchId) factory ignore
-                            do! queueGrain.Value.OnActivateAsync CancellationToken.None
+                            this.ReactivateQueue <-
+                                fun () ->
+                                    queueGrain <- lazy (Grace.Actors.PromotionQueue.PromotionQueueActor(queueDocument.Activate()))
+                                    ActorTestHarness.attachGrain queueGrain.Value (grainId "promotionqueue" branchId) factory ignore
+                                    queueGrain.Value.OnActivateAsync CancellationToken.None
+
+                            do! this.ReactivateQueue()
                             do! body this
                         }
                         :> Task)
@@ -807,6 +870,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                 Grace.Actors.Context.setActorStateStorageProvider previousProvider
                 Grace.Actors.Context.setCosmosContainer previousContainer
                 Grace.Actors.Context.setHostServiceProvider previousServices
+                Grace.Server.ApplicationContext.serviceProvider <- previousServerServices
                 earlierSetRelease.TrySetResult() |> ignore
                 reminderRelease.TrySetResult() |> ignore
 
@@ -1396,4 +1460,190 @@ type BranchMarkForRecomputeSiloTests() =
 
                 let! next = fixture.Branch("next-get").Get "next-get"
                 Assert.That(next.LatestPromotion.ReferenceId, Is.EqualTo(fixture.AppliedTerminal().ReferenceId))
+            })
+
+    /// Exercise current Repository grants through the real AccessControl grain before the ordinary Apply path.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.QueueDispatchRequiresCurrentBoundService() =
+        runFixture (fun fixture ->
+            task {
+                let scope = Scope.Repository(ownerId, organizationId, fixture.RepositoryId)
+                let processor = { PrincipalType = PrincipalType.Service; PrincipalId = "test-processor" }
+                let actor = Grace.Actors.Extensions.ActorProxy.AccessControl.CreateActorProxy (Grace.Actors.AccessControl.getScopeKey scope) "access"
+
+                let grant =
+                    {
+                        Principal = processor
+                        Scope = scope
+                        RoleId = "QueueProcessor"
+                        Source = "test"
+                        SourceDetail = Option.None
+                        CreatedAt = getCurrentInstant ()
+                    }
+
+                /// Apply an administrative change between attempts.
+                let change command =
+                    task {
+                        let! result = actor.Handle command (EventMetadata.New (generateCorrelationId ()) "admin")
+                        Assert.That(Result.isOk result, Is.True, string result)
+                    }
+
+                /// Dispatch has no identity parameter.
+                let dispatch repository = Grace.Server.PromotionSet.applyQueuedHead repository fixture.BranchId fixture.AppliedSetId
+
+                /// A denied attempt must not reach the PromotionSet, even if Apply itself would reject it.
+                let denied repository =
+                    task {
+                        let! result = dispatch repository
+                        Assert.That(Result.isError result, Is.True)
+                        Assert.That(fixture.ApplyCalls, Is.Empty)
+                    }
+
+                do! change (GrantRole grant)
+                do! denied fixture.RepositoryId
+
+                for wrong in
+                    [
+                        { processor with PrincipalType = PrincipalType.User }
+                        { processor with PrincipalId = "other" }
+                        { processor with PrincipalId = Grace.Shared.Constants.GraceSystemUser }
+                    ] do
+                    fixture.Processor <- Some wrong
+                    do! denied fixture.RepositoryId
+
+                fixture.Processor <- Some processor
+                do! denied (Guid.NewGuid())
+                fixture.FailGrantRead <- true
+                do! denied fixture.RepositoryId
+                fixture.FailGrantRead <- false
+                do! change (RevokeRole(processor, grant.RoleId))
+                do! change (GrantRole { grant with RoleId = "RepositoryAdmin" })
+                do! denied fixture.RepositoryId
+                do! change (GrantRole { grant with RoleId = "queueprocessor" })
+                let! result = dispatch fixture.RepositoryId
+                Assert.That(Result.isOk result, Is.True, string result)
+                let! repeat = dispatch fixture.RepositoryId
+                Assert.That(Result.isError repeat, Is.True)
+                Assert.That(fixture.ApplyCalls.ToArray(), Is.EqualTo([| processor.PrincipalId |]))
+                Assert.That(fixture.AppliedEvents().Length, Is.EqualTo(1))
+
+                Assert.That(
+                    (fixture.AppliedEvents() |> Seq.exactlyOne)
+                        .Metadata
+                        .Principal,
+                    Is.EqualTo(processor.PrincipalId)
+                )
+
+                let metadata = fixture.TerminalMetadata |> Seq.exactlyOne
+                Assert.That(metadata.Principal, Is.EqualTo(processor.PrincipalId))
+                Assert.That(metadata.Properties["InheritedCreatorUserId"], Is.EqualTo(string (UserId "original-creator")))
+                let queue = Grace.Actors.Extensions.ActorProxy.PromotionQueue.CreateActorProxy fixture.BranchId fixture.RepositoryId "history"
+                let! history = queue.GetEvents "history"
+
+                let submitted =
+                    history
+                    |> Seq.find (fun e -> e.Event = PromotionSetEnqueued fixture.AppliedSetId)
+
+                Assert.That(submitted.Metadata.Principal, Is.EqualTo("seed"))
+            })
+
+    /// Drive one seeded head. Failure of the first mark leaves a terminal Reference without an Applied event.
+    [<TestCase(false); TestCase(true); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.QueueHeadAfterReplay(failFirstMark: bool) =
+        runFixture (fun fixture ->
+            task {
+                /// Always resolve a fresh proxy so the next call sees the reactivated queue.
+                let queue id = Grace.Actors.Extensions.ActorProxy.PromotionQueue.CreateActorProxy fixture.BranchId fixture.RepositoryId id
+                let identity = "queue-test-writer"
+                let mutable headReads = 0
+
+                /// Model a single wake-up for this fixture's already computed head, outside the queue turn.
+                let tick id =
+                    task {
+                        let! snapshot = (queue id).Get id
+                        Assert.That(snapshot.TargetBranchId, Is.EqualTo(fixture.BranchId))
+
+                        match snapshot.State, snapshot.RunningPromotionSetId, snapshot.PromotionSetIds with
+                        | QueueState.Idle, Option.None, head :: _ ->
+                            let actor = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy head fixture.RepositoryId id
+                            let! dto = actor.Get id
+                            headReads <- headReads + 1
+                            Assert.That(dto.PromotionSetId, Is.EqualTo(head))
+                            Assert.That(dto.RepositoryId, Is.EqualTo(fixture.RepositoryId))
+                            Assert.That(dto.TargetBranchId, Is.EqualTo(fixture.BranchId))
+
+                            if dto.Status = PromotionSetStatus.Ready
+                               && dto.DeletedAt.IsNone
+                               && dto.StepsComputationStatus = StepsComputationStatus.Computed then
+                                let! result = actor.Handle (PromotionSetCommand.Apply []) (EventMetadata.New id identity)
+                                Assert.That(Result.isOk result, Is.True, string result)
+                            else
+                                Assert.That(dto.Status, Is.EqualTo(PromotionSetStatus.Running))
+                        | _ -> ()
+                    }
+
+                let! trim = (queue "trim").DequeueForRoute fixture.OtherSetId (EventMetadata.New "trim" identity)
+                Assert.That(Result.isOk trim, Is.True)
+
+                let! pause =
+                    (queue "pause")
+                        .PauseForRoute(EventMetadata.New "pause" identity)
+
+                Assert.That(Result.isOk pause, Is.True)
+                do! fixture.ReactivateQueue()
+                let! paused = (queue "paused").Get "paused"
+                Assert.That(paused.State, Is.EqualTo(QueueState.Paused))
+                do! tick "paused-tick"
+                Assert.That(fixture.ApplyCalls, Is.Empty)
+                Assert.That(fixture.TerminalCount, Is.Zero)
+                Assert.That(fixture.AppliedEvents(), Is.Empty)
+                Assert.That(fixture.Queued(), Is.EqualTo([ fixture.AppliedSetId ]))
+
+                let! resume =
+                    (queue "resume")
+                        .ResumeForRoute(EventMetadata.New "resume" identity)
+
+                Assert.That(Result.isOk resume, Is.True)
+                do! fixture.ReactivateQueue()
+                let! resumed = (queue "resumed").Get "resumed"
+                Assert.That(resumed.State, Is.EqualTo(QueueState.Idle))
+                Assert.That(resumed.PromotionSetIds, Is.EqualTo([ fixture.AppliedSetId ]))
+
+                if failFirstMark then
+                    fixture.FailMark <- 1
+
+                    try
+                        do! tick "first"
+                        Assert.Fail("Expected the first Branch mark to fail.")
+                    with
+                    | ex when ex.Message.Contains("mark failed") -> ()
+
+                    fixture.FailMark <- 0
+                else
+                    do! tick "first"
+
+                Assert.That(fixture.ApplyCalls.Count, Is.EqualTo(1))
+                Assert.That(fixture.Queued().Length, Is.EqualTo(if failFirstMark then 1 else 0))
+                do! fixture.ReactivateQueue()
+                do! tick "repeat-1"
+                do! tick "repeat-2"
+                Assert.That(headReads, Is.EqualTo(if failFirstMark then 3 else 1))
+                Assert.That(fixture.ApplyCalls.ToArray(), Is.EqualTo([| identity |]))
+                Assert.That(fixture.TerminalCount, Is.EqualTo(1))
+                let terminal = fixture.AppliedTerminal()
+                let applied = fixture.AppliedEvents()
+
+                if failFirstMark then
+                    Assert.That(applied, Is.Empty)
+                    Assert.That(fixture.Queued(), Is.EqualTo([ fixture.AppliedSetId ]))
+                else
+                    Assert.That(applied.Length, Is.EqualTo(1))
+                    Assert.That(applied[0].Event, Is.EqualTo(PromotionSetEventType.Applied terminal.ReferenceId))
+                    Assert.That(fixture.Queued(), Is.Empty)
+                    let! branch = fixture.Branch("verify").Get "verify"
+                    Assert.That(branch.LatestPromotion.ReferenceId, Is.EqualTo(terminal.ReferenceId))
+
+                TestContext.Out.WriteLine(
+                    $"Branch={fixture.BranchId} head={fixture.AppliedSetId} ticks=4 headReads={headReads} Apply={fixture.ApplyCalls.Count} terminal={terminal.ReferenceId} Applied={applied.Length} queued={fixture.Queued().Length} marks={fixture.MarkCount} queries={fixture.Queries}"
+                )
             })

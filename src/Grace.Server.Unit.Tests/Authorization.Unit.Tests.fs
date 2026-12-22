@@ -39,6 +39,54 @@ type AuthorizationUnit() =
         | Denied _ -> ()
         | Allowed reason -> Assert.Fail($"Expected Denied but got Allowed: {reason}")
 
+    /// Both Access operations must bind the processor to one Repository and convey no general permissions.
+    [<Test>]
+    member _.QueueProcessorRequiresRepositoryAndService() =
+        let owner, org, repo = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+        let parameters = createRepositoryParameters owner org repo
+        parameters.BranchId <- string (Guid.NewGuid())
+        let role = "queueprocessor"
+
+        for parse in
+            [
+                Grace.Server.Access.parseRoleScope
+                Grace.Server.Access.parseRevokeRoleScope
+            ] do
+            for scope in
+                [
+                    "system"
+                    "owner"
+                    "organization"
+                    "branch"
+                ] do
+                Assert.That(
+                    parse role scope parameters "wrong"
+                    |> Result.isError,
+                    Is.True,
+                    scope
+                )
+
+            for scope in [ ""; "repository" ] do
+                match parse role scope parameters "exact" with
+                | Ok value -> Assert.That(value, Is.EqualTo(Scope.Repository(owner, org, repo)))
+                | Error error -> Assert.Fail(error.Error)
+
+        for kind in [ "User"; "Group" ] do
+            Assert.That(
+                Grace.Server.Access.parseRolePrincipal role kind "processor" "wrong"
+                |> Result.isError,
+                Is.True
+            )
+
+        let principal = { PrincipalType = PrincipalType.Service; PrincipalId = "processor" }
+
+        match Grace.Server.Access.parseRolePrincipal role "Service" "processor" "valid" with
+        | Error error -> Assert.Fail(error.Error)
+        | Ok parsed -> Assert.That(parsed, Is.EqualTo(principal))
+
+        let grant = createAssignment principal (Scope.Repository(owner, org, repo)) role
+        Assert.That(effectiveOperations roleCatalog [ grant ] [ principal ] (Resource.Branch(owner, org, repo, Guid.NewGuid())), Is.Empty)
+
     /// Verifies that role Inheritance Allows Repository Write From Organization Admin.
     [<Test>]
     member _.RoleInheritanceAllowsRepositoryWriteFromOrganizationAdmin() =

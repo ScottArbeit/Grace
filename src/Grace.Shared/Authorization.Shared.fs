@@ -11,6 +11,10 @@ module Authorization =
     /// Contains role catalog helpers.
     module RoleCatalog =
 
+        /// Explicit service assignment checked at queue dispatch, without inherited operation permissions.
+        [<Literal>]
+        let QueueProcessor = "QueueProcessor"
+
         let private scopeSystem = "system"
         let private scopeOwner = "owner"
         let private scopeOrganization = "organization"
@@ -230,6 +234,7 @@ module Authorization =
                 { RoleId = "LibraryReader"; AllowedOperations = libraryReaderOperations; AppliesTo = Set.ofList [ scopeRepository ] }
                 { RoleId = "LibraryWriter"; AllowedOperations = libraryWriterOperations; AppliesTo = Set.ofList [ scopeRepository ] }
                 { RoleId = "DirectoryVersionWriter"; AllowedOperations = directoryVersionWriterOperations; AppliesTo = Set.ofList [ scopeRepository ] }
+                { RoleId = QueueProcessor; AllowedOperations = Set.empty; AppliesTo = Set.ofList [ scopeRepository ] }
                 { RoleId = "BranchAdmin"; AllowedOperations = branchAdminOperations; AppliesTo = Set.ofList [ scopeBranch ] }
                 { RoleId = "BranchWriter"; AllowedOperations = branchWriterOperations; AppliesTo = Set.ofList [ scopeBranch ] }
                 { RoleId = "BranchReader"; AllowedOperations = branchReaderOperations; AppliesTo = Set.ofList [ scopeBranch ] }
