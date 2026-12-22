@@ -2643,6 +2643,9 @@ type ManifestContributionAccountingServerTests() =
     [<TestCase("competing-condemn-failed-read")>]
     [<TestCase("own-condemn")>]
     [<TestCase("own-condemn-lagging-read")>]
+    [<TestCase("losing-condemn-held")>]
+    [<TestCase("losing-condemn-held-lagging-read")>]
+    [<TestCase("losing-condemn-unheld-control")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ReferenceCreationDefersRootAccountingAndRefusesReclaimedRoots(case: string) =
         task {
@@ -2659,7 +2662,32 @@ type ManifestContributionAccountingServerTests() =
 
             // The root holds the manifest, counted once, and nothing reaches it.
             let present = HashSet<ExactRelationship>([ manifestEdge ])
-            let exactRelationships = inMemoryExactStore present
+            let innerStore = inMemoryExactStore present
+            // Runs once, after an incoming page is computed and before the caller sees it.
+            let afterIncomingRead: (unit -> Task) option ref = ref None
+            let mutable incomingReads = 0
+
+            let exactRelationships =
+                { new IExactRelationshipStore with
+                    member _.EnsurePresentAsync(relationship, cancellationToken) = innerStore.EnsurePresentAsync(relationship, cancellationToken)
+                    member _.EnsureAbsentAsync(relationship, cancellationToken) = innerStore.EnsureAbsentAsync(relationship, cancellationToken)
+                    member _.VerifyAsync(relationship, cancellationToken) = innerStore.VerifyAsync(relationship, cancellationToken)
+
+                    member _.EnumerateAsync(partition, bound, continuationToken, cancellationToken) =
+                        task {
+                            let! page = innerStore.EnumerateAsync(partition, bound, continuationToken, cancellationToken)
+                            incomingReads <- incomingReads + 1
+
+                            match afterIncomingRead.Value with
+                            | Some run ->
+                                afterIncomingRead.Value <- None
+                                do! run ()
+                            | None -> ()
+
+                            return page
+                        }
+                }
+
             let counterDocument = ActorTestHarness.counterDocument ()
 
             counterDocument.Document <-
@@ -2882,6 +2910,78 @@ type ManifestContributionAccountingServerTests() =
                             Assert.That(doc.Document.IsNone, Is.True)
                             Assert.That(doc.Writes, Is.EqualTo 1)
 
+                        | "losing-condemn-held"
+                        | "losing-condemn-held-lagging-read"
+                        | "losing-condemn-unheld-control" ->
+                            let held = case.StartsWith("losing-condemn-held", StringComparison.Ordinal)
+                            let lag = case.EndsWith("-lagging-read", StringComparison.Ordinal)
+                            let doc = directoryDocuments[currentDirectoryVersionId]
+                            doc.EnforceEtag <- true
+
+                            let holder =
+                                ExactRelationship.ReferenceRoot
+                                    {
+                                        RepositoryId = repositoryId
+                                        RootDirectoryVersionId = currentDirectoryVersionId
+                                        ReferenceId = Guid.Parse("eeeeeeee-7290-4000-8000-eeeeeeeeeeee")
+                                    }
+
+                            let view = doc.Activate()
+                            let original = view.Etag
+                            let b = activateWithState currentDirectoryVersionId view
+                            let deliver () = b.ReceiveReminderAsync(reclaimReminder currentDirectoryVersionId "writer-B")
+
+                            // After B reads no holder, A wins with SetRecursiveSize. In held cases a separate ReferenceRoot edge
+                            // supplies the holder. Together they stand in for a committed root change. No Decision 36A pin is involved.
+                            afterIncomingRead.Value <-
+                                Some (fun () ->
+                                    task {
+                                        if held then present.Add holder |> ignore
+
+                                        let! kept =
+                                            (activateDirectoryVersion currentDirectoryVersionId)
+                                                .Handle
+                                                (DirectoryVersionCommand.SetRecursiveSize 7L)
+                                                (EventMetadata.New "writer-A" "unit-test")
+
+                                        Assert.That(Result.isOk kept, Is.True, $"A's write answered {kept}.")
+                                    }
+                                    :> Task)
+
+                            let! _ = Assert.ThrowsAsync<InvalidOperationException>(Func<Task>(fun () -> deliver () :> Task))
+                            let winner = doc.CurrentEtag
+                            Assert.That(winner, Is.Not.EqualTo original)
+                            Assert.That(doc.RejectedWrites, Is.EqualTo 1, "B's condemn lost its conditional write.")
+                            Assert.That(present.Contains manifestEdge, Is.True, "The losing delivery releases nothing.")
+
+                            if lag then
+                                doc.StaleReads <- 1
+
+                                match! deliver () with
+                                | Error error -> Assert.That(error.Error, Does.Contain "still being confirmed")
+                                | Ok _ -> Assert.Fail("The unresolved activation finished the reclaim.")
+
+                                Assert.That(present.Contains manifestEdge, Is.True, "An unresolved condemn releases nothing.")
+                                Assert.That(doc.CurrentEtag, Is.EqualTo winner)
+
+                            let! recovered = deliver ()
+                            Assert.That(Result.isOk recovered, Is.True, $"B answered {recovered}.")
+
+                            if held then
+                                Assert.That(present.Contains manifestEdge, Is.True, "Reclaim released the held root's manifest edge.")
+                                let events = storedDirectoryVersionEvents doc
+                                Assert.That(events, Has.Length.EqualTo 2, "The held root must retain both events.")
+                                Assert.That(events[1].Metadata.CorrelationId, Is.EqualTo "writer-A", "The winning write must survive.")
+                                Assert.That(doc.ClearAttempts, Is.Zero, "Reclaim must never attempt to clear a held root.")
+                                Assert.That(doc.CurrentEtag, Is.EqualTo winner)
+                                Assert.That(incomingReads, Is.EqualTo 2, "B checks the holders again after it reloads.")
+                                heldRoot.Value <- Some b
+                            else
+                                Assert.That(present.Contains manifestEdge, Is.False)
+                                Assert.That(doc.Document.IsNone, Is.True, "Reclaim must clear the unheld root.")
+                                Assert.That(doc.Writes, Is.EqualTo 2, "The successful condemn follows A's write.")
+                                Assert.That(doc.ClearAttempts, Is.EqualTo 1)
+
                         | "reclaim-before-the-root-check" ->
                             let! reclaimed = reclaimRoot ()
                             Assert.That(Result.isOk reclaimed, Is.True, $"The reclaim answered {reclaimed}.")
@@ -2962,6 +3062,8 @@ type ManifestContributionAccountingServerTests() =
                         let! created = createReference ()
 
                         match case with
+                        | "losing-condemn-held"
+                        | "losing-condemn-held-lagging-read"
                         | "live-root" ->
                             Assert.That(Result.isOk created, Is.True, $"The create answered {created}.")
                             Assert.That(storedReference.Document.IsSome, Is.True, "The Reference was persisted.")
