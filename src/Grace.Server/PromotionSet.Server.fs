@@ -484,19 +484,70 @@ module PromotionSet =
                         context
                         |> result200Ok (hiddenPromotionSetReturnValue correlationId)
                 else
-                    let! approvalSummary = deriveApprovalSummary promotionSet correlationId
+                    let! inspection =
+                        task {
+                            match parameters.ConflictInspection with
+                            | Option.None -> return Ok Option.None
+                            | Some request ->
+                                let! allowed =
+                                    canPerformOperation
+                                        context
+                                        Operation.RepositoryRead
+                                        (Resource.Repository(promotionSet.OwnerId, promotionSet.OrganizationId, promotionSet.RepositoryId))
 
-                    let graceReturnValue =
-                        (GraceReturnValue.Create promotionSet correlationId)
-                            .enhance(getParametersAsDictionary parameters)
-                            .enhance(nameof OwnerId, graceIds.OwnerId)
-                            .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                            .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                            .enhance(nameof PromotionSetId, promotionSetId)
-                            .enhance("ApprovalSummary", approvalSummary)
-                            .enhance ("Path", context.Request.Path.Value)
+                                if not allowed then
+                                    return Error Option.None
+                                elif request.Offset < 0
+                                     || request.PageSize < 0
+                                     || request.PageSize > 1000
+                                     || (request.Offset > 0
+                                         && (request.PageSize = 0
+                                             || String.IsNullOrWhiteSpace request.BlockedCorrelationId
+                                             || not (String.IsNullOrEmpty request.Path))) then
+                                    return Error(Some "Invalid conflict page. Continuations require the blocked correlation ID and a page size from 1 to 1000.")
+                                elif promotionSet.Status <> PromotionSetStatus.Blocked
+                                     && String.IsNullOrEmpty request.BlockedCorrelationId then
+                                    return Ok Option.None
+                                else
+                                    let! page = actorProxy.InspectConflicts request correlationId
 
-                    return! context |> result200Ok graceReturnValue
+                                    if page.IsNone then
+                                        return Error(Some "The blocked computation changed or has no recorded details. Refresh the conflict summary.")
+                                    else
+                                        return Ok page
+                        }
+
+                    match inspection with
+                    | Error Option.None ->
+                        return!
+                            context
+                            |> result200Ok (hiddenPromotionSetReturnValue correlationId)
+                    | Error (Some message) ->
+                        return!
+                            context
+                            |> result400BadRequest (GraceError.Create message correlationId)
+                    | Ok page ->
+                        let! approvalSummary = deriveApprovalSummary promotionSet correlationId
+
+                        let graceReturnValue =
+                            (GraceReturnValue.Create promotionSet correlationId)
+                                .enhance(getParametersAsDictionary parameters)
+                                .enhance(nameof OwnerId, graceIds.OwnerId)
+                                .enhance(nameof OrganizationId, graceIds.OrganizationId)
+                                .enhance(nameof RepositoryId, graceIds.RepositoryId)
+                                .enhance(nameof PromotionSetId, promotionSetId)
+                                .enhance("ApprovalSummary", approvalSummary)
+                                .enhance ("Path", context.Request.Path.Value)
+
+                        graceReturnValue.Properties.Remove "parameter:ConflictInspection"
+                        |> ignore
+
+                        page
+                        |> Option.iter (fun value ->
+                            graceReturnValue.enhance ("ConflictInspection", value)
+                            |> ignore)
+
+                        return! context |> result200Ok graceReturnValue
         }
 
     /// Coordinates process get events processing for Grace Server.

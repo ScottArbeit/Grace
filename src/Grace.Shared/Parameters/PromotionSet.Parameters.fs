@@ -20,6 +20,7 @@ module PromotionSet =
     /// Parameters for /promotion-set/get.
     type GetPromotionSetParameters() =
         inherit PromotionSetParameters()
+        member val ConflictInspection: ConflictInspectionRequest option = Option.None with get, set
 
     /// Parameters for /promotion-set/get-events.
     type GetPromotionSetEventsParameters() =

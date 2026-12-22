@@ -85,6 +85,10 @@ type PromotionSetVisibilitySerializationTests() =
 namespace Grace.Server.Tests
 
 open Grace.Actors.Interfaces
+open Grace.Server.Security
+open Giraffe
+open Microsoft.AspNetCore.Http
+open Microsoft.AspNetCore.Builder
 open Grace.Shared.Services
 open Grace.Types.Reference
 open Grace.Types.Visibility
@@ -358,6 +362,9 @@ type PromotionSetSerializationTests() =
             else
                 [ pointer ]
 
+        let mutable reads = 0
+        let mutable unavailable = false
+        let mutable active = Unchecked.defaultof<IPromotionSetActor>
         let mutable reports = 0
 
         let factory =
@@ -366,7 +373,9 @@ type PromotionSetSerializationTests() =
                 let grainId = GrainId.Create(kind.Name, string key)
                 let turns = SimulatedGrainTurns(string grainId, TimeSpan.FromSeconds 5.)
 
-                if kind = typeof<IBranchActor> then
+                if kind = typeof<IPromotionSetActor> && key = id then
+                    box active
+                elif kind = typeof<IBranchActor> then
                     box (
                         ActorTestHarness.turnGated<IFirstBlockedBranchActor> turns grainId
                         <| ActorTestHarness.dispatchProxy<IBranchActor> (fun _ _ ->
@@ -396,7 +405,7 @@ type PromotionSetSerializationTests() =
                             ))
                     )
                 elif kind = typeof<IDirectoryVersionActor> then
-                    let directory = DirectoryVersion(DirectoryVersionId = key, RelativePath = Grace.Shared.Constants.RootDirectoryPath)
+                    let directory = DirectoryVersion(RepositoryId = repo, DirectoryVersionId = key, RelativePath = Grace.Shared.Constants.RootDirectoryPath)
 
                     let hash =
                         String.replicate
@@ -425,7 +434,17 @@ type PromotionSetSerializationTests() =
                         ActorTestHarness.turnGated<IGatedDirectoryVersionActor> turns grainId
                         <| ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo _ ->
                             match methodInfo.Name with
-                            | "Get" -> box (Task.FromResult dto)
+                            | "Get" ->
+                                reads <- reads + 1
+
+                                box (
+                                    Task.FromResult(
+                                        if unavailable && key = second.DirectoryId then
+                                            Grace.Types.DirectoryVersion.DirectoryVersionDto.Default
+                                        else
+                                            dto
+                                    )
+                                )
                             | "GetRecursiveDirectoryVersions" -> box (Task.FromResult [| dto |])
                             | other -> failwith other)
                     )
@@ -561,7 +580,108 @@ type PromotionSetSerializationTests() =
                     let! current = restarted.Get "after"
                     Assert.That(envelope.DataJson, Does.Not.Contain(string roots.Accumulated))
                     Assert.That((List.last current.Steps).StepId, Is.EqualTo(details.StepId), "First blocked step was orphaned by replay")
+                    let request = { BlockedCorrelationId = "first"; Offset = 0; PageSize = 100; Path = "" }
+
+                    if scenario = "three" then
+                        active <- restarted
+                        let before = document.Document.Value
+
+                        let invoke allowed inspection =
+                            task {
+                                use activity = new Diagnostics.Activity("inspect")
+                                activity.Start() |> ignore
+
+                                let evaluator =
+                                    { new IGracePermissionEvaluator with
+                                        member _.CheckForRouteAsync(_, _, _, _) = failwith "route"
+                                        member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "visibility"
+                                        member _.ReadScopeAssignmentsAsync(_, _) = failwith "assignment"
+
+                                        member _.CheckAsync(_, _, op, _) =
+                                            let decision =
+                                                if allowed
+                                                   && op = Grace.Types.Authorization.Operation.RepositoryRead then
+                                                    Grace.Types.Authorization.Allowed "read"
+                                                else
+                                                    Grace.Types.Authorization.Denied "no access"
+
+                                            Task.FromResult(Decided decision)
+                                    }
+
+                                use services =
+                                    ServiceCollection()
+                                        .AddGiraffe()
+                                        .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                                        .AddSingleton<IGracePermissionEvaluator>(evaluator)
+                                        .BuildServiceProvider()
+
+                                let context = DefaultHttpContext()
+                                context.RequestServices <- services
+                                context.Request.Method <- "POST"
+                                context.Request.Path <- PathString "/promotion-set/get"
+                                context.Request.ContentType <- "application/json"
+                                context.Items[ Constants.CorrelationId ] <- "inspect"
+
+                                context.Items[ nameof GraceIds ] <-
+                                    { GraceIds.Default with
+                                        OwnerId = current.OwnerId
+                                        OrganizationId = current.OrganizationId
+                                        RepositoryId = repo
+                                        RepositoryIdString = string repo
+                                        OwnerIdString = string current.OwnerId
+                                        OrganizationIdString = string current.OrganizationId
+                                        CorrelationId = "inspect"
+                                    }
+
+                                let parameters = Parameters.PromotionSet.GetPromotionSetParameters(PromotionSetId = string id, ConflictInspection = inspection)
+                                context.Request.Body <- new IO.MemoryStream(JsonSerializer.SerializeToUtf8Bytes(parameters, Constants.JsonSerializerOptions))
+                                use output = new IO.MemoryStream()
+                                context.Response.Body <- output
+                                let! _ = Grace.Server.PromotionSet.Get earlyReturn context
+                                let body = Text.Encoding.UTF8.GetString(output.ToArray())
+                                Assert.That(context.Response.StatusCode, Is.EqualTo 200, body)
+                                return body
+                            }
+
+                        reads <- 0
+                        let! ordinary = invoke false Option.None
+                        Assert.That(ordinary, Does.Contain(string id))
+                        Assert.That(ordinary, Does.Not.Contain("ConflictInspection"))
+                        let! denied = invoke false (Some request)
+                        Assert.That(denied, Does.Not.Contain(string id))
+                        Assert.That(denied, Does.Not.Contain("private."))
+                        Assert.That(reads, Is.Zero)
+                        let! accepted = invoke true (Some request)
+                        Assert.That(accepted, Does.Contain("private.001"))
+                        Assert.That(accepted, Does.Not.Contain("private.107"))
+                        Assert.That(reads, Is.EqualTo 3)
+                        reads <- 0
+                        let! summary = restarted.InspectConflicts { request with PageSize = 0 } "summary"
+                        Assert.That(summary.Value.ReturnedCount, Is.EqualTo 100)
+                        Assert.That(reads, Is.Zero)
+                        let! page = restarted.InspectConflicts request "inspect"
+                        Assert.That(reads, Is.EqualTo 3)
+                        let! tail = restarted.InspectConflicts { request with Offset = page.Value.NextOffset.Value } "next"
+
+                        Assert.That(
+                            (page.Value.Entries @ tail.Value.Entries)
+                            |> List.map (fun e -> e.RelativePath),
+                            Is.EqualTo paths
+                        )
+
+                        let! detail = restarted.InspectConflicts { request with Path = paths[105] } "path"
+                        Assert.That(detail.Value.Entries.Head.AccumulatedSha256.Value, Is.EqualTo(String.replicate 64 "e"))
+                        unavailable <- true
+                        let! partial = restarted.InspectConflicts request "missing"
+                        Assert.That(partial.Value.Complete, Is.False)
+                        Assert.That(partial.Value.AvailableCount, Is.EqualTo 100)
+                        Assert.That(partial.Value.Recovery.Value, Does.Contain("accumulated"))
+                        Assert.That(document.Document.Value, Is.EqualTo before)
+                        unavailable <- false
+
                     let! _ = restarted.Handle (PromotionSetCommand.RecomputeStepsIfStale Option.None) (EventMetadata.New "retry" "tester")
+                    let! stale = restarted.InspectConflicts request "stale"
+                    Assert.That(stale.IsNone, Is.True)
                     Assert.That((readDetails 5).GetRawText(), Is.EqualTo(saved.GetRawText()))
                 finally
                     Grace.Actors.Context.setActorStateStorageProvider previous

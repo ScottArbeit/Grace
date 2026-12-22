@@ -173,6 +173,138 @@ module PromotionSet =
             IsBinary: bool
         }
 
+    /// Project version identities without loading file contents or invoking a resolution provider.
+    let private entryFor (file: StepConflictFile) : ConflictEntry =
+        let hash = Option.map (fun (version: FileVersion) -> version.Sha256Hash)
+
+        {
+            RelativePath = file.FilePath
+            Kind =
+                match file.BaseFile, file.OursFile, file.TheirsFile with
+                | Option.None, _, _ -> "add/add"
+                | _, Option.None, _ -> "delete/modify"
+                | _, _, Option.None -> "modify/delete"
+                | _ -> "modify/modify"
+            IsBinary = Some file.IsBinary
+            BaseSha256 = hash file.BaseFile
+            AccumulatedSha256 = hash file.OursFile
+            IncomingSha256 = hash file.TheirsFile
+            Proposed = Option.None
+            Accepted = Option.None
+            Analysis = Option.None
+        }
+
+    /// Traverse only ordinary reads. Recursive DirectoryVersion calls can populate a cache and schedule deletion.
+    let private readInput repositoryId correlationId label root =
+        task {
+            let files = Dictionary<RelativePath, FileVersion>(StringComparer.OrdinalIgnoreCase)
+            let pending = Stack<DirectoryVersionId>()
+            let visited = HashSet<DirectoryVersionId>()
+            if root <> DirectoryVersionId.Empty then pending.Push root
+            let mutable failure = Option.None
+
+            try
+                while pending.Count > 0 && failure.IsNone do
+                    let id = pending.Pop()
+
+                    let! dto =
+                        (DirectoryVersion.CreateActorProxy id repositoryId correlationId)
+                            .Get correlationId
+
+                    let version = dto.DirectoryVersion
+
+                    if
+                        id = DirectoryVersionId.Empty
+                        || version.DirectoryVersionId <> id
+                        || version.RepositoryId <> repositoryId
+                        || dto.DeletedAt.IsSome
+                        || not (visited.Add id)
+                    then
+                        failure <- Some $"The {label} DirectoryVersion or a descendant is unavailable."
+                    else
+                        for child in version.Directories do
+                            pending.Push child
+
+                        for file in version.Files do
+                            files.Add(file.RelativePath, file)
+            with
+            | _ -> failure <- Some $"Could not read the {label} DirectoryVersion."
+
+            return
+                match failure with
+                | Some reason -> Error reason
+                | _ -> Ok files
+        }
+
+    /// Compare exactly the original three snapshots in the same order and with the same equivalence as computation.
+    let private reconstruct repositoryId correlationId (inputs: BlockedInputs) =
+        task {
+            let read = readInput repositoryId correlationId
+            let! original = read "base" inputs.Base
+            let! accumulated = read "accumulated" inputs.Accumulated
+            let! incoming = read "incoming" inputs.Incoming
+
+            match original, accumulated, incoming with
+            | Ok b, Ok o, Ok t ->
+                let paths = HashSet<RelativePath>(StringComparer.OrdinalIgnoreCase)
+
+                for snapshot in [ b; o; t ] do
+                    paths.UnionWith snapshot.Keys
+
+                let lookup (snapshot: Dictionary<RelativePath, FileVersion>) path =
+                    match snapshot.TryGetValue path with
+                    | true, f -> Some f
+                    | _ -> Option.None
+
+                return
+                    Ok [ for path in paths |> Seq.sort do
+                             let baseFile, ours, theirs = lookup b path, lookup o path, lookup t path
+
+                             if
+                                 not
+                                     (
+                                         fileVersionEquivalent baseFile ours
+                                         || fileVersionEquivalent baseFile theirs
+                                         || fileVersionEquivalent ours theirs
+                                     )
+                             then
+                                 yield
+                                     entryFor
+                                         {
+                                             FilePath = path
+                                             BaseFile = baseFile
+                                             OursFile = ours
+                                             TheirsFile = theirs
+                                             IsBinary =
+                                                 (ours
+                                                  |> Option.orElse theirs
+                                                  |> Option.exists (fun f -> f.IsBinary))
+                                         } ]
+            | _ ->
+                return
+                    Error(
+                        [ original; accumulated; incoming ]
+                        |> List.choose (function
+                            | Error message -> Some message
+                            | _ -> Option.None)
+                        |> String.concat " "
+                    )
+        }
+
+    /// The sample contains paths only. Unknown metadata must remain distinguishable from a deletion.
+    let private sampleEntry path : ConflictEntry =
+        {
+            RelativePath = path
+            Kind = "Unknown"
+            IsBinary = Option.None
+            BaseSha256 = Option.None
+            AccumulatedSha256 = Option.None
+            IncomingSha256 = Option.None
+            Proposed = Option.None
+            Accepted = Option.None
+            Analysis = Option.None
+        }
+
     /// Older notifications could overwrite Succeeded, but the committed Applied event survives replay.
     let private shouldCleanUpQueue (metadata: EventMetadata) (id: PromotionSetId) (events: seq<StoredPromotionSetEvent>) =
         // Notification.Server sets ActorId. Explicit recompute and Review commands share the command but omit it.
@@ -607,6 +739,124 @@ module PromotionSet =
                     |> ignore
 
                     return Error(graceError)
+            }
+
+        /// Only a scoped, live report for this block can supply proposals or file contents.
+        member private this.TryReadReport(id, details: BlockedDetails, blockedId, path) =
+            task {
+                try
+                    let! metadata =
+                        (Artifact.CreateActorProxy id promotionSetDto.RepositoryId this.correlationId)
+                            .Get this.correlationId
+
+                    match metadata with
+                    | Some artifact when
+                        artifact.ArtifactId = id
+                        && artifact.OwnerId = promotionSetDto.OwnerId
+                        && artifact.OrganizationId = promotionSetDto.OrganizationId
+                        && artifact.RepositoryId = promotionSetDto.RepositoryId
+                        && not artifact.IsDeleted
+                        && artifact.ArtifactType = ArtifactType.ConflictReport
+                        ->
+                        let! repo = this.GetRepositoryDto()
+                        let! uri = getUriWithReadSharedAccessSignature repo artifact.BlobPath this.correlationId
+                        let! blob = BlobClient(uri).DownloadContentAsync()
+
+                        let report =
+                            deserialize<{| promotionSetId: Guid
+                                           stepId: Guid
+                                           blockedCorrelationId: string
+                                           inventory: ConflictEntry list
+                                           conflicts: ConflictAnalysis list |}> (
+                                blob.Value.Content.ToString()
+                            )
+
+                        if report.promotionSetId
+                           <> promotionSetDto.PromotionSetId
+                           || report.stepId <> details.StepId
+                           || report.blockedCorrelationId <> blockedId
+                           || report.inventory.Length <> details.TotalCount
+                           || (report.inventory
+                               |> List.map (fun e -> e.RelativePath)
+                               |> List.truncate details.Paths.Length)
+                              <> details.Paths
+                           || (report.inventory
+                               |> List.pairwise
+                               |> List.exists (fun (a, b) ->
+                                   String.CompareOrdinal(a.RelativePath, b.RelativePath)
+                                   >= 0)) then
+                            return Option.None
+                        else
+                            let entries =
+                                List.map2
+                                    (fun (entry: ConflictEntry) (analysis: ConflictAnalysis) ->
+                                        if entry.RelativePath <> analysis.FilePath then
+                                            invalidOp "Mismatched conflict analysis."
+
+                                        { entry with
+                                            Proposed = Some analysis.ProposedResolution.IsSome
+                                            Accepted =
+                                                analysis.ProposedResolution
+                                                |> Option.bind (fun outcome -> outcome.Accepted)
+                                            Analysis = if entry.RelativePath = path then Some analysis else Option.None
+                                        })
+                                    report.inventory
+                                    report.conflicts
+
+                            return Some entries
+                    | _ -> return Option.None
+                with
+                | _ -> return Option.None
+            }
+
+        /// A missing report never initiates a recomputation. The saved prefix remains available on read failures.
+        member private this.ReadInventory(request: ConflictInspectionRequest, details: BlockedDetails, blockedId, artifactId: ArtifactId option) =
+            task {
+                let summary =
+                    request.PageSize = 0
+                    && String.IsNullOrEmpty request.Path
+
+                let sample = details.Paths |> List.map sampleEntry
+                let status = if artifactId.IsSome then "Saved" else "Not saved"
+
+                if summary then
+                    return sample, status, Option.None
+                else
+                    let! report =
+                        match artifactId with
+                        | Some id -> this.TryReadReport(id, details, blockedId, request.Path)
+                        | _ -> Task.FromResult Option.None
+
+                    match report with
+                    | Some entries -> return entries, "Available", Option.None
+                    | _ ->
+                        let status = if artifactId.IsSome then "Unavailable" else status
+
+                        let! result =
+                            match details.Inputs with
+                            | Some inputs -> reconstruct promotionSetDto.RepositoryId this.correlationId inputs
+                            | _ -> Task.FromResult(Error "The original inputs were not recorded.")
+
+                        match result with
+                        | Ok entries when
+                            entries.Length = details.TotalCount
+                            && (List.truncate details.Paths.Length entries
+                                |> List.map (fun e -> e.RelativePath)) = details.Paths
+                            ->
+                            return entries, status, Option.None
+                        | _ ->
+                            let reason =
+                                match result with
+                                | Error message -> message
+                                | _ -> "The retained inputs no longer match the saved conflicts."
+
+                            return
+                                sample,
+                                status,
+                                Some(
+                                    reason
+                                    + $" Retry grace promotion-set conflicts show --promotion-set {promotionSetDto.PromotionSetId} --all."
+                                )
             }
 
         /// Returns artifact text data from the PromotionSet actor state or related storage.
@@ -1556,7 +1806,8 @@ module PromotionSet =
                                                     computedAgainstBaseDirectoryVersionId,
                                                     metadata,
                                                     manualDecisionsForStep,
-                                                    Option.Some conflictAnalyses
+                                                    Option.Some conflictAnalyses,
+                                                    inventory = (conflictFilesForArtifact |> List.map entryFor)
                                                 )
 
                                             return blocked reason artifactId
@@ -1606,7 +1857,8 @@ module PromotionSet =
                 computedAgainstBaseDirectoryVersionId: DirectoryVersionId,
                 metadata: EventMetadata,
                 manualDecisions: ConflictResolutionDecision list option,
-                conflictAnalyses: ConflictAnalysis list option
+                conflictAnalyses: ConflictAnalysis list option,
+                ?inventory: ConflictEntry list
             ) =
             task {
                 try
@@ -1637,6 +1889,10 @@ module PromotionSet =
                             computedAgainstBaseDirectoryVersionId = computedAgainstBaseDirectoryVersionId
                             originalBaseDirectoryVersionId = step.OriginalBaseDirectoryVersionId
                             originalPromotionDirectoryVersionId = step.OriginalPromotion.DirectoryVersionId
+                            inventory = inventory
+                            blockedCorrelationId =
+                                inventory
+                                |> Option.map (fun _ -> metadata.CorrelationId)
                             conflicts =
                                 conflictAnalyses
                                 |> Option.defaultValue [ defaultConflictAnalysis ]
@@ -2409,6 +2665,80 @@ module PromotionSet =
                 else
                     Some promotionSetDto
                 |> returnTask
+
+            /// Pin every page to the saved command. A retry can reuse both the step and the computation counter.
+            member this.InspectConflicts request correlationId =
+                task {
+                    this.correlationId <- correlationId
+
+                    let current =
+                        state.State
+                        |> Seq.rev
+                        |> Seq.tryPick (fun item ->
+                            match item.Event with
+                            | PromotionSetEventType.Blocked (reason, artifact) -> Some(item, reason, artifact)
+                            | _ -> Option.None)
+
+                    match current with
+                    | Some (item, reason, artifact) when
+                        promotionSetDto.Status = PromotionSetStatus.Blocked
+                        && (String.IsNullOrEmpty request.BlockedCorrelationId
+                            || request.BlockedCorrelationId = item.Metadata.CorrelationId)
+                        ->
+                        match System.Text.Json.Serialization.Skippable.toOption item.BlockedDetails with
+                        | Option.None -> return Option.None
+                        | Some details when
+                            promotionSetDto.Steps
+                            |> List.forall (fun step -> step.StepId <> details.StepId)
+                            ->
+                            return Option.None
+                        | Some details ->
+                            let! entries, status, recovery = this.ReadInventory(request, details, item.Metadata.CorrelationId, artifact)
+
+                            let page =
+                                if not (String.IsNullOrEmpty request.Path) then
+                                    entries
+                                    |> List.filter (fun e -> e.RelativePath = request.Path)
+                                elif request.PageSize = 0 then
+                                    entries
+                                else
+                                    entries
+                                    |> List.skip (min entries.Length request.Offset)
+                                    |> List.truncate request.PageSize
+
+                            let next = request.Offset + page.Length
+
+                            let order =
+                                promotionSetDto.Steps
+                                |> List.findIndex (fun s -> s.StepId = details.StepId)
+
+                            return
+                                Some
+                                    {
+                                        PromotionSetId = promotionSetDto.PromotionSetId
+                                        StepId = details.StepId
+                                        Order = order + 1
+                                        BlockedCorrelationId = item.Metadata.CorrelationId
+                                        Reason = reason.Message
+                                        ReportStatus = status
+                                        TotalCount = details.TotalCount
+                                        AvailableCount = entries.Length
+                                        ReturnedCount = page.Length
+                                        Complete =
+                                            entries.Length = details.TotalCount
+                                            && recovery.IsNone
+                                        NextOffset =
+                                            if request.PageSize > 0
+                                               && String.IsNullOrEmpty request.Path
+                                               && next < entries.Length then
+                                                Some next
+                                            else
+                                                Option.None
+                                        Recovery = recovery
+                                        Entries = page
+                                    }
+                    | _ -> return Option.None
+                }
 
             /// Returns the persisted PromotionSet event stream for replay or audit.
             member this.GetEvents correlationId =
