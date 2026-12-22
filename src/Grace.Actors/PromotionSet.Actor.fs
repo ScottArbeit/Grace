@@ -132,6 +132,17 @@ module PromotionSet =
             IsBinary: bool
         }
 
+    /// Older notifications could overwrite Succeeded, but the committed Applied event survives replay.
+    let private shouldCleanUpQueue (metadata: EventMetadata) (id: PromotionSetId) (events: seq<PromotionSetEvent>) =
+        // Notification.Server sets ActorId. Explicit recompute and Review commands share the command but omit it.
+        metadata.Principal = GraceSystemUser
+        && metadata.Properties.TryGetValue("ActorId") = (true, string id)
+        && (events
+            |> Seq.exists (fun event ->
+                match event.Event with
+                | PromotionSetEventType.Applied _ -> true
+                | _ -> false))
+
     let internal validateCommandForState
         (existingEvents: seq<PromotionSetEvent>)
         (currentPromotionSetDto: PromotionSetDto)
@@ -155,7 +166,10 @@ module PromotionSet =
                 Error(GraceError.Create "PromotionSet has already been applied successfully." eventMetadata.CorrelationId)
             | PromotionSetCommand.Apply _ when currentPromotionSetDto.Status = PromotionSetStatus.Running ->
                 Error(GraceError.Create "PromotionSet is already running." eventMetadata.CorrelationId)
-            | PromotionSetCommand.RecomputeStepsIfStale _ when currentPromotionSetDto.StepsComputationStatus = StepsComputationStatus.Computing ->
+            | PromotionSetCommand.RecomputeStepsIfStale _ when
+                currentPromotionSetDto.StepsComputationStatus = StepsComputationStatus.Computing
+                && not (shouldCleanUpQueue eventMetadata currentPromotionSetDto.PromotionSetId existingEvents)
+                ->
                 Error(GraceError.Create "PromotionSet steps are already computing." eventMetadata.CorrelationId)
             | PromotionSetCommand.ResolveConflicts _ when
                 currentPromotionSetDto.Status
@@ -2412,6 +2426,15 @@ module PromotionSet =
                             match! this.ApplyEvent { Event = PromotionSetEventType.InputPromotionsUpdated promotionPointers; Metadata = eventMetadata } with
                             | Error graceError -> return Error graceError
                             | Ok _ -> return! this.RecomputeSteps(eventMetadata, Option.Some "Input promotions changed.", Option.None)
+                        | PromotionSetCommand.RecomputeStepsIfStale _ when shouldCleanUpQueue eventMetadata promotionSetDto.PromotionSetId state.State ->
+                            // A notification can outlive a successful dequeue. Only write if this set is still queued.
+                            let queue = PromotionQueue.CreateActorProxy promotionSetDto.TargetBranchId promotionSetDto.RepositoryId eventMetadata.CorrelationId
+                            let! snapshot = queue.Get eventMetadata.CorrelationId
+
+                            if List.contains promotionSetDto.PromotionSetId snapshot.PromotionSetIds then
+                                return! queue.Handle (PromotionQueueCommand.Dequeue promotionSetDto.PromotionSetId) (this.WithActorMetadata eventMetadata)
+                            else
+                                return this.BuildSuccess("Applied PromotionSet is no longer queued.", eventMetadata.CorrelationId)
                         | PromotionSetCommand.RecomputeStepsIfStale reason -> return! this.RecomputeSteps(eventMetadata, reason, Option.None)
                         | PromotionSetCommand.ResolveConflicts (stepId, resolutions) ->
                             return! this.RecomputeSteps(eventMetadata, Option.Some "Manual conflict resolutions submitted.", Option.Some(stepId, resolutions))
