@@ -494,7 +494,7 @@ module DirectoryVersion =
         )
 
     /// Decide reachability for a single DirectoryVersion and record the work for this check.
-    let private canObserveDirectoryId context ownerId organizationId repositoryId directoryVersionId correlationId =
+    let internal canObserveDirectoryId context ownerId organizationId repositoryId directoryVersionId correlationId =
         task {
             let requestReachability = getRequestReachability context ownerId organizationId repositoryId correlationId
             let! isObservable = requestReachability.Reachability.CanObserveAsync directoryVersionId
@@ -611,7 +611,7 @@ module DirectoryVersion =
         }
 
     /// Resolves a SHA-256 prefix only against directory versions the caller can observe.
-    let private resolveObservableDirectoryVersionBySha256Hash
+    let internal resolveObservableDirectoryVersionBySha256Hash
         (context: HttpContext)
         ownerId
         organizationId
@@ -630,7 +630,7 @@ module DirectoryVersion =
             correlationId
 
     /// Resolves a BLAKE3 prefix only against directory versions the caller can observe.
-    let private resolveObservableDirectoryVersionByBlake3Hash
+    let internal resolveObservableDirectoryVersionByBlake3Hash
         (context: HttpContext)
         ownerId
         organizationId
