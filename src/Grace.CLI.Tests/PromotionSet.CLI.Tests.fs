@@ -295,7 +295,7 @@ module PromotionSetCommandTests =
     let private runConflictsShow (outputFormat: string) (promotionSet: PromotionSetDto) =
         let mutable artifactLookups = 0
 
-        let getPromotionSet _ _ = Task.FromResult(Ok(GraceReturnValue.Create promotionSet "corr"))
+        let getPromotionSet _ _ _ = Task.FromResult(Ok(GraceReturnValue.Create promotionSet "corr"))
 
         let getArtifactDownloadUri _ (artifactId: ArtifactId) =
             artifactLookups <- artifactLookups + 1
@@ -333,6 +333,93 @@ module PromotionSetCommandTests =
         finally
             Console.SetOut(originalOut)
             setAnsiConsoleOutput originalOut
+
+    /// A continuation must use the first block even when the step and computation counter repeat.
+    [<Test>]
+    let ``conflicts show all follows the saved block and returns every path as JSON`` () =
+        let id, step = Guid.NewGuid(), Guid.NewGuid()
+        let dto = { PromotionSetDto.Default with PromotionSetId = id; Status = PromotionSetStatus.Blocked }
+        let calls = ResizeArray<ConflictInspectionRequest>()
+
+        let read _ _ (request: ConflictInspectionRequest) =
+            calls.Add request
+
+            let entry =
+                {
+                    RelativePath = string request.Offset
+                    Kind = "modify/modify"
+                    IsBinary = Some true
+                    BaseSha256 = Option.None
+                    AccumulatedSha256 = Option.None
+                    IncomingSha256 = Option.None
+                    Proposed = Option.None
+                    Accepted = Option.None
+                    Analysis = Option.None
+                }
+
+            let page =
+                {
+                    PromotionSetId = id
+                    StepId = step
+                    Order = 3
+                    BlockedCorrelationId = "blocked"
+                    Reason = "binary"
+                    ReportStatus = "Not saved"
+                    TotalCount = 2
+                    AvailableCount = 2
+                    ReturnedCount = 1
+                    Complete = true
+                    NextOffset = (if request.Offset = 0 then Some 1 else Option.None)
+                    Recovery = Option.None
+                    Entries = [ entry ]
+                }
+
+            Task.FromResult(
+                Ok(
+                    (GraceReturnValue.Create dto "corr")
+                        .enhance ("ConflictInspection", JsonSerializer.SerializeToElement(page, Grace.Shared.Constants.JsonSerializerOptions))
+                )
+            )
+
+        let parsed =
+            GraceCommand.fullRootCommand.Value.Parse(
+                withIds [| "promotion-set"
+                           "conflicts"
+                           "show"
+                           "--promotion-set"
+                           string id
+                           "--all"
+                           "--output"
+                           "Json" |]
+            )
+
+        use writer = new StringWriter()
+        let original = Console.Out
+
+        try
+            Console.SetOut writer
+            setAnsiConsoleOutput writer
+
+            let code =
+                PromotionSetCommand.showConflictsWith read (fun _ _ -> failwith "unexpected Artifact lookup") parsed
+                |> Async.AwaitTask
+                |> Async.RunSynchronously
+
+            Assert.That(code, Is.Zero)
+            Assert.That(calls.Count, Is.EqualTo 2)
+            Assert.That(calls[1].BlockedCorrelationId, Is.EqualTo "blocked")
+            use json = JsonDocument.Parse(writer.ToString())
+
+            let page =
+                json
+                    .RootElement
+                    .GetProperty("ReturnValue")
+                    .GetProperty("ConflictInspection")
+
+            Assert.That(page.GetProperty("Entries").GetArrayLength(), Is.EqualTo 2)
+        finally
+            Console.SetOut original
+            setAnsiConsoleOutput original
 
     /// Builds a step with the supplied conflict state.
     let private step order conflictStatus artifactId =

@@ -102,6 +102,9 @@ module PromotionSetCommand =
                 Arity = ArgumentArity.ExactlyOne
             )
 
+        let allConflicts = new Option<bool>("--all", Description = "List all conflicting paths and version identities.")
+        let conflictPath = new Option<string>("--path", Description = "Inspect one conflicting RelativePath.")
+
         let stepId =
             new Option<string>(
                 "--step",
@@ -182,7 +185,7 @@ module PromotionSetCommand =
             DownloadUriError: string option
         }
 
-    /// Models the explicit access-assignment scope selected by mutually exclusive CLI options.
+    /// Preserve the saved-step display when no blocked inspection was returned.
     type private ConflictShowResult =
         {
             PromotionSetId: PromotionSetId
@@ -190,6 +193,7 @@ module PromotionSetCommand =
             StepsComputationStatus: string
             StepsComputationAttempt: int
             ConflictedSteps: ConflictStepDisplay list
+            ConflictInspection: System.Text.Json.Serialization.Skippable<ConflictInspection>
         }
 
     /// Defines structured data exchanged by CLI helpers.
@@ -288,9 +292,10 @@ module PromotionSetCommand =
         | _ -> Option.None
 
     /// Reads promotion set from ParseResult, local configuration, or Grace ids.
-    let private getPromotionSet (graceIds: GraceIds) (promotionSetId: PromotionSetId) =
+    let private readPromotionSet (inspection: ConflictInspectionRequest option) (graceIds: GraceIds) (promotionSetId: PromotionSetId) =
         let parameters =
             Parameters.PromotionSet.GetPromotionSetParameters(
+                ConflictInspection = inspection,
                 PromotionSetId = promotionSetId.ToString(),
                 OwnerId = graceIds.OwnerIdString,
                 OwnerName = graceIds.OwnerName,
@@ -302,6 +307,9 @@ module PromotionSetCommand =
             )
 
         Grace.SDK.PromotionSet.Get(parameters)
+
+    /// Ordinary Get never requests conflict inspection.
+    let private getPromotionSet = readPromotionSet Option.None
 
     /// Reads artifact download uri from ParseResult, local configuration, or Grace ids.
     let private getArtifactDownloadUri (graceIds: GraceIds) (artifactId: ArtifactId) =
@@ -473,7 +481,31 @@ module PromotionSetCommand =
                 | Option.Some reason when not (String.IsNullOrWhiteSpace reason) -> AnsiConsole.MarkupLine($"[red]Blocked:[/] {Markup.Escape(reason)}")
                 | _ -> AnsiConsole.MarkupLine("[red]Blocked:[/] The blocking details are unavailable.")
 
-            if List.isEmpty result.ConflictedSteps then
+            let inspection = System.Text.Json.Serialization.Skippable.toOption result.ConflictInspection
+
+            if inspection.IsSome then
+                let page = inspection.Value
+                AnsiConsole.WriteLine($"Step {page.Order} of {promotionSet.Steps.Length} ({page.StepId}), blocked command {page.BlockedCorrelationId}")
+                AnsiConsole.WriteLine($"Conflict report {page.ReportStatus}. Showing {page.ReturnedCount} of {page.TotalCount} conflicts.")
+
+                if
+                    page.ReturnedCount = 0 && page.Complete
+                    && not (String.IsNullOrEmpty(parseResult.GetValue Options.conflictPath))
+                then
+                    AnsiConsole.WriteLine("The requested path is not among the conflicts for this step.")
+
+                for entry in page.Entries do
+                    AnsiConsole.WriteLine($"{entry.RelativePath}  {entry.Kind}")
+
+                    if not (String.IsNullOrEmpty(parseResult.GetValue Options.conflictPath)) then
+                        AnsiConsole.WriteLine(serialize entry)
+
+                match page.Recovery with
+                | Some message -> AnsiConsole.WriteLine message
+                | _ when page.ReturnedCount < page.TotalCount ->
+                    AnsiConsole.WriteLine($"View all paths with grace promotion-set conflicts show --promotion-set {page.PromotionSetId} --all")
+                | _ -> ()
+            elif List.isEmpty result.ConflictedSteps then
                 if not isBlocked then
                     AnsiConsole.MarkupLine("[yellow]No conflicts found on the current PromotionSet steps.[/]")
             else
@@ -517,9 +549,61 @@ module PromotionSetCommand =
 
                 AnsiConsole.Write(table)
 
+    /// Combine pages only while the server continues the original block.
+    let private readPages (read: ConflictInspectionRequest -> Task<GraceResult<PromotionSetDto>>) request =
+        task {
+            let entries = ResizeArray<ConflictEntry>()
+            let mutable next = Some request
+            let mutable result = Error(GraceError.Create "Conflict inspection failed." "")
+
+            while next.IsSome do
+                let current = next.Value
+                next <- Option.None
+
+                match! read current with
+                | Error error -> result <- Error error
+                | Ok response ->
+                    match response.Properties.TryGetValue "ConflictInspection" with
+                    | true, value ->
+                        let page = deserialize<ConflictInspection> (serialize value)
+
+                        if page.PromotionSetId
+                           <> response.ReturnValue.PromotionSetId
+                           || (current.Offset > 0
+                               && page.BlockedCorrelationId
+                                  <> current.BlockedCorrelationId) then
+                            result <- Error(GraceError.Create "The blocked computation changed. Refresh the conflict summary." response.CorrelationId)
+                        else
+                            entries.AddRange page.Entries
+
+                            match page.NextOffset with
+                            | Some offset when offset > current.Offset ->
+                                next <- Some { current with Offset = offset; BlockedCorrelationId = page.BlockedCorrelationId }
+                            | Some _ -> result <- Error(GraceError.Create "Invalid conflict continuation." response.CorrelationId)
+                            | _ ->
+                                result <-
+                                    Ok(
+                                        response.ReturnValue,
+                                        Some
+                                            { page with
+                                                Entries = List.ofSeq entries
+                                                ReturnedCount = entries.Count
+                                                AvailableCount = max entries.Count page.AvailableCount
+                                            }
+                                    )
+                    | _ when
+                        current.Offset > 0
+                        || response.ReturnValue.PromotionSetId = PromotionSetId.Empty
+                        ->
+                        result <- Error(GraceError.Create "PromotionSet unavailable." response.CorrelationId)
+                    | _ -> result <- Ok(response.ReturnValue, Option.None)
+
+            return result
+        }
+
     /// Routes the show conflicts command from parsed options through validation, the SDK call, and result rendering.
     let private showConflictsWithHandler
-        (getPromotionSet: GraceIds -> PromotionSetId -> Task<GraceResult<PromotionSetDto>>)
+        (getPromotionSet: GraceIds -> PromotionSetId -> ConflictInspectionRequest -> Task<GraceResult<PromotionSetDto>>)
         (getArtifactDownloadUri: GraceIds -> ArtifactId -> Task<GraceResult<Grace.Types.Artifact.ArtifactDownloadUriResult>>)
         (parseResult: ParseResult)
         =
@@ -532,13 +616,19 @@ module PromotionSetCommand =
                 match tryParseGuid promotionSetIdRaw (QueueError.getErrorMessage QueueError.InvalidPromotionSetId) parseResult with
                 | Error error -> return Error error
                 | Ok promotionSetId ->
-                    match! getPromotionSet graceIds promotionSetId with
-                    | Error error -> return Error error
-                    | Ok returnValue ->
-                        let promotionSet = returnValue.ReturnValue
+                    let all = parseResult.GetValue Options.allConflicts
+                    let path = parseResult.GetValue Options.conflictPath
 
+                    if all && not (String.IsNullOrEmpty path) then
+                        invalidArg "--path" "Choose either --all or --path."
+
+                    let request = { Path = path; Offset = 0; BlockedCorrelationId = ""; PageSize = if all then 500 else 0 }
+
+                    match! readPages (getPromotionSet graceIds promotionSetId) request with
+                    | Error error -> return Error error
+                    | Ok (promotionSet, inspection) ->
                         let conflictedSteps =
-                            promotionSet.Steps
+                            (if inspection.IsSome then [] else promotionSet.Steps)
                             |> List.filter (fun step ->
                                 step.ConflictStatus
                                 <> StepConflictStatus.NoConflicts
@@ -557,6 +647,7 @@ module PromotionSetCommand =
                                 StepsComputationStatus = getDiscriminatedUnionCaseName promotionSet.StepsComputationStatus
                                 StepsComputationAttempt = promotionSet.StepsComputationAttempt
                                 ConflictedSteps = displays |> Array.toList
+                                ConflictInspection = System.Text.Json.Serialization.Skippable.ofOption inspection
                             }
 
                         renderConflictSummary parseResult promotionSet result
@@ -567,7 +658,7 @@ module PromotionSetCommand =
 
     /// Runs the show conflicts command with injected reads and returns the CLI exit code.
     let internal showConflictsWith
-        (getPromotionSet: GraceIds -> PromotionSetId -> Task<GraceResult<PromotionSetDto>>)
+        (getPromotionSet: GraceIds -> PromotionSetId -> ConflictInspectionRequest -> Task<GraceResult<PromotionSetDto>>)
         (getArtifactDownloadUri: GraceIds -> ArtifactId -> Task<GraceResult<Grace.Types.Artifact.ArtifactDownloadUriResult>>)
         (parseResult: ParseResult)
         =
@@ -582,7 +673,7 @@ module PromotionSetCommand =
 
         /// Runs the asynchronous show conflicts action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) : Task<int> =
-            showConflictsWith getPromotionSet getArtifactDownloadUri parseResult
+            showConflictsWith (fun ids id request -> readPromotionSet (Some request) ids id) getArtifactDownloadUri parseResult
 
     /// Routes the create promotion set command from parsed options through validation, the SDK call, and result rendering.
     let private createPromotionSetHandler (parseResult: ParseResult) =
@@ -1264,7 +1355,9 @@ module PromotionSetCommand =
         promotionSetCommand.Subcommands.Add(deleteCommand)
 
         let showConflictsCommand =
-            new Command("show", Description = "Show conflicts for a promotion set and print conflict artifact URIs.")
+            new Command("show", Description = "Show the blocked step, all conflict paths, or one file.")
+            |> addOption Options.allConflicts
+            |> addOption Options.conflictPath
             |> addOption Options.promotionSetId
             |> addCommonOptions
 
