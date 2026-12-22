@@ -1430,7 +1430,7 @@ type StorageContentBlockDiscoveryRoutes() =
         }
 
 /// Shares upload helpers between route tests and the coordinated Library restart cases.
-module private StorageManifestUploadHelpers =
+module internal StorageManifestUploadHelpers =
 
     let maxDiscoveryKeyChunkAddresses = 256
 
@@ -1908,7 +1908,17 @@ module private StorageManifestUploadHelpers =
             return! postUploadSessionDecision "/storage/startManifestUploadSession" start
         }
 
-    let confirmUploadedBlock
+    /// Recreates staging with the original grant after the first confirmation removed the bytes.
+    let restageForConfirmation (confirm: Parameters.Storage.ConfirmContentBlockUploadParameters) uri operationId =
+        task {
+            let! etag = uploadContentBlockWithSas confirm.Payload uri
+            confirm.StoragePlacement <- StoragePlacementTestHelpers.contentBlockPlacementFromUri uri (Some etag)
+            confirm.OperationId <- operationId
+            return etag
+        }
+
+    /// Retains the submitted placement and URI for delayed confirmation and final blob checks.
+    let confirmUploadedBlockWithRequest
         repositoryId
         correlationId
         sessionId
@@ -1958,7 +1968,15 @@ module private StorageManifestUploadHelpers =
             confirm.Payload <- block.Payload
             confirm.StoragePlacement <- StoragePlacementTestHelpers.contentBlockPlacementFromUri uploadUri (Some uploadETag)
 
-            return! postUploadSessionDecision "/storage/confirmContentBlockUpload" confirm
+            let! result = postUploadSessionDecision "/storage/confirmContentBlockUpload" confirm
+            return result, confirm, uploadUri
+        }
+
+    /// Confirms a staged block and returns the server decision.
+    let confirmUploadedBlock repositoryId correlationId sessionId scope block offset length registerId confirmId =
+        task {
+            let! result, _, _ = confirmUploadedBlockWithRequest repositoryId correlationId sessionId scope block offset length registerId confirmId
+            return result
         }
 
     /// Defines finalize manifest upload behavior for the surrounding tests used by the server integration storage scenario.
@@ -1989,7 +2007,7 @@ module private StorageManifestUploadHelpers =
         fileVersion
 
     /// Saves a visible reference that reaches the manifest-backed FileVersion used for ContentBlock read-through.
-    let createReachableReferenceForManifestFile repositoryId (fileVersion: FileVersion) =
+    let saveManifestReferenceWithRoot repositoryId (fileVersion: FileVersion) =
         task {
             let root = BranchServerTestHelpers.createRootDirectoryVersion repositoryId fileVersion
 
@@ -2002,7 +2020,14 @@ module private StorageManifestUploadHelpers =
             let! saveBody = saveResponse.Content.ReadAsStringAsync()
             Assert.That(saveResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), saveBody)
             let! savedBranch = BranchServerTestHelpers.getBranchAsync repositoryId $"{branch.BranchId}"
-            return savedBranch.LatestSave.ReferenceId
+            return savedBranch.LatestSave.ReferenceId, root.DirectoryVersionId
+        }
+
+    /// Returns just the saved Reference for callers that do not await contribution accounting.
+    let createReachableReferenceForManifestFile repositoryId fileVersion =
+        task {
+            let! reference, _ = saveManifestReferenceWithRoot repositoryId fileVersion
+            return reference
         }
 
     /// Applies the visible-reference proof tuple required before ContentBlock read-through can use finalized cache metadata.
