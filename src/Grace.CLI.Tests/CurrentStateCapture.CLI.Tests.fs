@@ -372,6 +372,49 @@ module CurrentStateCaptureCliTests =
             Assert.That(file.Sha256Hash, Is.EqualTo(sha256Hash bytes))
             Assert.That(file.Size, Is.EqualTo(bytes.LongLength)))
 
+    /// A switch that updates a sibling must keep an unchanged file link connected to its original file.
+    [<Test>]
+    let updateWorkingDirectoryPreservesUnchangedFileLink () =
+        withTempRepo (fun root _ ->
+            let content = Path.Combine(root, "content.txt")
+            let link = Path.Combine(root, "link.txt")
+            let sibling = Path.Combine(root, "sibling.txt")
+            File.WriteAllText(content, "followed bytes")
+
+            try
+                File.CreateSymbolicLink(link, content) |> ignore
+            with
+            | :? IOException as ex when
+                OperatingSystem.IsWindows()
+                && ex.HResult = 0x80070522
+                ->
+                Assert.Ignore("Windows requires permission to create file symlinks.")
+
+            let empty = (readGraceStatusFile ()).GetAwaiter().GetResult()
+            File.WriteAllText(sibling, "incoming")
+            let incoming, versions = buildSaveDirectoryVersions empty Array.empty
+            let directory = versions |> Seq.exactlyOne
+
+            for file in directory.Files do
+                let local = file.ToLocalFileVersion DateTime.UtcNow
+
+                Directory.CreateDirectory(Path.GetDirectoryName(local.FullObjectPath))
+                |> ignore
+
+                File.Copy(local.FullName, local.FullObjectPath, true)
+
+            File.WriteAllText(sibling, "old")
+            let previous, _ = buildSaveDirectoryVersions empty Array.empty
+            let dto = { DirectoryVersionDto.Default with DirectoryVersion = directory }
+
+            updateWorkingDirectory previous incoming [| dto |] ReferenceId.Empty correlationId
+            |> fun task -> task.GetAwaiter().GetResult()
+
+            Assert.That(File.ReadAllText(sibling), Is.EqualTo("incoming"))
+            Assert.That(FileInfo(link).LinkTarget, Is.EqualTo(content))
+            File.WriteAllText(content, "later edit")
+            Assert.That(File.ReadAllText(link), Is.EqualTo("later edit")))
+
     /// Asserts that every directory version carries the owner, organization, and repository the CLI is configured for.
     let private assertConfiguredIdentity (configuration: GraceConfiguration) (directoryVersions: DirectoryVersion seq) =
         for directoryVersion in directoryVersions do

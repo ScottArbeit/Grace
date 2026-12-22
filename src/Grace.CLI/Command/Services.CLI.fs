@@ -4530,9 +4530,18 @@ module Services =
 
                         if findFileVersionFromPreviousGraceStatus.Count() > 0 then
                             let fileVersionFromPreviousGraceStatus = findFileVersionFromPreviousGraceStatus.First()
+
+                            // Save measures the followed stream. FileInfo.Length describes the link itself.
+                            let existingLength =
+                                if existingFileOnDisk.Attributes.HasFlag(FileAttributes.ReparsePoint) then
+                                    use stream = existingFileOnDisk.OpenRead()
+                                    stream.Length
+                                else
+                                    existingFileOnDisk.Length
+
                             // If the length or content identity changes in the new version, we'll delete the
                             //   file in the working directory, and copy the version from the object cache to replace it.
-                            if existingFileOnDisk.Length <> fileVersion.Size
+                            if existingLength <> fileVersion.Size
                                || fileVersionFromPreviousGraceStatus.Sha256Hash
                                   <> fileVersion.Sha256Hash
                                || (fileVersionFromPreviousGraceStatus.Blake3Hash
