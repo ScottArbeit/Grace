@@ -85,6 +85,7 @@ type PromotionSetVisibilitySerializationTests() =
 namespace Grace.Server.Tests
 
 open Grace.Actors.Interfaces
+open Grace.Shared.Services
 open Grace.Types.Reference
 open Grace.Types.Visibility
 open Orleans
@@ -212,7 +213,7 @@ type PromotionSetSerializationTests() =
                     stored[5] <- { stored[5] with
                                      BlockedDetails =
                                          System.Text.Json.Serialization.Skippable.ofOption (
-                                             Some { StepId = failedStep; Paths = paths; TotalCount = paths.Length }
+                                             Some { StepId = failedStep; Paths = paths; TotalCount = paths.Length; Inputs = Option.None }
                                          )
                                  }
 
@@ -284,6 +285,7 @@ type PromotionSetSerializationTests() =
 
     /// Start with only Created. The actor must write its first failed computation before any StepsUpdated.
     [<TestCase("binary");
+      TestCase("three");
       TestCase("mixed");
       TestCase("count");
       TestCase("escaped");
@@ -295,6 +297,7 @@ type PromotionSetSerializationTests() =
 
         let paths =
             match scenario with
+            | "three"
             | "count" ->
                 [
                     for i in 1..107 -> sprintf "private.%03d" i
@@ -332,6 +335,29 @@ type PromotionSetSerializationTests() =
             }
 
         let pointer: PromotionPointer = { BranchId = input.BranchId; ReferenceId = input.ReferenceId; DirectoryVersionId = input.DirectoryId }
+
+        let basedOn (parent: ReferenceDto) =
+            { promotion () with
+                Links =
+                    [
+                        ReferenceLinkType.BasedOn parent.ReferenceId
+                    ]
+            }
+
+        let first = basedOn receiving
+        let second = basedOn first
+        let toPointer (r: ReferenceDto) : PromotionPointer = { BranchId = r.BranchId; ReferenceId = r.ReferenceId; DirectoryVersionId = r.DirectoryId }
+
+        let pointers =
+            if scenario = "three" then
+                [
+                    toPointer first
+                    toPointer second
+                    pointer
+                ]
+            else
+                [ pointer ]
+
         let mutable reports = 0
 
         let factory =
@@ -356,7 +382,18 @@ type PromotionSetSerializationTests() =
                     box (
                         ActorTestHarness.turnGated<IFirstBlockedReferenceActor> turns grainId
                         <| ActorTestHarness.dispatchProxy<IReferenceActor> (fun _ _ ->
-                            box (Task.FromResult(if key = input.ReferenceId then input else original)))
+                            box (
+                                Task.FromResult(
+                                    [
+                                        input
+                                        original
+                                        first
+                                        second
+                                        receiving
+                                    ]
+                                    |> List.find (fun r -> r.ReferenceId = key)
+                                )
+                            ))
                     )
                 elif kind = typeof<IDirectoryVersionActor> then
                     let directory = DirectoryVersion(DirectoryVersionId = key, RelativePath = Grace.Shared.Constants.RootDirectoryPath)
@@ -365,6 +402,8 @@ type PromotionSetSerializationTests() =
                         String.replicate
                             64
                             (if key = original.DirectoryId then "a"
+                             elif key = first.DirectoryId then "d"
+                             elif key = second.DirectoryId then "e"
                              elif key = receiving.DirectoryId then "b"
                              else "c")
 
@@ -374,6 +413,12 @@ type PromotionSetSerializationTests() =
                     for path in List.rev paths do
                         add path (path <> "private.txt")
 
+                    let entries =
+                        directory.Files
+                        |> Seq.map (fun f -> DirectoryVersionPreimageEntry.File f.RelativePath f.Size f.Blake3Hash f.Sha256Hash)
+
+                    directory.Sha256Hash <- computeSha256ForDirectoryEntries directory.RelativePath entries
+                    directory.Blake3Hash <- computeBlake3ForDirectory directory.RelativePath entries
                     let dto = { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = directory }
 
                     box (
@@ -448,7 +493,7 @@ type PromotionSetSerializationTests() =
                         }
 
                     let! actor = activate ()
-                    let! result = actor.Handle (PromotionSetCommand.UpdateInputPromotions [ pointer ]) (EventMetadata.New "first" "tester")
+                    let! result = actor.Handle (PromotionSetCommand.UpdateInputPromotions pointers) (EventMetadata.New "first" "tester")
                     let! prior = actor.Get "before"
                     Assert.That(prior.Status, Is.EqualTo(PromotionSetStatus.Blocked), sprintf "%A" result)
                     let state = document.Activate().State
@@ -496,7 +541,11 @@ type PromotionSetSerializationTests() =
 
                     Assert.That(details.Paths, Is.EqualTo(expected))
                     Assert.That(saved.GetProperty("TotalCount").GetInt32(), Is.EqualTo(paths.Length))
-                    Assert.That(details.StepId, Is.EqualTo(prior.Steps.Head.StepId))
+                    let roots = details.Inputs.Value
+                    Assert.That(roots.Base, Is.EqualTo(original.DirectoryId))
+                    Assert.That(roots.Accumulated, Is.EqualTo(if scenario = "three" then second.DirectoryId else receiving.DirectoryId))
+                    Assert.That(roots.Incoming, Is.EqualTo(input.DirectoryId))
+                    Assert.That(details.StepId, Is.EqualTo((List.last prior.Steps).StepId))
                     let! restarted = activate ()
                     let! history = restarted.GetEvents "events"
                     let notification = Grace.Types.Events.GraceEvent.PromotionSetEvent history[3]
@@ -510,7 +559,8 @@ type PromotionSetSerializationTests() =
                     Assert.That(envelope.DataJson, Does.Not.Contain("private."))
                     Assert.That(envelope.DataJson, Does.Not.Contain(string details.StepId))
                     let! current = restarted.Get "after"
-                    Assert.That(current.Steps.Head.StepId, Is.EqualTo(details.StepId), "First blocked step was orphaned by replay")
+                    Assert.That(envelope.DataJson, Does.Not.Contain(string roots.Accumulated))
+                    Assert.That((List.last current.Steps).StepId, Is.EqualTo(details.StepId), "First blocked step was orphaned by replay")
                     let! _ = restarted.Handle (PromotionSetCommand.RecomputeStepsIfStale Option.None) (EventMetadata.New "retry" "tester")
                     Assert.That((readDetails 5).GetRawText(), Is.EqualTo(saved.GetRawText()))
                 finally

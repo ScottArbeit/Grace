@@ -40,8 +40,11 @@ open System.Threading.Tasks
 /// Groups Orleans actor helpers for promotion set keys, proxies, state, or workflow transitions.
 module PromotionSet =
 
+    /// Immutable inputs to the failed comparison. Earlier successful steps may have advanced the accumulated root.
+    type BlockedInputs = { Base: DirectoryVersionId; Accumulated: DirectoryVersionId; Incoming: DirectoryVersionId }
+
     /// The total includes every detected conflict, even when no path fits in the stored sample.
-    type BlockedDetails = { StepId: PromotionSetStepId; Paths: RelativePath list; TotalCount: int }
+    type BlockedDetails = { StepId: PromotionSetStepId; Paths: RelativePath list; TotalCount: int; Inputs: BlockedInputs option }
 
     /// Keep a prefix of the detection order. Cosmos stores compact UTF-8 JSON, including array delimiters,
     /// quotes, escapes and commas. Stop at the first path that would exceed either budget.
@@ -1518,6 +1521,13 @@ module PromotionSet =
                                                     |> Seq.map (fun file -> file.FilePath)
                                                     |> blockedPaths
                                                 TotalCount = conflicts.Count
+                                                Inputs =
+                                                    Some
+                                                        {
+                                                            Base = step.OriginalBaseDirectoryVersionId
+                                                            Accumulated = computedAgainstBaseDirectoryVersionId
+                                                            Incoming = step.OriginalPromotion.DirectoryVersionId
+                                                        }
                                             }
 
                                         Error(Blocked(reason, artifactId, details))
