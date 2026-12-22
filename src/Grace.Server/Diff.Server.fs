@@ -4,6 +4,7 @@ open Giraffe
 open Grace.Actors.Extensions.ActorProxy
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
+open Grace.Server.Security
 open Grace.Server.Services
 open Grace.Server.Validations
 open Grace.Shared
@@ -129,7 +130,9 @@ module Diff =
             | ex ->
                 return!
                     context
-                    |> result500ServerError (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context))
+                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                        ex
+                        (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context))
         }
 
     /// Populates the diff actor, without returning the diff. This is meant to be used when generating the diff through reacting to an event.
@@ -187,7 +190,9 @@ module Diff =
                 | ex ->
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context))
             }
 
     /// Retrieves the contents of the diff.
@@ -312,7 +317,9 @@ module Diff =
                 | ex ->
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
             }
 
     /// Retrieves a diff taken by comparing two DirectoryVersions by BLAKE3 hash or unique BLAKE3 prefix.
@@ -396,5 +403,7 @@ module Diff =
                 | ex ->
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
             }
