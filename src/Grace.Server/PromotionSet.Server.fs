@@ -742,6 +742,75 @@ module PromotionSet =
                 return! processCommand context parameters validations promotionSetId true command
             }
 
+    /// The server host alone binds this Service. No binding is installed until a processor is hosted.
+    type internal QueueProcessorIdentity = QueueProcessorIdentity of Principal
+
+    /// Read only the exact Repository's current assignments. Inherited permissions cannot authorize dispatch.
+    let private queuePublisher scope correlationId =
+        task {
+            try
+                match ApplicationContext.serviceProvider.GetService(typeof<QueueProcessorIdentity>) with
+                | :? QueueProcessorIdentity as binding ->
+                    let (QueueProcessorIdentity principal) = binding
+
+                    if
+                        principal.PrincipalType <> PrincipalType.Service
+                        || String.IsNullOrWhiteSpace principal.PrincipalId
+                        || String.Equals(principal.PrincipalId, Constants.GraceSystemUser, StringComparison.OrdinalIgnoreCase)
+                    then
+                        return Error(GraceError.Create "Invalid queue processor identity." correlationId)
+                    else
+                        let! assignments = PermissionEvaluatorDefaults.getAssignmentsForScope (scope, correlationId)
+
+                        let granted =
+                            assignments
+                            |> List.exists (fun assignment ->
+                                assignment.Scope = scope
+                                && assignment.Principal = principal
+                                && String.Equals(assignment.RoleId, Authorization.RoleCatalog.QueueProcessor, StringComparison.OrdinalIgnoreCase))
+
+                        if granted then
+                            return Ok principal.PrincipalId
+                        else
+                            return Error(GraceError.Create "Queue processor is not authorized for this Repository." correlationId)
+                | _ -> return Error(GraceError.Create "Queue processor is not bound." correlationId)
+            with
+            | _ -> return Error(GraceError.Create "Queue processor authorization is unavailable." correlationId)
+        }
+
+    /// Dispatch one selected head using ordinary Apply. A snapshot cannot exclude concurrent queue changes.
+    /// Keep Apply outside the grant lookup's error handler because publication may already have started.
+    let internal applyQueuedHead repositoryId branchId promotionSetId =
+        task {
+            let correlationId = generateCorrelationId ()
+            let queue = PromotionQueue.CreateActorProxy branchId repositoryId correlationId
+            let! snapshot = queue.Get correlationId
+
+            if snapshot.TargetBranchId <> branchId
+               || snapshot.State
+                  <> Grace.Types.Queue.QueueState.Idle
+               || snapshot.RunningPromotionSetId.IsSome
+               || List.tryHead snapshot.PromotionSetIds
+                  <> Some promotionSetId then
+                return Error(GraceError.Create "PromotionSet is not the idle queue head." correlationId)
+            else
+                let actor = PromotionSet.CreateActorProxy promotionSetId repositoryId correlationId
+                let! dto = actor.Get correlationId
+
+                if dto.PromotionSetId <> promotionSetId
+                   || dto.RepositoryId <> repositoryId
+                   || dto.TargetBranchId <> branchId
+                   || dto.DeletedAt.IsSome
+                   || dto.Status <> PromotionSetStatus.Ready
+                   || dto.StepsComputationStatus
+                      <> StepsComputationStatus.Computed then
+                    return Error(GraceError.Create "Queued PromotionSet is not ready." correlationId)
+                else
+                    match! queuePublisher (Scope.Repository(dto.OwnerId, dto.OrganizationId, dto.RepositoryId)) correlationId with
+                    | Error error -> return Error error
+                    | Ok publisher -> return! actor.Handle (PromotionSetCommand.Apply []) (EventMetadata.New correlationId publisher)
+        }
+
     /// Applies a promotion set.
     let Apply: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
