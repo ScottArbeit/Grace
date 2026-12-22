@@ -232,77 +232,104 @@ type PromotionSetQueueRecoveryTests() =
         document.EnforceEtag <- true
         document
 
-    /// Match the system principal and actor metadata sent by Notification.Server.
-    let notification (id: Guid) correlation =
-        let metadata = EventMetadata.New correlation Constants.GraceSystemUser
-        metadata.Properties[ "ActorId" ] <- string id
-        metadata
-
-    /// A failed dequeue must never let an automatic notification reopen an applied set.
-    [<TestCase(false, "Succeeded")>]
-    [<TestCase(true, "Succeeded")>]
-    [<TestCase(false, "Running")>]
-    [<TestCase(false, "Ready")>]
+    /// Only a request from the queue itself can retire its activation between dispatches.
+    [<TestCase("Rejected", "Succeeded")>]
+    [<TestCase("LostReply", "Succeeded")>]
+    [<TestCase("Acknowledged", "Succeeded")>]
+    [<TestCase("Acknowledged", "Running")>]
+    [<TestCase("Acknowledged", "Ready")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.AutomaticRetryPreservesAppliedHistory(loseReply: bool, status: string) =
+    member _.AutomaticRetryPreservesAppliedHistory(outcome: string, status: string) =
+        let a, b, c, branch, terminal, repository = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
         let mutable queue = Unchecked.defaultof<IPromotionQueueActor>
+        let actors = Collections.Generic.Dictionary<Guid, IPromotionSetActor>()
+        let dispatched = ResizeArray<Guid>()
+        let mutable reads = 0
+
+        let lookup =
+            ActorTestHarness.dispatchProxy<IBranchActor> (fun methodInfo _ ->
+                Assert.That(methodInfo.Name, Is.EqualTo("Get"))
+                reads <- reads + 1
+                box (System.Threading.Tasks.Task.FromResult Grace.Types.Branch.BranchDto.Default))
 
         let factory =
-            ActorTestHarness.grainFactory (fun kind _ ->
-                Assert.That(kind, Is.EqualTo(typeof<IPromotionQueueActor>), "Applied must be checked before looking up the next terminal.")
-                box queue)
+            ActorTestHarness.grainFactory (fun kind key ->
+                if kind = typeof<IPromotionQueueActor>
+                   && key.Equals branch then
+                    box queue
+                elif kind = typeof<IPromotionSetActor> then
+                    let id = unbox<Guid> key
+                    dispatched.Add id
+                    box actors[id]
+                elif kind = typeof<IBranchActor> && key.Equals branch then
+                    box (
+                        ActorTestHarness.turnGated<IPromotionLookupBranch>
+                            (SimulatedGrainTurns("branch", TimeSpan.FromSeconds 5.0))
+                            (GrainId.Create("branch", string branch))
+                            lookup
+                    )
+                else
+                    failwith $"Unexpected lookup {kind} {key}")
 
         ActorTestHarness.withActorContext factory (fun () ->
             task {
-                let a, b, c, branch, terminal = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
                 let metadata id = EventMetadata.New id "tester"
                 let q id event : PromotionQueueEvent = { Event = event; Metadata = metadata id }
 
                 let queues =
                     stored [ q "init" (Initialized(branch, PromotionQueue.Default.PolicySnapshotId))
-                             q "first" (PromotionSetEnqueued c)
                              q "enqueue" (PromotionSetEnqueued a)
-                             q "apply" (PromotionSetEnqueued b) ]
+                             q "apply" (PromotionSetEnqueued b)
+                             q "last" (PromotionSetEnqueued c) ]
 
-                let e id event : PromotionSetEvent = { Event = event; Metadata = metadata id }
+                let mutable retired = false
 
-                let sets =
-                    stored [ e
-                                 "create"
-                                 (Created(
-                                     a,
-                                     Guid.NewGuid(),
-                                     Guid.NewGuid(),
-                                     Guid.NewGuid(),
-                                     branch,
-                                     ResourceVisibility.Public,
-                                     ResourceOwnership.RepositoryOwned,
-                                     Option.None
-                                 ))
-                             e "input" (StepsUpdated([], Guid.NewGuid()))
-                             e "apply" ApplyStarted
-                             e "apply" (Applied terminal)
-                             if status <> "Succeeded" then e "old" (RecomputeStarted terminal)
-                             if status = "Ready" then e "old" (StepsUpdated([], terminal)) ]
-
-                /// Reconstruct both actors without carrying over their in-memory projections.
-                let restart () =
+                let activateQueue () =
                     task {
                         let qa = Grace.Actors.PromotionQueue.PromotionQueueActor(queues.Activate())
-                        let sa = Grace.Actors.PromotionSet.PromotionSetActor(sets.Activate())
-                        ActorTestHarness.attachGrain qa (GrainId.Create("promotionqueue", string branch)) factory ignore
-                        ActorTestHarness.attachGrain sa (GrainId.Create("promotionset", string a)) factory ignore
+                        ActorTestHarness.attachGrain qa (GrainId.Create("promotionqueue", string branch)) factory (fun () -> retired <- true)
                         do! qa.OnActivateAsync CancellationToken.None
-                        do! sa.OnActivateAsync CancellationToken.None
                         queue <- qa
-                        return sa :> IPromotionSetActor
                     }
 
-                let! actor = restart ()
+                do! activateQueue ()
+                let e id event : PromotionSetEvent = { Event = event; Metadata = metadata id }
+
+                let documents =
+                    [
+                        for id in [ a; b; c ] ->
+                            id,
+                            stored [ e
+                                         "create"
+                                         (Created(
+                                             id,
+                                             Guid.NewGuid(),
+                                             Guid.NewGuid(),
+                                             repository,
+                                             branch,
+                                             ResourceVisibility.Public,
+                                             ResourceOwnership.RepositoryOwned,
+                                             Option.None
+                                         ))
+                                     e "input" (StepsUpdated([], Guid.Empty))
+                                     if id = a then
+                                         e "apply" ApplyStarted
+                                         e "apply" (Applied terminal)
+                                         if status <> "Succeeded" then e "old" (RecomputeStarted terminal)
+                                         if status = "Ready" then e "old" (StepsUpdated([], terminal)) ]
+                    ]
+
+                for id, document in documents do
+                    let sa = Grace.Actors.PromotionSet.PromotionSetActor(document.Activate())
+                    ActorTestHarness.attachGrain sa (GrainId.Create("promotionset", string id)) factory ignore
+                    do! sa.OnActivateAsync CancellationToken.None
+                    actors.Add(id, sa)
+
+                let actor = actors[a]
                 let! rejected = queue.Handle (PromotionQueueCommand.Dequeue a) (metadata "apply")
                 Assert.That(Result.isError rejected, Is.True)
                 let! before = queue.Get "before"
-                Assert.That(before.PromotionSetIds, Is.EqualTo([ c; a; b ]))
+                Assert.That(before.PromotionSetIds, Is.EqualTo([ a; b; c ]))
 
                 if status = "Succeeded" then
                     let! repeat = actor.Handle (PromotionSetCommand.Apply []) (metadata "repeat")
@@ -320,79 +347,44 @@ type PromotionSetQueueRecoveryTests() =
 
                 Assert.That(queues.Writes, Is.Zero)
 
-                if loseReply then
+                let dispatch correlation =
+                    Grace.Server.Notification.Subscriber.triggerQueuedPromotionSetRecompute
+                        repository
+                        branch
+                        $"Target branch advanced to terminal promotion {terminal}."
+                        correlation
+
+                if outcome = "Rejected" then
+                    queues.BeforeCommit <- fun _ -> failwith "Rejected dequeue"
+
+                if outcome = "LostReply" then
                     queues.AfterCommit <- fun _ -> failwith "Lost dequeue acknowledgement"
 
-                let automatic = PromotionSetCommand.RecomputeStepsIfStale(Some $"Target branch advanced to terminal promotion {terminal}.")
-
-                let! result = actor.Handle automatic (notification a $"apply-recompute-{a:N}")
-                Assert.That(queues.Writes, Is.EqualTo(1))
-                Assert.That(Result.isError result, Is.EqualTo(loseReply))
+                do! dispatch "notify"
+                Assert.That(dispatched, Is.EqualTo([ a; b; c ]), "Dispatch must continue after A.")
+                Assert.That(reads, Is.EqualTo(2), "Only B and C should check the terminal.")
+                Assert.That(queues.Writes, Is.EqualTo(if outcome = "Rejected" then 0 else 1))
+                queues.BeforeCommit <- ignore
                 queues.AfterCommit <- ignore
-                let! reactivated = restart ()
-                let! retry = reactivated.Handle automatic (notification a "fresh")
-                Assert.That(Result.isOk retry, Is.True)
+                dispatched.Clear()
+                if retired then do! activateQueue ()
+
+                // Redeliver a rejected command with its original correlation. A later notification
+                // with a new correlation exposes an activation still holding a stale ETag.
+                do! dispatch (if outcome = "Rejected" then "notify" else "fresh")
                 let! after = queue.Get "after"
-                Assert.That(after.PromotionSetIds, Is.EqualTo([ c; b ]))
+                Assert.That(queues.RejectedWrites, Is.Zero, "Live notification retried with a stale ETag.")
+                Assert.That(after.PromotionSetIds, Is.EqualTo([ b; c ]), "Live retry must remove A and preserve B/C order.")
+                Assert.That(dispatched, Is.EqualTo(if outcome = "Rejected" then [ a; b; c ] else [ b; c ]))
+                Assert.That(reads, Is.EqualTo(4))
+                Assert.That(retired, Is.EqualTo(outcome <> "Acknowledged"))
                 Assert.That(queues.Writes, Is.EqualTo(1))
-                Assert.That(sets.Writes, Is.Zero)
-                let! dto = reactivated.Get "after"
+                let! history = queue.GetEvents "history"
+                Assert.That(history.Count, Is.EqualTo(5), "A rejected event must not leak into the next write.")
+
+                for _, document in documents do
+                    Assert.That(document.Writes, Is.Zero)
+
+                let! dto = actor.Get "after"
                 Assert.That(string dto.Status, Is.EqualTo(status))
-            })
-
-    /// A terminal notification alone must still follow the ordinary recompute path.
-    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.TerminalWithoutAppliedDoesNotDequeue() =
-        let mutable reads = 0
-
-        let branch =
-            ActorTestHarness.dispatchProxy<IBranchActor> (fun methodInfo _ ->
-                Assert.That(methodInfo.Name, Is.EqualTo("Get"))
-                reads <- reads + 1
-                box (System.Threading.Tasks.Task.FromResult Grace.Types.Branch.BranchDto.Default))
-
-        let factory =
-            ActorTestHarness.grainFactory (fun kind _ ->
-                Assert.That(kind, Is.EqualTo(typeof<IBranchActor>))
-
-                box (
-                    ActorTestHarness.turnGated<IPromotionLookupBranch>
-                        (SimulatedGrainTurns("branch", TimeSpan.FromSeconds 5.0))
-                        (GrainId.Create("branch", string (Guid.NewGuid())))
-                        branch
-                ))
-
-        ActorTestHarness.withActorContext factory (fun () ->
-            task {
-                let a = Guid.NewGuid()
-                let e event : PromotionSetEvent = { Event = event; Metadata = EventMetadata.New "prior" "tester" }
-
-                let sets =
-                    stored [ e (
-                                 Created(
-                                     a,
-                                     Guid.NewGuid(),
-                                     Guid.NewGuid(),
-                                     Guid.NewGuid(),
-                                     Guid.NewGuid(),
-                                     ResourceVisibility.Public,
-                                     ResourceOwnership.RepositoryOwned,
-                                     Option.None
-                                 )
-                             )
-                             e (StepsUpdated([], Guid.Empty))
-                             e ApplyStarted ]
-
-                let actor = Grace.Actors.PromotionSet.PromotionSetActor(sets.Activate())
-                ActorTestHarness.attachGrain actor (GrainId.Create("promotionset", string a)) factory ignore
-                do! actor.OnActivateAsync CancellationToken.None
-
-                let! result =
-                    (actor :> IPromotionSetActor).Handle
-                        (PromotionSetCommand.RecomputeStepsIfStale(Some $"Target branch advanced to terminal promotion {Guid.NewGuid()}."))
-                        (notification a "notify")
-
-                Assert.That(Result.isOk result, Is.True)
-                Assert.That(reads, Is.EqualTo(1))
-                Assert.That(sets.Writes, Is.Zero)
             })
