@@ -85,6 +85,9 @@ type PromotionSetVisibilitySerializationTests() =
 namespace Grace.Server.Tests
 
 open Grace.Actors.Interfaces
+open Grace.Types.Reference
+open Grace.Types.Visibility
+open Orleans
 open Grace.Shared
 open Grace.Types.Common
 open Grace.Types.PromotionSet
@@ -95,6 +98,27 @@ open Orleans.Serialization
 open System
 open System.Text.Json
 open System.Threading
+open System.Threading.Tasks
+
+/// Supplies the Orleans identity required by the Branch proxy.
+type IFirstBlockedBranchActor =
+    inherit IBranchActor
+    inherit IGrainBase
+
+/// Supplies the Orleans identity required by the Reference proxy.
+type IFirstBlockedReferenceActor =
+    inherit IReferenceActor
+    inherit IGrainBase
+
+/// Supplies the Orleans identity required by the Artifact proxy.
+type IFirstBlockedArtifactActor =
+    inherit IArtifactActor
+    inherit IGrainBase
+
+/// Supplies the Orleans identity required by the Repository proxy.
+type IFirstBlockedRepositoryActor =
+    inherit IRepositoryActor
+    inherit IGrainBase
 
 /// Exercises the PromotionSet Get response from event replay through Orleans and API serialization.
 type PromotionSetSerializationTests() =
@@ -162,13 +186,42 @@ type PromotionSetSerializationTests() =
                     append (RecomputeStarted(Guid.NewGuid()))
 
                     for reason in reasons do
-                        append (PromotionSetEventType.Blocked(reason, Some report))
+                        let artifact =
+                            if reason = BinaryConflictRequiresManualOverride then
+                                Option.None
+                            else
+                                Some report
 
-                let document = ActorTestHarness.toCosmosGrainDocument events
-                let state = ActorTestHarness.fromCosmosGrainDocument<ResizeArray<PromotionSetEvent>> document
+                        append (PromotionSetEventType.Blocked(reason, artifact))
+
+                // Load a history written before Blocked details were stored.
+                let stored =
+                    ActorTestHarness.toCosmosGrainDocument events
+                    |> ActorTestHarness.fromCosmosGrainDocument<ResizeArray<Grace.Actors.PromotionSet.StoredPromotionSetEvent>>
+
+                // A binary failure can occur on a different step from the last successful computation.
+                let failedStep = Guid.NewGuid()
+
+                let paths =
+                    [
+                        "images/private.png"
+                        "src/private.fs"
+                    ]
+
+                if blocked then
+                    stored[5] <- { stored[5] with
+                                     BlockedDetails =
+                                         System.Text.Json.Serialization.Skippable.ofOption (
+                                             Some { StepId = failedStep; Paths = paths; TotalCount = paths.Length }
+                                         )
+                                 }
+
+                let state =
+                    ActorTestHarness.toCosmosGrainDocument stored
+                    |> ActorTestHarness.fromCosmosGrainDocument<ResizeArray<Grace.Actors.PromotionSet.StoredPromotionSetEvent>>
 
                 let storage =
-                    ActorTestHarness.dispatchProxy<IPersistentState<ResizeArray<PromotionSetEvent>>> (fun methodInfo _ ->
+                    ActorTestHarness.dispatchProxy<IPersistentState<ResizeArray<Grace.Actors.PromotionSet.StoredPromotionSetEvent>>> (fun methodInfo _ ->
                         match methodInfo.Name with
                         | "get_RecordExists" -> box true
                         | "get_State" -> box state
@@ -187,8 +240,29 @@ type PromotionSetSerializationTests() =
                     let! history = (actor :> IPromotionSetActor).GetEvents "get"
                     Assert.That(history.Count, Is.EqualTo(events.Count))
 
-                    for index, reason in List.indexed reasons do
-                        Assert.That(history[index + 4].Event, Is.EqualTo(PromotionSetEventType.Blocked(reason, Some report)))
+                    for index in 0 .. events.Count - 1 do
+                        Assert.That(history[index].Event, Is.EqualTo(events[index].Event))
+
+                    let published = Grace.Types.Events.GraceEvent.PromotionSetEvent history[5]
+
+                    let envelope =
+                        Grace.Server.EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) published
+                        |> Option.get
+
+                    Assert.That(envelope.DataJson, Is.EqualTo(Grace.Shared.Utilities.serialize events[5]))
+
+                    Assert.That(
+                        Grace.Server.EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some false) published,
+                        Is.EqualTo(Option.None: Grace.Types.Automation.AutomationEventEnvelope option)
+                    )
+
+                    let details =
+                        state[5].BlockedDetails
+                        |> System.Text.Json.Serialization.Skippable.toOption
+                        |> Option.get
+
+                    Assert.That(details.StepId, Is.EqualTo(failedStep))
+                    Assert.That(details.Paths, Is.EqualTo(paths))
 
                     // The DTO shows the last Blocked reason as its sentence, with no file path or provider text to carry.
                     Assert.That(dto.StepsComputationError, Is.EqualTo(Some $"Conflict confidence 0.25 is below threshold 0.90 at step {step.StepId}."))
@@ -207,6 +281,242 @@ type PromotionSetSerializationTests() =
                     let response = JsonSerializer.Deserialize<GraceReturnValue<PromotionSetDto>>(json, Constants.JsonSerializerOptions)
                     Assert.That(response.ReturnValue, Is.EqualTo(dto), path)
             })
+
+    /// Start with only Created. The actor must write its first failed computation before any StepsUpdated.
+    [<TestCase("binary");
+      TestCase("mixed");
+      TestCase("count");
+      TestCase("escaped");
+      TestCase("oversized");
+      Category(ActorTestHarness.InProcessGrains);
+      Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.FirstBlockedCalculation(scenario: string) =
+        let unreadableText = scenario = "mixed"
+
+        let paths =
+            match scenario with
+            | "count" ->
+                [
+                    for i in 1..107 -> sprintf "private.%03d" i
+                ]
+            | "escaped" ->
+                [
+                    for i in 1..40 -> sprintf "private.%03d-%s" i (String.replicate 80 "文&")
+                ]
+            | "oversized" ->
+                [
+                    "private." + String.replicate 17000 "x"
+                ]
+            | "mixed" -> [ "private.bin"; "private.txt" ]
+            | _ -> [ "private.bin" ]
+
+        let id, repo, target = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+
+        let promotion () =
+            { ReferenceDto.Default with
+                RepositoryId = repo
+                ReferenceId = Guid.NewGuid()
+                DirectoryId = Guid.NewGuid()
+                BranchId = Guid.NewGuid()
+                ReferenceType = ReferenceType.Promotion
+            }
+
+        let original, receiving = promotion (), promotion ()
+
+        let input =
+            { promotion () with
+                Links =
+                    [
+                        ReferenceLinkType.BasedOn original.ReferenceId
+                    ]
+            }
+
+        let pointer: PromotionPointer = { BranchId = input.BranchId; ReferenceId = input.ReferenceId; DirectoryVersionId = input.DirectoryId }
+        let mutable reports = 0
+
+        let factory =
+            ActorTestHarness.grainFactory (fun kind key ->
+                let key = unbox<Guid> key
+                let grainId = GrainId.Create(kind.Name, string key)
+                let turns = SimulatedGrainTurns(string grainId, TimeSpan.FromSeconds 5.)
+
+                if kind = typeof<IBranchActor> then
+                    box (
+                        ActorTestHarness.turnGated<IFirstBlockedBranchActor> turns grainId
+                        <| ActorTestHarness.dispatchProxy<IBranchActor> (fun _ _ ->
+                            box (Task.FromResult { Grace.Types.Branch.BranchDto.Default with BasedOn = receiving }))
+                    )
+                elif kind = typeof<IRepositoryActor> then
+                    box (
+                        ActorTestHarness.turnGated<IFirstBlockedRepositoryActor> turns grainId
+                        <| ActorTestHarness.dispatchProxy<IRepositoryActor> (fun _ _ ->
+                            box (Task.FromResult { Grace.Types.Repository.RepositoryDto.Default with ObjectStorageProvider = ObjectStorageProvider.Unknown }))
+                    )
+                elif kind = typeof<IReferenceActor> then
+                    box (
+                        ActorTestHarness.turnGated<IFirstBlockedReferenceActor> turns grainId
+                        <| ActorTestHarness.dispatchProxy<IReferenceActor> (fun _ _ ->
+                            box (Task.FromResult(if key = input.ReferenceId then input else original)))
+                    )
+                elif kind = typeof<IDirectoryVersionActor> then
+                    let directory = DirectoryVersion(DirectoryVersionId = key, RelativePath = Grace.Shared.Constants.RootDirectoryPath)
+
+                    let hash =
+                        String.replicate
+                            64
+                            (if key = original.DirectoryId then "a"
+                             elif key = receiving.DirectoryId then "b"
+                             else "c")
+
+                    let add path binary =
+                        directory.Files.Add(FileVersion(RelativePath = path, IsBinary = binary, Sha256Hash = hash, Blake3Hash = hash, Size = 1L))
+
+                    for path in List.rev paths do
+                        add path (path <> "private.txt")
+
+                    let dto = { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = directory }
+
+                    box (
+                        ActorTestHarness.turnGated<IGatedDirectoryVersionActor> turns grainId
+                        <| ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo _ ->
+                            match methodInfo.Name with
+                            | "Get" -> box (Task.FromResult dto)
+                            | "GetRecursiveDirectoryVersions" -> box (Task.FromResult [| dto |])
+                            | other -> failwith other)
+                    )
+                elif kind = typeof<IArtifactActor> then
+                    box (
+                        ActorTestHarness.turnGated<IFirstBlockedArtifactActor> turns grainId
+                        <| ActorTestHarness.dispatchProxy<IArtifactActor> (fun _ _ ->
+                            reports <- reports + 1
+                            failwith "Report unavailable")
+                    )
+                else
+                    failwith kind.Name)
+
+        let warnings = ResizeArray<string>()
+
+        let logger =
+            ActorTestHarness.dispatchProxy<Microsoft.Extensions.Logging.ILogger> (fun methodInfo args ->
+                match methodInfo.Name with
+                | "IsEnabled" -> box true
+                | "Log" when unbox<Microsoft.Extensions.Logging.LogLevel> args[0] = Microsoft.Extensions.Logging.LogLevel.Warning ->
+                    warnings.Add(string args[2])
+                    null
+                | _ -> null)
+
+        let logs = ActorTestHarness.dispatchProxy<Microsoft.Extensions.Logging.ILoggerFactory> (fun _ _ -> box logger)
+
+        ActorTestHarness.withActorContextLogging factory logs (fun () ->
+            task {
+                let previous = Grace.Actors.Context.actorStateStorageProvider
+
+                try
+                    Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.Unknown
+
+                    let document =
+                        StoredGrainDocument<ResizeArray<Grace.Actors.PromotionSet.StoredPromotionSetEvent>>(
+                            (fun state -> box (ActorTestHarness.toCosmosGrainDocument state)),
+                            (fun json -> ActorTestHarness.fromCosmosGrainDocument (unbox<string> json)),
+                            (fun () -> ResizeArray())
+                        )
+
+                    let created: PromotionSetEvent =
+                        {
+                            Event =
+                                Created(
+                                    id,
+                                    Guid.NewGuid(),
+                                    Guid.NewGuid(),
+                                    repo,
+                                    target,
+                                    ResourceVisibility.Public,
+                                    ResourceOwnership.RepositoryOwned,
+                                    Option.None
+                                )
+                            Metadata = EventMetadata.New "create" "tester"
+                        }
+
+                    document.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (ResizeArray([ created ]))))
+
+                    let activate () =
+                        task {
+                            let actor = Grace.Actors.PromotionSet.PromotionSetActor(document.Activate())
+                            ActorTestHarness.attachGrain actor (GrainId.Create("promotionset", string id)) factory ignore
+                            do! actor.OnActivateAsync CancellationToken.None
+                            return actor :> IPromotionSetActor
+                        }
+
+                    let! actor = activate ()
+                    let! result = actor.Handle (PromotionSetCommand.UpdateInputPromotions [ pointer ]) (EventMetadata.New "first" "tester")
+                    let! prior = actor.Get "before"
+                    Assert.That(prior.Status, Is.EqualTo(PromotionSetStatus.Blocked), sprintf "%A" result)
+                    let state = document.Activate().State
+                    Assert.That(state.Count, Is.EqualTo(4))
+                    Assert.That(state[3].Event, Is.EqualTo(PromotionSetEventType.Blocked(BinaryConflictRequiresManualOverride, Option.None)))
+                    Assert.That(reports, Is.EqualTo(if unreadableText then 0 else 1))
+
+                    if unreadableText then
+                        let failures =
+                            warnings
+                            |> Seq.filter (fun warning ->
+                                warning.Contains("conflict report")
+                                && warning.Contains(string id))
+                            |> Seq.toArray
+
+                        Assert.That(failures.Length, Is.EqualTo(1), "Missing report preparation warning")
+                        Assert.That(failures[0], Does.Not.Contain("private."))
+
+                    let details =
+                        state[3].BlockedDetails
+                        |> System.Text.Json.Serialization.Skippable.toOption
+                        |> Option.get
+
+                    let readDetails index =
+                        use json = JsonDocument.Parse(unbox<string> document.Document.Value)
+
+                        json.RootElement.GetProperty("State").[index]
+                            .GetProperty("BlockedDetails")
+                            .Clone()
+
+                    let saved = readDetails 3
+
+                    let bytes =
+                        saved.GetProperty("Paths").GetRawText()
+                        |> System.Text.Encoding.UTF8.GetByteCount
+
+                    Assert.That(bytes, Is.LessThanOrEqualTo(16384))
+                    Assert.That(details.Paths.Length, Is.LessThanOrEqualTo(100))
+
+                    let expected =
+                        match scenario with
+                        | "oversized" -> []
+                        | "escaped" -> paths |> List.take 16
+                        | _ -> paths |> List.truncate 100
+
+                    Assert.That(details.Paths, Is.EqualTo(expected))
+                    Assert.That(saved.GetProperty("TotalCount").GetInt32(), Is.EqualTo(paths.Length))
+                    Assert.That(details.StepId, Is.EqualTo(prior.Steps.Head.StepId))
+                    let! restarted = activate ()
+                    let! history = restarted.GetEvents "events"
+                    let notification = Grace.Types.Events.GraceEvent.PromotionSetEvent history[3]
+
+                    let envelope =
+                        Grace.Server.EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) notification
+                        |> Option.get
+
+                    Assert.That(envelope.DataJson, Is.EqualTo(Grace.Shared.Utilities.serialize (state[ 3 ].ToEvent())))
+                    Assert.That(envelope.DataJson, Does.Not.Contain("TotalCount"))
+                    Assert.That(envelope.DataJson, Does.Not.Contain("private."))
+                    Assert.That(envelope.DataJson, Does.Not.Contain(string details.StepId))
+                    let! current = restarted.Get "after"
+                    Assert.That(current.Steps.Head.StepId, Is.EqualTo(details.StepId), "First blocked step was orphaned by replay")
+                    let! _ = restarted.Handle (PromotionSetCommand.RecomputeStepsIfStale Option.None) (EventMetadata.New "retry" "tester")
+                    Assert.That((readDetails 5).GetRawText(), Is.EqualTo(saved.GetRawText()))
+                finally
+                    Grace.Actors.Context.setActorStateStorageProvider previous
+            }
+            :> Task)
 
 open Grace.Types.Queue
 open Grace.Types.Visibility
@@ -293,7 +603,9 @@ type PromotionSetQueueRecoveryTests() =
                     }
 
                 do! activateQueue ()
-                let e id event : PromotionSetEvent = { Event = event; Metadata = metadata id }
+
+                let e id event : Grace.Actors.PromotionSet.StoredPromotionSetEvent =
+                    { Event = event; Metadata = metadata id; BlockedDetails = System.Text.Json.Serialization.Skippable.Skip }
 
                 let documents =
                     [
