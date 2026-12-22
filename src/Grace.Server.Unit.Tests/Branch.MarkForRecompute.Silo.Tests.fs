@@ -271,13 +271,13 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
             | _ -> false)
 
     let storedSetEvents () =
-        silo.Storage.Stored<List<PromotionSetEvent>>(
+        silo.Storage.Stored<List<Grace.Actors.PromotionSet.StoredPromotionSetEvent>>(
             silo
                 .GrainFactory
                 .GetGrain<IPromotionSetActor>(appliedSetId)
                 .GetGrainId()
         )
-        |> Option.defaultWith (fun () -> List<PromotionSetEvent>())
+        |> Option.defaultWith (fun () -> List<Grace.Actors.PromotionSet.StoredPromotionSetEvent>())
 
     /// Runs when Apply stores its terminal Reference, inside Apply's turn.
     member val OnTerminalStored: unit -> Task = (fun () -> Task.CompletedTask) with get, set
@@ -453,12 +453,16 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                 else
                     [ step ]
 
-            let setEvent eventType : PromotionSetEvent =
-                { Event = eventType; Metadata = EventMetadata.New "mark-interleave-set" Grace.Shared.Constants.GraceSystemUser }
+            let setEvent eventType : Grace.Actors.PromotionSet.StoredPromotionSetEvent =
+                {
+                    Event = eventType
+                    BlockedDetails = System.Text.Json.Serialization.Skippable.Skip
+                    Metadata = EventMetadata.New "mark-interleave-set" Grace.Shared.Constants.GraceSystemUser
+                }
 
             silo.Storage.Seed(
                 appliedSetGrainId,
-                List<PromotionSetEvent>(
+                List<Grace.Actors.PromotionSet.StoredPromotionSetEvent>(
                     [
                         setEvent (
                             PromotionSetEventType.Created(

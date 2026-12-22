@@ -40,8 +40,46 @@ open System.Threading.Tasks
 /// Groups Orleans actor helpers for promotion set keys, proxies, state, or workflow transitions.
 module PromotionSet =
 
+    /// The total includes every detected conflict, even when no path fits in the stored sample.
+    type BlockedDetails = { StepId: PromotionSetStepId; Paths: RelativePath list; TotalCount: int }
+
+    /// Keep a prefix of the detection order. Cosmos stores compact UTF-8 JSON, including array delimiters,
+    /// quotes, escapes and commas. Stop at the first path that would exceed either budget.
+    let private blockedPaths (paths: seq<RelativePath>) =
+        let mutable remaining = 16 * 1024 - 2
+
+        paths
+        |> Seq.truncate 100
+        |> Seq.takeWhile (fun path ->
+            let overhead = if remaining = 16 * 1024 - 2 then 2 else 3
+
+            if path.Length + overhead > remaining then
+                false
+            else
+                let encoded = System.Text.Json.JsonEncodedText.Encode(path, Grace.Shared.Constants.JsonSerializerOptions.Encoder)
+
+                remaining <-
+                    remaining
+                    - overhead
+                    - encoded.EncodedUtf8Bytes.Length
+
+                remaining >= 0)
+        |> Seq.toList
+
+    /// Keep the existing event fields at the document root so histories without details still replay.
+    [<RequireQualifiedAccess>]
+    type StoredPromotionSetEvent =
+        {
+            Event: PromotionSetEventType
+            Metadata: EventMetadata
+            BlockedDetails: System.Text.Json.Serialization.Skippable<BlockedDetails>
+        }
+
+        /// Only the original event crosses the actor boundary, including publication and history reads.
+        member this.ToEvent() : PromotionSetEvent = { Event = this.Event; Metadata = this.Metadata }
+
     type private RecomputeFailure =
-        | Blocked of reason: PromotionSetBlockedReason * artifactId: ArtifactId option
+        | Blocked of reason: PromotionSetBlockedReason * artifactId: ArtifactId option * details: BlockedDetails
         | Failed of reason: string
 
     type private DirectorySnapshot = { DirectoriesByPath: Dictionary<RelativePath, DirectoryVersion>; FilesByPath: Dictionary<RelativePath, FileVersion> }
@@ -133,7 +171,7 @@ module PromotionSet =
         }
 
     /// Older notifications could overwrite Succeeded, but the committed Applied event survives replay.
-    let private shouldCleanUpQueue (metadata: EventMetadata) (id: PromotionSetId) (events: seq<PromotionSetEvent>) =
+    let private shouldCleanUpQueue (metadata: EventMetadata) (id: PromotionSetId) (events: seq<StoredPromotionSetEvent>) =
         // Notification.Server sets ActorId. Explicit recompute and Review commands share the command but omit it.
         metadata.Principal = GraceSystemUser
         && metadata.Properties.TryGetValue("ActorId") = (true, string id)
@@ -144,7 +182,7 @@ module PromotionSet =
                 | _ -> false))
 
     let internal validateCommandForState
-        (existingEvents: seq<PromotionSetEvent>)
+        (existingEvents: seq<StoredPromotionSetEvent>)
         (currentPromotionSetDto: PromotionSetDto)
         (promotionSetCommand: PromotionSetCommand)
         (eventMetadata: EventMetadata)
@@ -212,6 +250,31 @@ module PromotionSet =
         guidBytes[6] <- (guidBytes[6] &&& 0x0Fuy) ||| 0x50uy
         guidBytes[8] <- (guidBytes[8] &&& 0x3Fuy) ||| 0x80uy
         Guid(guidBytes)
+
+    /// Until StepsUpdated saves the computed steps, the input command identifies the generation.
+    /// Commands on this set reject duplicate correlation IDs. Order distinguishes repeated References.
+    let private projectEvent (dto: PromotionSetDto) (stored: StoredPromotionSetEvent) =
+        let projected = PromotionSetDto.UpdateDto (stored.ToEvent()) dto
+
+        match stored.Event with
+        | InputPromotionsUpdated _ ->
+            let identify (step: PromotionSetStep) =
+                let stepId =
+                    [|
+                        "grace.promotion-set.step.v1"
+                        canonicalGuid dto.PromotionSetId
+                        stored.Metadata.CorrelationId
+                        step.Order.ToString(CultureInfo.InvariantCulture)
+                        canonicalGuid step.OriginalPromotion.ReferenceId
+                    |]
+                    |> Array.map canonicalSegment
+                    |> String.concat "|"
+                    |> createDeterministicGuid
+
+                { step with StepId = stepId }
+
+            { projected with Steps = projected.Steps |> List.map identify }
+        | _ -> projected
 
     /// Derives one stable promotion Reference identity from every varying immutable input owned by a PromotionSet step.
     let internal buildPromotionReferenceId (promotionSetId: PromotionSetId) (step: PromotionSetStep) (isTerminal: bool) =
@@ -374,7 +437,7 @@ module PromotionSet =
         }
 
     /// Implements the Orleans grain for promotion set actor.
-    type PromotionSetActor([<PersistentState(StateName.PromotionSet, Constants.GraceActorStorage)>] state: IPersistentState<List<PromotionSetEvent>>) =
+    type PromotionSetActor([<PersistentState(StateName.PromotionSet, Constants.GraceActorStorage)>] state: IPersistentState<List<StoredPromotionSetEvent>>) =
         inherit Grain()
 
         static let actorName = ActorName.PromotionSet
@@ -1445,8 +1508,33 @@ module PromotionSet =
                                     let! conflictAnalysesResult =
                                         this.BuildConflictAnalyses(repositoryDto, conflictFilesForArtifact, outcomesByPath, resolutionMethodByPath)
 
+                                    // Report preparation is optional once the step is known to be blocked.
+                                    let blocked reason artifactId =
+                                        let details =
+                                            {
+                                                StepId = step.StepId
+                                                Paths =
+                                                    conflictFilesForArtifact
+                                                    |> Seq.map (fun file -> file.FilePath)
+                                                    |> blockedPaths
+                                                TotalCount = conflicts.Count
+                                            }
+
+                                        Error(Blocked(reason, artifactId, details))
+
                                     match conflictAnalysesResult with
-                                    | Error graceError -> return Error(Failed graceError.Error)
+                                    | Error graceError ->
+                                        match blockedReason with
+                                        | Option.Some reason ->
+                                            // The read error includes the private path and may carry provider diagnostics.
+                                            log.LogWarning(
+                                                "Failed to read inputs for the conflict report for PromotionSetId {PromotionSetId}; CorrelationId {CorrelationId}. Saving Blocked without an Artifact.",
+                                                promotionSetDto.PromotionSetId,
+                                                metadata.CorrelationId
+                                            )
+
+                                            return blocked reason Option.None
+                                        | Option.None -> return Error(Failed graceError.Error)
                                     | Ok conflictAnalyses ->
                                         match blockedReason with
                                         | Option.Some reason ->
@@ -1461,7 +1549,7 @@ module PromotionSet =
                                                     Option.Some conflictAnalyses
                                                 )
 
-                                            return Error(Blocked(reason, artifactId))
+                                            return blocked reason artifactId
                                         | Option.None ->
                                             let resolutionReason =
                                                 if appliedByPolicy && confidence.IsSome then
@@ -1626,10 +1714,10 @@ module PromotionSet =
 
             logActorActivation log this.IdentityString activateStartTime (getActorActivationMessage state.RecordExists)
 
-            // Project once per activation. Replaying InputPromotionsUpdated on every read would assign fresh StepIds.
+            // Replay the same stored events used by the live projection.
             promotionSetDto <-
                 state.State
-                |> Seq.fold (fun dto event -> PromotionSetDto.UpdateDto event dto) promotionSetDto
+                |> Seq.fold projectEvent promotionSetDto
 
             Task.CompletedTask
 
@@ -1671,7 +1759,7 @@ module PromotionSet =
         member private this.RetireActivation() = this.DeactivateOnIdle()
 
         /// Persists a PromotionSet event before updating the projection and publishing it.
-        member private this.ApplyEvent(promotionSetEvent: PromotionSetEvent) =
+        member private this.ApplyEvent(promotionSetEvent: PromotionSetEvent, ?details: BlockedDetails) =
             task {
                 let normalizedMetadata = this.WithActorMetadata promotionSetEvent.Metadata
                 let normalizedEvent = { promotionSetEvent with Metadata = normalizedMetadata }
@@ -1680,7 +1768,14 @@ module PromotionSet =
                 try
                     let events = state.State
                     let index = events.Count
-                    events.Add(normalizedEvent)
+
+                    events.Add(
+                        {
+                            Event = normalizedEvent.Event
+                            Metadata = normalizedMetadata
+                            BlockedDetails = System.Text.Json.Serialization.Skippable.ofOption details
+                        }
+                    )
 
                     try
                         do! state.WriteStateAsync()
@@ -1691,9 +1786,7 @@ module PromotionSet =
                         events.RemoveAt(index)
                         System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(ex)
 
-                    promotionSetDto <-
-                        promotionSetDto
-                        |> PromotionSetDto.UpdateDto normalizedEvent
+                    promotionSetDto <- projectEvent promotionSetDto events[index]
 
                     let graceEvent = GraceEvent.PromotionSetEvent normalizedEvent
                     do! publishGraceEvent graceEvent normalizedMetadata
@@ -1841,8 +1934,8 @@ module PromotionSet =
                                     with
                                 | Ok graceReturnValue -> return Ok graceReturnValue
                                 | Error graceError -> return Error graceError
-                            | Option.Some (Blocked (reason, artifactId)) ->
-                                match! this.ApplyEvent { Event = PromotionSetEventType.Blocked(reason, artifactId); Metadata = metadata } with
+                            | Option.Some (Blocked (reason, artifactId, details)) ->
+                                match! this.ApplyEvent({ Event = PromotionSetEventType.Blocked(reason, artifactId); Metadata = metadata }, details) with
                                 | Ok _ -> return this.BuildError(reason.Message, metadata.CorrelationId)
                                 | Error graceError -> return Error graceError
                             | Option.Some (Failed reasonText) ->
@@ -2311,7 +2404,7 @@ module PromotionSet =
             member this.GetEvents correlationId =
                 this.correlationId <- correlationId
 
-                state.State :> IReadOnlyList<PromotionSetEvent>
+                state.State.ConvertAll(fun item -> item.ToEvent()) :> IReadOnlyList<PromotionSetEvent>
                 |> returnTask
 
             member this.CreatePromotionSet
