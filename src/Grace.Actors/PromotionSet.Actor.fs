@@ -2522,7 +2522,8 @@ module PromotionSet =
                         | PromotionSetCommand.RecomputeStepsIfStale _ when shouldCleanUpQueue eventMetadata promotionSetDto.PromotionSetId state.State ->
                             // A notification can outlive a successful dequeue. Only write if this set is still queued.
                             let queue = PromotionQueue.CreateActorProxy promotionSetDto.TargetBranchId promotionSetDto.RepositoryId eventMetadata.CorrelationId
-                            let! snapshot = queue.Get eventMetadata.CorrelationId
+                            let! queueJson = queue.GetForRoute eventMetadata.CorrelationId
+                            let snapshot = deserialize<PromotionQueue> queueJson
 
                             if List.contains promotionSetDto.PromotionSetId snapshot.PromotionSetIds then
                                 return! queue.Handle (PromotionQueueCommand.Dequeue promotionSetDto.PromotionSetId) (this.WithActorMetadata eventMetadata)

@@ -1295,7 +1295,8 @@ module Notification =
                     let! queueExists = queueActorProxy.Exists correlationId
 
                     if queueExists then
-                        let! queue = queueActorProxy.Get correlationId
+                        let! queueJson = queueActorProxy.GetForRoute correlationId
+                        let queue = deserialize<PromotionQueue> queueJson
 
                         let queuedPromotionSetIds =
                             queue.PromotionSetIds
