@@ -151,7 +151,44 @@ module DirectoryVersion =
                 )
             | None -> Ok directoryVersionDtoArray
 
-    /// Validates a single file's version hashes by downloading from storage and computing.
+    /// Checks the decoded whole-file stream supplied by Save. The caller owns the stream.
+    let validateWholeFileStream (fileVersion: FileVersion) (blobStream: Stream) (stopwatch: Stopwatch) =
+        task {
+            /// Decode gzip before hashing so Size describes the original bytes.
+            let computeHashesFromBlob () =
+                task {
+                    if fileVersion.IsBinary then
+                        return! computeHashesAndSizeForFile blobStream
+                    else
+                        use gzStream = new GZipStream(stream = blobStream, mode = CompressionMode.Decompress, leaveOpen = true)
+                        return! computeHashesAndSizeForFile gzStream
+                }
+
+            let! computedSha256Hash, computedBlake3Hash, decodedSize = computeHashesFromBlob ()
+
+            stopwatch.Stop()
+
+            if computedSha256Hash = fileVersion.Sha256Hash
+               && not (String.IsNullOrWhiteSpace fileVersion.Blake3Hash)
+               && computedBlake3Hash = fileVersion.Blake3Hash then
+                if decodedSize <> fileVersion.Size then
+                    let message = $"size mismatch (declared {fileVersion.Size} bytes, decoded {decodedSize} bytes)"
+                    return ValidationError(fileVersion, message, stopwatch.Elapsed.TotalMilliseconds)
+                else
+                    return Valid(fileVersion, computedSha256Hash, computedBlake3Hash, stopwatch.Elapsed.TotalMilliseconds)
+            else
+                return
+                    HashMismatch(
+                        fileVersion,
+                        fileVersion.Sha256Hash,
+                        computedSha256Hash,
+                        fileVersion.Blake3Hash,
+                        computedBlake3Hash,
+                        stopwatch.Elapsed.TotalMilliseconds
+                    )
+        }
+
+    /// Validates both hashes and the decoded size using one storage stream.
     /// Note: Non-binary files are stored as GZip-compressed streams, so we need to decompress them first.
     let validateFileSha256 (repositoryDto: RepositoryDto) (fileVersion: FileVersion) (correlationId: CorrelationId) =
         task {
@@ -165,36 +202,8 @@ module DirectoryVersion =
                     stopwatch.Stop()
                     return MissingInStorage(fileVersion, stopwatch.Elapsed.TotalMilliseconds)
                 else
-                    /// Downloads a directory-version blob and computes the hashes recorded for validation.
-                    let computeHashesFromBlob () =
-                        task {
-                            use! blobStream = blobClient.OpenReadAsync(position = 0, bufferSize = (64 * 1024))
-
-                            if fileVersion.IsBinary then
-                                return! computeHashesForFile blobStream fileVersion.RelativePath
-                            else
-                                use gzStream = new GZipStream(stream = blobStream, mode = CompressionMode.Decompress, leaveOpen = false)
-                                return! computeHashesForFile gzStream fileVersion.RelativePath
-                        }
-
-                    let! computedSha256Hash, computedBlake3Hash = computeHashesFromBlob ()
-
-                    stopwatch.Stop()
-
-                    if computedSha256Hash = fileVersion.Sha256Hash
-                       && not (String.IsNullOrWhiteSpace fileVersion.Blake3Hash)
-                       && computedBlake3Hash = fileVersion.Blake3Hash then
-                        return Valid(fileVersion, computedSha256Hash, computedBlake3Hash, stopwatch.Elapsed.TotalMilliseconds)
-                    else
-                        return
-                            HashMismatch(
-                                fileVersion,
-                                fileVersion.Sha256Hash,
-                                computedSha256Hash,
-                                fileVersion.Blake3Hash,
-                                computedBlake3Hash,
-                                stopwatch.Elapsed.TotalMilliseconds
-                            )
+                    use! blobStream = blobClient.OpenReadAsync(position = 0, bufferSize = (64 * 1024))
+                    return! validateWholeFileStream fileVersion blobStream stopwatch
             with
             | ex ->
                 stopwatch.Stop()
@@ -222,9 +231,9 @@ module DirectoryVersion =
 
             /// Builds the identity tuple used to compare file paths and content references.
             let fileIdentity (fileVersion: FileVersion) =
-                (fileVersion.RelativePath, fileVersion.Sha256Hash, fileVersion.Blake3Hash, contentReferenceIdentity fileVersion)
+                (fileVersion.RelativePath, fileVersion.Sha256Hash, fileVersion.Blake3Hash, fileVersion.Size, contentReferenceIdentity fileVersion)
 
-            let previousFilesLookup = HashSet<RelativePath * Sha256Hash * Blake3Hash * string>()
+            let previousFilesLookup = HashSet<RelativePath * Sha256Hash * Blake3Hash * int64 * string>()
 
             previouslyValidatedFiles
             |> Seq.iter (fun previousFile ->

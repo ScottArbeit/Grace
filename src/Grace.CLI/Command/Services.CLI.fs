@@ -1235,7 +1235,7 @@ module Services =
                             sha256Hash
                             blake3Hash
                             isBinary
-                            fileInfo.Length
+                            stream.Length
                             (Instant.FromDateTimeUtc(fileInfo.LastWriteTimeUtc))
                             true
                             fileInfo.LastWriteTimeUtc
@@ -1339,7 +1339,7 @@ module Services =
                             sha256Hash
                             blake3Hash
                             isBinary
-                            fileInfo.Length
+                            stream.Length
                             (Instant.FromDateTimeUtc(fileInfo.LastWriteTimeUtc))
                             true
                             fileInfo.LastWriteTimeUtc
@@ -4530,9 +4530,24 @@ module Services =
 
                         if findFileVersionFromPreviousGraceStatus.Count() > 0 then
                             let fileVersionFromPreviousGraceStatus = findFileVersionFromPreviousGraceStatus.First()
+
+                            // Save measures the linked file. Compare metadata without requiring read access to its contents.
+                            let lengthMatches =
+                                if existingFileOnDisk.Attributes.HasFlag(FileAttributes.ReparsePoint) then
+                                    try
+                                        match existingFileOnDisk.ResolveLinkTarget(true) with
+                                        | null -> existingFileOnDisk.Length = fileVersion.Size
+                                        | :? FileInfo as file -> file.Exists && file.Length = fileVersion.Size
+                                        | _ -> false
+                                    with
+                                    | :? IOException
+                                    | :? UnauthorizedAccessException -> false
+                                else
+                                    existingFileOnDisk.Length = fileVersion.Size
+
                             // If the length or content identity changes in the new version, we'll delete the
                             //   file in the working directory, and copy the version from the object cache to replace it.
-                            if existingFileOnDisk.Length <> fileVersion.Size
+                            if not lengthMatches
                                || fileVersionFromPreviousGraceStatus.Sha256Hash
                                   <> fileVersion.Sha256Hash
                                || (fileVersionFromPreviousGraceStatus.Blake3Hash

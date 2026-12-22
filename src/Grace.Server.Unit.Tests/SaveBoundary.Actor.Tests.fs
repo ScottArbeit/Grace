@@ -190,6 +190,57 @@ type SaveBoundaryActorTests() =
         | Ok _ -> Assert.Fail("Expected an unfinalized manifest reference to reject before save publication.")
         | Error error -> Assert.That(error.Error, Does.Contain("must be finalized before Save"))
 
+    /// A size-only edit must reopen the whole file. Unchanged entries and manifests need no whole-file read.
+    [<Test>]
+    member _.SaveRechecksChangedSizeWithIdenticalHashes() =
+        let previous = wholeFile ()
+        let current = wholeFile ()
+
+        let files =
+            List<FileVersion>(
+                [
+                    current
+                    manifestFile (finalizedManifest ())
+                ]
+            )
+
+        let prior = List<FileVersion>([ previous ])
+        Assert.That(DirectoryVersionActor.getFilesToValidateForSaveBoundary files prior, Is.Empty)
+        current.Size <- previous.Size + 1L
+        Assert.That(DirectoryVersionActor.getFilesToValidateForSaveBoundary files prior, Is.EqualTo([| current |]))
+
+    /// Exercise the Save decoder with matching hashes and independently declared lengths.
+    [<TestCase(true, 0, 0)>]
+    [<TestCase(true, 131073, 0)>]
+    [<TestCase(true, 131073, -1)>]
+    [<TestCase(false, 131073, 0)>]
+    [<TestCase(false, 131073, 1)>]
+    member _.SaveChecksDecodedLength(binary: bool, length: int, delta: int) =
+        task {
+            let bytes = Array.create length 65uy
+            use original = new MemoryStream(bytes)
+            let! sha, blake = Services.computeHashesForFile original "/small.txt"
+            let file = FileVersion.CreateWithHashes "/small.txt" sha blake String.Empty binary (int64 (length + delta))
+            use stored = new MemoryStream()
+
+            if binary then
+                stored.Write(bytes)
+            else
+                use gzip = new Compression.GZipStream(stored, Compression.CompressionMode.Compress, true)
+                gzip.Write(bytes)
+
+            stored.Position <- 0L
+            let! result = DirectoryVersionActor.validateWholeFileStream file stored (Diagnostics.Stopwatch.StartNew())
+            Assert.That(stored.Position, Is.EqualTo(stored.Length))
+
+            match result with
+            | DirectoryVersionActor.Valid _ when delta = 0 -> ()
+            | DirectoryVersionActor.ValidationError (_, message, _) when delta <> 0 ->
+                Assert.That(message, Does.Contain("size mismatch"))
+                Assert.That(message, Does.Contain(string length))
+            | other -> Assert.Fail($"Unexpected Save validation result {other}")
+        }
+
     /// Verifies that directory Version Whole File Validation Set Ignores Finalized Manifest Backed Files.
     [<Test>]
     member _.DirectoryVersionWholeFileValidationSetIgnoresFinalizedManifestBackedFiles() =

@@ -173,8 +173,8 @@ module Services =
                 if not <| isNull hasher then incrementalHashPool.Return(hasher)
         }
 
-    /// Computes both file content hashes from a single pass over a stream.
-    let computeHashesForFile (stream: Stream) (relativeFilePath: RelativePath) =
+    /// Counts the bytes fed to both hashers in one pass over the decoded stream.
+    let computeHashesAndSizeForFile (stream: Stream) =
         task {
             if isNull stream then nullArg (nameof stream)
 
@@ -187,11 +187,13 @@ module Services =
 
             try
                 let mutable moreToRead = true
+                let mutable size = 0L
 
                 while moreToRead do
                     let! bytesRead = stream.ReadAsync(buffer, 0, bufferLength)
 
                     if bytesRead > 0 then
+                        size <- size + int64 bytesRead
                         sha256Hasher.AppendData(buffer, 0, bytesRead)
                         blake3Hasher.Update(buffer.AsSpan(0, bytesRead))
                     else
@@ -205,7 +207,7 @@ module Services =
                 let blake3Bytes = Array.zeroCreate<byte> Hash.Size
                 blake3Hasher.Finalize(blake3Bytes)
 
-                return Sha256Hash(byteArrayToString sha256Bytes), Blake3Hash(byteArrayToString blake3Bytes)
+                return Sha256Hash(byteArrayToString sha256Bytes), Blake3Hash(byteArrayToString blake3Bytes), size
             finally
                 if not <| isNull buffer then
                     ArrayPool<byte>.Shared.Return (buffer, clearArray = true)
@@ -213,6 +215,13 @@ module Services =
                 if not <| isNull sha256Hasher then incrementalHashPool.Return(sha256Hasher)
 
                 blake3Hasher.Dispose()
+        }
+
+    /// Computes both file content hashes from a single pass over a stream.
+    let computeHashesForFile (stream: Stream) (relativeFilePath: RelativePath) =
+        task {
+            let! sha256, blake3, _ = computeHashesAndSizeForFile stream
+            return sha256, blake3
         }
 
     /// The hash algorithm to use for a DirectoryVersion preimage.
