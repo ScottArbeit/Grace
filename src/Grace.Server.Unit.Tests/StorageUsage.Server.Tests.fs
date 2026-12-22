@@ -14,6 +14,7 @@ open System
 open System.IO
 open System.Security.Claims
 open System.Text.Json
+open System.Text.Json.Nodes
 open System.Threading
 open System.Threading.Tasks
 
@@ -28,14 +29,29 @@ type StorageUsageReadTests() =
     let principal = { PrincipalType = PrincipalType.User; PrincipalId = "storage-usage-test" }
     let query = $"?OwnerId={ownerId}&OrganizationId={organizationId}&RepositoryId={repositoryId}"
 
-    /// Runs one request. `role` is the caller's only assignment; `repository` is what the repository lookup finds.
-    let invokeWithCounts authenticated (role: string) (queryText: string) (repository: string) (scenario: string) =
+    let siblingId = Guid.NewGuid()
+    let peerOrganizationId = Guid.NewGuid()
+    let peerRepositoryId = Guid.NewGuid()
+    let otherOwnerId = Guid.NewGuid()
+    let otherOrganizationId = Guid.NewGuid()
+    let otherRepositoryId = Guid.NewGuid()
+
+    let repositories =
+        Map.ofList [ repositoryId, (ownerId, organizationId, 2765L)
+                     siblingId, (ownerId, organizationId, 4123L)
+                     peerRepositoryId, (ownerId, peerOrganizationId, 6397L)
+                     otherRepositoryId, (otherOwnerId, otherOrganizationId, 8101L) ]
+
+    /// The caller has only the supplied role, or no assignment for "None".
+    /// Resolve stored parents and bytes independently of the caller's supplied parents.
+    let invokeAgainst (records: Map<Guid, Guid * Guid * int64>) authenticated (role: string) (queryText: string) (scenario: string) =
         task {
             // ASP.NET Core sets the current activity in a hosted request; the shared result helpers expect one.
             use activity = new System.Diagnostics.Activity("storage-usage-test")
             activity.Start() |> ignore
             let mutable revoked = false
             let mutable reads = 0
+            let mutable meters = []
             let mutable loads = 0
             let context = DefaultHttpContext()
             context.Request.QueryString <- QueryString queryText
@@ -109,25 +125,24 @@ type StorageUsageReadTests() =
 
             context.RequestServices <- services
 
-            let lookup _ _ (_: CancellationToken) =
+            let lookup _ (scope: UsageScope) (_: CancellationToken) =
                 task {
                     reads <- reads + 1
                     if scenario = "revoke-during-lookup" then revoked <- true
 
                     return
-                        match repository with
-                        | "exists" -> Some(ownerId, organizationId)
-                        | "other-owner" -> Some(Guid.NewGuid(), organizationId)
-                        | "other-organization" -> Some(ownerId, Guid.NewGuid())
-                        | _ -> None
+                        Map.tryFind scope.RepositoryId records
+                        |> Option.map (fun (owner, organization, _) -> owner, organization)
                 }
 
-            let readBytes _ _ (_: CancellationToken) =
+            let readBytes _ (scope: UsageScope) (_: CancellationToken) =
                 task {
                     reads <- reads + 1
+                    meters <- scope.RepositoryId :: meters
                     if scenario = "revoke-during-read" then revoked <- true
                     if scenario = "meter-failure" then failwith "private meter details"
-                    return 2765L
+                    let _, _, bytes = records[scope.RepositoryId]
+                    return bytes
                 }
 
             let budget =
@@ -140,7 +155,23 @@ type StorageUsageReadTests() =
             context.Response.Body.Position <- 0L
             use reader = new StreamReader(context.Response.Body)
             let! body = reader.ReadToEndAsync()
-            return context.Response.StatusCode, body, reads, loads
+            return context.Response.StatusCode, body, reads, loads, meters
+        }
+
+    /// Model a missing or differently filed target for the original single-Repository scenarios.
+    let invokeWithCounts authenticated role queryText repository scenario =
+        task {
+            let records =
+                match repository with
+                | "exists" -> repositories
+                | "other-owner" -> repositories.Add(repositoryId, (otherOwnerId, organizationId, 2765L))
+                | "other-organization" -> repositories.Add(repositoryId, (ownerId, otherOrganizationId, 2765L))
+                | "missing" -> repositories.Remove repositoryId
+                | _ -> invalidArg "repository" repository
+
+            let! status, body, reads, loads, meters = invokeAgainst records authenticated role queryText scenario
+            if repository <> "exists" then Assert.That(meters, Is.Empty)
+            return status, body, reads, loads
         }
 
     /// Runs a request when only the response and data reads matter.
@@ -176,6 +207,46 @@ type StorageUsageReadTests() =
     /// Removes only the top-level EventTime before checking a JSON response for the byte count.
     /// Fractional seconds can contain the same digits. Plain-text responses pass through unchanged.
     let withoutEventTimeIfObject (body: string) = if body.TrimStart().StartsWith "{" then withoutEventTime body else body
+
+    /// Check the entire reading, including uncounted classes and the absence of any broader total.
+    let assertReading (owner: Guid) (organization: Guid) (repository: Guid) (bytes: int64) (body: string) =
+        let response = JsonNode.Parse(withoutEventTime body)
+        let usage = response[ "ReturnValue" ].AsObject()
+        Assert.That(usage[ "MeasuredAt" ].GetValue<string>(), Is.Not.Empty)
+        usage.Remove("MeasuredAt") |> ignore
+
+        let expected =
+            JsonNode.Parse(
+                sprintf
+                    """{
+                    "Scope":{"OwnerId":"%O","OrganizationId":"%O","RepositoryId":"%O"},
+                    "Coverage":"partial",
+                    "ContentClasses":[
+                        {"ContentClass":"manifestBackedFiles","Counted":true,"RetainedLogicalBytes":%d},
+                        {"ContentClass":"wholeFiles","Counted":false,"RetainedLogicalBytes":null},
+                        {"ContentClass":"workItemText","Counted":false,"RetainedLogicalBytes":null},
+                        {"ContentClass":"artifactPayloads","Counted":false,"RetainedLogicalBytes":null}
+                    ]
+                }"""
+                    owner
+                    organization
+                    repository
+                    bytes
+            )
+
+        Assert.That(JsonNode.DeepEquals(usage, expected), Is.True, body)
+        response
+
+    /// Require one lookup and exactly the requested meter, then return the time-independent response.
+    let reading records role owner organization repository bytes =
+        task {
+            let request = $"?OwnerId={owner}&OrganizationId={organization}&RepositoryId={repository}"
+            let! status, body, reads, _, meters = invokeAgainst records true role request "success"
+            Assert.That(status, Is.EqualTo 200, body)
+            Assert.That(reads, Is.EqualTo 2)
+            Assert.That(meters, Is.EqualTo [ repository ])
+            return assertReading owner organization repository bytes body
+        }
 
     [<OneTimeSetUp>]
     member _.SetUp() =
@@ -218,46 +289,79 @@ type StorageUsageReadTests() =
             Assert.That(status, Is.EqualTo 200, body)
             Assert.That(reads, Is.EqualTo 2)
             Assert.That(loads, Is.EqualTo expectedLoads)
-            use document = JsonDocument.Parse body
-            let usage = document.RootElement.GetProperty("ReturnValue")
-            Assert.That(usage.GetProperty("MeasuredAt").GetString(), Is.Not.Empty)
-            Assert.That(usage.GetProperty("Coverage").GetString(), Is.EqualTo "partial")
 
-            Assert.That(
-                usage
-                    .GetProperty("Scope")
-                    .GetProperty("RepositoryId")
-                    .GetGuid(),
-                Is.EqualTo repositoryId
-            )
+            assertReading ownerId organizationId repositoryId 2765L body
+            |> ignore
+        }
 
-            let classes =
-                usage
-                    .GetProperty("ContentClasses")
-                    .EnumerateArray()
-                |> Seq.toList
+    /// A caller with access sees the changed meter, while the narrower caller's response stays unchanged.
+    [<TestCase("RepositoryAdmin")>]
+    [<TestCase("OrganizationAdmin")>]
+    member _.``changing bytes outside the grant leaves the permitted reading unchanged``(role: string) =
+        task {
+            let owner, organization, outside, viewer, original =
+                if role = "RepositoryAdmin" then
+                    ownerId, organizationId, siblingId, "OrganizationAdmin", 4123L
+                else
+                    otherOwnerId, otherOrganizationId, otherRepositoryId, "SystemOperator", 8101L
 
-            Assert.That(
-                classes[0]
-                    .GetProperty("ContentClass")
-                    .GetString(),
-                Is.EqualTo "manifestBackedFiles"
-            )
+            let changed = repositories.Add(outside, (owner, organization, 9999L))
+            let! _ = reading repositories viewer owner organization outside original
+            let! before = reading repositories role ownerId organizationId repositoryId 2765L
+            let! _ = reading changed viewer owner organization outside 9999L
+            let! after = reading changed role ownerId organizationId repositoryId 2765L
+            Assert.That(JsonNode.DeepEquals(before, after), Is.True, after.ToJsonString())
+        }
 
-            Assert.That(
-                classes[0]
-                    .GetProperty("RetainedLogicalBytes")
-                    .GetInt64(),
-                Is.EqualTo 2765L
-            )
+    /// Within one Owner, supplied parents determine entry permission and recorded parents determine the 404.
+    [<Test>]
+    member _.``an OrganizationAdmin sees a Repository in another Organization as missing under their own Organization``() =
+        task {
+            let! _ = reading repositories "OwnerAdmin" ownerId peerOrganizationId peerRepositoryId 6397L
+            let request = query.Replace(string repositoryId, string peerRepositoryId)
 
-            Assert.That(
-                classes.Tail
-                |> List.map (fun item -> item.GetProperty("ContentClass").GetString(), item.GetProperty("Counted").GetBoolean()),
-                Is.EqualTo [ "wholeFiles", false
-                             "workItemText", false
-                             "artifactPayloads", false ]
-            )
+            /// Both outcomes require a lookup and a fresh permission check, without a meter read.
+            let notFound records =
+                task {
+                    let! status, body, reads, loads, meters = invokeAgainst records true "OrganizationAdmin" request "success"
+                    Assert.That(status, Is.EqualTo 404, body)
+                    Assert.That(errorText body, Is.EqualTo "Repository was not found.")
+                    Assert.That(reads, Is.EqualTo 1)
+                    Assert.That(loads, Is.EqualTo 12)
+                    Assert.That(meters, Is.Empty)
+                    return withoutEventTime body
+                }
+
+            let! present = notFound repositories
+            let! missing = notFound (repositories.Remove peerRepositoryId)
+            Assert.That(present, Is.EqualTo missing)
+
+            let actual = request.Replace(string organizationId, string peerOrganizationId)
+            let! status, body, reads, loads, _ = invokeAgainst repositories true "OrganizationAdmin" actual "success"
+            Assert.That(status, Is.EqualTo 403, body)
+            Assert.That(reads, Is.Zero)
+            Assert.That(loads, Is.EqualTo 6)
+        }
+
+    /// Denial must be indistinguishable before lookup, even when the requested Repository is absent.
+    [<TestCase("OwnerAdmin")>]
+    [<TestCase("OrganizationAdmin")>]
+    [<TestCase("RepositoryAdmin")>]
+    member _.``ungranted existing and missing Repositories give the same denial``(role: string) =
+        task {
+            let request, target =
+                if role = "RepositoryAdmin" then
+                    query.Replace(string repositoryId, string siblingId), siblingId
+                else
+                    $"?OwnerId={otherOwnerId}&OrganizationId={otherOrganizationId}&RepositoryId={otherRepositoryId}", otherRepositoryId
+
+            let! status, body, reads, _, _ = invokeAgainst repositories true role request "success"
+            let! missingStatus, missingBody, missingReads, _, _ = invokeAgainst (repositories.Remove target) true role request "success"
+            Assert.That(status, Is.EqualTo 403, body)
+            Assert.That(missingStatus, Is.EqualTo status)
+            Assert.That(missingBody, Is.EqualTo body)
+            Assert.That(reads, Is.Zero)
+            Assert.That(missingReads, Is.Zero)
         }
 
     /// Administration extends to the supplied scope only.

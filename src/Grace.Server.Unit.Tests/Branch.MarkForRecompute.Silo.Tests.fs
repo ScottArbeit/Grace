@@ -27,6 +27,11 @@ open System.Net.Sockets
 open System.Reflection
 open System.Threading
 open System.Threading.Tasks
+open Microsoft.AspNetCore.Builder
+open Microsoft.AspNetCore.Http
+open System.Security.Claims
+open Grace.Shared.Parameters
+open Giraffe
 
 /// A PromotionQueue grain reference that Orleans can identify, for a turn-simulating test double.
 type IGatedQueueActor =
@@ -162,7 +167,7 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage) =
             |> ValueTask
 
 /// The state and test doubles one test runs against, with the real Branch and applied PromotionSet in the silo.
-type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: Instant) =
+type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: Instant, threeSteps: bool) =
     let repositoryId = Guid.NewGuid()
     let branchId = Guid.NewGuid()
     let earlierSetId = Guid.NewGuid()
@@ -211,6 +216,37 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                 ReferenceLinkType.PromotionSetTerminal earlierSetId
             ]
 
+    let roots =
+        [|
+            earlierTerminal.DirectoryId
+            Guid.NewGuid()
+            Guid.NewGuid()
+            appliedDirectoryId
+        |]
+
+    /// Model independent, flat DirectoryVersions. Each new step preserves every earlier file.
+    let trees =
+        roots
+        |> Array.mapi (fun index id ->
+            let sha, blake =
+                if index = 0 then
+                    earlierTerminal.Sha256Hash, earlierTerminal.Blake3Hash
+                else
+                    $"root-{index}", $"tree-{index}"
+
+            let directory = DirectoryVersion(DirectoryVersionId = id, RepositoryId = repositoryId, Sha256Hash = sha, Blake3Hash = blake)
+
+            for path in
+                [|
+                    "keep.txt"
+                    "a.txt"
+                    "b.txt"
+                    "c.txt"
+                |][0..index] do
+                directory.Files.Add(FileVersion(RelativePath = path, Sha256Hash = $"sha-{path}", Blake3Hash = $"blake-{path}"))
+
+            { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = directory })
+
     let queueDocument =
         StoredGrainDocument<List<PromotionQueueEvent>>(
             (fun state -> box (ActorTestHarness.toCosmosGrainDocument state)),
@@ -249,6 +285,12 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     /// The mark to fail, counting from 1, or 0 for none.
     member val FailMark = 0 with get, set
 
+    /// Observe the modeled Reference store before the create call replies.
+    member val OnStored: int -> Task = (fun _ -> Task.CompletedTask) with get, set
+    /// Pause once the Branch has accepted its first recompute mark, before Applied.
+    member val OnMarked: unit -> Task = (fun () -> Task.CompletedTask) with get, set
+    member _.Stored = references.ToArray()
+    member _.Roots = roots
     member _.RepositoryId = repositoryId
     member _.BranchId = branchId
     member _.AppliedSetId = appliedSetId
@@ -261,7 +303,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     member _.MarkCount = marks.Count
 
     /// Creates a fixture.
-    static member Create(ownerId, organizationId, start) = Fixture(ownerId, organizationId, start)
+    static member Create(ownerId, organizationId, start, ?threeSteps) = Fixture(ownerId, organizationId, start, defaultArg threeSteps false)
 
     /// A Branch proxy as Grace code makes one.
     member _.Branch(correlationId: string) = Grace.Actors.Extensions.ActorProxy.Branch.CreateActorProxy branchId repositoryId correlationId
@@ -395,6 +437,22 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                     ConflictStatus = StepConflictStatus.NoConflicts
                 }
 
+            let steps =
+                if threeSteps then
+                    [
+                        for i in 0..2 ->
+                            { step with
+                                StepId = Guid.NewGuid()
+                                Order = i
+                                OriginalPromotion = { BranchId = Guid.NewGuid(); ReferenceId = Guid.NewGuid(); DirectoryVersionId = Guid.NewGuid() }
+                                OriginalBaseDirectoryVersionId = roots[0]
+                                ComputedAgainstBaseDirectoryVersionId = roots[i]
+                                AppliedDirectoryVersionId = roots[i + 1]
+                            }
+                    ]
+                else
+                    [ step ]
+
             let setEvent eventType : Grace.Actors.PromotionSet.StoredPromotionSetEvent =
                 {
                     Event = eventType
@@ -418,7 +476,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                                 Option.None
                             )
                         )
-                        setEvent (PromotionSetEventType.StepsUpdated([ step ], earlierTerminal.ReferenceId))
+                        setEvent (PromotionSetEventType.StepsUpdated(steps, earlierTerminal.ReferenceId))
                     ]
                 )
             )
@@ -465,7 +523,16 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
 
                         marks.Enqueue((context.Request.GetArgument(0) :?> string, applied))
 
-                    context.Invoke())
+                        if threeSteps && not applied then
+                            task {
+                                do! context.Invoke()
+                                do! this.OnMarked()
+                            }
+                            :> Task
+                        else
+                            context.Invoke()
+                    else
+                        context.Invoke())
 
             InProcessSilo.Incoming <-
                 Func<_, _> (fun context ->
@@ -546,6 +613,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                             references.Enqueue stored
 
                             task {
+                                if threeSteps then do! this.OnStored(references.Count - 1)
                                 if isTerminalOf appliedSetId stored then do! this.OnTerminalStored()
                                 return (Ok(GraceReturnValue.Create stored metadata.CorrelationId): GraceResult<ReferenceDto>)
                             }
@@ -556,6 +624,8 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
             let directoryGrain (directoryVersionId: DirectoryVersionId) =
                 ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo _ ->
                     match methodInfo.Name with
+                    | "Exists" when threeSteps -> box (Task.FromResult(Array.contains directoryVersionId roots))
+                    | "Get" when threeSteps -> box (Task.FromResult(trees[Array.findIndex ((=) directoryVersionId) roots]))
                     | "Get" when directoryVersionId = appliedDirectoryId ->
                         let directory =
                             DirectoryVersion(
@@ -614,7 +684,11 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                     | name -> failwith $"Unexpected reminder call {name}.")
 
             let resolve (grainInterface: Type) (key: obj) : obj =
-                let key = unbox<Guid> key
+                let key =
+                    if grainInterface = typeof<IRepositoryPermissionActor> then
+                        Guid.Parse(string key)
+                    else
+                        unbox<Guid> key
 
                 if grainInterface = typeof<IBranchActor>
                    && key = branchId then
@@ -644,6 +718,33 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                             (grainId "directoryversion" key)
                             (directoryGrain key)
                     )
+                elif threeSteps
+                     && grainInterface = typeof<IRepositoryPermissionActor> then
+                    box (
+                        ActorTestHarness.dispatchProxy<IRepositoryPermissionActor> (fun methodInfo _ ->
+                            if methodInfo.Name <> "GetPathPermissions" then failwith methodInfo.Name
+                            box (Task.FromResult([]: PathPermission list)))
+                        |> ActorTestHarness.turnGated<IGatedRepositoryPermissionActor>
+                            (SimulatedGrainTurns("permission", gateLimit))
+                            (grainId "repositorypermission" key)
+                    )
+                elif threeSteps
+                     && grainInterface = typeof<IRepositoryActor> then
+                    box (
+                        ActorTestHarness.dispatchProxy<IRepositoryActor> (fun methodInfo _ ->
+                            if methodInfo.Name <> "Get" then failwith methodInfo.Name
+
+                            box (
+                                Task.FromResult
+                                    { Grace.Types.Repository.RepositoryDto.Default with
+                                        RepositoryId = repositoryId
+                                        OwnerId = ownerId
+                                        OrganizationId = organizationId
+                                        UpdatedAt = Some start
+                                    }
+                            ))
+                        |> ActorTestHarness.turnGated<IGatedRepositoryActor> (SimulatedGrainTurns("repository", gateLimit)) (grainId "repository" key)
+                    )
                 elif grainInterface = typeof<IReminderActor> then
                     box (ActorTestHarness.turnGated<IGatedReminderActor> (SimulatedGrainTurns("reminder", gateLimit)) (grainId "reminder" key) reminderGrain)
                 elif grainInterface = typeof<IPromotionQueueActor>
@@ -666,7 +767,21 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
 
             container <-
                 Grace.Server.Unit.Tests.RecordingReferenceContainer (fun query options ->
-                    if query.QueryText.Contains("@parentBranchId") then
+                    if
+                        threeSteps
+                        && query.QueryText.Contains("created.DirectoryId IN")
+                    then
+                        let ids =
+                            query.GetQueryParameters()
+                            |> Seq.choose (fun struct (name, value) -> if name.StartsWith("@directory") then Some(string value) else Option.None)
+                            |> Set.ofSeq
+
+                        [
+                            references.ToArray()
+                            |> Array.filter (fun r -> ids.Contains(string r.DirectoryId))
+                            |> Array.map (RecordedReferenceStorage.storedRow >> box)
+                        ]
+                    elif query.QueryText.Contains("@parentBranchId") then
                         [ Array.empty ]
                     else
                         RecordedReferenceStorage.answer (references.ToArray()) query options)
@@ -733,6 +848,343 @@ type BranchMarkForRecomputeSiloTests() =
             let fixture = Fixture.Create(ownerId, organizationId, start)
             do! fixture.Run(responseTimeout, gateLimit, applyCorrelation, body)
         }
+
+    /// Fail on an SDK error before inspecting the server's response.
+    let value (result: GraceResult<'T>) =
+        match result with
+        | Ok response -> response.ReturnValue
+        | Error error -> failwith (serialize error)
+
+    /// Send real SDK requests over loopback. Only bearer validation and scope resolution are local substitutes.
+    let serve (fixture: Fixture) (body: unit -> Task) =
+        task {
+            let builder = WebApplication.CreateBuilder(Array.empty<string>)
+
+            let permissions =
+                ActorTestHarness.dispatchProxy<Grace.Server.Security.IGracePermissionEvaluator> (fun methodInfo _ ->
+                    if methodInfo.Name <> "CheckAsync" then failwith methodInfo.Name
+                    box (Task.FromResult(Grace.Server.Security.Decided(Grace.Types.Authorization.Denied "No repository administration"))))
+
+            builder.Services.AddSingleton<Grace.Server.Security.IGracePermissionEvaluator>(permissions)
+            |> ignore
+
+            builder
+                .Services
+                .AddGiraffe()
+                .AddSingleton<Json.ISerializer>(Json.Serializer(Grace.Shared.Constants.JsonSerializerOptions))
+            |> ignore
+
+            use app = builder.Build()
+            let token = Guid.NewGuid().ToString("N")
+
+            let ids =
+                { GraceIds.Default with
+                    OwnerId = ownerId
+                    OwnerIdString = string ownerId
+                    OrganizationId = organizationId
+                    OrganizationIdString = string organizationId
+                    RepositoryId = fixture.RepositoryId
+                    RepositoryIdString = string fixture.RepositoryId
+                    BranchId = fixture.BranchId
+                    BranchIdString = string fixture.BranchId
+                    HasOwner = true
+                    HasOrganization = true
+                    HasRepository = true
+                    HasBranch = true
+                }
+
+            app.Run(
+                RequestDelegate (fun context ->
+                    task {
+                        if context.Request.Headers.Authorization.ToString()
+                           <> $"Bearer {token}" then
+                            context.Response.StatusCode <- 401
+                        else
+                            context.User <-
+                                ClaimsPrincipal(
+                                    ClaimsIdentity(
+                                        [
+                                            Claim("grace_user_id", "apply-reviewer")
+                                            Claim(ClaimTypes.Name, "apply-reviewer")
+                                        ],
+                                        "local"
+                                    )
+                                )
+
+                            context.Items[ nameof GraceIds ] <- ids
+
+                            context.Items[ Grace.Shared.Constants.CorrelationId ] <-
+                                context
+                                    .Request
+                                    .Headers[
+                                        Grace.Shared.Constants.CorrelationIdHeaderKey
+                                    ]
+                                    .ToString()
+
+                            let handler =
+                                match context.Request.Path.Value.ToLowerInvariant() with
+                                | "/promotion-set/apply" -> Grace.Server.PromotionSet.Apply
+                                | "/branch/get" -> Grace.Server.Branch.Get
+                                | "/directory/get" -> Grace.Server.DirectoryVersion.Get
+                                | other -> failwith other
+
+                            let! _ = handler (fun _ -> Task.FromResult Option.None) context
+                            ()
+                    })
+            )
+
+            app.Urls.Add("http://127.0.0.1:0")
+            do! app.StartAsync()
+            let key = Grace.Shared.Constants.EnvironmentVariables.GraceServerUri
+            let previous = Environment.GetEnvironmentVariable key
+            let previousLogger = Grace.Server.ApplicationContext.loggerFactory
+
+            try
+                Grace.Server.ApplicationContext.loggerFactory <- app.Services.GetRequiredService<Microsoft.Extensions.Logging.ILoggerFactory>()
+                Environment.SetEnvironmentVariable(key, Seq.exactlyOne app.Urls)
+                Grace.SDK.Auth.setTokenProvider (fun () -> Task.FromResult(Some token))
+                do! body ()
+            finally
+                Grace.Server.ApplicationContext.loggerFactory <- previousLogger
+                Grace.SDK.Auth.clearTokenProvider ()
+                Environment.SetEnvironmentVariable(key, previous)
+        }
+
+    /// A completed Branch read must name exactly the old or committed tree, even while step References exist.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ThreeStepApplyExposesOnlyCompleteBranchTrees() =
+        let fixture = Fixture.Create(ownerId, organizationId, start, threeSteps = true)
+        let repository = string fixture.RepositoryId
+        let branch = string fixture.BranchId
+
+        let read label =
+            task {
+                let! result = Grace.SDK.Branch.Get(Branch.GetBranchParameters(RepositoryId = repository, BranchId = branch, CorrelationId = label))
+                return (value result).LatestPromotion
+            }
+
+        let check label index (observed: ReferenceDto) =
+            task {
+                let expected = fixture.Stored[index]
+                TestContext.Out.WriteLine($"{label} Reference={observed.ReferenceId} root={observed.DirectoryId}")
+                Assert.That(observed.ReferenceId, Is.EqualTo(expected.ReferenceId), $"{label} complete Reference")
+                Assert.That(observed.DirectoryId, Is.EqualTo(fixture.Roots[index]), $"{label} complete root")
+
+                let! result =
+                    Grace.SDK.DirectoryVersion.Get(
+                        DirectoryVersion.GetParameters(
+                            RepositoryId = repository,
+                            DirectoryVersionId = string observed.DirectoryId,
+                            CorrelationId = $"tree-{label}"
+                        )
+                    )
+
+                let directory = (value result).DirectoryVersion
+                Assert.That(directory.DirectoryVersionId, Is.EqualTo(observed.DirectoryId))
+                Assert.That(directory.Sha256Hash, Is.EqualTo(observed.Sha256Hash))
+                Assert.That(directory.Blake3Hash, Is.EqualTo(observed.Blake3Hash))
+                Assert.That(directory.Directories, Is.Empty)
+
+                let actual =
+                    directory.Files
+                    |> Seq.map (fun f -> string f.RelativePath, string f.Sha256Hash, string f.Blake3Hash)
+                    |> Seq.sort
+                    |> Seq.toArray
+
+                let paths =
+                    if index = 0 then
+                        [| "keep.txt" |]
+                    else
+                        [|
+                            "a.txt"
+                            "b.txt"
+                            "c.txt"
+                            "keep.txt"
+                        |]
+
+                Assert.That(
+                    actual,
+                    Is.EqualTo(
+                        paths
+                        |> Array.map (fun p -> p, $"sha-{p}", $"blake-{p}")
+                    ),
+                    $"{label} exact files"
+                )
+
+                TestContext.Out.WriteLine(serialize actual)
+            }
+
+        fixture.Run(
+            TimeSpan.FromSeconds 30.,
+            gateLimit,
+            applyCorrelation,
+            fun _ ->
+                serve fixture (fun () ->
+                    task {
+                        let! before = read "before"
+                        do! check "before" 0 before
+                        let signals () = Array.init 4 (fun _ -> TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously))
+                        let stored, release = signals (), signals ()
+
+                        fixture.OnStored <-
+                            fun i ->
+                                stored[ i - 1 ].SetResult()
+                                release[ i - 1 ].Task.WaitAsync(gateLimit)
+
+                        fixture.OnMarked <-
+                            fun () ->
+                                stored[ 3 ].SetResult()
+                                release[ 3 ].Task.WaitAsync(gateLimit)
+
+                        let apply =
+                            Grace.SDK.PromotionSet.Apply(
+                                PromotionSet.ApplyPromotionSetParameters(
+                                    RepositoryId = repository,
+                                    PromotionSetId = string fixture.AppliedSetId,
+                                    CorrelationId = applyCorrelation
+                                )
+                            )
+
+                        let requests = ResizeArray<Task>()
+                        requests.Add apply
+
+                        /// Invalidate only through the real Branch grain. Count queries before any tree lookup.
+                        let rebuild i =
+                            task {
+                                let label = $"rebuild-{i}"
+
+                                do!
+                                    (fixture.Branch(label).MarkForRecompute label)
+                                        .WaitAsync(gateLimit)
+
+                                let baseline = fixture.Queries
+                                let reading = read label
+                                requests.Add reading
+
+                                if i = 3 then
+                                    let! _ =
+                                        Task
+                                            .WhenAny(reading :> Task, fixture.WhenBranchAsksAppliedSet())
+                                            .WaitAsync(gateLimit)
+
+                                    Assert.That(
+                                        fixture
+                                            .WhenBranchAsksAppliedSet()
+                                            .IsCompletedSuccessfully,
+                                        Is.True,
+                                        "terminal lookup reached PromotionSet"
+                                    )
+                                else
+                                    let! _ = reading.WaitAsync(gateLimit)
+                                    ()
+
+                                let delta = fixture.Queries - baseline
+                                TestContext.Out.WriteLine($"{label} query delta={delta}")
+                                Assert.That(delta, Is.GreaterThan(0), $"{label} queried storage")
+                                return reading
+                            }
+
+                        try
+
+                            for i in 1..3 do
+                                let! _ =
+                                    Task
+                                        .WhenAny(stored[i - 1].Task, apply :> Task)
+                                        .WaitAsync(gateLimit)
+
+                                if apply.IsCompleted then
+                                    value apply.Result |> ignore
+                                    failwith "Apply returned before checkpoint"
+
+                                let prefix = fixture.Stored
+
+                                TestContext.Out.WriteLine(
+                                    $"stored {i}: {serialize (
+                                                       prefix
+                                                       |> Array.map (fun r -> r.ReferenceId, r.DirectoryId)
+                                                   )}"
+                                )
+
+                                Assert.That(prefix |> Array.map (fun r -> r.DirectoryId), Is.EqualTo(fixture.Roots[0..i]))
+                                Assert.That(fixture.AppliedEvents(), Is.Empty)
+                                Assert.That(prefix[i].Links, Does.Contain(ReferenceLinkType.IncludedInPromotionSet fixture.AppliedSetId))
+                                Assert.That(prefix[i].Links, Does.Contain(ReferenceLinkType.BasedOn prefix[i - 1].ReferenceId))
+
+                                Assert.That(
+                                    prefix[i].Links
+                                    |> Seq.contains (ReferenceLinkType.PromotionSetTerminal fixture.AppliedSetId),
+                                    Is.EqualTo((i = 3))
+                                )
+
+                                let warm = read $"warm-{i}"
+                                requests.Add warm
+                                let! observed = warm.WaitAsync(gateLimit)
+                                do! check $"warm-{i}" 0 observed
+
+                                if i < 3 then
+                                    let! rebuilt = rebuild i
+                                    do! check $"rebuild-{i}" 0 rebuilt.Result
+                                    release[ i - 1 ].SetResult()
+
+                            // Keep the terminal read outstanding. Waiting for its result here would block Apply.
+                            let! pending = rebuild 3
+                            Assert.That(fixture.AppliedEvents(), Is.Empty)
+                            Assert.That(pending.IsCompleted, Is.False, "terminal read before Reference reply")
+                            release[ 2 ].SetResult()
+
+                            let! _ =
+                                Task
+                                    .WhenAny(stored[3].Task, apply :> Task)
+                                    .WaitAsync(gateLimit)
+
+                            Assert.That(stored[3].Task.IsCompletedSuccessfully, Is.True)
+                            Assert.That(fixture.AppliedEvents(), Is.Empty)
+                            TestContext.Out.WriteLine($"marked before Applied, terminal read completed={pending.IsCompleted}")
+                            Assert.That(pending.IsCompleted, Is.False, "terminal read before Applied")
+                            release[ 3 ].SetResult()
+                            let! result = apply.WaitAsync(gateLimit)
+                            value result |> ignore
+                            Assert.That(fixture.Stored.Length, Is.EqualTo(4))
+                            let terminal = fixture.Stored[3]
+
+                            Assert.That(
+                                (fixture.AppliedEvents() |> Array.exactlyOne)
+                                    .Event,
+                                Is.EqualTo(PromotionSetEventType.Applied terminal.ReferenceId)
+                            )
+
+                            let! observed = pending.WaitAsync(gateLimit)
+                            do! check "released" 3 observed
+                            let! after = read "after"
+                            do! check "after" 3 after
+                        with
+                        | error ->
+                            // Let the outstanding requests finish while their server and silo are still alive.
+                            for gate in release do
+                                gate.TrySetResult() |> ignore
+
+                            try
+                                do!
+                                    Task
+                                        .WhenAll(requests)
+                                        .WaitAsync(TimeSpan.FromSeconds 20.)
+                            with
+                            | cleanup -> TestContext.Out.WriteLine($"Drain reported {cleanup.Message}")
+
+                            TestContext.Out.WriteLine(
+                                $"Drained requests: {requests
+                                                     |> Seq.filter (fun request -> request.IsCompleted)
+                                                     |> Seq.length}/{requests.Count}"
+                            )
+
+                            System
+                                .Runtime
+                                .ExceptionServices
+                                .ExceptionDispatchInfo
+                                .Capture(error)
+                                .Throw()
+                    })
+        )
 
     /// Apply finishes while a notification-side Branch.Get is suspended reading the applied set; the queued set leaves
     /// the queue, the suspended Get keeps its correlation, an ordinary Branch call still waits its turn, and the next Get
