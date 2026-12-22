@@ -27,6 +27,7 @@ open Orleans.Serialization.NodaTime
 type private ScriptedWorkItemWriteOutcome =
     | FailBeforePersist
     | PersistThenFail
+    | PersistThenFailWithStaleRead
     | Persist
 
 /// Simulates WorkItem persistence outcomes while keeping activation and durable event streams independently observable.
@@ -35,6 +36,12 @@ type private ScriptedWorkItemEventState(initialDurableEvents: seq<WorkItemEvent>
     let mutable activationEvents = List<WorkItemEvent>(durableEvents)
     let writeOutcomes = Queue<ScriptedWorkItemWriteOutcome>(writeOutcomes)
     let mutable writeCount = 0
+    // Each replacement list is a new version. A stale read retains the previous version for the next conditional write.
+    let mutable observed = durableEvents
+    let mutable staleRead = false
+
+    /// Exposes committed events independently of the activation's reads.
+    member _.DurableEvents = durableEvents |> Seq.toList
 
     member _.WriteCount = writeCount
 
@@ -49,7 +56,9 @@ type private ScriptedWorkItemEventState(initialDurableEvents: seq<WorkItemEvent>
         member _.RecordExists = durableEvents.Count > 0
 
         member _.ReadStateAsync() =
-            activationEvents <- List<WorkItemEvent>(durableEvents)
+            if not staleRead then observed <- durableEvents
+            staleRead <- false
+            activationEvents <- List<WorkItemEvent>(observed)
             Task.CompletedTask
 
         member _.WriteStateAsync() =
@@ -58,12 +67,17 @@ type private ScriptedWorkItemEventState(initialDurableEvents: seq<WorkItemEvent>
             let outcome = if writeOutcomes.Count = 0 then Persist else writeOutcomes.Dequeue()
 
             match outcome with
+            | _ when not (Object.ReferenceEquals(observed, durableEvents)) ->
+                Task.FromException(InvalidOperationException("simulated WorkItem version conflict"))
             | FailBeforePersist -> Task.FromException(InvalidOperationException("simulated WorkItem persistence failure"))
+            | PersistThenFailWithStaleRead
             | PersistThenFail ->
+                staleRead <- outcome = PersistThenFailWithStaleRead
                 durableEvents <- List<WorkItemEvent>(activationEvents)
                 Task.FromException(InvalidOperationException("simulated WorkItem persistence failure after durable copy"))
             | Persist ->
                 durableEvents <- List<WorkItemEvent>(activationEvents)
+                observed <- durableEvents
                 Task.CompletedTask
 
         member _.ClearStateAsync() =
@@ -865,6 +879,58 @@ type WorkItemServerUnitTests() =
             let reactivatedAfterRetry = scriptedState.CreateReactivatedState() :> IPersistentState<List<WorkItemEvent>>
             Assert.That(reactivatedAfterRetry.State, Has.Count.EqualTo(1))
             Assert.That(reactivatedAfterRetry.State[0], Is.EqualTo(event))
+        }
+
+    /// A stale recovery read misses a committed description until a conditional retry conflicts and reloads the current stream.
+    [<Test>]
+    member _.StaleWorkItemReloadMissesCommittedDescriptionUntilRetryConflicts() =
+        task {
+            let repositoryId, workItemId = Guid.NewGuid(), Guid.NewGuid()
+            let correlationId = "stale-description"
+            let description = TextContentStorage.createDescription repositoryId workItemId correlationId "accepted description"
+
+            let created =
+                {
+                    Event = Created(workItemId, 1L, Guid.NewGuid(), Guid.NewGuid(), repositoryId, "title", None)
+                    Metadata = { metadata (Instant.FromUnixTimeSeconds 0L) with CorrelationId = "created" }
+                }
+
+            let candidate = { Event = DescriptionSet description; Metadata = { metadata (Instant.FromUnixTimeSeconds 1L) with CorrelationId = correlationId } }
+            let scripted = ScriptedWorkItemEventState([ created ], [ PersistThenFailWithStaleRead ])
+            let state = scripted :> IPersistentState<List<WorkItemEvent>>
+            let projection = WorkItemProjection()
+            projection.Rebuild state.State
+
+            /// Classifies the same request using only evidence visible to the activation.
+            let replay () =
+                WorkItem.classifyDescriptionReplay
+                    WorkItem.DescriptionOperation.SetDescription
+                    workItemId
+                    repositoryId
+                    (Some description)
+                    projection.Current
+                    (tryFindWorkItemEventByCorrelationId state.State correlationId)
+
+            match! projection.PersistAndApply(state, candidate) with
+            | FailedRecovered (false, error) -> Assert.That(error.Message, Is.EqualTo("simulated WorkItem persistence failure after durable copy"))
+            | outcome -> Assert.Fail($"Expected a missed commit on the stale read, got {outcome}.")
+
+            Assert.That(scripted.WriteCount, Is.EqualTo(1))
+            Assert.That(scripted.DurableEvents, Is.EqualTo([ created; candidate ]))
+            Assert.That(state.State, Has.Count.EqualTo(1))
+            Assert.That(projection.Current.Description.IsNone, Is.True)
+            Assert.That(replay (), Is.EqualTo(WorkItem.FreshDescriptionOperation))
+
+            let retry = { candidate with Metadata = { candidate.Metadata with Timestamp = Instant.FromUnixTimeSeconds 2L } }
+
+            match! projection.PersistAndApply(state, retry) with
+            | FailedRecovered (true, error) -> Assert.That(error.Message, Is.EqualTo("simulated WorkItem version conflict"))
+            | outcome -> Assert.Fail($"Expected confirmation after the version conflict, got {outcome}.")
+
+            Assert.That(scripted.WriteCount, Is.EqualTo(2))
+            Assert.That(scripted.DurableEvents, Is.EqualTo([ created; candidate ]))
+            Assert.That(projection.Current.Description.Value.TextContent.Value.TextContentId, Is.EqualTo(description.TextContent.Value.TextContentId))
+            Assert.That(replay (), Is.EqualTo(WorkItem.ExactDescriptionReplay))
         }
 
     /// Verifies a copied-then-failed description event rebuilds projection state so exact replay and later commands converge without duplicates.
