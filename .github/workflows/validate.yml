@@ -393,7 +393,7 @@ jobs:
           GRACE_TEST_SERVER_CLEANUP: "0"
           GRACE_TEST_OPERATIONS_SQL_CONTAINER: "1"
           GRACE_TEST_SERVICEBUS_CONNECTION_STRING: ${{ secrets.GRACE_TEST_SERVICEBUS_CONNECTION_STRING }}
-        run: pwsh ./scripts/validate.ps1 -Full -SkipFormat -SkipBuild -Configuration Release
+        run: pwsh ./scripts/validate.ps1 -Full -SkipFormat -SkipBuild -Configuration Release -ReportHostedTestNames
 
   # Main only: the verdict for this commit. It succeeds only when hosted tests ran on this exact commit and passed. It
   # fails when the Hosted slot failed, which can happen before the tests start (a build failure, for example). It is
