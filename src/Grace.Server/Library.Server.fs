@@ -591,7 +591,13 @@ module Library =
 
                         fileVersion.ContentReference <- FileContentReference.FileManifest location.Manifest
 
-                        match! NormalFileMaterialization.materializeBytes repository location.AuthorizedScope fileVersion correlationId context.RequestAborted
+                        match!
+                            Grace.Actors.NormalFileMaterialization.materializeBytes
+                                repository
+                                location.AuthorizedScope
+                                fileVersion
+                                correlationId
+                                context.RequestAborted
                             with
                         | Error _ -> return! Services.result404NotFound context
                         | Ok bytes ->

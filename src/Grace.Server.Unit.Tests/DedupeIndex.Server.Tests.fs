@@ -942,7 +942,7 @@ type DedupeIndexServerTests() =
                 "Grace.Actors/DirectoryVersion.Actor.fs"
                 "Grace.Actors/UploadSession.Actor.fs"
                 "Grace.Server/AnnotationMaterialization.Server.fs"
-                "Grace.Server/NormalFileMaterialization.Server.fs"
+                "Grace.Actors/NormalFileMaterialization.Actor.fs"
                 "Grace.Server/Storage.Server.fs"
                 "Grace.Shared/DedupeIndex.Shared.fs"
             ] do

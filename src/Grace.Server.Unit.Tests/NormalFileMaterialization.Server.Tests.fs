@@ -1,6 +1,7 @@
 namespace Grace.Server.Tests
 
 open Grace.Server
+open Grace.Actors
 open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Types.Common
@@ -13,6 +14,9 @@ open System.IO.Compression
 open System.Security.Cryptography
 open System.Text
 open System.Threading
+open System.Threading.Tasks
+open Microsoft.Extensions.DependencyInjection
+open Orleans.Serialization
 
 /// Covers normal File Materialization Server behavior in no-Aspire server unit tests.
 [<Parallelizable(ParallelScope.All)>]
@@ -149,7 +153,7 @@ type NormalFileMaterializationServerTests() =
         =
         fun placement contentBlockAddress correlationId _ ->
             task {
-                readPlacements.Add(contentBlockAddress, placement)
+                readPlacements.Add((contentBlockAddress, placement))
 
                 match objects.TryGetValue placement.ObjectKey with
                 | true, payload -> return Ok payload
@@ -172,7 +176,7 @@ type NormalFileMaterializationServerTests() =
     let writerTo (objects: IDictionary<string, byte array>) (writes: ResizeArray<string * byte array>) : NormalFileMaterialization.ObjectPayloadWriter =
         fun objectKey payload _ _ ->
             task {
-                writes.Add(objectKey, Array.copy payload)
+                writes.Add((objectKey, Array.copy payload))
                 objects[objectKey] <- Array.copy payload
                 return Ok()
             }
@@ -254,6 +258,123 @@ type NormalFileMaterializationServerTests() =
         Assert.That(result, Is.Empty)
         Assert.That(metadataRequests, Is.Empty)
         Assert.That(readPlacements, Is.Empty)
+
+    /// A manifest with no download projection must supply the same stored payload as normal download.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    member _.ZipFromManifestOnly(binary: bool) =
+        task {
+            let payload = bytes "never downloaded\n"
+            let target, manifest, blocks = manifestFile "nested/item" (StoragePoolId "zip-pool") payload
+            target.IsBinary <- binary
+            let placement = placementFor manifest.StoragePoolId blocks[0].Address "compacted/item"
+            let metadata = Dictionary<StoragePoolId * ManifestAddress * ContentBlockAddress, ContentBlockMetadata>()
+            addMetadata metadata manifest manifest.StoragePoolId manifest.Blocks[0] placement
+            let objects = Dictionary<string, byte array>()
+            let reads = ResizeArray<ContentBlockAddress * ContentBlockStoragePlacement>()
+            let resolve = metadataResolverFrom metadata (ResizeArray())
+
+            let read location address correlation token =
+                task {
+                    match! contentBlockReaderFrom objects reads location address correlation token with
+                    | Error _ -> return raise (Azure.RequestFailedException(404, "missing payload", "BlobNotFound", null))
+                    | Ok payload -> return Ok payload
+                }
+
+            let mutable projections = 0
+
+            let whole _ =
+                projections <- projections + 1
+                Task.FromResult(None: Stream option)
+
+            let openSource = NormalFileMaterialization.openZipSourceWithReaders whole resolve read correlationId
+            let mutable published = None
+
+            let publish (stream: Stream) _ =
+                task {
+                    use output = new MemoryStream()
+                    do! stream.CopyToAsync(output)
+                    published <- Some(output.ToArray())
+                }
+
+            let id = Guid.NewGuid()
+            let build () = Grace.Actors.DirectoryVersion.buildZip id [] [ target ] (fun _ -> failwith "unexpected child") openSource publish
+            let mutable failed = false
+
+            try
+                do! build ()
+            with
+            | :? FileNotFoundException as ex when NormalFileMaterialization.isMissingZipSource ex -> failed <- true
+
+            Assert.That(failed && published.IsNone, Is.True)
+            objects[placement.ObjectKey] <- blocks[0].Payload
+            do! build ()
+            Assert.That(projections, Is.Zero)
+            Assert.That(reads, Has.Count.EqualTo(2))
+            use input = new MemoryStream(published.Value)
+            use zip = new ZipArchive(input, ZipArchiveMode.Read)
+            let entry = zip.GetEntry(target.RelativePath)
+            Assert.That(entry.Comment, Is.EqualTo(target.GetObjectFileName))
+            use content = entry.Open()
+            use stored = new MemoryStream()
+            do! content.CopyToAsync(stored)
+            let actual = if binary then stored.ToArray() else gunzipBytes (stored.ToArray())
+            Assert.That(actual, Is.EqualTo(payload))
+        }
+
+    /// Only a known missing ZIP payload may let the rest of Commit handling continue.
+    [<Test>]
+    member _.CommitZipWarmupPreservesOtherFailures() =
+        task {
+            let services = ServiceCollection()
+
+            services.AddSerializer (fun builder ->
+                builder.AddJsonSerializer(
+                    isSupported =
+                        (fun t ->
+                            not (isNull t.Namespace)
+                            && t.Namespace.StartsWith("Grace", StringComparison.Ordinal)),
+                    jsonSerializerOptions = Constants.JsonSerializerOptions
+                )
+                |> ignore)
+            |> ignore
+
+            use provider = services.BuildServiceProvider()
+            let serializer = provider.GetRequiredService<Serializer>()
+            let mutable failure = None
+
+            try
+                do!
+                    Grace.Actors.DirectoryVersion.buildZip
+                        (Guid.NewGuid())
+                        []
+                        [ fileVersion "item" (bytes "absent") ]
+                        (fun _ -> failwith "unexpected child")
+                        (fun _ -> Task.FromResult None)
+                        (fun _ _ -> failwith "unexpected publish")
+            with
+            | ex -> failure <- Some ex
+
+            let remote = serializer.Deserialize<exn>(serializer.SerializeToArray<exn>(failure.Value))
+            let warm = Notification.warmCommitZip (Guid.NewGuid())
+
+            for ex in
+                [
+                    IOException("provider") :> exn
+                    FileNotFoundException("unrelated")
+                    OperationCanceledException()
+                ] do
+                let mutable caught = None
+
+                try
+                    do! warm (Task.FromException<Uri>(ex))
+                with
+                | error -> caught <- Some error
+
+                Assert.That(caught.Value, Is.SameAs(ex))
+
+            do! warm (Task.FromException<Uri>(remote))
+        }
 
     /// Verifies that manifest Backed Binary Normal Download Publishes Raw Bytes From Stored Placement.
     [<Test>]

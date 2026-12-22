@@ -1779,6 +1779,60 @@ type CacheServerIntegrationTests() =
                 Directory.Delete(root, true)
         }
 
+    /// A missing nested payload must block both credentials until a complete rebuild succeeds.
+    [<Test>]
+    member _.MissingZipSourceBlocksDirectAndCache() =
+        task {
+            let! repositoryId, _, root, _, (file, _, _) = createZipRoot ()
+            let! container = AspireTestHost.getAzureStorageContainerClientAsync (Option.get HostState) repositoryId
+            let source = container.GetBlobClient(StorageKeys.wholeFileContentObjectKey file)
+            let archive = container.GetBlobClient($"{Constants.GraceZipFilesFolderName}/{root.DirectoryVersionId}.zip")
+            let! original = source.DownloadContentAsync()
+            let probe = probeZip (createPublicJwk ()) Client repositoryId root.DirectoryVersionId
+            let! _ = source.DeleteAsync()
+
+            try
+                for prepare in [ false; true ] do
+                    let! answer = probe prepare
+                    assertZipRefusal "missing ZIP source" HttpStatusCode.InternalServerError answer
+                    let! exists = archive.ExistsAsync()
+                    Assert.That(exists.Value, Is.False)
+            finally
+                source.Upload(original.Value.Content) |> ignore
+
+            let! direct, _ = probe false
+            Assert.That(direct, Is.EqualTo(HttpStatusCode.OK))
+            let! first = archive.DownloadContentAsync()
+            let! _ = archive.DeleteAsync()
+            let! prepared, _ = probe true
+            Assert.That(prepared, Is.EqualTo(HttpStatusCode.OK))
+            let! rebuilt = archive.DownloadContentAsync()
+            Assert.That(rebuilt.Value.Content.ToArray(), Is.EqualTo(first.Value.Content.ToArray()))
+
+            let! _ = archive.DeleteAsync()
+
+            for child in root.Directories do
+                let! _ =
+                    container
+                        .GetBlobClient($"{Constants.GraceZipFilesFolderName}/{child}.zip")
+                        .DeleteAsync()
+
+                ()
+
+            let! restored, _ = probe false
+            Assert.That(restored, Is.EqualTo(HttpStatusCode.OK))
+            let! fresh = archive.DownloadContentAsync()
+            Assert.That(fresh.Value.Content.ToArray(), Is.EqualTo(first.Value.Content.ToArray()))
+            use stream = fresh.Value.Content.ToStream()
+            use zip = new Compression.ZipArchive(stream, Compression.ZipArchiveMode.Read)
+
+            Assert.That(
+                zip.Entries
+                |> Seq.map (fun entry -> entry.FullName),
+                Is.EquivalentTo([ "src/sample.txt"; "docs/sample.txt" ])
+            )
+        }
+
     /// Proves an existing ZIP without its exact artifact metadata has no compatibility preparation path.
     [<Test>]
     member _.``preparation rejects an existing ZIP without artifact metadata``() =
