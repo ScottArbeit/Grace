@@ -816,10 +816,23 @@ module ManifestContributionDiagnosis =
                                 $"Manifest contribution workflow for '{targetIdentity}' has unfinished, failed, duplicate, or source-mismatched ranges."
                             )
 
+                    // A pending removal has already decremented the count, but its relationship may still be visible.
+                    let removalPending =
+                        counterReadable
+                        && not counterDto.PendingRemovals.IsEmpty
+
+                    if removalPending then
+                        unknownFields.Add "RebuiltCount" |> ignore
+
+                        evidenceGaps.Add(
+                            $"PendingRemovals prevent a stable comparison for '{counterTuple.RepositoryId:D}|{counterTuple.StoragePoolId}|{counterTuple.ManifestAddress}'."
+                        )
+
                     let partitionEvidenceComplete =
                         enumerationComplete
                         && sourceStateComplete
                         && workflowCompleted
+                        && not removalPending
 
                     let completeEvidence = partitionEvidenceComplete && counterReadable
 

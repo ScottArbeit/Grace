@@ -656,6 +656,69 @@ type ManifestContributionDiagnosisServerTests() =
                 Assert.That(report.RepairTargets, Has.None.StartsWith("ResumeManifestContributionWorkflow:"))
         }
 
+    /// A removal decrements the counter before its exact relationship disappears.
+    [<Test>]
+    member _.PendingRemovalWithholdsComparisonUntilConfirmation() =
+        task {
+            let surviving = manifestRelationship directoryVersionId
+            let removing = manifestRelationship otherDirectoryVersionId
+            let operationId = RepositoryContentCounterOperationId "diagnosis-removal"
+            let metadata = EventMetadata.New "diagnosis-test" "test"
+
+            /// Apply the same removal and confirmation events as the counter.
+            let apply event = RepositoryContentCounterDto.UpdateDto metadata.Timestamp { Event = event; Metadata = metadata }
+
+            let initial =
+                { RepositoryContentCounterDto.Default with
+                    RepositoryId = repositoryId
+                    StoragePoolId = storagePoolId
+                    ManifestAddress = manifestAddress
+                    Count = 2L
+                    Revision = 7L
+                }
+
+            /// Read the visible relationships and counter at one point in the removal.
+            let diagnose (counter: RepositoryContentCounterDto) relationships =
+                let deps =
+                    dependencies
+                        (Map.ofList [ directoryVersionId, directoryVersionDto directoryVersionId
+                                      otherDirectoryVersionId, directoryVersionDto otherDirectoryVersionId ])
+                        (fun () -> { Relationships = relationships; ContinuationToken = None })
+                        (fun _ -> ExactRelationshipPresence.Present)
+                        None
+                        counter.Count
+
+                diagnoseWith
+                    { deps with GetCounter = fun _ _ -> Task.FromResult counter }
+                    "2026-07-27T00:00:00Z"
+                    "diagnosis-test"
+                    CancellationToken.None
+                    (readBound 10)
+                    (DiagnosisSelector.DirectoryVersionId(directoryVersionId, Some repositoryId))
+
+            let pending =
+                initial
+                |> apply (RepositoryContentCounterEventType.ReferenceRemoved operationId)
+
+            let! report = diagnose pending [| surviving; removing |]
+            Assert.That(report.CountEvidence[0].StoredCount, Is.EqualTo(Some 1L))
+            Assert.That(report.CountEvidence[0].RebuiltCount, Is.Null)
+            Assert.That(report.Outcome, Is.EqualTo(DiagnosisOutcome.IncompleteRetain))
+            Assert.That(report.CountEvidence[0].Completeness, Is.EqualTo("IncompleteRetain"))
+            Assert.That(report.UnknownFields, Does.Contain("RebuiltCount"))
+            Assert.That(report.EvidenceGaps, Has.Some.Contains("PendingRemovals"))
+            Assert.That(report.RepairTargets, Is.Empty)
+
+            let confirmed =
+                pending
+                |> apply (RepositoryContentCounterEventType.ReferenceRemovalCompleted operationId)
+
+            let! complete = diagnose confirmed [| surviving |]
+            Assert.That(complete.Outcome, Is.EqualTo(DiagnosisOutcome.VerifiedComplete))
+            Assert.That(complete.CountEvidence[0].RebuiltCount, Is.EqualTo(Some 1L))
+            Assert.That(complete.RepairTargets, Is.Empty)
+        }
+
     /// Verifies only an initialized, class-correct counter snapshot for the selected tuple contributes stored count evidence.
     [<Test>]
     member _.CounterSnapshotMustBeInitializedClassCorrectAndTargetMatching() =
