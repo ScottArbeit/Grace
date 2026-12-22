@@ -1158,6 +1158,7 @@ type DeliverySnapshot =
 
 /// A repository rule observes both the public control and the later reveal, independent of the reader.
 module private VisibilityDelivery =
+    open Grace.Shared.Validation.Errors
     open Grace.Types.Webhooks
     open Grace.Types.Automation
     open Microsoft.AspNetCore.Builder
@@ -1177,11 +1178,42 @@ module private VisibilityDelivery =
         |> sha256Hex
         |> string
 
+    /// Report only known Reveal categories, never response text, identifiers or parser exceptions.
+    let private refusalCategoryAsync (response: HttpResponseMessage) =
+        task {
+            try
+                let! body = response.Content.ReadAsStringAsync()
+
+                return
+                    match (deserialize<GraceError> body).Error with
+                    | message when message = ReferenceError.getErrorMessage ReferenceError.ReferenceIdDoesNotExist -> "missing or hidden Reference"
+                    | "Reference reveal requires a Branch the public can already see." -> "private Branch"
+                    | "Recursive directory traversal did not include the root DirectoryVersion." -> "missing root"
+                    | "Recursive directory traversal did not include a declared child DirectoryVersion." -> "missing child"
+                    | "Reference reveal cannot follow a missing BasedOn reference." -> "missing BasedOn"
+                    | "Reference reveal cannot disclose a private BasedOn reference." -> "private BasedOn"
+                    | "Reference reveal cannot disclose promotion review metadata in this slice." -> "review metadata"
+                    | "Reference reveal requires private terminal audience before publishing PromotionSet terminal metadata." -> "terminal audience"
+                    | "Deleted references cannot be revealed." -> "deleted Reference"
+                    | "Reference is already public." -> "already public"
+                    | _ -> "unclassified"
+            with
+            | _ -> return "unclassified"
+        }
+
     /// The server stamps the Reference event with the request correlation ID returned in the response header.
     let revealAsync (reviewer: HttpClient) (parameters: Parameters.Branch.RevealReferenceParameters) =
         task {
             use! response = reviewer.PostAsync("/branch/revealReference", createJsonContent parameters)
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), "/branch/revealReference")
+
+            if response.StatusCode <> HttpStatusCode.OK then
+                let! category = refusalCategoryAsync response
+
+                Assert.That(
+                    response.StatusCode,
+                    Is.EqualTo(HttpStatusCode.OK),
+                    $"Reveal HTTP {int response.StatusCode}, {category}, correlation SHA256 {digest parameters.CorrelationId}"
+                )
 
             let correlation =
                 response.Headers.GetValues(Constants.CorrelationIdHeaderKey)

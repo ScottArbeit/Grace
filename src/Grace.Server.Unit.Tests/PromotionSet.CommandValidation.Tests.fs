@@ -206,7 +206,13 @@ type PromotionSetCommandValidationTests() =
                 { FilePath = "src/app.fs"; Accepted = true; OverrideContentArtifactId = Option.None }
             ]
 
-        match PromotionSet.validateCommandForState [] dto (PromotionSetCommand.ResolveConflicts(Guid.NewGuid(), resolutions)) metadata with
+        match
+            PromotionSet.validateCommandForState
+                []
+                dto
+                (PromotionSetCommand.ResolveConflicts(Guid.NewGuid(), dto.StepsComputationAttempt, resolutions))
+                metadata
+            with
         | Ok _ -> Assert.Fail("Expected resolve validation to fail when PromotionSet is not blocked.")
         | Error graceError -> Assert.That(graceError.Error, Is.EqualTo("PromotionSet is not blocked for conflict review."))
 
@@ -216,9 +222,13 @@ type PromotionSetCommandValidationTests() =
         let dto = existingPromotionSet PromotionSetStatus.Ready StepsComputationStatus.Computed
         let duplicateCorrelationId = "corr-duplicate"
 
-        let existingEvents: PromotionSetEvent list =
+        let existingEvents: PromotionSet.StoredPromotionSetEvent list =
             [
-                { Event = PromotionSetEventType.ApplyStarted; Metadata = createMetadata duplicateCorrelationId }
+                {
+                    Event = PromotionSetEventType.ApplyStarted
+                    Metadata = createMetadata duplicateCorrelationId
+                    ReceivingDirectoryVersionId = System.Text.Json.Serialization.Skippable.Skip
+                }
             ]
 
         match PromotionSet.validateCommandForState existingEvents dto (PromotionSetCommand.Apply []) (createMetadata duplicateCorrelationId) with

@@ -33,7 +33,22 @@ open System.Security.Claims
 open Grace.Shared.Parameters
 open Giraffe
 
-/// A PromotionQueue grain reference that Orleans can identify, for a turn-simulating test double.
+/// The validation set required by the interrupted Apply test.
+type IGatedValidationSetActor =
+    inherit IValidationSetActor
+    inherit IGrainBase
+
+/// The passing result belongs to one computation attempt.
+type IGatedValidationResultActor =
+    inherit IValidationResultActor
+    inherit IGrainBase
+
+/// Conflict reports stay offline in the silo.
+type IGatedArtifactActor =
+    inherit IArtifactActor
+    inherit IGrainBase
+
+/// A PromotionQueue grain reference that Orleans can identify.
 type IGatedQueueActor =
     inherit IPromotionQueueActor
     inherit IGrainBase
@@ -185,6 +200,13 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     let reminderAsked = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
     let reminderRelease = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
     let mutable holdEarlierSetEvents = false
+    let validationId = Guid.NewGuid()
+    let resultId = Guid.NewGuid()
+    let mutable passedAttempt = Option.None
+    let mutable validate = false
+    let mutable conflict = false
+    let overrideReads = ConcurrentQueue<Guid>()
+    let mutable advancedContent = Option.None
     let mutable holdReminder = false
     let mutable silo: InProcessSilo = Unchecked.defaultof<_>
     let mutable container: Grace.Server.Unit.Tests.RecordingReferenceContainer = Unchecked.defaultof<_>
@@ -208,6 +230,15 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
 
     let basedOn = { (promotion 0L []) with BranchId = Guid.NewGuid() }
 
+    let nextParent =
+        { (promotion
+              20L
+              [
+                  ReferenceLinkType.BasedOn basedOn.ReferenceId
+              ]) with
+            BranchId = basedOn.BranchId
+        }
+
     let earlierTerminal =
         promotion
             10L
@@ -215,6 +246,18 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                 ReferenceLinkType.IncludedInPromotionSet earlierSetId
                 ReferenceLinkType.PromotionSetTerminal earlierSetId
             ]
+
+    let input =
+        { (promotion
+              11L
+              [
+                  ReferenceLinkType.BasedOn earlierTerminal.ReferenceId
+              ]) with
+            BranchId = Guid.NewGuid()
+            DirectoryId = appliedDirectoryId
+        }
+
+    let mutable addedPromotion: ReferenceDto option = Option.None
 
     let roots =
         [|
@@ -271,16 +314,19 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
             | _ -> false)
 
     let storedSetEvents () =
-        silo.Storage.Stored<List<PromotionSetEvent>>(
+        silo.Storage.Stored<List<Grace.Actors.PromotionSet.StoredPromotionSetEvent>>(
             silo
                 .GrainFactory
                 .GetGrain<IPromotionSetActor>(appliedSetId)
                 .GetGrainId()
         )
-        |> Option.defaultWith (fun () -> List<PromotionSetEvent>())
+        |> Option.defaultWith (fun () -> List<Grace.Actors.PromotionSet.StoredPromotionSetEvent>())
 
     /// Runs when Apply stores its terminal Reference, inside Apply's turn.
     member val OnTerminalStored: unit -> Task = (fun () -> Task.CompletedTask) with get, set
+
+    /// Visibility for the receiving Branch created at silo startup.
+    member val BranchVisibility = ResourceVisibility.Public with get, set
 
     /// The mark to fail, counting from 1, or 0 for none.
     member val FailMark = 0 with get, set
@@ -307,6 +353,153 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
 
     /// A Branch proxy as Grace code makes one.
     member _.Branch(correlationId: string) = Grace.Actors.Extensions.ActorProxy.Branch.CreateActorProxy branchId repositoryId correlationId
+
+    /// Advances the receiving Branch after the queued step was computed.
+    member _.AddPromotion(visibility, ownership, links) =
+        let next =
+            { (promotion
+                  20L
+                  (ReferenceLinkType.BasedOn earlierTerminal.ReferenceId
+                   :: links)) with
+                Visibility = visibility
+                Ownership = ownership
+            }
+
+        addedPromotion <- Some next
+        references.Enqueue next
+        next
+
+    /// Publish a later direct Promotion with a different version of x.bin after the conflict was reviewed.
+    member _.AdvanceAfterReview(reviewed: ReferenceDto, matchesInput: bool) =
+        let next =
+            { (promotion
+                  (int64 (reviewed.CreatedAt - start).TotalSeconds
+                   + 10L)
+                  [
+                      ReferenceLinkType.BasedOn reviewed.ReferenceId
+                  ]) with
+                Visibility = reviewed.Visibility
+                Ownership = reviewed.Ownership
+            }
+
+        advancedContent <- Some(if matchesInput then "a" else "c")
+        addedPromotion <- Some next
+        references.Enqueue next
+        next
+
+    /// Start with only the parent Promotion and move the receiving Branch by Rebase.
+    member val ParentOnly = false with get, set
+
+    /// Begin with a clean step whose result differs from the initial receiving root.
+    member val LaterConflict = false with get, set
+
+    /// Supply a second parent Promotion with a conflicting binary.
+    member _.ParentRoots() =
+        references.Enqueue nextParent
+        addedPromotion <- Some nextParent
+        advancedContent <- Some "c"
+        basedOn, nextParent
+
+    /// Check the persisted conflict and its notification and automation projections independently.
+    member _.CheckBlockedRoot(expected: DirectoryVersionId) =
+        let stored = storedSetEvents () |> Seq.last
+
+        match stored.Event with
+        | PromotionSetEventType.Blocked _ ->
+            Assert.That(stored.ReceivingDirectoryVersionId, Is.EqualTo(System.Text.Json.Serialization.Skippable.Include expected))
+        | _ -> Assert.Fail("Expected a persisted Blocked event.")
+
+        let notification = stored.ToEvent()
+
+        let envelope =
+            Grace.Server.EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) (Grace.Types.Events.GraceEvent.PromotionSetEvent notification)
+            |> Option.get
+
+        let published = serialize notification
+        Assert.That(published, Does.Not.Contain("ReceivingDirectoryVersionId"))
+        Assert.That(envelope.DataJson, Is.EqualTo(published))
+        let bytes (value: string) = System.Text.Encoding.UTF8.GetByteCount(value)
+        TestContext.Out.WriteLine($"blocked bytes={bytes (serialize stored)} published={bytes published} queries={container.Received.Length}")
+
+    /// Simulate a missing root during a single computation.
+    member val MissingRoot = false with get, set
+
+    /// Activate another grain from a serialized copy of the persisted history.
+    member _.Replay() =
+        let copy = silo.GrainFactory.GetGrain<IPromotionSetActor>(Guid.NewGuid())
+        silo.Storage.Seed(copy.GetGrainId(), storedSetEvents ())
+        copy.Get "replay"
+
+    /// Artifact lookups made while validating or applying a manual override.
+    member _.OverrideReads = overrideReads.ToArray()
+
+    /// Reads the last persisted computation, including the receiving root used for the step.
+    member _.LastComputation() =
+        storedSetEvents ()
+        |> Seq.choose (fun e ->
+            match e.Event with
+            | PromotionSetEventType.StepsUpdated ([ step ], baseId) -> Some(baseId, step.ComputedAgainstBaseDirectoryVersionId)
+            | _ -> Option.None)
+        |> Seq.last
+
+    /// Rehydrate an already resolved step whose root differs from both receiving Promotions.
+    member _.SeedResolution(next: ReferenceDto) =
+        let events = storedSetEvents ()
+
+        let step =
+            events
+            |> Seq.pick (fun e ->
+                match e.Event with
+                | PromotionSetEventType.StepsUpdated ([ step ], _) -> Some step
+                | _ -> Option.None)
+
+        let resolved =
+            { step with
+                ComputedAgainstBaseDirectoryVersionId = next.DirectoryId
+                ConflictStatus = StepConflictStatus.AutoResolved
+                ConflictSummaryArtifactId = Some(Guid.NewGuid())
+            }
+
+        let updated: Grace.Actors.PromotionSet.StoredPromotionSetEvent =
+            {
+                Event = PromotionSetEventType.StepsUpdated([ resolved ], next.ReferenceId)
+                Metadata = EventMetadata.New "resolved" "reviewer"
+                ReceivingDirectoryVersionId = System.Text.Json.Serialization.Skippable.Skip
+            }
+
+        events.Add updated
+
+        silo.Storage.Seed(
+            silo
+                .GrainFactory
+                .GetGrain<IPromotionSetActor>(appliedSetId)
+                .GetGrainId(),
+            events
+        )
+
+        resolved
+
+    /// Send one command with a fresh correlation and read the grain projection.
+    member _.Send label command =
+        task {
+            let actor = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy appliedSetId repositoryId label
+            let! result = actor.Handle command (EventMetadata.New label "reviewer")
+            let! dto = actor.Get(label + "-read")
+
+            TestContext.Out.WriteLine(
+                $"{label} ok={Result.isOk result} status={dto.Status} attempt={dto.StepsComputationAttempt} base={dto.ComputedAgainstParentTerminalPromotionReferenceId} persisted={storedSetEvents().Count}"
+            )
+
+            return result, dto
+        }
+
+    /// Require a binary content override for conflicting versions of x.bin.
+    member _.Conflict() = conflict <- true
+
+    /// Require a validation and optionally supply its passing attempt.
+    member _.RequireValidation attempt =
+        validate <- true
+        passedAttempt <- attempt
 
     /// Sends Apply as the HTTP route does.
     member _.Apply() =
@@ -385,7 +578,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     member this.Run(responseTimeout: TimeSpan, gateLimit: TimeSpan, correlation: string, body: Fixture -> Task) =
         task {
             applyCorrelation <- correlation
-            references.Enqueue earlierTerminal
+            if not this.ParentOnly then references.Enqueue earlierTerminal
             let! started = InProcessSilo.Start(responseTimeout)
             silo <- started
             let siloFactory = silo.GrainFactory
@@ -415,7 +608,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                             organizationId,
                             repositoryId,
                             [| ReferenceType.Promotion |],
-                            ResourceVisibility.Public,
+                            this.BranchVisibility,
                             ResourceOwnership.RepositoryOwned,
                             UserId String.Empty
                         )
@@ -428,10 +621,10 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                 {
                     StepId = Guid.NewGuid()
                     Order = 0
-                    OriginalPromotion = { BranchId = Guid.NewGuid(); ReferenceId = Guid.NewGuid(); DirectoryVersionId = appliedDirectoryId }
+                    OriginalPromotion = { BranchId = input.BranchId; ReferenceId = input.ReferenceId; DirectoryVersionId = appliedDirectoryId }
                     OriginalBasePromotionReferenceId = earlierTerminal.ReferenceId
-                    OriginalBaseDirectoryVersionId = Guid.NewGuid()
-                    ComputedAgainstBaseDirectoryVersionId = Guid.NewGuid()
+                    OriginalBaseDirectoryVersionId = earlierTerminal.DirectoryId
+                    ComputedAgainstBaseDirectoryVersionId = earlierTerminal.DirectoryId
                     AppliedDirectoryVersionId = appliedDirectoryId
                     ConflictSummaryArtifactId = Option.None
                     ConflictStatus = StepConflictStatus.NoConflicts
@@ -450,15 +643,31 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                                 AppliedDirectoryVersionId = roots[i + 1]
                             }
                     ]
+                elif this.LaterConflict then
+                    let clean =
+                        { step with
+                            StepId = Guid.NewGuid()
+                            OriginalPromotion =
+                                { BranchId = nextParent.BranchId; ReferenceId = nextParent.ReferenceId; DirectoryVersionId = nextParent.DirectoryId }
+                            OriginalBasePromotionReferenceId = basedOn.ReferenceId
+                            OriginalBaseDirectoryVersionId = basedOn.DirectoryId
+                            AppliedDirectoryVersionId = nextParent.DirectoryId
+                        }
+
+                    [ clean; { step with Order = 1 } ]
                 else
                     [ step ]
 
-            let setEvent eventType : PromotionSetEvent =
-                { Event = eventType; Metadata = EventMetadata.New "mark-interleave-set" Grace.Shared.Constants.GraceSystemUser }
+            let setEvent eventType : Grace.Actors.PromotionSet.StoredPromotionSetEvent =
+                {
+                    Event = eventType
+                    Metadata = EventMetadata.New "mark-interleave-set" Grace.Shared.Constants.GraceSystemUser
+                    ReceivingDirectoryVersionId = System.Text.Json.Serialization.Skippable.Skip
+                }
 
             silo.Storage.Seed(
                 appliedSetGrainId,
-                List<PromotionSetEvent>(
+                List<Grace.Actors.PromotionSet.StoredPromotionSetEvent>(
                     [
                         setEvent (
                             PromotionSetEventType.Created(
@@ -577,7 +786,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                 ActorTestHarness.dispatchProxy<IReferenceActor> (fun methodInfo arguments ->
                     match methodInfo.Name with
                     | "Get" ->
-                        Seq.append references [ basedOn ]
+                        Seq.append references [ basedOn; input ]
                         |> Seq.tryFind (fun r -> r.ReferenceId = referenceId)
                         |> Option.defaultValue ReferenceDto.Default
                         |> Task.FromResult
@@ -622,6 +831,55 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                     match methodInfo.Name with
                     | "Exists" when threeSteps -> box (Task.FromResult(Array.contains directoryVersionId roots))
                     | "Get" when threeSteps -> box (Task.FromResult(trees[Array.findIndex ((=) directoryVersionId) roots]))
+                    | "Get" when this.MissingRoot -> box (Task.FromResult Grace.Types.DirectoryVersion.DirectoryVersionDto.Default)
+                    | "Get"
+                    | "GetRecursiveDirectoryVersions" when
+                        addedPromotion.IsSome
+                        && List.contains
+                            directoryVersionId
+                            [
+                                earlierTerminal.DirectoryId
+                                basedOn.DirectoryId
+                                addedPromotion.Value.DirectoryId
+                                appliedDirectoryId
+                            ]
+                        ->
+                        // Empty roots with distinct identities let recompute reuse the receiving root.
+                        let root = Grace.Shared.Constants.RootDirectoryPath
+
+                        let directory =
+                            DirectoryVersion(
+                                DirectoryVersionId = directoryVersionId,
+                                RelativePath = root,
+                                Sha256Hash = Grace.Shared.Services.computeSha256ForDirectoryEntries root [],
+                                Blake3Hash = Grace.Shared.Services.computeBlake3ForDirectory root []
+                            )
+
+                        if conflict
+                           && directoryVersionId <> earlierTerminal.DirectoryId then
+                            let hash =
+                                String.replicate
+                                    64
+                                    (if directoryVersionId = appliedDirectoryId then "a"
+                                     else if directoryVersionId = basedOn.DirectoryId then "b"
+                                     else defaultArg advancedContent "b")
+
+                            directory.Files.Add(FileVersion(RelativePath = "x.bin", IsBinary = true, Sha256Hash = hash, Blake3Hash = hash, Size = 1L))
+
+                            let entries =
+                                [
+                                    Grace.Shared.Services.DirectoryVersionPreimageEntry.File "x.bin" 1L hash hash
+                                ]
+
+                            directory.Sha256Hash <- Grace.Shared.Services.computeSha256ForDirectoryEntries root entries
+                            directory.Blake3Hash <- Grace.Shared.Services.computeBlake3ForDirectory root entries
+
+                        let dto = { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = directory }
+
+                        if methodInfo.Name = "Get" then
+                            box (Task.FromResult dto)
+                        else
+                            box (Task.FromResult [| dto |])
                     | "Get" when directoryVersionId = appliedDirectoryId ->
                         let directory =
                             DirectoryVersion(
@@ -700,6 +958,78 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                             (grainId "promotionset" key)
                             earlierSetGrain
                     )
+                elif grainInterface = typeof<IRepositoryActor>
+                     && key = repositoryId
+                     && addedPromotion.IsSome then
+                    let repository =
+                        ActorTestHarness.dispatchProxy<IRepositoryActor> (fun methodInfo _ ->
+                            match methodInfo.Name with
+                            | "Get" -> box (Task.FromResult { Grace.Types.Repository.RepositoryDto.Default with RepositoryId = repositoryId })
+                            | name -> failwith $"Unexpected Repository call {name}.")
+
+                    box (
+                        ActorTestHarness.turnGated<IGatedRepositoryActor>
+                            (SimulatedGrainTurns($"repository/{key:N}", responseTimeout))
+                            (grainId "repository" key)
+                            repository
+                    )
+                elif grainInterface = typeof<IValidationSetActor> then
+                    let dto =
+                        { Grace.Types.Validation.ValidationSetDto.Default with
+                            RepositoryId = repositoryId
+                            ValidationSetId = validationId
+                            TargetBranchId = branchId
+                            Validations =
+                                [
+                                    {
+                                        Name = "required"
+                                        Version = "1"
+                                        RequiredForApply = true
+                                        ExecutionMode = Grace.Types.Validation.ValidationExecutionMode.Synchronous
+                                    }
+                                ]
+                        }
+
+                    let stub = ActorTestHarness.dispatchProxy<IValidationSetActor> (fun _ _ -> box (Task.FromResult(Some dto)))
+
+                    box (
+                        ActorTestHarness.turnGated<IGatedValidationSetActor>
+                            (SimulatedGrainTurns("validation", responseTimeout))
+                            (grainId "validation" key)
+                            stub
+                    )
+                elif grainInterface = typeof<IValidationResultActor>
+                     && key = resultId then
+                    let dto =
+                        { Grace.Types.Validation.ValidationResultDto.Default with
+                            RepositoryId = repositoryId
+                            ValidationResultId = resultId
+                            PromotionSetId = Some appliedSetId
+                            StepsComputationAttempt = passedAttempt
+                            ValidationName = "required"
+                            ValidationVersion = "1"
+                            Output = { Status = Grace.Types.Validation.ValidationStatus.Pass; Summary = "pass"; ArtifactIds = [] }
+                        }
+
+                    let stub = ActorTestHarness.dispatchProxy<IValidationResultActor> (fun _ _ -> box (Task.FromResult(Some dto)))
+
+                    box (
+                        ActorTestHarness.turnGated<IGatedValidationResultActor>
+                            (SimulatedGrainTurns("result", responseTimeout))
+                            (grainId "validationresult" key)
+                            stub
+                    )
+                elif grainInterface = typeof<IArtifactActor> then
+                    let stub =
+                        ActorTestHarness.dispatchProxy<IArtifactActor> (fun methodInfo _ ->
+                            match methodInfo.Name with
+                            | "Get" ->
+                                overrideReads.Enqueue key
+                                box (Task.FromResult(Option.None: Grace.Types.Artifact.ArtifactMetadata option))
+                            | "Handle" -> box (Task.FromResult(Error(GraceError.Create "offline" "trace"): GraceResult<string>))
+                            | name -> failwith $"Unexpected Artifact call {name}.")
+
+                    box (ActorTestHarness.turnGated<IGatedArtifactActor> (SimulatedGrainTurns("artifact", responseTimeout)) (grainId "artifact" key) stub)
                 elif grainInterface = typeof<IReferenceActor> then
                     box (
                         ActorTestHarness.turnGated<IGatedReferenceActor>
@@ -777,10 +1107,52 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                             |> Array.filter (fun r -> ids.Contains(string r.DirectoryId))
                             |> Array.map (RecordedReferenceStorage.storedRow >> box)
                         ]
+                    elif validate
+                         && (query.GetQueryParameters()
+                             |> Seq.exists (fun struct (k, v) ->
+                                 k = "@grainType"
+                                 && string v = Grace.Actors.Constants.StateName.ValidationSet)) then
+                        [
+                            [|
+                                box (Grace.Actors.Services.ActorIdValue(id = string validationId))
+                            |]
+                        ]
+                    elif passedAttempt.IsSome
+                         && (query.GetQueryParameters()
+                             |> Seq.exists (fun struct (k, v) ->
+                                 k = "@attempt"
+                                 && unbox<int> v = passedAttempt.Value)) then
+                        [
+                            [|
+                                box (Grace.Actors.Services.ActorIdValue(id = string resultId))
+                            |]
+                        ]
                     elif query.QueryText.Contains("@parentBranchId") then
                         [ Array.empty ]
                     else
-                        RecordedReferenceStorage.answer (references.ToArray()) query options)
+                        let pages =
+                            RecordedReferenceStorage.answer
+                                (references.ToArray()
+                                 |> Array.filter (fun r -> r.BranchId = branchId))
+                                query
+                                options
+                        // Reference.Created inherits the Branch visibility through event metadata.
+                        match addedPromotion with
+                        | Some next ->
+                            for page in pages do
+                                for row in page do
+                                    let created =
+                                        (row :?> Grace.Actors.Services.ReferenceEventValue)
+                                            .State[0]
+
+                                    match created.Event with
+                                    | ReferenceEventType.Created (id, _, _, _, _, _, _, _, _, _, _, _) when id = next.ReferenceId ->
+                                        created.Metadata.Properties[ "InheritedVisibility" ] <- string next.Visibility
+                                        created.Metadata.Properties[ "InheritedOwnership" ] <- string next.Ownership
+                                    | _ -> ()
+                        | _ -> ()
+
+                        pages)
 
             let previousProvider = Grace.Actors.Context.actorStateStorageProvider
             let previousContainer = Grace.Actors.Context.cosmosContainer
@@ -945,6 +1317,373 @@ type BranchMarkForRecomputeSiloTests() =
                 Grace.SDK.Auth.clearTokenProvider ()
                 Environment.SetEnvironmentVariable(key, previous)
         }
+
+    /// Advance a Private receiving Branch from P to direct RepositoryOwned Q before Apply.
+    let privateAdvance (body: Fixture -> ReferenceDto -> Task) =
+        task {
+            let fixture = Fixture.Create(ownerId, organizationId, start)
+            fixture.BranchVisibility <- ResourceVisibility.Private
+
+            do!
+                fixture.Run(
+                    responseTimeout,
+                    gateLimit,
+                    applyCorrelation,
+                    fun active ->
+                        let next = active.AddPromotion(ResourceVisibility.Private, ResourceOwnership.RepositoryOwned, [])
+                        body active next
+                )
+        }
+
+    /// With no terminal Promotion the reviewed binary belongs to the initial receiving root.
+    [<TestCase(true, false);
+      TestCase(true, true);
+      TestCase(false, true);
+      Category(ActorTestHarness.InProcessGrains);
+      Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ParentRootConflict(advance: bool, retry: bool) =
+        let fixture = Fixture.Create(ownerId, organizationId, start)
+        fixture.ParentOnly <- true
+        fixture.LaterConflict <- not advance
+
+        fixture.Run(
+            responseTimeout,
+            gateLimit,
+            applyCorrelation,
+            fun active ->
+                task {
+                    active.Conflict()
+                    let first, second = active.ParentRoots()
+                    let branch = active.Branch "parent"
+                    let! seeded = branch.Handle (BranchCommand.Rebase(Guid.NewGuid(), first.ReferenceId)) (EventMetadata.New "seed-parent" "writer")
+                    Assert.That(Result.isOk seeded, Is.True, sprintf "%A" seeded)
+                    let! initial = branch.Get "initial"
+                    Assert.That(initial.BasedOn.DirectoryId, Is.EqualTo(first.DirectoryId))
+                    let! _, prior = active.Send "review" (PromotionSetCommand.Apply [])
+                    Assert.That(prior.Status, Is.EqualTo(PromotionSetStatus.Blocked))
+                    Assert.That(prior.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some Guid.Empty))
+                    active.CheckBlockedRoot(first.DirectoryId)
+                    let attempt = prior.StepsComputationAttempt
+                    let precheck = Grace.Server.PromotionSet.tryGetConflictResolutionPrecheckError true
+                    Assert.That(precheck prior attempt "review", Is.EqualTo(Option.None: GraceError option))
+
+                    if advance then
+                        let! moved = branch.Handle (BranchCommand.Rebase(Guid.NewGuid(), second.ReferenceId)) (EventMetadata.New "move" "writer")
+                        Assert.That(Result.isOk moved, Is.True, sprintf "%A" moved)
+
+                    let! current = branch.Get "current"
+                    TestContext.Out.WriteLine($"roots={initial.BasedOn.DirectoryId},{current.BasedOn.DirectoryId}")
+
+                    Assert.That(
+                        current.BasedOn.DirectoryId
+                        <> initial.BasedOn.DirectoryId,
+                        Is.EqualTo(advance)
+                    )
+
+                    if retry then
+                        let recompute = PromotionSetCommand.RecomputeStepsIfStale Option.None
+                        active.MissingRoot <- true
+                        let! _, failed = active.Send "fail" recompute
+                        active.MissingRoot <- false
+                        Assert.That(failed.Status, Is.EqualTo(PromotionSetStatus.Failed))
+                        let! _, replaced = active.Send "retry" recompute
+                        Assert.That(replaced.Status, Is.EqualTo(PromotionSetStatus.Blocked))
+                        active.CheckBlockedRoot(current.BasedOn.DirectoryId)
+
+                    let artifact = Guid.NewGuid()
+                    let choice = { FilePath = "x.bin"; Accepted = true; OverrideContentArtifactId = Some artifact }
+                    let! result, after = active.Send "manual" (PromotionSetCommand.ResolveConflicts((List.last prior.Steps).StepId, attempt, [ choice ]))
+                    Assert.That(after.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some Guid.Empty))
+                    TestContext.Out.WriteLine($"override reads={active.OverrideReads.Length}")
+
+                    if advance then
+                        Assert.That(active.OverrideReads, Is.Empty, "Old choice reached override handling on a different parent root.")
+                        Assert.That(after.StepsComputationAttempt, Is.EqualTo(attempt + 1))
+                        Assert.That((precheck after attempt "late").IsSome, Is.True)
+                    else
+                        Assert.That(active.OverrideReads, Is.EqualTo([| artifact |]))
+                        Assert.That(after.StepsComputationAttempt, Is.EqualTo(attempt))
+
+                    Assert.That(Result.isError result, Is.True)
+                    let! replay = active.Replay()
+                    Assert.That(replay.StepsComputationAttempt, Is.EqualTo(after.StepsComputationAttempt))
+                }
+        )
+
+    /// StepsUpdated retires the prior conflict even when the next computation blocks again.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.SuccessfulRecomputeClearsReviewedBase() =
+        privateAdvance (fun fixture reviewed ->
+            task {
+                fixture.Conflict()
+                let! _, prior = fixture.Send "review" (PromotionSetCommand.Apply [])
+                Assert.That(prior.Status, Is.EqualTo(PromotionSetStatus.Blocked))
+                let clean = fixture.AdvanceAfterReview(reviewed, true)
+                let retry = PromotionSetCommand.RecomputeStepsIfStale Option.None
+                let! _, ready = fixture.Send "clean" retry
+                Assert.That(ready.Status, Is.EqualTo(PromotionSetStatus.Ready))
+                Assert.That(ready.StepsComputationAttempt, Is.EqualTo(prior.StepsComputationAttempt + 1))
+                let current = fixture.AdvanceAfterReview(clean, false)
+                let! _, next = fixture.Send "conflict" retry
+                Assert.That(next.Status, Is.EqualTo(PromotionSetStatus.Blocked))
+                Assert.That(next.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some current.ReferenceId))
+                Assert.That(next.StepsComputationAttempt, Is.EqualTo(ready.StepsComputationAttempt))
+                let! replay = fixture.Replay()
+                Assert.That(replay.StepsComputationAttempt, Is.EqualTo(ready.StepsComputationAttempt))
+            })
+
+    /// A failed computation must preserve the last reviewed conflict until a replacement is published.
+    [<TestCase(false, true);
+      TestCase(true, true);
+      TestCase(false, false);
+      Category(ActorTestHarness.InProcessGrains);
+      Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.FailedRecomputeBetweenConflicts(failOnNewBase: bool, advance: bool) =
+        privateAdvance (fun fixture reviewed ->
+            task {
+                fixture.Conflict()
+                let! _, prior = fixture.Send "review" (PromotionSetCommand.Apply [])
+                Assert.That(prior.Status, Is.EqualTo(PromotionSetStatus.Blocked))
+                let failedBase = if failOnNewBase then fixture.AdvanceAfterReview(reviewed, false) else reviewed
+                let retry = PromotionSetCommand.RecomputeStepsIfStale Option.None
+                fixture.MissingRoot <- true
+                let! _, failed = fixture.Send "missing" retry
+                fixture.MissingRoot <- false
+                Assert.That(failed.Status, Is.EqualTo(PromotionSetStatus.Failed))
+                Assert.That(failed.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some failedBase.ReferenceId))
+                Assert.That(failed.StepsComputationAttempt, Is.EqualTo(prior.StepsComputationAttempt))
+
+                let current =
+                    if advance && not failOnNewBase then
+                        fixture.AdvanceAfterReview(reviewed, false)
+                    else
+                        failedBase
+
+                let! _, next = fixture.Send "retry" retry
+                Assert.That(next.Status, Is.EqualTo(PromotionSetStatus.Blocked))
+                Assert.That(next.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some current.ReferenceId))
+                Assert.That(next.Steps.Head.StepId, Is.EqualTo(prior.Steps.Head.StepId))
+                let! replay = fixture.Replay()
+                Assert.That(replay.StepsComputationAttempt, Is.EqualTo(next.StepsComputationAttempt))
+                Assert.That(replay.Status, Is.EqualTo(next.Status))
+                let artifact = Guid.NewGuid()
+                let choice = { FilePath = "x.bin"; Accepted = true; OverrideContentArtifactId = Some artifact }
+
+                let! result, _ =
+                    fixture.Send "original" (PromotionSetCommand.ResolveConflicts(prior.Steps.Head.StepId, prior.StepsComputationAttempt, [ choice ]))
+
+                if advance then
+                    Assert.That(fixture.OverrideReads, Is.Empty, "The pre-failure choice reached override handling on a replacement base.")
+                    Assert.That(next.StepsComputationAttempt, Is.EqualTo(prior.StepsComputationAttempt + 1))
+
+                    match result with
+                    | Error e -> Assert.That(e.Error, Is.EqualTo("StepsComputationAttempt does not match current PromotionSet state."))
+                    | Ok _ -> Assert.Fail("Stale choice accepted.")
+                else
+                    Assert.That(next.StepsComputationAttempt, Is.EqualTo(prior.StepsComputationAttempt))
+                    Assert.That(fixture.OverrideReads, Is.EqualTo([| artifact |]))
+            })
+
+    /// A choice may pass the HTTP precheck just before a notification replaces its conflict.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.InterveningBlockedRecomputeBeforeManualChoice() =
+        privateAdvance (fun fixture reviewed ->
+            task {
+                fixture.Conflict()
+                let! _, blocked = fixture.Send "review" (PromotionSetCommand.Apply [])
+                Assert.That(blocked.Status, Is.EqualTo(PromotionSetStatus.Blocked))
+                Assert.That(blocked.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some reviewed.ReferenceId))
+                let oldAttempt = blocked.StepsComputationAttempt
+                let precheck = Grace.Server.PromotionSet.tryGetConflictResolutionPrecheckError true
+                Assert.That(precheck blocked oldAttempt "review", Is.EqualTo(Option.None: GraceError option))
+                let artifactId = Guid.NewGuid()
+                let decision = { FilePath = "x.bin"; Accepted = true; OverrideContentArtifactId = Some artifactId }
+                let pending = PromotionSetCommand.ResolveConflicts(blocked.Steps.Head.StepId, blocked.StepsComputationAttempt, [ decision ])
+                let current = fixture.AdvanceAfterReview(reviewed, false)
+                let! _, replaced = fixture.Send "notification" (PromotionSetCommand.RecomputeStepsIfStale(Some "Branch advanced"))
+                Assert.That(replaced.Status, Is.EqualTo(PromotionSetStatus.Blocked))
+                Assert.That(replaced.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some current.ReferenceId))
+                Assert.That(replaced.Steps.Head.StepId, Is.EqualTo(blocked.Steps.Head.StepId))
+                let stale = "StepsComputationAttempt does not match current PromotionSet state."
+
+                match precheck replaced oldAttempt "late" with
+                | Some error -> Assert.That(error.Error, Is.EqualTo(stale))
+                | Option.None -> Assert.Fail("The prior attempt passed the conflict resolution precheck after blocked recomputation.")
+
+                let! result, after = fixture.Send "manual" pending
+                Assert.That(fixture.OverrideReads, Is.Empty, "A stale choice from before a blocked recompute must not reach override handling.")
+
+                match result with
+                | Error error -> Assert.That(error.Error, Is.EqualTo(stale))
+                | Ok _ -> Assert.Fail("An in-flight stale choice was accepted.")
+
+                Assert.That(after.Status, Is.EqualTo(PromotionSetStatus.Blocked))
+                Assert.That(after.StepsComputationAttempt, Is.EqualTo(oldAttempt + 1))
+                Assert.That(precheck after after.StepsComputationAttempt "fresh", Is.EqualTo(Option.None: GraceError option))
+
+                let! fresh, _ =
+                    fixture.Send "fresh" (PromotionSetCommand.ResolveConflicts(after.Steps.Head.StepId, after.StepsComputationAttempt, [ decision ]))
+
+                Assert.That(fixture.OverrideReads, Is.EqualTo([| artifactId |]))
+
+                match fresh with
+                | Error error -> Assert.That(error.Error, Is.EqualTo("Manual override artifact was not found."))
+                | Ok _ -> Assert.Fail("The submitted override does not exist.")
+            })
+
+    /// A missing override distinguishes a submitted decision from a fresh computation against the new base.
+    [<TestCase(false, false);
+      TestCase(true, false);
+      TestCase(true, true);
+      Category(ActorTestHarness.InProcessGrains);
+      Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ResolveConflictsUsesManualOverrideOnlyOnReviewedBase(advance: bool, matchesInput: bool) =
+        privateAdvance (fun fixture reviewed ->
+            task {
+                fixture.Conflict()
+                let! _, blocked = fixture.Send "review" (PromotionSetCommand.Apply [])
+                Assert.That(blocked.Status, Is.EqualTo(PromotionSetStatus.Blocked))
+                Assert.That(blocked.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some reviewed.ReferenceId))
+                let current = if advance then fixture.AdvanceAfterReview(reviewed, matchesInput) else reviewed
+                let artifactId = Guid.NewGuid()
+                let decision = { FilePath = "x.bin"; Accepted = true; OverrideContentArtifactId = Some artifactId }
+
+                let! result, after =
+                    fixture.Send "manual" (PromotionSetCommand.ResolveConflicts(blocked.Steps.Head.StepId, blocked.StepsComputationAttempt, [ decision ]))
+
+                Assert.That(after.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some current.ReferenceId))
+
+                if advance then
+                    Assert.That(fixture.OverrideReads, Is.Empty, "A stale manual decision must not load its override on the new receiving base.")
+
+                    if matchesInput then
+                        Assert.That(Result.isOk result, Is.True, $"{result}")
+                        Assert.That(after.Status, Is.EqualTo(PromotionSetStatus.Ready))
+                        Assert.That(after.Steps.Head.AppliedDirectoryVersionId, Is.EqualTo(current.DirectoryId))
+                    else
+                        Assert.That(Result.isError result, Is.True)
+                        Assert.That(after.Status, Is.EqualTo(PromotionSetStatus.Blocked))
+                        Assert.That(after.StepsComputationError, Is.EqualTo(Some PromotionSetBlockedReason.BinaryConflictRequiresManualOverride.Message))
+                else
+                    Assert.That(fixture.OverrideReads, Is.EqualTo([| artifactId |]))
+
+                    match result with
+                    | Error e -> Assert.That(e.Error, Is.EqualTo("Manual override artifact was not found."))
+                    | Ok _ -> Assert.Fail("The submitted override does not exist.")
+            })
+
+    /// A binary decision without override content cannot erase the conflict by returning to P.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ResolveConflictsKeepsPrivateReceivingBase() =
+        privateAdvance (fun fixture next ->
+            task {
+                fixture.Conflict()
+                let! _, first = fixture.Send "first" (PromotionSetCommand.Apply [])
+                Assert.That(first.Status, Is.EqualTo(PromotionSetStatus.Blocked))
+                Assert.That(first.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some next.ReferenceId))
+                let decision = { FilePath = "x.bin"; Accepted = true; OverrideContentArtifactId = Option.None }
+
+                let! result, middle =
+                    fixture.Send "resolve" (PromotionSetCommand.ResolveConflicts(first.Steps.Head.StepId, first.StepsComputationAttempt, [ decision ]))
+
+                let! _, last = fixture.Send "again" (PromotionSetCommand.Apply [])
+                Assert.That(middle.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some next.ReferenceId), "ResolveConflicts must stay on Q.")
+                Assert.That(Result.isError result, Is.True)
+                Assert.That(middle.Status, Is.EqualTo(PromotionSetStatus.Blocked))
+                Assert.That(last.Status, Is.EqualTo(PromotionSetStatus.Blocked))
+                Assert.That(last.StepsComputationAttempt, Is.EqualTo(first.StepsComputationAttempt))
+            })
+
+    /// A passing validation on Q remains valid through an intervening stale check and Apply.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RecomputePreservesValidatedAttemptOnPrivateBranch() =
+        privateAdvance (fun fixture next ->
+            task {
+                fixture.RequireValidation Option.None
+                let! result, first = fixture.Send "first" (PromotionSetCommand.Apply [])
+
+                match result with
+                | Error e -> Assert.That(e.Error, Does.Contain("Required validations have not passed"))
+                | Ok _ -> Assert.Fail("Apply should wait for validation.")
+
+                Assert.That(first.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some next.ReferenceId))
+                fixture.RequireValidation(Some first.StepsComputationAttempt)
+                let! checkedResult, middle = fixture.Send "check" (PromotionSetCommand.RecomputeStepsIfStale Option.None)
+                let! applied, last = fixture.Send "again" (PromotionSetCommand.Apply [])
+
+                Assert.That(
+                    middle.ComputedAgainstParentTerminalPromotionReferenceId,
+                    Is.EqualTo(Some next.ReferenceId),
+                    "RecomputeStepsIfStale must stay on Q."
+                )
+
+                Assert.That(Result.isOk checkedResult, Is.True)
+                Assert.That(Result.isOk applied, Is.True, $"{applied}")
+                Assert.That(last.StepsComputationAttempt, Is.EqualTo(first.StepsComputationAttempt))
+                Assert.That(fixture.AppliedTerminal().Links, Does.Contain(ReferenceLinkType.BasedOn next.ReferenceId))
+            })
+
+    /// A stored resolution survives a candidate retry and is the root Apply publishes.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RetryPreservesResolvedStepOnPrivateBranch() =
+        privateAdvance (fun fixture next ->
+            task {
+                let resolved = fixture.SeedResolution next
+                let! result, ready = fixture.Send "retry" (PromotionSetCommand.RecomputeStepsIfStale(Some "candidate retry"))
+                let! applied, last = fixture.Send "again" (PromotionSetCommand.Apply [])
+                Assert.That(Result.isOk result, Is.True)
+                Assert.That(ready.Steps.Head, Is.EqualTo(resolved), "Retry must keep the stored resolution.")
+                Assert.That(Result.isOk applied, Is.True, $"{applied}")
+                Assert.That(last.Steps.Head, Is.EqualTo(resolved))
+                Assert.That(fixture.AppliedTerminal().DirectoryId, Is.EqualTo(resolved.AppliedDirectoryVersionId))
+            })
+
+    /// Decision 47A. The receiving Branch advanced after computation. Apply must use its new direct Promotion.
+    [<TestCase(true); TestCase(false); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ApplyRecomputesAgainstDirectPromotion(isPrivate: bool) =
+        runFixture (fun fixture ->
+            task {
+                let next =
+                    fixture.AddPromotion((if isPrivate then ResourceVisibility.Private else ResourceVisibility.Public), ResourceOwnership.RepositoryOwned, [])
+
+                let! result = fixture.Apply()
+                Assert.That(Result.isOk result, Is.True, $"{result}")
+                let terminal = fixture.AppliedTerminal()
+
+                Assert.That(
+                    terminal.Links,
+                    Does.Contain(ReferenceLinkType.BasedOn next.ReferenceId),
+                    "Apply must base its terminal on the latest direct RepositoryOwned Promotion."
+                )
+
+                Assert.That(fixture.LastComputation(), Is.EqualTo((next.ReferenceId, next.DirectoryId)))
+                Assert.That(terminal.DirectoryId, Is.EqualTo(next.DirectoryId))
+            })
+
+    /// The direct RepositoryOwned exception must not admit private contributor work or private set terminals.
+    [<TestCase(true); TestCase(false); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ApplyKeepsPreviousBaseForExcludedPrivatePromotion(isTerminal: bool) =
+        runFixture (fun fixture ->
+            task {
+                let previous, _ = fixture.LastComputation()
+
+                let ownership, links =
+                    if isTerminal then
+                        ResourceOwnership.RepositoryOwned,
+                        [
+                            ReferenceLinkType.IncludedInPromotionSet fixture.OtherSetId
+                            ReferenceLinkType.PromotionSetTerminal fixture.OtherSetId
+                        ]
+                    else
+                        ResourceOwnership.ContributorOwned, []
+
+                fixture.AddPromotion(ResourceVisibility.Private, ownership, links)
+                |> ignore
+
+                let! result = fixture.Apply()
+                Assert.That(Result.isOk result, Is.True, $"{result}")
+                Assert.That(fixture.AppliedTerminal().Links, Does.Contain(ReferenceLinkType.BasedOn previous))
+            })
 
     /// A completed Branch read must name exactly the old or committed tree, even while step References exist.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
