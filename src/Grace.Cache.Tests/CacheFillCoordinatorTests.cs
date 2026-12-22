@@ -11,6 +11,34 @@ namespace Grace.Cache.Tests;
 [TestFixture]
 public sealed class CacheFillCoordinatorTests
 {
+    /// <summary>Repairs same-length damage and leaves a verified file in place for an open reader.</summary>
+    [Test]
+    public async Task RefillRepairsCorruptCompleteBytesAndPreservesHits()
+    {
+        using var fixture = FillCoordinatorFixture.Create(maxConcurrentFills: 2);
+        fixture.Handler.ReleaseSource.TrySetResult();
+        var coordinator = fixture.Coordinator;
+        var repository = fixture.RepositoryId;
+        var version = fixture.DirectoryVersionId;
+        Assert.That((await coordinator.Fill(repository, version, "cold")).IsOk, Is.True);
+        var path = fixture.FinalPath;
+        var original = File.ReadAllBytes(path);
+        var damaged = original.ToArray();
+        damaged[0] ^= 1;
+        File.WriteAllBytes(path, damaged);
+
+        var refill = await coordinator.Fill(repository, version, "repair");
+        Assert.That(refill.IsOk, Is.True, () => refill.ErrorValue.ToString());
+        Assert.That(File.ReadAllBytes(path), Is.EqualTo(original));
+
+        File.SetLastWriteTimeUtc(path, DateTime.UnixEpoch);
+        var timestamp = File.GetLastWriteTimeUtc(path);
+        using var reader = File.OpenRead(path);
+        Assert.That((await coordinator.Fill(repository, version, "late")).IsOk, Is.True);
+        Assert.That(File.GetLastWriteTimeUtc(path), Is.EqualTo(timestamp));
+        Assert.That(File.ReadAllBytes(path), Is.EqualTo(original));
+    }
+
     /// <summary>Confirms many exact callers share one redemption and one source download.</summary>
     [Test]
     public async Task ExactConcurrentFillsCoalesceToOneNetworkRetrieval()
@@ -104,6 +132,7 @@ internal sealed class FillCoordinatorFixture : IDisposable
     internal string DirectoryVersionId { get; } = "70c90fec-e491-456a-a8e5-971db046ec17";
     internal FillHttpHandler Handler { get; }
     internal CacheFillCoordinator Coordinator { get; }
+    internal string FinalPath => Directory.GetFiles(Path.Combine(root, "managed", "artifacts")).Single();
 
     internal static FillCoordinatorFixture Create(int maxConcurrentFills)
     {
