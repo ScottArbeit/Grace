@@ -107,8 +107,8 @@ module Review =
                 return Ok(identity, promotionSet)
         }
 
-    /// Gets try get queue for promotion set data needed by the server flow.
-    let private tryGetQueueForPromotionSet (context: HttpContext) (promotionSet: PromotionSetDto) =
+    /// Read the queue before filtering its entries for the current caller.
+    let internal tryGetQueueForPromotionSet (context: HttpContext) (promotionSet: PromotionSetDto) =
         task {
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
@@ -116,7 +116,8 @@ module Review =
             let! exists = actorProxy.Exists correlationId
 
             if exists then
-                let! queue = actorProxy.Get correlationId
+                let! queueJson = actorProxy.GetForRoute correlationId
+                let queue = deserialize<PromotionQueue> queueJson
                 return Option.Some queue
             else
                 return Option.None
