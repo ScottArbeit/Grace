@@ -162,6 +162,11 @@ module PromotionSet =
                 <> PromotionSetStatus.Blocked
                 ->
                 Error(GraceError.Create "PromotionSet is not blocked for conflict review." eventMetadata.CorrelationId)
+            | PromotionSetCommand.ResolveConflicts (_, attempt, _) when
+                attempt
+                <> currentPromotionSetDto.StepsComputationAttempt
+                ->
+                Error(GraceError.Create "StepsComputationAttempt does not match current PromotionSet state." eventMetadata.CorrelationId)
             | PromotionSetCommand.UpdateInputPromotions _ when currentPromotionSetDto.Status = PromotionSetStatus.Succeeded ->
                 Error(GraceError.Create "PromotionSet has already succeeded and cannot be edited." eventMetadata.CorrelationId)
             | _ -> Ok promotionSetCommand
@@ -368,6 +373,27 @@ module PromotionSet =
 
         let mutable currentCommand = String.Empty
         let mutable promotionSetDto = PromotionSetDto.Default
+        let mutable replacingBlockedBase = false
+
+        /// Remember the reviewed base change across the two existing events, both live and during replay.
+        /// StepsUpdated already advances successful attempts. Only a replacement conflict needs the extra increment.
+        let projectEvent (event: PromotionSetEvent) =
+            let updated = PromotionSetDto.UpdateDto event promotionSetDto
+
+            match event.Event with
+            | PromotionSetEventType.RecomputeStarted terminal ->
+                replacingBlockedBase <-
+                    promotionSetDto.Status = PromotionSetStatus.Blocked
+                    && promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId
+                       <> Some terminal
+
+                promotionSetDto <- updated
+            | PromotionSetEventType.Blocked _ when replacingBlockedBase ->
+                replacingBlockedBase <- false
+                promotionSetDto <- { updated with StepsComputationAttempt = updated.StepsComputationAttempt + 1 }
+            | _ ->
+                replacingBlockedBase <- false
+                promotionSetDto <- updated
 
         /// Returns int environment setting data from the PromotionSet actor state or related storage.
         let getIntEnvironmentSetting (name: string) (defaultValue: int) =
@@ -446,10 +472,18 @@ module PromotionSet =
                     .enhance (nameof PromotionSetId, promotionSetDto.PromotionSetId)
             )
 
-        /// Returns current terminal promotion data from the PromotionSet actor state or related storage.
-        member private this.GetCurrentTerminalPromotion() =
+        /// Apply, conflict resolution and stale checks must agree on the receiving Promotion.
+        /// Only the initial computation of newly supplied inputs uses the workflow visibility rules alone.
+        member private this.GetCurrentTerminalPromotion(includeDirectBase: bool) =
             task {
-                let! latestPromotion = getLatestPromotionForPromotionSet promotionSetDto
+                let! latestPromotion =
+                    if includeDirectBase then
+                        getLatestPromotionByPredicate promotionSetDto.RepositoryId promotionSetDto.TargetBranchId (fun reference ->
+                            terminalPromotionVisibleToPromotionSet promotionSetDto reference
+                            || (reference.Ownership = ResourceOwnership.RepositoryOwned
+                                && isDirectBranchPromotionReference reference))
+                    else
+                        getLatestPromotionForPromotionSet promotionSetDto
 
                 match latestPromotion with
                 | Option.Some promotion -> return promotion.ReferenceId, promotion.DirectoryId
@@ -1613,9 +1647,7 @@ module PromotionSet =
             logActorActivation log this.IdentityString activateStartTime (getActorActivationMessage state.RecordExists)
 
             // Project once per activation. Replaying InputPromotionsUpdated on every read would assign fresh StepIds.
-            promotionSetDto <-
-                state.State
-                |> Seq.fold (fun dto event -> PromotionSetDto.UpdateDto event dto) promotionSetDto
+            state.State |> Seq.iter projectEvent
 
             Task.CompletedTask
 
@@ -1677,9 +1709,7 @@ module PromotionSet =
                         events.RemoveAt(index)
                         System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(ex)
 
-                    promotionSetDto <-
-                        promotionSetDto
-                        |> PromotionSetDto.UpdateDto normalizedEvent
+                    projectEvent normalizedEvent
 
                     let graceEvent = GraceEvent.PromotionSetEvent normalizedEvent
                     do! publishGraceEvent graceEvent normalizedMetadata
@@ -1703,22 +1733,28 @@ module PromotionSet =
                         )
             }
 
-        /// Coordinates recompute steps logic for the PromotionSet actor.
+        /// Recompute against the same base as Apply unless the caller supplied new inputs.
         member private this.RecomputeSteps
             (
                 metadata: EventMetadata,
                 reason: string option,
-                manualResolution: (PromotionSetStepId * ConflictResolutionDecision list) option
+                manualResolution: (PromotionSetStepId * ConflictResolutionDecision list) option,
+                includeDirectBase: bool
             ) =
             task {
                 if promotionSetDto.StepsComputationStatus = StepsComputationStatus.Computing then
                     return this.BuildError("PromotionSet steps are already computing.", metadata.CorrelationId)
                 else
-                    let! currentTerminalReferenceId, targetBaseDirectoryVersionId = this.GetCurrentTerminalPromotion()
+                    let! currentTerminalReferenceId, targetBaseDirectoryVersionId = this.GetCurrentTerminalPromotion(includeDirectBase)
 
-                    if manualResolution.IsNone
-                       && promotionSetDto.StepsComputationStatus = StepsComputationStatus.Computed
-                       && promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId = Option.Some currentTerminalReferenceId then
+                    // RecomputeStarted replaces the stored base. Compare it first so choices made for the
+                    // previous conflict cannot supply content for a different receiving Promotion.
+                    let sameBase = promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId = Option.Some currentTerminalReferenceId
+                    let manualResolution = if sameBase then manualResolution else Option.None
+
+                    if sameBase
+                       && manualResolution.IsNone
+                       && promotionSetDto.StepsComputationStatus = StepsComputationStatus.Computed then
                         return this.BuildSuccess("PromotionSet steps are already computed against the current terminal promotion.", metadata.CorrelationId)
                     else
                         match! this.ApplyEvent { Event = PromotionSetEventType.RecomputeStarted currentTerminalReferenceId; Metadata = metadata } with
@@ -2146,7 +2182,7 @@ module PromotionSet =
                 elif promotionSetDto.DeletedAt.IsSome then
                     return this.BuildError("PromotionSet has been deleted and cannot be applied.", metadata.CorrelationId)
                 else
-                    let! currentTerminalReferenceId, _ = this.GetCurrentTerminalPromotion()
+                    let! currentTerminalReferenceId, _ = this.GetCurrentTerminalPromotion(true)
 
                     let needsRecompute =
                         promotionSetDto.StepsComputationStatus
@@ -2157,7 +2193,8 @@ module PromotionSet =
                     let mutable recomputeError: GraceError option = Option.None
 
                     if needsRecompute then
-                        let! recomputeResult = this.RecomputeSteps(metadata, Option.Some "Apply requested on stale or uncomputed steps.", Option.None)
+                        let! recomputeResult =
+                            this.RecomputeSteps(metadata, Option.Some "Apply requested on stale or uncomputed steps.", Option.None, includeDirectBase = true)
 
                         match recomputeResult with
                         | Ok _ -> ()
@@ -2411,10 +2448,18 @@ module PromotionSet =
                         | PromotionSetCommand.UpdateInputPromotions promotionPointers ->
                             match! this.ApplyEvent { Event = PromotionSetEventType.InputPromotionsUpdated promotionPointers; Metadata = eventMetadata } with
                             | Error graceError -> return Error graceError
-                            | Ok _ -> return! this.RecomputeSteps(eventMetadata, Option.Some "Input promotions changed.", Option.None)
-                        | PromotionSetCommand.RecomputeStepsIfStale reason -> return! this.RecomputeSteps(eventMetadata, reason, Option.None)
-                        | PromotionSetCommand.ResolveConflicts (stepId, resolutions) ->
-                            return! this.RecomputeSteps(eventMetadata, Option.Some "Manual conflict resolutions submitted.", Option.Some(stepId, resolutions))
+                            | Ok _ ->
+                                return! this.RecomputeSteps(eventMetadata, Option.Some "Input promotions changed.", Option.None, includeDirectBase = false)
+                        | PromotionSetCommand.RecomputeStepsIfStale reason ->
+                            return! this.RecomputeSteps(eventMetadata, reason, Option.None, includeDirectBase = true)
+                        | PromotionSetCommand.ResolveConflicts (stepId, _, resolutions) ->
+                            return!
+                                this.RecomputeSteps(
+                                    eventMetadata,
+                                    Option.Some "Manual conflict resolutions submitted.",
+                                    Option.Some(stepId, resolutions),
+                                    includeDirectBase = true
+                                )
                         | PromotionSetCommand.Apply approvalPolicies -> return! this.ApplyPromotionSet(approvalPolicies, eventMetadata)
                         | PromotionSetCommand.DeleteLogical (force, deleteReason) ->
                             return! this.ApplyEvent { Event = PromotionSetEventType.LogicalDeleted(force, deleteReason); Metadata = eventMetadata }

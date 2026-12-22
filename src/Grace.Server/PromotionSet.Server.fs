@@ -825,7 +825,7 @@ module PromotionSet =
                         match tryGetConflictResolutionPrecheckError isObservable currentPromotionSet parameters.StepsComputationAttempt correlationId with
                         | Option.Some graceError -> return! context |> result400BadRequest graceError
                         | Option.None ->
-                            let command = PromotionSetCommand.ResolveConflicts(stepId, parameters.Decisions)
+                            let command = PromotionSetCommand.ResolveConflicts(stepId, parameters.StepsComputationAttempt, parameters.Decisions)
                             return! processCommand context parameters validations promotionSetId true command
             }
 
