@@ -322,7 +322,8 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     member _.AdvanceAfterReview(reviewed: ReferenceDto, matchesInput: bool) =
         let next =
             { (promotion
-                  30L
+                  (int64 (reviewed.CreatedAt - start).TotalSeconds
+                   + 10L)
                   [
                       ReferenceLinkType.BasedOn reviewed.ReferenceId
                   ]) with
@@ -334,6 +335,15 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
         addedPromotion <- Some next
         references.Enqueue next
         next
+
+    /// Simulate a missing root during a single computation.
+    member val MissingRoot = false with get, set
+
+    /// Activate another grain from a serialized copy of the persisted history.
+    member _.Replay() =
+        let copy = silo.GrainFactory.GetGrain<IPromotionSetActor>(Guid.NewGuid())
+        silo.Storage.Seed(copy.GetGrainId(), storedSetEvents ())
+        copy.Get "replay"
 
     /// Artifact lookups made while validating or applying a manual override.
     member _.OverrideReads = overrideReads.ToArray()
@@ -688,6 +698,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
             let directoryGrain (directoryVersionId: DirectoryVersionId) =
                 ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo _ ->
                     match methodInfo.Name with
+                    | "Get" when this.MissingRoot -> box (Task.FromResult Grace.Types.DirectoryVersion.DirectoryVersionDto.Default)
                     | "Get"
                     | "GetRecursiveDirectoryVersions" when
                         addedPromotion.IsSome
@@ -1039,6 +1050,80 @@ type BranchMarkForRecomputeSiloTests() =
                         body active next
                 )
         }
+
+    /// StepsUpdated retires the prior conflict even when the next computation blocks again.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.SuccessfulRecomputeClearsReviewedBase() =
+        privateAdvance (fun fixture reviewed ->
+            task {
+                fixture.Conflict()
+                let! _, prior = fixture.Send "review" (PromotionSetCommand.Apply [])
+                Assert.That(prior.Status, Is.EqualTo(PromotionSetStatus.Blocked))
+                let clean = fixture.AdvanceAfterReview(reviewed, true)
+                let retry = PromotionSetCommand.RecomputeStepsIfStale Option.None
+                let! _, ready = fixture.Send "clean" retry
+                Assert.That(ready.Status, Is.EqualTo(PromotionSetStatus.Ready))
+                Assert.That(ready.StepsComputationAttempt, Is.EqualTo(prior.StepsComputationAttempt + 1))
+                let current = fixture.AdvanceAfterReview(clean, false)
+                let! _, next = fixture.Send "conflict" retry
+                Assert.That(next.Status, Is.EqualTo(PromotionSetStatus.Blocked))
+                Assert.That(next.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some current.ReferenceId))
+                Assert.That(next.StepsComputationAttempt, Is.EqualTo(ready.StepsComputationAttempt))
+                let! replay = fixture.Replay()
+                Assert.That(replay.StepsComputationAttempt, Is.EqualTo(ready.StepsComputationAttempt))
+            })
+
+    /// A failed computation must preserve the last reviewed conflict until a replacement is published.
+    [<TestCase(false, true);
+      TestCase(true, true);
+      TestCase(false, false);
+      Category(ActorTestHarness.InProcessGrains);
+      Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.FailedRecomputeBetweenConflicts(failOnNewBase: bool, advance: bool) =
+        privateAdvance (fun fixture reviewed ->
+            task {
+                fixture.Conflict()
+                let! _, prior = fixture.Send "review" (PromotionSetCommand.Apply [])
+                Assert.That(prior.Status, Is.EqualTo(PromotionSetStatus.Blocked))
+                let failedBase = if failOnNewBase then fixture.AdvanceAfterReview(reviewed, false) else reviewed
+                let retry = PromotionSetCommand.RecomputeStepsIfStale Option.None
+                fixture.MissingRoot <- true
+                let! _, failed = fixture.Send "missing" retry
+                fixture.MissingRoot <- false
+                Assert.That(failed.Status, Is.EqualTo(PromotionSetStatus.Failed))
+                Assert.That(failed.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some failedBase.ReferenceId))
+                Assert.That(failed.StepsComputationAttempt, Is.EqualTo(prior.StepsComputationAttempt))
+
+                let current =
+                    if advance && not failOnNewBase then
+                        fixture.AdvanceAfterReview(reviewed, false)
+                    else
+                        failedBase
+
+                let! _, next = fixture.Send "retry" retry
+                Assert.That(next.Status, Is.EqualTo(PromotionSetStatus.Blocked))
+                Assert.That(next.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some current.ReferenceId))
+                Assert.That(next.Steps.Head.StepId, Is.EqualTo(prior.Steps.Head.StepId))
+                let! replay = fixture.Replay()
+                Assert.That(replay.StepsComputationAttempt, Is.EqualTo(next.StepsComputationAttempt))
+                Assert.That(replay.Status, Is.EqualTo(next.Status))
+                let artifact = Guid.NewGuid()
+                let choice = { FilePath = "x.bin"; Accepted = true; OverrideContentArtifactId = Some artifact }
+
+                let! result, _ =
+                    fixture.Send "original" (PromotionSetCommand.ResolveConflicts(prior.Steps.Head.StepId, prior.StepsComputationAttempt, [ choice ]))
+
+                if advance then
+                    Assert.That(fixture.OverrideReads, Is.Empty, "The pre-failure choice reached override handling on a replacement base.")
+                    Assert.That(next.StepsComputationAttempt, Is.EqualTo(prior.StepsComputationAttempt + 1))
+
+                    match result with
+                    | Error e -> Assert.That(e.Error, Is.EqualTo("StepsComputationAttempt does not match current PromotionSet state."))
+                    | Ok _ -> Assert.Fail("Stale choice accepted.")
+                else
+                    Assert.That(next.StepsComputationAttempt, Is.EqualTo(prior.StepsComputationAttempt))
+                    Assert.That(fixture.OverrideReads, Is.EqualTo([| artifact |]))
+            })
 
     /// A choice may pass the HTTP precheck just before a notification replaces its conflict.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]

@@ -373,27 +373,34 @@ module PromotionSet =
 
         let mutable currentCommand = String.Empty
         let mutable promotionSetDto = PromotionSetDto.Default
-        let mutable replacingBlockedBase = false
+        let mutable lastBlockedBase: ReferenceId option = Option.None
 
-        /// Remember the reviewed base change across the two existing events, both live and during replay.
-        /// StepsUpdated already advances successful attempts. Only a replacement conflict needs the extra increment.
+        /// A failed computation changes the DTO base without replacing the reviewed steps. Keep the last
+        /// conflict base through starts and failures, reconstructing it from the same events on activation.
         let projectEvent (event: PromotionSetEvent) =
             let updated = PromotionSetDto.UpdateDto event promotionSetDto
 
-            match event.Event with
-            | PromotionSetEventType.RecomputeStarted terminal ->
-                replacingBlockedBase <-
-                    promotionSetDto.Status = PromotionSetStatus.Blocked
-                    && promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId
-                       <> Some terminal
+            promotionSetDto <-
+                match event.Event with
+                | PromotionSetEventType.Blocked _ ->
+                    let currentBase = updated.ComputedAgainstParentTerminalPromotionReferenceId
 
-                promotionSetDto <- updated
-            | PromotionSetEventType.Blocked _ when replacingBlockedBase ->
-                replacingBlockedBase <- false
-                promotionSetDto <- { updated with StepsComputationAttempt = updated.StepsComputationAttempt + 1 }
-            | _ ->
-                replacingBlockedBase <- false
-                promotionSetDto <- updated
+                    let replaced =
+                        lastBlockedBase.IsSome
+                        && lastBlockedBase <> currentBase
+
+                    lastBlockedBase <- currentBase
+
+                    if replaced then
+                        { updated with StepsComputationAttempt = updated.StepsComputationAttempt + 1 }
+                    else
+                        updated
+                | PromotionSetEventType.InputPromotionsUpdated _
+                | PromotionSetEventType.StepsUpdated _ ->
+                    // New inputs replace the StepIds. Successful computation already advances the attempt.
+                    lastBlockedBase <- Option.None
+                    updated
+                | _ -> updated
 
         /// Returns int environment setting data from the PromotionSet actor state or related storage.
         let getIntEnvironmentSetting (name: string) (defaultValue: int) =
