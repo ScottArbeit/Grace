@@ -225,6 +225,15 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
 
     let basedOn = { (promotion 0L []) with BranchId = Guid.NewGuid() }
 
+    let nextParent =
+        { (promotion
+              20L
+              [
+                  ReferenceLinkType.BasedOn basedOn.ReferenceId
+              ]) with
+            BranchId = basedOn.BranchId
+        }
+
     let earlierTerminal =
         promotion
             10L
@@ -269,13 +278,13 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
             | _ -> false)
 
     let storedSetEvents () =
-        silo.Storage.Stored<List<PromotionSetEvent>>(
+        silo.Storage.Stored<List<Grace.Actors.PromotionSet.StoredPromotionSetEvent>>(
             silo
                 .GrainFactory
                 .GetGrain<IPromotionSetActor>(appliedSetId)
                 .GetGrainId()
         )
-        |> Option.defaultWith (fun () -> List<PromotionSetEvent>())
+        |> Option.defaultWith (fun () -> List<Grace.Actors.PromotionSet.StoredPromotionSetEvent>())
 
     /// Runs when Apply stores its terminal Reference, inside Apply's turn.
     member val OnTerminalStored: unit -> Task = (fun () -> Task.CompletedTask) with get, set
@@ -336,6 +345,40 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
         references.Enqueue next
         next
 
+    /// Start with only the parent Promotion and move the receiving Branch by Rebase.
+    member val ParentOnly = false with get, set
+
+    /// Begin with a clean step whose result differs from the initial receiving root.
+    member val LaterConflict = false with get, set
+
+    /// Supply a second parent Promotion with a conflicting binary.
+    member _.ParentRoots() =
+        references.Enqueue nextParent
+        addedPromotion <- Some nextParent
+        advancedContent <- Some "c"
+        basedOn, nextParent
+
+    /// Check the persisted conflict and its notification and automation projections independently.
+    member _.CheckBlockedRoot(expected: DirectoryVersionId) =
+        let stored = storedSetEvents () |> Seq.last
+
+        match stored.Event with
+        | PromotionSetEventType.Blocked _ ->
+            Assert.That(stored.ReceivingDirectoryVersionId, Is.EqualTo(System.Text.Json.Serialization.Skippable.Include expected))
+        | _ -> Assert.Fail("Expected a persisted Blocked event.")
+
+        let notification = stored.ToEvent()
+
+        let envelope =
+            Grace.Server.EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) (Grace.Types.Events.GraceEvent.PromotionSetEvent notification)
+            |> Option.get
+
+        let published = serialize notification
+        Assert.That(published, Does.Not.Contain("ReceivingDirectoryVersionId"))
+        Assert.That(envelope.DataJson, Is.EqualTo(published))
+        let bytes (value: string) = System.Text.Encoding.UTF8.GetByteCount(value)
+        TestContext.Out.WriteLine($"blocked bytes={bytes (serialize stored)} published={bytes published} queries={container.Received.Length}")
+
     /// Simulate a missing root during a single computation.
     member val MissingRoot = false with get, set
 
@@ -375,8 +418,12 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                 ConflictSummaryArtifactId = Some(Guid.NewGuid())
             }
 
-        let updated: PromotionSetEvent =
-            { Event = PromotionSetEventType.StepsUpdated([ resolved ], next.ReferenceId); Metadata = EventMetadata.New "resolved" "reviewer" }
+        let updated: Grace.Actors.PromotionSet.StoredPromotionSetEvent =
+            {
+                Event = PromotionSetEventType.StepsUpdated([ resolved ], next.ReferenceId)
+                Metadata = EventMetadata.New "resolved" "reviewer"
+                ReceivingDirectoryVersionId = System.Text.Json.Serialization.Skippable.Skip
+            }
 
         events.Add updated
 
@@ -489,7 +536,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     member this.Run(responseTimeout: TimeSpan, gateLimit: TimeSpan, correlation: string, body: Fixture -> Task) =
         task {
             applyCorrelation <- correlation
-            references.Enqueue earlierTerminal
+            if not this.ParentOnly then references.Enqueue earlierTerminal
             let! started = InProcessSilo.Start(responseTimeout)
             silo <- started
             let siloFactory = silo.GrainFactory
@@ -541,12 +588,32 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                     ConflictStatus = StepConflictStatus.NoConflicts
                 }
 
-            let setEvent eventType : PromotionSetEvent =
-                { Event = eventType; Metadata = EventMetadata.New "mark-interleave-set" Grace.Shared.Constants.GraceSystemUser }
+            let steps =
+                if this.LaterConflict then
+                    let clean =
+                        { step with
+                            StepId = Guid.NewGuid()
+                            OriginalPromotion =
+                                { BranchId = nextParent.BranchId; ReferenceId = nextParent.ReferenceId; DirectoryVersionId = nextParent.DirectoryId }
+                            OriginalBasePromotionReferenceId = basedOn.ReferenceId
+                            OriginalBaseDirectoryVersionId = basedOn.DirectoryId
+                            AppliedDirectoryVersionId = nextParent.DirectoryId
+                        }
+
+                    [ clean; { step with Order = 1 } ]
+                else
+                    [ step ]
+
+            let setEvent eventType : Grace.Actors.PromotionSet.StoredPromotionSetEvent =
+                {
+                    Event = eventType
+                    Metadata = EventMetadata.New "mark-interleave-set" Grace.Shared.Constants.GraceSystemUser
+                    ReceivingDirectoryVersionId = System.Text.Json.Serialization.Skippable.Skip
+                }
 
             silo.Storage.Seed(
                 appliedSetGrainId,
-                List<PromotionSetEvent>(
+                List<Grace.Actors.PromotionSet.StoredPromotionSetEvent>(
                     [
                         setEvent (
                             PromotionSetEventType.Created(
@@ -560,7 +627,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                                 Option.None
                             )
                         )
-                        setEvent (PromotionSetEventType.StepsUpdated([ step ], earlierTerminal.ReferenceId))
+                        setEvent (PromotionSetEventType.StepsUpdated(steps, earlierTerminal.ReferenceId))
                     ]
                 )
             )
@@ -706,6 +773,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                             directoryVersionId
                             [
                                 earlierTerminal.DirectoryId
+                                basedOn.DirectoryId
                                 addedPromotion.Value.DirectoryId
                                 appliedDirectoryId
                             ]
@@ -726,10 +794,9 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                             let hash =
                                 String.replicate
                                     64
-                                    (if directoryVersionId = appliedDirectoryId then
-                                         "a"
-                                     else
-                                         defaultArg advancedContent "b")
+                                    (if directoryVersionId = appliedDirectoryId then "a"
+                                     else if directoryVersionId = basedOn.DirectoryId then "b"
+                                     else defaultArg advancedContent "b")
 
                             directory.Files.Add(FileVersion(RelativePath = "x.bin", IsBinary = true, Sha256Hash = hash, Blake3Hash = hash, Size = 1L))
 
@@ -952,7 +1019,12 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                     elif query.QueryText.Contains("@parentBranchId") then
                         [ Array.empty ]
                     else
-                        let pages = RecordedReferenceStorage.answer (references.ToArray()) query options
+                        let pages =
+                            RecordedReferenceStorage.answer
+                                (references.ToArray()
+                                 |> Array.filter (fun r -> r.BranchId = branchId))
+                                query
+                                options
                         // Reference.Created inherits the Branch visibility through event metadata.
                         match addedPromotion with
                         | Some next ->
@@ -1050,6 +1122,81 @@ type BranchMarkForRecomputeSiloTests() =
                         body active next
                 )
         }
+
+    /// With no terminal Promotion the reviewed binary belongs to the initial receiving root.
+    [<TestCase(true, false);
+      TestCase(true, true);
+      TestCase(false, true);
+      Category(ActorTestHarness.InProcessGrains);
+      Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ParentRootConflict(advance: bool, retry: bool) =
+        let fixture = Fixture.Create(ownerId, organizationId, start)
+        fixture.ParentOnly <- true
+        fixture.LaterConflict <- not advance
+
+        fixture.Run(
+            responseTimeout,
+            gateLimit,
+            applyCorrelation,
+            fun active ->
+                task {
+                    active.Conflict()
+                    let first, second = active.ParentRoots()
+                    let branch = active.Branch "parent"
+                    let! seeded = branch.Handle (BranchCommand.Rebase(Guid.NewGuid(), first.ReferenceId)) (EventMetadata.New "seed-parent" "writer")
+                    Assert.That(Result.isOk seeded, Is.True, sprintf "%A" seeded)
+                    let! initial = branch.Get "initial"
+                    Assert.That(initial.BasedOn.DirectoryId, Is.EqualTo(first.DirectoryId))
+                    let! _, prior = active.Send "review" (PromotionSetCommand.Apply [])
+                    Assert.That(prior.Status, Is.EqualTo(PromotionSetStatus.Blocked))
+                    Assert.That(prior.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some Guid.Empty))
+                    active.CheckBlockedRoot(first.DirectoryId)
+                    let attempt = prior.StepsComputationAttempt
+                    let precheck = Grace.Server.PromotionSet.tryGetConflictResolutionPrecheckError true
+                    Assert.That(precheck prior attempt "review", Is.EqualTo(Option.None: GraceError option))
+
+                    if advance then
+                        let! moved = branch.Handle (BranchCommand.Rebase(Guid.NewGuid(), second.ReferenceId)) (EventMetadata.New "move" "writer")
+                        Assert.That(Result.isOk moved, Is.True, sprintf "%A" moved)
+
+                    let! current = branch.Get "current"
+                    TestContext.Out.WriteLine($"roots={initial.BasedOn.DirectoryId},{current.BasedOn.DirectoryId}")
+
+                    Assert.That(
+                        current.BasedOn.DirectoryId
+                        <> initial.BasedOn.DirectoryId,
+                        Is.EqualTo(advance)
+                    )
+
+                    if retry then
+                        let recompute = PromotionSetCommand.RecomputeStepsIfStale Option.None
+                        active.MissingRoot <- true
+                        let! _, failed = active.Send "fail" recompute
+                        active.MissingRoot <- false
+                        Assert.That(failed.Status, Is.EqualTo(PromotionSetStatus.Failed))
+                        let! _, replaced = active.Send "retry" recompute
+                        Assert.That(replaced.Status, Is.EqualTo(PromotionSetStatus.Blocked))
+                        active.CheckBlockedRoot(current.BasedOn.DirectoryId)
+
+                    let artifact = Guid.NewGuid()
+                    let choice = { FilePath = "x.bin"; Accepted = true; OverrideContentArtifactId = Some artifact }
+                    let! result, after = active.Send "manual" (PromotionSetCommand.ResolveConflicts((List.last prior.Steps).StepId, attempt, [ choice ]))
+                    Assert.That(after.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some Guid.Empty))
+                    TestContext.Out.WriteLine($"override reads={active.OverrideReads.Length}")
+
+                    if advance then
+                        Assert.That(active.OverrideReads, Is.Empty, "Old choice reached override handling on a different parent root.")
+                        Assert.That(after.StepsComputationAttempt, Is.EqualTo(attempt + 1))
+                        Assert.That((precheck after attempt "late").IsSome, Is.True)
+                    else
+                        Assert.That(active.OverrideReads, Is.EqualTo([| artifact |]))
+                        Assert.That(after.StepsComputationAttempt, Is.EqualTo(attempt))
+
+                    Assert.That(Result.isError result, Is.True)
+                    let! replay = active.Replay()
+                    Assert.That(replay.StepsComputationAttempt, Is.EqualTo(after.StepsComputationAttempt))
+                }
+        )
 
     /// StepsUpdated retires the prior conflict even when the next computation blocks again.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]

@@ -40,6 +40,19 @@ open System.Threading.Tasks
 /// Groups Orleans actor helpers for promotion set keys, proxies, state, or workflow transitions.
 module PromotionSet =
 
+    /// Keep the existing event and metadata at the document root. Only Blocked without a terminal
+    /// Promotion stores the receiving root. Older documents leave it absent.
+    [<RequireQualifiedAccess>]
+    type StoredPromotionSetEvent =
+        {
+            Event: PromotionSetEventType
+            Metadata: EventMetadata
+            ReceivingDirectoryVersionId: System.Text.Json.Serialization.Skippable<DirectoryVersionId>
+        }
+
+        /// History reads and publication expose only the original event.
+        member this.ToEvent() : PromotionSetEvent = { Event = this.Event; Metadata = this.Metadata }
+
     type private RecomputeFailure =
         | Blocked of reason: PromotionSetBlockedReason * artifactId: ArtifactId option
         | Failed of reason: string
@@ -133,7 +146,7 @@ module PromotionSet =
         }
 
     let internal validateCommandForState
-        (existingEvents: seq<PromotionSetEvent>)
+        (existingEvents: seq<StoredPromotionSetEvent>)
         (currentPromotionSetDto: PromotionSetDto)
         (promotionSetCommand: PromotionSetCommand)
         (eventMetadata: EventMetadata)
@@ -365,7 +378,7 @@ module PromotionSet =
         }
 
     /// Implements the Orleans grain for promotion set actor.
-    type PromotionSetActor([<PersistentState(StateName.PromotionSet, Constants.GraceActorStorage)>] state: IPersistentState<List<PromotionSetEvent>>) =
+    type PromotionSetActor([<PersistentState(StateName.PromotionSet, Constants.GraceActorStorage)>] state: IPersistentState<List<StoredPromotionSetEvent>>) =
         inherit Grain()
 
         static let actorName = ActorName.PromotionSet
@@ -373,17 +386,18 @@ module PromotionSet =
 
         let mutable currentCommand = String.Empty
         let mutable promotionSetDto = PromotionSetDto.Default
-        let mutable lastBlockedBase: ReferenceId option = Option.None
+        let mutable lastBlockedBase: (ReferenceId option * DirectoryVersionId option) option = Option.None
 
         /// A failed computation changes the DTO base without replacing the reviewed steps. Keep the last
         /// conflict base through starts and failures, reconstructing it from the same events on activation.
-        let projectEvent (event: PromotionSetEvent) =
-            let updated = PromotionSetDto.UpdateDto event promotionSetDto
+        let projectEvent (event: StoredPromotionSetEvent) =
+            let updated = PromotionSetDto.UpdateDto (event.ToEvent()) promotionSetDto
 
             promotionSetDto <-
                 match event.Event with
                 | PromotionSetEventType.Blocked _ ->
-                    let currentBase = updated.ComputedAgainstParentTerminalPromotionReferenceId
+                    let root = System.Text.Json.Serialization.Skippable.toOption event.ReceivingDirectoryVersionId
+                    let currentBase = Some(updated.ComputedAgainstParentTerminalPromotionReferenceId, root)
 
                     let replaced =
                         lastBlockedBase.IsSome
@@ -1696,10 +1710,17 @@ module PromotionSet =
         member private this.RetireActivation() = this.DeactivateOnIdle()
 
         /// Persists a PromotionSet event before updating the projection and publishing it.
-        member private this.ApplyEvent(promotionSetEvent: PromotionSetEvent) =
+        member private this.ApplyEvent(promotionSetEvent: PromotionSetEvent, ?receivingDirectoryVersionId: DirectoryVersionId) =
             task {
                 let normalizedMetadata = this.WithActorMetadata promotionSetEvent.Metadata
-                let normalizedEvent = { promotionSetEvent with Metadata = normalizedMetadata }
+
+                let normalizedEvent: StoredPromotionSetEvent =
+                    {
+                        Event = promotionSetEvent.Event
+                        Metadata = normalizedMetadata
+                        ReceivingDirectoryVersionId = System.Text.Json.Serialization.Skippable.ofOption receivingDirectoryVersionId
+                    }
+
                 let correlationId = normalizedMetadata.CorrelationId
 
                 try
@@ -1718,7 +1739,7 @@ module PromotionSet =
 
                     projectEvent normalizedEvent
 
-                    let graceEvent = GraceEvent.PromotionSetEvent normalizedEvent
+                    let graceEvent = GraceEvent.PromotionSetEvent(normalizedEvent.ToEvent())
                     do! publishGraceEvent graceEvent normalizedMetadata
                     return this.BuildSuccess("Promotion set command succeeded.", correlationId)
                 with
@@ -1757,7 +1778,19 @@ module PromotionSet =
                     // RecomputeStarted replaces the stored base. Compare it first so choices made for the
                     // previous conflict cannot supply content for a different receiving Promotion.
                     let sameBase = promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId = Option.Some currentTerminalReferenceId
-                    let manualResolution = if sameBase then manualResolution else Option.None
+                    // A later step can have a different computed root. Only the initial receiving root
+                    // identifies a review without a terminal Promotion. Never infer an absent root.
+                    let receivingDirectoryVersionId =
+                        if currentTerminalReferenceId = ReferenceId.Empty then
+                            Some targetBaseDirectoryVersionId
+                        else
+                            Option.None
+
+                    let manualResolution =
+                        if lastBlockedBase = Some(Some currentTerminalReferenceId, receivingDirectoryVersionId) then
+                            manualResolution
+                        else
+                            Option.None
 
                     if sameBase
                        && manualResolution.IsNone
@@ -1871,7 +1904,13 @@ module PromotionSet =
                                 | Ok graceReturnValue -> return Ok graceReturnValue
                                 | Error graceError -> return Error graceError
                             | Option.Some (Blocked (reason, artifactId)) ->
-                                match! this.ApplyEvent { Event = PromotionSetEventType.Blocked(reason, artifactId); Metadata = metadata } with
+                                match!
+                                    this.ApplyEvent
+                                        (
+                                            { Event = PromotionSetEventType.Blocked(reason, artifactId); Metadata = metadata },
+                                            ?receivingDirectoryVersionId = receivingDirectoryVersionId
+                                        )
+                                    with
                                 | Ok _ -> return this.BuildError(reason.Message, metadata.CorrelationId)
                                 | Error graceError -> return Error graceError
                             | Option.Some (Failed reasonText) ->
@@ -2341,7 +2380,7 @@ module PromotionSet =
             member this.GetEvents correlationId =
                 this.correlationId <- correlationId
 
-                state.State :> IReadOnlyList<PromotionSetEvent>
+                state.State.ConvertAll(fun item -> item.ToEvent()) :> IReadOnlyList<PromotionSetEvent>
                 |> returnTask
 
             member this.CreatePromotionSet

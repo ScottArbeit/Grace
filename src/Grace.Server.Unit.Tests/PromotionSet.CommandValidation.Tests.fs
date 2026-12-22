@@ -222,9 +222,13 @@ type PromotionSetCommandValidationTests() =
         let dto = existingPromotionSet PromotionSetStatus.Ready StepsComputationStatus.Computed
         let duplicateCorrelationId = "corr-duplicate"
 
-        let existingEvents: PromotionSetEvent list =
+        let existingEvents: PromotionSet.StoredPromotionSetEvent list =
             [
-                { Event = PromotionSetEventType.ApplyStarted; Metadata = createMetadata duplicateCorrelationId }
+                {
+                    Event = PromotionSetEventType.ApplyStarted
+                    Metadata = createMetadata duplicateCorrelationId
+                    ReceivingDirectoryVersionId = System.Text.Json.Serialization.Skippable.Skip
+                }
             ]
 
         match PromotionSet.validateCommandForState existingEvents dto (PromotionSetCommand.Apply []) (createMetadata duplicateCorrelationId) with

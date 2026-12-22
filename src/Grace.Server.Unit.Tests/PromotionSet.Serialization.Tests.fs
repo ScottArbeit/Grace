@@ -165,10 +165,20 @@ type PromotionSetSerializationTests() =
                         append (PromotionSetEventType.Blocked(reason, Some report))
 
                 let document = ActorTestHarness.toCosmosGrainDocument events
-                let state = ActorTestHarness.fromCosmosGrainDocument<ResizeArray<PromotionSetEvent>> document
+                let state = ActorTestHarness.fromCosmosGrainDocument<ResizeArray<Grace.Actors.PromotionSet.StoredPromotionSetEvent>> document
+
+                // Histories written before receiving roots existed must replay without inferring a root.
+                for item in state do
+                    Assert.That(
+                        item.ReceivingDirectoryVersionId,
+                        Is.EqualTo(
+                            System.Text.Json.Serialization.Skippable<DirectoryVersionId>
+                                .Skip
+                        )
+                    )
 
                 let storage =
-                    ActorTestHarness.dispatchProxy<IPersistentState<ResizeArray<PromotionSetEvent>>> (fun methodInfo _ ->
+                    ActorTestHarness.dispatchProxy<IPersistentState<ResizeArray<Grace.Actors.PromotionSet.StoredPromotionSetEvent>>> (fun methodInfo _ ->
                         match methodInfo.Name with
                         | "get_RecordExists" -> box true
                         | "get_State" -> box state
