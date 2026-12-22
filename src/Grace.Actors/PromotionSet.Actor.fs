@@ -2232,6 +2232,9 @@ module PromotionSet =
                                 |> List.sortBy (fun step -> step.Order)
 
                             let computedSteps = ResizeArray<PromotionSetStep>()
+                            // A successful recomputation can still have discarded the caller's decisions.
+                            let mutable staleDecisions = manualResolution.IsSome && inspectedInputs.IsNone
+                            let staleMessage = "The receiving Branch or conflict inputs changed. Your decisions were not applied."
                             let mutable recomputeFailure: RecomputeFailure option = Option.None
                             let mutable currentHeadDirectoryVersionId = targetBaseDirectoryVersionId
                             let mutable index = 0
@@ -2265,6 +2268,10 @@ module PromotionSet =
                                         | Some (resolvedStepId, decisions), Some inputs when resolvedStepId = hydratedStep.StepId ->
                                             this.CurrentDecisions(inputs, hydratedStep, computedAgainstBaseDirectoryVersionId, decisions)
                                         | _ -> Task.FromResult Option.None
+
+                                    match manualResolution with
+                                    | Some (stepId, _) when stepId = hydratedStep.StepId -> staleDecisions <- manualDecisionsForStep.IsNone
+                                    | _ -> ()
 
                                     let hasManualOverride =
                                         manualDecisionsForStep
@@ -2326,10 +2333,17 @@ module PromotionSet =
                                             Metadata = metadata
                                         }
                                     with
+                                | Ok _ when staleDecisions -> return this.BuildError($"{staleMessage} No conflicts remain.", metadata.CorrelationId)
                                 | Ok graceReturnValue -> return Ok graceReturnValue
                                 | Error graceError -> return Error graceError
                             | Option.Some (Blocked (reason, artifactId, details)) ->
                                 match! this.ApplyEvent({ Event = PromotionSetEventType.Blocked(reason, artifactId); Metadata = metadata }, details) with
+                                | Ok _ when staleDecisions ->
+                                    return
+                                        this.BuildError(
+                                            $"{staleMessage} To inspect the current conflicts, run grace promotion-set conflicts show --promotion-set {promotionSetDto.PromotionSetId}",
+                                            metadata.CorrelationId
+                                        )
                                 | Ok _ -> return this.BuildError(reason.Message, metadata.CorrelationId)
                                 | Error graceError -> return Error graceError
                             | Option.Some (Failed reasonText) ->

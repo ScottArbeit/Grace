@@ -296,6 +296,7 @@ type PromotionSetSerializationTests() =
     /// Start with only Created. The actor must write its first failed computation before any StepsUpdated.
     [<TestCase("binary");
       TestCase("moved");
+      TestCase("clean");
       TestCase("same-content");
       TestCase("new-reference");
       TestCase("changed-content");
@@ -881,12 +882,14 @@ type PromotionSetSerializationTests() =
                             [
                                 "binary"
                                 "moved"
+                                "clean"
                                 "same-content"
                                 "new-reference"
                                 "changed-content"
                             ] then
                         terminal <-
                             match scenario with
+                            | "clean" -> { receiving with ReferenceId = Guid.NewGuid(); DirectoryId = input.DirectoryId }
                             | "moved" -> { receiving with ReferenceId = Guid.NewGuid(); DirectoryId = first.DirectoryId }
                             | "new-reference" -> { receiving with ReferenceId = Guid.NewGuid() }
                             | "same-content" -> { receiving with DirectoryId = equivalentRoot }
@@ -904,31 +907,55 @@ type PromotionSetSerializationTests() =
                         // Only an accepted decision can trigger the missing override reason.
                         let decision = { FilePath = paths.Head; Accepted = true; OverrideContentArtifactId = Option.None }
 
-                        let! _ =
+                        let! response =
                             resolver.Handle (PromotionSetCommand.ResolveConflicts(details.StepId, "retry", [ decision ])) (EventMetadata.New "resolve" "tester")
 
                         let latest = document.Activate().State |> Seq.last
 
-                        let expectedReason =
-                            if scenario = "binary" || scenario = "same-content" then
-                                BinaryConflictRequiresOverrideContent
+                        let! reloaded = activate ()
+                        let! savedSet = reloaded.Get "verify"
+                        TestContext.Out.WriteLine(sprintf "%A %A %A" response savedSet.Status savedSet.StepsComputationStatus)
+
+                        if scenario = "clean" then
+                            Assert.That(savedSet.Status, Is.EqualTo Ready)
+                            Assert.That(savedSet.StepsComputationStatus, Is.EqualTo Computed)
+                            Assert.That(savedSet.Steps.Head.AppliedDirectoryVersionId, Is.EqualTo input.DirectoryId)
+                            let! unchanged = reloaded.Handle (PromotionSetCommand.RecomputeStepsIfStale Option.None) (EventMetadata.New "unchanged" "tester")
+                            Assert.That(Result.isOk unchanged, Is.True)
+                        else
+                            let expectedReason =
+                                if scenario = "binary" || scenario = "same-content" then
+                                    BinaryConflictRequiresOverrideContent
+                                else
+                                    BinaryConflictRequiresManualOverride
+
+                            Assert.That(latest.Metadata.CorrelationId, Is.EqualTo "resolve")
+                            Assert.That(latest.Event, Is.EqualTo(PromotionSetEventType.Blocked(expectedReason, Option.None)))
+
+                            let refreshed =
+                                latest.BlockedDetails
+                                |> System.Text.Json.Serialization.Skippable.toOption
+                                |> Option.get
+
+                            let actual =
+                                refreshed.Inputs
+                                |> System.Text.Json.Serialization.Skippable.toOption
+                                |> Option.get
+
+                            Assert.That(actual.Accumulated, Is.EqualTo terminal.DirectoryId)
+
+                        match response with
+                        | Ok _ -> Assert.Fail("Reported success for discarded decisions.")
+                        | Error error when scenario = "binary" || scenario = "same-content" ->
+                            Assert.That(error.Error, Is.EqualTo BinaryConflictRequiresOverrideContent.Message)
+                        | Error error ->
+                            Assert.That(error.Error, Does.Contain("were not applied"))
+                            Assert.That(error.Error, Does.Contain("changed"))
+
+                            if scenario = "clean" then
+                                Assert.That(error.Error, Does.Contain("No conflicts remain"))
                             else
-                                BinaryConflictRequiresManualOverride
-
-                        Assert.That(latest.Metadata.CorrelationId, Is.EqualTo "resolve")
-                        Assert.That(latest.Event, Is.EqualTo(PromotionSetEventType.Blocked(expectedReason, Option.None)))
-
-                        let refreshed =
-                            latest.BlockedDetails
-                            |> System.Text.Json.Serialization.Skippable.toOption
-                            |> Option.get
-
-                        let actual =
-                            refreshed.Inputs
-                            |> System.Text.Json.Serialization.Skippable.toOption
-                            |> Option.get
-
-                        Assert.That(actual.Accumulated, Is.EqualTo terminal.DirectoryId)
+                                Assert.That(error.Error, Does.Contain($"grace promotion-set conflicts show --promotion-set {id}"))
 
                     if scenario = "three" then
                         let! retried = restarted.Get "after-retry"
