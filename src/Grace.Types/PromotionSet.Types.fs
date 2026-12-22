@@ -341,7 +341,7 @@ module PromotionSet =
             creatorUserId: UserId option
         | UpdateInputPromotions of promotionPointers: PromotionPointer list
         | RecomputeStepsIfStale of reason: string option
-        | ResolveConflicts of stepId: PromotionSetStepId * resolutions: ConflictResolutionDecision list
+        | ResolveConflicts of stepId: PromotionSetStepId * blockedCorrelationId: CorrelationId * resolutions: ConflictResolutionDecision list
         | Apply of approvalPolicies: PromotionSetApprovalPolicySnapshot list
         | DeleteLogical of force: bool * deleteReason: DeleteReason
 

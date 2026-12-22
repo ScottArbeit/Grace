@@ -114,6 +114,14 @@ module PromotionSetCommand =
                 Arity = ArgumentArity.ExactlyOne
             )
 
+        let blockedCorrelationId =
+            new Option<string>(
+                "--blocked-correlation-id",
+                Required = true,
+                Description = "BlockedCorrelationId returned by conflicts show for the decisions in this file.",
+                Arity = ArgumentArity.ExactlyOne
+            )
+
         let decisionsFile =
             new Option<string>(
                 "--decisions-file",
@@ -1197,48 +1205,35 @@ module PromotionSetCommand =
                         match tryDeserializeDecisionsFromFile decisionsFilePath with
                         | Error errorText -> return Error(GraceError.Create errorText (getCorrelationId parseResult))
                         | Ok decisions ->
-                            match! getPromotionSet graceIds promotionSetId with
+                            let parameters =
+                                Parameters.PromotionSet.ResolvePromotionSetConflictsParameters(
+                                    PromotionSetId = promotionSetId.ToString(),
+                                    StepId = stepId.ToString(),
+                                    Decisions = decisions,
+                                    BlockedCorrelationId = parseResult.GetValue Options.blockedCorrelationId,
+                                    OwnerId = graceIds.OwnerIdString,
+                                    OwnerName = graceIds.OwnerName,
+                                    OrganizationId = graceIds.OrganizationIdString,
+                                    OrganizationName = graceIds.OrganizationName,
+                                    RepositoryId = graceIds.RepositoryIdString,
+                                    RepositoryName = graceIds.RepositoryName,
+                                    CorrelationId = graceIds.CorrelationId
+                                )
+
+                            let! result = Grace.SDK.PromotionSet.ResolveConflicts(parameters)
+
+                            match result with
+                            | Ok returnValue ->
+                                if
+                                    not (parseResult |> json)
+                                    && not (parseResult |> silent)
+                                then
+                                    AnsiConsole.MarkupLine(
+                                        $"[green]Submitted conflict decisions for promotion set[/] {Markup.Escape(promotionSetId.ToString())} [green]step[/] {Markup.Escape(stepId.ToString())}"
+                                    )
+
+                                return Ok returnValue
                             | Error error -> return Error error
-                            | Ok promotionSetReturnValue ->
-                                let promotionSet = promotionSetReturnValue.ReturnValue
-
-                                if promotionSet.StepsComputationAttempt <= 0 then
-                                    return
-                                        Error(
-                                            GraceError.Create
-                                                (ValidationResultError.getErrorMessage ValidationResultError.InvalidStepsComputationAttempt)
-                                                (getCorrelationId parseResult)
-                                        )
-                                else
-                                    let parameters =
-                                        Parameters.PromotionSet.ResolvePromotionSetConflictsParameters(
-                                            PromotionSetId = promotionSetId.ToString(),
-                                            StepId = stepId.ToString(),
-                                            Decisions = decisions,
-                                            StepsComputationAttempt = promotionSet.StepsComputationAttempt,
-                                            OwnerId = graceIds.OwnerIdString,
-                                            OwnerName = graceIds.OwnerName,
-                                            OrganizationId = graceIds.OrganizationIdString,
-                                            OrganizationName = graceIds.OrganizationName,
-                                            RepositoryId = graceIds.RepositoryIdString,
-                                            RepositoryName = graceIds.RepositoryName,
-                                            CorrelationId = graceIds.CorrelationId
-                                        )
-
-                                    let! result = Grace.SDK.PromotionSet.ResolveConflicts(parameters)
-
-                                    match result with
-                                    | Ok returnValue ->
-                                        if
-                                            not (parseResult |> json)
-                                            && not (parseResult |> silent)
-                                        then
-                                            AnsiConsole.MarkupLine(
-                                                $"[green]Submitted conflict decisions for promotion set[/] {Markup.Escape(promotionSetId.ToString())} [green]step[/] {Markup.Escape(stepId.ToString())}"
-                                            )
-
-                                        return Ok returnValue
-                                    | Error error -> return Error error
             with
             | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
@@ -1368,6 +1363,7 @@ module PromotionSetCommand =
             new Command("resolve", Description = "Resolve blocked promotion set conflicts from a decisions JSON file.")
             |> addOption Options.promotionSetId
             |> addOption Options.stepId
+            |> addOption Options.blockedCorrelationId
             |> addOption Options.decisionsFile
             |> addCommonOptions
 

@@ -229,6 +229,8 @@ module PromotionSetCommandTests =
                                         (Guid.NewGuid().ToString())
                                         "--step"
                                         "not-a-guid"
+                                        "--blocked-correlation-id"
+                                        "blocked"
                                         "--decisions-file"
                                         tempFile |]
                 )
@@ -252,6 +254,8 @@ module PromotionSetCommandTests =
                                     (Guid.NewGuid().ToString())
                                     "--step"
                                     (Guid.NewGuid().ToString())
+                                    "--blocked-correlation-id"
+                                    "blocked"
                                     "--decisions-file"
                                     missingFile |]
             )
@@ -276,6 +280,8 @@ module PromotionSetCommandTests =
                                         (Guid.NewGuid().ToString())
                                         "--step"
                                         (Guid.NewGuid().ToString())
+                                        "--blocked-correlation-id"
+                                        "blocked"
                                         "--decisions-file"
                                         tempFile |]
                 )

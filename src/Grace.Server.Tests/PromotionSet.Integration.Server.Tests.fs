@@ -222,7 +222,7 @@ module private PromotionSetIntegrationHelpers =
     let resolveConflictsBadRequestAsync repositoryId promotionSetId stepId =
         let parameters = scoped (ResolvePromotionSetConflictsParameters()) repositoryId promotionSetId
         parameters.StepId <- stepId
-        parameters.StepsComputationAttempt <- 1
+        parameters.BlockedCorrelationId <- "previous-block"
 
         parameters.Decisions <-
             [

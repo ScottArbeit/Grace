@@ -52,7 +52,8 @@ module PromotionSet =
         inherit PromotionSetParameters()
         member val public StepId = String.Empty with get, set
         member val public Decisions: ConflictResolutionDecision list = [] with get, set
-        member val public StepsComputationAttempt = 0 with get, set
+        /// CorrelationId of the inspected Blocked event. The resolution command has its own CorrelationId.
+        member val public BlockedCorrelationId = String.Empty with get, set
 
     /// Parameters for /promotion-set/delete.
     type DeletePromotionSetParameters() =

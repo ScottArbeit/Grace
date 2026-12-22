@@ -683,6 +683,37 @@ type PromotionSetSerializationTests() =
                     let! stale = restarted.InspectConflicts request "stale"
                     Assert.That(stale.IsNone, Is.True)
                     Assert.That((readDetails 5).GetRawText(), Is.EqualTo(saved.GetRawText()))
+
+                    if scenario = "three" then
+                        let! retried = restarted.Get "after-retry"
+                        Assert.That(retried.StepsComputationAttempt, Is.Zero)
+
+                        let decisions =
+                            [
+                                { FilePath = paths.Head; Accepted = false; OverrideContentArtifactId = Option.None }
+                            ]
+
+                        let submit step blockedId commandId =
+                            restarted.Handle (PromotionSetCommand.ResolveConflicts(step, blockedId, decisions)) (EventMetadata.New commandId "tester")
+
+                        let before = document.Document.Value
+                        reads <- 0
+
+                        for step, blockedId in
+                            [
+                                details.StepId, "first"
+                                prior.Steps.Head.StepId, "retry"
+                                details.StepId, ""
+                            ] do
+                            match! submit step blockedId (string (Guid.NewGuid())) with
+                            | Ok _ -> Assert.Fail("Accepted a resolution for another block.")
+                            | Error error -> Assert.That(error.Error, Does.Contain("current blocked step"))
+
+                        Assert.That(document.Document.Value, Is.EqualTo before)
+                        Assert.That(reads, Is.Zero)
+                        let! _ = submit details.StepId "retry" "resolve-current"
+                        let! next = restarted.InspectConflicts { request with BlockedCorrelationId = "resolve-current"; PageSize = 0 } "verify"
+                        Assert.That(next.IsSome, Is.True, "A current decision at attempt zero should reach computation and block again on unresolved files.")
                 finally
                     Grace.Actors.Context.setActorStateStorageProvider previous
             }

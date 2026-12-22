@@ -316,6 +316,16 @@ module PromotionSet =
                 | PromotionSetEventType.Applied _ -> true
                 | _ -> false))
 
+    /// Inspection and resolution must select the same Blocked event even after repeated retries.
+    let private latestBlock (events: seq<StoredPromotionSetEvent>) =
+        events
+        |> Seq.rev
+        |> Seq.tryPick (fun item ->
+            match item.Event with
+            | PromotionSetEventType.Blocked (reason, artifact) -> Some(item, reason, artifact)
+            | _ -> Option.None)
+
+    /// Reject stale or duplicate commands before applying any events.
     let internal validateCommandForState
         (existingEvents: seq<StoredPromotionSetEvent>)
         (currentPromotionSetDto: PromotionSetDto)
@@ -349,6 +359,20 @@ module PromotionSet =
                 <> PromotionSetStatus.Blocked
                 ->
                 Error(GraceError.Create "PromotionSet is not blocked for conflict review." eventMetadata.CorrelationId)
+            | PromotionSetCommand.ResolveConflicts (stepId, blockedId, _) ->
+                let matches =
+                    latestBlock existingEvents
+                    |> Option.exists (fun (item, _, _) ->
+                        not (String.IsNullOrWhiteSpace blockedId)
+                        && item.Metadata.CorrelationId = blockedId
+                        && (item.BlockedDetails
+                            |> System.Text.Json.Serialization.Skippable.toOption
+                            |> Option.exists (fun details -> details.StepId = stepId)))
+
+                if matches then
+                    Ok promotionSetCommand
+                else
+                    Error(GraceError.Create "Decisions do not match the current blocked step. Inspect conflicts again." eventMetadata.CorrelationId)
             | PromotionSetCommand.UpdateInputPromotions _ when currentPromotionSetDto.Status = PromotionSetStatus.Succeeded ->
                 Error(GraceError.Create "PromotionSet has already succeeded and cannot be edited." eventMetadata.CorrelationId)
             | _ -> Ok promotionSetCommand
@@ -2671,13 +2695,7 @@ module PromotionSet =
                 task {
                     this.correlationId <- correlationId
 
-                    let current =
-                        state.State
-                        |> Seq.rev
-                        |> Seq.tryPick (fun item ->
-                            match item.Event with
-                            | PromotionSetEventType.Blocked (reason, artifact) -> Some(item, reason, artifact)
-                            | _ -> Option.None)
+                    let current = latestBlock state.State
 
                     match current with
                     | Some (item, reason, artifact) when
@@ -2869,7 +2887,7 @@ module PromotionSet =
                             else
                                 return this.BuildSuccess("Applied PromotionSet is no longer queued.", eventMetadata.CorrelationId)
                         | PromotionSetCommand.RecomputeStepsIfStale reason -> return! this.RecomputeSteps(eventMetadata, reason, Option.None)
-                        | PromotionSetCommand.ResolveConflicts (stepId, resolutions) ->
+                        | PromotionSetCommand.ResolveConflicts (stepId, _, resolutions) ->
                             return! this.RecomputeSteps(eventMetadata, Option.Some "Manual conflict resolutions submitted.", Option.Some(stepId, resolutions))
                         | PromotionSetCommand.Apply approvalPolicies -> return! this.ApplyPromotionSet(approvalPolicies, eventMetadata)
                         | PromotionSetCommand.DeleteLogical (force, deleteReason) ->

@@ -118,18 +118,11 @@ type PromotionSetCommandValidationTests() =
     [<Test>]
     member _.ConflictResolutionPrecheckHidesStateBeforeStatusAndAttemptChecks() =
         let correlationId = "corr-hidden-conflict"
-
-        let hiddenBlockedWrongAttempt =
-            { existingPromotionSet PromotionSetStatus.Blocked StepsComputationStatus.ComputeFailed with StepsComputationAttempt = 3 }
-
+        let hiddenBlocked = existingPromotionSet PromotionSetStatus.Blocked StepsComputationStatus.ComputeFailed
         let hiddenNotBlocked = existingPromotionSet PromotionSetStatus.Ready StepsComputationStatus.Computed
-        let missing = PromotionSetDto.Default
-
-        let hiddenBlockedError = PromotionSet.tryGetConflictResolutionPrecheckError false hiddenBlockedWrongAttempt 99 correlationId
-
-        let hiddenNotBlockedError = PromotionSet.tryGetConflictResolutionPrecheckError false hiddenNotBlocked 1 correlationId
-
-        let missingError = PromotionSet.tryGetConflictResolutionPrecheckError false missing 1 correlationId
+        let hiddenBlockedError = PromotionSet.tryGetConflictResolutionPrecheckError false hiddenBlocked correlationId
+        let hiddenNotBlockedError = PromotionSet.tryGetConflictResolutionPrecheckError false hiddenNotBlocked correlationId
+        let missingError = PromotionSet.tryGetConflictResolutionPrecheckError false PromotionSetDto.Default correlationId
 
         for error in
             [
@@ -146,22 +139,13 @@ type PromotionSetCommandValidationTests() =
     member _.ConflictResolutionPrecheckKeepsObservableStateSpecificErrors() =
         let correlationId = "corr-visible-conflict"
         let notBlocked = existingPromotionSet PromotionSetStatus.Ready StepsComputationStatus.Computed
-        let blockedWrongAttempt = { existingPromotionSet PromotionSetStatus.Blocked StepsComputationStatus.ComputeFailed with StepsComputationAttempt = 3 }
-        let blockedMatchingAttempt = { blockedWrongAttempt with StepsComputationAttempt = 9 }
-
-        let notBlockedError = PromotionSet.tryGetConflictResolutionPrecheckError true notBlocked 1 correlationId
-
-        let wrongAttemptError = PromotionSet.tryGetConflictResolutionPrecheckError true blockedWrongAttempt 99 correlationId
-
-        let allowed = PromotionSet.tryGetConflictResolutionPrecheckError true blockedMatchingAttempt 9 correlationId
+        let blocked = existingPromotionSet PromotionSetStatus.Blocked StepsComputationStatus.ComputeFailed
+        let notBlockedError = PromotionSet.tryGetConflictResolutionPrecheckError true notBlocked correlationId
+        let allowed = PromotionSet.tryGetConflictResolutionPrecheckError true blocked correlationId
 
         match notBlockedError with
         | Option.Some graceError -> Assert.That(graceError.Error, Is.EqualTo("PromotionSet is not blocked for conflict resolution."))
         | Option.None -> Assert.Fail("Expected an observable non-blocked PromotionSet to keep the route-specific error.")
-
-        match wrongAttemptError with
-        | Option.Some graceError -> Assert.That(graceError.Error, Is.EqualTo("StepsComputationAttempt does not match current PromotionSet state."))
-        | Option.None -> Assert.Fail("Expected an observable wrong-attempt PromotionSet to keep the route-specific error.")
 
         Assert.That(allowed.IsNone, Is.True)
 
@@ -206,7 +190,7 @@ type PromotionSetCommandValidationTests() =
                 { FilePath = "src/app.fs"; Accepted = true; OverrideContentArtifactId = Option.None }
             ]
 
-        match PromotionSet.validateCommandForState [] dto (PromotionSetCommand.ResolveConflicts(Guid.NewGuid(), resolutions)) metadata with
+        match PromotionSet.validateCommandForState [] dto (PromotionSetCommand.ResolveConflicts(Guid.NewGuid(), "blocked", resolutions)) metadata with
         | Ok _ -> Assert.Fail("Expected resolve validation to fail when PromotionSet is not blocked.")
         | Error graceError -> Assert.That(graceError.Error, Is.EqualTo("PromotionSet is not blocked for conflict review."))
 
