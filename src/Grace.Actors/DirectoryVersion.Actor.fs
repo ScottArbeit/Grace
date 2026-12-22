@@ -48,6 +48,63 @@ open Azure.Storage
 /// Groups Orleans actor helpers for directory version keys, proxies, state, or workflow transitions.
 module DirectoryVersion =
 
+    /// Publishes a finished directory archive after copying child entries and stored file payloads.
+    let internal buildZip
+        (directoryVersionId: DirectoryVersionId)
+        (children: seq<DirectoryVersionId>)
+        (files: seq<FileVersion>)
+        (openChild: DirectoryVersionId -> Task<Stream>)
+        (openFile: FileVersion -> Task<Stream option>)
+        (publish: Stream -> BlobUploadOptions -> Task<unit>)
+        =
+        task {
+            let zipFileName = $"{directoryVersionId}.zip"
+            let tempZipPath = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName())
+            use output = new FileStream(tempZipPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.DeleteOnClose)
+            use archive = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen = true)
+
+            // ZIP stores local wall time. Use the first representable date on every build.
+            let copyEntry path comment (input: Stream) =
+                task {
+                    let entry = archive.CreateEntry(path, CompressionLevel.NoCompression)
+                    entry.LastWriteTime <- DateTimeOffset(1980, 1, 1, 0, 0, 0, TimeSpan.Zero)
+                    entry.Comment <- comment
+                    use destination = entry.Open()
+                    do! input.CopyToAsync(destination)
+                }
+
+            // Child production can finish in any order. Only the immutable IDs determine traversal.
+            for child in children |> Seq.sort do
+                use! childStream = openChild child
+                use childZip = new ZipArchive(childStream, ZipArchiveMode.Read)
+
+                // The child already wrote a stable order. Reordering by path would seek back and forth through the Blob.
+                for entry in childZip.Entries do
+                    if not (String.IsNullOrEmpty(entry.Name)) then
+                        use input = entry.Open()
+                        do! copyEntry entry.FullName entry.Comment input
+
+            for file in
+                files
+                |> Seq.sortWith (fun a b -> String.CompareOrdinal(a.RelativePath, b.RelativePath)) do
+                match! openFile file with
+                | None -> raise (NormalFileMaterialization.missingZipSource ())
+                | Some stream ->
+                    use input = stream
+                    do! copyEntry file.RelativePath file.GetObjectFileName input
+
+            // Flush the central directory before describing and publishing these exact bytes.
+            archive.Dispose()
+            output.Position <- 0L
+            let! sha256, blake3 = computeHashesForFile output zipFileName
+            output.Position <- 0L
+            let metadata = Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            metadata["zip_sha256hash"] <- sha256
+            metadata["zip_blake3hash"] <- blake3
+            metadata["zip_size"] <- string output.Length
+            do! publish output (BlobUploadOptions(Metadata = metadata))
+        }
+
     /// Result of validating a single whole-file content reference.
     type FileValidationResult =
         | Valid of fileVersion: FileVersion * computedSha256Hash: Sha256Hash * computedBlake3Hash: Blake3Hash * elapsedMs: float
@@ -2142,99 +2199,49 @@ module DirectoryVersion =
                 this.correlationId <- correlationId
                 let directoryVersion = directoryVersionDto.DirectoryVersion
 
-                /// Creates a .zip file containing the file contents of the directory version.
-                let createDirectoryVersionZipFile
-                    (repositoryDto: RepositoryDto)
-                    (zipFileBlobName: string)
-                    (directoryVersionId: DirectoryVersionId)
-                    (subdirectoryVersionIds: List<DirectoryVersionId>)
-                    (fileVersions: IEnumerable<FileVersion>)
-                    =
-
+                /// Ensure all child archives exist before composing the parent.
+                let createDirectoryVersionZipFile (repositoryDto: RepositoryDto) (target: BlockBlobClient) =
                     task {
-                        let zipFileName = $"{directoryVersionId}.zip"
-                        let tempZipPath = Path.Combine(Path.GetTempPath(), zipFileName)
+                        do!
+                            Parallel.ForEachAsync(
+                                directoryVersion.Directories,
+                                Constants.ParallelOptions,
+                                fun child _ ->
+                                    ValueTask(
+                                        task {
+                                            let proxy = DirectoryVersion.CreateActorProxy child directoryVersion.RepositoryId correlationId
+                                            let! _ = proxy.GetZipFileUri correlationId
+                                            ()
+                                        }
+                                    )
+                            )
 
-                        try
-                            // Step 1: Create the ZIP archive.
-                            use zipToCreate = new FileStream(tempZipPath, FileMode.Create, FileAccess.Write, FileShare.None, (64 * 1024))
-                            use archive = new ZipArchive(zipToCreate, ZipArchiveMode.Create)
+                        let openChild child =
+                            task {
+                                let! client = getAzureBlobClient repositoryDto (getZipFileBlobName child) correlationId
+                                return! client.OpenReadAsync()
+                            }
 
-                            let zipFileUris = new ConcurrentDictionary<DirectoryVersionId, UriWithSharedAccessSignature>()
+                        let openWholeFile file =
+                            task {
+                                let! client = getReadableAzureBlobClientForFileVersion repositoryDto file correlationId
+                                let! exists = client.ExistsAsync()
 
-                            // Step 2: Ensure that .zip files exist for all subdirectories, in parallel.
-                            do!
-                                Parallel.ForEachAsync(
-                                    subdirectoryVersionIds,
-                                    Constants.ParallelOptions,
-                                    fun subdirectoryVersionId ct ->
-                                        ValueTask(
-                                            task {
-                                                // Call the subdirectory actor to get the .zip file URI, which will create the .zip file if it doesn't already exist.
-                                                let subdirectoryActorProxy =
-                                                    DirectoryVersion.CreateActorProxy
-                                                        subdirectoryVersionId
-                                                        directoryVersionDto.DirectoryVersion.RepositoryId
-                                                        correlationId
+                                if exists.Value then
+                                    let! stream = client.OpenReadAsync()
+                                    return Some stream
+                                else
+                                    return None
+                            }
 
-                                                let! subdirectoryZipFileUri = subdirectoryActorProxy.GetZipFileUri correlationId
-                                                zipFileUris[subdirectoryVersionId] <- subdirectoryZipFileUri
-                                            }
-                                        )
-                                )
+                        let publish (stream: Stream) (options: BlobUploadOptions) =
+                            task {
+                                let! _ = target.UploadAsync(stream, options)
+                                ()
+                            }
 
-                            // Step 3: Process the subdirectories of the current directory one at a time, because we need to add entries to the .zip file one at a time.
-                            for subdirectoryVersionId in subdirectoryVersionIds do
-                                // Get an Azure Blob Client for the .zip file.
-                                let subdirectoryZipFileName = getZipFileBlobName subdirectoryVersionId
-                                let! subdirectoryZipFileClient = getAzureBlobClient repositoryDto subdirectoryZipFileName correlationId
-
-                                // Copy the contents of the subdirectory's .zip file to the new .zip we're creating.
-                                use! subdirectoryZipFileStream = subdirectoryZipFileClient.OpenReadAsync()
-                                use subdirectoryZipArchive = new ZipArchive(subdirectoryZipFileStream, ZipArchiveMode.Read)
-
-                                for entry in subdirectoryZipArchive.Entries do
-                                    if not (String.IsNullOrEmpty(entry.Name)) then
-                                        // Using CompressionLevel.NoCompression because the files are already GZipped.
-                                        // We're just using .zip as an archive format for already-compressed files.
-                                        let newEntry = archive.CreateEntry(entry.FullName, CompressionLevel.NoCompression)
-                                        newEntry.Comment <- entry.Comment
-                                        use entryStream = entry.Open()
-                                        use newEntryStream = newEntry.Open()
-                                        do! entryStream.CopyToAsync(newEntryStream)
-
-                            // Step 4: Process the files in the current directory.
-                            for fileVersion in fileVersions do
-
-                                let! fileBlobClient = getReadableAzureBlobClientForFileVersion repositoryDto fileVersion correlationId
-                                let! existsResult = fileBlobClient.ExistsAsync()
-
-                                if existsResult.Value = true then
-                                    use! fileStream = fileBlobClient.OpenReadAsync()
-                                    let zipEntry = archive.CreateEntry(fileVersion.RelativePath, CompressionLevel.NoCompression)
-                                    zipEntry.Comment <- fileVersion.GetObjectFileName
-                                    use zipEntryStream = zipEntry.Open()
-                                    do! fileStream.CopyToAsync(zipEntryStream)
-
-                            // Step 5: Upload the new ZIP to Azure Blob Storage
-                            archive.Dispose() // Dispose the archive before uploading to ensure it's properly flushed to the disk.
-                            let! zipFileBlobClient = getAzureBlobClient repositoryDto zipFileBlobName correlationId
-                            use tempZipFileStream = File.OpenRead(tempZipPath)
-                            let! sha256, blake3 = computeHashesForFile tempZipFileStream zipFileName
-                            let size = tempZipFileStream.Length
-                            tempZipFileStream.Position <- 0L
-
-                            let metadata = Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-                            metadata["zip_sha256hash"] <- sha256
-                            metadata["zip_blake3hash"] <- blake3
-                            metadata["zip_size"] <- string size
-
-                            let options = BlobUploadOptions(Metadata = metadata)
-                            let! response = zipFileBlobClient.UploadAsync(tempZipFileStream, options)
-                            ()
-                        finally
-                            // Step 5: Delete the local ZIP file
-                            if File.Exists(tempZipPath) then File.Delete(tempZipPath)
+                        let openFile = NormalFileMaterialization.openZipSource repositoryDto openWholeFile correlationId
+                        do! buildZip directoryVersion.DirectoryVersionId directoryVersion.Directories directoryVersion.Files openChild openFile publish
                     }
 
                 task {
@@ -2259,13 +2266,7 @@ module DirectoryVersion =
                         logToConsole
                             $"In GetZipFileUri: Creating .zip file for DirectoryVersionId: {directoryVersion.DirectoryVersionId}; RelativePath: {directoryVersion.RelativePath}."
 
-                        do!
-                            createDirectoryVersionZipFile
-                                repositoryDto
-                                blobName
-                                directoryVersion.DirectoryVersionId
-                                directoryVersion.Directories
-                                directoryVersion.Files
+                        do! createDirectoryVersionZipFile repositoryDto zipFileBlobClient
 
                         // Schedule a reminder to delete the .zip file after the cache days have passed.
                         let deletionReminderState: PhysicalDeletionReminderState =

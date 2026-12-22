@@ -72,6 +72,17 @@ module Notification =
 
     let private defaultAzureCredential = lazy (DefaultAzureCredential())
 
+    /// A confirmed absent source used to leave Commit processing running. Keep that behavior without publishing a partial ZIP.
+    let internal warmCommitZip (directoryId: DirectoryVersionId) (request: Task<Uri>) =
+        task {
+            try
+                let! _ = request
+                ()
+            with
+            | :? System.IO.FileNotFoundException as ex when Grace.Actors.NormalFileMaterialization.isMissingZipSource ex ->
+                log.LogWarning("Skipped Commit ZIP for {DirectoryVersionId} because source content is missing.", directoryId)
+        }
+
     /// Builds the SignalR group key for same-branch Reference notifications without colliding with raw GUID groups.
     let internal currentBranchGroupKey (repositoryId: RepositoryId) (branchId: BranchId) = $"current-branch:{repositoryId:N}:{branchId:N}"
 
@@ -2162,7 +2173,7 @@ module Notification =
 
                             if exists then
                                 // Create the zip file for this directory version.
-                                let! zipFileUri = directoryVersionActorProxy.GetZipFileUri correlationId
+                                do! warmCommitZip directoryId (directoryVersionActorProxy.GetZipFileUri correlationId)
 
                                 // Create the diff between the new commit and the previous commit.
                                 let! latestTwoCommits = getCommits repositoryId branchId 2 correlationId

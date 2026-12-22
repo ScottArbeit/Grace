@@ -46,6 +46,7 @@
         <Compile Include="NamedSection.Actor.fs" />
         <Compile Include="ManifestContributionAccounting.Actor.fs" />
         <Compile Include="DedupeIndex.Actor.fs" />
+        <Compile Include="NormalFileMaterialization.Actor.fs" />
         <Compile Include="DirectoryVersion.Actor.fs" />
         <Compile Include="Reference.Actor.fs" />
         <Compile Include="Branch.Actor.fs" />
@@ -108,6 +109,7 @@
 
     <ItemGroup>
         <InternalsVisibleTo Include="Grace.Server.Tests" />
+        <InternalsVisibleTo Include="Grace.Server" />
         <InternalsVisibleTo Include="Grace.Server.Unit.Tests" />
     </ItemGroup>
 

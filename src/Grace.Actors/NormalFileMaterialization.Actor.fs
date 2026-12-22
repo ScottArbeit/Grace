@@ -1,8 +1,7 @@
-namespace Grace.Server
+namespace Grace.Actors
 
 open Azure
 open Azure.Storage.Blobs.Models
-open Grace.Actors
 open Grace.Actors.Extensions.ActorProxy
 open Grace.Actors.Services
 open Grace.Shared
@@ -19,8 +18,20 @@ open System.Security.Cryptography
 open System.Threading
 open System.Threading.Tasks
 
-/// Contains Grace Server normal file materialization behavior and supporting helpers.
+/// Verifies stored file content for downloads and directory archives.
 module internal NormalFileMaterialization =
+
+    [<Literal>]
+    let private missingSourceKey = "Grace.DirectoryVersion.MissingZipSource"
+
+    /// Use the Orleans exception codec so the missing-source distinction survives a remote actor call.
+    let missingZipSource () =
+        let error = FileNotFoundException("Cannot build the directory ZIP because a source file is missing from storage.")
+        error.Data[ missingSourceKey ] <- true
+        error
+
+    /// Do not suppress other filesystem or provider failures during Commit warmup.
+    let isMissingZipSource (error: FileNotFoundException) = Object.Equals(error.Data[missingSourceKey], true)
 
     /// Represents object payload reader used by Grace Server APIs and background services.
     type ObjectPayloadReader = string -> CorrelationId -> CancellationToken -> Task<Result<byte array, GraceError>>
@@ -63,6 +74,9 @@ module internal NormalFileMaterialization =
             gzipStream.Write(bytes, 0, bytes.Length)
 
         compressed.ToArray()
+
+    /// ZIP entries and whole-file projections carry the same raw binary or gzip text bytes.
+    let private storagePayload (file: FileVersion) bytes = if file.IsBinary then bytes else gzipBytes bytes
 
     /// Implements complete content block storage placement for the server request pipeline.
     let private completeContentBlockStoragePlacement (placement: ContentBlockStoragePlacement) =
@@ -436,8 +450,7 @@ module internal NormalFileMaterialization =
                 match fileVersion.ContentReference.ReferenceType with
                 | FileContentReferenceType.WholeFileContent -> return Ok()
                 | FileContentReferenceType.FileManifest ->
-                    let storagePayload = if fileVersion.IsBinary then bytes else gzipBytes bytes
-                    return! writeWholeFileObjectPayload objectKey storagePayload correlationId cancellationToken
+                    return! writeWholeFileObjectPayload objectKey (storagePayload fileVersion bytes) correlationId cancellationToken
                 | unsupported ->
                     return
                         Error(
@@ -485,7 +498,17 @@ module internal NormalFileMaterialization =
                 return Error(error correlationId "Normal file content materialization cannot use an unknown object storage provider.")
         }
 
-    /// Implements azure content block placement payload reader for the server request pipeline.
+    /// Read from the finalized placement, leaving provider failures intact for the caller.
+    let private readPlacedBlock placement _ correlationId (cancellationToken: CancellationToken) =
+        task {
+            match! getAzureContentBlockClientForPlacement placement correlationId with
+            | Error error -> return Error error
+            | Ok blobClient ->
+                let! download = blobClient.DownloadContentAsync(cancellationToken)
+                return Ok(download.Value.Content.ToArray())
+        }
+
+    /// Preserve the existing error response for single-file downloads.
     let private azureContentBlockPlacementPayloadReader
         (placement: ContentBlockStoragePlacement)
         (contentBlockAddress: ContentBlockAddress)
@@ -494,11 +517,7 @@ module internal NormalFileMaterialization =
         =
         task {
             try
-                match! getAzureContentBlockClientForPlacement placement correlationId with
-                | Error error -> return Error error
-                | Ok blobClient ->
-                    let! download = blobClient.DownloadContentAsync(cancellationToken)
-                    return Ok(download.Value.Content.ToArray())
+                return! readPlacedBlock placement contentBlockAddress correlationId cancellationToken
             with
             | :? RequestFailedException as ex ->
                 return
@@ -538,6 +557,45 @@ module internal NormalFileMaterialization =
                     )
             | None -> return Ok(found |> Array.choose id)
         }
+
+    /// Read the authoritative manifest even when a previous download has left a whole-file projection.
+    let openZipSourceWithReaders
+        (openWhole: FileVersion -> Task<Stream option>)
+        resolve
+        (read: ContentBlockPlacementPayloadReader)
+        correlationId
+        (file: FileVersion)
+        =
+        task {
+            if
+                isNull (box file.ContentReference)
+                || file.ContentReference.ReferenceType = FileContentReferenceType.WholeFileContent
+            then
+                return! openWhole file
+            else
+                // Only an absent payload at the recorded placement is a confirmed missing source.
+                let readBlock placement address correlation token =
+                    task {
+                        try
+                            return! read placement address correlation token
+                        with
+                        | :? RequestFailedException as ex when ex.Status = 404 && ex.ErrorCode = "BlobNotFound" -> return raise (missingZipSource ())
+                    }
+
+                let unverifiable () = IOException("Cannot build the directory ZIP because source content could not be verified.")
+
+                match validateFileVersionShape file correlationId, file.ContentReference.ReferenceType, file.ContentReference.Manifest with
+                | Ok (), FileContentReferenceType.FileManifest, Some manifest ->
+                    match! materializeManifestBytes file manifest resolve readBlock correlationId CancellationToken.None with
+                    | Ok bytes -> return Some(new MemoryStream(storagePayload file bytes, writable = false) :> Stream)
+                    | Error _ -> return raise (unverifiable ())
+                | _ -> return raise (unverifiable ())
+        }
+
+    /// Resolve the same Repository, path and manifest scope as the single-file download.
+    let openZipSource repository openWhole correlationId (file: FileVersion) =
+        let resolve = finalizedManifestMetadataResolver repository file.RelativePath
+        openZipSourceWithReaders openWhole resolve readPlacedBlock correlationId file
 
     /// Implements materialize for download for the server request pipeline.
     let materializeForDownload (repositoryDto: RepositoryDto) (authorizedScope: string) (fileVersion: FileVersion) objectKey correlationId cancellationToken =
