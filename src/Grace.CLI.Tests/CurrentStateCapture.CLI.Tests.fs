@@ -340,6 +340,38 @@ module CurrentStateCaptureCliTests =
 
         updatedStatus, uploadedDirectoryVersions
 
+    /// Checks that Save records the size of the content it hashes, including when a file link has zero length on Windows.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let FileVersionSizeMatchesHashedBytes (useLink: bool) =
+        withTempRepo (fun root _ ->
+            let path = Path.Combine(root, "content.txt")
+            let bytes = Encoding.UTF8.GetBytes("followed bytes")
+            File.WriteAllBytes(path, bytes)
+
+            if useLink then
+                try
+                    File.CreateSymbolicLink(Path.Combine(root, "link.txt"), path)
+                    |> ignore
+                with
+                | :? IOException as ex when
+                    OperatingSystem.IsWindows()
+                    && ex.HResult = 0x80070522
+                    ->
+                    Assert.Ignore("Windows requires permission to create file symlinks.")
+
+            let relativePath = if useLink then RelativePath "link.txt" else RelativePath "content.txt"
+            let previousStatus = (readGraceStatusFile ()).GetAwaiter().GetResult()
+            let _, versions = buildSaveDirectoryVersions previousStatus Array.empty
+
+            let file =
+                versions
+                |> Seq.collect (fun version -> version.Files)
+                |> Seq.find (fun file -> file.RelativePath = relativePath)
+
+            Assert.That(file.Sha256Hash, Is.EqualTo(sha256Hash bytes))
+            Assert.That(file.Size, Is.EqualTo(bytes.LongLength)))
+
     /// Asserts that every directory version carries the owner, organization, and repository the CLI is configured for.
     let private assertConfiguredIdentity (configuration: GraceConfiguration) (directoryVersions: DirectoryVersion seq) =
         for directoryVersion in directoryVersions do

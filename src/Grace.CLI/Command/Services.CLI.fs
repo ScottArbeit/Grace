@@ -1235,7 +1235,7 @@ module Services =
                             sha256Hash
                             blake3Hash
                             isBinary
-                            fileInfo.Length
+                            stream.Length
                             (Instant.FromDateTimeUtc(fileInfo.LastWriteTimeUtc))
                             true
                             fileInfo.LastWriteTimeUtc
@@ -1339,7 +1339,7 @@ module Services =
                             sha256Hash
                             blake3Hash
                             isBinary
-                            fileInfo.Length
+                            stream.Length
                             (Instant.FromDateTimeUtc(fileInfo.LastWriteTimeUtc))
                             true
                             fileInfo.LastWriteTimeUtc
