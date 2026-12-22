@@ -475,9 +475,9 @@ type PromotionSetSerializationTests() =
                     let readDetails index =
                         use json = JsonDocument.Parse(unbox<string> document.Document.Value)
 
-                        json.RootElement.GetProperty("State").[index]
-                            .GetProperty("BlockedDetails")
-                            .Clone()
+                        let state = json.RootElement.GetProperty("State")
+                        let blockedEvent = state[index]
+                        blockedEvent.GetProperty("BlockedDetails").Clone()
 
                     let saved = readDetails 3
 
