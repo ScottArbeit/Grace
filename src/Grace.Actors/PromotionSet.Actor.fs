@@ -333,6 +333,11 @@ module PromotionSet =
             | PromotionSetEventType.Blocked (reason, artifact) -> Some(item, reason, artifact)
             | _ -> Option.None)
 
+    /// Match inspection requests the same way the merge matches manual decisions.
+    let private matchesPath requested actual =
+        not (String.IsNullOrEmpty requested)
+        && String.Equals(normalizeFilePath requested, normalizeFilePath actual, StringComparison.OrdinalIgnoreCase)
+
     /// Reject stale or duplicate commands before applying any events.
     let internal validateCommandForState
         (existingEvents: seq<StoredPromotionSetEvent>)
@@ -852,7 +857,7 @@ module PromotionSet =
                                             Accepted =
                                                 analysis.ProposedResolution
                                                 |> Option.bind (fun outcome -> outcome.Accepted)
-                                            Analysis = if entry.RelativePath = path then Some analysis else Option.None
+                                            Analysis = if matchesPath path entry.RelativePath then Some analysis else Option.None
                                         })
                                     report.inventory
                                     report.conflicts
@@ -2142,6 +2147,52 @@ module PromotionSet =
                         )
             }
 
+        /// Replaying earlier steps can create a fresh root for identical content.
+        member private this.SameRootContent(saved: DirectoryVersionId, current: DirectoryVersionId) =
+            let identity id =
+                task {
+                    let! dto =
+                        (DirectoryVersion.CreateActorProxy id promotionSetDto.RepositoryId this.correlationId)
+                            .Get this.correlationId
+
+                    let root = dto.DirectoryVersion
+
+                    if dto.DeletedAt.IsSome
+                       || root.DirectoryVersionId <> id
+                       || root.RepositoryId <> promotionSetDto.RepositoryId
+                       || String.IsNullOrWhiteSpace root.Sha256Hash
+                       || String.IsNullOrWhiteSpace root.Blake3Hash then
+                        return Option.None
+                    else
+                        return Some(root.Sha256Hash, root.Blake3Hash)
+                }
+
+            task {
+                if saved = current then
+                    return true
+                elif saved = DirectoryVersionId.Empty
+                     || current = DirectoryVersionId.Empty then
+                    return false
+                else
+                    let! previous = identity saved
+                    let! actual = identity current
+                    return previous.IsSome && previous = actual
+            }
+
+        /// Drop stale choices before validating artifacts. Normal recomputation records any remaining conflicts.
+        member private this.CurrentDecisions(inputs: BlockedInputs, step: PromotionSetStep, accumulated, decisions: ConflictResolutionDecision list) =
+            task {
+                let! sameBase = this.SameRootContent(inputs.Base, step.OriginalBaseDirectoryVersionId)
+                let! sameIncoming = this.SameRootContent(inputs.Incoming, step.OriginalPromotion.DirectoryVersionId)
+                let! sameAccumulated = this.SameRootContent(inputs.Accumulated, accumulated)
+
+                return
+                    if sameBase && sameIncoming && sameAccumulated then
+                        Some decisions
+                    else
+                        Option.None
+            }
+
         /// Coordinates recompute steps logic for the PromotionSet actor.
         member private this.RecomputeSteps
             (
@@ -2154,6 +2205,16 @@ module PromotionSet =
                     return this.BuildError("PromotionSet steps are already computing.", metadata.CorrelationId)
                 else
                     let! currentTerminalReferenceId, targetBaseDirectoryVersionId = this.GetCurrentTerminalPromotion()
+
+                    // RecomputeStarted replaces the projected terminal, so capture the inspected inputs first.
+                    let inspectedInputs =
+                        match manualResolution with
+                        | Some (stepId, _) when promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId = Some currentTerminalReferenceId ->
+                            latestBlock state.State
+                            |> Option.bind (fun (item, _, _) -> System.Text.Json.Serialization.Skippable.toOption item.BlockedDetails)
+                            |> Option.filter (fun details -> details.StepId = stepId)
+                            |> Option.bind (fun details -> System.Text.Json.Serialization.Skippable.toOption details.Inputs)
+                        | _ -> Option.None
 
                     if manualResolution.IsNone
                        && promotionSetDto.StepsComputationStatus = StepsComputationStatus.Computed
@@ -2199,10 +2260,11 @@ module PromotionSet =
                                 | Ok hydratedStep ->
                                     let computedAgainstBaseDirectoryVersionId = currentHeadDirectoryVersionId
 
-                                    let manualDecisionsForStep =
-                                        match manualResolution with
-                                        | Option.Some (resolvedStepId, decisions) when resolvedStepId = hydratedStep.StepId -> Option.Some decisions
-                                        | _ -> Option.None
+                                    let! manualDecisionsForStep =
+                                        match manualResolution, inspectedInputs with
+                                        | Some (resolvedStepId, decisions), Some inputs when resolvedStepId = hydratedStep.StepId ->
+                                            this.CurrentDecisions(inputs, hydratedStep, computedAgainstBaseDirectoryVersionId, decisions)
+                                        | _ -> Task.FromResult Option.None
 
                                     let hasManualOverride =
                                         manualDecisionsForStep
@@ -2761,7 +2823,7 @@ module PromotionSet =
                             let page =
                                 if not (String.IsNullOrEmpty request.Path) then
                                     entries
-                                    |> List.filter (fun e -> e.RelativePath = request.Path)
+                                    |> List.filter (fun e -> matchesPath request.Path e.RelativePath)
                                 elif request.PageSize = 0 then
                                     entries
                                 else

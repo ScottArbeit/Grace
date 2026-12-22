@@ -295,6 +295,10 @@ type PromotionSetSerializationTests() =
 
     /// Start with only Created. The actor must write its first failed computation before any StepsUpdated.
     [<TestCase("binary");
+      TestCase("moved");
+      TestCase("same-content");
+      TestCase("new-reference");
+      TestCase("changed-content");
       TestCase("three");
       TestCase("nested");
       TestCase("mixed");
@@ -322,6 +326,7 @@ type PromotionSetSerializationTests() =
                     "private." + String.replicate 17000 "x"
                 ]
             | "mixed" -> [ "private.bin"; "private.txt" ]
+            | "nested" -> [ "nested/private.bin" ]
             | _ -> [ "private.bin" ]
 
         let id, repo, target = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
@@ -336,6 +341,8 @@ type PromotionSetSerializationTests() =
             }
 
         let original, receiving = promotion (), promotion ()
+        let mutable terminal = receiving
+        let equivalentRoot = Guid.NewGuid()
 
         let input =
             { promotion () with
@@ -395,7 +402,7 @@ type PromotionSetSerializationTests() =
                     box (
                         ActorTestHarness.turnGated<IFirstBlockedBranchActor> turns grainId
                         <| ActorTestHarness.dispatchProxy<IBranchActor> (fun _ _ ->
-                            box (Task.FromResult { Grace.Types.Branch.BranchDto.Default with BasedOn = receiving }))
+                            box (Task.FromResult { Grace.Types.Branch.BranchDto.Default with BasedOn = terminal }))
                     )
                 elif kind = typeof<IRepositoryActor> then
                     box (
@@ -432,11 +439,17 @@ type PromotionSetSerializationTests() =
                     let hash =
                         String.replicate
                             64
-                            (if root = original.DirectoryId then "a"
-                             elif key = first.DirectoryId then "d"
-                             elif key = second.DirectoryId then "e"
-                             elif root = receiving.DirectoryId then "b"
-                             else "c")
+                            (if root = original.DirectoryId then
+                                 "a"
+                             elif key = first.DirectoryId then
+                                 "d"
+                             elif key = second.DirectoryId then
+                                 "e"
+                             elif root = receiving.DirectoryId
+                                  || root = equivalentRoot then
+                                 "b"
+                             else
+                                 "c")
 
                     let add path binary =
                         directory.Files.Add(FileVersion(RelativePath = path, IsBinary = binary, Sha256Hash = hash, Blake3Hash = hash, Size = 1L))
@@ -450,7 +463,7 @@ type PromotionSetSerializationTests() =
                             directory.Directories.Add childIds[key]
                         else
                             directory.RelativePath <- "nested"
-                            add "PRIVATE.BIN" true
+                            add "NESTED/PRIVATE.BIN" true
 
                     let entries =
                         directory.Files
@@ -482,7 +495,11 @@ type PromotionSetSerializationTests() =
                                 if scenario = "nested" then
                                     let child = DirectoryVersion(RepositoryId = repo, DirectoryVersionId = childIds[key], RelativePath = "nested")
 
-                                    for path in [ "private.bin"; "PRIVATE.BIN" ] do
+                                    for path in
+                                        [
+                                            "nested/private.bin"
+                                            "NESTED/PRIVATE.BIN"
+                                        ] do
                                         child.Files.Add(FileVersion(RelativePath = path, IsBinary = true, Sha256Hash = hash, Blake3Hash = hash, Size = 1L))
 
                                     box (
@@ -641,7 +658,7 @@ type PromotionSetSerializationTests() =
                         reads <- 0
                         let! nested = restarted.InspectConflicts request "nested"
                         Assert.That(nested.Value.Complete, Is.True)
-                        Assert.That(nested.Value.Entries.Head.RelativePath, Is.EqualTo "private.bin")
+                        Assert.That(nested.Value.Entries.Head.RelativePath, Is.EqualTo "nested/private.bin")
                         Assert.That(reads, Is.EqualTo 6)
                         Assert.That(recursiveReads, Is.EqualTo previousRecursive)
                         let reportId = Guid.NewGuid()
@@ -668,7 +685,7 @@ type PromotionSetSerializationTests() =
                             else
                                 let analysis =
                                     {
-                                        FilePath = "private.bin"
+                                        FilePath = "nested/private.bin"
                                         OriginalHunks =
                                             [
                                                 { StartLine = 1; EndLine = 1; OursContent = "ours"; TheirsContent = "theirs" }
@@ -697,7 +714,7 @@ type PromotionSetSerializationTests() =
                         Assert.That(inventory.Head.Analysis.IsNone, Is.True)
                         Assert.That(inventory.Head.Proposed, Is.EqualTo(Some true))
                         Assert.That({ inventory.Head with Proposed = Option.None; Accepted = Option.None }, Is.EqualTo nested.Value.Entries.Head)
-                        let! selected, _, _ = read "private.bin" CancellationToken.None
+                        let! selected, _, _ = read @"NESTED\PRIVATE.BIN" CancellationToken.None
                         Assert.That(selected.Head.Analysis.Value.OriginalHunks.Head.OursContent, Is.EqualTo "ours")
                         Assert.That(selected.Head.Analysis.Value.ProposedResolution.Value.ModelResolution, Is.EqualTo "proposal")
                         Assert.That(reads, Is.EqualTo 6)
@@ -843,7 +860,7 @@ type PromotionSetSerializationTests() =
                             Is.EqualTo paths
                         )
 
-                        let! detail = restarted.InspectConflicts { request with Path = paths[105] } "path"
+                        let! detail = restarted.InspectConflicts { request with Path = paths[ 105 ].ToUpperInvariant() } "path"
                         Assert.That(detail.Value.Entries.Head.AccumulatedSha256.Value, Is.EqualTo(String.replicate 64 "e"))
                         unavailable <- true
                         let! partial = restarted.InspectConflicts request "missing"
@@ -857,6 +874,61 @@ type PromotionSetSerializationTests() =
                     let! stale = restarted.InspectConflicts request "stale"
                     Assert.That(stale.IsNone, Is.True)
                     Assert.That((readDetails 5).GetRawText(), Is.EqualTo(saved.GetRawText()))
+
+                    if
+                        List.contains
+                            scenario
+                            [
+                                "binary"
+                                "moved"
+                                "same-content"
+                                "new-reference"
+                                "changed-content"
+                            ] then
+                        terminal <-
+                            match scenario with
+                            | "moved" -> { receiving with ReferenceId = Guid.NewGuid(); DirectoryId = first.DirectoryId }
+                            | "new-reference" -> { receiving with ReferenceId = Guid.NewGuid() }
+                            | "same-content" -> { receiving with DirectoryId = equivalentRoot }
+                            | "changed-content" -> { receiving with DirectoryId = first.DirectoryId }
+                            | _ -> receiving
+
+                        // The local Branch fallback has no terminal Promotion. Replay a prior terminal
+                        // Reference to isolate a change of terminal identity with identical roots.
+                        if scenario = "new-reference" then
+                            let history = document.Activate().State
+                            history[4] <- { history[4] with Event = RecomputeStarted receiving.ReferenceId }
+                            document.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument history))
+
+                        let! resolver = activate ()
+                        // Only an accepted decision can trigger the missing override reason.
+                        let decision = { FilePath = paths.Head; Accepted = true; OverrideContentArtifactId = Option.None }
+
+                        let! _ =
+                            resolver.Handle (PromotionSetCommand.ResolveConflicts(details.StepId, "retry", [ decision ])) (EventMetadata.New "resolve" "tester")
+
+                        let latest = document.Activate().State |> Seq.last
+
+                        let expectedReason =
+                            if scenario = "binary" || scenario = "same-content" then
+                                BinaryConflictRequiresOverrideContent
+                            else
+                                BinaryConflictRequiresManualOverride
+
+                        Assert.That(latest.Metadata.CorrelationId, Is.EqualTo "resolve")
+                        Assert.That(latest.Event, Is.EqualTo(PromotionSetEventType.Blocked(expectedReason, Option.None)))
+
+                        let refreshed =
+                            latest.BlockedDetails
+                            |> System.Text.Json.Serialization.Skippable.toOption
+                            |> Option.get
+
+                        let actual =
+                            refreshed.Inputs
+                            |> System.Text.Json.Serialization.Skippable.toOption
+                            |> Option.get
+
+                        Assert.That(actual.Accumulated, Is.EqualTo terminal.DirectoryId)
 
                     if scenario = "three" then
                         let! retried = restarted.Get "after-retry"
