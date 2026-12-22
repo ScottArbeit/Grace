@@ -216,10 +216,17 @@ type ManifestContributionAccountingAspireTests() =
 
             Assert.That(finalizedSession.FinalizedManifestAddress, Is.EqualTo(Some manifest.ManifestAddress))
 
+            let payload = RestartDurabilityHelpers.pseudoRandomBytes 220000
+            payload[0] <- 11uy
+
+            let sha256 =
+                System.Security.Cryptography.SHA256.HashData(payload)
+                |> Convert.ToHexStringLower
+
             let fileVersion =
                 FileVersion.CreateWithHashes
                     (RelativePath(RestartDurabilityHelpers.exactUploadScope uploadSessionId))
-                    (Sha256Hash(String.replicate 64 "d"))
+                    (Sha256Hash sha256)
                     (Blake3Hash manifest.FileContentHash)
                     String.Empty
                     true
