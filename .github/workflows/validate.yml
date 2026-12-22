@@ -248,7 +248,7 @@ jobs:
 
   # The full job runs on Linux, where every Windows filesystem test skips. This job runs Grace.CLI.Tests on Windows
   # and fails if any test is skipped. Tests in the NonWindows category assert Linux and macOS behavior, so they are
-  # left out here rather than skipped.
+  # left out here rather than skipped. The job also runs four mocked storage diagnostic suites.
   windows-cli:
     runs-on: windows-latest
     timeout-minutes: 30
@@ -265,7 +265,7 @@ jobs:
         env:
           NuGetPackageSourceCredentials_github: Username=${{ github.actor }};Password=${{ secrets.GITHUB_TOKEN }}
         run: dotnet build src/Grace.CLI.Tests/Grace.CLI.Tests.fsproj --configuration Release
-      - name: Run Grace.CLI.Tests on Windows with no skips allowed
+      - name: Run Grace.CLI.Tests with no skips and test storage diagnostic scripts on Windows
         run: |
           $results = Join-Path $env:RUNNER_TEMP "windows-cli"
           dotnet test src/Grace.CLI.Tests/Grace.CLI.Tests.fsproj --configuration Release --no-build `
@@ -274,6 +274,13 @@ jobs:
           $testExit = $LASTEXITCODE
           $summary = ./scripts/test-results.ps1 -TrxPath (Join-Path $results "windows-cli.trx")
           if ($testExit -ne 0 -or -not $summary.Ok) { exit 1 }
+
+          # Artifact and Library test replacement of a locked file on Windows.
+          foreach ($kind in 'directory-version', 'text-content', 'artifact', 'library-content') {
+            Write-Host "Running diagnose-$kind-size.Tests.ps1"
+            pwsh -NoProfile -File "./scripts/tests/diagnose-$kind-size.Tests.ps1"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
   # Main only: every push, nightly run, and manual run gets its own quick result for its exact commit: a Release build
   # and every non-hosted test project, with no Docker, Aspire, or Azure credentials.
