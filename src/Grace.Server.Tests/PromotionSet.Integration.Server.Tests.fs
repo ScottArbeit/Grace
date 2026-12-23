@@ -218,7 +218,7 @@ module private PromotionSetIntegrationHelpers =
         let parameters = scoped (ApplyPromotionSetParameters()) repositoryId promotionSetId
         postBadRequestContainsAsync "/promotion-set/apply" parameters expectedText
 
-    /// Requires conflict resolution to reject a failed set before processing any decisions.
+    /// Requires conflict resolution to reject a set that is not blocked.
     let resolveConflictsBadRequestAsync repositoryId promotionSetId stepId =
         let parameters = scoped (ResolvePromotionSetConflictsParameters()) repositoryId promotionSetId
         parameters.StepId <- stepId
@@ -356,7 +356,7 @@ module private PromotionBaseHelpers =
             return promotionSetId, response.StatusCode, body
         }
 
-    /// Asserts a refused input: 400 with `expectedMessage`, the set not applied, and Apply refused with the same message.
+    /// Only an eligible, visible Promotion can reach base verification and leave a failed computation.
     let assertRefusedAsync
         (repositoryId: string)
         (targetBranch: Branch.BranchDto)
@@ -372,8 +372,16 @@ module private PromotionBaseHelpers =
             let! promotionSet = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId $"{targetBranch.BranchId}"
             Assert.That(promotionSet.Status, Is.Not.EqualTo(PromotionSetStatus.Succeeded))
 
-            let! _ = PromotionSetIntegrationHelpers.applyBadRequestAsync repositoryId promotionSetId expectedMessage
-            return ()
+            if expectedMessage = Grace.Actors.PromotionSet.InputPromotionNotFoundMessage then
+                let! events = PromotionSetIntegrationHelpers.getEventsAsync repositoryId promotionSetId
+                PromotionSetIntegrationHelpers.assertEventSequence events promotionSetId [| "created" |]
+                Assert.That(promotionSet.Steps, Is.Empty)
+                Assert.That(promotionSet.Status, Is.EqualTo(PromotionSetStatus.Ready))
+                Assert.That(promotionSet.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.NotComputed))
+            else
+                Assert.That(promotionSet.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.ComputeFailed))
+                let! _ = PromotionSetIntegrationHelpers.applyBadRequestAsync repositoryId promotionSetId expectedMessage
+                return ()
         }
 
 /// Covers promotion set route scenarios.
@@ -413,15 +421,9 @@ type PromotionSetRouteIntegrationTests() =
             do! PromotionSetIntegrationHelpers.updateInputPromotionsAsync repositoryId promotionSetId [ firstPointer; secondPointer ]
 
             let! updated = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId targetBranchId
-            Assert.That(updated.Status, Is.EqualTo(PromotionSetStatus.Failed))
-            Assert.That(updated.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.ComputeFailed))
-
-            Assert.That(
-                updated.Steps
-                |> List.map (fun step -> step.OriginalPromotion),
-                Is.EqualTo([ firstPointer; secondPointer ])
-            )
-
+            Assert.That(updated.Status, Is.EqualTo(PromotionSetStatus.Ready))
+            Assert.That(updated.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.Computed))
+            Assert.That(updated.Steps, Is.Empty)
             Assert.That(updated.DeletedAt.IsNone, Is.True)
 
             let! eventsBeforeDelete = PromotionSetIntegrationHelpers.getEventsAsync repositoryId promotionSetId
@@ -433,19 +435,15 @@ type PromotionSetRouteIntegrationTests() =
                     "created"
                     "recomputeStarted"
                     "stepsUpdated"
-                    "inputPromotionsUpdated"
-                    "recomputeStarted"
-                    "recomputeFailed"
                 |]
 
-            let! _ = PromotionSetIntegrationHelpers.resolveConflictsBadRequestAsync repositoryId promotionSetId (string updated.Steps[0].StepId)
-
-            let! _ = PromotionSetIntegrationHelpers.applyBadRequestAsync repositoryId promotionSetId Grace.Actors.PromotionSet.InputPromotionNotFoundMessage
+            let! _ = PromotionSetIntegrationHelpers.resolveConflictsBadRequestAsync repositoryId promotionSetId (string (Guid.NewGuid()))
+            let! _ = PromotionSetIntegrationHelpers.applyBadRequestAsync repositoryId promotionSetId "PromotionSet does not have any steps to apply."
 
             do! PromotionSetIntegrationHelpers.deleteAsync repositoryId promotionSetId
             let! deleted = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId targetBranchId
-            Assert.That(deleted.Status, Is.EqualTo(PromotionSetStatus.Failed))
-            Assert.That(deleted.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.ComputeFailed))
+            Assert.That(deleted.Status, Is.EqualTo(updated.Status))
+            Assert.That(deleted.StepsComputationStatus, Is.EqualTo(updated.StepsComputationStatus))
             Assert.That(deleted.Steps, Is.EqualTo(updated.Steps))
             Assert.That(deleted.DeletedAt.IsSome, Is.True)
             Assert.That(deleted.DeleteReason, Is.EqualTo("integration lifecycle cleanup"))
@@ -459,11 +457,6 @@ type PromotionSetRouteIntegrationTests() =
                     "created"
                     "recomputeStarted"
                     "stepsUpdated"
-                    "inputPromotionsUpdated"
-                    "recomputeStarted"
-                    "recomputeFailed"
-                    "recomputeStarted"
-                    "recomputeFailed"
                     "logicalDeleted"
                 |]
         }
@@ -558,6 +551,158 @@ type PromotionSetRouteIntegrationTests() =
 
             Assert.That(mismatchedBody, Does.Not.Contain($"{receiving.BranchId}"))
             Assert.That(mismatchedBody, Does.Not.Contain($"{root.DirectoryVersionId}"))
+        }
+
+    /// A contributor can submit a visible Promotion. A private Promotion must look missing and leave the set unchanged.
+    [<Test>]
+    member _.HiddenPromotionInputsAnswerAsMissingAndStoreNothing() =
+        task {
+            let! repositoryId = BranchServerTestHelpers.createRepositoryAsync "PromotionInput"
+            do! BranchServerTestHelpers.setRepositoryVisibilityAsync repositoryId "Public"
+            let writerId = string (Guid.NewGuid())
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId writerId "RepositoryContributor"
+            use writer = BranchServerTestHelpers.createClientWithUserId writerId
+            let! mainId = BranchServerTestHelpers.stagingBranchId repositoryId
+            let! main = BranchServerTestHelpers.getBranchAsync repositoryId mainId
+
+            let! privateId =
+                BranchServerTestHelpers.createBranchWithVisibilityAsync Client repositoryId main $"PrivateInput{Guid.NewGuid():N}" "Private" "ContributorOwned"
+
+            let! receiving = BranchServerTestHelpers.waitForBranchAsync repositoryId privateId
+            do! BranchServerTestHelpers.enablePromotionAsync repositoryId receiving
+            do! BranchServerTestHelpers.enableAssignAsync repositoryId receiving
+            let! original = BranchServerTestHelpers.uploadTextFileAsync repositoryId "original.txt" $"original {Guid.NewGuid():N}"
+            let! addition = BranchServerTestHelpers.uploadTextFileAsync repositoryId "added.txt" $"added {Guid.NewGuid():N}"
+            let! baseRoot = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ original ]
+            let! assignedId = PromotionBaseHelpers.createReferenceAsync repositoryId "/branch/assign" receiving baseRoot
+            let! withBase = BranchServerTestHelpers.getBranchAsync repositoryId privateId
+
+            let! childId =
+                BranchServerTestHelpers.createBranchWithVisibilityAsync Client repositoryId withBase $"Child{Guid.NewGuid():N}" "Private" "ContributorOwned"
+
+            let! child = BranchServerTestHelpers.waitForBranchAsync repositoryId childId
+            Assert.That(child.BasedOn.ReferenceId, Is.EqualTo(assignedId))
+            let! root = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ original; addition ]
+            let! _ = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/commit" child root
+            let promotedId = Guid.NewGuid()
+
+            let! status, body =
+                BranchServerTestHelpers.promoteAsync (BranchServerTestHelpers.promoteParameters repositoryId withBase child assignedId promotedId root)
+
+            Assert.That(status, Is.EqualTo(HttpStatusCode.OK), body)
+            let! stored = BranchServerTestHelpers.getBranchAsync repositoryId privateId
+            Assert.That(stored.LatestPromotion.ReferenceId, Is.EqualTo(promotedId))
+
+            for promotion in
+                [
+                    withBase.LatestPromotion
+                    stored.LatestPromotion
+                ] do
+                Assert.That(promotion.Visibility, Is.EqualTo(Grace.Types.Visibility.ResourceVisibility.Private))
+                Assert.That(promotion.Ownership, Is.EqualTo(Grace.Types.Visibility.ResourceOwnership.ContributorOwned))
+
+            use! outside = BranchServerTestHelpers.getBranchResponseAsync writer repositoryId privateId
+            do! BranchServerTestHelpers.assertBadRequestGraceError (BranchError.getErrorMessage BranchError.BranchIdDoesNotExist) outside
+
+            let! branch = PromotionBaseHelpers.createBranchAsync repositoryId "InputDestination"
+            let! _ = PromotionBaseHelpers.createReferenceAsync repositoryId "/branch/assign" branch baseRoot
+            let branchId = string branch.BranchId
+            let hidden = { BranchId = receiving.BranchId; ReferenceId = promotedId; DirectoryVersionId = root.DirectoryVersionId }
+            let baseless = { hidden with ReferenceId = assignedId; DirectoryVersionId = baseRoot.DirectoryVersionId }
+
+            let! visible = BranchServerTestHelpers.createBasedPromotionAsync repositoryId "VisibleInput" [ original ] [ addition ]
+
+            let publicPointer =
+                {
+                    BranchId = visible.Receiving.BranchId
+                    ReferenceId = visible.PromotionReferenceId
+                    DirectoryVersionId = visible.PromotedRoot.DirectoryVersionId
+                }
+
+            Assert.That(visible.Receiving.LatestPromotion.Visibility, Is.EqualTo(Grace.Types.Visibility.ResourceVisibility.Public))
+            let missing = { publicPointer with ReferenceId = Guid.NewGuid() }
+
+            /// Submit the whole replacement and read back the state and event history.
+            let submit (client: HttpClient) label setId pointers =
+                task {
+                    let parameters = UpdatePromotionSetInputPromotionsParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- organizationId
+                    parameters.RepositoryId <- repositoryId
+                    parameters.PromotionSetId <- setId
+                    parameters.PromotionPointers <- pointers
+                    parameters.CorrelationId <- generateCorrelationId ()
+                    use! response = client.PostAsync("/promotion-set/update-input-promotions", createJsonContent parameters)
+                    let! responseBody = response.Content.ReadAsStringAsync()
+                    let! events = PromotionSetIntegrationHelpers.getEventsAsync repositoryId setId
+                    let! dto = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId setId branchId
+
+                    TestContext.Out.WriteLine(
+                        $"{label} set={setId} status={int response.StatusCode} computation={dto.StepsComputationStatus} steps={dto.Steps.Length}"
+                    )
+
+                    return setId, response.StatusCode, responseBody, events, dto
+                }
+
+            /// Use a separate set for each initial submission.
+            let fresh client label pointer =
+                task {
+                    let! setId = PromotionSetIntegrationHelpers.createAsync repositoryId branchId
+                    return! submit client label setId [ pointer ]
+                }
+
+            let! unknown = fresh writer "unknown" missing
+            let! privateInput = fresh writer "private" hidden
+            let! privateAssign = fresh writer "private assign" baseless
+            let! publicInput = fresh writer "visible" publicPointer
+            let! ownerInput = fresh Client "same private input as creator" hidden
+
+            /// An unrelated validation error or a successful no-op cannot satisfy the control.
+            let assertComputed (pointer: PromotionPointer) (_, status: HttpStatusCode, body: string, _, dto: PromotionSetDto) =
+                Assert.That(status, Is.EqualTo(HttpStatusCode.OK), body)
+                Assert.That(dto.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.Computed))
+
+                Assert.That(
+                    dto.Steps
+                    |> List.map (fun step -> step.OriginalPromotion),
+                    Is.EqualTo([ pointer ])
+                )
+
+            assertComputed publicPointer publicInput
+            assertComputed hidden ownerInput
+            let _, missingStatus, missingBody, _, _ = unknown
+            Assert.That(missingStatus, Is.EqualTo(HttpStatusCode.BadRequest), missingBody)
+            let expected = (deserialize<GraceError> missingBody).Error
+            Assert.That(expected, Is.EqualTo(Grace.Actors.PromotionSet.InputPromotionNotFoundMessage))
+
+            let existingId, _, _, _, computed = publicInput
+
+            for unavailable in [ hidden; missing ] do
+                let! _, status, body, events, dto = submit writer "replacement" existingId [ publicPointer; unavailable ]
+                Assert.That(status, Is.EqualTo(missingStatus), body)
+                Assert.That((deserialize<GraceError> body).Error, Is.EqualTo(expected), body)
+
+                PromotionSetIntegrationHelpers.assertEventSequence
+                    events
+                    existingId
+                    [|
+                        "created"
+                        "inputPromotionsUpdated"
+                        "recomputeStarted"
+                        "stepsUpdated"
+                    |]
+
+                Assert.That(dto.Steps, Is.EqualTo(computed.Steps))
+                Assert.That(dto.Status, Is.EqualTo(computed.Status))
+                Assert.That(dto.StepsComputationStatus, Is.EqualTo(computed.StepsComputationStatus))
+
+            for setId, status, body, events, dto in [ unknown; privateInput; privateAssign ] do
+                Assert.That(status, Is.EqualTo(missingStatus), body)
+                Assert.That((deserialize<GraceError> body).Error, Is.EqualTo(expected), body)
+                PromotionSetIntegrationHelpers.assertEventSequence events setId [| "created" |]
+                Assert.That(dto.Status, Is.EqualTo(PromotionSetStatus.Ready))
+                Assert.That(dto.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.NotComputed))
+                Assert.That(dto.Steps, Is.Empty)
         }
 
     /// Computes three additions in submission order and reads the receiving Branch on either side of one Apply.

@@ -344,6 +344,38 @@ module PromotionSet =
                 | Option.None -> return approvalSummaryFromRequest promotionSet policy Option.None
         }
 
+    /// Check the entire replacement before the actor records any inputs. Base verification stays in recomputation.
+    let internal canSubmitInputPromotions
+        (context: HttpContext)
+        (repositoryId: RepositoryId)
+        (readReference: ReferenceId -> Task<Grace.Types.Reference.ReferenceDto>)
+        (readBranch: BranchId -> Task<Grace.Types.Branch.BranchDto>)
+        (pointers: PromotionPointer list)
+        =
+        task {
+            let mutable accepted = true
+            use inputs = (pointers :> seq<_>).GetEnumerator()
+
+            while accepted && inputs.MoveNext() do
+                let pointer = inputs.Current
+                let! promotion = readReference pointer.ReferenceId
+
+                match Grace.Actors.PromotionSet.validateInputPromotion repositoryId pointer promotion with
+                | Error _ -> accepted <- false
+                | Ok _ ->
+                    let! branch = readBranch pointer.BranchId
+
+                    if branch.BranchId <> pointer.BranchId
+                       || branch.RepositoryId <> repositoryId
+                       || branch.DeletedAt.IsSome then
+                        accepted <- false
+                    else
+                        let! visible = BranchAudience.canObserveReferenceInBranch context branch promotion
+                        accepted <- visible
+
+            return accepted
+        }
+
     /// Coordinates process command processing for Grace Server.
     let private processCommand<'T when 'T :> PromotionSetParameters>
         (context: HttpContext)
@@ -433,6 +465,25 @@ module PromotionSet =
                                 creatorUserId,
                                 metadata
                             )
+                        | PromotionSetCommand.UpdateInputPromotions pointers ->
+                            task {
+                                /// Read the stored Promotion in the request's Repository.
+                                let readReference id =
+                                    (Reference.CreateActorProxy id graceIds.RepositoryId correlationId)
+                                        .Get correlationId
+
+                                /// Read its Branch for the caller's audience check.
+                                let readBranch id =
+                                    (Branch.CreateActorProxy id graceIds.RepositoryId correlationId)
+                                        .Get correlationId
+
+                                let! accepted = canSubmitInputPromotions context graceIds.RepositoryId readReference readBranch pointers
+
+                                if accepted then
+                                    return! actorProxy.Handle command metadata
+                                else
+                                    return Error(GraceError.Create Grace.Actors.PromotionSet.InputPromotionNotFoundMessage correlationId)
+                            }
                         | _ -> actorProxy.Handle command metadata
 
                     match commandResult with
