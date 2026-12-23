@@ -973,7 +973,7 @@ module PhysicalDeletionActorChild =
 
     /// A delete whose Cosmos container answers every query with the given pages, through the real Repository actor.
     /// Returns whether the delete was Ok, how many queries were opened, how many pages were read, and the stored reminders
-    /// and LogicalDeleted events.
+    /// and LogicalDeleted events, plus the change in the Repository event count.
     let private deleteWithScriptedLiveBranchQueryAsync (force: bool) (pages: Result<int list, exn> list) =
         task {
             let reminders = installTestReminders ()
@@ -987,10 +987,11 @@ module PhysicalDeletionActorChild =
             Grace.Actors.Context.setCosmosContainer container
             let state = PhysicalDeletionTestState<Repository.RepositoryEvent>([ repositoryCreated (Guid.NewGuid()) ], false)
             let! actor = activateRepositoryAsync state
+            let eventsBefore = state.DurableEvents.Count
             let! deleted = handleDeleteAsync actor force "delete"
 
             return
-                $"deleted={deleted} opens={container.Received.Count} reads={container.PagesRead} reminders={reminders.Stored.Count} logicalDeletes={logicalDeletes state.DurableEvents}"
+                $"deleted={deleted} opens={container.Received.Count} reads={container.PagesRead} reminders={reminders.Stored.Count} logicalDeletes={logicalDeletes state.DurableEvents} eventDelta={state.DurableEvents.Count - eventsBefore}"
         }
 
     /// A Reference's stored Created event on a branch of the repository.
@@ -1656,6 +1657,8 @@ type PhysicalDeletionFailedWriteTests() =
         Assert.That(Boolean.Parse outcome["deleted"], Is.False, "A live Branch on the second page refuses the delete.")
         Assert.That(Int32.Parse outcome["reads"], Is.EqualTo 2, "Both pages were read.")
         Assert.That(Int32.Parse outcome["logicalDeletes"], Is.EqualTo 0, "No LogicalDeleted.")
+        Assert.That(Int32.Parse outcome["eventDelta"], Is.Zero, "The Repository event count stays unchanged.")
+        Assert.That(Int32.Parse outcome["reminders"], Is.Zero, "A refused delete creates no Reminder.")
 
     /// #1220: a query that completes after empty pages is an empty result, so a delete without Force proceeds.
     [<Test>]
