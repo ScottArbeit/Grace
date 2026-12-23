@@ -1297,23 +1297,6 @@ module LibraryConflictCopyMoveTests =
 
         Directory.Delete(rootOf folder, true)
 
-    /// Makes a directory junction, which needs no privilege on Windows.
-    let private junction (link: string) (target: string) =
-        use made =
-            Diagnostics.Process.Start(
-                Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{link}\" \"{target}\"", UseShellExecute = false, RedirectStandardOutput = true)
-            )
-
-        made.WaitForExit()
-
-        Assert.That(
-            File
-                .GetAttributes(link)
-                .HasFlag(FileAttributes.ReparsePoint),
-            Is.True,
-            "The junction exists."
-        )
-
     /// Review P2: a folder above B's entry replaced by a junction after the receipt was stored can't redirect the rename.
     /// The move checks every folder from the entry's up to the working root, as apply does before publication, and
     /// changes nothing on either side of the junction.
@@ -1326,7 +1309,7 @@ module LibraryConflictCopyMoveTests =
             Directory.CreateDirectory(outside) |> ignore
             File.WriteAllText(Path.Combine(outside, "Photos"), "outside the Library")
             let albums = Path.Combine(folder, "Albums")
-            junction albums outside
+            Junction.create albums outside
             let copy = conflictName "Library" "Photos" (Guid.NewGuid()) 0
 
             Assert.Throws<InvalidOperationException> (fun () ->
@@ -1360,7 +1343,7 @@ module LibraryConflictCopyMoveTests =
 
             File.WriteAllText(Path.Combine(folder, "notes.txt"), "mine")
             let albums = Path.Combine(folder, "Albums")
-            junction albums outside
+            Junction.create albums outside
 
             Assert.Throws<InvalidOperationException> (fun () ->
                 entryKindUnder (rootOf folder) (Path.Combine(albums, "Photos"))
@@ -1385,7 +1368,7 @@ module LibraryConflictCopyMoveTests =
         try
             Directory.CreateDirectory(outside) |> ignore
             let photos = Path.Combine(folder, "Photos")
-            junction photos outside
+            Junction.create photos outside
             let destination = Path.Combine(folder, conflictName "Library" "Photos" (Guid.NewGuid()) 0)
 
             Assert.Throws<InvalidOperationException> (fun () ->
@@ -1443,7 +1426,7 @@ module LibraryConflictCopyMoveTests =
     let private trySwapForJunction (checkedFolder: string) (target: string) =
         try
             Directory.Move(checkedFolder, checkedFolder + "-before-swap")
-            junction checkedFolder target
+            Junction.create checkedFolder target
             true
         with
         | :? IOException
@@ -1621,13 +1604,13 @@ module LibraryConflictCopyMoveTests =
         let first = library "first"
         let second = library "second"
         let link = Path.Combine(baseFolder, "link")
-        junction link (Path.Combine(baseFolder, "first"))
+        Junction.create link (Path.Combine(baseFolder, "first"))
         baseFolder, link, first, second, Path.Combine(link, "root")
 
     /// Points the junction above the root somewhere else, as a same-user script could after the last check.
     let private retarget (link: string) (target: string) =
         Directory.Delete(link)
-        junction link target
+        Junction.create link target
 
     /// Removes a rootBehindJunction folder, taking the junction down first without following it.
     let private removeBehindJunction (baseFolder: string) (link: string) =
