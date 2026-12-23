@@ -805,7 +805,7 @@ module Branch =
             let! isObservable = BranchAudience.canObserveBranch context branchDto
 
             if isObservable then
-                return Ok(actorProxy, branchDto)
+                return Ok()
             else
                 return Error(hiddenBranchError context (callerSuppliedBranchId context parameters))
         }
@@ -3561,7 +3561,8 @@ module Branch =
                         task {
                             match! requireObservableBranch context parameters with
                             | Error error -> return! context |> result400BadRequest error
-                            | Ok (branchActorProxy, _) ->
+                            | Ok () ->
+                                let branchActorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId correlationId
                                 let! parentBranch = branchActorProxy.GetParentBranch correlationId
 
                                 match parentBranch with

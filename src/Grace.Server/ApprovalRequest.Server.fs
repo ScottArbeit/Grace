@@ -84,6 +84,16 @@ module ApprovalRequest =
                     return! canObservePromotionSet context promotionSet
         }
 
+    /// Builds the request lookup scope with the Repository ID resolved by request validation.
+    let private resolveRequestLookupScope (context: HttpContext) (parameters: ApprovalRequestParameters) =
+        let scope = scopeFromRequestParameters parameters
+        let graceIds = Services.getGraceIds context
+
+        if graceIds.RepositoryId = RepositoryId.Empty then
+            scope
+        else
+            { scope with RepositoryId = graceIds.RepositoryId }
+
     /// Implements request id from context for the server request pipeline.
     let private requestIdFromContext<'T when 'T :> ApprovalRequestParameters> (context: HttpContext) =
         task {
@@ -96,7 +106,7 @@ module ApprovalRequest =
             return
                 tryParseGuid parameters.ApprovalRequestId
                 |> Option.map (fun approvalRequestId ->
-                    let scope = scopeFromRequestParameters parameters
+                    let scope = resolveRequestLookupScope context parameters
                     ApprovalStore.tryGetRequestAsync approvalRequestId scope (Services.getCorrelationId context))
         }
 
@@ -377,7 +387,7 @@ module ApprovalRequest =
 
                 match tryParseGuid parameters.ApprovalRequestId with
                 | Some requestId ->
-                    let scope = scopeFromRequestParameters parameters
+                    let scope = resolveRequestLookupScope context parameters
 
                     let correlationId = Services.getCorrelationId context
 
@@ -400,7 +410,7 @@ module ApprovalRequest =
         fun next context ->
             task {
                 let! parameters = Services.parse<ApproveApprovalRequestParameters> context
-                let fallbackScope = scopeFromRequestParameters parameters
+                let fallbackScope = resolveRequestLookupScope context parameters
                 return! respond ApprovalDecision.Approve parameters.ApprovalRequestId parameters.Reason parameters.ClientDecisionId fallbackScope next context
             }
 
@@ -409,7 +419,7 @@ module ApprovalRequest =
         fun next context ->
             task {
                 let! parameters = Services.parse<RejectApprovalRequestParameters> context
-                let fallbackScope = scopeFromRequestParameters parameters
+                let fallbackScope = resolveRequestLookupScope context parameters
                 return! respond ApprovalDecision.Reject parameters.ApprovalRequestId parameters.Reason parameters.ClientDecisionId fallbackScope next context
             }
 
@@ -421,7 +431,7 @@ module ApprovalRequest =
 
                 match tryParseGuid parameters.ApprovalRequestId with
                 | Some requestId ->
-                    let scope = scopeFromRequestParameters parameters
+                    let scope = resolveRequestLookupScope context parameters
                     let correlationId = Services.getCorrelationId context
                     let! history = ApprovalStore.requestHistoryAsync requestId scope correlationId
                     let visibleHistory = ResizeArray<ApprovalRequest>()
