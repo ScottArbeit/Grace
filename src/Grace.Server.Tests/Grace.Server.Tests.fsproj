@@ -25,7 +25,6 @@
     <Compile Include="AppHostImages.Diagnostics.Tests.fs" />
     <Compile Include="AppHost.Wiring.Tests.fs" />
     <Compile Include="General.Server.Tests.fs" />
-    <Compile Include="TwoServer.Server.Tests.fs" />
     <Compile Include="DirectoryVersionSizeDiagnosis.Server.Tests.fs" />
     <Compile Include="TextContentSizeDiagnosis.Server.Tests.fs" />
     <Compile Include="ArtifactSizeDiagnosis.Server.Tests.fs" />
@@ -36,6 +35,7 @@
     <Compile Include="Owner.Server.Tests.fs" />
     <Compile Include="Repository.Server.Tests.fs" />
     <Compile Include="Branch.Server.Tests.fs" />
+    <Compile Include="TwoServer.Server.Tests.fs" />
     <Compile Include="Approval.Server.Tests.fs" />
     <Compile Include="Webhook.Server.Tests.fs" />
     <Compile Include="Eventing.Integration.Server.Tests.fs" />
