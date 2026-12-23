@@ -2280,8 +2280,8 @@ module Branch =
     /// Checks that the source Branch a Promote names proves `basedOn` is the base of the promoted root. The source must
     /// be a live child of the receiving Branch in this Repository and still be based on `basedOn`, and its latest Rebase
     /// must be onto `basedOn`. The root must be the source's latest Commit or Promotion made at or after that Rebase, so
-    /// work prepared before the source last rebased is refused rather than given a base it didn't start from. A missing
-    /// source gets the same answer as a non-child, so the reply says nothing about other Branches. The receiving Branch
+    /// work prepared before the source last rebased is refused rather than given a base it didn't start from. A hidden
+    /// or missing source gets the same answer as a non-child. The receiving Branch
     /// checks that `basedOn` is still its latest Promotion in the turn that writes the new one.
     let internal verifyPromotionSource
         (getSourceBranch: unit -> Task<BranchDto option>)
@@ -2377,6 +2377,7 @@ module Branch =
                         | None, Promote (_, directoryVersionId, _, _, _, _, basedOn) ->
                             let correlationId = parameters.CorrelationId
 
+                            /// Hide the source before checking its base or reading its latest Rebase.
                             let getSourceBranch () =
                                 task {
                                     let sourceActorProxy = Branch.CreateActorProxy parameters.SourceBranchId graceIds.RepositoryId correlationId
@@ -2384,7 +2385,8 @@ module Branch =
                                     match! sourceActorProxy.Exists correlationId with
                                     | true ->
                                         let! source = sourceActorProxy.Get correlationId
-                                        return Some source
+                                        let! visible = BranchAudience.canObserveBranch context source
+                                        return if visible then Some source else None
                                     | false -> return None
                                 }
 
