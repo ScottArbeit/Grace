@@ -7,7 +7,6 @@ open Asp.Versioning.ApiExplorer
 open Azure.Core
 open Azure.Identity
 open Azure.Monitor.OpenTelemetry.Exporter
-open Azure.Storage.Blobs
 open Azure.Storage.Blobs.Models
 open Giraffe
 open Giraffe.EndpointRouting
@@ -56,14 +55,12 @@ open Orleans.Serialization
 open Orleans.Serialization.NodaTime
 open Swashbuckle.AspNetCore.Swagger
 open System
-open System.Linq
 open System.Reflection
 open System.Text.Json
 open System.Collections.Generic
 open System.Collections.Concurrent
 open System.Diagnostics
 open System.IO
-open System.Linq
 open System.Text
 open System.Threading
 open System.Threading.Tasks
@@ -2537,17 +2534,11 @@ module Application =
 
         /// Builds the ASP.NET Core middleware and endpoint pipeline for Grace Server.
         member _.Configure(app: IApplicationBuilder, env: IWebHostEnvironment) =
-            let blobServiceClient = Context.blobServiceClient
-            let containers = blobServiceClient.GetBlobContainers()
-
             let diffContainerName = Environment.GetEnvironmentVariable Constants.EnvironmentVariables.DiffContainerName
+            let container = Context.blobServiceClient.GetBlobContainerClient(diffContainerName)
 
-            if not
-               <| containers.Any(fun c -> c.Name = diffContainerName) then
-                logToConsole $"Creating blob container: {diffContainerName}."
-
-                blobServiceClient.CreateBlobContainer(diffContainerName, PublicAccessType.None)
-                |> ignore
+            if not (isNull (container.CreateIfNotExists(PublicAccessType.None))) then
+                logToConsole $"Created blob container: {diffContainerName}."
 
             if env.IsDevelopment() then app.UseDeveloperExceptionPage() |> ignore
 
