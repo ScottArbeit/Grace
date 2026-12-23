@@ -426,11 +426,11 @@ export grace__text_content__max_characters="65536"
 
 ### Visibility
 
-- `grace__visibility__contributor_owned_work_enabled`: when `true`, `POST /branch/create` accepts
-  `Ownership = ContributorOwned` and `POST /promotion-set/create` accepts `ContributorOwned` ownership or `Private`
-  visibility. Off by default, so both routes refuse those requests before any other check. `Grace.Server` reads it
-  once at startup; a value other than `true` or `false` stops the server. Hosted test runs turn it on. Temporary: the
-  change that opens Visibility after the Issue #655 audit deletes it.
+- `grace__visibility__contributor_owned_work_enabled`: `Grace.Server` reads this setting once at startup.
+  A missing or blank value means `false`. The server ignores surrounding whitespace and letter case when reading
+  `true` or `false`. Any other value prevents startup. When the setting is `false`, `POST /branch/create` refuses
+  `Ownership = ContributorOwned` and `POST /promotion-set/create` refuses `ContributorOwned` ownership or `Private`
+  visibility. Hosted tests default this setting to `true`. The change that opens Visibility after the Issue #655 audit removes this setting.
 
 ### Libraries
 

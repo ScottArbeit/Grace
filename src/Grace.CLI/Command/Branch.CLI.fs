@@ -173,7 +173,7 @@ module Branch =
                 "--visibility",
                 Required = false,
                 Description =
-                    "ContributorOwned Branches default to Private even in a Public Repository. RepositoryOwned Branches default to the Repository's visibility. A Public Repository does not allow Private RepositoryOwned Branches.",
+                    "Visibility defaults to Private unless you create a RepositoryOwned Branch in a Public Repository. In that case, visibility defaults to Public and Grace rejects --visibility Private.",
                 Arity = ArgumentArity.ExactlyOne
             ))
                 .AcceptOnlyFromAmong("Private", "Public")
@@ -182,7 +182,7 @@ module Branch =
             (new Option<String>(
                 "--ownership",
                 Required = false,
-                Description = "Optional branch ownership boundary: RepositoryOwned or ContributorOwned. Defaults to RepositoryOwned.",
+                Description = "Ownership defaults to RepositoryOwned. To use ContributorOwned, the server must have contributor-owned work enabled.",
                 Arity = ArgumentArity.ExactlyOne
             ))
                 .AcceptOnlyFromAmong("RepositoryOwned", "ContributorOwned")
