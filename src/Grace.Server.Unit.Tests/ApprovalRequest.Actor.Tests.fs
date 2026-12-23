@@ -48,7 +48,7 @@ type ApprovalRequestActorDecisionTests() =
 
     /// Cosmos page order must not decide the order of requests created at the same instant.
     [<Test>]
-    member _.ListOrdersNewestFirstThenByAscendingRequestId() =
+    member _.ListOrdersOldestFirstThenByAscendingRequestId() =
         let older = requestFor None
 
         let newer =
@@ -63,7 +63,7 @@ type ApprovalRequestActorDecisionTests() =
                 [| older; second; first |]
                 [| second; first; older |]
             ] do
-            Assert.That(ApprovalStore.orderRequests rows, Is.EqualTo([| first; second; older |]))
+            Assert.That(ApprovalStore.orderRequests rows, Is.EqualTo([| older; first; second |]))
 
     /// Verifies that create For Same Policy Subject Scope And Attempt Is Idempotent.
     [<Test>]

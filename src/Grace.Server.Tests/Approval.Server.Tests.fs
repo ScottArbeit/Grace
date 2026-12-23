@@ -685,15 +685,31 @@ type ApprovalApiIntegrationTests() =
     /// Measure the production ID projection separately from the authenticated list and actor reads.
     member private _.MeasureApprovalList(azure: bool) =
         task {
+            let settings = if azure then Some(ApprovalQueryMeasurement.azureSettings ()) else None
+            let! host = AspireTestHost.startAsync testUserId
+            use cosmos = AspireTestHost.createCosmosClient host
+            Assert.That(cosmos.Endpoint.IsLoopback, Is.True)
+            let container = cosmos.GetContainer(host.CosmosDatabaseName, host.CosmosContainerName)
+
+            let create, database, name, budget =
+                match settings with
+                | Some approved -> approved
+                | None ->
+                    (fun () -> AspireTestHost.createCosmosClient host),
+                    host.CosmosDatabaseName,
+                    host.CosmosContainerName,
+                    { ApprovalQueryMeasurement.Budget.Creates = 30000.; Queries = 30000.; Cleanup = 30000. }
+
+            use writer = create ()
+            use reader = create ()
+            let destination = writer.GetContainer(database, name)
+            let source = reader.GetContainer(database, name)
+            do! ApprovalQueryMeasurement.warm destination source
             let! repositoryId, branchId = ApprovalTestHelpers.createRepositoryScopeAsync ()
             let userId = string (Guid.NewGuid())
             use! grant = ApprovalTestHelpers.grantRoleAsync Client "branch" ownerId organizationId repositoryId branchId userId "BranchApprovalResponder"
             Assert.That(grant.StatusCode, Is.EqualTo(HttpStatusCode.OK))
             use client = ApprovalTestHelpers.createAuthenticatedClient userId
-            let! host = AspireTestHost.startAsync testUserId
-            use cosmos = AspireTestHost.createCosmosClient host
-            Assert.That(cosmos.Endpoint.IsLoopback, Is.True)
-            let container = cosmos.GetContainer(host.CosmosDatabaseName, host.CosmosContainerName)
             let finished = ResizeArray<Guid>()
             let! other = ApprovalTestHelpers.seedRequest repositoryId (string (Guid.NewGuid())) $"user:{userId}"
 
@@ -740,14 +756,7 @@ type ApprovalApiIntegrationTests() =
 
                     if count = 200 then
                         let! templates = ApprovalQueryMeasurement.templates container repositoryId pending finished[0]
-                        let measure destination = ApprovalQueryMeasurement.run destination repositoryId (Guid.Parse branchId) pending finished[0] templates
-
-                        if azure then
-                            let client, destination = ApprovalQueryMeasurement.azureClient ()
-                            use ownedClient = client
-                            do! measure destination
-                        else
-                            do! measure container
+                        do! ApprovalQueryMeasurement.run destination source budget repositoryId (Guid.Parse branchId) pending finished[0] templates
 
                 if count < 200 then
                     let parameters = ApprovalTestHelpers.requestParameters<Parameters.Approval.ApproveApprovalRequestParameters> repositoryId branchId id
@@ -843,8 +852,8 @@ type ApprovalApiIntegrationTests() =
                 |> Array.map (fun row -> row.ApprovalRequestId),
                 Is.EqualTo(
                     [|
-                        staleAttempt.ApprovalRequestId
                         first.ApprovalRequestId
+                        staleAttempt.ApprovalRequestId
                     |]
                 )
             )
