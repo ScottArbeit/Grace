@@ -85,7 +85,7 @@ module ApprovalRequest =
         }
 
     /// Builds the request lookup scope with the Repository ID resolved by request validation.
-    let private resolveRequestLookupScope (context: HttpContext) (parameters: ApprovalRequestParameters) =
+    let internal resolveRequestLookupScope (context: HttpContext) (parameters: ApprovalRequestParameters) =
         let scope = scopeFromRequestParameters parameters
         let graceIds = Services.getGraceIds context
 
@@ -305,7 +305,7 @@ module ApprovalRequest =
         fun _ context ->
             task {
                 let! parameters = Services.parse<ListApprovalRequestsParameters> context
-                let scope = scopeFromRequestParameters parameters
+                let scope = resolveRequestLookupScope context parameters
 
                 let correlationId = Services.getCorrelationId context
                 let! requests = ApprovalStore.listRequestsAsync scope parameters.IncludeTerminal correlationId
