@@ -9,6 +9,7 @@ open Grace.Types.Reference
 open Grace.Types.Repository
 open Grace.Types.Visibility
 open NUnit.Framework
+open Orleans
 open Orleans.Runtime
 open System
 open System.Collections.Generic
@@ -25,8 +26,153 @@ type RepositoryPublicationTests() =
         store.EnforceEtag <- true
         store
 
+    /// Delete holds the Branch turn when publication asks for it. Only the committed Repository read can break the cycle.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.DeleteReadsCommittedRepositoryWhilePublicationWaitsForDefaultBranch() =
+        task {
+            use! silo = InProcessSilo.Start(TimeSpan.FromSeconds 60.)
+            let limit = TimeSpan.FromSeconds 5.
+            let owner, org, repo, id = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+            let name = "release"
+            let metadata key = EventMetadata.New key "admin"
+            let repository = silo.GrainFactory.GetGrain<IRepositoryActor>(repo)
+            let branch = silo.GrainFactory.GetGrain<IBranchActor>(id)
+            let repositoryId, branchId = repository.GetGrainId(), branch.GetGrainId()
+            let creation = metadata "branch"
+            creation.Properties[ "basedOnReferenceDto" ] <- serialize ReferenceDto.Default
+
+            silo.Storage.Seed(
+                repositoryId,
+                List<RepositoryEvent>(
+                    [
+                        {
+                            Event = RepositoryEventType.Created("publication", repo, owner, org, ObjectStorageProvider.AzureBlobStorage)
+                            Metadata = metadata "repository"
+                        }
+                        { Event = RepositoryEventType.DefaultBranchNameSet name; Metadata = metadata "default" }
+                    ]
+                )
+            )
+
+            silo.Storage.Seed(
+                branchId,
+                List<BranchEvent>(
+                    [
+                        {
+                            Event =
+                                BranchEventType.Created(
+                                    id,
+                                    name,
+                                    Guid.Empty,
+                                    Guid.Empty,
+                                    owner,
+                                    org,
+                                    repo,
+                                    [],
+                                    ResourceVisibility.Private,
+                                    ResourceOwnership.RepositoryOwned,
+                                    "user"
+                                )
+                            Metadata = creation
+                        }
+                    ]: BranchEvent list
+                )
+            )
+
+            let factory =
+                ActorTestHarness.grainFactory (fun kind key ->
+                    if kind = typeof<IReminderActor> then
+                        let reminder =
+                            ActorTestHarness.dispatchProxy<IReminderActor> (fun methodInfo _ ->
+                                if methodInfo.Name <> "Create" then
+                                    failwith $"Unexpected reminder call {methodInfo.Name}"
+
+                                box Task.CompletedTask)
+
+                        let grainId = GrainId.Create(GrainType.Create "reminder", GrainIdKeyExtensions.CreateGuidKey(unbox<Guid> key))
+                        box (ActorTestHarness.turnGated<IGatedReminderActor> (SimulatedGrainTurns("reminder", limit)) grainId reminder)
+                    else
+                        box (silo.GrainFactory.GetGrain(kind, unbox<Guid> key)))
+
+            do!
+                ActorTestHarness.withActorContext factory (fun () ->
+                    task {
+                        let reading = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                        let publishing = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                        let snapshot = TaskCompletionSource<RepositoryDto>(TaskCreationOptions.RunContinuationsAsynchronously)
+                        memoryCache.CreateBranchNameEntry(repo, name, id)
+
+                        try
+                            let! committed = repository.Get "before"
+                            Assert.That(committed.RepositoryType, Is.EqualTo(RepositoryType.Private))
+
+                            InProcessSilo.Outgoing <-
+                                Func<_, _> (fun context ->
+                                    if context.SourceId = Nullable branchId
+                                       && context.TargetId = repositoryId
+                                       && context.MethodName = "Get" then
+                                        task {
+                                            reading.TrySetResult() |> ignore
+                                            do! publishing.Task.WaitAsync(limit)
+                                            do! context.Invoke()
+
+                                            snapshot.TrySetResult(context.Result :?> RepositoryDto)
+                                            |> ignore
+                                        }
+                                        :> Task
+                                    elif context.SourceId = Nullable repositoryId
+                                         && context.TargetId = branchId
+                                         && context.MethodName = "Handle" then
+                                        match context.Request.GetArgument(0) :?> BranchCommand with
+                                        | BranchCommand.PublishDefault _ ->
+                                            // Dispatch first so the Repository is waiting on the occupied Branch when Get resumes.
+                                            let pending = context.Invoke()
+                                            publishing.TrySetResult() |> ignore
+                                            pending
+                                        | _ -> context.Invoke()
+                                    else
+                                        context.Invoke())
+
+                            let delete = branch.Handle (BranchCommand.DeleteLogical(false, "delete default", false, None)) (metadata "delete")
+                            do! reading.Task.WaitAsync(limit)
+                            let publish = repository.Handle (RepositoryCommand.SetRepositoryType RepositoryType.Public) (metadata "publish")
+                            do! publishing.Task.WaitAsync(limit)
+
+                            do!
+                                Task
+                                    .WhenAll([| delete :> Task; publish :> Task |])
+                                    .WaitAsync(limit)
+
+                            let! observed = snapshot.Task.WaitAsync(limit)
+                            Assert.That(observed, Is.EqualTo(committed))
+                            Assert.That(Result.isOk delete.Result, Is.True, $"%A{delete.Result}")
+                            Assert.That(Result.isError publish.Result, Is.True, $"%A{publish.Result}")
+                            let! after = repository.Get "after"
+                            Assert.That(after, Is.EqualTo(committed))
+
+                            let events =
+                                silo.Storage.Stored<List<BranchEvent>>(branchId)
+                                |> Option.get
+
+                            let repositoryEvents =
+                                silo.Storage.Stored<List<RepositoryEvent>>(repositoryId)
+                                |> Option.get
+
+                            Assert.That(events.Count, Is.EqualTo(2))
+                            Assert.That(events[1].Event, Is.EqualTo(BranchEventType.LogicalDeleted(false, "delete default", false, None)))
+
+                            Assert.That(repositoryEvents.Count, Is.EqualTo(2))
+                        finally
+                            publishing.TrySetCanceled() |> ignore
+                            memoryCache.RemoveBranchNameEntry(repo, name)
+                    }
+                    :> Task)
+        }
+
     /// Refusals must leave both histories alone. Lost acknowledgments must survive a fresh pair of activations.
     [<TestCase("ordinary");
+      TestCase("unresolved");
+      TestCase("deleted repository");
       TestCase("missing");
       TestCase("deleted");
       TestCase("name");
@@ -46,11 +192,14 @@ type RepositoryPublicationTests() =
         let metadata key = EventMetadata.New key "admin"
 
         let repository =
-            document [ {
-                           Event = RepositoryEventType.Created("publication", repo, owner, org, ObjectStorageProvider.AzureBlobStorage)
-                           Metadata = metadata "repository"
-                       }
-                       { Event = RepositoryEventType.DefaultBranchNameSet name; Metadata = metadata "default" } ]
+            document [ yield
+                           {
+                               Event = RepositoryEventType.Created("publication", repo, owner, org, ObjectStorageProvider.AzureBlobStorage)
+                               Metadata = metadata "repository"
+                           }
+                       yield { Event = RepositoryEventType.DefaultBranchNameSet name; Metadata = metadata "default" }
+                       if scenario = "deleted repository" then
+                           yield { Event = RepositoryEventType.LogicalDeleted(false, "deleted"); Metadata = metadata "delete repository" } ]
 
         let creation = metadata "branch"
         creation.Properties[ "basedOnReferenceDto" ] <- serialize ReferenceDto.Default
@@ -139,7 +288,13 @@ type RepositoryPublicationTests() =
 
         ActorTestHarness.withActorContext factory (fun () ->
             task {
-                memoryCache.CreateBranchNameEntry(repo, name, id)
+                let binding =
+                    if scenario = "unresolved" then
+                        Grace.Shared.Constants.MemoryCache.EntityDoesNotExistGuid
+                    else
+                        id
+
+                memoryCache.CreateBranchNameEntry(repo, name, binding)
 
                 try
                     match scenario with
