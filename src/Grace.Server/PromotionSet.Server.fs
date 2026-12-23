@@ -484,19 +484,77 @@ module PromotionSet =
                         context
                         |> result200Ok (hiddenPromotionSetReturnValue correlationId)
                 else
-                    let! approvalSummary = deriveApprovalSummary promotionSet correlationId
+                    let! inspection =
+                        task {
+                            match parameters.ConflictInspection with
+                            | Option.None -> return Ok Option.None
+                            | Some request ->
+                                // A summary may fall back to exactly what ordinary Get already exposes.
+                                let summary =
+                                    request.PageSize = 0
+                                    && request.Offset = 0
+                                    && String.IsNullOrEmpty request.Path
+                                    && String.IsNullOrEmpty request.BlockedCorrelationId
 
-                    let graceReturnValue =
-                        (GraceReturnValue.Create promotionSet correlationId)
-                            .enhance(getParametersAsDictionary parameters)
-                            .enhance(nameof OwnerId, graceIds.OwnerId)
-                            .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                            .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                            .enhance(nameof PromotionSetId, promotionSetId)
-                            .enhance("ApprovalSummary", approvalSummary)
-                            .enhance ("Path", context.Request.Path.Value)
+                                let! allowed =
+                                    canPerformOperation
+                                        context
+                                        Operation.RepositoryRead
+                                        (Resource.Repository(promotionSet.OwnerId, promotionSet.OrganizationId, promotionSet.RepositoryId))
 
-                    return! context |> result200Ok graceReturnValue
+                                if not allowed then
+                                    return if summary then Ok Option.None else Error Option.None
+                                elif request.Offset < 0
+                                     || request.PageSize < 0
+                                     || request.PageSize > 1000
+                                     || (request.Offset > 0
+                                         && (request.PageSize = 0
+                                             || String.IsNullOrWhiteSpace request.BlockedCorrelationId
+                                             || not (String.IsNullOrEmpty request.Path))) then
+                                    return Error(Some "Invalid conflict page. Continuations require the blocked correlation ID and a page size from 1 to 1000.")
+                                elif promotionSet.Status <> PromotionSetStatus.Blocked
+                                     && String.IsNullOrEmpty request.BlockedCorrelationId then
+                                    return Ok Option.None
+                                else
+                                    let! page = actorProxy.InspectConflicts request correlationId
+
+                                    if page.IsNone && not summary then
+                                        return Error(Some "The blocked computation changed or has no recorded details. Refresh the conflict summary.")
+                                    else
+                                        return Ok page
+                        }
+
+                    match inspection with
+                    | Error Option.None ->
+                        return!
+                            context
+                            |> result200Ok (hiddenPromotionSetReturnValue correlationId)
+                    | Error (Some message) ->
+                        return!
+                            context
+                            |> result400BadRequest (GraceError.Create message correlationId)
+                    | Ok page ->
+                        let! approvalSummary = deriveApprovalSummary promotionSet correlationId
+
+                        let graceReturnValue =
+                            (GraceReturnValue.Create promotionSet correlationId)
+                                .enhance(getParametersAsDictionary parameters)
+                                .enhance(nameof OwnerId, graceIds.OwnerId)
+                                .enhance(nameof OrganizationId, graceIds.OrganizationId)
+                                .enhance(nameof RepositoryId, graceIds.RepositoryId)
+                                .enhance(nameof PromotionSetId, promotionSetId)
+                                .enhance("ApprovalSummary", approvalSummary)
+                                .enhance ("Path", context.Request.Path.Value)
+
+                        graceReturnValue.Properties.Remove "parameter:ConflictInspection"
+                        |> ignore
+
+                        page
+                        |> Option.iter (fun value ->
+                            graceReturnValue.enhance ("ConflictInspection", value)
+                            |> ignore)
+
+                        return! context |> result200Ok graceReturnValue
         }
 
     /// Coordinates process get events processing for Grace Server.
@@ -532,12 +590,7 @@ module PromotionSet =
         }
 
     /// Returns the first conflict-resolution route error without exposing hidden PromotionSet state.
-    let internal tryGetConflictResolutionPrecheckError
-        (isObservable: bool)
-        (currentPromotionSet: PromotionSetDto)
-        (stepsComputationAttempt: int)
-        (correlationId: CorrelationId)
-        =
+    let internal tryGetConflictResolutionPrecheckError (isObservable: bool) (currentPromotionSet: PromotionSetDto) (correlationId: CorrelationId) =
         if currentPromotionSet.PromotionSetId = PromotionSetId.Empty
            || not isObservable then
             GraceError.Create "PromotionSet does not exist." correlationId
@@ -545,10 +598,6 @@ module PromotionSet =
         elif currentPromotionSet.Status
              <> PromotionSetStatus.Blocked then
             GraceError.Create "PromotionSet is not blocked for conflict resolution." correlationId
-            |> Option.Some
-        elif currentPromotionSet.StepsComputationAttempt
-             <> stepsComputationAttempt then
-            GraceError.Create "StepsComputationAttempt does not match current PromotionSet state." correlationId
             |> Option.Some
         else
             Option.None
@@ -856,12 +905,10 @@ module PromotionSet =
                         Guid.isValidAndNotEmptyGuid parameters.PromotionSetId QueueError.InvalidPromotionSetId
                     |]
 
-                if parameters.StepsComputationAttempt <= 0 then
+                if String.IsNullOrWhiteSpace parameters.BlockedCorrelationId then
                     return!
                         context
-                        |> result400BadRequest (
-                            GraceError.Create (ValidationResultError.getErrorMessage ValidationResultError.InvalidStepsComputationAttempt) correlationId
-                        )
+                        |> result400BadRequest (GraceError.Create "BlockedCorrelationId is required." correlationId)
                 elif parameters.Decisions.IsEmpty then
                     return!
                         context
@@ -892,10 +939,10 @@ module PromotionSet =
                             else
                                 canObserveRequestedPromotionSet context graceIds.RepositoryId currentPromotionSet
 
-                        match tryGetConflictResolutionPrecheckError isObservable currentPromotionSet parameters.StepsComputationAttempt correlationId with
+                        match tryGetConflictResolutionPrecheckError isObservable currentPromotionSet correlationId with
                         | Option.Some graceError -> return! context |> result400BadRequest graceError
                         | Option.None ->
-                            let command = PromotionSetCommand.ResolveConflicts(stepId, parameters.Decisions)
+                            let command = PromotionSetCommand.ResolveConflicts(stepId, parameters.BlockedCorrelationId, parameters.Decisions)
                             return! processCommand context parameters validations promotionSetId true command
             }
 

@@ -40,8 +40,17 @@ open System.Threading.Tasks
 /// Groups Orleans actor helpers for promotion set keys, proxies, state, or workflow transitions.
 module PromotionSet =
 
+    /// Immutable inputs to the failed comparison. Earlier successful steps may have advanced the accumulated root.
+    type BlockedInputs = { Base: DirectoryVersionId; Accumulated: DirectoryVersionId; Incoming: DirectoryVersionId }
+
     /// The total includes every detected conflict, even when no path fits in the stored sample.
-    type BlockedDetails = { StepId: PromotionSetStepId; Paths: RelativePath list; TotalCount: int }
+    type BlockedDetails =
+        {
+            StepId: PromotionSetStepId
+            Paths: RelativePath list
+            TotalCount: int
+            Inputs: System.Text.Json.Serialization.Skippable<BlockedInputs>
+        }
 
     /// Keep a prefix of the detection order. Cosmos stores compact UTF-8 JSON, including array delimiters,
     /// quotes, escapes and commas. Stop at the first path that would exceed either budget.
@@ -170,6 +179,140 @@ module PromotionSet =
             IsBinary: bool
         }
 
+    /// Project version identities without loading file contents or invoking a resolution provider.
+    let private entryFor (file: StepConflictFile) : ConflictEntry =
+        let hash = Option.map (fun (version: FileVersion) -> version.Sha256Hash)
+
+        {
+            RelativePath = file.FilePath
+            Kind =
+                match file.BaseFile, file.OursFile, file.TheirsFile with
+                | Option.None, _, _ -> "add/add"
+                | _, Option.None, _ -> "delete/modify"
+                | _, _, Option.None -> "modify/delete"
+                | _ -> "modify/modify"
+            IsBinary = Some file.IsBinary
+            BaseSha256 = hash file.BaseFile
+            AccumulatedSha256 = hash file.OursFile
+            IncomingSha256 = hash file.TheirsFile
+            Proposed = Option.None
+            Accepted = Option.None
+            Analysis = Option.None
+        }
+
+    /// Traverse only ordinary reads. Recursive DirectoryVersion calls can populate a cache and schedule deletion.
+    let private readInput repositoryId correlationId (token: Threading.CancellationToken) label root =
+        task {
+            let files = Dictionary<RelativePath, FileVersion>(StringComparer.OrdinalIgnoreCase)
+            let pending = Stack<DirectoryVersionId>()
+            let visited = HashSet<DirectoryVersionId>()
+            if root <> DirectoryVersionId.Empty then pending.Push root
+            let mutable failure = Option.None
+
+            try
+                while pending.Count > 0 && failure.IsNone do
+                    token.ThrowIfCancellationRequested()
+                    let id = pending.Pop()
+
+                    let! dto =
+                        ((DirectoryVersion.CreateActorProxy id repositoryId correlationId)
+                            .Get correlationId)
+                            .WaitAsync(token)
+
+                    let version = dto.DirectoryVersion
+
+                    if
+                        id = DirectoryVersionId.Empty
+                        || version.DirectoryVersionId <> id
+                        || version.RepositoryId <> repositoryId
+                        || dto.DeletedAt.IsSome
+                        || not (visited.Add id)
+                    then
+                        failure <- Some $"The {label} DirectoryVersion or a descendant is unavailable."
+                    else
+                        for child in Seq.rev version.Directories do
+                            pending.Push child
+
+                        for file in version.Files do
+                            files[file.RelativePath] <- file
+            with
+            | _ -> failure <- Some $"Could not read the {label} DirectoryVersion."
+
+            return
+                match failure with
+                | Some reason -> Error reason
+                | _ -> Ok files
+        }
+
+    /// Compare exactly the original three snapshots in the same order and with the same equivalence as computation.
+    let private reconstruct repositoryId correlationId token (inputs: BlockedInputs) =
+        task {
+            let read = readInput repositoryId correlationId token
+            let! original = read "base" inputs.Base
+            let! accumulated = read "accumulated" inputs.Accumulated
+            let! incoming = read "incoming" inputs.Incoming
+
+            match original, accumulated, incoming with
+            | Ok b, Ok o, Ok t ->
+                let paths = HashSet<RelativePath>(StringComparer.OrdinalIgnoreCase)
+
+                for snapshot in [ b; o; t ] do
+                    paths.UnionWith snapshot.Keys
+
+                let lookup (snapshot: Dictionary<RelativePath, FileVersion>) path =
+                    match snapshot.TryGetValue path with
+                    | true, f -> Some f
+                    | _ -> Option.None
+
+                return
+                    Ok [ for path in paths |> Seq.sort do
+                             let baseFile, ours, theirs = lookup b path, lookup o path, lookup t path
+
+                             if
+                                 not
+                                     (
+                                         fileVersionEquivalent baseFile ours
+                                         || fileVersionEquivalent baseFile theirs
+                                         || fileVersionEquivalent ours theirs
+                                     )
+                             then
+                                 yield
+                                     entryFor
+                                         {
+                                             FilePath = path
+                                             BaseFile = baseFile
+                                             OursFile = ours
+                                             TheirsFile = theirs
+                                             IsBinary =
+                                                 (ours
+                                                  |> Option.orElse theirs
+                                                  |> Option.exists (fun f -> f.IsBinary))
+                                         } ]
+            | _ ->
+                return
+                    Error(
+                        [ original; accumulated; incoming ]
+                        |> List.choose (function
+                            | Error message -> Some message
+                            | _ -> Option.None)
+                        |> String.concat " "
+                    )
+        }
+
+    /// The sample contains paths only. Unknown metadata must remain distinguishable from a deletion.
+    let private sampleEntry path : ConflictEntry =
+        {
+            RelativePath = path
+            Kind = "Unknown"
+            IsBinary = Option.None
+            BaseSha256 = Option.None
+            AccumulatedSha256 = Option.None
+            IncomingSha256 = Option.None
+            Proposed = Option.None
+            Accepted = Option.None
+            Analysis = Option.None
+        }
+
     /// Older notifications could overwrite Succeeded, but the committed Applied event survives replay.
     let private shouldCleanUpQueue (metadata: EventMetadata) (id: PromotionSetId) (events: seq<StoredPromotionSetEvent>) =
         // Notification.Server sets ActorId. Explicit recompute and Review commands share the command but omit it.
@@ -181,6 +324,21 @@ module PromotionSet =
                 | PromotionSetEventType.Applied _ -> true
                 | _ -> false))
 
+    /// Inspection and resolution must select the same Blocked event even after repeated retries.
+    let private latestBlock (events: seq<StoredPromotionSetEvent>) =
+        events
+        |> Seq.rev
+        |> Seq.tryPick (fun item ->
+            match item.Event with
+            | PromotionSetEventType.Blocked (reason, artifact) -> Some(item, reason, artifact)
+            | _ -> Option.None)
+
+    /// Match inspection requests the same way the merge matches manual decisions.
+    let private matchesPath requested actual =
+        not (String.IsNullOrEmpty requested)
+        && String.Equals(normalizeFilePath requested, normalizeFilePath actual, StringComparison.OrdinalIgnoreCase)
+
+    /// Reject stale or duplicate commands before applying any events.
     let internal validateCommandForState
         (existingEvents: seq<StoredPromotionSetEvent>)
         (currentPromotionSetDto: PromotionSetDto)
@@ -214,6 +372,20 @@ module PromotionSet =
                 <> PromotionSetStatus.Blocked
                 ->
                 Error(GraceError.Create "PromotionSet is not blocked for conflict review." eventMetadata.CorrelationId)
+            | PromotionSetCommand.ResolveConflicts (stepId, blockedId, _) ->
+                let matches =
+                    latestBlock existingEvents
+                    |> Option.exists (fun (item, _, _) ->
+                        not (String.IsNullOrWhiteSpace blockedId)
+                        && item.Metadata.CorrelationId = blockedId
+                        && (item.BlockedDetails
+                            |> System.Text.Json.Serialization.Skippable.toOption
+                            |> Option.exists (fun details -> details.StepId = stepId)))
+
+                if matches then
+                    Ok promotionSetCommand
+                else
+                    Error(GraceError.Create "Decisions do not match the current blocked step. Inspect conflicts again." eventMetadata.CorrelationId)
             | PromotionSetCommand.UpdateInputPromotions _ when currentPromotionSetDto.Status = PromotionSetStatus.Succeeded ->
                 Error(GraceError.Create "PromotionSet has already succeeded and cannot be edited." eventMetadata.CorrelationId)
             | _ -> Ok promotionSetCommand
@@ -604,6 +776,158 @@ module PromotionSet =
                     |> ignore
 
                     return Error(graceError)
+            }
+
+        /// Bound the payload read by the same deadline as the metadata and retained inputs.
+        member private this.DownloadReport (artifact: ArtifactMetadata) (token: Threading.CancellationToken) =
+            task {
+                let! repo = this.GetRepositoryDto().WaitAsync(token)
+
+                let! uri =
+                    (getUriWithReadSharedAccessSignature repo artifact.BlobPath this.correlationId)
+                        .WaitAsync(token)
+
+                let! blob = BlobClient(uri).DownloadContentAsync(token)
+                return blob.Value.Content.ToString()
+            }
+
+        /// Only a scoped, live report for this block can supply proposals or file contents.
+        member private this.TryReadReport
+            (
+                id,
+                details: BlockedDetails,
+                blockedId,
+                path,
+                download: ArtifactMetadata -> Threading.CancellationToken -> Task<string>,
+                token: Threading.CancellationToken
+            ) =
+            task {
+                try
+                    token.ThrowIfCancellationRequested()
+
+                    let! metadata =
+                        ((Artifact.CreateActorProxy id promotionSetDto.RepositoryId this.correlationId)
+                            .Get this.correlationId)
+                            .WaitAsync(token)
+
+                    match metadata with
+                    | Some artifact when
+                        artifact.ArtifactId = id
+                        && artifact.OwnerId = promotionSetDto.OwnerId
+                        && artifact.OrganizationId = promotionSetDto.OrganizationId
+                        && artifact.RepositoryId = promotionSetDto.RepositoryId
+                        && not artifact.IsDeleted
+                        && artifact.ArtifactType = ArtifactType.ConflictReport
+                        ->
+                        let! payload = (download artifact token).WaitAsync(token)
+
+                        let report =
+                            deserialize<{| promotionSetId: Guid
+                                           stepId: Guid
+                                           blockedCorrelationId: string
+                                           inventory: ConflictEntry list
+                                           conflicts: ConflictAnalysis list |}> (
+                                payload
+                            )
+
+                        if report.promotionSetId
+                           <> promotionSetDto.PromotionSetId
+                           || report.stepId <> details.StepId
+                           || report.blockedCorrelationId <> blockedId
+                           || report.inventory.Length <> details.TotalCount
+                           || (report.inventory
+                               |> List.map (fun e -> e.RelativePath)
+                               |> List.truncate details.Paths.Length)
+                              <> details.Paths
+                           || (report.inventory
+                               |> List.pairwise
+                               |> List.exists (fun (a, b) ->
+                                   String.CompareOrdinal(a.RelativePath, b.RelativePath)
+                                   >= 0)) then
+                            return Option.None
+                        else
+                            let entries =
+                                List.map2
+                                    (fun (entry: ConflictEntry) (analysis: ConflictAnalysis) ->
+                                        if entry.RelativePath <> analysis.FilePath then
+                                            invalidOp "Mismatched conflict analysis."
+
+                                        { entry with
+                                            Proposed = Some analysis.ProposedResolution.IsSome
+                                            Accepted =
+                                                analysis.ProposedResolution
+                                                |> Option.bind (fun outcome -> outcome.Accepted)
+                                            Analysis = if matchesPath path entry.RelativePath then Some analysis else Option.None
+                                        })
+                                    report.inventory
+                                    report.conflicts
+
+                            return Some entries
+                    | _ -> return Option.None
+                with
+                | _ -> return Option.None
+            }
+
+        /// A missing report never initiates a recomputation. The saved prefix remains available on read failures.
+        member internal this.ReadInventory
+            (
+                request: ConflictInspectionRequest,
+                details: BlockedDetails,
+                blockedId,
+                artifactId: ArtifactId option,
+                download,
+                token: Threading.CancellationToken
+            ) =
+            task {
+                let summary =
+                    request.PageSize = 0
+                    && String.IsNullOrEmpty request.Path
+
+                let sample = details.Paths |> List.map sampleEntry
+                let status = if artifactId.IsSome then "Saved" else "Not saved"
+
+                if summary then
+                    return sample, status, Option.None
+                else
+                    let! report =
+                        match artifactId with
+                        | Some id -> this.TryReadReport(id, details, blockedId, request.Path, download, token)
+                        | _ -> Task.FromResult Option.None
+
+                    match report with
+                    | Some entries -> return entries, "Available", Option.None
+                    | _ ->
+                        let status = if artifactId.IsSome then "Unavailable" else status
+
+                        let! result =
+                            match System.Text.Json.Serialization.Skippable.toOption details.Inputs with
+                            | Some inputs -> reconstruct promotionSetDto.RepositoryId this.correlationId token inputs
+                            | _ -> Task.FromResult(Error "The original inputs were not recorded.")
+
+                        match result with
+                        | Ok entries when
+                            entries.Length = details.TotalCount
+                            && (List.truncate details.Paths.Length entries
+                                |> List.map (fun e -> e.RelativePath)) = details.Paths
+                            ->
+                            return entries, status, Option.None
+                        | _ ->
+                            let reason =
+                                if token.IsCancellationRequested then
+                                    "Conflict inspection reached its time limit."
+                                else
+                                    match result with
+                                    | Error message -> message
+                                    | _ -> "The retained inputs no longer match the saved conflicts."
+
+                            let recovery =
+                                match details.Inputs with
+                                | System.Text.Json.Serialization.Skippable.Skip -> reason
+                                | _ ->
+                                    reason
+                                    + $" Retry grace promotion-set conflicts show --promotion-set {promotionSetDto.PromotionSetId} --all."
+
+                            return sample, status, Some recovery
             }
 
         /// Returns artifact text data from the PromotionSet actor state or related storage.
@@ -1518,6 +1842,13 @@ module PromotionSet =
                                                     |> Seq.map (fun file -> file.FilePath)
                                                     |> blockedPaths
                                                 TotalCount = conflicts.Count
+                                                Inputs =
+                                                    System.Text.Json.Serialization.Skippable.Include
+                                                        {
+                                                            Base = step.OriginalBaseDirectoryVersionId
+                                                            Accumulated = computedAgainstBaseDirectoryVersionId
+                                                            Incoming = step.OriginalPromotion.DirectoryVersionId
+                                                        }
                                             }
 
                                         Error(Blocked(reason, artifactId, details))
@@ -1546,7 +1877,8 @@ module PromotionSet =
                                                     computedAgainstBaseDirectoryVersionId,
                                                     metadata,
                                                     manualDecisionsForStep,
-                                                    Option.Some conflictAnalyses
+                                                    Option.Some conflictAnalyses,
+                                                    inventory = (conflictFilesForArtifact |> List.map entryFor)
                                                 )
 
                                             return blocked reason artifactId
@@ -1596,7 +1928,8 @@ module PromotionSet =
                 computedAgainstBaseDirectoryVersionId: DirectoryVersionId,
                 metadata: EventMetadata,
                 manualDecisions: ConflictResolutionDecision list option,
-                conflictAnalyses: ConflictAnalysis list option
+                conflictAnalyses: ConflictAnalysis list option,
+                ?inventory: ConflictEntry list
             ) =
             task {
                 try
@@ -1627,6 +1960,10 @@ module PromotionSet =
                             computedAgainstBaseDirectoryVersionId = computedAgainstBaseDirectoryVersionId
                             originalBaseDirectoryVersionId = step.OriginalBaseDirectoryVersionId
                             originalPromotionDirectoryVersionId = step.OriginalPromotion.DirectoryVersionId
+                            inventory = inventory
+                            blockedCorrelationId =
+                                inventory
+                                |> Option.map (fun _ -> metadata.CorrelationId)
                             conflicts =
                                 conflictAnalyses
                                 |> Option.defaultValue [ defaultConflictAnalysis ]
@@ -1810,6 +2147,52 @@ module PromotionSet =
                         )
             }
 
+        /// Replaying earlier steps can create a fresh root for identical content.
+        member private this.SameRootContent(saved: DirectoryVersionId, current: DirectoryVersionId) =
+            let identity id =
+                task {
+                    let! dto =
+                        (DirectoryVersion.CreateActorProxy id promotionSetDto.RepositoryId this.correlationId)
+                            .Get this.correlationId
+
+                    let root = dto.DirectoryVersion
+
+                    if dto.DeletedAt.IsSome
+                       || root.DirectoryVersionId <> id
+                       || root.RepositoryId <> promotionSetDto.RepositoryId
+                       || String.IsNullOrWhiteSpace root.Sha256Hash
+                       || String.IsNullOrWhiteSpace root.Blake3Hash then
+                        return Option.None
+                    else
+                        return Some(root.Sha256Hash, root.Blake3Hash)
+                }
+
+            task {
+                if saved = current then
+                    return true
+                elif saved = DirectoryVersionId.Empty
+                     || current = DirectoryVersionId.Empty then
+                    return false
+                else
+                    let! previous = identity saved
+                    let! actual = identity current
+                    return previous.IsSome && previous = actual
+            }
+
+        /// Drop stale choices before validating artifacts. Normal recomputation records any remaining conflicts.
+        member private this.CurrentDecisions(inputs: BlockedInputs, step: PromotionSetStep, accumulated, decisions: ConflictResolutionDecision list) =
+            task {
+                let! sameBase = this.SameRootContent(inputs.Base, step.OriginalBaseDirectoryVersionId)
+                let! sameIncoming = this.SameRootContent(inputs.Incoming, step.OriginalPromotion.DirectoryVersionId)
+                let! sameAccumulated = this.SameRootContent(inputs.Accumulated, accumulated)
+
+                return
+                    if sameBase && sameIncoming && sameAccumulated then
+                        Some decisions
+                    else
+                        Option.None
+            }
+
         /// Coordinates recompute steps logic for the PromotionSet actor.
         member private this.RecomputeSteps
             (
@@ -1822,6 +2205,16 @@ module PromotionSet =
                     return this.BuildError("PromotionSet steps are already computing.", metadata.CorrelationId)
                 else
                     let! currentTerminalReferenceId, targetBaseDirectoryVersionId = this.GetCurrentTerminalPromotion()
+
+                    // RecomputeStarted replaces the projected terminal, so capture the inspected inputs first.
+                    let inspectedInputs =
+                        match manualResolution with
+                        | Some (stepId, _) when promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId = Some currentTerminalReferenceId ->
+                            latestBlock state.State
+                            |> Option.bind (fun (item, _, _) -> System.Text.Json.Serialization.Skippable.toOption item.BlockedDetails)
+                            |> Option.filter (fun details -> details.StepId = stepId)
+                            |> Option.bind (fun details -> System.Text.Json.Serialization.Skippable.toOption details.Inputs)
+                        | _ -> Option.None
 
                     if manualResolution.IsNone
                        && promotionSetDto.StepsComputationStatus = StepsComputationStatus.Computed
@@ -1839,6 +2232,9 @@ module PromotionSet =
                                 |> List.sortBy (fun step -> step.Order)
 
                             let computedSteps = ResizeArray<PromotionSetStep>()
+                            // A successful recomputation can still have discarded the caller's decisions.
+                            let mutable staleDecisions = manualResolution.IsSome && inspectedInputs.IsNone
+                            let staleMessage = "The receiving Branch or conflict inputs changed. Your decisions were not applied."
                             let mutable recomputeFailure: RecomputeFailure option = Option.None
                             let mutable currentHeadDirectoryVersionId = targetBaseDirectoryVersionId
                             let mutable index = 0
@@ -1867,10 +2263,15 @@ module PromotionSet =
                                 | Ok hydratedStep ->
                                     let computedAgainstBaseDirectoryVersionId = currentHeadDirectoryVersionId
 
-                                    let manualDecisionsForStep =
-                                        match manualResolution with
-                                        | Option.Some (resolvedStepId, decisions) when resolvedStepId = hydratedStep.StepId -> Option.Some decisions
-                                        | _ -> Option.None
+                                    let! manualDecisionsForStep =
+                                        match manualResolution, inspectedInputs with
+                                        | Some (resolvedStepId, decisions), Some inputs when resolvedStepId = hydratedStep.StepId ->
+                                            this.CurrentDecisions(inputs, hydratedStep, computedAgainstBaseDirectoryVersionId, decisions)
+                                        | _ -> Task.FromResult Option.None
+
+                                    match manualResolution with
+                                    | Some (stepId, _) when stepId = hydratedStep.StepId -> staleDecisions <- manualDecisionsForStep.IsNone
+                                    | _ -> ()
 
                                     let hasManualOverride =
                                         manualDecisionsForStep
@@ -1932,10 +2333,17 @@ module PromotionSet =
                                             Metadata = metadata
                                         }
                                     with
+                                | Ok _ when staleDecisions -> return this.BuildError($"{staleMessage} No conflicts remain.", metadata.CorrelationId)
                                 | Ok graceReturnValue -> return Ok graceReturnValue
                                 | Error graceError -> return Error graceError
                             | Option.Some (Blocked (reason, artifactId, details)) ->
                                 match! this.ApplyEvent({ Event = PromotionSetEventType.Blocked(reason, artifactId); Metadata = metadata }, details) with
+                                | Ok _ when staleDecisions ->
+                                    return
+                                        this.BuildError(
+                                            $"{staleMessage} To inspect the current conflicts, run grace promotion-set conflicts show --promotion-set {promotionSetDto.PromotionSetId}",
+                                            metadata.CorrelationId
+                                        )
                                 | Ok _ -> return this.BuildError(reason.Message, metadata.CorrelationId)
                                 | Error graceError -> return Error graceError
                             | Option.Some (Failed reasonText) ->
@@ -2400,6 +2808,77 @@ module PromotionSet =
                     Some promotionSetDto
                 |> returnTask
 
+            /// Pin every page to the saved command. A retry can reuse both the step and the computation counter.
+            member this.InspectConflicts request correlationId =
+                task {
+                    this.correlationId <- correlationId
+
+                    let current = latestBlock state.State
+
+                    match current with
+                    | Some (item, reason, artifact) when
+                        promotionSetDto.Status = PromotionSetStatus.Blocked
+                        && (String.IsNullOrEmpty request.BlockedCorrelationId
+                            || request.BlockedCorrelationId = item.Metadata.CorrelationId)
+                        ->
+                        match System.Text.Json.Serialization.Skippable.toOption item.BlockedDetails with
+                        | Option.None -> return Option.None
+                        | Some details when
+                            promotionSetDto.Steps
+                            |> List.forall (fun step -> step.StepId <> details.StepId)
+                            ->
+                            return Option.None
+                        | Some details ->
+                            use deadline = new Threading.CancellationTokenSource(min 30000 maxStepTimeMilliseconds)
+
+                            let! entries, status, recovery =
+                                this.ReadInventory(request, details, item.Metadata.CorrelationId, artifact, this.DownloadReport, deadline.Token)
+
+                            let page =
+                                if not (String.IsNullOrEmpty request.Path) then
+                                    entries
+                                    |> List.filter (fun e -> matchesPath request.Path e.RelativePath)
+                                elif request.PageSize = 0 then
+                                    entries
+                                else
+                                    entries
+                                    |> List.skip (min entries.Length request.Offset)
+                                    |> List.truncate request.PageSize
+
+                            let next = request.Offset + page.Length
+
+                            let order =
+                                promotionSetDto.Steps
+                                |> List.findIndex (fun s -> s.StepId = details.StepId)
+
+                            return
+                                Some
+                                    {
+                                        PromotionSetId = promotionSetDto.PromotionSetId
+                                        StepId = details.StepId
+                                        Order = order + 1
+                                        BlockedCorrelationId = item.Metadata.CorrelationId
+                                        Reason = reason.Message
+                                        ReportStatus = status
+                                        TotalCount = details.TotalCount
+                                        AvailableCount = entries.Length
+                                        ReturnedCount = page.Length
+                                        Complete =
+                                            entries.Length = details.TotalCount
+                                            && recovery.IsNone
+                                        NextOffset =
+                                            if request.PageSize > 0
+                                               && String.IsNullOrEmpty request.Path
+                                               && next < entries.Length then
+                                                Some next
+                                            else
+                                                Option.None
+                                        Recovery = recovery
+                                        Entries = page
+                                    }
+                    | _ -> return Option.None
+                }
+
             /// Returns the persisted PromotionSet event stream for replay or audit.
             member this.GetEvents correlationId =
                 this.correlationId <- correlationId
@@ -2530,7 +3009,7 @@ module PromotionSet =
                             else
                                 return this.BuildSuccess("Applied PromotionSet is no longer queued.", eventMetadata.CorrelationId)
                         | PromotionSetCommand.RecomputeStepsIfStale reason -> return! this.RecomputeSteps(eventMetadata, reason, Option.None)
-                        | PromotionSetCommand.ResolveConflicts (stepId, resolutions) ->
+                        | PromotionSetCommand.ResolveConflicts (stepId, _, resolutions) ->
                             return! this.RecomputeSteps(eventMetadata, Option.Some "Manual conflict resolutions submitted.", Option.Some(stepId, resolutions))
                         | PromotionSetCommand.Apply approvalPolicies -> return! this.ApplyPromotionSet(approvalPolicies, eventMetadata)
                         | PromotionSetCommand.DeleteLogical (force, deleteReason) ->

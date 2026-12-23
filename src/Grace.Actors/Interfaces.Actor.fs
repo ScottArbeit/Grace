@@ -408,6 +408,9 @@ module Interfaces =
         /// Returns None only when the actor loaded no record and has no events.
         abstract member GetStored: correlationId: CorrelationId -> Task<PromotionSetDto option>
 
+        /// Reads one page of the current block. A changed or missing block has no page.
+        abstract member InspectConflicts: request: ConflictInspectionRequest -> correlationId: CorrelationId -> Task<ConflictInspection option>
+
         /// Returns the list of events handled by this promotion set.
         abstract member GetEvents: correlationId: CorrelationId -> Task<IReadOnlyList<PromotionSetEvent>>
 

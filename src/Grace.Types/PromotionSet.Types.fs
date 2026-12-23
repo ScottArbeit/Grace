@@ -103,6 +103,76 @@ module PromotionSet =
             ResolutionMethod: ConflictResolutionMethod
         }
 
+    /// A zero page size requests only the saved summary. Continuations name the original block.
+    [<GenerateSerializer>]
+    type ConflictInspectionRequest =
+        {
+            [<Id(0u)>]
+            BlockedCorrelationId: string
+            [<Id(1u)>]
+            Offset: int
+            [<Id(2u)>]
+            PageSize: int
+            [<Id(3u)>]
+            Path: string
+        }
+
+    /// Only a single-path request can carry the original analysis and file contents.
+    [<GenerateSerializer>]
+    type ConflictEntry =
+        {
+            [<Id(0u)>]
+            RelativePath: string
+            [<Id(1u)>]
+            Kind: string
+            [<Id(2u)>]
+            IsBinary: bool option
+            [<Id(3u)>]
+            BaseSha256: string option
+            [<Id(4u)>]
+            AccumulatedSha256: string option
+            [<Id(5u)>]
+            IncomingSha256: string option
+            [<Id(6u)>]
+            Proposed: bool option
+            [<Id(7u)>]
+            Accepted: bool option
+            [<Id(8u)>]
+            Analysis: ConflictAnalysis option
+        }
+
+    /// AvailableCount describes the source inventory. ReturnedCount describes this page.
+    [<GenerateSerializer>]
+    type ConflictInspection =
+        {
+            [<Id(0u)>]
+            PromotionSetId: PromotionSetId
+            [<Id(1u)>]
+            StepId: PromotionSetStepId
+            [<Id(2u)>]
+            Order: int
+            [<Id(3u)>]
+            BlockedCorrelationId: string
+            [<Id(4u)>]
+            Reason: string
+            [<Id(5u)>]
+            ReportStatus: string
+            [<Id(6u)>]
+            TotalCount: int
+            [<Id(7u)>]
+            AvailableCount: int
+            [<Id(8u)>]
+            ReturnedCount: int
+            [<Id(9u)>]
+            Complete: bool
+            [<Id(10u)>]
+            NextOffset: int option
+            [<Id(11u)>]
+            Recovery: string option
+            [<Id(12u)>]
+            Entries: ConflictEntry list
+        }
+
     /// Represents the conflict resolution decision contract.
     [<GenerateSerializer>]
     type ConflictResolutionDecision =
@@ -271,7 +341,7 @@ module PromotionSet =
             creatorUserId: UserId option
         | UpdateInputPromotions of promotionPointers: PromotionPointer list
         | RecomputeStepsIfStale of reason: string option
-        | ResolveConflicts of stepId: PromotionSetStepId * resolutions: ConflictResolutionDecision list
+        | ResolveConflicts of stepId: PromotionSetStepId * blockedCorrelationId: CorrelationId * resolutions: ConflictResolutionDecision list
         | Apply of approvalPolicies: PromotionSetApprovalPolicySnapshot list
         | DeleteLogical of force: bool * deleteReason: DeleteReason
 
