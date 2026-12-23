@@ -83,7 +83,13 @@ module Orleans =
                             | StateName.Reminder -> StateName.Reminder
                             // Keyed by the grain's own ID, so no request can choose where a repository's record is read or written.
                             | StateName.Repository -> $"{grainId.GetGuidKey()}"
-                            | StateName.RepositoryPermission -> repositoryId ()
+                            | StateName.RepositoryPermission ->
+                                // The proxy formats RepositoryId as both the string key and the scope. A peer silo has no proxy cache entry.
+                                let key = grainId.Key.ToString()
+
+                                match Guid.TryParseExact(key, "D") with
+                                | true, id when id <> Guid.Empty && key = string id -> key
+                                | _ -> repositoryId ()
                             | StateName.Review -> repositoryId ()
                             | StateName.User -> StateName.User
                             | StateName.UploadSession -> repositoryId ()

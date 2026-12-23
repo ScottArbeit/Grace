@@ -10,6 +10,106 @@ open Microsoft.AspNetCore.Http
 open NodaTime
 open NUnit.Framework
 open System.Security.Claims
+open Grace.Actors.Extensions.MemoryCache
+open Grace.Actors.Constants
+open Grace.Server.ApplicationContext
+open Orleans.Runtime
+open System
+open System.Collections.Generic
+
+/// Exercises partition selection with the process-local context of either silo.
+[<TestFixture; NonParallelizable>]
+type RepositoryPermissionPartitionTests() =
+    let environment = Grace.Shared.Constants.EnvironmentVariables.DebugEnvironment
+    let original = Environment.GetEnvironmentVariable(environment)
+
+    /// Initialize the Server in local mode without Azure configuration.
+    [<OneTimeSetUp>]
+    member _.SetUpEnvironment() = Environment.SetEnvironmentVariable(environment, "Local")
+
+    /// Restore the test process environment.
+    [<OneTimeTearDown>]
+    member _.RestoreEnvironment() = Environment.SetEnvironmentVariable(environment, original)
+
+    /// Restores the Server globals even when a provider call fails.
+    member private _.WithProvider(check: Orleans.Persistence.Cosmos.IDocumentIdProvider -> unit) =
+        let previousLogger = loggerFactory
+
+        try
+            loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
+            let options = Microsoft.Extensions.Options.Options.Create(Orleans.Configuration.ClusterOptions(ServiceId = "test"))
+
+            let provider =
+                Grace.Server.Orleans.GraceDocumentIdProvider(options, Grace.Server.Orleans.GracePartitionKeyProvider())
+                :> Orleans.Persistence.Cosmos.IDocumentIdProvider
+
+            check provider
+        finally
+            loggerFactory <- previousLogger
+
+    /// The initiating silo and its peer must read the same RepositoryPermission partition.
+    [<Test>]
+    member this.``RepositoryPermission scope survives activation without local context``() =
+        this.WithProvider (fun provider ->
+            let repositoryId = Guid.NewGuid()
+            let key = repositoryId.ToString("D")
+            let grain = GrainId.Create("repositorypermissionactor", key)
+
+            /// Resolve the complete Cosmos address through the registered document provider.
+            let address () =
+                provider
+                    .GetDocumentKey(StateName.RepositoryPermission, grain)
+                    .AsTask()
+                    .GetAwaiter()
+                    .GetResult()
+
+            let context = Dictionary<string, obj>()
+            context.Add(nameof RepositoryId, repositoryId)
+            let cache = Grace.Shared.Utilities.memoryCache
+            cache.CreateOrleansContextEntry(grain, context)
+
+            let local =
+                try
+                    address ()
+                finally
+                    cache.Remove($"{orleansContextPrefix}:{grain}")
+
+            let expected = [| key; "RepoPermission"; key |]
+            Assert.That(local.PartitionKeyValues, Is.EqualTo(expected))
+            Assert.That(cache.GetOrleansContextEntry(grain).IsNone, Is.True)
+
+            let remote =
+                try
+                    address ()
+                with
+                | :? KeyNotFoundException as ex -> raise (AssertionException("The same RepositoryPermission address required local context on the peer.", ex))
+
+            Assert.That(remote.PartitionKeyValues, Is.EqualTo(expected))
+            Assert.That(remote.DocumentId, Is.EqualTo(local.DocumentId)))
+
+    /// Unsupported key formats and Branch state still require the original context.
+    [<Test>]
+    member this.``Unrecognized partition inputs still fail without context``() =
+        this.WithProvider (fun provider ->
+            let id = Guid.NewGuid()
+
+            for state, key in
+                [
+                    StateName.RepositoryPermission, "invalid"
+                    StateName.RepositoryPermission, id.ToString("N")
+                    StateName.RepositoryPermission, $"{id}|extra"
+                    StateName.Branch, string id
+                ] do
+                let grain = GrainId.Create("actor", key)
+
+                Assert.Throws<KeyNotFoundException> (fun () ->
+                    provider
+                        .GetDocumentKey(state, grain)
+                        .AsTask()
+                        .GetAwaiter()
+                        .GetResult()
+                    |> ignore)
+                |> ignore)
 
 /// Covers metadata Creation behavior in no-Aspire server unit tests.
 [<TestFixture>]
