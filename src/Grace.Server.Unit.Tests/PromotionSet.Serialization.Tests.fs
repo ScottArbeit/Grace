@@ -10,6 +10,87 @@ open Orleans.Serialization
 open Orleans.Serialization.Invocation
 open Orleans.Serialization.NodaTime
 open System
+open Orleans.Runtime
+open Grace.Server.Orleans
+
+open Grace.Actors.Constants
+open Grace.Actors.Extensions.MemoryCache
+open Microsoft.Extensions.Caching.Memory
+
+/// Exercise activation partition lookup with an empty peer cache and nested calls.
+
+type PromotionSetPartitionTests() =
+    [<Test>]
+    member _.InspectionScopeMatchesOnlyTheRequestedGrainAndRestoresTheCaller() =
+        task {
+            use cache = new MemoryCache(MemoryCacheOptions())
+            let services = ServiceCollection()
+            services.AddSerializer() |> ignore
+            use container = services.BuildServiceProvider()
+            let serializer = container.GetRequiredService<Serializer>()
+            let options = Microsoft.Extensions.Options.Options.Create(Orleans.Configuration.ClusterOptions(ServiceId = "test"))
+            let provider = GraceDocumentIdProvider(options, GracePartitionKeyProvider(fun () -> cache)) :> Orleans.Persistence.Cosmos.IDocumentIdProvider
+            let ids = Orleans.Persistence.Cosmos.DefaultDocumentIdProvider(options)
+            let first = GrainId.Create("promotionset", "first")
+            let second = GrainId.Create("promotionset", "second")
+            let other = GrainId.Create("other", "first")
+            let repository, nested = Guid.NewGuid(), Guid.NewGuid()
+
+            /// Check the complete Cosmos address for every successful lookup.
+            let read (grain: GrainId) =
+                let key =
+                    provider
+                        .GetDocumentKey(StateName.PromotionSet, grain)
+                        .AsTask()
+                        .GetAwaiter()
+                        .GetResult()
+
+                Assert.That(key.DocumentId, Is.EqualTo(ids.GetId(StateName.PromotionSet, grain)))
+                Assert.That(key.PartitionKeyValues.Count, Is.EqualTo(3))
+                Assert.That(key.PartitionKeyValues[1], Is.EqualTo(StateName.PromotionSet))
+                Assert.That(key.PartitionKeyValues[2], Is.EqualTo(string grain.Key))
+                key.PartitionKeyValues[0]
+
+            let missing grain =
+                Assert.Throws<Collections.Generic.KeyNotFoundException>(fun () -> read grain |> ignore)
+                |> ignore
+
+            missing first
+
+            do!
+                PromotionSetPartition.invoke first repository (fun () ->
+                    task {
+                        do! System.Threading.Tasks.Task.Yield()
+                        // Model the peer receiving the serialized Orleans context.
+                        for key in RequestContext.Keys |> Seq.toArray do
+                            let bytes = serializer.SerializeToArray<obj>(RequestContext.Get key)
+                            RequestContext.Set(key, serializer.Deserialize<obj>(bytes))
+
+                        Assert.That(read first, Is.EqualTo(string repository))
+                        missing second
+                        missing other
+
+                        try
+                            do!
+                                PromotionSetPartition.invoke second nested (fun () ->
+                                    task {
+                                        Assert.That(read second, Is.EqualTo(string nested))
+                                        missing first
+                                        invalidOp "failed inspection"
+                                    })
+                        with
+                        | :? InvalidOperationException -> ()
+
+                        Assert.That(read first, Is.EqualTo(string repository))
+                        missing second
+                    })
+
+            missing first
+            let entry = Collections.Generic.Dictionary<string, obj>()
+            entry.Add(nameof RepositoryId, repository)
+            cache.CreateOrleansContextEntry(first, entry)
+            Assert.That(read first, Is.EqualTo(string repository))
+        }
 
 /// Checks both directions of the PromotionSet actor call without starting a silo.
 type PromotionSetVisibilitySerializationTests() =

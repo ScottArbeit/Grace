@@ -20,6 +20,7 @@ open Grace.Types.Webhooks
 open Grace.Shared.Utilities
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
+open Orleans
 open System
 open System.Collections.Generic
 open System.Diagnostics
@@ -470,7 +471,8 @@ module PromotionSet =
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let actorProxy = PromotionSet.CreateActorProxy promotionSetId graceIds.RepositoryId correlationId
-            let! promotionSet = actorProxy.Get correlationId
+            let invoke call = Grace.Server.Orleans.PromotionSetPartition.invoke (actorProxy.GetGrainId()) graceIds.RepositoryId call
+            let! promotionSet = invoke (fun () -> actorProxy.Get correlationId)
 
             if promotionSet.PromotionSetId = PromotionSetId.Empty then
                 return!
@@ -516,7 +518,7 @@ module PromotionSet =
                                      && String.IsNullOrEmpty request.BlockedCorrelationId then
                                     return Ok Option.None
                                 else
-                                    let! page = actorProxy.InspectConflicts request correlationId
+                                    let! page = invoke (fun () -> actorProxy.InspectConflicts request correlationId)
 
                                     if page.IsNone && not summary then
                                         return Error(Some "The blocked computation changed or has no recorded details. Refresh the conflict summary.")

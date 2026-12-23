@@ -27,9 +27,37 @@ open Grace.Shared.Parameters
 /// Contains Grace Server orleans behavior and supporting helpers.
 module Orleans =
 
+    /// A peer can read persistent state before the incoming grain filter runs.
+    module internal PromotionSetPartition =
+        let private key = "Grace.PromotionSet.Partition"
+
+        /// Carry the resolved repository only for the duration of this grain call.
+        let invoke (grainId: GrainId) (repositoryId: RepositoryId) (call: unit -> Task<'T>) =
+            task {
+                let previous = RequestContext.Get key
+                RequestContext.Set(key, struct (grainId, repositoryId))
+
+                try
+                    return! call ()
+                finally
+                    if isNull previous then
+                        RequestContext.Remove key |> ignore
+                    else
+                        RequestContext.Set(key, previous)
+            }
+
+        /// Orleans forwards context to nested calls, so compare both grain type and key.
+        let tryRepositoryId (grainId: GrainId) =
+            match RequestContext.Get key with
+            | :? (struct (GrainId * RepositoryId)) as pair ->
+                let struct (requested, repositoryId) = pair
+                if requested = grainId then Some repositoryId else None
+            | _ -> None
+
     /// Provides partition keys for grains based on their type and context when Orleans is used with Cosmos DB.
-    type GracePartitionKeyProvider() =
-        let log = loggerFactory.CreateLogger("OrleansFilters.Server")
+    type GracePartitionKeyProvider internal (getCache: unit -> Microsoft.Extensions.Caching.Memory.IMemoryCache) =
+        /// Resolve the server cache at lookup time, as before.
+        new() = GracePartitionKeyProvider(fun () -> memoryCache)
 
         interface Cosmos.IPartitionKeyProvider with
             /// Chooses the Orleans request-context partition key used by grain-call filters.
@@ -39,7 +67,7 @@ module Orleans =
                         //logToConsole $"****GracePartitionKeyProvider: grainType: {grainType}; grainId: {grainId}."
 
                         let orleansContext =
-                            match memoryCache.GetOrleansContextEntry(grainId) with
+                            match (getCache ()).GetOrleansContextEntry(grainId) with
                             | Some orleansContext -> orleansContext
                             | None -> Dictionary<string, obj>()
 
@@ -68,7 +96,10 @@ module Orleans =
                             | StateName.Owner -> StateName.Owner
                             | StateName.PersonalAccessToken -> grainId.Key.ToString()
                             | StateName.Policy -> repositoryId ()
-                            | StateName.PromotionSet -> repositoryId ()
+                            | StateName.PromotionSet ->
+                                match PromotionSetPartition.tryRepositoryId grainId with
+                                | Some resolved -> string resolved
+                                | None -> repositoryId ()
                             | StateName.PromotionQueue -> repositoryId ()
                             | StateName.RepositoryContentCounter -> firstGrainKeySegment ()
                             | StateName.RepositoryStorageMeter -> firstGrainKeySegment ()
