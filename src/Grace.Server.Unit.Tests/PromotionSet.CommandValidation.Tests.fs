@@ -435,18 +435,20 @@ type PromotionSetCommandValidationTests() =
                 ConflictStatus = StepConflictStatus.NoConflicts
             }
 
-        let referenceId = PromotionSet.buildPromotionReferenceId promotionSetId step false
+        let baseId = Guid.NewGuid()
+        let referenceId = PromotionSet.buildPromotionReferenceId promotionSetId baseId step false
+        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId (Guid.NewGuid()) step false, Is.Not.EqualTo(referenceId))
 
-        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId step false, Is.EqualTo(referenceId))
+        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId baseId step false, Is.EqualTo(referenceId))
 
         Assert.That(
-            PromotionSet.buildPromotionReferenceId promotionSetId { step with AppliedDirectoryVersionId = Guid.NewGuid() } false,
+            PromotionSet.buildPromotionReferenceId promotionSetId baseId { step with AppliedDirectoryVersionId = Guid.NewGuid() } false,
             Is.Not.EqualTo(referenceId)
         )
 
-        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId { step with Order = 2 } false, Is.Not.EqualTo(referenceId))
-        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId { step with StepId = Guid.NewGuid() } false, Is.Not.EqualTo(referenceId))
-        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId step true, Is.Not.EqualTo(referenceId))
+        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId baseId { step with Order = 2 } false, Is.Not.EqualTo(referenceId))
+        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId baseId { step with StepId = Guid.NewGuid() } false, Is.Not.EqualTo(referenceId))
+        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId baseId step true, Is.Not.EqualTo(referenceId))
 
     /// Verifies that update Input Promotions Rejected After Success.
     [<Test>]

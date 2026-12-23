@@ -136,6 +136,11 @@ module Interfaces =
         /// Retrieves the most recent promotion from this branch.
         abstract member GetLatestPromotion: correlationId: CorrelationId -> Task<ReferenceDto>
 
+        /// Compare and commit a prepared terminal in one ordinary receiving Branch turn.
+        abstract member PublishPromotionSet:
+            setId: PromotionSetId * attempt: Guid * expected: ReferenceId * root: DirectoryVersionId * terminal: ReferenceDto * correlationId: CorrelationId ->
+                Task<bool>
+
         /// Retrieves the parent branch when this branch records one, without resolving the root-parent sentinel as an actor.
         abstract member GetParentBranch: correlationId: CorrelationId -> Task<BranchDto option>
 
@@ -396,7 +401,7 @@ module Interfaces =
         abstract member Remind: correlationId: CorrelationId -> Task<Result<unit, GraceError>>
 
     /// Keep these fields together so Orleans uses Grace's JSON serializer for the F# status union.
-    type PromotionSetOutcome = { CommittedStatus: PromotionSetStatus; AppliedReferenceId: ReferenceId option }
+    type PromotionSetOutcome = { CommittedStatus: PromotionSetStatus; AppliedReferenceId: ReferenceId option; CommitPending: bool }
 
     /// Defines the operations for the PromotionSet actor.
     [<Interface>]
@@ -411,6 +416,10 @@ module Interfaces =
 
         /// Returns the current state of the promotion set.
         abstract member Get: correlationId: CorrelationId -> Task<PromotionSetDto>
+
+        /// Only the live Apply waiting for this Branch turn may supply the matching callback.
+        [<Orleans.Concurrency.AlwaysInterleave>]
+        abstract member CommitApplied: attempt: Guid * terminal: ReferenceId -> Task<bool>
 
         /// Read the last committed projection without waiting for a command. None means a write's outcome is unknown.
         [<Orleans.Concurrency.AlwaysInterleave>]

@@ -691,7 +691,7 @@ module Branch =
 
         let mutable currentCommand = String.Empty
 
-        /// Set by MarkForRecompute, which may run while another request is suspended. Only Get consumes it, so a mark
+        /// Set by MarkForRecompute, which may run while another request is suspended. Refresh consumes it, so a mark
         /// never changes the DTO, command or correlation of a request in flight, and survives any rebuild that started
         /// before it.
         let mutable recomputeRequested = false
@@ -767,11 +767,49 @@ module Branch =
                 return projected
             }
 
-        /// Rebuilds the latest-Reference projection when a mark or a new activation left it stale, so the caller sees the
-        /// Branch's current latest Promotion. A pending mark is consumed before the first await, so a mark that arrives
-        /// during the rebuild stays pending, and a failed rebuild leaves the projection marked.
+        // Only this activation can retain a failed call's identity. A restart rebuilds from storage.
+        let mutable uncertainPublication: (PromotionSetId * ReferenceDto) option = None
+        let mutable uncertainDirect: ReferenceId option = None
+
+        /// Retain a confirmed terminal even when the query client has not caught up.
+        let installPromotion (terminal: ReferenceDto) = branchDto <- { branchDto with LatestPromotion = terminal; ShouldRecomputeLatestReferences = true }
+
+        /// Resolve lost replies before comparing bases. Consume marks before awaiting the rebuild
+        /// so a new mark during that rebuild remains pending.
         let refreshLatestReferences correlationId =
             task {
+                match uncertainPublication with
+                | Some (id, terminal) ->
+                    let actor = PromotionSet.CreateActorProxy id branchDto.RepositoryId correlationId
+                    let! outcome = actor.GetOutcome correlationId
+
+                    match outcome with
+                    | None -> invalidOp "The previous publication outcome is unknown."
+                    | Some value when value.AppliedReferenceId = Some terminal.ReferenceId -> installPromotion terminal
+                    | Some value when value.CommitPending -> invalidOp "The previous publication is in progress."
+                    | _ -> ()
+
+                    uncertainPublication <- None
+                | None -> ()
+
+                match uncertainDirect with
+                | Some id ->
+                    let! actual =
+                        (Reference.CreateActorProxy id branchDto.RepositoryId correlationId)
+                            .Get correlationId
+
+                    if actual.ReferenceId = id
+                       && actual.RepositoryId = branchDto.RepositoryId
+                       && actual.BranchId = branchDto.BranchId
+                       && isDirectBranchPromotionReference actual
+                       && isNotDeletedReference actual
+                       && isNewerReference actual branchDto.LatestPromotion then
+                        installPromotion actual
+
+                    recomputeRequested <- true
+                    uncertainDirect <- None
+                | None -> ()
+
                 if recomputeRequested then
                     recomputeRequested <- false
                     branchDto <- { branchDto with ShouldRecomputeLatestReferences = true }
@@ -1207,8 +1245,23 @@ module Branch =
                             Reference.ReferenceCreatedRequiresBrokerAcceptanceProperty
                         ] <- string requiresBrokerAcceptance
 
+                        /// Keep the attempted identity if storage or broker acceptance fails after creation.
+                        let create () =
+                            task {
+                                if referenceType = ReferenceType.Promotion then
+                                    uncertainDirect <- Some referenceId
+
+                                let! result = referenceActor.Handle referenceCommand metadata
+
+                                if referenceType = ReferenceType.Promotion
+                                   && Result.isOk result then
+                                    uncertainDirect <- None
+
+                                return result
+                            }
+
                         match permissions with
-                        | None -> return! referenceActor.Handle referenceCommand metadata
+                        | None -> return! create ()
                         | Some (expectedRepository, expectedBranch, grants, denials) ->
                             let forbidden = Error(GraceError.Create "Reference path permission denied." metadata.CorrelationId)
 
@@ -1219,7 +1272,7 @@ module Branch =
                                 return forbidden
                             elif Array.isEmpty denials
                                  && Array.contains RootDirectoryPath grants then
-                                return! referenceActor.Handle referenceCommand metadata
+                                return! create ()
                             else
                                 // A previous Reference can be durable even when its publication failed.
                                 let! destination = updateLatestReferences branchDto metadata.CorrelationId
@@ -1255,7 +1308,7 @@ module Branch =
                                             GraceError.Create "DirectoryVersion does not exist." metadata.CorrelationId
                                             |> Grace.Types.DirectoryVersion.MissingDirectoryVersions.addTo [ id ]
                                         )
-                                | None when allowed -> return! referenceActor.Handle referenceCommand metadata
+                                | None when allowed -> return! create ()
                                 | None -> return forbidden
                     }
 
@@ -1932,6 +1985,15 @@ module Branch =
                     currentCommand <- getDiscriminatedUnionCaseName command
                     this.correlationId <- metadata.CorrelationId
 
+                    match command with
+                    | BranchCommand.Assign _
+                    | BranchCommand.Promote _ when
+                        uncertainPublication.IsSome
+                        || uncertainDirect.IsSome
+                        ->
+                        do! refreshLatestReferences metadata.CorrelationId
+                    | _ -> ()
+
                     let! referenceDisposition = getReferenceOperationDisposition command
 
                     match! isValid command metadata referenceDisposition with
@@ -1969,9 +2031,48 @@ module Branch =
                 this.correlationId <- correlationId
                 branchDto.LatestCommit |> returnTask
 
-            /// Assign and Promote install the Reference after it is stored. A suspended rebuild keeps the previous
+            /// Assign, Promote and committed public sets install their References. A suspended rebuild keeps the previous
             /// projection until it finishes. Read it without changing the suspended request's correlation.
             member _.GetLatestPromotion _correlationId = branchDto.LatestPromotion |> returnTask
+
+            /// The Branch owns this turn until the set confirms the Applied append.
+            member _.PublishPromotionSet(setId, attempt, expected, root, terminal, correlationId) =
+                task {
+                    do! refreshLatestReferences correlationId
+                    let current = branchDto.LatestPromotion
+
+                    let inherited =
+                        if branchDto.BasedOn.ReferenceId <> ReferenceId.Empty then
+                            branchDto.BasedOn.DirectoryId
+                        else
+                            branchDto.LatestReference.DirectoryId
+
+                    if
+                        current.ReferenceId <> expected
+                        || (expected = ReferenceId.Empty && inherited <> root)
+                        || (expected <> ReferenceId.Empty
+                            && not (isNewerReference terminal current))
+                        || terminal.BranchId <> branchDto.BranchId
+                        || terminal.RepositoryId <> branchDto.RepositoryId
+                        || tryGetPromotionSetId terminal <> Some setId
+                        || not (isPromotionSetTerminalReference setId terminal)
+                        || not (terminalPromotionCanPublishBranchAuthority terminal)
+                        || not (isNotDeletedReference terminal)
+                    then
+                        return false
+                    else
+                        let actor = PromotionSet.CreateActorProxy setId branchDto.RepositoryId correlationId
+                        uncertainPublication <- Some(setId, terminal)
+                        recomputeRequested <- true
+                        let! committed = actor.CommitApplied(attempt, terminal.ReferenceId)
+
+                        if not committed then
+                            return invalidOp "The PromotionSet commit could not be confirmed."
+                        else
+                            installPromotion terminal
+                            uncertainPublication <- None
+                            return true
+                }
 
             /// Records that the next Get must rebuild the latest-Reference projection. It may run while another request
             /// is suspended, so it sets only recomputeRequested and leaves the DTO and correlation to that request.

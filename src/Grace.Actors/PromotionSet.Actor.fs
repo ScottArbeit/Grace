@@ -60,11 +60,11 @@ module PromotionSet =
                    && current.ReferenceType = ReferenceType.Promotion
                    && isNotDeletedReference current
                    && terminalPromotionVisibleToPromotionSet workflow current then
-                    return Some(current.ReferenceId, current.DirectoryId)
+                    return Some(current.ReferenceId, current.DirectoryId, current.CreatedAt)
                 else
                     return Option.None
             else
-                return Some(found.ReferenceId, found.DirectoryId)
+                return Some(found.ReferenceId, found.DirectoryId, found.CreatedAt)
         }
 
     /// Immutable inputs to the failed comparison. Earlier successful steps may have advanced the accumulated root.
@@ -489,9 +489,10 @@ module PromotionSet =
         | _ -> projected
 
     /// Derives one stable promotion Reference identity from every varying immutable input owned by a PromotionSet step.
-    let internal buildPromotionReferenceId (promotionSetId: PromotionSetId) (step: PromotionSetStep) (isTerminal: bool) =
+    let internal buildPromotionReferenceId (promotionSetId: PromotionSetId) (basedOn: Guid) (step: PromotionSetStep) (isTerminal: bool) =
         [|
-            "grace.promotion-set.reference.v2"
+            "grace.promotion-set.reference.v3"
+            canonicalGuid basedOn
             canonicalGuid promotionSetId
             canonicalGuid step.StepId
             canonicalGuid step.AppliedDirectoryVersionId
@@ -660,6 +661,9 @@ module PromotionSet =
         // Never inspect the event list from an interleaved read. It includes the in-flight append.
         let mutable committedTerminal: ReferenceId option = Option.None
         let mutable outcomeUnknown = false
+        // A timeout can outlive the Branch call while the callback is still awaiting storage.
+        let mutable committing = false
+        let mutable pendingCommit: (Guid * ReferenceId * (unit -> Task<bool>)) option = Option.None
 
         /// Returns int environment setting data from the PromotionSet actor state or related storage.
         let getIntEnvironmentSetting (name: string) (defaultValue: int) =
@@ -767,7 +771,7 @@ module PromotionSet =
                             else
                                 dto.LatestReference.DirectoryId
 
-                        return Some(ReferenceId.Empty, root)
+                        return Some(ReferenceId.Empty, root, Instant.MinValue)
                     else
                         return! this.SelectInstalledPromotion(ReferenceDto.Default, dto.LatestPromotion, usable)
                 else
@@ -2275,7 +2279,7 @@ module PromotionSet =
                 else
                     match! this.GetCurrentTerminalPromotion() with
                     | Option.None -> return this.BuildError("The installed Promotion cannot be used by this PromotionSet.", metadata.CorrelationId)
-                    | Some (currentTerminalReferenceId, targetBaseDirectoryVersionId) ->
+                    | Some (currentTerminalReferenceId, targetBaseDirectoryVersionId, _) ->
 
                         // RecomputeStarted replaces the projected terminal, so capture the inspected inputs first.
                         let inspectedInputs =
@@ -2287,9 +2291,11 @@ module PromotionSet =
                                 |> Option.bind (fun details -> System.Text.Json.Serialization.Skippable.toOption details.Inputs)
                             | _ -> Option.None
 
-                        if manualResolution.IsNone
-                           && promotionSetDto.StepsComputationStatus = StepsComputationStatus.Computed
-                           && promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId = Option.Some currentTerminalReferenceId then
+                        if
+                            manualResolution.IsNone
+                            && promotionSetDto.StepsComputationStatus = StepsComputationStatus.Computed
+                            && this.MatchesBase(currentTerminalReferenceId, targetBaseDirectoryVersionId)
+                        then
                             return this.BuildSuccess("PromotionSet steps are already computed against the current terminal promotion.", metadata.CorrelationId)
                         else
                             match! this.ApplyEvent { Event = PromotionSetEventType.RecomputeStarted currentTerminalReferenceId; Metadata = metadata } with
@@ -2444,7 +2450,16 @@ module PromotionSet =
                                 .enhance (nameof DirectoryVersionId, step.AppliedDirectoryVersionId)
                         )
                 else
-                    let referenceId = buildPromotionReferenceId promotionSetDto.PromotionSetId step isTerminal
+                    let referenceId =
+                        buildPromotionReferenceId
+                            promotionSetDto.PromotionSetId
+                            (if basedOnReferenceId = ReferenceId.Empty then
+                                 step.ComputedAgainstBaseDirectoryVersionId
+                             else
+                                 basedOnReferenceId)
+                            step
+                            isTerminal
+
                     let links = ResizeArray<ReferenceLinkType>()
                     links.Add(ReferenceLinkType.IncludedInPromotionSet promotionSetDto.PromotionSetId)
 
@@ -2488,7 +2503,7 @@ module PromotionSet =
                         )
 
                     match! referenceActorProxy.Handle referenceCommand referenceMetadata with
-                    | Ok _ -> return Ok referenceId
+                    | Ok result -> return Ok result.ReturnValue
                     | Error graceError -> return Error graceError
             }
 
@@ -2724,6 +2739,72 @@ module PromotionSet =
                                     )
             }
 
+        /// Compare the inherited root as well when there is no installed Promotion.
+        member private _.MatchesBase(id, root) =
+            promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId = Some id
+            && (id <> ReferenceId.Empty
+                || (promotionSetDto.Steps
+                    |> List.sortBy (fun s -> s.Order)
+                    |> List.tryHead
+                    |> Option.forall (fun step -> step.ComputedAgainstBaseDirectoryVersionId = root)))
+
+        /// Only this attempt may commit. If the Branch times out, drain an already started callback before releasing the set.
+        member private this.PublishTerminal(terminal: ReferenceDto, expected, root, metadata: EventMetadata) =
+            task {
+                let commit () = this.ApplyEvent { Event = PromotionSetEventType.Applied terminal.ReferenceId; Metadata = metadata }
+
+                if promotionSetDto.Visibility
+                   <> ResourceVisibility.Public then
+                    return! commit ()
+                else
+                    let branch = Branch.CreateActorProxy promotionSetDto.TargetBranchId promotionSetDto.RepositoryId metadata.CorrelationId
+                    let attempt = Guid.NewGuid()
+                    let mutable started: Task<GraceResult<string>> option = Option.None
+
+                    let callback () =
+                        task {
+                            let writing = commit ()
+                            started <- Some writing
+                            let! _ = writing
+
+                            return
+                                committedTerminal = Some terminal.ReferenceId
+                                && not outcomeUnknown
+                        }
+
+                    pendingCommit <- Some(attempt, terminal.ReferenceId, callback)
+
+                    let! response =
+                        task {
+                            try
+                                let! accepted =
+                                    branch.PublishPromotionSet(promotionSetDto.PromotionSetId, attempt, expected, root, terminal, metadata.CorrelationId)
+
+                                return Ok accepted
+                            with
+                            | ex -> return Error ex
+                        }
+
+                    pendingCommit <- Option.None
+
+                    match response, started with
+                    | Ok false, Option.None ->
+                        let message = "The receiving Branch changed. Apply again against its current Promotion."
+
+                        match! this.ApplyEvent { Event = PromotionSetEventType.ApplyFailed message; Metadata = metadata } with
+                        | Error error -> return Error error
+                        | Ok _ -> return this.BuildError(message, metadata.CorrelationId)
+                    | Ok true, Some writing -> return! writing
+                    | _, writing ->
+                        match writing with
+                        | Some pending ->
+                            let! _ = pending
+                            ()
+                        | _ -> ()
+
+                        return this.BuildError("The PromotionSet publication outcome is unknown.", metadata.CorrelationId)
+            }
+
         /// Applies promotion set changes to the PromotionSet actor state.
         member private this.ApplyPromotionSet(approvalPolicies: PromotionSetApprovalPolicySnapshot list, metadata: EventMetadata) =
             task {
@@ -2732,13 +2813,17 @@ module PromotionSet =
                 else
                     match! this.GetCurrentTerminalPromotion() with
                     | Option.None -> return this.BuildError("The installed Promotion cannot be used by this PromotionSet.", metadata.CorrelationId)
-                    | Some (currentTerminalReferenceId, _) ->
+                    | Some (_, _, createdAt) when
+                        promotionSetDto.Visibility = ResourceVisibility.Public
+                        && metadata.Timestamp < createdAt
+                        ->
+                        return this.BuildError("The receiving Promotion is newer than this request. Apply again.", metadata.CorrelationId)
+                    | Some (currentTerminalReferenceId, currentRoot, _) ->
 
                         let needsRecompute =
                             promotionSetDto.StepsComputationStatus
                             <> StepsComputationStatus.Computed
-                            || promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId
-                               <> Option.Some currentTerminalReferenceId
+                            || not (this.MatchesBase(currentTerminalReferenceId, currentRoot))
 
                         let mutable recomputeError: GraceError option = Option.None
 
@@ -2760,6 +2845,14 @@ module PromotionSet =
                            && promotionSetDto.Steps.IsEmpty then
                             preconditionError <- Option.Some(GraceError.Create "PromotionSet does not have any steps to apply." metadata.CorrelationId)
 
+                        // Recompute performs its own read. A change during that read needs a fresh request timestamp.
+                        if
+                            preconditionError.IsNone
+                            && not (this.MatchesBase(currentTerminalReferenceId, currentRoot))
+                        then
+                            preconditionError <-
+                                Some(GraceError.Create "The receiving Branch changed during recomputation. Apply again." metadata.CorrelationId)
+
                         if preconditionError.IsNone then
                             match! this.EnsureRequiredValidationsPass metadata with
                             | Ok _ -> ()
@@ -2776,7 +2869,7 @@ module PromotionSet =
                             match! this.ApplyEvent { Event = PromotionSetEventType.ApplyStarted; Metadata = metadata } with
                             | Error graceError -> return Error graceError
                             | Ok _ ->
-                                let createdReferenceIds = List<ReferenceId>()
+                                let createdReferences = List<ReferenceDto>()
 
                                 let orderedSteps =
                                     promotionSetDto.Steps
@@ -2794,12 +2887,12 @@ module PromotionSet =
                                     let step = orderedSteps[index]
                                     let isTerminal = index = (orderedSteps.Length - 1)
 
-                                    let basedOnReferenceId = if index = 0 then firstStepBasedOn else createdReferenceIds[index - 1]
+                                    let basedOnReferenceId = if index = 0 then firstStepBasedOn else createdReferences[index - 1].ReferenceId
 
                                     let! createReferenceResult = this.CreatePromotionReference(step, isTerminal, basedOnReferenceId, metadata)
 
                                     match createReferenceResult with
-                                    | Ok referenceId -> createdReferenceIds.Add(referenceId)
+                                    | Ok reference -> createdReferences.Add(reference)
                                     | Error graceError -> applyError <- Option.Some graceError
 
                                     index <- index + 1
@@ -2812,9 +2905,10 @@ module PromotionSet =
                                     if promotionSetDto.Visibility = ResourceVisibility.Public then
                                         do! branchActorProxy.MarkForRecompute metadata.CorrelationId
 
-                                    let terminalReferenceId = createdReferenceIds[createdReferenceIds.Count - 1]
+                                    let terminal = createdReferences[createdReferences.Count - 1]
 
-                                    match! this.ApplyEvent { Event = PromotionSetEventType.Applied terminalReferenceId; Metadata = metadata } with
+                                    match! this.PublishTerminal(terminal, firstStepBasedOn, orderedSteps.Head.ComputedAgainstBaseDirectoryVersionId, metadata)
+                                        with
                                     | Error graceError -> return Error graceError
                                     | Ok graceReturnValue ->
                                         if promotionSetDto.Visibility = ResourceVisibility.Public then
@@ -2852,12 +2946,35 @@ module PromotionSet =
             member this.GetRepositoryId correlationId = promotionSetDto.RepositoryId |> returnTask
 
         interface IPromotionSetActor with
+            /// Consume the waiting Apply callback once. A late or duplicate call cannot append Applied.
+            member _.CommitApplied(attempt, terminal) =
+                match pendingCommit with
+                | Some (key, id, commit) when key = attempt && id = terminal ->
+                    pendingCommit <- Option.None
+
+                    task {
+                        committing <- true
+
+                        try
+                            return! commit ()
+                        finally
+                            committing <- false
+                    }
+                | _ -> Task.FromResult false
+
             /// Both fields change in the same Orleans turn after storage acknowledges the append.
             member _.GetOutcome _ =
                 if outcomeUnknown then
                     returnTask Option.None
                 else
-                    returnTask (Some { CommittedStatus = promotionSetDto.Status; AppliedReferenceId = committedTerminal })
+                    returnTask (
+                        Some
+                            {
+                                CommittedStatus = promotionSetDto.Status
+                                AppliedReferenceId = committedTerminal
+                                CommitPending = pendingCommit.IsSome || committing
+                            }
+                    )
 
             /// Reports whether this PromotionSet actor has persisted state.
             member this.Exists correlationId =
