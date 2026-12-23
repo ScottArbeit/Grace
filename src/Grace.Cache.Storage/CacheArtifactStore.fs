@@ -340,8 +340,11 @@ module CacheArtifactStore =
         command.ExecuteNonQuery() |> ignore
         transaction.Commit()
 
-    /// Classifies one tuple's finite residue table while the caller retains the single operation gate.
-    let private classifyWithConnection store tuple (connection: SqliteConnection) =
+    /// Keeps inspection and ordinary commits read-only when Complete bytes disagree.
+    let private requireReset _ = RecoveryRequired "Complete SQLite state disagrees with the final file; explicit local reset is required."
+
+    /// Only staged publication can repair an exact Complete tuple while holding the store operation gate.
+    let private classifyWithConnection store tuple (connection: SqliteConnection) onCorrupt =
         ensureArtifactSchema connection
         let key = artifactKey tuple
 
@@ -373,17 +376,14 @@ module CacheArtifactStore =
         | DurableComplete current ->
             let final = finalPath store current
 
-            if verifyFile final current then
-                Hit final
-            else
-                RecoveryRequired "Complete SQLite state disagrees with the final file; explicit local reset is required."
+            if verifyFile final current then Hit final else onCorrupt final
 
     /// Classifies one tuple's finite residue table before a lookup can report local eligibility.
     let private classify store tuple =
         CacheStore.withStoreOperation store.Store (fun databasePath ->
             CacheStore.withBusyRetry (fun () ->
                 use connection = CacheStore.openConnection databasePath
-                classifyWithConnection store tuple connection))
+                classifyWithConnection store tuple connection requireReset))
 
     /// Interrupts one focused test execution immediately before or after its named effect boundary.
     let private executeEffect failurePoint effect action =
@@ -514,7 +514,7 @@ module CacheArtifactStore =
                 CacheStore.withBusyRetry (fun () ->
                     use connection = CacheStore.openConnection databasePath
 
-                    match classifyWithConnection store tuple connection with
+                    match classifyWithConnection store tuple connection requireReset with
                     | Hit path -> Hit path
                     | Conflict message -> Conflict message
                     | RecoveryRequired message -> RecoveryRequired message
@@ -626,25 +626,41 @@ module CacheArtifactStore =
                 CacheStore.withBusyRetry (fun () ->
                     use connection = CacheStore.openConnection databasePath
 
-                    match classifyWithConnection store tuple connection with
-                    | Hit path -> Hit path
-                    | Conflict message -> Conflict message
-                    | RecoveryRequired message -> RecoveryRequired message
-                    | Rejected message -> Rejected message
-                    | Filled -> invalidOp "Artifact classification cannot report Filled before publication."
-                    | Absent ->
+                    /// Recheck the staged file under the gate before making its bytes visible.
+                    let publish replaceCorrupt final =
                         if not (verifyFile staged.Path tuple) then
                             Rejected "Staged bytes changed after integrity verification."
                         else
-                            let final = finalPath store tuple
-                            insertStaging connection tuple staged.OperationIdentity
-                            File.Move(staged.Path, final, false)
-                            markComplete connection tuple staged.OperationIdentity
+                            if replaceCorrupt then
+                                // The exact Complete row stays valid across a single same-root rename.
+                                File.Move(staged.Path, final, true)
+                            else
+                                insertStaging connection tuple staged.OperationIdentity
+                                File.Move(staged.Path, final, false)
+                                markComplete connection tuple staged.OperationIdentity
 
                             if verifyFile final tuple then
                                 Filled
                             else
-                                invalidOp "Terminal success requires verified final bytes."))
+                                invalidOp "Terminal success requires verified final bytes."
+
+                    /// Preserve missing files and links for explicit recovery. Discard abandoned stages on retry.
+                    let repair final =
+                        let file = FileInfo(final)
+
+                        if
+                            not file.Exists
+                            || file.Attributes.HasFlag(FileAttributes.ReparsePoint)
+                            || file.Directory.Attributes.HasFlag(FileAttributes.ReparsePoint)
+                        then
+                            requireReset final
+                        else
+                            clearStaging store
+                            publish true final
+
+                    match classifyWithConnection store tuple connection repair with
+                    | Absent -> publish false (finalPath store tuple)
+                    | outcome -> outcome))
         finally
             activeStagingDirectories.TryRemove(operationDirectory)
             |> ignore
