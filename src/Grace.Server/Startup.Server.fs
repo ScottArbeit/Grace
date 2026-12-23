@@ -1886,13 +1886,13 @@ module Application =
                                route "/setAnonymousAccess" (composeHandlers requireRepositoryAdmin Repository.SetAnonymousAccess)
                                |> addMetadata typeof<Repository.SetAnonymousAccessParameters>
 
-                               route "/setCheckpointDays" Repository.SetCheckpointDays
+                               route "/setCheckpointDays" (composeHandlers requireRepositoryAdmin Repository.SetCheckpointDays)
                                |> addMetadata typeof<Repository.SetCheckpointDaysParameters>
 
-                               route "/setDiffCacheDays" Repository.SetDiffCacheDays
+                               route "/setDiffCacheDays" (composeHandlers requireRepositoryAdmin Repository.SetDiffCacheDays)
                                |> addMetadata typeof<Repository.SetDiffCacheDaysParameters>
 
-                               route "/setDirectoryVersionCacheDays" Repository.SetDirectoryVersionCacheDays
+                               route "/setDirectoryVersionCacheDays" (composeHandlers requireRepositoryAdmin Repository.SetDirectoryVersionCacheDays)
                                |> addMetadata typeof<Repository.SetDirectoryVersionCacheDaysParameters>
 
                                route "/setDefaultServerApiVersion" Repository.SetDefaultServerApiVersion
@@ -1913,7 +1913,7 @@ module Application =
                                route "/setRecordSaves" Repository.SetRecordSaves
                                |> addMetadata typeof<Repository.RecordSavesParameters>
 
-                               route "/setSaveDays" Repository.SetSaveDays
+                               route "/setSaveDays" (composeHandlers requireRepositoryAdmin Repository.SetSaveDays)
                                |> addMetadata typeof<Repository.SetSaveDaysParameters>
 
                                route "/setStatus" (composeHandlers requireRepositoryAdmin Repository.SetStatus)
