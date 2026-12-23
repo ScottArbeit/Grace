@@ -67,7 +67,6 @@ module Orleans =
                             | StateName.ValidationResult -> repositoryId ()
                             | StateName.Artifact -> repositoryId ()
                             | StateName.ApprovalRequest -> repositoryId ()
-                            | StateName.ApprovalRequestIndex -> repositoryId ()
                             | StateName.ContentBlockMetadata -> firstGrainKeySegment ()
                             | StateName.ManifestContributionWorkflow -> firstGrainKeySegment ()
                             | StateName.Reference -> repositoryId ()

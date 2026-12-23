@@ -2491,15 +2491,7 @@ module PromotionSet =
 
                 match createResult with
                 | Error graceError -> return Error graceError
-                | Ok result ->
-                    let request = result.ReturnValue.Request
-                    let indexActor = ApprovalRequest.CreateIndexActorProxy scope this.correlationId
-
-                    let! indexResult = indexActor.RegisterRequest(request, metadata)
-
-                    match indexResult with
-                    | Error graceError -> return Error graceError
-                    | Ok _ -> return Ok request
+                | Ok result -> return Ok result.ReturnValue.Request
             }
 
         /// Validates approval allows apply before the operation continues.

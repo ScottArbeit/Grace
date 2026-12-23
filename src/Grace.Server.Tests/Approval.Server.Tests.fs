@@ -172,6 +172,35 @@ module private ApprovalTestHelpers =
         parameters.CorrelationId <- generateCorrelationId ()
         parameters
 
+    /// Retry only successful lists missing a newly created request. Include HTTP time in the observation.
+    let awaitList (client: HttpClient) repositoryId branchId includeTerminal expected =
+        task {
+            use deadline = new Threading.CancellationTokenSource(TimeSpan.FromSeconds 30.)
+            let timer = Diagnostics.Stopwatch.StartNew()
+            let mutable attempts = 0
+            let mutable result = None
+
+            while result.IsNone do
+                if attempts > 0 then do! Task.Delay(100, deadline.Token)
+                attempts <- attempts + 1
+                let parameters = listRequestParameters repositoryId branchId
+                parameters.IncludeTerminal <- includeTerminal
+                use! response = client.PostAsync("/approval/request/list", createJsonContent parameters, deadline.Token)
+                let! body = response.Content.ReadAsStringAsync(deadline.Token)
+                Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+                let rows = readEnvelope<ApprovalRequest array> response body
+
+                let ids =
+                    rows
+                    |> Array.map (fun row -> row.ApprovalRequestId)
+                    |> Set.ofArray
+
+                if Seq.forall ids.Contains expected then result <- Some rows
+
+            TestContext.Out.WriteLine($"List observed after {timer.ElapsedMilliseconds} ms in {attempts} calls")
+            return result.Value
+        }
+
     let requestParameters<'T when 'T :> Parameters.Approval.ApprovalRequestParameters and 'T: (new: unit -> 'T)>
         (repositoryId: string)
         (branchId: string)
@@ -629,6 +658,71 @@ type ApprovalApiIntegrationTests() =
             Assert.That(updateResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
         }
 
+    /// Measure the production ID projection separately from the authenticated list and actor reads.
+    [<Test; Explicit("Creates and approves 200 requests on an isolated Branch")>]
+    member _.ApprovalListQueryChargeAndVisibility() =
+        task {
+            let! repositoryId, branchId = ApprovalTestHelpers.createRepositoryScopeAsync ()
+            let userId = string (Guid.NewGuid())
+            use! grant = ApprovalTestHelpers.grantRoleAsync Client "branch" ownerId organizationId repositoryId branchId userId "BranchApprovalResponder"
+            Assert.That(grant.StatusCode, Is.EqualTo(HttpStatusCode.OK))
+            use client = ApprovalTestHelpers.createAuthenticatedClient userId
+            let! host = AspireTestHost.startAsync testUserId
+            use cosmos = AspireTestHost.createCosmosClient host
+            Assert.That(cosmos.Endpoint.IsLoopback, Is.True)
+            let container = cosmos.GetContainer(host.CosmosDatabaseName, host.CosmosContainerName)
+            let finished = ResizeArray<Guid>()
+            let! other = ApprovalTestHelpers.seedRequest repositoryId (string (Guid.NewGuid())) $"user:{userId}"
+
+            for count in 0..200 do
+                let! id = ApprovalTestHelpers.seedRequest repositoryId branchId $"user:{userId}"
+
+                if count = 0 || count = 50 || count = 200 then
+                    let pending = Guid.Parse id
+                    let expected = pending :: List.ofSeq finished
+                    let! rows = ApprovalTestHelpers.awaitList client repositoryId branchId true expected
+
+                    Assert.That(
+                        rows
+                        |> Array.map (fun row -> row.ApprovalRequestId),
+                        Is.EquivalentTo(expected)
+                    )
+
+                    let! openRows = ApprovalTestHelpers.awaitList client repositoryId branchId false [ pending ]
+
+                    Assert.That(
+                        openRows
+                        |> Array.map (fun row -> row.ApprovalRequestId),
+                        Is.EqualTo([| pending |])
+                    )
+
+                    use iterator = Grace.Actors.Services.approvalRequestIterator container (Guid.Parse repositoryId) (Guid.Parse branchId)
+                    let ids = ResizeArray<Guid>()
+                    let mutable charge = 0.
+                    let mutable pages = 0
+
+                    while iterator.HasMoreResults do
+                        let! page = iterator.ReadNextAsync()
+                        pages <- pages + 1
+                        charge <- charge + page.RequestCharge
+
+                        for row in page do
+                            ids.Add(Guid.Parse row.id)
+
+                        TestContext.Out.WriteLine($"page={pages} count={page.Count} RU={page.RequestCharge}")
+
+                    TestContext.Out.WriteLine($"Cosmos emulator finished={count} rows={ids.Count} pages={pages} RU={charge}")
+                    Assert.That(ids, Is.EquivalentTo(expected))
+                    Assert.That(ids, Does.Not.Contain(Guid.Parse other))
+
+                if count < 200 then
+                    let parameters = ApprovalTestHelpers.requestParameters<Parameters.Approval.ApproveApprovalRequestParameters> repositoryId branchId id
+                    use! response = client.PostAsync("/approval/request/approve", createJsonContent parameters)
+                    let! body = response.Content.ReadAsStringAsync()
+                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+                    finished.Add(Guid.Parse id)
+        }
+
     /// Verifies the request list returns only requested authorized scope scenario.
     [<Test>]
     member _.RequestListReturnsOnlyRequestedAuthorizedScope() =
@@ -647,13 +741,7 @@ type ApprovalApiIntegrationTests() =
 
             use client = ApprovalTestHelpers.createAuthenticatedClient userId
 
-            let! listResponse =
-                client.PostAsync("/approval/request/list", createJsonContent (ApprovalTestHelpers.listRequestParameters repositoryId allowedBranchId))
-
-            let! listResponseText = listResponse.Content.ReadAsStringAsync()
-            Assert.That(listResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), listResponseText)
-
-            let requests = ApprovalTestHelpers.readEnvelope<ApprovalRequest array> listResponse listResponseText
+            let! requests = ApprovalTestHelpers.awaitList client repositoryId allowedBranchId true [ Guid.Parse allowedRequestId ]
 
             Assert.That(
                 requests
@@ -690,6 +778,7 @@ type ApprovalApiIntegrationTests() =
             let retry = ApprovalTestHelpers.readEnvelope<ApprovalRequest> retryResponse retryText
 
             Assert.That(retry.ApprovalRequestId, Is.EqualTo(first.ApprovalRequestId))
+            Assert.That(retry.CreatedAt, Is.EqualTo(first.CreatedAt))
 
             let staleAttemptParameters = ApprovalTestHelpers.seedGeneratedParameters repositoryId branchId None policyId "role:ApprovalResponder" (Some 6)
             let! staleAttemptResponse = Client.PostAsync("/approval/request/_seedGenerated", createJsonContent staleAttemptParameters)
@@ -703,11 +792,17 @@ type ApprovalApiIntegrationTests() =
             Assert.That(grantReader.StatusCode, Is.EqualTo(HttpStatusCode.OK))
 
             use client = ApprovalTestHelpers.createAuthenticatedClient userId
-            let listParameters = ApprovalTestHelpers.listRequestParameters repositoryId branchId
-            let! listResponse = client.PostAsync("/approval/request/list", createJsonContent listParameters)
-            let! listText = listResponse.Content.ReadAsStringAsync()
-            Assert.That(listResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), listText)
-            let requests = ApprovalTestHelpers.readEnvelope<ApprovalRequest array> listResponse listText
+
+            let! requests =
+                ApprovalTestHelpers.awaitList
+                    client
+                    repositoryId
+                    branchId
+                    true
+                    [
+                        first.ApprovalRequestId
+                        staleAttempt.ApprovalRequestId
+                    ]
 
             let attemptFiveRequests =
                 requests
@@ -763,11 +858,17 @@ type ApprovalApiIntegrationTests() =
             Assert.That(grantReader.StatusCode, Is.EqualTo(HttpStatusCode.OK))
 
             use client = ApprovalTestHelpers.createAuthenticatedClient userId
-            let listParameters = ApprovalTestHelpers.listRequestParameters repositoryId branchId
-            let! listResponse = client.PostAsync("/approval/request/list", createJsonContent listParameters)
-            let! listText = listResponse.Content.ReadAsStringAsync()
-            Assert.That(listResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), listText)
-            let requests = ApprovalTestHelpers.readEnvelope<ApprovalRequest array> listResponse listText
+
+            let! requests =
+                ApprovalTestHelpers.awaitList
+                    client
+                    repositoryId
+                    branchId
+                    true
+                    [
+                        requestIds[0]
+                        nextAttempt.ApprovalRequestId
+                    ]
 
             let matchingRequests =
                 requests
@@ -1046,15 +1147,7 @@ module internal ApprovalRestartScenario =
                 Is.False
             )
 
-            let! listRequestsAfterRestart =
-                adminClient.PostAsync(
-                    "/approval/request/list",
-                    createJsonContent (ApprovalTestHelpers.listRequestParameters context.RepositoryId context.BranchId)
-                )
-
-            let! listRequestsAfterRestartText = listRequestsAfterRestart.Content.ReadAsStringAsync()
-            Assert.That(listRequestsAfterRestart.StatusCode, Is.EqualTo(HttpStatusCode.OK), listRequestsAfterRestartText)
-            let requestsAfterRestart = ApprovalTestHelpers.readEnvelope<ApprovalRequest array> listRequestsAfterRestart listRequestsAfterRestartText
+            let! requestsAfterRestart = ApprovalTestHelpers.awaitList adminClient context.RepositoryId context.BranchId true [ context.ApprovalRequestId ]
 
             Assert.That(
                 requestsAfterRestart
