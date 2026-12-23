@@ -768,7 +768,7 @@ module Branch =
             }
 
         // Only this activation can retain a failed call's identity. A restart rebuilds from storage.
-        let mutable uncertainPublication: (PromotionSetId * ReferenceDto) option = None
+        let mutable uncertainPublication: (PromotionSetId * Guid * ReferenceDto) option = None
         let mutable uncertainDirect: ReferenceId option = None
 
         /// Retain a confirmed terminal even when the query client has not caught up.
@@ -776,17 +776,26 @@ module Branch =
 
         /// Resolve lost replies before comparing bases. Consume marks before awaiting the rebuild
         /// so a new mark during that rebuild remains pending.
-        let refreshLatestReferences correlationId =
+        let refreshLatestReferences correlationId publishing =
             task {
                 match uncertainPublication with
-                | Some (id, terminal) ->
+                | Some (id, previousAttempt, terminal) ->
                     let actor = PromotionSet.CreateActorProxy id branchDto.RepositoryId correlationId
                     let! outcome = actor.GetOutcome correlationId
 
                     match outcome with
                     | None -> invalidOp "The previous publication outcome is unknown."
                     | Some value when value.AppliedReferenceId = Some terminal.ReferenceId -> installPromotion terminal
-                    | Some value when value.CommitPending -> invalidOp "The previous publication is in progress."
+                    // Apply commands on one set are serialized. A different attempt from that same set
+                    // owns the new pending callback. Always reconcile the earlier outcome first.
+                    | Some value when
+                        value.CommitPending
+                        && not (
+                            publishing
+                            |> Option.exists (fun (caller, attempt) -> caller = id && attempt <> previousAttempt)
+                        )
+                        ->
+                        invalidOp "The previous publication is in progress."
                     | _ -> ()
 
                     uncertainPublication <- None
@@ -1183,7 +1192,7 @@ module Branch =
                                 | _ ->
                                     // The base must still be this Branch's latest Promotion when the new one is written.
                                     // The check runs in this Branch's turn, so no other Promote publishes in between.
-                                    do! refreshLatestReferences metadata.CorrelationId
+                                    do! refreshLatestReferences metadata.CorrelationId None
 
                                     if branchDto.LatestPromotion.ReferenceId = basedOn then
                                         return Ok command
@@ -1991,7 +2000,7 @@ module Branch =
                         uncertainPublication.IsSome
                         || uncertainDirect.IsSome
                         ->
-                        do! refreshLatestReferences metadata.CorrelationId
+                        do! refreshLatestReferences metadata.CorrelationId None
                     | _ -> ()
 
                     let! referenceDisposition = getReferenceOperationDisposition command
@@ -2005,7 +2014,7 @@ module Branch =
             member this.Get correlationId =
                 task {
                     this.correlationId <- correlationId
-                    do! refreshLatestReferences correlationId
+                    do! refreshLatestReferences correlationId None
 
                     if not (BranchDto.IsValidPublicProjection branchDto) then
                         raise (InvalidOperationException $"Branch '{branchDto.BranchId}' cannot be returned with incomplete or mismatched References.")
@@ -2038,7 +2047,7 @@ module Branch =
             /// The Branch owns this turn until the set confirms the Applied append.
             member _.PublishPromotionSet(setId, attempt, expected, root, terminal, correlationId) =
                 task {
-                    do! refreshLatestReferences correlationId
+                    do! refreshLatestReferences correlationId (Some(setId, attempt))
                     let current = branchDto.LatestPromotion
 
                     let inherited =
@@ -2062,7 +2071,7 @@ module Branch =
                         return false
                     else
                         let actor = PromotionSet.CreateActorProxy setId branchDto.RepositoryId correlationId
-                        uncertainPublication <- Some(setId, terminal)
+                        uncertainPublication <- Some(setId, attempt, terminal)
                         recomputeRequested <- true
                         let! committed = actor.CommitApplied(attempt, terminal.ReferenceId)
 

@@ -2785,11 +2785,23 @@ module PromotionSet =
                             | ex -> return Error ex
                         }
 
-                    pendingCommit <- Option.None
+                    // Claim the callback in this turn before awaiting ApplyFailed. CommitApplied consumes
+                    // the same slot before starting storage, so only one path can win.
+                    let revoked =
+                        match pendingCommit with
+                        | Some (key, _, _) when key = attempt ->
+                            pendingCommit <- Option.None
+                            true
+                        | _ -> false
 
                     match response, started with
-                    | Ok false, Option.None ->
-                        let message = "The receiving Branch changed. Apply again against its current Promotion."
+                    | (Ok false
+                      | Error _),
+                      Option.None when revoked ->
+                        let message =
+                            match response with
+                            | Error _ -> "The receiving Branch could not confirm the base. Apply again."
+                            | _ -> "The receiving Branch changed. Apply again against its current Promotion."
 
                         match! this.ApplyEvent { Event = PromotionSetEventType.ApplyFailed message; Metadata = metadata } with
                         | Error error -> return Error error

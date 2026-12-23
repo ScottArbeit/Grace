@@ -433,6 +433,15 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
 
     /// How many marks the applied set sent.
     member _.MarkCount = marks.Count
+    member val FailProjection = false with get, set
+    member val ProjectionFailed = false with get, set
+    member val Attempts = ConcurrentQueue<Guid>()
+    member val Commits = ConcurrentQueue<Guid>()
+
+    member _.StoredEvents =
+        storedSetEvents ()
+        |> Seq.map (fun e -> e.Event)
+        |> Seq.toArray
 
     /// Creates a fixture.
     static member Create(ownerId, organizationId, start, ?threeSteps) = Fixture(ownerId, organizationId, start, defaultArg threeSteps false)
@@ -689,7 +698,11 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                     let source = context.SourceId
 
                     if context.MethodName = "PublishPromotionSet" then
+                        this.Attempts.Enqueue(unbox<Guid> (context.Request.GetArgument(1)))
                         this.Publishing.TrySetResult() |> ignore
+
+                    if context.MethodName = "CommitApplied" then
+                        this.Commits.Enqueue(unbox<Guid> (context.Request.GetArgument(0)))
 
                     if source.HasValue
                        && isBranch source.Value
@@ -1027,6 +1040,11 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
 
             container <-
                 Grace.Server.Unit.Tests.RecordingReferenceContainer (fun query options ->
+                    if this.FailProjection
+                       && this.Publishing.Task.IsCompleted then
+                        this.ProjectionFailed <- true
+                        invalidOp "Receiving Branch projection unavailable"
+
                     if
                         threeSteps
                         && query.QueryText.Contains("created.DirectoryId IN")
@@ -1521,6 +1539,110 @@ type BranchMarkForRecomputeSiloTests() =
                     )
 
                     fixture.AssertDequeued()
+                }),
+            twoSilos = true
+        )
+
+    /// Exercise the command paths without a Branch.Get that would reconcile the failed publication for us.
+    [<TestCase("projection");
+      TestCase("rejected");
+      TestCase("lost");
+      Category(ActorTestHarness.InProcessGrains);
+      Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.PublicationRetry(fault: string) =
+        let fixture = Fixture.Create(ownerId, organizationId, start)
+        fixture.Overlap <- true
+
+        fixture.Run(
+            responseTimeout,
+            gateLimit,
+            applyCorrelation,
+            (fun fixture ->
+                task {
+                    let actor = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy fixture.AppliedSetId fixture.RepositoryId "retry"
+                    let! before = actor.Get "initial"
+
+                    let fail id =
+                        if id = fixture.AppliedGrainId
+                           && fixture.MarkCount = 1 then
+                            invalidOp "Applied acknowledgement unavailable"
+
+                    match fault with
+                    | "projection" -> fixture.FailProjection <- true
+                    | "lost" -> fixture.Storage.AfterWrite <- fail
+                    | _ -> fixture.Storage.BeforeWrite <- fun id -> task { fail id }
+
+                    let! first = fixture.Apply()
+
+                    Assert.That(
+                        fixture.Locations.Values
+                        |> Seq.distinct
+                        |> Seq.length,
+                        Is.EqualTo(2)
+                    )
+
+                    fixture.FailProjection <- false
+                    fixture.Storage.BeforeWrite <- fun _ -> Task.CompletedTask
+                    fixture.Storage.AfterWrite <- ignore
+                    Assert.That(Result.isError first, Is.True)
+                    Assert.That(fixture.Queued(), Does.Contain(fixture.AppliedSetId))
+                    Assert.That(fixture.Attempts.Count, Is.EqualTo(1))
+                    Assert.That(fixture.ProjectionFailed, Is.EqualTo((fault = "projection")))
+                    Assert.That(fixture.Commits.Count, Is.EqualTo(if fault = "projection" then 0 else 1))
+
+                    let failed =
+                        fixture.StoredEvents
+                        |> Array.filter (function
+                            | ApplyFailed _ -> true
+                            | _ -> false)
+
+                    let! current = actor.Get "after-failure"
+                    TestContext.Out.WriteLine($"fault={fault} status={current.Status} failed={failed.Length} callbacks={fixture.Commits.Count}")
+
+                    if fault = "projection" then
+                        let! late = actor.CommitApplied(Seq.exactlyOne fixture.Attempts, fixture.AppliedTerminal().ReferenceId)
+                        Assert.That(late, Is.False)
+                        Assert.That(failed.Length, Is.EqualTo(1), "A revoked callback must leave a retryable ApplyFailed")
+                        Assert.That(current.Status, Is.EqualTo(PromotionSetStatus.Failed))
+                    else
+                        Assert.That(failed, Is.Empty)
+
+                        match first with
+                        | Error error -> Assert.That(error.Error, Does.Contain("unknown"))
+                        | _ -> failwith "Expected ambiguous publication"
+
+                        if fault = "rejected" then
+                            Assert.That(current.Status, Is.EqualTo(PromotionSetStatus.Running))
+
+                            let! updated =
+                                actor.Handle
+                                    (PromotionSetCommand.UpdateInputPromotions [ before.Steps.Head.OriginalPromotion ])
+                                    (EventMetadata.New "update" "writer")
+
+                            value updated |> ignore
+                            let! ready = actor.Get "ready"
+                            Assert.That(ready.Status, Is.EqualTo(PromotionSetStatus.Ready))
+
+                    let! retry = actor.Handle (PromotionSetCommand.Apply []) (EventMetadata.New "retry" "writer")
+                    TestContext.Out.WriteLine($"retry={Result.isOk retry} attempts={fixture.Attempts.Count} callbacks={fixture.Commits.Count}")
+                    let message = value retry
+                    let! final = actor.Get "final"
+                    Assert.That(final.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
+                    Assert.That(fixture.AppliedEvents().Length, Is.EqualTo(1))
+
+                    if fault = "lost" then
+                        Assert.That(message, Does.Contain("already applied"))
+                        Assert.That(fixture.Attempts.Count, Is.EqualTo(1))
+                        Assert.That(fixture.Queued(), Does.Contain(fixture.AppliedSetId))
+                    else
+                        Assert.That(fixture.Attempts.Count, Is.EqualTo(2))
+                        Assert.That(fixture.Commits.ToArray() |> Array.last, Is.EqualTo(fixture.Attempts.ToArray() |> Array.last))
+                        Assert.That(fixture.Queued(), Does.Not.Contain(fixture.AppliedSetId))
+
+                    if fault = "projection" then
+                        Assert.That(final.StepsComputationAttempt, Is.EqualTo(before.StepsComputationAttempt))
+                        Assert.That(final.Steps, Is.EqualTo(before.Steps))
+
                 }),
             twoSilos = true
         )
