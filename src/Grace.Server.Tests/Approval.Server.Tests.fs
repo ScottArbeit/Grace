@@ -674,9 +674,16 @@ type ApprovalApiIntegrationTests() =
             Assert.That(updateResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
         }
 
-    /// Measure the production ID projection separately from the authenticated list and actor reads.
+    /// Exercise the measurement protocol locally unless the separate Azure test is explicitly selected.
     [<Test; Explicit("Creates and approves 200 requests on an isolated Branch")>]
-    member _.ApprovalListQueryChargeAndVisibility() =
+    member this.ApprovalListQueryChargeAndVisibility() = this.MeasureApprovalList(false)
+
+    /// Requires an approved test database, container token and a separate measurement budget.
+    [<Test; Explicit("Writes test requests to the approved Azure Cosmos test container")>]
+    member this.AzureApprovalListMeasurement() = this.MeasureApprovalList(true)
+
+    /// Measure the production ID projection separately from the authenticated list and actor reads.
+    member private _.MeasureApprovalList(azure: bool) =
         task {
             let! repositoryId, branchId = ApprovalTestHelpers.createRepositoryScopeAsync ()
             let userId = string (Guid.NewGuid())
@@ -730,6 +737,17 @@ type ApprovalApiIntegrationTests() =
                     TestContext.Out.WriteLine($"Cosmos emulator finished={count} rows={ids.Count} pages={pages} RU={charge}")
                     Assert.That(ids, Is.EquivalentTo(expected))
                     Assert.That(ids, Does.Not.Contain(Guid.Parse other))
+
+                    if count = 200 then
+                        let! templates = ApprovalQueryMeasurement.templates container repositoryId pending finished[0]
+                        let measure destination = ApprovalQueryMeasurement.run destination repositoryId (Guid.Parse branchId) pending finished[0] templates
+
+                        if azure then
+                            let client, destination = ApprovalQueryMeasurement.azureClient ()
+                            use ownedClient = client
+                            do! measure destination
+                        else
+                            do! measure container
 
                 if count < 200 then
                     let parameters = ApprovalTestHelpers.requestParameters<Parameters.Approval.ApproveApprovalRequestParameters> repositoryId branchId id
@@ -819,6 +837,17 @@ type ApprovalApiIntegrationTests() =
                         first.ApprovalRequestId
                         staleAttempt.ApprovalRequestId
                     ]
+
+            Assert.That(
+                requests
+                |> Array.map (fun row -> row.ApprovalRequestId),
+                Is.EqualTo(
+                    [|
+                        staleAttempt.ApprovalRequestId
+                        first.ApprovalRequestId
+                    |]
+                )
+            )
 
             let attemptFiveRequests =
                 requests

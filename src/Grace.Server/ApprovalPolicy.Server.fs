@@ -275,6 +275,13 @@ module ApprovalStore =
                 return result
         }
 
+    /// Show newest requests first, breaking ties by id independently of Cosmos page order.
+    let internal orderRequests (rows: ApprovalRequestDto array) =
+        rows
+        |> Array.sortWith (fun a b ->
+            let time = compare b.CreatedAt a.CreatedAt
+            if time <> 0 then time else compare a.ApprovalRequestId b.ApprovalRequestId)
+
     /// Check current actor state and the complete scope for every id visible in the Branch query.
     let listRequestsAsync (scope: ApprovalScope) includeTerminal correlationId =
         task {
@@ -296,7 +303,7 @@ module ApprovalStore =
 
                 index <- index + 1
 
-            return requests.ToArray() :> IReadOnlyList<ApprovalRequestDto>
+            return orderRequests (requests.ToArray()) :> IReadOnlyList<ApprovalRequestDto>
         }
 
     /// Implements request history async for the server request pipeline.
