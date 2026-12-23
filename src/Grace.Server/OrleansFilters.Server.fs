@@ -3,7 +3,6 @@ namespace Grace.Server
 #nowarn "44"
 
 open Grace.Actors.Constants
-open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Actors.Types
@@ -38,16 +37,8 @@ module Orleans =
                     task {
                         //logToConsole $"****GracePartitionKeyProvider: grainType: {grainType}; grainId: {grainId}."
 
-                        let orleansContext =
-                            match memoryCache.GetOrleansContextEntry(grainId) with
-                            | Some orleansContext -> orleansContext
-                            | None -> Dictionary<string, obj>()
-
-                        //orleansContext
-                        //|> Seq.iter (fun kvp -> logToConsole $"**** - {kvp.Key}: {kvp.Value}")
-
-                        /// Implements repository id for the server request pipeline.
-                        let repositoryId () = $"{orleansContext[nameof RepositoryId]}"
+                        /// Orleans carries the caller's RequestContext to the silo that activates the grain, so any silo can read this.
+                        let repositoryId () = $"{getRepositoryId ()}"
                         /// Implements first grain key segment for the server request pipeline.
                         let firstGrainKeySegment () = $"{grainId.Key}".Split('|')[0]
 

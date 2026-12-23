@@ -145,9 +145,8 @@ module Cache =
             match! loadRepository repositoryId correlationId with
             | None -> return Error artifactNotFoundMessage
             | Some repository ->
-                match! Validations.DirectoryVersion.loadZipRoot repositoryId directoryVersionId correlationId with
-                | None -> return Error artifactNotFoundMessage
-                | Some directoryProxy -> return Ok(repository, directoryProxy)
+                let! exists = Validations.DirectoryVersion.isZipRoot repositoryId directoryVersionId correlationId
+                return if exists then Ok repository else Error artifactNotFoundMessage
         }
 
     /// The repository resource a cache permit is checked against.
@@ -220,15 +219,16 @@ module Cache =
                 match! checkPreparationAccess context repository with
                 | Error refusal -> return Error refusal
                 | Ok (principals, claims) ->
-                    match! Validations.DirectoryVersion.loadZipRoot repositoryId directoryVersionId correlationId with
-                    | None -> return Error missingPreparationRoot
-                    | Some directoryProxy ->
+                    match! Validations.DirectoryVersion.isZipRoot repositoryId directoryVersionId correlationId with
+                    | false -> return Error missingPreparationRoot
+                    | true ->
                         let! visible = visibleRoot context repository directoryVersionId principals claims
 
-                        if visible then
-                            return Ok(repository, directoryProxy, principals, claims)
-                        else
-                            return Error missingPreparationRoot
+                        return
+                            if visible then
+                                Ok(repository, principals, claims)
+                            else
+                                Error missingPreparationRoot
         }
 
     /// Repeat the checks after reading metadata, before issuing either credential.
@@ -294,7 +294,8 @@ module Cache =
 
                         match! loadPreparation context repositoryId directoryVersionId with
                         | Error refusal -> return! refusal next context
-                        | Ok (repository, directoryProxy, principals, claims) ->
+                        | Ok (repository, principals, claims) ->
+                            let directoryProxy = DirectoryVersion.CreateActorProxy directoryVersionId repositoryId (getCorrelationId context)
                             let! sourceUri = directoryProxy.GetZipFileUri(getCorrelationId context)
 
                             match! readArtifact repositoryId directoryVersionId sourceUri with
@@ -395,10 +396,11 @@ module Cache =
 
                                 match! loadArtifact repositoryId directoryVersionId (getCorrelationId context) with
                                 | Error _ -> return! forbidden "Permit binding failed." next context
-                                | Ok (repository, directoryProxy) ->
+                                | Ok repository ->
                                     match! revalidateUserAccess context payload repository directoryVersionId with
                                     | Error refusal -> return! refusal next context
                                     | Ok () ->
+                                        let directoryProxy = DirectoryVersion.CreateActorProxy directoryVersionId repositoryId (getCorrelationId context)
                                         let! sourceUri = directoryProxy.GetZipFileUri(getCorrelationId context)
 
                                         match! readArtifact repositoryId directoryVersionId sourceUri with
