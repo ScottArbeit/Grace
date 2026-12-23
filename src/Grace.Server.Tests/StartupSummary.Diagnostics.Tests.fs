@@ -1269,6 +1269,15 @@ module ContainedHarnessHelpers =
            || not outcome.Residue.IsEmpty then
             invalidOp $"Helper '{Path.GetFileName(fileName)}' failed: exit {ContainedGraceServer.exitCodeText outcome}; {outcome.StdOut}{outcome.StdErr}"
 
+    /// Finds pwsh.exe on the test host's PATH. A helper's own PATH holds only the Windows folders, so it needs the full path.
+    let findPwsh () =
+        Environment
+            .GetEnvironmentVariable("PATH")
+            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+        |> Array.map (fun folder -> Path.Combine(folder, "pwsh.exe"))
+        |> Array.tryFind File.Exists
+        |> Option.defaultWith (fun () -> invalidOp "pwsh.exe was not found on PATH. Install PowerShell 7 to run this test.")
+
     /// Creates a directory link under the owned root that points to another owned directory: a junction on Windows,
     /// which needs no privilege, and a symbolic link elsewhere.
     let createDirectoryLink (root: string) (link: string) (target: string) =
@@ -1278,16 +1287,23 @@ module ContainedHarnessHelpers =
         ContainedGraceServer.requireUnlinkedChain root target
 
         if OperatingSystem.IsWindows() then
-            let cmd = Path.Combine(Environment.GetEnvironmentVariable("SystemRoot"), "System32", "cmd.exe")
+            let script =
+                writeScript
+                    root
+                    "junction.ps1"
+                    "\r\n"
+                    [
+                        "New-Item -ItemType Junction -Path $args[0] -Target $args[1] -ErrorAction Stop | Out-Null"
+                    ]
 
             runHelper
                 root
-                cmd
+                (findPwsh ())
                 [
-                    "/d"
-                    "/c"
-                    "mklink"
-                    "/J"
+                    "-NoProfile"
+                    "-NonInteractive"
+                    "-File"
+                    script
                     link
                     target
                 ]
@@ -1350,7 +1366,7 @@ module ContainedHarnessHelpers =
             ]
 
         if OperatingSystem.IsWindows() then
-            Path.Combine(Environment.GetEnvironmentVariable("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+            findPwsh (),
             [
                 "-NoProfile"
                 "-NonInteractive"
@@ -1365,27 +1381,38 @@ module ContainedHarnessHelpers =
     let parentCommand (root: string) (sleeper: string) (seconds: int) (endedFile: string) =
         let sleeperFile, sleeperArguments = sleeperCommand sleeper seconds (Some endedFile)
 
-        let quoted =
-            sleeperFile :: sleeperArguments
-            |> List.map (fun argument -> $"\"{argument}\"")
-            |> String.concat " "
-
         if OperatingSystem.IsWindows() then
+            let quoteForPowerShell (value: string) = "'" + value.Replace("'", "''") + "'"
+
+            let argumentLine =
+                sleeperArguments
+                |> List.map (fun argument -> $"\"{argument}\"")
+                |> String.concat " "
+
             let parent =
                 writeScript
                     root
-                    "parent.cmd"
+                    "parent.ps1"
                     "\r\n"
                     [
-                        "@echo off"
-                        $"start \"\" /b {quoted}"
-                        "echo synthetic parent started its descendant and is exiting"
-                        "exit /b 0"
-                        ""
+                        $"Start-Process -NoNewWindow -FilePath {quoteForPowerShell sleeperFile} -ArgumentList {quoteForPowerShell argumentLine}"
+                        "[Console]::Out.WriteLine('synthetic parent started its descendant and is exiting')"
+                        "exit 0"
                     ]
 
-            Path.Combine(Environment.GetEnvironmentVariable("SystemRoot"), "System32", "cmd.exe"), [ "/d"; "/c"; parent ]
+            sleeperFile,
+            [
+                "-NoProfile"
+                "-NonInteractive"
+                "-File"
+                parent
+            ]
         else
+            let quoted =
+                sleeperFile :: sleeperArguments
+                |> List.map (fun argument -> $"\"{argument}\"")
+                |> String.concat " "
+
             let parent =
                 writeScript
                     root
