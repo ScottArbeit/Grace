@@ -306,18 +306,9 @@ module Branch =
         task {
             let promotionSetActorProxy = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy promotionSetId repositoryId correlationId
 
-            let! promotionSetDto = promotionSetActorProxy.Get correlationId
-            let! promotionSetEvents = promotionSetActorProxy.GetEvents correlationId
-
-            let expectedTerminalReferenceId =
-                promotionSetEvents
-                |> Seq.rev
-                |> Seq.tryPick (fun promotionSetEvent ->
-                    match promotionSetEvent.Event with
-                    | Grace.Types.PromotionSet.PromotionSetEventType.Applied terminalReferenceId -> Some terminalReferenceId
-                    | _ -> None)
-
-            return promotionSetDto.Status, expectedTerminalReferenceId
+            match! promotionSetActorProxy.GetOutcome correlationId with
+            | Some outcome -> return outcome.CommittedStatus, outcome.AppliedReferenceId
+            | None -> return invalidOp "The PromotionSet write outcome is unknown."
         }
 
     /// Returns the first of the newest-first Promotions that may advance the public Branch projection: a live ordinary

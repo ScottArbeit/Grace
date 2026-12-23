@@ -3987,20 +3987,16 @@ type BranchProjectionRebuildTests() =
                     promotionSetCalls.Value <- promotionSetCalls.Value + 1
 
                     match methodInfo.Name with
-                    | "Get" -> box (Task.FromResult dto)
-                    | "GetEvents" ->
-                        let events =
-                            match terminalReferenceId with
-                            | Some referenceId ->
-                                [
-                                    ({
-                                         Event = Grace.Types.PromotionSet.PromotionSetEventType.Applied referenceId
-                                         Metadata = EventMetadata.New correlationId GraceSystemUser
-                                     }: Grace.Types.PromotionSet.PromotionSetEvent)
-                                ]
-                            | None -> []
-
-                        box (Task.FromResult(List<Grace.Types.PromotionSet.PromotionSetEvent>(events) :> IReadOnlyList<_>))
+                    | "GetOutcome" ->
+                        box (
+                            Task.FromResult(
+                                Some
+                                    {
+                                        Grace.Actors.Interfaces.PromotionSetOutcome.CommittedStatus = dto.Status
+                                        Grace.Actors.Interfaces.PromotionSetOutcome.AppliedReferenceId = terminalReferenceId
+                                    }
+                            )
+                        )
                     | name -> failwith $"Unexpected PromotionSet call {name}.")
 
             let promotionSetTurns = SimulatedGrainTurns("promotionset", TimeSpan.FromSeconds 30.0)
@@ -4230,7 +4226,7 @@ type BranchProjectionRebuildTests() =
             | Error ex -> Assert.Fail($"Branch.Get failed after reactivation: {ex.Message}. Queries read: %A{queries}")
 
             Assert.That(promotionQueries queries, Is.EqualTo(onlyThePagedPromotionQuery 1), $"%A{queries}")
-            Assert.That(promotionSetCalls, Is.EqualTo(2), "One PromotionSet read: Get and GetEvents.")
+            Assert.That(promotionSetCalls, Is.EqualTo(1), "Read status and terminal together.")
         }
 
 /// #1191 through the real connect boundary route. A new repository's main branch keeps only Created in its durable

@@ -143,17 +143,18 @@ type ServicesEffectivePromotionTests() =
             Assert.That(queried, Is.EqualTo(Some earlier))
             let found = Option.get queried
             let! selected = PromotionSet.selectCurrentPromotion workflow found latest (fun _ -> Task.FromResult latest)
-            Assert.That(selected, Is.EqualTo((latest.ReferenceId, latest.DirectoryId)))
+            Assert.That(selected, Is.EqualTo(Some(latest.ReferenceId, latest.DirectoryId)))
 
             let hidden = { latest with Ownership = ResourceOwnership.ContributorOwned; CreatorUserId = Some "other" }
             let deleted = { latest with DeletedAt = Some latest.CreatedAt }
 
             for candidate in [ hidden; deleted ] do
-                let! visible = PromotionSet.selectCurrentPromotion workflow found latest (fun _ -> Task.FromResult candidate)
-                Assert.That(visible, Is.EqualTo((earlier.ReferenceId, earlier.DirectoryId)))
+                for queriedBase in [ found; ReferenceDto.Default ] do
+                    let! visible = PromotionSet.selectCurrentPromotion workflow queriedBase latest (fun _ -> Task.FromResult candidate)
+                    Assert.That(visible.IsNone, Is.True, "An unusable newer installed Promotion must stop publication.")
 
             let! current = PromotionSet.selectCurrentPromotion workflow latest earlier (fun _ -> Task.FromResult earlier)
-            Assert.That(current, Is.EqualTo((latest.ReferenceId, latest.DirectoryId)))
+            Assert.That(current, Is.EqualTo(Some(latest.ReferenceId, latest.DirectoryId)))
         }
 
     /// Verifies that latest effective promotion falls back from deleted terminals to direct promotion references.

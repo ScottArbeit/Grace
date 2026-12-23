@@ -45,7 +45,7 @@ type SiloGrainStorage() =
     let documents = ConcurrentDictionary<GrainId, string>()
 
     /// Runs before each write commits.
-    member val BeforeWrite: GrainId -> unit = ignore with get, set
+    member val BeforeWrite: GrainId -> Task = fun _ -> Task.CompletedTask with get, set
 
     /// Stores `state` as the grain's committed document.
     member _.Seed<'T>(grainId: GrainId, state: 'T) = documents[grainId] <- serialize state
@@ -71,14 +71,13 @@ type SiloGrainStorage() =
             Task.CompletedTask
 
         member this.WriteStateAsync<'T>(_stateName: string, grainId: GrainId, grainState: IGrainState<'T>) =
-            try
-                this.BeforeWrite grainId
+            task {
+                do! this.BeforeWrite grainId
                 documents[grainId] <- serialize grainState.State
                 grainState.RecordExists <- true
                 grainState.ETag <- "stored"
-                Task.CompletedTask
-            with
-            | ex -> Task.FromException ex
+            }
+            :> Task
 
         member _.ClearStateAsync<'T>(_stateName: string, grainId: GrainId, grainState: IGrainState<'T>) =
             documents.TryRemove grainId |> ignore
@@ -86,10 +85,51 @@ type SiloGrainStorage() =
             grainState.ETag <- null
             Task.CompletedTask
 
-/// One Orleans 10 silo in the test process that hosts the real Branch and PromotionSet grains, so the Orleans runtime,
+/// One or two Orleans silos in the test process host the real Branch and PromotionSet grains, so the Orleans runtime,
 /// not a simulation, decides which request may run while another is suspended. Its response timeout stands in for
 /// production's 60 s. `Incoming` and `Outgoing` see every grain call the silo dispatches or sends.
-type InProcessSilo private (host: IHost, storage: SiloGrainStorage) =
+type InProcessSilo private (host: IHost, peer: IHost option, storage: SiloGrainStorage) =
+
+    /// Place each grain on its intended silo after both hosts report active membership.
+    member _.Place(branch: IBranchActor, workflow: IPromotionSetActor, otherSet: IPromotionSetActor) =
+        task {
+            match peer with
+            | Option.None -> ()
+            | Some other ->
+                let address (node: IHost) =
+                    node
+                        .Services
+                        .GetRequiredService<ILocalSiloDetails>()
+                        .SiloAddress
+
+                let ready (node: IHost) =
+                    node
+                        .Services
+                        .GetRequiredService<IClusterMembershipService>()
+                        .CurrentSnapshot
+                        .Members
+                        .Values
+                    |> Seq.filter (fun entry -> entry.Status = SiloStatus.Active)
+                    |> Seq.length = 2
+
+                use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 25.)
+
+                while not (ready host && ready other) do
+                    do! Task.Delay(50, timeout.Token)
+
+                let key = Orleans.Runtime.Placement.IPlacementDirector.PlacementHintKey
+
+                try
+                    RequestContext.Set(key, address host)
+                    let! _ = branch.Exists "place-branch"
+                    let! _ = otherSet.Exists "place-other"
+                    RequestContext.Set(key, address other)
+                    let! _ = workflow.Exists "place-set"
+                    TestContext.Out.WriteLine($"PID={Environment.ProcessId} active=2 Branch={address host} PromotionSet={address other}")
+                    ()
+                finally
+                    RequestContext.Remove key |> ignore
+        }
 
     /// Runs around each call a hosted grain receives.
     static member val Incoming: Func<IIncomingGrainCallContext, Task> = Func<_, _>(fun context -> context.Invoke()) with get, set
@@ -108,8 +148,8 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage) =
     /// The silo's grain factory.
     member _.GrainFactory = host.Services.GetRequiredService<IGrainFactory>()
 
-    /// Starts a single-node localhost silo whose calls time out after `responseTimeout`.
-    static member Start(responseTimeout: TimeSpan) =
+    /// Start the second host only for tests of cross-silo reads.
+    static member Start(responseTimeout: TimeSpan, ?twoSilos: bool) =
         task {
             let freePort () =
                 use slot = new TcpListener(IPAddress.Loopback, 0)
@@ -117,49 +157,68 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage) =
                 (slot.LocalEndpoint :?> IPEndPoint).Port
 
             let siloPort = freePort ()
-            let gatewayPort = freePort ()
+            let primary = IPEndPoint(IPAddress.Loopback, siloPort)
             let clusterId = $"mark-interleave-{Guid.NewGuid():N}"
             let storage = SiloGrainStorage()
-            let builder = Host.CreateEmptyApplicationBuilder(HostApplicationBuilderSettings())
 
-            builder.UseOrleans (fun silo ->
-                silo
-                    .UseLocalhostClustering(siloPort, gatewayPort, IPEndPoint(IPAddress.Loopback, siloPort), clusterId, clusterId)
-                    .Configure<EndpointOptions>(fun (options: EndpointOptions) ->
-                        options.AdvertisedIPAddress <- IPAddress.Loopback
-                        options.SiloListeningEndpoint <- IPEndPoint(IPAddress.Loopback, siloPort)
-                        options.GatewayListeningEndpoint <- IPEndPoint(IPAddress.Loopback, gatewayPort))
-                    .Configure<SiloMessagingOptions>(fun (options: SiloMessagingOptions) -> options.ResponseTimeout <- responseTimeout)
-                    .AddIncomingGrainCallFilter(IncomingGrainCallFilterDelegate(fun context -> InProcessSilo.Incoming.Invoke context))
-                    .AddOutgoingGrainCallFilter(OutgoingGrainCallFilterDelegate(fun context -> InProcessSilo.Outgoing.Invoke context))
-                |> ignore
+            let startNode siloPort =
+                task {
+                    let gatewayPort = freePort ()
+                    let builder = Host.CreateEmptyApplicationBuilder(HostApplicationBuilderSettings())
 
-                silo.Services.AddKeyedSingleton<IGrainStorage>(Grace.Shared.Constants.GraceActorStorage, storage :> IGrainStorage)
-                |> ignore
+                    builder.UseOrleans (fun silo ->
+                        silo
+                            .UseLocalhostClustering(siloPort, gatewayPort, primary, clusterId, clusterId)
+                            .Configure<EndpointOptions>(fun (options: EndpointOptions) ->
+                                options.AdvertisedIPAddress <- IPAddress.Loopback
+                                options.SiloListeningEndpoint <- IPEndPoint(IPAddress.Loopback, siloPort)
+                                options.GatewayListeningEndpoint <- IPEndPoint(IPAddress.Loopback, gatewayPort))
+                            .Configure<SiloMessagingOptions>(fun (options: SiloMessagingOptions) -> options.ResponseTimeout <- responseTimeout)
+                            .AddIncomingGrainCallFilter(IncomingGrainCallFilterDelegate(fun context -> InProcessSilo.Incoming.Invoke context))
+                            .AddOutgoingGrainCallFilter(OutgoingGrainCallFilterDelegate(fun context -> InProcessSilo.Outgoing.Invoke context))
+                        |> ignore
 
-                silo.Services.AddSerializer (fun serializer ->
-                    serializer.AddAssembly(typeof<BranchDto>.Assembly)
+                        silo.Services.AddKeyedSingleton<IGrainStorage>(Grace.Shared.Constants.GraceActorStorage, storage :> IGrainStorage)
+                        |> ignore
+
+                        silo.Services.AddSerializer (fun serializer ->
+                            serializer.AddAssembly(typeof<BranchDto>.Assembly)
+                            |> ignore
+
+                            serializer.AddAssembly(Assembly.Load("Grace.Orleans.CodeGen"))
+                            |> ignore
+
+                            serializer.AddNodaTimeSerializers() |> ignore
+
+                            serializer.AddJsonSerializer(
+                                isSupported =
+                                    (fun candidateType ->
+                                        not (String.IsNullOrEmpty candidateType.Namespace)
+                                        && candidateType.Namespace.StartsWith("Grace", StringComparison.InvariantCulture)),
+                                jsonSerializerOptions = Grace.Shared.Constants.JsonSerializerOptions
+                            )
+                            |> ignore)
+                        |> ignore)
                     |> ignore
 
-                    serializer.AddAssembly(Assembly.Load("Grace.Orleans.CodeGen"))
-                    |> ignore
+                    let host = builder.Build()
+                    do! host.StartAsync()
+                    return host
+                }
 
-                    serializer.AddNodaTimeSerializers() |> ignore
+            let! host = startNode siloPort
 
-                    serializer.AddJsonSerializer(
-                        isSupported =
-                            (fun candidateType ->
-                                not (String.IsNullOrEmpty candidateType.Namespace)
-                                && candidateType.Namespace.StartsWith("Grace", StringComparison.InvariantCulture)),
-                        jsonSerializerOptions = Grace.Shared.Constants.JsonSerializerOptions
-                    )
-                    |> ignore)
-                |> ignore)
-            |> ignore
-
-            let host = builder.Build()
-            do! host.StartAsync()
-            return new InProcessSilo(host, storage)
+            try
+                if defaultArg twoSilos false then
+                    let! peer = startNode (freePort ())
+                    return new InProcessSilo(host, Some peer, storage)
+                else
+                    return new InProcessSilo(host, Option.None, storage)
+            with
+            | error ->
+                do! host.StopAsync()
+                host.Dispose()
+                return raise error
         }
 
     interface IAsyncDisposable with
@@ -167,8 +226,17 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage) =
             task {
                 InProcessSilo.Incoming <- Func<_, _>(fun context -> context.Invoke())
                 InProcessSilo.Outgoing <- Func<_, _>(fun context -> context.Invoke())
-                do! host.StopAsync()
-                host.Dispose()
+
+                for node in
+                    [
+                        yield! Option.toList peer
+                        yield host
+                    ] do
+                    do! node.StopAsync()
+                    node.Dispose()
+
+                if peer.IsSome then
+                    TestContext.Out.WriteLine("Stopped and disposed both silo hosts.")
             }
             |> ValueTask
 
@@ -190,6 +258,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     let earlierSetRelease = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
     let reminderAsked = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
     let reminderRelease = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+    let locations = ConcurrentDictionary<GrainId, SiloAddress>()
     let mutable holdEarlierSetEvents = false
     let mutable holdReminder = false
     let mutable silo: InProcessSilo = Unchecked.defaultof<_>
@@ -291,9 +360,6 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     /// Start a separate Branch read while explicit Recompute holds the applied set's turn.
     member val OnRecompute: unit -> Task = (fun () -> Task.CompletedTask) with get, set
 
-    /// Model a delayed query that still returns the earlier terminal.
-    member val DelayAppliedTerminal = false with get, set
-
     /// The mark to fail, counting from 1, or 0 for none.
     member val FailMark = 0 with get, set
 
@@ -329,6 +395,24 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
         |> Seq.length
 
     member _.RepositoryId = repositoryId
+    member _.Earlier = earlierTerminal
+    member _.Storage = silo.Storage
+    member val OtherReading = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+    member val ResumeOther = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    member _.OtherGrainId =
+        silo
+            .GrainFactory
+            .GetGrain<IPromotionSetActor>(otherSetId)
+            .GetGrainId()
+
+    member _.AppliedGrainId =
+        silo
+            .GrainFactory
+            .GetGrain<IPromotionSetActor>(appliedSetId)
+            .GetGrainId()
+
+    member _.Locations = locations
     member _.BranchId = branchId
     member _.AppliedSetId = appliedSetId
     member _.OtherSetId = otherSetId
@@ -356,12 +440,12 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     /// Records Get completion and GetLatestCommit admission inside the Branch activation.
     member _.BranchReads = branchReads.ToArray()
 
-    /// Holds the earlier set's GetEvents from now on; completes when one is held.
+    /// Suspend only the next outcome read, leaving the interleavable read available to other callers.
     member _.HoldEarlierSetEvents() =
         holdEarlierSetEvents <- true
         earlierSetAsked.Task
 
-    /// Releases held GetEvents calls.
+    /// Release the held outcome read.
     member _.ReleaseEarlierSetEvents() = earlierSetRelease.TrySetResult() |> ignore
 
     /// Holds reminder creation from now on; completes when one is held.
@@ -419,11 +503,11 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
             Assert.That(actual, Is.EqualTo(expected), $"{methodName} ended with another request's correlation.")
 
     /// Starts the silo and process context, runs `body`, and restores the context.
-    member this.Run(responseTimeout: TimeSpan, gateLimit: TimeSpan, correlation: string, body: Fixture -> Task) =
+    member this.Run(responseTimeout: TimeSpan, gateLimit: TimeSpan, correlation: string, body: Fixture -> Task, ?twoSilos: bool) =
         task {
             applyCorrelation <- correlation
             references.Enqueue earlierTerminal
-            let! started = InProcessSilo.Start(responseTimeout)
+            let! started = InProcessSilo.Start(responseTimeout, defaultArg twoSilos false)
             silo <- started
             let siloFactory = silo.GrainFactory
             // The record has no parameterless constructor for the fixture's missing-document fallback.
@@ -506,26 +590,32 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                     Metadata = EventMetadata.New "mark-interleave-set" Grace.Shared.Constants.GraceSystemUser
                 }
 
-            silo.Storage.Seed(
-                appliedSetGrainId,
-                List<Grace.Actors.PromotionSet.StoredPromotionSetEvent>(
-                    [
-                        setEvent (
-                            PromotionSetEventType.Created(
-                                appliedSetId,
-                                ownerId,
-                                organizationId,
-                                repositoryId,
-                                branchId,
-                                ResourceVisibility.Public,
-                                ResourceOwnership.RepositoryOwned,
-                                Option.Some(UserId "original-creator")
+            let seedSet id =
+                silo.Storage.Seed(
+                    siloFactory
+                        .GetGrain<IPromotionSetActor>(id: Guid)
+                        .GetGrainId(),
+                    List<Grace.Actors.PromotionSet.StoredPromotionSetEvent>(
+                        [
+                            setEvent (
+                                PromotionSetEventType.Created(
+                                    id,
+                                    ownerId,
+                                    organizationId,
+                                    repositoryId,
+                                    branchId,
+                                    ResourceVisibility.Public,
+                                    ResourceOwnership.RepositoryOwned,
+                                    Option.Some(UserId "original-creator")
+                                )
                             )
-                        )
-                        setEvent (PromotionSetEventType.StepsUpdated(steps, earlierTerminal.ReferenceId))
-                    ]
+                            setEvent (PromotionSetEventType.StepsUpdated(steps, earlierTerminal.ReferenceId))
+                        ]
+                    )
                 )
-            )
+
+            seedSet appliedSetId
+            if defaultArg twoSilos false then seedSet otherSetId
 
             let seed event : PromotionQueueEvent = { Event = event; Metadata = EventMetadata.New (string (Guid.NewGuid())) "seed" }
 
@@ -557,9 +647,19 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                         branchAskedAppliedSet.TrySetResult() |> ignore
 
                     if source.HasValue
-                       && isAppliedSet source.Value
-                       && isBranch context.TargetId
-                       && context.MethodName = "MarkForRecompute" then
+                       && source.Value = this.OtherGrainId
+                       && isAppliedSet context.TargetId
+                       && context.MethodName = "GetOutcome" then
+                        task {
+                            this.OtherReading.TrySetResult() |> ignore
+                            do! this.ResumeOther.Task.WaitAsync(gateLimit)
+                            do! context.Invoke()
+                        }
+                        :> Task
+                    elif source.HasValue
+                         && isAppliedSet source.Value
+                         && isBranch context.TargetId
+                         && context.MethodName = "MarkForRecompute" then
                         let applied =
                             storedSetEvents ()
                             |> Seq.exists (fun e ->
@@ -583,6 +683,11 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
             InProcessSilo.Incoming <-
                 Func<_, _> (fun context ->
                     task {
+                        if isBranch context.TargetId
+                           || isAppliedSet context.TargetId
+                           || context.TargetId = this.OtherGrainId then
+                            locations[context.TargetId] <- context.TargetContext.Address.SiloAddress
+
                         if isAppliedSet context.TargetId
                            && context.MethodName = "Handle" then
                             match context.Request.GetArgument(0) :?> PromotionSetCommand with
@@ -712,20 +817,14 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                                     Status = PromotionSetStatus.Succeeded
                                 }
                         )
-                    | "GetEvents" ->
-                        let applied: PromotionSetEvent =
-                            {
-                                Event = PromotionSetEventType.Applied earlierTerminal.ReferenceId
-                                Metadata = EventMetadata.New "earlier-apply" Grace.Shared.Constants.GraceSystemUser
-                            }
-
+                    | "GetOutcome" ->
                         box (
                             task {
-                                if holdEarlierSetEvents then
-                                    earlierSetAsked.TrySetResult() |> ignore
+                                if holdEarlierSetEvents
+                                   && earlierSetAsked.TrySetResult() then
                                     do! earlierSetRelease.Task.WaitAsync(gateLimit)
 
-                                return List<PromotionSetEvent>([ applied ]) :> IReadOnlyList<_>
+                                return Some { CommittedStatus = PromotionSetStatus.Succeeded; AppliedReferenceId = Some earlierTerminal.ReferenceId }
                             }
                         )
                     | name -> failwith $"Unexpected earlier PromotionSet call {name}.")
@@ -755,7 +854,8 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                    && key = branchId then
                     box (siloFactory.GetGrain(grainInterface, key))
                 elif grainInterface = typeof<IPromotionSetActor>
-                     && key = appliedSetId then
+                     && (key = appliedSetId
+                         || (defaultArg twoSilos false && key = otherSetId)) then
                     box (siloFactory.GetGrain(grainInterface, key))
                 elif grainInterface = typeof<IPromotionSetActor>
                      && key = earlierSetId then
@@ -872,8 +972,6 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                         ]
                     elif query.QueryText.Contains("@parentBranchId") then
                         [ Array.empty ]
-                    elif this.DelayAppliedTerminal then
-                        RecordedReferenceStorage.answer [| earlierTerminal |] query options
                     else
                         RecordedReferenceStorage.answer (references.ToArray()) query options)
 
@@ -898,6 +996,14 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                                     queueGrain.Value.OnActivateAsync CancellationToken.None
 
                             do! this.ReactivateQueue()
+
+                            do!
+                                silo.Place(
+                                    siloFactory.GetGrain<IBranchActor>(branchId),
+                                    siloFactory.GetGrain<IPromotionSetActor>(appliedSetId),
+                                    siloFactory.GetGrain<IPromotionSetActor>(otherSetId)
+                                )
+
                             do! body this
                         }
                         :> Task)
@@ -1225,10 +1331,11 @@ type BranchMarkForRecomputeSiloTests() =
                                     do! check $"rebuild-{i}" 0 rebuilt.Result
                                     release[ i - 1 ].SetResult()
 
-                            // Keep the terminal read outstanding. Waiting for its result here would block Apply.
+                            // Rebuild while Apply still holds the turn and the terminal has no committed Applied event.
                             let! pending = rebuild 3
                             Assert.That(fixture.AppliedEvents(), Is.Empty)
-                            Assert.That(pending.IsCompleted, Is.False, "terminal read before Reference reply")
+                            let! prior = pending.WaitAsync(gateLimit)
+                            do! check "unconfirmed" 0 prior
                             release[ 2 ].SetResult()
 
                             let! _ =
@@ -1239,7 +1346,7 @@ type BranchMarkForRecomputeSiloTests() =
                             Assert.That(stored[3].Task.IsCompletedSuccessfully, Is.True)
                             Assert.That(fixture.AppliedEvents(), Is.Empty)
                             TestContext.Out.WriteLine($"marked before Applied, terminal read completed={pending.IsCompleted}")
-                            Assert.That(pending.IsCompleted, Is.False, "terminal read before Applied")
+                            Assert.That(pending.IsCompletedSuccessfully, Is.True)
                             release[ 3 ].SetResult()
                             let! result = apply.WaitAsync(gateLimit)
                             value result |> ignore
@@ -1252,8 +1359,6 @@ type BranchMarkForRecomputeSiloTests() =
                                 Is.EqualTo(PromotionSetEventType.Applied terminal.ReferenceId)
                             )
 
-                            let! observed = pending.WaitAsync(gateLimit)
-                            do! check "released" 3 observed
                             let! after = read "after"
                             do! check "after" 3 after
                         with
@@ -1285,47 +1390,161 @@ type BranchMarkForRecomputeSiloTests() =
                     })
         )
 
-    /// A Branch rebuild sees the applied terminal while explicit Recompute still sees its predecessor.
-    /// The Branch waits for this same set's outcome, so Recompute must be able to read the previous projection.
+    /// Both grains must answer from different hosts before the suspended command resumes.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.RecomputeFinishesWhileBranchReadsTheSameSucceededSet() =
-        runFixture (fun fixture ->
-            task {
-                let! before = fixture.Branch("warm").Get "warm"
-                let! applied = fixture.Apply()
-                Assert.That(Result.isOk applied, Is.True, $"{applied}")
-                let mutable reading: Task<BranchDto> = null
+        let fixture = Fixture.Create(ownerId, organizationId, start)
 
-                fixture.OnRecompute <-
-                    fun () ->
-                        task {
-                            Assert.That(fixture.WhenBranchAsksAppliedSet().IsCompleted, Is.False)
-                            reading <- outside (fun () -> fixture.Branch("projection").Get "projection")
+        fixture.Run(
+            responseTimeout,
+            gateLimit,
+            applyCorrelation,
+            (fun fixture ->
+                task {
+                    let! applied = fixture.Apply()
+                    value applied |> ignore
+                    let actor = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy fixture.AppliedSetId fixture.RepositoryId "explicit"
+                    let! before = actor.GetEvents "before"
+                    let! dto = actor.Get "candidate"
+                    let context = DefaultHttpContext()
+                    context.Items[ nameof GraceIds ] <- { GraceIds.Default with RepositoryId = fixture.RepositoryId; BranchId = fixture.BranchId }
+                    context.Items[ Grace.Shared.Constants.CorrelationId ] <- "candidate"
+                    let stale = { dto with Status = PromotionSetStatus.Ready }
+                    let! candidate = Grace.Server.Review.executeCandidateRetry context (Grace.Shared.Parameters.Review.CandidateIdentityProjection()) stale
 
-                            do!
-                                fixture
-                                    .WhenBranchAsksAppliedSet()
-                                    .WaitAsync(gateLimit)
+                    match candidate with
+                    | Error e -> failwith e.Error
+                    | Ok result ->
+                        Assert.That(result.Diagnostics, Does.Contain("PromotionSet was already applied."))
+                        Assert.That(result.AppliedOperations, Is.Empty)
 
-                            fixture.DelayAppliedTerminal <- true
-                        }
+                    fixture.AssertDequeued()
 
-                let actor = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy fixture.AppliedSetId fixture.RepositoryId "explicit"
-                let! result = actor.Handle (PromotionSetCommand.RecomputeStepsIfStale Option.None) (EventMetadata.New "explicit" "reviewer")
-                Assert.That(Result.isOk result, Is.True, $"{result}")
-                let! projected = reading.WaitAsync(gateLimit)
-                let! after = actor.Get "after"
-                Assert.That(after.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
-                Assert.That(after.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some before.LatestPromotion.ReferenceId))
-                Assert.That(projected.LatestPromotion.ReferenceId, Is.EqualTo(fixture.AppliedTerminal().ReferenceId))
-                fixture.AssertBranchCorrelationsKept()
-            })
+                    fixture.OnRecompute <-
+                        fun () ->
+                            task {
+                                let! projected =
+                                    (outside (fun () -> fixture.Branch("projection").Get "projection"))
+                                        .WaitAsync(gateLimit)
 
-    /// Apply finishes while a notification-side Branch.Get is suspended reading the applied set; the queued set leaves
+                                Assert.That(projected.LatestPromotion.ReferenceId, Is.EqualTo(fixture.AppliedTerminal().ReferenceId))
+
+                                Assert.That(
+                                    fixture
+                                        .WhenBranchAsksAppliedSet()
+                                        .IsCompletedSuccessfully,
+                                    Is.True
+                                )
+                            }
+
+                    let! result = actor.Handle (PromotionSetCommand.RecomputeStepsIfStale Option.None) (EventMetadata.New "explicit" "reviewer")
+                    Assert.That(value result, Does.Contain("already applied"))
+                    let! after = actor.GetEvents "after"
+                    Assert.That(serialize after, Is.EqualTo(serialize before))
+
+                    Assert.That(
+                        fixture.Locations.Values
+                        |> Seq.distinct
+                        |> Seq.length,
+                        Is.EqualTo(2)
+                    )
+
+                    fixture.AssertDequeued()
+                }),
+            twoSilos = true
+        )
+
+    /// Suspend the Applied write. A rebuilding Branch must see the prior Promotion until storage confirms it.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.BranchReadsCommittedOutcomeDuringAppliedWrite() =
+        let fixture = Fixture.Create(ownerId, organizationId, start)
+
+        fixture.Run(
+            responseTimeout,
+            gateLimit,
+            applyCorrelation,
+            (fun fixture ->
+                task {
+                    let mutable checkedWrite = false
+
+                    fixture.Storage.BeforeWrite <-
+                        fun id ->
+                            task {
+                                if id = fixture.AppliedGrainId
+                                   && fixture.MarkCount = 1 then
+                                    let! prior =
+                                        (outside (fun () -> fixture.Branch("pending").Get "pending"))
+                                            .WaitAsync(gateLimit)
+
+                                    Assert.That(prior.LatestPromotion.ReferenceId, Is.EqualTo(fixture.Earlier.ReferenceId))
+
+                                    Assert.That(
+                                        fixture
+                                            .WhenBranchAsksAppliedSet()
+                                            .IsCompletedSuccessfully,
+                                        Is.True
+                                    )
+
+                                    Assert.That(fixture.AppliedEvents(), Is.Empty)
+                                    let other = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy fixture.OtherSetId fixture.RepositoryId "other"
+
+                                    let recomputing =
+                                        outside (fun () ->
+                                            other.Handle (PromotionSetCommand.RecomputeStepsIfStale Option.None) (EventMetadata.New "other" "reviewer"))
+
+                                    // Hold the second set's lookup while the first reads back across the same two busy turns.
+                                    try
+                                        do! fixture.OtherReading.Task.WaitAsync(gateLimit)
+                                        let! reverse = Grace.Actors.Branch.readPromotionSetOutcome fixture.RepositoryId "reverse" fixture.OtherSetId
+                                        Assert.That(reverse, Is.EqualTo((PromotionSetStatus.Ready, (Option.None: ReferenceId option))))
+                                    finally
+                                        fixture.ResumeOther.TrySetResult() |> ignore
+
+                                    let! recomputed = recomputing.WaitAsync(gateLimit)
+                                    Assert.That(value recomputed, Does.Contain("already computed"))
+                                    let! unchanged = other.Get "unchanged"
+                                    Assert.That(unchanged.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some fixture.Earlier.ReferenceId))
+                                    checkedWrite <- true
+                            }
+
+                    let! applied = fixture.Apply()
+                    value applied |> ignore
+                    Assert.That(checkedWrite, Is.True)
+
+                    Assert.That(
+                        fixture.Locations.Values
+                        |> Seq.distinct
+                        |> Seq.length,
+                        Is.EqualTo(2)
+                    )
+
+                    Assert.That(fixture.Locations[fixture.OtherGrainId], Is.Not.EqualTo(fixture.Locations[fixture.AppliedGrainId]))
+
+                    TestContext.Out.WriteLine(
+                        $"Apply={fixture.Locations[fixture.AppliedGrainId]} Recompute={fixture.Locations[fixture.OtherGrainId]} prior={fixture.Earlier.ReferenceId} terminal={fixture.AppliedTerminal().ReferenceId}"
+                    )
+
+                    let actor = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy fixture.AppliedSetId fixture.RepositoryId "outcome"
+                    let! outcome = actor.GetOutcome "outcome"
+
+                    Assert.That(
+                        outcome,
+                        Is.EqualTo(Some { CommittedStatus = PromotionSetStatus.Succeeded; AppliedReferenceId = Some(fixture.AppliedTerminal().ReferenceId) }),
+                        $"Committed outcome {outcome}"
+                    )
+
+                    let! after = fixture.Branch("confirmed").Get "confirmed"
+                    Assert.That(after.LatestPromotion.ReferenceId, Is.EqualTo(fixture.AppliedTerminal().ReferenceId))
+                    fixture.AssertDequeued()
+                }),
+            twoSilos = true
+        )
+
+    /// Apply finishes while a notification-side Branch.Get is suspended reading the previous set; the queued set leaves
     /// the queue, the suspended Get keeps its correlation, an ordinary Branch call still waits its turn, and the next Get
     /// rebuilds.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.ApplyFinishesWhileABranchGetWaitsOnTheAppliedSet() =
+    member _.ApplyFinishesWhileABranchGetWaitsOnThePreviousSet() =
         runFixture (fun fixture ->
             task {
                 let mutable subscriber: Task<BranchDto> = null
@@ -1335,7 +1554,7 @@ type BranchMarkForRecomputeSiloTests() =
                 fixture.OnTerminalStored <-
                     fun () ->
                         task {
-                            let asked = fixture.WhenBranchAsksAppliedSet()
+                            let asked = fixture.HoldEarlierSetEvents()
 
                             subscriber <-
                                 outside (fun () ->
@@ -1345,7 +1564,7 @@ type BranchMarkForRecomputeSiloTests() =
 
                             do! asked.WaitAsync(gateLimit)
 
-                            // Issue the ordinary call before letting Apply resume. Waiting for its reply here would
+                            // Issue the ordinary call before letting Apply resume. The subscriber still holds the Branch, so waiting would
                             // keep Apply from releasing the subscriber Get.
                             let! pending =
                                 outside (fun () ->
@@ -1358,14 +1577,21 @@ type BranchMarkForRecomputeSiloTests() =
                             ordinary <- pending
                         }
 
-                let! apply = fixture.Apply()
+                let! apply =
+                    task {
+                        try
+                            return! fixture.Apply()
+                        finally
+                            fixture.ReleaseEarlierSetEvents()
+                    }
+
                 Assert.That(Result.isOk apply, Is.True, $"{apply}")
 
                 let! subscribed = subscriber.WaitAsync(gateLimit)
                 let! _ = ordinary.WaitAsync(gateLimit)
                 let terminal = fixture.AppliedTerminal()
 
-                Assert.That(subscribed.LatestPromotion.ReferenceId, Is.EqualTo(terminal.ReferenceId))
+                Assert.That(subscribed.LatestPromotion.ReferenceId, Is.EqualTo(fixture.Earlier.ReferenceId))
                 // Caller continuations may run in either order. Check the two boundaries in the silo.
                 Assert.That(
                     fixture.BranchReads,

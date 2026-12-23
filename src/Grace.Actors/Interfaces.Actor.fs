@@ -395,6 +395,9 @@ module Interfaces =
         /// Sends the reminder to the source actor.
         abstract member Remind: correlationId: CorrelationId -> Task<Result<unit, GraceError>>
 
+    /// Keep these fields together so Orleans uses Grace's JSON serializer for the F# status union.
+    type PromotionSetOutcome = { CommittedStatus: PromotionSetStatus; AppliedReferenceId: ReferenceId option }
+
     /// Defines the operations for the PromotionSet actor.
     [<Interface>]
     type IPromotionSetActor =
@@ -408,6 +411,10 @@ module Interfaces =
 
         /// Returns the current state of the promotion set.
         abstract member Get: correlationId: CorrelationId -> Task<PromotionSetDto>
+
+        /// Read the last committed projection without waiting for a command. None means a write's outcome is unknown.
+        [<Orleans.Concurrency.AlwaysInterleave>]
+        abstract member GetOutcome: correlationId: CorrelationId -> Task<PromotionSetOutcome option>
 
         /// Returns None only when the actor loaded no record and has no events.
         abstract member GetStored: correlationId: CorrelationId -> Task<PromotionSetDto option>

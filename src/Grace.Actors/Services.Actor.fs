@@ -3897,10 +3897,6 @@ module Services =
     let getLatestPromotion (repositoryId: RepositoryId) (branchId: BranchId) =
         getLatestPromotionByPredicate repositoryId branchId terminalPromotionCanPublishBranchAuthority
 
-    /// Gets the latest terminal promotion visible to the supplied PromotionSet workflow.
-    let getLatestPromotionForPromotionSet (promotionSetDto: Grace.Types.PromotionSet.PromotionSetDto) =
-        getLatestPromotionByPredicate promotionSetDto.RepositoryId promotionSetDto.TargetBranchId (terminalPromotionVisibleToPromotionSet promotionSetDto)
-
     /// The most Promotion References findLatestPromotion reads in one page.
     let internal promotionPageSize = 100
 

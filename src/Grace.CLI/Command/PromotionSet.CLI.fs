@@ -1052,7 +1052,10 @@ module PromotionSetCommand =
                             not (parseResult |> json)
                             && not (parseResult |> silent)
                         then
-                            AnsiConsole.MarkupLine($"[green]Requested recompute for promotion set[/] {Markup.Escape(promotionSetId.ToString())}")
+                            if returnValue.ReturnValue = "PromotionSet was already applied." then
+                                AnsiConsole.MarkupLine($"[green]PromotionSet was already applied.[/] {Markup.Escape(promotionSetId.ToString())}")
+                            else
+                                AnsiConsole.MarkupLine($"[green]Requested recompute for promotion set[/] {Markup.Escape(promotionSetId.ToString())}")
 
                         return Ok returnValue
                     | Error error -> return Error error
@@ -1102,7 +1105,10 @@ module PromotionSetCommand =
                             not (parseResult |> json)
                             && not (parseResult |> silent)
                         then
-                            AnsiConsole.MarkupLine($"[green]Requested apply for promotion set[/] {Markup.Escape(promotionSetId.ToString())}")
+                            if returnValue.ReturnValue = "PromotionSet was already applied." then
+                                AnsiConsole.MarkupLine($"[green]PromotionSet was already applied.[/] {Markup.Escape(promotionSetId.ToString())}")
+                            else
+                                AnsiConsole.MarkupLine($"[green]Requested apply for promotion set[/] {Markup.Escape(promotionSetId.ToString())}")
 
                         return Ok returnValue
                     | Error error ->

@@ -149,15 +149,12 @@ type PromotionSetCommandValidationTests() =
 
         Assert.That(allowed.IsNone, Is.True)
 
-    /// Verifies that apply Rejected When Promotion Set Already Succeeded.
+    /// An already applied command must reach the no-op handler.
     [<Test>]
-    member _.ApplyRejectedWhenPromotionSetAlreadySucceeded() =
+    member _.ApplyAllowedWhenPromotionSetAlreadySucceeded() =
         let dto = existingPromotionSet PromotionSetStatus.Succeeded StepsComputationStatus.Computed
-        let metadata = createMetadata "corr-apply-succeeded"
-
-        match PromotionSet.validateCommandForState [] dto (PromotionSetCommand.Apply []) metadata with
-        | Ok _ -> Assert.Fail("Expected apply validation to fail for succeeded PromotionSet.")
-        | Error graceError -> Assert.That(graceError.Error, Is.EqualTo("PromotionSet has already been applied successfully."))
+        let result = PromotionSet.validateCommandForState [] dto (PromotionSetCommand.Apply []) (createMetadata "repeat")
+        Assert.That(Result.isOk result, Is.True)
 
     /// Verifies that apply Rejected When Promotion Set Already Running.
     [<Test>]
