@@ -40,6 +40,32 @@ open System.Threading.Tasks
 /// Groups Orleans actor helpers for promotion set keys, proxies, state, or workflow transitions.
 module PromotionSet =
 
+    /// A delayed query can still return an earlier Assign. Compute and Apply need both values from the same visible Promotion.
+    let internal selectCurrentPromotion
+        (workflow: PromotionSetDto)
+        (found: ReferenceDto)
+        (slot: ReferenceDto)
+        (readReference: ReferenceId -> Task<ReferenceDto>)
+        =
+        task {
+            if slot.ReferenceId <> ReferenceId.Empty
+               && isNewerReference slot found then
+                // The Branch copy can predate a deletion or a change in visibility.
+                let! current = readReference slot.ReferenceId
+
+                if current.ReferenceId = slot.ReferenceId
+                   && current.RepositoryId = workflow.RepositoryId
+                   && current.BranchId = workflow.TargetBranchId
+                   && current.ReferenceType = ReferenceType.Promotion
+                   && isNotDeletedReference current
+                   && terminalPromotionVisibleToPromotionSet workflow current then
+                    return current.ReferenceId, current.DirectoryId
+                else
+                    return found.ReferenceId, found.DirectoryId
+            else
+                return found.ReferenceId, found.DirectoryId
+        }
+
     /// Immutable inputs to the failed comparison. Earlier successful steps may have advanced the accumulated root.
     type BlockedInputs = { Base: DirectoryVersionId; Accumulated: DirectoryVersionId; Incoming: DirectoryVersionId }
 
@@ -698,12 +724,19 @@ module PromotionSet =
         /// Returns current terminal promotion data from the PromotionSet actor state or related storage.
         member private this.GetCurrentTerminalPromotion() =
             task {
-                let! latestPromotion = getLatestPromotionForPromotionSet promotionSetDto
+                let! queried = getLatestPromotionForPromotionSet promotionSetDto
+                let branchActorProxy = Branch.CreateActorProxy promotionSetDto.TargetBranchId promotionSetDto.RepositoryId this.correlationId
 
-                match latestPromotion with
-                | Option.Some promotion -> return promotion.ReferenceId, promotion.DirectoryId
+                match queried with
+                | Option.Some found ->
+                    // Get can rebuild the projection and call back into this set. Read only the recorded Promotion.
+                    let! slot = branchActorProxy.GetLatestPromotion this.correlationId
+
+                    return!
+                        selectCurrentPromotion promotionSetDto found slot (fun id ->
+                            let reference = Reference.CreateActorProxy id promotionSetDto.RepositoryId this.correlationId
+                            reference.Get this.correlationId)
                 | Option.None ->
-                    let branchActorProxy = Branch.CreateActorProxy promotionSetDto.TargetBranchId promotionSetDto.RepositoryId this.correlationId
                     let! branchDto = branchActorProxy.Get this.correlationId
 
                     let baseDirectoryVersionId =
