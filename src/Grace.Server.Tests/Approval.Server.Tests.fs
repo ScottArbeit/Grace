@@ -185,7 +185,9 @@ module private ApprovalTestHelpers =
                 attempts <- attempts + 1
                 let parameters = listRequestParameters repositoryId branchId
                 parameters.IncludeTerminal <- includeTerminal
-                use! response = client.PostAsync("/approval/request/list", createJsonContent parameters, deadline.Token)
+                // Grace normally omits false, which would select the server default of true.
+                use content = System.Net.Http.Json.JsonContent.Create(parameters, options = Text.Json.JsonSerializerOptions())
+                use! response = client.PostAsync("/approval/request/list", content, deadline.Token)
                 let! body = response.Content.ReadAsStringAsync(deadline.Token)
                 Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
                 let rows = readEnvelope<ApprovalRequest array> response body
@@ -195,7 +197,10 @@ module private ApprovalTestHelpers =
                     |> Array.map (fun row -> row.ApprovalRequestId)
                     |> Set.ofArray
 
-                if Seq.forall ids.Contains expected then result <- Some rows
+                if Seq.forall ids.Contains expected then
+                    result <- Some rows
+                elif timer.Elapsed >= TimeSpan.FromSeconds 15. then
+                    Assert.That(ids, Is.SupersetOf(expected), $"Missing requests after {attempts} list calls.")
 
             TestContext.Out.WriteLine($"List observed after {timer.ElapsedMilliseconds} ms in {attempts} calls")
             return result.Value
@@ -454,6 +459,17 @@ type ApprovalApiIntegrationTests() =
             let selector = "role:ApprovalResponder"
             let! approveRequestId = ApprovalTestHelpers.seedRequest repositoryId branchId selector
             let! rejectRequestId = ApprovalTestHelpers.seedRequest repositoryId branchId selector
+
+            let! _ =
+                ApprovalTestHelpers.awaitList
+                    Client
+                    repositoryId
+                    branchId
+                    true
+                    [
+                        Guid.Parse approveRequestId
+                        Guid.Parse rejectRequestId
+                    ]
 
             do!
                 BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
