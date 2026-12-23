@@ -2564,8 +2564,8 @@ module AspireTestHost =
             return Option.ofObj message
         }
 
-    /// Tries to resolve wait for grace event without failing the caller.
-    let tryWaitForGraceEventAsync (state: TestHostState) (timeout: TimeSpan) (predicate: Events.GraceEvent -> bool) =
+    /// Shares the receiver lifetime and wait budget with callers that count reads.
+    let private tryWaitForGraceEventCoreAsync receive (state: TestHostState) (timeout: TimeSpan) (predicate: Events.GraceEvent -> bool) =
         task {
             /// Defines client behavior for the surrounding tests used by the server integration aspire Test Host scenario.
             let client, receiver = createServiceBusReceiver state
@@ -2586,13 +2586,41 @@ module AspireTestHost =
                     Console.WriteLine("Could not deserialize or evaluate a GraceEvent on the Service Bus test subscription.")
                     None
 
-            return!
-                ServiceBusReceiveBudget.receiveUntilAsync
-                    (TimeSpan.FromSeconds(1.0))
-                    timeout
-                    (fun () -> sw.Elapsed)
-                    (receiveOptionalMessageAsync receiver)
-                    tryMatch
+            return! ServiceBusReceiveBudget.receiveUntilAsync (TimeSpan.FromSeconds(1.0)) timeout (fun () -> sw.Elapsed) (receive receiver) tryMatch
+        }
+
+    /// Returns None when the wait expires without a matching event.
+    let tryWaitForGraceEventAsync state timeout predicate = tryWaitForGraceEventCoreAsync receiveOptionalMessageAsync state timeout predicate
+
+    /// Reports only read counts and source observation when the derived event fails to arrive.
+    let waitForDerivedEventAsync state timeout (description: string) isSource predicate =
+        task {
+            let mutable received = 0
+            let mutable empty = 0
+            let mutable sourceSeen = false
+
+            /// Count deliveries even if their bodies cannot be decoded.
+            let receive receiver waitTime =
+                task {
+                    let! message = receiveOptionalMessageAsync receiver waitTime
+                    if message.IsSome then received <- received + 1 else empty <- empty + 1
+                    return message
+                }
+
+            /// Remember the source across subsequent unrelated events.
+            let matches graceEvent =
+                sourceSeen <- sourceSeen || isSource graceEvent
+                predicate graceEvent
+
+            match! tryWaitForGraceEventCoreAsync receive state timeout matches with
+            | Some graceEvent -> return graceEvent
+            | None ->
+                return
+                    raise (
+                        TimeoutException(
+                            $"Timed out waiting for {description} on the Service Bus test subscription. Received={received}, emptyReads={empty}, sourceSeen={sourceSeen}."
+                        )
+                    )
         }
 
     /// Waits for the matching event. Callers supply a fixed operation name without event data.

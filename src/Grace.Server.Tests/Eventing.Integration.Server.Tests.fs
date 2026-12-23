@@ -524,11 +524,21 @@ type ServiceBusEventingIntegrationTests() =
             // Each Reference is real and visible; its Created event from the Branch route carries the test's correlation id.
             let! supportedReferenceId = EventingIntegrationHelpers.createVisibleReferenceAsync ReferenceType.Checkpoint supportedCorrelationId
 
+            /// Identify this Checkpoint's Created event on the test subscription.
+            let isSource =
+                function
+                | GraceEvent.ReferenceEvent reference when reference.Metadata.CorrelationId = supportedCorrelationId ->
+                    match reference.Event with
+                    | ReferenceEventType.Created (id, _, _, _, _, _, _, _, ReferenceType.Checkpoint, _, _, _) -> id = supportedReferenceId
+                    | _ -> false
+                | _ -> false
+
             let! _ =
-                AspireTestHost.waitForGraceEventAsync
+                AspireTestHost.waitForDerivedEventAsync
                     state
                     (TimeSpan.FromSeconds(45.0))
                     "quick-scan ValidationResultEvent for the supported Reference"
+                    isSource
                     (EventingIntegrationHelpers.validationResultMatches
                         supportedCorrelationId
                         "quick-scan"
