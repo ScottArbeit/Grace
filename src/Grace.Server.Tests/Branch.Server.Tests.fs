@@ -2462,6 +2462,98 @@ type BranchServer() =
             Assert.That(delete.StatusCode, Is.EqualTo(HttpStatusCode.OK), deleteBody)
         }
 
+    /// Promote must hide a private child's existence and base until the writer can see that child (Issue #1251).
+    [<Test>]
+    member _.PromoteFromHiddenSourceAnswersAsMissingAndStoresNothing() =
+        task {
+            let creatorId, writerId = string (Guid.NewGuid()), string (Guid.NewGuid())
+            let! repositoryId = BranchServerTestHelpers.createRepositoryAsync "HiddenSource"
+            do! BranchServerTestHelpers.setRepositoryVisibilityAsync repositoryId "Public"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId creatorId "RepositoryContributor"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId writerId "RepositoryContributor"
+            use creator = BranchServerTestHelpers.createClientWithUserId creatorId
+            use writer = BranchServerTestHelpers.createClientWithUserId writerId
+            let! branches = BranchServerTestHelpers.getRepositoryBranchesWithClientAsync writer repositoryId
+            let receiving = Array.exactlyOne branches
+            let receivingId = string receiving.BranchId
+            let initial = receiving.LatestReference
+
+            let! sourceId = BranchServerTestHelpers.createBranchWithVisibilityAsync creator repositoryId receiving "PrivateSource" "Private" "ContributorOwned"
+
+            // Commit the public initial root so the only hidden input is SourceBranchId.
+            let commit =
+                Parameters.Branch.CommitReferenceParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    BranchId = sourceId,
+                    ReferenceId = Guid.NewGuid(),
+                    DirectoryVersionId = initial.DirectoryId,
+                    Sha256Hash = initial.Sha256Hash,
+                    Message = "Commit the public root",
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            use! committed = creator.PostAsync("/branch/commit", createJsonContent commit)
+            do! BranchServerTestHelpers.assertOk committed
+
+            /// Read both Branches as the creator, who can see the private source.
+            let eventCountAsync branchId =
+                task {
+                    use! response = BranchServerTestHelpers.postBranchIdRouteAsync creator "/branch/getEvents" repositoryId branchId
+                    do! BranchServerTestHelpers.assertOk response
+                    let! events = deserializeContent<GraceReturnValue<string array>> response
+                    return events.ReturnValue.Length
+                }
+
+            let! receivingBefore = eventCountAsync receivingId
+            let! sourceBefore = eventCountAsync sourceId
+            let promotionId = Guid.NewGuid()
+
+            /// Keep the proposed Promotion identical across the missing, hidden and visible requests.
+            let promoteAsync source basedOn =
+                let parameters =
+                    Parameters.Branch.PromoteParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        BranchId = receivingId,
+                        ReferenceId = promotionId,
+                        DirectoryVersionId = initial.DirectoryId,
+                        Sha256Hash = initial.Sha256Hash,
+                        Message = "Promote the public root",
+                        SourceBranchId = source,
+                        BasedOn = basedOn,
+                        CorrelationId = generateCorrelationId ()
+                    )
+
+                writer.PostAsync("/branch/promote", createJsonContent parameters)
+
+            let source = Guid.Parse sourceId
+
+            for basedOn in [ Guid.NewGuid(); initial.ReferenceId ] do
+                use! missing = promoteAsync (Guid.NewGuid()) basedOn
+                use! hidden = promoteAsync source basedOn
+                do! BranchServerTestHelpers.assertBadRequestGraceError (BranchError.getErrorMessage BranchError.PromoteSourceIsNotAChild) missing
+                Assert.That(hidden.StatusCode, Is.EqualTo(missing.StatusCode))
+                let! expected = deserializeContent<GraceError> missing
+                let! actual = deserializeContent<GraceError> hidden
+                Assert.That(actual.Error, Is.EqualTo(expected.Error))
+                Assert.That(actual.Properties.Keys, Is.EquivalentTo(expected.Properties.Keys))
+                Assert.That(string actual.Properties["Path"], Is.EqualTo(string expected.Properties["Path"]))
+                let! receivingAfter = eventCountAsync receivingId
+                let! sourceAfter = eventCountAsync sourceId
+                Assert.That(receivingAfter, Is.EqualTo(receivingBefore))
+                Assert.That(sourceAfter, Is.EqualTo(sourceBefore))
+
+            do! BranchServerTestHelpers.grantBranchRoleAsync repositoryId sourceId writerId "BranchAdmin"
+            use! visible = promoteAsync source initial.ReferenceId
+            do! BranchServerTestHelpers.assertOk visible
+            let! stored = BranchServerTestHelpers.getReferenceAsync repositoryId receiving.BranchId promotionId
+            Assert.That(stored.ReferenceId, Is.EqualTo(promotionId))
+            Assert.That(stored.ReferenceType, Is.EqualTo(ReferenceType.Promotion))
+        }
+
     /// Verifies Issue #1251 for Branch create: a Repository contributor outside a private parent's audience gets the answer
     /// a missing parent gets, by ParentBranchId and by ParentBranchName, and no Branch is stored, while the creator, a
     /// Branch admin and a Repository admin create from that parent.
