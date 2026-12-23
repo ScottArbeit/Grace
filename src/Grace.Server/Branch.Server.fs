@@ -2150,10 +2150,16 @@ module Branch =
                 return! processCommandWithPostSuccess context validations command ensureCreatorAdmin ignore
             }
 
-    /// Validates the Reference named by Rebase before dispatching the command.
-    let internal validateRebaseReference (context: HttpContext) (loadBranch: Reference.ReferenceDto -> Task<BranchDto>) (referenceDto: Reference.ReferenceDto) =
+    /// A Rebase may name a Reference on a parent Branch within the request Repository.
+    let internal validateRebaseReference
+        (context: HttpContext)
+        (repositoryId: RepositoryId)
+        (loadBranch: Reference.ReferenceDto -> Task<BranchDto>)
+        (referenceDto: Reference.ReferenceDto)
+        =
         task {
-            if referenceDto.ReferenceId = ReferenceId.Empty then
+            if referenceDto.ReferenceId = ReferenceId.Empty
+               || referenceDto.RepositoryId <> repositoryId then
                 return Error BranchError.ReferenceIdDoesNotExist
             else
                 let! branchDto = loadBranch referenceDto
@@ -2177,7 +2183,13 @@ module Branch =
                             else
                                 let referenceActor = Reference.CreateActorProxy parameters.BasedOn graceIds.RepositoryId parameters.CorrelationId
                                 let! referenceDto = referenceActor.Get parameters.CorrelationId
-                                return! validateRebaseReference context (fun dto -> loadReferenceBranch dto parameters.CorrelationId) referenceDto
+
+                                return!
+                                    validateRebaseReference
+                                        context
+                                        graceIds.RepositoryId
+                                        (fun dto -> loadReferenceBranch dto parameters.CorrelationId)
+                                        referenceDto
                         }
                         |> ValueTask<Result<unit, BranchError>>
                         Branch.branchAllowsReferenceType
