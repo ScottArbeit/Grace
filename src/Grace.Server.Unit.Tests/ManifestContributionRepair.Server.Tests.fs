@@ -174,9 +174,9 @@ type ManifestContributionRepairServerTests() =
         (workflow: unit -> ManifestContributionWorkflowDto)
         =
         {
-            GetReference = fun _ _ -> Task.FromResult currentReference
+            GetReference = fun _ _ _ -> Task.FromResult currentReference
             GetDirectoryVersion =
-                fun id _ ->
+                fun _ id _ ->
                     Task.FromResult(
                         directoryVersions
                         |> Map.tryFind id

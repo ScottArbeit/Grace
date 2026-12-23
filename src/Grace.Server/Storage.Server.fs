@@ -243,21 +243,19 @@ module Storage =
             SessionForScope: UploadSessionDto
         }
 
-    /// Resolves the request repository and upload-session actor that storage upload-session handlers share.
+    /// Resolves the request repository and upload-session actor that storage upload-session handlers share. It isn't a
+    ///   task, because the RepositoryId the proxy sets in the Orleans RequestContext would not flow back to the handler.
     let private createUploadSessionRequestContext (context: HttpContext) (parameters: UploadSessionStorageParameters) correlationId =
-        task {
-            let graceIds = getGraceIds context
-            let _, repositoryId = resolveStorageIds graceIds parameters
+        let graceIds = getGraceIds context
+        let _, repositoryId = resolveStorageIds graceIds parameters
 
-            let uploadSessionActor = Grace.Actors.Extensions.ActorProxy.UploadSession.CreateActorProxy parameters.UploadSessionId repositoryId correlationId
+        let uploadSessionActor = Grace.Actors.Extensions.ActorProxy.UploadSession.CreateActorProxy parameters.UploadSessionId repositoryId correlationId
 
-            return
-                {
-                    UploadSessionActor = uploadSessionActor
-                    Metadata = createEventMetadata context correlationId
-                    RequestRepositoryId = repositoryId
-                    SessionForScope = UploadSessionDto.Default
-                }
+        {
+            UploadSessionActor = uploadSessionActor
+            Metadata = createEventMetadata context correlationId
+            RequestRepositoryId = repositoryId
+            SessionForScope = UploadSessionDto.Default
         }
 
     /// Coordinates load session for scope processing for Grace Server.
@@ -442,10 +440,10 @@ module Storage =
         (correlationId: CorrelationId)
         =
         task {
+            let requestContext = createUploadSessionRequestContext context parameters correlationId
+
             let! scopeValidation =
                 task {
-                    let! requestContext = createUploadSessionRequestContext context parameters correlationId
-
                     match command with
                     | UploadSessionCommand.Start _ -> return Ok requestContext
                     | _ -> return! validateUploadSessionScope requestContext parameters correlationId
@@ -1905,7 +1903,7 @@ module Storage =
                                     correlationId
                             )
                     else
-                        let! requestContext = createUploadSessionRequestContext context parameters correlationId
+                        let requestContext = createUploadSessionRequestContext context parameters correlationId
                         let! scopeValidation = validateUploadSessionScope requestContext parameters correlationId
 
                         match scopeValidation with
@@ -1970,7 +1968,7 @@ module Storage =
                                     correlationId
                             )
                     else
-                        let! requestContext = createUploadSessionRequestContext context parameters correlationId
+                        let requestContext = createUploadSessionRequestContext context parameters correlationId
                         let! scopeValidation = validateUploadSessionScope requestContext parameters correlationId
 
                         match scopeValidation with
@@ -2091,7 +2089,7 @@ module Storage =
                     | Error error -> return! context |> result400BadRequest error
                     | Ok normalizedContentBlockAddress ->
                         parameters.ContentBlockAddress <- normalizedContentBlockAddress
-                        let! requestContext = createUploadSessionRequestContext context parameters correlationId
+                        let requestContext = createUploadSessionRequestContext context parameters correlationId
                         let! scopeValidation = validateUploadSessionScope requestContext parameters correlationId
 
                         match scopeValidation with
@@ -2194,7 +2192,7 @@ module Storage =
 
                 try
                     let! parameters = context.BindJsonAsync<FinalizeManifestUploadParameters>()
-                    let! requestContext = createUploadSessionRequestContext context parameters correlationId
+                    let requestContext = createUploadSessionRequestContext context parameters correlationId
                     let! scopeValidation = validateUploadSessionScope requestContext parameters correlationId
 
                     match scopeValidation with

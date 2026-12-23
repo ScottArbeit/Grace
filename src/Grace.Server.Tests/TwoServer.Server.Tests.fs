@@ -1,18 +1,25 @@
 namespace Grace.Server.PeerTests
 
 open Aspire.Hosting.ApplicationModel
+open Grace.Actors.Constants
 open Grace.Actors.Interfaces
 open Grace.Server.Tests
 open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Types
 open Grace.Types.Common
+open Microsoft.Azure.Cosmos
 open Microsoft.Extensions.DependencyInjection
 open NUnit.Framework
 open Orleans
+open Orleans.Core.Internal
 open Orleans.Runtime
+open Orleans.Runtime.Placement
 open System
+open System.Collections.Generic
+open System.Net
 open System.Net.Http
+open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 
@@ -170,4 +177,439 @@ type TwoServerTests() =
                         Assert.That(after[peerPort], Is.Not.EqualTo(secondary))
                         do! read owner
                     })
+        }
+
+    /// Two repositories' Branch, RepositoryPermission and PromotionSet grains load and save on the peer, for requests that
+    /// only the primary receives, and each repository's state stays in its own partition. Each PromotionSet is blocked,
+    /// and its full conflict report is the same after the peer loads it.
+    [<Test; Explicit("Starts a dedicated pair of Grace servers.")>]
+    member _.PeerLoadsAndSavesRepositoryStateInItsOwnPartition() =
+        task {
+            let user = Guid.NewGuid().ToString()
+            let! state = AspireTestHost.startPairAsync user
+            owned <- Some state
+            state.Client.DefaultRequestHeaders.Add("x-grace-user-id", user)
+            use deadline = new CancellationTokenSource(TimeSpan.FromMinutes 8.)
+            let ct = deadline.Token
+            let! _, peerPort = AspireTestHost.readyPeerAsync state ct
+
+            /// Send one request to the primary.
+            let send (path: string) parameters =
+                task {
+                    use body = createJsonContent parameters
+                    use! response = state.Client.PostAsync(path, body, ct)
+                    let! content = response.Content.ReadAsStringAsync ct
+                    return response.StatusCode, content
+                }
+
+            /// Send one request to the primary and require success.
+            let post path parameters =
+                task {
+                    let! status, content = send path parameters
+                    Assert.That(status, Is.EqualTo HttpStatusCode.OK, $"{path}: {content}")
+                    return content
+                }
+
+            let ownerId, organizationId = Guid.NewGuid(), Guid.NewGuid()
+
+            let! _ =
+                post
+                    "/owner/create"
+                    (Parameters.Owner.CreateOwnerParameters(
+                        OwnerId = string ownerId,
+                        OwnerName = $"PeerOwner{ownerId:N}"[..20],
+                        CorrelationId = generateCorrelationId ()
+                    ))
+
+            let! _ =
+                post
+                    "/organization/create"
+                    (Parameters.Organization.CreateOrganizationParameters(
+                        OwnerId = string ownerId,
+                        OrganizationId = string organizationId,
+                        OrganizationName = $"PeerOrg{organizationId:N}"[..20],
+                        CorrelationId = generateCorrelationId ()
+                    ))
+
+            let getBranch (repositoryId: Guid) =
+                task {
+                    let! content =
+                        post
+                            "/branch/get"
+                            (Parameters.Branch.GetBranchParameters(
+                                OwnerId = string ownerId,
+                                OrganizationId = string organizationId,
+                                RepositoryId = string repositoryId,
+                                BranchName = Constants.InitialBranchName,
+                                CorrelationId = generateCorrelationId ()
+                            ))
+
+                    let branch =
+                        (deserialize<GraceReturnValue<Branch.BranchDto>> content)
+                            .ReturnValue
+
+                    Assert.That(branch.RepositoryId, Is.EqualTo repositoryId)
+                    return branch
+                }
+
+            let setSaveEnabled (repositoryId: Guid) (branchId: Guid) enabled =
+                post
+                    "/branch/enableSave"
+                    (Parameters.Branch.EnableFeatureParameters(
+                        OwnerId = string ownerId,
+                        OrganizationId = string organizationId,
+                        RepositoryId = string repositoryId,
+                        BranchId = string branchId,
+                        Enabled = enabled,
+                        CorrelationId = generateCorrelationId ()
+                    ))
+
+            let addPathPermission (repositoryId: Guid) path =
+                let parameters =
+                    Parameters.Access.UpsertPathPermissionParameters(
+                        OwnerId = string ownerId,
+                        OrganizationId = string organizationId,
+                        RepositoryId = string repositoryId,
+                        Path = path,
+                        CorrelationId = generateCorrelationId ()
+                    )
+
+                parameters.ClaimPermissions.Add(Parameters.Access.ClaimPermissionParameters(Claim = "engineering", DirectoryPermission = "Modify"))
+                post "/authorize/upsert-path-permission" parameters
+
+            let listPathPermissions (repositoryId: Guid) =
+                post
+                    "/authorize/list-path-permissions"
+                    (Parameters.Access.ListPathPermissionsParameters(
+                        OwnerId = string ownerId,
+                        OrganizationId = string organizationId,
+                        RepositoryId = string repositoryId,
+                        CorrelationId = generateCorrelationId ()
+                    ))
+
+            /// Create a PromotionSet that its repository's policy blocks: its Promotion and the target Branch each add
+            /// conflict.txt with different content. The shared helpers read their client and owner from Services.
+            let createBlockedPromotionSet (repositoryId: Guid) =
+                task {
+                    let repository = string repositoryId
+                    let upload path content = BranchServerTestHelpers.uploadTextFileAsync repository path content
+
+                    let! _ =
+                        post
+                            "/repository/setConflictResolutionPolicy"
+                            (Parameters.Repository.SetConflictResolutionPolicyParameters(
+                                OwnerId = string ownerId,
+                                OrganizationId = string organizationId,
+                                RepositoryId = repository,
+                                ConflictResolutionPolicy = nameof ConflictResolutionPolicy.NoConflicts,
+                                CorrelationId = generateCorrelationId ()
+                            ))
+
+                    let! theirs = upload "conflict.txt" $"theirs {repositoryId}\n"
+                    let! receivingFile = upload "receiving.txt" $"receiving {repositoryId}\n"
+                    let! promotion = BranchServerTestHelpers.createBasedPromotionAsync repository "Peer" [ receivingFile ] [ theirs ]
+
+                    let! mainId = BranchServerTestHelpers.stagingBranchId repository
+                    let! main = BranchServerTestHelpers.getBranchAsync repository mainId
+                    let! target = BranchServerTestHelpers.createBranchAsync repository main $"PeerTarget{Guid.NewGuid():N}"
+                    do! BranchServerTestHelpers.enablePromotionAsync repository target
+                    do! BranchServerTestHelpers.enableAssignAsync repository target
+                    let! ours = upload "conflict.txt" $"ours {repositoryId}\n"
+                    let! targetRoot = BranchServerTestHelpers.saveRootWithFilesAsync repository [ ours ]
+                    let! _ = BranchServerTestHelpers.createRootReferenceAsync repository "/branch/assign" target targetRoot
+
+                    let promotionSetId = Guid.NewGuid()
+
+                    let! _ =
+                        post
+                            "/promotion-set/create"
+                            (Parameters.PromotionSet.CreatePromotionSetParameters(
+                                OwnerId = string ownerId,
+                                OrganizationId = string organizationId,
+                                RepositoryId = repository,
+                                PromotionSetId = string promotionSetId,
+                                TargetBranchId = string target.BranchId,
+                                CorrelationId = generateCorrelationId ()
+                            ))
+
+                    let! status, content =
+                        send
+                            "/promotion-set/update-input-promotions"
+                            (Parameters.PromotionSet.UpdatePromotionSetInputPromotionsParameters(
+                                OwnerId = string ownerId,
+                                OrganizationId = string organizationId,
+                                RepositoryId = repository,
+                                PromotionSetId = string promotionSetId,
+                                PromotionPointers =
+                                    [
+                                        {
+                                            BranchId = promotion.Receiving.BranchId
+                                            ReferenceId = promotion.PromotionReferenceId
+                                            DirectoryVersionId = promotion.PromotedRoot.DirectoryVersionId
+                                        }
+                                    ],
+                                CorrelationId = generateCorrelationId ()
+                            ))
+
+                    Assert.That(status, Is.EqualTo HttpStatusCode.BadRequest, content)
+                    return promotionSetId
+                }
+
+            /// Read a blocked PromotionSet's full conflict report, as JSON.
+            let inspectConflicts (promotionSetIds: Map<Guid, Guid>) (repositoryId: Guid) =
+                task {
+                    let! content =
+                        post
+                            "/promotion-set/get"
+                            (Parameters.PromotionSet.GetPromotionSetParameters(
+                                OwnerId = string ownerId,
+                                OrganizationId = string organizationId,
+                                RepositoryId = string repositoryId,
+                                PromotionSetId = string promotionSetIds[repositoryId],
+                                ConflictInspection = Some { BlockedCorrelationId = String.Empty; Offset = 0; PageSize = 10; Path = String.Empty },
+                                CorrelationId = generateCorrelationId ()
+                            ))
+
+                    use document = JsonDocument.Parse content
+
+                    let report =
+                        document
+                            .RootElement
+                            .GetProperty("Properties")
+                            .GetProperty("ConflictInspection")
+                            .GetRawText()
+
+                    let inspection = deserialize<PromotionSet.ConflictInspection> report
+                    Assert.That(inspection.PromotionSetId, Is.EqualTo promotionSetIds[repositoryId])
+                    Assert.That(inspection.Complete, Is.True, report)
+
+                    Assert.That(
+                        inspection.Entries
+                        |> List.map (fun entry -> string entry.RelativePath),
+                        Is.EqualTo [ "conflict.txt" ]
+                    )
+
+                    return inspection.BlockedCorrelationId, report
+                }
+
+            /// Recompute a blocked PromotionSet, which blocks it again and saves that under the correlation ID it returns.
+            let recompute (promotionSetIds: Map<Guid, Guid>) (repositoryId: Guid) =
+                task {
+                    let! status, content =
+                        send
+                            "/promotion-set/recompute"
+                            (Parameters.PromotionSet.RecomputePromotionSetParameters(
+                                OwnerId = string ownerId,
+                                OrganizationId = string organizationId,
+                                RepositoryId = string repositoryId,
+                                PromotionSetId = string promotionSetIds[repositoryId],
+                                Reason = "two-server test",
+                                CorrelationId = generateCorrelationId ()
+                            ))
+
+                    Assert.That(status, Is.EqualTo HttpStatusCode.BadRequest, content)
+                    return (deserialize<GraceError> content).CorrelationId
+                }
+
+            /// Run one step for both repositories at the same time.
+            let both (step: Guid -> Task<'T>) (repositories: Guid array) = repositories |> Array.map step |> Task.WhenAll
+
+            // Orleans puts a new grain on the calling silo unless that silo is clearly busier, and reloads a grain where it
+            // was first placed. So fill the primary with grains that save nothing before creating the repositories.
+            do!
+                AspireTestHost.OrleansClient.withPrimaryAsync state (fun primaryPort client ->
+                    task {
+                        let! hosts =
+                            client
+                                .GetGrain<IManagementGrain>(0L)
+                                .GetHosts(true)
+                                .WaitAsync(ct)
+
+                        let primary =
+                            hosts.Keys
+                            |> Seq.find (fun silo -> silo.Endpoint.Port = primaryPort)
+
+                        RequestContext.Set(IPlacementDirector.PlacementHintKey, primary)
+
+                        let! _ =
+                            [|
+                                for index in 1..2000 ->
+                                    client
+                                        .GetGrain<IBranchNameActor>($"filler-{index}")
+                                        .GetBranchId(generateCorrelationId ())
+                            |]
+                            |> Task.WhenAll
+
+                        // Silos share their activation counts once a second.
+                        do! Task.Delay(3000, ct)
+                    })
+
+            let repositories = [| Guid.NewGuid(); Guid.NewGuid() |]
+
+            let! _ =
+                repositories
+                |> both (fun repositoryId ->
+                    post
+                        "/repository/create"
+                        (Parameters.Repository.CreateRepositoryParameters(
+                            OwnerId = string ownerId,
+                            OrganizationId = string organizationId,
+                            RepositoryId = string repositoryId,
+                            RepositoryName = $"PeerRepo{repositoryId:N}"[..20],
+                            CorrelationId = generateCorrelationId ()
+                        )))
+
+            let! created = repositories |> both getBranch
+
+            let branchIds =
+                Array.zip
+                    repositories
+                    (created
+                     |> Array.map (fun branch -> branch.BranchId))
+                |> Map.ofArray
+
+            let permissionPath (repositoryId: Guid) round = $"/peer/{repositoryId:N}/{round}"
+
+            let! _ =
+                repositories
+                |> both (fun repositoryId -> addPathPermission repositoryId (permissionPath repositoryId 0))
+
+            let shared = Services.Client, Services.ownerId, Services.organizationId
+            Services.Client <- state.Client
+            Services.ownerId <- string ownerId
+            Services.organizationId <- string organizationId
+
+            let! promotionSetIds =
+                task {
+                    try
+                        let! created = repositories |> both createBlockedPromotionSet
+                        return Array.zip repositories created |> Map.ofArray
+                    finally
+                        let client, owner, organization = shared
+                        Services.Client <- client
+                        Services.ownerId <- owner
+                        Services.organizationId <- organization
+                }
+
+            let! initialReports =
+                repositories
+                |> both (inspectConflicts promotionSetIds)
+
+            do!
+                AspireTestHost.OrleansClient.withPrimaryAsync state (fun _ client ->
+                    task {
+                        let management = client.GetGrain<IManagementGrain>(0L)
+
+                        let grains =
+                            [|
+                                for repositoryId in repositories do
+                                    client.GetGrain<IBranchActor>(branchIds[repositoryId]) :> IAddressable
+                                    client.GetGrain<IRepositoryPermissionActor>(string repositoryId) :> IAddressable
+                                    client.GetGrain<IPromotionSetActor>(promotionSetIds[repositoryId]) :> IAddressable
+                            |]
+
+                        /// The next request loads each grain from storage on whichever silo Orleans picks.
+                        let deactivateAll () =
+                            grains
+                            |> Array.map (fun grain ->
+                                grain
+                                    .AsReference<IGrainManagementExtension>()
+                                    .DeactivateOnIdle()
+                                    .AsTask())
+                            |> Task.WhenAll
+
+                        /// The grains whose activation is on the peer now.
+                        let onPeer () =
+                            task {
+                                let ids =
+                                    grains
+                                    |> Array.map (fun grain -> grain.GetGrainId())
+                                    |> HashSet
+
+                                let! statistics =
+                                    management
+                                        .GetDetailedGrainStatistics()
+                                        .WaitAsync(ct)
+
+                                return
+                                    statistics
+                                    |> Array.filter (fun row ->
+                                        ids.Contains row.GrainId
+                                        && row.SiloAddress.Endpoint.Port = peerPort)
+                                    |> Array.map (fun row -> row.GrainId)
+                            }
+
+                        // Both main Branches start the same, so this changes each one.
+                        let saveEnabled = not created[0].SaveEnabled
+
+                        // Load each grain, then save it where it loaded.
+                        do! deactivateAll ()
+                        let! _ = repositories |> both getBranch
+                        let! _ = repositories |> both listPathPermissions
+
+                        let! reloaded =
+                            repositories
+                            |> both (inspectConflicts promotionSetIds)
+
+                        Assert.That(reloaded, Is.EqualTo initialReports)
+                        let! loaded = onPeer ()
+                        Assert.That(loaded.Length, Is.EqualTo grains.Length, "Every grain must load on the peer.")
+
+                        let! _ =
+                            repositories
+                            |> both (fun repositoryId -> setSaveEnabled repositoryId branchIds[repositoryId] saveEnabled)
+
+                        let! _ =
+                            repositories
+                            |> both (fun repositoryId -> addPathPermission repositoryId (permissionPath repositoryId 1))
+
+                        let! recomputed = repositories |> both (recompute promotionSetIds)
+
+                        // Read the saves back from storage.
+                        do! deactivateAll ()
+                        let! branches = repositories |> both getBranch
+                        let! permissions = repositories |> both listPathPermissions
+
+                        let! saved =
+                            repositories
+                            |> both (inspectConflicts promotionSetIds)
+
+                        for index in 0 .. repositories.Length - 1 do
+                            let other = repositories[1 - index]
+                            Assert.That(branches[index].BranchId, Is.EqualTo branchIds[repositories[index]])
+                            Assert.That(branches[index].SaveEnabled, Is.EqualTo saveEnabled)
+                            Assert.That(permissions[index], Does.Contain(permissionPath repositories[index] 1))
+                            Assert.That(permissions[index], Does.Not.Contain(other.ToString("N")))
+
+                        Assert.That(saved |> Array.map fst, Is.EqualTo recomputed)
+                    })
+
+            use cosmos = AspireTestHost.createCosmosClient state
+            let container = cosmos.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
+
+            /// Every partition holding a document for one grain.
+            let partitions (stateName: string) (key: string) =
+                task {
+                    let query =
+                        QueryDefinition("SELECT VALUE c.PartitionKey FROM c WHERE c.PartitionKey2 = @state AND c.PartitionKey3 = @key")
+                            .WithParameter("@state", stateName)
+                            .WithParameter("@key", key)
+
+                    use iterator = container.GetItemQueryIterator<string>(query)
+                    let found = ResizeArray<string>()
+
+                    while iterator.HasMoreResults do
+                        let! page = iterator.ReadNextAsync ct
+                        found.AddRange page
+
+                    return found.ToArray()
+                }
+
+            for repositoryId in repositories do
+                let! branch = partitions StateName.Branch (branchIds[ repositoryId ].ToString("N"))
+                let! permission = partitions StateName.RepositoryPermission (string repositoryId)
+                Assert.That(branch, Is.EqualTo [| string repositoryId |])
+                let! promotionSet = partitions StateName.PromotionSet (promotionSetIds[ repositoryId ].ToString("N"))
+                Assert.That(permission, Is.EqualTo [| string repositoryId |])
+                Assert.That(promotionSet, Is.EqualTo [| string repositoryId |])
         }

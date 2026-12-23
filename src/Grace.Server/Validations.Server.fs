@@ -629,24 +629,24 @@ module Validations =
             directoryVersionDto.DirectoryVersion.DirectoryVersionId = directoryId
             && directoryVersionDto.DirectoryVersion.RepositoryId = repositoryId
 
-        /// Loads only the requested Repository's root for Direct ZIP and Cache access.
-        let loadZipRoot repositoryId directoryId correlationId =
+        /// Reports whether the requested Repository has this root for Direct ZIP and Cache access.
+        let isZipRoot repositoryId directoryId correlationId =
             task {
                 let proxy = DirectoryVersion.CreateActorProxy directoryId repositoryId correlationId
                 let! dto = proxy.Get correlationId
                 let path = dto.DirectoryVersion.RelativePath
 
-                if isDirectoryVersionInRepository repositoryId directoryId dto
-                   && (path = RootDirectoryPath || path = "/") then
-                    return Some proxy
-                else
-                    return None
+                return
+                    isDirectoryVersionInRepository repositoryId directoryId dto
+                    && (path = RootDirectoryPath || path = "/")
             }
 
         /// Refuses a missing, foreign or non-root DirectoryVersion before Direct ZIP creation.
         let zipRootExists directoryId repositoryId correlationId error =
-            loadZipRoot repositoryId directoryId correlationId
-            |> optionToResult error
+            task {
+                let! exists = isZipRoot repositoryId directoryId correlationId
+                return if exists then Ok() else Error error
+            }
             |> ValidationResult
 
         /// Passes only when the DirectoryVersion exists and belongs to the given Repository. It reads the actor every time,

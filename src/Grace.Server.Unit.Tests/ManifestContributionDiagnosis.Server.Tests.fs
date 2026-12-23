@@ -123,9 +123,9 @@ type ManifestContributionDiagnosisServerTests() =
     /// Supplies read-only fakes with per-test relationship behavior.
     let dependencies directoryVersions enumerate verify recentResult storedCount =
         {
-            GetReference = fun _ _ -> Task.FromResult ReferenceDto.Default
+            GetReference = fun _ _ _ -> Task.FromResult ReferenceDto.Default
             GetDirectoryVersion =
-                fun id _ ->
+                fun _ id _ ->
                     Task.FromResult(
                         directoryVersions
                         |> Map.tryFind id
@@ -893,7 +893,7 @@ type ManifestContributionDiagnosisServerTests() =
 
                 { baseDependencies with
                     GetDirectoryVersion =
-                        fun id _ ->
+                        fun _ id _ ->
                             reads.Add id
                             Task.FromResult directoryVersions[id]
                 }
@@ -972,9 +972,9 @@ type ManifestContributionDiagnosisServerTests() =
                         1L
 
                 { baseDependencies with
-                    GetReference = fun _ _ -> Task.FromResult reference
+                    GetReference = fun _ _ _ -> Task.FromResult reference
                     GetDirectoryVersion =
-                        fun id _ ->
+                        fun _ id _ ->
                             reads.Add id
                             Task.FromResult directoryVersions[id]
                 }

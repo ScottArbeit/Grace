@@ -500,33 +500,17 @@ module Reference =
 
     /// Builds repository content counter actor data needed by the Reference actor.
     let private createRepositoryContentCounterActor repositoryId storagePoolId manifestAddress correlationId =
-        let grain =
-            orleansClient.CreateActorProxyWithCorrelationId<IRepositoryContentCounterActor>(
-                repositoryContentCounterPrimaryKey repositoryId storagePoolId manifestAddress,
-                correlationId
-            )
-
-        let orleansContext = Dictionary<string, obj>()
-        orleansContext.Add(nameof RepositoryId, repositoryId)
-        orleansContext.Add(nameof StoragePoolId, storagePoolId)
-        orleansContext.Add(Constants.ActorNameProperty, ActorName.RepositoryContentCounter)
-        memoryCache.CreateOrleansContextEntry(grain.GetGrainId(), orleansContext)
-        grain
+        orleansClient.CreateActorProxyWithCorrelationId<IRepositoryContentCounterActor>(
+            repositoryContentCounterPrimaryKey repositoryId storagePoolId manifestAddress,
+            correlationId
+        )
 
     /// Builds manifest contribution workflow actor data needed by the Reference actor.
     let private createManifestContributionWorkflowActor repositoryId storagePoolId manifestAddress correlationId =
-        let grain =
-            orleansClient.CreateActorProxyWithCorrelationId<IManifestContributionWorkflowActor>(
-                manifestContributionWorkflowPrimaryKey repositoryId storagePoolId manifestAddress,
-                correlationId
-            )
-
-        let orleansContext = Dictionary<string, obj>()
-        orleansContext.Add(nameof RepositoryId, repositoryId)
-        orleansContext.Add(nameof StoragePoolId, storagePoolId)
-        orleansContext.Add(Constants.ActorNameProperty, ActorName.ManifestContributionWorkflow)
-        memoryCache.CreateOrleansContextEntry(grain.GetGrainId(), orleansContext)
-        grain
+        orleansClient.CreateActorProxyWithCorrelationId<IManifestContributionWorkflowActor>(
+            manifestContributionWorkflowPrimaryKey repositoryId storagePoolId manifestAddress,
+            correlationId
+        )
 
     /// Applies manifest contribution boundary changes to the Reference actor state.
     let private applyManifestContributionBoundary (plans: ManifestSaveContributionPlan list) (metadata: EventMetadata) =

@@ -2,7 +2,6 @@ namespace Grace.Actors.Extensions
 
 open Grace.Shared.Constants
 open Grace.Types.Common
-open Orleans.Runtime
 open Microsoft.Extensions.Caching.Memory
 open System
 open System.Collections.Generic
@@ -40,8 +39,6 @@ module MemoryCache =
     [<Literal>]
     let correlationIdPrefix = "CoI"
 
-    [<Literal>]
-    let orleansContextPrefix = "Orl"
 
     /// Normalizes an organization, repository or branch name for use in a cache or name-actor key. Storage compares these names
     ///   ignoring case (STRINGEQUALS with ignoreCase), and Grace names are ASCII, so every spelling that storage treats as
@@ -241,17 +238,6 @@ module MemoryCache =
         /// Check if we have an entry in MemoryCache for the current ThreadCount.
         member this.GetThreadCountEntry() = this.GetFromCache<string> "ThreadCounts"
 
-        /// Create a new entry in MemoryCache to store context information for an Orleans grain.
-        member this.CreateOrleansContextEntry(grainId: GrainId, orleansContext: Dictionary<string, obj>) =
-            use newCacheEntry =
-                this.CreateEntry($"{orleansContextPrefix}:{grainId}", Value = orleansContext, AbsoluteExpiration = DateTimeOffset.UtcNow.AddSeconds 60)
-
-            ()
-
-        /// Check if we have an entry in MemoryCache for the Orleans context, and return the value if we have it.
-        member this.GetOrleansContextEntry(grainId: GrainId) =
-            this.GetFromCache<Dictionary<string, obj>> $"{orleansContextPrefix}:{grainId}"
-            |> Option.bind (fun orleansContext -> Some(orleansContext :> IReadOnlyDictionary<string, obj>))
 
     /// Orders publishing a Repository's deleted state in this process's cache against forgetting it (#1220). A lookup
     ///   reads the generation before it asks the Repository actor, and publishes the answer only if no Forget ran since,

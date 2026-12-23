@@ -589,7 +589,7 @@ module Application =
                 context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
                 |> ignore
 
-                let scope = ApprovalCommon.scopeFromRequestParameters parameters
+                let scope = ApprovalRequest.resolveRequestLookupScope context parameters
                 return ApprovalCommon.resourceFromApprovalScope scope
             }
 

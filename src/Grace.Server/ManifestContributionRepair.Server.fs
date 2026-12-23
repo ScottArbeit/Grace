@@ -961,14 +961,16 @@ module ManifestContributionRepair =
         let correlationId = getCorrelationId context
         let metadata = createMetadata context
 
-        /// Creates a Reference actor proxy for one immediate read or original-event republication.
-        let referenceActor referenceId = grainFactory.CreateActorProxyWithCorrelationId<IReferenceActor>(referenceId, correlationId)
-
-        /// Creates a DirectoryVersion actor proxy for one immediate source reread.
-        let directoryVersionActor directoryVersionId = grainFactory.CreateActorProxyWithCorrelationId<IDirectoryVersionActor>(directoryVersionId, correlationId)
-
         /// Applies one already-validated signed mutation through only its repair-specific production boundary.
         let applyAction signedReport currentReport action cancellationToken =
+            let repositoryId = mutationRepositoryId action
+
+            /// Creates a Reference actor proxy for one immediate read or original-event republication.
+            let referenceActor referenceId = Reference.CreateActorProxy referenceId repositoryId correlationId
+
+            /// Creates a DirectoryVersion actor proxy for one immediate source reread.
+            let directoryVersionActor directoryVersionId = DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId
+
             task {
                 match action.Action.Kind, action.Target with
                 | ("RepublishReferenceCreated"

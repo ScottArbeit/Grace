@@ -5975,11 +5975,12 @@ module Services =
         | :? OrganizationId as organizationId -> organizationId
         | _ -> Guid.Empty
 
-    /// Gets the RepositoryId from an Orleans grain's RequestContext.
+    /// Gets the RepositoryId that the caller's actor proxy set in the Orleans RequestContext. A missing value raises,
+    ///   because an empty RepositoryId would silently read and write state in the wrong partition.
     let getRepositoryId () =
         match RequestContext.Get(nameof RepositoryId) with
-        | :? RepositoryId as repositoryId -> repositoryId
-        | _ -> Guid.Empty
+        | :? RepositoryId as repositoryId when repositoryId <> RepositoryId.Empty -> repositoryId
+        | _ -> invalidOp "The Orleans RequestContext has no RepositoryId. Create the grain's proxy with ActorProxy in the same async flow that calls it."
 
     /// Gets a message that says whether an actor's state was retrieved from the database.
     let getActorActivationMessage recordExists = if recordExists then "Retrieved from database" else "Not found in database"

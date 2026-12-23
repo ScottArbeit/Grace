@@ -782,7 +782,7 @@ type PhysicalDeletionAspireTests() =
         }
 
     /// A branch's stored events, read through a fresh activation.
-    let branchEventsAsync (state: TestHostState) (branchId: Guid) =
+    let branchEventsAsync (state: TestHostState) (repositoryId: string) (branchId: Guid) =
         task {
             let events = ref List.empty<Grace.Types.Branch.BranchEvent>
 
@@ -791,6 +791,7 @@ type PhysicalDeletionAspireTests() =
                     task {
                         let grain = client.GetGrain<IBranchActor>(branchId)
                         do! deactivate grain
+                        Runtime.RequestContext.Set(nameof Grace.Types.Common.RepositoryId, Guid.Parse repositoryId)
                         let! stored = grain.GetEvents(generateCorrelationId ())
                         events.Value <- List.ofSeq stored
                     })
@@ -809,6 +810,7 @@ type PhysicalDeletionAspireTests() =
                     task {
                         let metadata = Grace.Types.Common.EventMetadata.New correlationId testUserId
                         metadata.Properties[ "RepositoryId" ] <- repositoryId
+                        Runtime.RequestContext.Set(nameof Grace.Types.Common.RepositoryId, Guid.Parse repositoryId)
 
                         let! result = client.GetGrain<IBranchActor>(branchId).Handle Grace.Types.Branch.BranchCommand.Undelete metadata
 
@@ -1506,7 +1508,7 @@ type PhysicalDeletionAspireTests() =
             Assert.That(directoryVersionsBefore, Is.GreaterThan 0, "The repository stores DirectoryVersions.")
             let! deleteCorrelationId = postOkAsync "/branch/delete" (withCorrelationId (this.DeleteBranchParameters repositoryId feature.BranchId))
             progress $"POST /branch/delete answered 200 with correlation {deleteCorrelationId}."
-            let! branchEvents = branchEventsAsync state feature.BranchId
+            let! branchEvents = branchEventsAsync state repositoryId feature.BranchId
 
             let deletion =
                 branchEvents
@@ -1760,7 +1762,7 @@ type PhysicalDeletionAspireTests() =
 
             // Decision 13A changes nothing here: the delivered event carries no retention start, and each Reference's
             // one reminder counts the whole retention from its own delete.
-            let! branchEvents = branchEventsAsync state feature.BranchId
+            let! branchEvents = branchEventsAsync state repositoryId feature.BranchId
 
             let logicalDeleteDays =
                 branchEvents
@@ -1868,7 +1870,7 @@ type PhysicalDeletionAspireTests() =
             let! directoryVersionsBefore = directoryVersionCountAsync state repositoryId
             Assert.That(referenceIds.Length, Is.GreaterThanOrEqualTo 2, "The feature branch holds References.")
             let! deleteCorrelationId = postOkAsync "/branch/delete" (withCorrelationId (this.DeleteBranchParameters repositoryId feature.BranchId))
-            let! branchEvents = branchEventsAsync state feature.BranchId
+            let! branchEvents = branchEventsAsync state repositoryId feature.BranchId
 
             let deletedAt =
                 branchEvents

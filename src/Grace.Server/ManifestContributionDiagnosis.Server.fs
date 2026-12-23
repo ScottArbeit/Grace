@@ -133,8 +133,10 @@ module ManifestContributionDiagnosis =
     /// Supplies only read operations to the diagnosis core so tests can prove that diagnosis cannot mutate Grace.
     type DiagnosisDependencies =
         {
-            GetReference: ReferenceId -> CorrelationId -> Task<ReferenceDto>
-            GetDirectoryVersion: DirectoryVersionId -> CorrelationId -> Task<DirectoryVersionDto>
+            /// The RepositoryId selects the state's partition. It is None only when the operator's selector doesn't name one.
+            GetReference: RepositoryId option -> ReferenceId -> CorrelationId -> Task<ReferenceDto>
+            /// The RepositoryId selects the state's partition. It is None only when the operator's selector doesn't name one.
+            GetDirectoryVersion: RepositoryId option -> DirectoryVersionId -> CorrelationId -> Task<DirectoryVersionDto>
             EnumerateRelationships: ExactRelationshipPartition
                 -> ExactRelationshipReadBound
                 -> string option
@@ -422,12 +424,12 @@ module ManifestContributionDiagnosis =
                     ranges.Add({ StoragePoolId = manifest.StoragePoolId; ContentBlockAddress = block.Address })
                     |> ignore)
 
-            let readDirectoryVersion directoryVersionId =
+            let readDirectoryVersion repositoryId directoryVersionId =
                 task {
                     match directoryFacts.TryGetValue directoryVersionId with
                     | true, dto -> return dto
                     | _ ->
-                        let! dto = dependencies.GetDirectoryVersion directoryVersionId correlationId
+                        let! dto = dependencies.GetDirectoryVersion repositoryId directoryVersionId correlationId
                         directoryFacts[directoryVersionId] <- dto
 
                         addActorFact "DirectoryVersion" $"{directoryVersionId:D}" None dto
@@ -446,7 +448,7 @@ module ManifestContributionDiagnosis =
                         let directoryVersionId = pending.Pop()
 
                         if visited.Add directoryVersionId then
-                            let! dto = readDirectoryVersion directoryVersionId
+                            let! dto = readDirectoryVersion (Some repositoryId) directoryVersionId
                             let current = dto.DirectoryVersion
 
                             if current.DirectoryVersionId <> directoryVersionId
@@ -485,7 +487,7 @@ module ManifestContributionDiagnosis =
 
             match selector with
             | DiagnosisSelector.ReferenceId (referenceId, repositoryIdHint) ->
-                let! referenceDto = dependencies.GetReference referenceId correlationId
+                let! referenceDto = dependencies.GetReference repositoryIdHint referenceId correlationId
                 addActorFact "Reference" $"{referenceId:D}" None referenceDto
 
                 let repositoryMatches =
@@ -512,7 +514,7 @@ module ManifestContributionDiagnosis =
 
                     do! traverseDirectoryTree referenceDto.RepositoryId referenceDto.DirectoryId
             | DiagnosisSelector.DirectoryVersionId (directoryVersionId, repositoryIdHint) ->
-                let! directoryVersionDto = readDirectoryVersion directoryVersionId
+                let! directoryVersionDto = readDirectoryVersion repositoryIdHint directoryVersionId
                 let current = directoryVersionDto.DirectoryVersion
 
                 let repositoryMatches =
@@ -542,7 +544,7 @@ module ManifestContributionDiagnosis =
                 | None ->
                     rootFailure <- Some $"Operation id '{selectedOperationId}' is not a current deterministic DirectoryVersion manifest operation identity."
                 | Some (directoryVersionId, action) ->
-                    let! directoryVersionDto = readDirectoryVersion directoryVersionId
+                    let! directoryVersionDto = readDirectoryVersion None directoryVersionId
                     let current = directoryVersionDto.DirectoryVersion
 
                     if current.DirectoryVersionId <> directoryVersionId
@@ -676,7 +678,7 @@ module ManifestContributionDiagnosis =
                             && manifestRelationship.StoragePoolId = counterTuple.StoragePoolId
                             && manifestRelationship.ManifestAddress = counterTuple.ManifestAddress
                             ->
-                            let! sourceDto = readDirectoryVersion manifestRelationship.DirectoryVersionId
+                            let! sourceDto = readDirectoryVersion (Some manifestRelationship.RepositoryId) manifestRelationship.DirectoryVersionId
 
                             let sourceMatchesRelationship =
                                 sourceDto.DirectoryVersion.DirectoryVersionId = manifestRelationship.DirectoryVersionId
@@ -992,13 +994,19 @@ module ManifestContributionDiagnosis =
 
         {
             GetReference =
-                fun referenceId correlationId ->
-                    let actor = grainFactory.CreateActorProxyWithCorrelationId<IReferenceActor>(referenceId, correlationId)
+                fun repositoryId referenceId correlationId ->
+                    let actor =
+                        match repositoryId with
+                        | Some repositoryId -> Reference.CreateActorProxy referenceId repositoryId correlationId
+                        | None -> grainFactory.CreateActorProxyWithCorrelationId<IReferenceActor>(referenceId, correlationId)
 
                     actor.Get correlationId
             GetDirectoryVersion =
-                fun directoryVersionId correlationId ->
-                    let actor = grainFactory.CreateActorProxyWithCorrelationId<IDirectoryVersionActor>(directoryVersionId, correlationId)
+                fun repositoryId directoryVersionId correlationId ->
+                    let actor =
+                        match repositoryId with
+                        | Some repositoryId -> DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId
+                        | None -> grainFactory.CreateActorProxyWithCorrelationId<IDirectoryVersionActor>(directoryVersionId, correlationId)
 
                     actor.Get correlationId
             EnumerateRelationships =
