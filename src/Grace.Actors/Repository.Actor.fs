@@ -173,6 +173,7 @@ module Repository =
         }
 
     /// Implements the Orleans grain for repository actor.
+    [<Orleans.Concurrency.MayInterleave("MayInterleaveWhileBusy")>]
     type RepositoryActor
         (
             [<PersistentState(StateName.Repository, Constants.GraceActorStorage)>] state: IPersistentState<List<RepositoryEvent>>,
@@ -191,6 +192,12 @@ module Repository =
             state.State
             |> Seq.map (fun repositoryEvent -> repositoryEvent.Event)
             |> fun repositoryEventTypes -> createCommandMatchesCreationHistory repositoryEventTypes command
+
+        /// Branch deletion and Reference work can wait for Get while publication waits for the Branch.
+        /// Only Get may interleave. It reads the immutable DTO and never touches the command in progress.
+        static member MayInterleaveWhileBusy(request: Orleans.Serialization.Invocation.IInvokable) =
+            request.GetInterfaceType() = typeof<IRepositoryActor>
+            && request.GetMethod().Name = nameof Unchecked.defaultof<IRepositoryActor>.Get
 
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
@@ -682,11 +689,45 @@ module Repository =
             /// Coordinates event count logic for the Repository actor.
             member this.EventCount() = task { return state.State.Count }
 
+        /// Keep the Repository turn through both writes. Resolve again in case the name changed hands.
+        member private this.PublishDefaultBranch(metadata: EventMetadata) =
+            task {
+                let repo = repositoryDto
+                let resolve () = resolveBranchId repo.OwnerId repo.OrganizationId repo.RepositoryId String.Empty repo.DefaultBranchName metadata.CorrelationId
+                let refused () = Error(GraceError.Create "Cannot publish the default Branch." metadata.CorrelationId)
+
+                try
+                    if repo.DeletedAt.IsSome
+                       || repo.RepositoryId
+                          <> this.GetGrainId().GetGuidKey()
+                       || String.IsNullOrWhiteSpace repo.DefaultBranchName then
+                        return refused ()
+                    else
+                        match! resolve () with
+                        | Some id when id <> BranchId.Empty ->
+                            let branch = Branch.CreateActorProxy id repo.RepositoryId metadata.CorrelationId
+                            let command = BranchCommand.PublishDefault(repo.OwnerId, repo.OrganizationId, repo.RepositoryId, id, repo.DefaultBranchName)
+
+                            match! branch.Handle command metadata with
+                            | Error error -> return Error error
+                            | Ok _ ->
+                                match! resolve () with
+                                | Some current when current = id ->
+                                    let! valid = branch.IsPublicDefault repo.OwnerId repo.OrganizationId repo.RepositoryId repo.DefaultBranchName
+
+                                    if valid then
+                                        return! this.ApplyEvent { Event = RepositoryTypeSet RepositoryType.Public; Metadata = metadata }
+                                    else
+                                        return refused ()
+                                | _ -> return refused ()
+                        | _ -> return refused ()
+                with
+                | ex -> return Error(GraceError.CreateWithException ex "Cannot publish the default Branch." metadata.CorrelationId)
+            }
+
         interface IRepositoryActor with
-            /// Returns the current Repository actor state snapshot.
-            member this.Get correlationId =
-                this.correlationId <- correlationId
-                repositoryDto |> returnTask
+            /// Return the last stored snapshot without changing the active command correlation.
+            member _.Get _ = repositoryDto |> returnTask
 
             /// Returns the current state when the repository was created with this name; reads only loaded events.
             member this.GetIfCreatedAs repositoryName correlationId =
@@ -838,6 +879,8 @@ module Repository =
                     RequestContext.Set(Constants.CurrentCommandProperty, getDiscriminatedUnionCaseName command)
 
                     match! isValid command metadata with
+                    | Ok (SetRepositoryType RepositoryType.Public) when repositoryDto.RepositoryType = RepositoryType.Private ->
+                        return! this.PublishDefaultBranch metadata
                     | Ok command -> return! processCommand command metadata
                     | Error error -> return Error error
                 }

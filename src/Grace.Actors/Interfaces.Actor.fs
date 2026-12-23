@@ -123,6 +123,10 @@ module Interfaces =
         /// Retrieves the current state of the branch.
         abstract member Get: correlationId: CorrelationId -> Task<BranchDto>
 
+        /// Confirms the live default without rebuilding any Reference projections.
+        abstract member IsPublicDefault:
+            ownerId: OwnerId -> organizationId: OrganizationId -> repositoryId: RepositoryId -> branchName: BranchName -> Task<bool>
+
         /// Retrieves the list of events handled by this branch.
         abstract member GetEvents: correlationId: CorrelationId -> Task<IReadOnlyList<BranchEvent>>
 
