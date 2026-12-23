@@ -16,6 +16,12 @@ module internal ApprovalQueryMeasurement =
     /// Separate spending limits keep setup from consuming the cleanup allowance.
     type Budget = { Creates: float; Queries: float; Cleanup: float }
 
+    /// A missing point read only settles a create explicitly rejected by Cosmos.
+    type private CreateOutcome =
+        | Unknown
+        | Throttled
+        | Created of string
+
     /// Require a dedicated, existing test container and a scoped resource token. Never use application credentials.
     let azureSettings () =
         /// Read benchmark-specific settings only.
@@ -55,6 +61,11 @@ module internal ApprovalQueryMeasurement =
 
         let budget = { Creates = limit "CREATE_RU"; Queries = limit "QUERY_RU"; Cleanup = limit "CLEANUP_RU" }
 
+        // A container token cannot establish the account settings. Require the approved run metadata.
+        let consistency = setting "CONSISTENCY"
+        let throughput = setting "THROUGHPUT"
+        TestContext.Out.WriteLine($"Approved scope={endpoint.Host}/{database}/{container} consistency={consistency} throughput={throughput}")
+
         /// Each client has its own session cache.
         let create () =
             let options = CosmosClientOptions(ConnectionMode = ConnectionMode.Gateway, LimitToEndpoint = true, MaxRetryAttemptsOnRateLimitedRequests = 0)
@@ -71,6 +82,8 @@ module internal ApprovalQueryMeasurement =
 
             use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
             let! metadata = writer.ReadContainerAsync(cancellationToken = timeout.Token)
+            let policy = Newtonsoft.Json.JsonConvert.SerializeObject(metadata.Resource.IndexingPolicy)
+            TestContext.Out.WriteLine($"Indexing policy={policy}")
             let mutable ru = metadata.RequestCharge
             use pages = Grace.Actors.Services.approvalRequestIterator reader (Guid.NewGuid()) (Guid.NewGuid())
 
@@ -159,8 +172,10 @@ module internal ApprovalQueryMeasurement =
         =
         task {
             let partition = Guid.NewGuid()
-            let owned = Collections.Generic.Dictionary<Guid, string * PartitionKey * JsonObject * string option>()
+            let owned = Collections.Generic.Dictionary<Guid, string * PartitionKey * JsonObject * CreateOutcome>()
             let mutable creates, queries, deletes, reads = 0., 0., 0., 0.
+            let mutable maxCreate, maxDelete, maxPage = 0., 0., 0.
+            let mutable calibrated = false
             let mutable failure: exn option = None
             use deadline = new CancellationTokenSource(TimeSpan.FromMinutes 10.)
             TestContext.Progress.WriteLine($"Approval measurement partition={partition} provider={container.Database.Client.Endpoint.Host}")
@@ -173,10 +188,31 @@ module internal ApprovalQueryMeasurement =
                    || queries >= budget.Queries then
                     invalidOp "Measurement RU threshold reached."
 
-            /// Create only, recording the exact ETag before any later check can fail.
+            /// Reserve a reconciliation read, all outstanding deletes and a final empty query.
+            /// Before both samples exist, allow 100 RU per point operation. Thereafter use the
+            /// larger observed charge plus 25 percent and recompute before each attempted write.
+            let requireAllowance writes queryPages =
+                let point charge = if calibrated then charge * 1.25 else max 100. (charge * 1.25)
+                let page = max 1. maxPage * 1.25
+                let verification = max 100. (32. * page)
+
+                let cleanup =
+                    reads
+                    + deletes
+                    + float (owned.Count + writes) * point maxDelete
+                    + 100.
+                    + verification
+
+                if creates + float writes * point maxCreate > budget.Creates
+                   || queries + float queryPages * page > budget.Queries
+                   || cleanup > budget.Cleanup then
+                    invalidOp $"Insufficient measurement allowance for {writes} creates and {owned.Count + writes} deletes including verification."
+
+            /// Record the intended document before sending the create, then retain the exact ETag.
             let insert (original: Guid) (json: string) =
                 task {
                     checkBudget ()
+                    requireAllowance 1 0
                     let key = Guid.NewGuid()
 
                     let copy =
@@ -198,12 +234,20 @@ module internal ApprovalQueryMeasurement =
                             .Add(third)
                             .Build()
 
-                    owned.Add(key, (itemId, pk, doc, None))
-                    let! response = container.CreateItemAsync(doc, Nullable pk, cancellationToken = deadline.Token)
-                    let clock = Stopwatch.StartNew()
-                    owned[key] <- (itemId, pk, doc, Some response.ETag)
-                    creates <- creates + response.RequestCharge
-                    return key, clock
+                    owned.Add(key, (itemId, pk, doc, Unknown))
+
+                    try
+                        let! response = container.CreateItemAsync(doc, Nullable pk, cancellationToken = deadline.Token)
+                        let clock = Stopwatch.StartNew()
+                        owned[key] <- (itemId, pk, doc, Created response.ETag)
+                        creates <- creates + response.RequestCharge
+                        maxCreate <- max maxCreate response.RequestCharge
+                        return key, clock
+                    with
+                    | :? CosmosException as ex when ex.StatusCode = HttpStatusCode.TooManyRequests ->
+                        owned[key] <- (itemId, pk, doc, Throttled)
+                        creates <- creates + ex.RequestCharge
+                        return raise ex
                 }
 
             /// Acknowledged writes use their create ETag. For an ambiguous create, first verify the exact document.
@@ -214,22 +258,36 @@ module internal ApprovalQueryMeasurement =
                     let! etag =
                         task {
                             match known with
-                            | Some value -> return value
-                            | None ->
-                                let! found = cleanupRetry token (fun () -> container.ReadItemAsync<JsonObject>(itemId, pk, cancellationToken = token))
-                                reads <- reads + found.RequestCharge
+                            | Created value -> return Some value
+                            | Unknown
+                            | Throttled ->
+                                try
+                                    let! found = cleanupRetry token (fun () -> container.ReadItemAsync<JsonObject>(itemId, pk, cancellationToken = token))
+                                    reads <- reads + found.RequestCharge
 
-                                if not (ownsDocument doc found.Resource) then
-                                    invalidOp $"Ownership mismatch for {itemId}."
+                                    if not (ownsDocument doc found.Resource) then
+                                        invalidOp $"Ownership mismatch for {itemId}."
 
-                                return found.ETag
+                                    return Some found.ETag
+                                with
+                                | :? CosmosException as error when
+                                    known = Throttled
+                                    && error.StatusCode = HttpStatusCode.NotFound
+                                    ->
+                                    reads <- reads + error.RequestCharge
+                                    return None
                         }
 
-                    if String.IsNullOrWhiteSpace etag then invalidOp $"Missing ETag for {itemId}."
-                    let options = ItemRequestOptions(IfMatchEtag = etag)
-                    let! response = cleanupRetry token (fun () -> container.DeleteItemAsync<obj>(itemId, pk, options, token))
+                    match etag with
+                    | None -> ()
+                    | Some value ->
+                        if String.IsNullOrWhiteSpace value then invalidOp $"Missing ETag for {itemId}."
+                        let options = ItemRequestOptions(IfMatchEtag = value)
+                        let! response = cleanupRetry token (fun () -> container.DeleteItemAsync<obj>(itemId, pk, options, token))
+                        deletes <- deletes + response.RequestCharge
+                        maxDelete <- max maxDelete response.RequestCharge
+
                     owned.Remove key |> ignore
-                    deletes <- deletes + response.RequestCharge
                 }
 
             try
@@ -258,6 +316,7 @@ module internal ApprovalQueryMeasurement =
                             pages <- pages + 1
                             charge <- charge + page.RequestCharge
                             queries <- queries + page.RequestCharge
+                            maxPage <- max maxPage page.RequestCharge
 
                             for row in page do
                                 let id = Guid.Parse row.id
@@ -276,11 +335,17 @@ module internal ApprovalQueryMeasurement =
                     do! remove deadline.Token marker
 
                     if count = 0 then
-                        TestContext.Out.WriteLine($"Calibration createRU={creates} deleteRU={deletes}")
+                        let pendingCreate, pendingDelete = creates, deletes
+                        let! sample, _ = insert finished finishedJson
+                        do! remove deadline.Token sample
 
-                        if creates * 1403. > budget.Creates
-                           || deletes * 1403. > budget.Cleanup then
-                            invalidOp "Calibration exceeds approved create or cleanup allowance."
+                        TestContext.Out.WriteLine(
+                            $"Pending createRU={pendingCreate} deleteRU={pendingDelete}. Finished createRU={creates - pendingCreate} deleteRU={deletes - pendingDelete}"
+                        )
+
+                        calibrated <- true
+                        // Two remaining markers plus 1,400 finished documents. Each size permits five 32-page observations.
+                        requireAllowance 1402 (2 * 5 * 32)
             with
             | ex -> failure <- Some ex
 
