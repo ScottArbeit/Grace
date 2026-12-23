@@ -551,6 +551,36 @@ type DirectoryVersionObservableRootScanTests() =
         ApplicationContext.loggerFactory <- originalLogger
         Environment.SetEnvironmentVariable(Grace.Shared.Constants.EnvironmentVariables.DebugEnvironment, originalEnvironment)
 
+    /// A visible first Promotion cannot make an unavailable second input eligible for submission.
+    [<Test>]
+    member _.PromotionSetInputsRequireEveryPromotionToBeLiveAndObservable() =
+        task {
+            let publicBranch = branches () |> List.head
+            let first = { (referencesFor publicBranch |> Array.head) with ReferenceId = Guid.NewGuid(); ReferenceType = ReferenceType.Promotion }
+
+            /// Build the submitted pointer from the stored Promotion.
+            let pointer (row: ReferenceDto) : Grace.Types.PromotionSet.PromotionPointer =
+                { BranchId = row.BranchId; ReferenceId = row.ReferenceId; DirectoryVersionId = row.DirectoryId }
+
+            for scenario, decide, candidates, holder, widened in roleScenarios () do
+                for source in branches () do
+                    let expected = expectedVisible widened source
+
+                    for row in referencesFor source do
+                        let promotion = { row with ReferenceType = ReferenceType.Promotion }
+                        let counts = newCounts ()
+
+                        let context =
+                            createContext (countingEvaluator decide counts.Checks) (countingRoleReader candidates holder counts.Queries counts.ActorReads)
+
+                        /// Model the Branch and Reference reads for this submission.
+                        let readBranch id = Task.FromResult(if id = publicBranch.BranchId then publicBranch else source)
+                        /// Return the Promotion named by each pointer.
+                        let readReference id = Task.FromResult(if id = promotion.ReferenceId then promotion else first)
+                        let! accepted = PromotionSet.canSubmitInputPromotions context repositoryId readReference readBranch [ pointer first; pointer promotion ]
+                        Assert.That(accepted, Is.EqualTo(List.contains promotion.ReferenceId expected), $"{scenario}, {promotion.ReferenceId}")
+        }
+
     /// Verifies the Branch-scope rule for every caller fact and Branch shape: RepositoryAdmin or a Branch-scope role the
     /// AccessControl actor confirms reveals everything live; a role only the query still lists, a role the query does
     /// not list yet, or a Group with the caller's ID reveals nothing beyond the caller's own work and public content.
