@@ -2082,7 +2082,7 @@ type BranchServer() =
                     return id
                 }
 
-            /// Checks the stored Reference by its requested ID. Some commands never append a Branch event.
+            /// Checks the stored Reference by its requested ID. These commands do not append a Branch event.
             let postAndReadAsync (route: string) branchId (referenceId: ReferenceId) (kind: ReferenceType) (rootId: DirectoryVersionId) (content: HttpContent) =
                 task {
                     let! response = client.PostAsync(route, content)
@@ -2105,21 +2105,30 @@ type BranchServer() =
             let! baseFile = BranchServerTestHelpers.uploadTextFileAsync repositoryId "base.txt" "base"
             let! baseRoot = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ baseFile ]
 
-            let assign =
-                Parameters.Branch.AssignParameters(
-                    OwnerId = ownerId,
-                    OrganizationId = organizationId,
-                    RepositoryId = repositoryId,
-                    BranchId = receivingId,
-                    ReferenceId = Guid.NewGuid(),
-                    DirectoryVersionId = baseRoot.DirectoryVersionId,
-                    Sha256Hash = baseRoot.Sha256Hash,
-                    Message = "Initial Promotion",
-                    CorrelationId = generateCorrelationId ()
-                )
+            /// Stores a Promotion and reads the exact Reference before using it as a base.
+            let assignPromotionAsync (promotionRoot: DirectoryVersion) message =
+                let assign =
+                    Parameters.Branch.AssignParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        BranchId = receivingId,
+                        ReferenceId = Guid.NewGuid(),
+                        DirectoryVersionId = promotionRoot.DirectoryVersionId,
+                        Sha256Hash = promotionRoot.Sha256Hash,
+                        Message = message,
+                        CorrelationId = generateCorrelationId ()
+                    )
 
-            let! promotion =
-                postAndReadAsync "/branch/assign" receivingId assign.ReferenceId ReferenceType.Promotion baseRoot.DirectoryVersionId (createJsonContent assign)
+                postAndReadAsync
+                    "/branch/assign"
+                    receivingId
+                    assign.ReferenceId
+                    ReferenceType.Promotion
+                    promotionRoot.DirectoryVersionId
+                    (createJsonContent assign)
+
+            let! _ = assignPromotionAsync baseRoot "Initial Promotion"
 
             let! receivingResponse = BranchServerTestHelpers.getBranchResponseAsync creator repositoryId receivingId
             do! BranchServerTestHelpers.assertOk receivingResponse
@@ -2136,6 +2145,10 @@ type BranchServer() =
                         "Tag"
                     ]
 
+            let! updatedBaseFile = BranchServerTestHelpers.uploadTextFileAsync repositoryId "updated-base.txt" "updated base"
+            let! updatedBaseRoot = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ baseFile; updatedBaseFile ]
+            let! promotion = assignPromotionAsync updatedBaseRoot "New Rebase Promotion"
+
             let rebase =
                 Parameters.Branch.RebaseParameters(
                     OwnerId = ownerId,
@@ -2148,12 +2161,12 @@ type BranchServer() =
                 )
 
             let! rebased =
-                postAndReadAsync "/branch/rebase" sourceId rebase.ReferenceId ReferenceType.Rebase baseRoot.DirectoryVersionId (createJsonContent rebase)
+                postAndReadAsync "/branch/rebase" sourceId rebase.ReferenceId ReferenceType.Rebase updatedBaseRoot.DirectoryVersionId (createJsonContent rebase)
 
             Assert.That(rebased.Links, Does.Contain(ReferenceLinkType.BasedOn promotion.ReferenceId))
 
             let! addedFile = BranchServerTestHelpers.uploadTextFileAsync repositoryId "added.txt" "added"
-            let! root = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ baseFile; addedFile ]
+            let! root = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ baseFile; updatedBaseFile; addedFile ]
 
             for route, kind in
                 [
@@ -2176,8 +2189,8 @@ type BranchServer() =
                         CorrelationId = generateCorrelationId ()
                     )
 
-                let! _ = postAndReadAsync route sourceId parameters.ReferenceId kind root.DirectoryVersionId (createJsonContent parameters)
-                ()
+                let! stored = postAndReadAsync route sourceId parameters.ReferenceId kind root.DirectoryVersionId (createJsonContent parameters)
+                Assert.That(stored.ReferenceText, Is.EqualTo(parameters.Message), route)
 
             let! sourceResponse = BranchServerTestHelpers.getBranchResponseAsync creator repositoryId sourceId
             do! BranchServerTestHelpers.assertOk sourceResponse
