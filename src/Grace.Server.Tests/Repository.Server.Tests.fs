@@ -739,7 +739,7 @@ type Repository() =
     [<Repeat(1)>]
     member public this.SetVisibilityWithValidValues() =
         task {
-            let! repositoryId = createRepositoryAsync ()
+            let! repositoryId, before = this.CreateFreshRepositoryForConnectAsync()
             let parameters = Parameters.Repository.SetRepositoryVisibilityParameters()
 
             parameters.OwnerId <- ownerId
@@ -748,13 +748,21 @@ type Repository() =
             parameters.Visibility <- "Public"
             parameters.CorrelationId <- generateCorrelationId ()
 
-            do! grantRepositoryAdminAsync repositoryId
-
+            Assert.That(before.Visibility, Is.EqualTo(Visibility.ResourceVisibility.Private))
+            Assert.That(before.LatestPromotion.ReferenceId, Is.Not.EqualTo(Guid.Empty))
+            Assert.That(before.LatestPromotion.Visibility, Is.EqualTo(Visibility.ResourceVisibility.Private))
             let! response = Client.PostAsync("/repository/setVisibility", createJsonContent parameters)
             response.EnsureSuccessStatusCode() |> ignore
 
             let! stored = getRepositoryAsync repositoryId
             Assert.That(stored.RepositoryType, Is.EqualTo(RepositoryType.Public))
+            let! after = this.GetDefaultBranchAsync repositoryId
+            Assert.That(after.BranchId, Is.EqualTo(before.BranchId))
+            Assert.That(after.Visibility, Is.EqualTo(Visibility.ResourceVisibility.Public))
+            Assert.That(after.Ownership, Is.EqualTo(before.Ownership))
+            Assert.That(after.LatestPromotion.ReferenceId, Is.EqualTo(before.LatestPromotion.ReferenceId))
+            Assert.That(after.LatestPromotion.Visibility, Is.EqualTo(before.LatestPromotion.Visibility))
+            Assert.That(after.LatestPromotion.Ownership, Is.EqualTo(before.LatestPromotion.Ownership))
         }
 
     /// Verifies the set visibility with invalid values scenario.
@@ -795,10 +803,17 @@ type Repository() =
         }
 
     /// Creates one repository through the public route and returns it with its default branch.
-    member private _.CreateFreshRepositoryForConnectAsync() =
+    member private this.CreateFreshRepositoryForConnectAsync() : Task<string * Branch.BranchDto> =
         task {
             let! repositoryId = createRepositoryAsync ()
             do! grantRepositoryAdminAsync repositoryId
+            let! branch = this.GetDefaultBranchAsync repositoryId
+            return repositoryId, branch
+        }
+
+    /// Reads the initial Branch and its current Promotion through the public route.
+    member private _.GetDefaultBranchAsync(repositoryId: string) : Task<Branch.BranchDto> =
+        task {
             let branchParameters = Parameters.Branch.GetBranchParameters()
             branchParameters.OwnerId <- ownerId
             branchParameters.OrganizationId <- organizationId
@@ -813,7 +828,7 @@ type Repository() =
                 (deserialize<GraceReturnValue<Branch.BranchDto>> branchBody)
                     .ReturnValue
 
-            return repositoryId, branch
+            return branch
         }
 
     /// #1191: the exact boundary request `grace connect` sends with no selector (Connect.CLI.fs:467-486, UseDefault).

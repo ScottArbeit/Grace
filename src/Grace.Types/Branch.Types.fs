@@ -44,6 +44,7 @@ module Branch =
             creatorUserId: UserId
         | Rebase of referenceId: ReferenceId * basedOn: ReferenceId
         | SetName of newName: BranchName
+        | PublishDefault of ownerId: OwnerId * organizationId: OrganizationId * repositoryId: RepositoryId * branchId: BranchId * branchName: BranchName
         | Assign of
             referenceId: ReferenceId *
             directoryVersionId: DirectoryVersionId *
@@ -130,6 +131,7 @@ module Branch =
             creatorUserId: UserId
         | Rebased of basedOn: ReferenceId
         | NameSet of newName: BranchName
+        | VisibilitySet of visibility: ResourceVisibility
         | Assigned of
             referenceDto: ReferenceDto *
             directoryVersionId: DirectoryVersionId *
@@ -375,6 +377,7 @@ module Branch =
 
                     { currentBranchDto with BasedOn = basedOnReferenceDto }
                 | NameSet branchName -> { currentBranchDto with BranchName = branchName }
+                | VisibilitySet visibility -> { currentBranchDto with Visibility = visibility }
                 | Assigned (referenceDto, directoryVersion, sha256Hash, blake3Hash, referenceText) ->
                     { currentBranchDto with
                         BasedOn = referenceDto
