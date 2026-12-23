@@ -4,6 +4,7 @@ open Giraffe
 open Grace.Server
 open Grace.Server.Security
 open Grace.Shared
+open Grace.Shared.Validation.Errors
 open Grace.Types.Authorization
 open Grace.Types.Reference
 open Microsoft.AspNetCore.Builder
@@ -404,6 +405,53 @@ type PermissionUnavailableTests() =
 
             let! decided = run (this.CatchingHandler decide) (createContext false None)
             this.AssertDecided "hidden" decided
+        }
+
+    /// Rebase accepts a visible BasedOn and gives the same validation error for a hidden Reference or Branch as for a missing Reference.
+    [<Test>]
+    member this.``Rebase checks both the BasedOn Reference and its owning Branch``() =
+        task {
+            let branch = this.ContributorBranch()
+            let visibleBranch = { branch with Visibility = Grace.Types.Visibility.ResourceVisibility.Public }
+            let reference = this.PublicReference()
+
+            let privateReference =
+                { reference with
+                    Visibility = Grace.Types.Visibility.ResourceVisibility.Private
+                    Ownership = Grace.Types.Visibility.ResourceOwnership.ContributorOwned
+                    CreatorUserId = Some branch.UserId
+                }
+
+            /// Supply the owning Branch without starting Orleans.
+            let validate owner dto = Branch.validateRebaseReference (createContext false None) hiddenRepositoryId (fun _ -> Task.FromResult owner) dto
+
+            let! authorized = validate visibleBranch reference
+            let! ownReference = validate visibleBranch { privateReference with CreatorUserId = Some(Grace.Types.Common.UserId principal.PrincipalId) }
+            let! missing = validate visibleBranch ReferenceDto.Default
+            let! hiddenReference = validate visibleBranch privateReference
+            let! hiddenBranch = validate branch reference
+            Assert.That(authorized |> Result.isOk, Is.True)
+            Assert.That(ownReference |> Result.isOk, Is.True)
+            Assert.That(missing, Is.EqualTo(Error BranchError.ReferenceIdDoesNotExist: Result<unit, _>))
+            Assert.That(hiddenReference, Is.EqualTo missing)
+            Assert.That(hiddenBranch, Is.EqualTo missing)
+        }
+
+    /// Reject a BasedOn outside the request Repository before looking up its owning Branch.
+    [<Test>]
+    member this.``Rebase treats a Reference from another Repository as missing without loading its Branch``() =
+        task {
+            let reference = { this.PublicReference() with RepositoryId = missingRepositoryId }
+            let mutable branchLoaded = false
+
+            /// Record any attempt to resolve the owning Branch.
+            let loadBranch _ =
+                branchLoaded <- true
+                Task.FromResult(this.ContributorBranch())
+
+            let! result = Branch.validateRebaseReference (createContext false None) hiddenRepositoryId loadBranch reference
+            Assert.That(branchLoaded, Is.False, "Rebase must check the Repository before loading the Branch.")
+            Assert.That(result, Is.EqualTo(Error BranchError.ReferenceIdDoesNotExist: Result<unit, _>))
         }
 
     /// Branch's visible Reference window: a check that can't run answers 503 with no Reference, never a shortened list.

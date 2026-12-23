@@ -4504,8 +4504,8 @@ module Services =
         }
 
     /// Folds a Branch's persisted events as BranchActor activation does, without the latest-Reference rebuild that
-    /// BranchActor.Get may run first. Ids, creator, Visibility, and Ownership come only from Created, so they match Get;
-    /// the latest-Reference slots and UpdatedAt can lag Get and must not be read.
+    /// BranchActor.Get may run first. Created records identity and ownership. Visibility also follows VisibilitySet.
+    /// The latest Reference slots and UpdatedAt can lag Get and must not be read.
     let foldPersistedBranchEvents (branchEvents: BranchEvent seq) =
         branchEvents
         |> Seq.fold (fun branchDto branchEvent -> branchDto |> BranchDto.UpdateDto branchEvent) BranchDto.Default

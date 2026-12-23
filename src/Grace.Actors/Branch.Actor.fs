@@ -16,6 +16,7 @@ open Grace.Types.Reminder
 open Grace.Types.Repository
 open Grace.Types.Branch
 open Grace.Types.Events
+open Grace.Types.Visibility
 open Grace.Types.Common
 open Microsoft.Extensions.Logging
 open NodaTime
@@ -1055,7 +1056,24 @@ module Branch =
             /// Returns the repository id recorded in this Branch actor state.
             member this.GetRepositoryId correlationId = branchDto.RepositoryId |> returnTask
 
+        /// A scoped name lookup may still point to a deleted or replaced Branch.
+        member private this.MatchesDefault(ownerId, organizationId, repositoryId, name) =
+            branchDto.UpdatedAt.IsSome
+            && branchDto.DeletedAt.IsNone
+            && branchDto.OwnerId = ownerId
+            && branchDto.OrganizationId = organizationId
+            && branchDto.RepositoryId = repositoryId
+            && branchDto.BranchId = this.GetGrainId().GetGuidKey()
+            && String.Equals(branchDto.BranchName, name, StringComparison.OrdinalIgnoreCase)
+            && branchDto.Ownership = ResourceOwnership.RepositoryOwned
+
         interface IBranchActor with
+            /// Recheck after the Repository resolves the name a second time.
+            member this.IsPublicDefault ownerId organizationId repositoryId name =
+                Task.FromResult(
+                    branchDto.Visibility = ResourceVisibility.Public
+                    && this.MatchesDefault(ownerId, organizationId, repositoryId, name)
+                )
 
             /// Returns the persisted Branch event stream for replay or audit.
             member this.GetEvents correlationId =
@@ -1096,7 +1114,12 @@ module Branch =
                             | Some disposition -> shouldRejectDuplicateCorrelation hasDuplicateCorrelation disposition
                             | None -> hasDuplicateCorrelation
 
-                        if rejectDuplicateCorrelation then
+                        let alreadyPublic =
+                            match command with
+                            | BranchCommand.PublishDefault _ -> branchDto.Visibility = ResourceVisibility.Public
+                            | _ -> false
+
+                        if rejectDuplicateCorrelation && not alreadyPublic then
                             return Error(GraceError.Create (getErrorMessage BranchError.DuplicateCorrelationId) metadata.CorrelationId)
                         else
                             match command with
@@ -1546,6 +1569,15 @@ module Branch =
                                             )
 
                                             return Error error
+                                    | BranchCommand.PublishDefault (ownerId, organizationId, repositoryId, branchId, name) ->
+                                        // Check the live state in the turn that writes it, including on an explicit retry.
+                                        if
+                                            branchDto.BranchId <> branchId
+                                            || not (this.MatchesDefault(ownerId, organizationId, repositoryId, name))
+                                        then
+                                            return Error(GraceError.Create "Cannot publish the default Branch." metadata.CorrelationId)
+                                        else
+                                            return Ok(VisibilitySet ResourceVisibility.Public)
                                     | SetName branchName -> return Ok(NameSet branchName)
                                     | EnableAssign enabled -> return Ok(EnabledAssign enabled)
                                     | EnablePromotion enabled -> return Ok(EnabledPromotion enabled)
@@ -1862,6 +1894,8 @@ module Branch =
                                 }
 
                             match event, referenceDisposition with
+                            | Ok (VisibilitySet visibility as event), _ when branchDto.Visibility = visibility ->
+                                return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
                             | Ok (Created _ as event), _ when branchDto.UpdatedAt.IsSome ->
                                 return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
                             | Ok event, Some MatchingRetry when branchDto.UpdatedAt.IsNone -> return! this.ApplyEvent { Event = event; Metadata = metadata }

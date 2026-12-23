@@ -1933,6 +1933,76 @@ type BranchServer() =
             )
         }
 
+    /// A writer receives the missing Reference response for a private BasedOn, with no change to the receiving Branch.
+    [<Test>]
+    member _.RebaseWithHiddenBasedOnAnswersAsMissingAndPreservesBranch() =
+        task {
+            let! repositoryId = BranchServerTestHelpers.createRepositoryAsync "RebaseVisibility"
+            do! BranchServerTestHelpers.setRepositoryVisibilityAsync repositoryId "Public"
+            let creatorId = $"{Guid.NewGuid()}"
+            let writerId = $"{Guid.NewGuid()}"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId creatorId "RepositoryContributor"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId writerId "RepositoryContributor"
+            use creator = BranchServerTestHelpers.createClientWithUserId creatorId
+            use writer = BranchServerTestHelpers.createClientWithUserId writerId
+            let! branches = BranchServerTestHelpers.getRepositoryBranchesWithClientAsync writer repositoryId
+            let parent = Array.exactlyOne branches
+
+            let! privateId =
+                BranchServerTestHelpers.createBranchWithVisibilityAsync creator repositoryId parent $"Private{Guid.NewGuid():N}" "Private" "ContributorOwned"
+
+            /// Read the private Save through its creator so the test starts with an existing Reference.
+            let readPrivateBranchAsync () =
+                task {
+                    use! response = BranchServerTestHelpers.getBranchResponseAsync creator repositoryId privateId
+                    do! BranchServerTestHelpers.assertOk response
+                    let! result = deserializeContent<GraceReturnValue<Branch.BranchDto>> response
+                    return result.ReturnValue
+                }
+
+            let! source = readPrivateBranchAsync ()
+            let! _ = BranchServerTestHelpers.saveBranchWithClientAsync creator repositoryId source
+            let! saved = readPrivateBranchAsync ()
+            Assert.That(saved.LatestSave.ReferenceId, Is.Not.EqualTo(ReferenceId.Empty))
+
+            let! child = BranchServerTestHelpers.createBranchAsync repositoryId parent $"Child{Guid.NewGuid():N}"
+            let childId = string child.BranchId
+            Assert.That(child.BasedOn.ReferenceId, Is.Not.EqualTo(ReferenceId.Empty))
+            let! before = BranchServerTestHelpers.getBranchEventsAsync repositoryId child.BranchId
+
+            /// Check the requested Rebase identity directly, independent of the latest Reference window.
+            let refusedRebaseAsync basedOn =
+                task {
+                    let parameters =
+                        Parameters.Branch.RebaseParameters(
+                            OwnerId = ownerId,
+                            OrganizationId = organizationId,
+                            RepositoryId = repositoryId,
+                            BranchId = childId,
+                            ReferenceId = Guid.NewGuid(),
+                            BasedOn = basedOn,
+                            CorrelationId = generateCorrelationId ()
+                        )
+
+                    use! response = writer.PostAsync("/branch/rebase", createJsonContent parameters)
+                    let! body = response.Content.ReadAsStringAsync()
+                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), body)
+                    let error = deserialize<GraceError> body
+                    Assert.That(error.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.ReferenceIdDoesNotExist))
+                    let! reference = BranchServerTestHelpers.getReferenceAsync repositoryId child.BranchId parameters.ReferenceId
+                    Assert.That(reference.ReferenceId, Is.EqualTo(ReferenceId.Empty))
+                    return error
+                }
+
+            let! missing = refusedRebaseAsync (Guid.NewGuid())
+            let! hidden = refusedRebaseAsync saved.LatestSave.ReferenceId
+            Assert.That(hidden.Properties.Keys, Is.EquivalentTo(missing.Properties.Keys))
+            let! current = BranchServerTestHelpers.getBranchAsync repositoryId childId
+            Assert.That(current.BasedOn.ReferenceId, Is.EqualTo(child.BasedOn.ReferenceId))
+            let! after = BranchServerTestHelpers.getBranchEventsAsync repositoryId child.BranchId
+            Assert.That(after.Length, Is.EqualTo(before.Length))
+        }
+
     /// Verifies private branch reference read surfaces hide leaked reference ids while branch admins retain observability.
     [<Test>]
     member _.PrivateContributorBranchReferencesAreHiddenFromObserverAndVisibleToBranchAdmin() =
@@ -2035,6 +2105,174 @@ type BranchServer() =
             let! branchAdminSaveBucketBody = branchAdminSaveBucket.Content.ReadAsStringAsync()
             Assert.That(branchAdminSaveBucket.StatusCode, Is.EqualTo(HttpStatusCode.OK), branchAdminSaveBucketBody)
             Assert.That(branchAdminSaveBucketBody, Does.Contain($"{privateReferenceId}"))
+        }
+
+    /// Issue #1251. Both callers have path write independently of their access to the private Branches.
+    /// BranchAdmin alone lacks path write, as the Save check for Issue #1260 demonstrates.
+    [<TestCase("creator")>]
+    [<TestCase("repository admin")>]
+    member _.PrivateBranchReferenceCommandsStoreRequestedReferences(caller: string) =
+        task {
+            let! repositoryId = BranchServerTestHelpers.createRepositoryAsync "PrivateReferences"
+            let creatorId = $"{Guid.NewGuid()}"
+            let adminId = $"{Guid.NewGuid()}"
+            do! BranchServerTestHelpers.setRepositoryVisibilityAsync repositoryId "Public"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId creatorId "RepositoryContributor"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId adminId "RepositoryAdmin"
+            use creator = BranchServerTestHelpers.createClientWithUserId creatorId
+            use admin = BranchServerTestHelpers.createClientWithUserId adminId
+            let client = if caller = "creator" then creator else admin
+
+            /// Creates a private Branch as the contributor and enables the commands used on it.
+            let createPrivateBranchAsync parent label features =
+                task {
+                    let! id =
+                        BranchServerTestHelpers.createBranchWithVisibilityAsync
+                            creator
+                            repositoryId
+                            parent
+                            $"{label}{Guid.NewGuid():N}"
+                            "Private"
+                            "ContributorOwned"
+
+                    for feature in features do
+                        let parameters =
+                            Parameters.Branch.EnableFeatureParameters(
+                                OwnerId = ownerId,
+                                OrganizationId = organizationId,
+                                RepositoryId = repositoryId,
+                                BranchId = id,
+                                Enabled = true,
+                                CorrelationId = generateCorrelationId ()
+                            )
+
+                        let! response = creator.PostAsync($"/branch/enable{feature}", createJsonContent parameters)
+                        do! BranchServerTestHelpers.assertOk response
+
+                    return id
+                }
+
+            /// Checks the stored Reference by its requested ID. These commands do not append a Branch event.
+            let postAndReadAsync (route: string) branchId (referenceId: ReferenceId) (kind: ReferenceType) (rootId: DirectoryVersionId) (content: HttpContent) =
+                task {
+                    let! response = client.PostAsync(route, content)
+                    let! body = response.Content.ReadAsStringAsync()
+                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), $"{caller} {route}: {body}")
+                    let! lookup = BranchServerTestHelpers.postBranchReferenceLookupAsync admin repositoryId branchId $"{referenceId}"
+                    do! BranchServerTestHelpers.assertOk lookup
+                    let! result = deserializeContent<GraceReturnValue<Reference.ReferenceDto>> lookup
+                    let stored = result.ReturnValue
+                    Assert.That(stored.ReferenceId, Is.EqualTo(referenceId), route)
+                    Assert.That(stored.BranchId, Is.EqualTo(Guid.Parse branchId), route)
+                    Assert.That(stored.ReferenceType, Is.EqualTo(kind), route)
+                    Assert.That(stored.DirectoryId, Is.EqualTo(rootId), route)
+                    return stored
+                }
+
+            let! branches = BranchServerTestHelpers.getRepositoryBranchesWithClientAsync creator repositoryId
+            let main = Array.exactlyOne branches
+            let! receivingId = createPrivateBranchAsync main "Receiving" [ "Promotion"; "Assign" ]
+            let! baseFile = BranchServerTestHelpers.uploadTextFileAsync repositoryId "base.txt" "base"
+            let! baseRoot = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ baseFile ]
+
+            /// Stores a Promotion and reads the exact Reference before using it as a base.
+            let assignPromotionAsync (promotionRoot: DirectoryVersion) message =
+                let assign =
+                    Parameters.Branch.AssignParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        BranchId = receivingId,
+                        ReferenceId = Guid.NewGuid(),
+                        DirectoryVersionId = promotionRoot.DirectoryVersionId,
+                        Sha256Hash = promotionRoot.Sha256Hash,
+                        Message = message,
+                        CorrelationId = generateCorrelationId ()
+                    )
+
+                postAndReadAsync
+                    "/branch/assign"
+                    receivingId
+                    assign.ReferenceId
+                    ReferenceType.Promotion
+                    promotionRoot.DirectoryVersionId
+                    (createJsonContent assign)
+
+            let! _ = assignPromotionAsync baseRoot "Initial Promotion"
+
+            let! receivingResponse = BranchServerTestHelpers.getBranchResponseAsync creator repositoryId receivingId
+            do! BranchServerTestHelpers.assertOk receivingResponse
+            let! receiving = deserializeContent<GraceReturnValue<Branch.BranchDto>> receivingResponse
+
+            let! sourceId =
+                createPrivateBranchAsync
+                    receiving.ReturnValue
+                    "Source"
+                    [
+                        "Commit"
+                        "Checkpoint"
+                        "External"
+                        "Tag"
+                    ]
+
+            let! updatedBaseFile = BranchServerTestHelpers.uploadTextFileAsync repositoryId "updated-base.txt" "updated base"
+            let! updatedBaseRoot = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ baseFile; updatedBaseFile ]
+            let! promotion = assignPromotionAsync updatedBaseRoot "New Rebase Promotion"
+
+            let rebase =
+                Parameters.Branch.RebaseParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    BranchId = sourceId,
+                    ReferenceId = Guid.NewGuid(),
+                    BasedOn = promotion.ReferenceId,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            let! rebased =
+                postAndReadAsync "/branch/rebase" sourceId rebase.ReferenceId ReferenceType.Rebase updatedBaseRoot.DirectoryVersionId (createJsonContent rebase)
+
+            Assert.That(rebased.Links, Does.Contain(ReferenceLinkType.BasedOn promotion.ReferenceId))
+
+            let! addedFile = BranchServerTestHelpers.uploadTextFileAsync repositoryId "added.txt" "added"
+            let! root = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ baseFile; updatedBaseFile; addedFile ]
+
+            for route, kind in
+                [
+                    "/branch/checkpoint", ReferenceType.Checkpoint
+                    "/branch/createExternal", ReferenceType.External
+                    "/branch/tag", ReferenceType.Tag
+                    "/branch/commit", ReferenceType.Commit
+                ] do
+                let parameters =
+                    Parameters.Branch.CreateReferenceParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        BranchId = sourceId,
+                        ReferenceId = Guid.NewGuid(),
+                        DirectoryVersionId = root.DirectoryVersionId,
+                        Sha256Hash = root.Sha256Hash,
+                        Blake3Hash = root.Blake3Hash,
+                        Message = $"{caller} {kind}",
+                        CorrelationId = generateCorrelationId ()
+                    )
+
+                let! stored = postAndReadAsync route sourceId parameters.ReferenceId kind root.DirectoryVersionId (createJsonContent parameters)
+                Assert.That(stored.ReferenceText, Is.EqualTo(parameters.Message), route)
+
+            let! sourceResponse = BranchServerTestHelpers.getBranchResponseAsync creator repositoryId sourceId
+            do! BranchServerTestHelpers.assertOk sourceResponse
+            let! source = deserializeContent<GraceReturnValue<Branch.BranchDto>> sourceResponse
+
+            let promote =
+                BranchServerTestHelpers.promoteParameters repositoryId receiving.ReturnValue source.ReturnValue promotion.ReferenceId (Guid.NewGuid()) root
+
+            let! promoted =
+                postAndReadAsync "/branch/promote" receivingId promote.ReferenceId ReferenceType.Promotion root.DirectoryVersionId (createJsonContent promote)
+
+            Assert.That(promoted.Links, Does.Contain(ReferenceLinkType.BasedOn promotion.ReferenceId))
         }
 
     /// Verifies Issue #1251: every Branch command route in the authorization manifest answers a Repository contributor
@@ -2222,6 +2460,98 @@ type BranchServer() =
             let! delete = postCommandAsync creatorClient "/branch/delete" privateBranchId
             let! deleteBody = delete.Content.ReadAsStringAsync()
             Assert.That(delete.StatusCode, Is.EqualTo(HttpStatusCode.OK), deleteBody)
+        }
+
+    /// Promote must hide a private child's existence and base until the writer can see that child (Issue #1251).
+    [<Test>]
+    member _.PromoteFromHiddenSourceAnswersAsMissingAndStoresNothing() =
+        task {
+            let creatorId, writerId = string (Guid.NewGuid()), string (Guid.NewGuid())
+            let! repositoryId = BranchServerTestHelpers.createRepositoryAsync "HiddenSource"
+            do! BranchServerTestHelpers.setRepositoryVisibilityAsync repositoryId "Public"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId creatorId "RepositoryContributor"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId writerId "RepositoryContributor"
+            use creator = BranchServerTestHelpers.createClientWithUserId creatorId
+            use writer = BranchServerTestHelpers.createClientWithUserId writerId
+            let! branches = BranchServerTestHelpers.getRepositoryBranchesWithClientAsync writer repositoryId
+            let receiving = Array.exactlyOne branches
+            let receivingId = string receiving.BranchId
+            let initial = receiving.LatestReference
+
+            let! sourceId = BranchServerTestHelpers.createBranchWithVisibilityAsync creator repositoryId receiving "PrivateSource" "Private" "ContributorOwned"
+
+            // Commit the public initial root so the only hidden input is SourceBranchId.
+            let commit =
+                Parameters.Branch.CommitReferenceParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    BranchId = sourceId,
+                    ReferenceId = Guid.NewGuid(),
+                    DirectoryVersionId = initial.DirectoryId,
+                    Sha256Hash = initial.Sha256Hash,
+                    Message = "Commit the public root",
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            use! committed = creator.PostAsync("/branch/commit", createJsonContent commit)
+            do! BranchServerTestHelpers.assertOk committed
+
+            /// Read both Branches as the creator, who can see the private source.
+            let eventCountAsync branchId =
+                task {
+                    use! response = BranchServerTestHelpers.postBranchIdRouteAsync creator "/branch/getEvents" repositoryId branchId
+                    do! BranchServerTestHelpers.assertOk response
+                    let! events = deserializeContent<GraceReturnValue<string array>> response
+                    return events.ReturnValue.Length
+                }
+
+            let! receivingBefore = eventCountAsync receivingId
+            let! sourceBefore = eventCountAsync sourceId
+            let promotionId = Guid.NewGuid()
+
+            /// Keep the proposed Promotion identical across the missing, hidden and visible requests.
+            let promoteAsync source basedOn =
+                let parameters =
+                    Parameters.Branch.PromoteParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        BranchId = receivingId,
+                        ReferenceId = promotionId,
+                        DirectoryVersionId = initial.DirectoryId,
+                        Sha256Hash = initial.Sha256Hash,
+                        Message = "Promote the public root",
+                        SourceBranchId = source,
+                        BasedOn = basedOn,
+                        CorrelationId = generateCorrelationId ()
+                    )
+
+                writer.PostAsync("/branch/promote", createJsonContent parameters)
+
+            let source = Guid.Parse sourceId
+
+            for basedOn in [ Guid.NewGuid(); initial.ReferenceId ] do
+                use! missing = promoteAsync (Guid.NewGuid()) basedOn
+                use! hidden = promoteAsync source basedOn
+                do! BranchServerTestHelpers.assertBadRequestGraceError (BranchError.getErrorMessage BranchError.PromoteSourceIsNotAChild) missing
+                Assert.That(hidden.StatusCode, Is.EqualTo(missing.StatusCode))
+                let! expected = deserializeContent<GraceError> missing
+                let! actual = deserializeContent<GraceError> hidden
+                Assert.That(actual.Error, Is.EqualTo(expected.Error))
+                Assert.That(actual.Properties.Keys, Is.EquivalentTo(expected.Properties.Keys))
+                Assert.That(string actual.Properties["Path"], Is.EqualTo(string expected.Properties["Path"]))
+                let! receivingAfter = eventCountAsync receivingId
+                let! sourceAfter = eventCountAsync sourceId
+                Assert.That(receivingAfter, Is.EqualTo(receivingBefore))
+                Assert.That(sourceAfter, Is.EqualTo(sourceBefore))
+
+            do! BranchServerTestHelpers.grantBranchRoleAsync repositoryId sourceId writerId "BranchAdmin"
+            use! visible = promoteAsync source initial.ReferenceId
+            do! BranchServerTestHelpers.assertOk visible
+            let! stored = BranchServerTestHelpers.getReferenceAsync repositoryId receiving.BranchId promotionId
+            Assert.That(stored.ReferenceId, Is.EqualTo(promotionId))
+            Assert.That(stored.ReferenceType, Is.EqualTo(ReferenceType.Promotion))
         }
 
     /// Verifies Issue #1251 for Branch create: a Repository contributor outside a private parent's audience gets the answer
