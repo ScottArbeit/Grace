@@ -100,6 +100,11 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage) =
     /// The hosted grains' storage.
     member _.Storage = storage
 
+    /// Round-trip queue replies that the local grain double would otherwise return by reference.
+    member _.RoundTripQueue(queue: PromotionQueue) =
+        let serializer = host.Services.GetRequiredService<Serializer>()
+        serializer.Deserialize<PromotionQueue>(serializer.SerializeToArray(queue))
+
     /// The silo's grain factory.
     member _.GrainFactory = host.Services.GetRequiredService<IGrainFactory>()
 
@@ -301,6 +306,9 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
 
     /// Only the test host supplies this binding. No request metadata participates.
     member val Processor: Principal option = Option.None with get, set
+
+    /// Exercise the silo serializer for queue snapshots in server caller tests.
+    member val SerializeQueueReplies = false with get, set
 
     /// Simulate a failed Repository assignment lookup before dispatch.
     member val FailGrantRead = false with get, set
@@ -795,7 +803,25 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                     box (ActorTestHarness.turnGated<IGatedReminderActor> (SimulatedGrainTurns("reminder", gateLimit)) (grainId "reminder" key) reminderGrain)
                 elif grainInterface = typeof<IPromotionQueueActor>
                      && key = branchId then
-                    box (ActorTestHarness.turnGated<IGatedQueueActor> queueTurns (grainId "promotionqueue" key) queueGrain.Value)
+                    let queue = ActorTestHarness.turnGated<IGatedQueueActor> queueTurns (grainId "promotionqueue" key) queueGrain.Value
+
+                    if this.SerializeQueueReplies then
+                        box (
+                            ActorTestHarness.dispatchProxy<IGatedQueueActor> (fun methodInfo arguments ->
+                                let reply = methodInfo.Invoke(queue, arguments)
+
+                                match reply with
+                                | :? Task<PromotionQueue> as pending ->
+                                    box (
+                                        task {
+                                            let! value = pending
+                                            return silo.RoundTripQueue value
+                                        }
+                                    )
+                                | _ -> reply)
+                        )
+                    else
+                        box queue
                 else
                     failwith $"Unexpected grain {grainInterface.Name} {key}."
 
@@ -1462,11 +1488,41 @@ type BranchMarkForRecomputeSiloTests() =
                 Assert.That(next.LatestPromotion.ReferenceId, Is.EqualTo(fixture.AppliedTerminal().ReferenceId))
             })
 
+    /// Review must retain the paused queue and its entries before caller visibility filtering.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ReviewReadsPausedQueue() =
+        runFixture (fun fixture ->
+            task {
+                fixture.SerializeQueueReplies <- true
+                let queue = Grace.Actors.Extensions.ActorProxy.PromotionQueue.CreateActorProxy fixture.BranchId fixture.RepositoryId "pause"
+                let! paused = queue.PauseForRoute(EventMetadata.New "pause" "queue-test-writer")
+                Assert.That(Result.isOk paused, Is.True, string paused)
+                let context = DefaultHttpContext()
+                context.Items[ nameof GraceIds ] <- { GraceIds.Default with RepositoryId = fixture.RepositoryId; BranchId = fixture.BranchId }
+                context.Items[ Grace.Shared.Constants.CorrelationId ] <- "review"
+                let actor = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy fixture.AppliedSetId fixture.RepositoryId "review"
+                let! dto = actor.Get "review"
+                let! snapshot = Grace.Server.Review.tryGetQueueForPromotionSet context dto
+                let actual = Option.get snapshot
+                Assert.That(actual.State, Is.EqualTo(QueueState.Paused))
+
+                Assert.That(
+                    actual.PromotionSetIds,
+                    Is.EqualTo(
+                        [
+                            fixture.AppliedSetId
+                            fixture.OtherSetId
+                        ]
+                    )
+                )
+            })
+
     /// Exercise current Repository grants through the real AccessControl grain before the ordinary Apply path.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.QueueDispatchRequiresCurrentBoundService() =
         runFixture (fun fixture ->
             task {
+                fixture.SerializeQueueReplies <- true
                 let scope = Scope.Repository(ownerId, organizationId, fixture.RepositoryId)
                 let processor = { PrincipalType = PrincipalType.Service; PrincipalId = "test-processor" }
                 let actor = Grace.Actors.Extensions.ActorProxy.AccessControl.CreateActorProxy (Grace.Actors.AccessControl.getScopeKey scope) "access"
@@ -1520,6 +1576,9 @@ type BranchMarkForRecomputeSiloTests() =
                 do! change (GrantRole { grant with RoleId = "RepositoryAdmin" })
                 do! denied fixture.RepositoryId
                 do! change (GrantRole { grant with RoleId = "queueprocessor" })
+                let! other = Grace.Server.PromotionSet.applyQueuedHead fixture.RepositoryId fixture.BranchId fixture.OtherSetId
+                Assert.That(Result.isError other, Is.True)
+                Assert.That(fixture.ApplyCalls, Is.Empty)
                 let! result = dispatch fixture.RepositoryId
                 Assert.That(Result.isOk result, Is.True, string result)
                 let! repeat = dispatch fixture.RepositoryId

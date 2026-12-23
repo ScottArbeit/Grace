@@ -784,7 +784,8 @@ module PromotionSet =
         task {
             let correlationId = generateCorrelationId ()
             let queue = PromotionQueue.CreateActorProxy branchId repositoryId correlationId
-            let! snapshot = queue.Get correlationId
+            let! queueJson = queue.GetForRoute correlationId
+            let snapshot = deserialize<Grace.Types.Queue.PromotionQueue> queueJson
 
             if snapshot.TargetBranchId <> branchId
                || snapshot.State
