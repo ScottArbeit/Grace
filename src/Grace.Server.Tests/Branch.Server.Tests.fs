@@ -1933,6 +1933,76 @@ type BranchServer() =
             )
         }
 
+    /// A writer receives the missing Reference response for a private BasedOn, with no change to the receiving Branch.
+    [<Test>]
+    member _.RebaseWithHiddenBasedOnAnswersAsMissingAndPreservesBranch() =
+        task {
+            let! repositoryId = BranchServerTestHelpers.createRepositoryAsync "RebaseVisibility"
+            do! BranchServerTestHelpers.setRepositoryVisibilityAsync repositoryId "Public"
+            let creatorId = $"{Guid.NewGuid()}"
+            let writerId = $"{Guid.NewGuid()}"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId creatorId "RepositoryContributor"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId writerId "RepositoryContributor"
+            use creator = BranchServerTestHelpers.createClientWithUserId creatorId
+            use writer = BranchServerTestHelpers.createClientWithUserId writerId
+            let! branches = BranchServerTestHelpers.getRepositoryBranchesWithClientAsync writer repositoryId
+            let parent = Array.exactlyOne branches
+
+            let! privateId =
+                BranchServerTestHelpers.createBranchWithVisibilityAsync creator repositoryId parent $"Private{Guid.NewGuid():N}" "Private" "ContributorOwned"
+
+            /// Read the private Save through its creator so the test starts with an existing Reference.
+            let readPrivateBranchAsync () =
+                task {
+                    use! response = BranchServerTestHelpers.getBranchResponseAsync creator repositoryId privateId
+                    do! BranchServerTestHelpers.assertOk response
+                    let! result = deserializeContent<GraceReturnValue<Branch.BranchDto>> response
+                    return result.ReturnValue
+                }
+
+            let! source = readPrivateBranchAsync ()
+            let! _ = BranchServerTestHelpers.saveBranchWithClientAsync creator repositoryId source
+            let! saved = readPrivateBranchAsync ()
+            Assert.That(saved.LatestSave.ReferenceId, Is.Not.EqualTo(ReferenceId.Empty))
+
+            let! child = BranchServerTestHelpers.createBranchAsync repositoryId parent $"Child{Guid.NewGuid():N}"
+            let childId = string child.BranchId
+            Assert.That(child.BasedOn.ReferenceId, Is.Not.EqualTo(ReferenceId.Empty))
+            let! before = BranchServerTestHelpers.getBranchEventsAsync repositoryId child.BranchId
+
+            /// Check the requested Rebase identity directly, independent of the latest Reference window.
+            let refusedRebaseAsync basedOn =
+                task {
+                    let parameters =
+                        Parameters.Branch.RebaseParameters(
+                            OwnerId = ownerId,
+                            OrganizationId = organizationId,
+                            RepositoryId = repositoryId,
+                            BranchId = childId,
+                            ReferenceId = Guid.NewGuid(),
+                            BasedOn = basedOn,
+                            CorrelationId = generateCorrelationId ()
+                        )
+
+                    use! response = writer.PostAsync("/branch/rebase", createJsonContent parameters)
+                    let! body = response.Content.ReadAsStringAsync()
+                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), body)
+                    let error = deserialize<GraceError> body
+                    Assert.That(error.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.ReferenceIdDoesNotExist))
+                    let! reference = BranchServerTestHelpers.getReferenceAsync repositoryId child.BranchId parameters.ReferenceId
+                    Assert.That(reference.ReferenceId, Is.EqualTo(ReferenceId.Empty))
+                    return error
+                }
+
+            let! missing = refusedRebaseAsync (Guid.NewGuid())
+            let! hidden = refusedRebaseAsync saved.LatestSave.ReferenceId
+            Assert.That(hidden.Properties.Keys, Is.EquivalentTo(missing.Properties.Keys))
+            let! current = BranchServerTestHelpers.getBranchAsync repositoryId childId
+            Assert.That(current.BasedOn.ReferenceId, Is.EqualTo(child.BasedOn.ReferenceId))
+            let! after = BranchServerTestHelpers.getBranchEventsAsync repositoryId child.BranchId
+            Assert.That(after.Length, Is.EqualTo(before.Length))
+        }
+
     /// Verifies private branch reference read surfaces hide leaked reference ids while branch admins retain observability.
     [<Test>]
     member _.PrivateContributorBranchReferencesAreHiddenFromObserverAndVisibleToBranchAdmin() =

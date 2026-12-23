@@ -2150,6 +2150,23 @@ module Branch =
                 return! processCommandWithPostSuccess context validations command ensureCreatorAdmin ignore
             }
 
+    /// A Rebase may name a Reference on a parent Branch within the request Repository.
+    let internal validateRebaseReference
+        (context: HttpContext)
+        (repositoryId: RepositoryId)
+        (loadBranch: Reference.ReferenceDto -> Task<BranchDto>)
+        (referenceDto: Reference.ReferenceDto)
+        =
+        task {
+            if referenceDto.ReferenceId = ReferenceId.Empty
+               || referenceDto.RepositoryId <> repositoryId then
+                return Error BranchError.ReferenceIdDoesNotExist
+            else
+                let! branchDto = loadBranch referenceDto
+                let! visible = BranchAudience.canObserveReferenceInBranch context branchDto referenceDto
+                return if visible then Ok() else Error BranchError.ReferenceIdDoesNotExist
+        }
+
     /// Rebases a branch on its parent branch.
     let Rebase: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
@@ -2160,7 +2177,21 @@ module Branch =
                 let validations (parameters: RebaseParameters) =
                     [|
                         validateReferenceId parameters.ReferenceId
-                        Branch.referenceIdExists parameters.BasedOn graceIds.RepositoryId parameters.CorrelationId BranchError.ReferenceIdDoesNotExist
+                        task {
+                            if parameters.BasedOn = ReferenceId.Empty then
+                                return Ok()
+                            else
+                                let referenceActor = Reference.CreateActorProxy parameters.BasedOn graceIds.RepositoryId parameters.CorrelationId
+                                let! referenceDto = referenceActor.Get parameters.CorrelationId
+
+                                return!
+                                    validateRebaseReference
+                                        context
+                                        graceIds.RepositoryId
+                                        (fun dto -> loadReferenceBranch dto parameters.CorrelationId)
+                                        referenceDto
+                        }
+                        |> ValueTask<Result<unit, BranchError>>
                         Branch.branchAllowsReferenceType
                             graceIds.OwnerId
                             graceIds.OrganizationId
