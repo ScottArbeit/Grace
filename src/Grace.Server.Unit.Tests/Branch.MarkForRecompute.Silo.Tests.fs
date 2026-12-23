@@ -288,6 +288,12 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     /// Runs when Apply stores its terminal Reference, inside Apply's turn.
     member val OnTerminalStored: unit -> Task = (fun () -> Task.CompletedTask) with get, set
 
+    /// Start a separate Branch read while explicit Recompute holds the applied set's turn.
+    member val OnRecompute: unit -> Task = (fun () -> Task.CompletedTask) with get, set
+
+    /// Model a delayed query that still returns the earlier terminal.
+    member val DelayAppliedTerminal = false with get, set
+
     /// The mark to fail, counting from 1, or 0 for none.
     member val FailMark = 0 with get, set
 
@@ -580,6 +586,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                         if isAppliedSet context.TargetId
                            && context.MethodName = "Handle" then
                             match context.Request.GetArgument(0) :?> PromotionSetCommand with
+                            | PromotionSetCommand.RecomputeStepsIfStale _ -> do! this.OnRecompute()
                             | PromotionSetCommand.Apply _ ->
                                 this.ApplyCalls.Enqueue(
                                     (context.Request.GetArgument(1) :?> EventMetadata)
@@ -865,6 +872,8 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                         ]
                     elif query.QueryText.Contains("@parentBranchId") then
                         [ Array.empty ]
+                    elif this.DelayAppliedTerminal then
+                        RecordedReferenceStorage.answer [| earlierTerminal |] query options
                     else
                         RecordedReferenceStorage.answer (references.ToArray()) query options)
 
@@ -1275,6 +1284,42 @@ type BranchMarkForRecomputeSiloTests() =
                                 .Throw()
                     })
         )
+
+    /// A Branch rebuild sees the applied terminal while explicit Recompute still sees its predecessor.
+    /// The Branch waits for this same set's outcome, so Recompute must be able to read the previous projection.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RecomputeFinishesWhileBranchReadsTheSameSucceededSet() =
+        runFixture (fun fixture ->
+            task {
+                let! before = fixture.Branch("warm").Get "warm"
+                let! applied = fixture.Apply()
+                Assert.That(Result.isOk applied, Is.True, $"{applied}")
+                let mutable reading: Task<BranchDto> = null
+
+                fixture.OnRecompute <-
+                    fun () ->
+                        task {
+                            Assert.That(fixture.WhenBranchAsksAppliedSet().IsCompleted, Is.False)
+                            reading <- outside (fun () -> fixture.Branch("projection").Get "projection")
+
+                            do!
+                                fixture
+                                    .WhenBranchAsksAppliedSet()
+                                    .WaitAsync(gateLimit)
+
+                            fixture.DelayAppliedTerminal <- true
+                        }
+
+                let actor = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy fixture.AppliedSetId fixture.RepositoryId "explicit"
+                let! result = actor.Handle (PromotionSetCommand.RecomputeStepsIfStale Option.None) (EventMetadata.New "explicit" "reviewer")
+                Assert.That(Result.isOk result, Is.True, $"{result}")
+                let! projected = reading.WaitAsync(gateLimit)
+                let! after = actor.Get "after"
+                Assert.That(after.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
+                Assert.That(after.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some before.LatestPromotion.ReferenceId))
+                Assert.That(projected.LatestPromotion.ReferenceId, Is.EqualTo(fixture.AppliedTerminal().ReferenceId))
+                fixture.AssertBranchCorrelationsKept()
+            })
 
     /// Apply finishes while a notification-side Branch.Get is suspended reading the applied set; the queued set leaves
     /// the queue, the suspended Get keeps its correlation, an ordinary Branch call still waits its turn, and the next Get

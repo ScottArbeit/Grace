@@ -685,9 +685,8 @@ module Branch =
 
         returnValue
 
-    /// Implements the Orleans grain for branch actor. Orleans admits only MarkForRecompute while another request on this
-    /// activation is suspended (see MayInterleaveWhileBusy), so a PromotionSet that marks this Branch from inside its
-    /// Apply turn never waits on a Branch request that is waiting on that PromotionSet (Issue #1342).
+    /// A Branch rebuild can wait for the same PromotionSet that needs to read the last Promotion or mark the Branch
+    /// for recomputation. Admit those two calls while the rebuild is suspended (Issue #1342 and Issue #34).
     [<Orleans.Concurrency.MayInterleave("MayInterleaveWhileBusy")>]
     type BranchActor([<PersistentState(StateName.Branch, Constants.GraceActorStorage)>] state: IPersistentState<List<BranchEvent>>) =
         inherit Grain()
@@ -790,11 +789,17 @@ module Branch =
                     branchDto <- branchDtoWithLatestReferences
             }
 
-        /// Orleans' interleaving predicate: admits IBranchActor.MarkForRecompute while another request is suspended, and
-        /// nothing else.
+        /// Only the recompute flag and the read of the installed Promotion can bypass a suspended Branch request.
         static member MayInterleaveWhileBusy(request: Orleans.Serialization.Invocation.IInvokable) =
-            request.GetInterfaceType() = typeof<IBranchActor>
-            && request.GetMethod().Name = nameof Unchecked.defaultof<IBranchActor>.MarkForRecompute
+            if request.GetInterfaceType() <> typeof<IBranchActor> then
+                false
+            else
+                let methodName = request.GetMethod().Name
+
+                methodName = nameof Unchecked.defaultof<IBranchActor>.MarkForRecompute
+                || methodName = nameof
+                                    Unchecked.defaultof<IBranchActor>
+                                        .GetLatestPromotion
 
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
@@ -1939,10 +1944,9 @@ module Branch =
                 this.correlationId <- correlationId
                 branchDto.LatestCommit |> returnTask
 
-            /// Returns the latest promotion reference tracked by this branch.
-            member this.GetLatestPromotion correlationId =
-                this.correlationId <- correlationId
-                branchDto.LatestPromotion |> returnTask
+            /// Assign and Promote install the Reference after it is stored. A suspended rebuild keeps the previous
+            /// projection until it finishes. Read it without changing the suspended request's correlation.
+            member _.GetLatestPromotion _correlationId = branchDto.LatestPromotion |> returnTask
 
             /// Records that the next Get must rebuild the latest-Reference projection. It may run while another request
             /// is suspended, so it sets only recomputeRequested and leaves the DTO and correlation to that request.
