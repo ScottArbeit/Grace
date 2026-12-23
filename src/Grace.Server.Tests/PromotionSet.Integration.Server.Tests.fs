@@ -560,6 +560,141 @@ type PromotionSetRouteIntegrationTests() =
             Assert.That(mismatchedBody, Does.Not.Contain($"{root.DirectoryVersionId}"))
         }
 
+    /// Computes three additions in submission order and reads the receiving Branch on either side of one Apply.
+    [<Test>]
+    member _.ThreeInputApplyPublishesTheComputedTree() =
+        task {
+            let repositoryId = repositoryIds[0]
+            // Give this fixture its own public Branch and content absent from every input base.
+            let! mainId = BranchServerTestHelpers.stagingBranchId repositoryId
+            let! main = BranchServerTestHelpers.getBranchAsync repositoryId mainId
+
+            let! branchId =
+                BranchServerTestHelpers.createBranchWithVisibilityAsync Client repositoryId main $"ThreeInput{Guid.NewGuid():N}" "Public" "RepositoryOwned"
+
+            let! branch = BranchServerTestHelpers.waitForBranchAsync repositoryId branchId
+            do! BranchServerTestHelpers.enablePromotionAsync repositoryId branch
+            do! BranchServerTestHelpers.enableAssignAsync repositoryId branch
+            let! original = BranchServerTestHelpers.uploadTextFileAsync repositoryId "original.txt" $"original {Guid.NewGuid():N}"
+            let! targetFile = BranchServerTestHelpers.uploadTextFileAsync repositoryId "target.txt" $"target {Guid.NewGuid():N}"
+            let! root = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ targetFile ]
+            let! initialId = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/assign" branch root
+            let! assigned = BranchServerTestHelpers.getBranchAsync repositoryId branchId
+            let initial = assigned.LatestPromotion
+
+            TestContext.Out.WriteLine(
+                $"initial={initial.ReferenceId} repository={initial.RepositoryId} branch={initial.BranchId} visibility={initial.Visibility} ownership={initial.Ownership}"
+            )
+
+            Assert.That(initial.ReferenceId, Is.EqualTo(initialId))
+            Assert.That(initial.RepositoryId, Is.EqualTo(Guid.Parse(repositoryId)))
+            Assert.That(initial.BranchId, Is.EqualTo(Guid.Parse(branchId)))
+            Assert.That(initial.Visibility, Is.EqualTo(Grace.Types.Visibility.ResourceVisibility.Public))
+            Assert.That(initial.Ownership, Is.EqualTo(Grace.Types.Visibility.ResourceOwnership.RepositoryOwned))
+
+            /// Creates a verified Promotion that adds one distinct file to the shared content.
+            let input label =
+                task {
+                    let! file = BranchServerTestHelpers.uploadTextFileAsync repositoryId $"{label}.txt" $"{label} {Guid.NewGuid():N}"
+                    let! promotion = BranchServerTestHelpers.createBasedPromotionAsync repositoryId label [ original ] [ file ]
+
+                    TestContext.Out.WriteLine(
+                        JsonSerializer.Serialize(
+                            {|
+                                Input = label
+                                Branch = promotion.Receiving.BranchId
+                                Reference = promotion.PromotionReferenceId
+                                Root = promotion.PromotedRoot.DirectoryVersionId
+                            |}
+                        )
+                    )
+
+                    return
+                        {
+                            BranchId = promotion.Receiving.BranchId
+                            ReferenceId = promotion.PromotionReferenceId
+                            DirectoryVersionId = promotion.PromotedRoot.DirectoryVersionId
+                        },
+                        file
+                }
+
+            let! first, z = input "Zulu"
+            let! second, a = input "Alpha"
+            let! third, m = input "Mike"
+            let pointers = [ first; second; third ]
+            let files = [ targetFile; z; a; m ]
+
+            let sourceRoots =
+                pointers
+                |> List.map (fun pointer -> pointer.DirectoryVersionId)
+
+            let! setId, status, body = PromotionBaseHelpers.submitInputsAsync repositoryId branch pointers
+            Assert.That(status, Is.EqualTo(HttpStatusCode.OK), body)
+            let! computed = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId setId branchId
+            Assert.That(computed.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.Computed))
+            Assert.That(computed.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some initialId))
+            Assert.That(computed.Steps.Length, Is.EqualTo(3))
+
+            /// Checks the entire flat tree against the uploaded files expected through this step.
+            let checkTree label rootId count =
+                task {
+                    let! result = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repositoryId rootId
+                    let tree = result.DirectoryVersion
+                    Assert.That(tree.DirectoryVersionId, Is.EqualTo(rootId))
+                    Assert.That(tree.Directories, Is.Empty)
+                    /// Compares paths and both content hashes independently of file enumeration order.
+                    let identity (file: FileVersion) = string file.RelativePath, file.Sha256Hash, file.Blake3Hash
+                    let actual = tree.Files |> Seq.map identity |> Seq.toList
+
+                    let entries =
+                        actual
+                        |> List.map (fun (path, sha, blake) -> {| Path = path; Sha256 = string sha; Blake3 = string blake |})
+
+                    TestContext.Out.WriteLine(JsonSerializer.Serialize({| Tree = label; Root = rootId; Files = entries |}))
+                    Assert.That(actual, Is.EquivalentTo(files |> List.take count |> List.map identity))
+                }
+
+            let mutable previous = root.DirectoryVersionId
+
+            for index, step in List.indexed computed.Steps do
+                TestContext.Out.WriteLine(
+                    $"computed order={step.Order} input={step.OriginalPromotion.ReferenceId} base={step.ComputedAgainstBaseDirectoryVersionId} root={step.AppliedDirectoryVersionId}"
+                )
+
+                Assert.That(step.Order, Is.EqualTo(index))
+                Assert.That(step.OriginalPromotion, Is.EqualTo(pointers[index]))
+                Assert.That(step.ComputedAgainstBaseDirectoryVersionId, Is.EqualTo(previous))
+                Assert.That(sourceRoots, Does.Not.Contain(step.AppliedDirectoryVersionId))
+                previous <- step.AppliedDirectoryVersionId
+
+            let! before = BranchServerTestHelpers.getBranchAsync repositoryId branchId
+            TestContext.Out.WriteLine($"set={setId} branch={branchId} before={before.LatestPromotion.ReferenceId}")
+            Assert.That(before.LatestPromotion.ReferenceId, Is.EqualTo(initialId))
+            Assert.That(before.LatestPromotion.DirectoryId, Is.EqualTo(root.DirectoryVersionId))
+            do! checkTree "before" before.LatestPromotion.DirectoryId 1
+            do! PromotionBaseHelpers.applyOkAsync repositoryId setId
+            let! applied = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId setId branchId
+            TestContext.Out.WriteLine($"set={setId} status={applied.Status}")
+            Assert.That(applied.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
+            Assert.That(applied.Steps, Is.EqualTo(computed.Steps))
+            let! after = BranchServerTestHelpers.getBranchAsync repositoryId branchId
+            TestContext.Out.WriteLine($"after={after.LatestPromotion.ReferenceId}")
+            Assert.That(after.LatestPromotion.ReferenceId, Is.Not.EqualTo(initialId))
+
+            Assert.That(
+                after.LatestPromotion.Links
+                |> Seq.contains (ReferenceLinkType.PromotionSetTerminal applied.PromotionSetId),
+                Is.True
+            )
+
+            Assert.That(after.LatestPromotion.DirectoryId, Is.EqualTo(previous))
+            do! checkTree "after" after.LatestPromotion.DirectoryId 4
+
+            // Read this fixture's cumulative roots through /directory/get after Apply.
+            for index, step in List.indexed computed.Steps do
+                do! checkTree $"step {index + 1}" step.AppliedDirectoryVersionId (index + 2)
+        }
+
     /// Promote records the base the source's work started from, and a PromotionSet applies exactly that work. The new
     /// file's bytes land on the target next to the target's own content, after the receiving Branch and the target
     /// have both moved on. The run-owned Branches and synthetic files are cleaned up with the fixture's Repository.
