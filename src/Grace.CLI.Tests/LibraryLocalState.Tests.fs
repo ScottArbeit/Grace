@@ -61,6 +61,35 @@ module internal ReparseFixture =
         if not (DeviceIoControl(handle, setReparsePoint, buffer, buffer.Length, 0n, 0, &returned, 0n)) then
             raise (ComponentModel.Win32Exception(Marshal.GetLastWin32Error()))
 
+/// Makes directory junctions, which need no privilege on Windows.
+module internal Junction =
+
+    /// Makes `link` a junction to `target`, and fails the test if it can't.
+    let create (link: string) (target: string) =
+        let start = Diagnostics.ProcessStartInfo("pwsh", UseShellExecute = false, CreateNoWindow = true)
+        start.Environment[ "GRACE_JUNCTION_TEST_LINK" ] <- link
+        start.Environment[ "GRACE_JUNCTION_TEST_TARGET" ] <- target
+
+        [|
+            "-NoProfile"
+            "-NonInteractive"
+            "-Command"
+            "New-Item -ItemType Junction -Path $env:GRACE_JUNCTION_TEST_LINK -Target $env:GRACE_JUNCTION_TEST_TARGET -ErrorAction Stop | Out-Null"
+        |]
+        |> Array.iter start.ArgumentList.Add
+
+        use made = Diagnostics.Process.Start(start)
+        made.WaitForExit()
+        Assert.That(made.ExitCode, Is.Zero, "PowerShell made the junction.")
+
+        Assert.That(
+            File
+                .GetAttributes(link)
+                .HasFlag(FileAttributes.ReparsePoint),
+            Is.True,
+            "The junction exists."
+        )
+
 /// Exercises the real Library SQLite completion boundary and Windows filesystem guards.
 [<NonParallelizable>]
 module LibraryLocalStateTests =
@@ -637,21 +666,7 @@ module LibraryLocalStateTests =
                 let link = Path.Combine(configuration.RootDirectory, "Library")
                 let destination = Path.Combine(configuration.RootDirectory, "junction-target")
                 Directory.Move(link, destination)
-                let start = Diagnostics.ProcessStartInfo("pwsh", UseShellExecute = false, CreateNoWindow = true)
-                start.Environment[ "GRACE_REPARSE_TEST_LINK" ] <- link
-                start.Environment[ "GRACE_REPARSE_TEST_TARGET" ] <- destination
-
-                [|
-                    "-NoProfile"
-                    "-NonInteractive"
-                    "-Command"
-                    "New-Item -ItemType Junction -Path $env:GRACE_REPARSE_TEST_LINK -Target $env:GRACE_REPARSE_TEST_TARGET | Out-Null"
-                |]
-                |> Array.iter start.ArgumentList.Add
-
-                use junctionProcess = Diagnostics.Process.Start(start)
-                junctionProcess.WaitForExit()
-                Assert.That(junctionProcess.ExitCode, Is.Zero)
+                Junction.create link destination
             | _ -> invalidOp "Unknown admission case."
 
             let previous = readOperations configuration.GraceStatusFile before.RepositoryId
@@ -2745,18 +2760,6 @@ module LibraryLocalStateTests =
         Directory.CreateDirectory(outside) |> ignore
         outside
 
-    /// Makes `link` a junction to `target`. mklink needs no special privilege for a junction.
-    let private junction (link: string) (target: string) =
-        use made = Diagnostics.Process.Start(Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{link}\" \"{target}\"", UseShellExecute = false))
-        made.WaitForExit()
-
-        Assert.That(
-            File
-                .GetAttributes(link)
-                .HasFlag(FileAttributes.ReparsePoint),
-            Is.True
-        )
-
     /// Removes a junction without following it, then the folder it pointed at. A link that never became a junction is
     /// left alone, so a test that failed before making it reports its own failure.
     let private removeJunction (link: string) (target: string) =
@@ -3477,7 +3480,7 @@ module LibraryLocalStateTests =
             let link = Path.Combine(Path.GetTempPath(), $"grace-library-root-link-{Guid.NewGuid():N}")
 
             try
-                junction link realRoot
+                Junction.create link realRoot
                 configuration.RootDirectory <- link
                 throws<InvalidOperationException> (fun () -> LibrarySynchronization.composeNamesWith ignore configuration)
                 Assert.That(File.Exists(decomposed), Is.True)
@@ -3547,7 +3550,7 @@ module LibraryLocalStateTests =
             Directory.Delete(library, true)
 
             try
-                junction library outside
+                Junction.create library outside
                 throws<InvalidOperationException> (fun () -> LibrarySynchronization.composeNamesWith ignore configuration)
                 Assert.That(File.Exists(stranger), Is.True)
 
@@ -3606,7 +3609,7 @@ module LibraryLocalStateTests =
             let link = Path.Combine(library, composedCafe)
 
             try
-                junction link outside
+                Junction.create link outside
 
                 let failure =
                     Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(
@@ -3648,7 +3651,7 @@ module LibraryLocalStateTests =
                     )
                 then
                     Directory.Delete(second, true)
-                    junction second outside
+                    Junction.create second outside
 
             try
                 throws<InvalidOperationException> (fun () -> LibrarySynchronization.composeNamesWith swapSecond configuration)
