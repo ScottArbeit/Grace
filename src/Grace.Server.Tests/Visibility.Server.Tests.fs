@@ -2594,7 +2594,8 @@ module private RevealAccess =
                     CorrelationId = generateCorrelationId ()
                 )
 
-            // Reveal the first Apply while its base is still public. Later steps can have a private BasedOn.
+            // The first Apply builds on main's RepositoryOwned Promotion, so Reveal accepts it. A later step can build on private
+            // contributor work.
             let! control, _ =
                 VisibilityBaseline.contributorWorkAsync contributorId contributor reviewerId reviewer repositoryId main (Guid.NewGuid().ToByteArray())
 
@@ -2660,6 +2661,135 @@ module private RevealAccess =
                 let! after = eventCountAsync repositoryId id
                 Assert.That(after, Is.EqualTo(before))
 
+        }
+
+    /// The answer for a base that Reveal would expose.
+    let privateBaseError = "Reference reveal cannot disclose a private BasedOn reference."
+
+    /// Read one Reference and the Reference it was built on.
+    let readWithBaseAsync client repositoryId (branchId: string) (id: Guid) =
+        task {
+            use! response = postBranchReferenceLookupAsync client repositoryId branchId (string id)
+            let! reference = VisibilityBaseline.readAsync<Reference.ReferenceDto> "Read Reference" response
+
+            let basedOn =
+                reference.Links
+                |> Seq.choose (function
+                    | ReferenceLinkType.BasedOn id -> Some id
+                    | _ -> None)
+                |> Seq.toList
+
+            return reference, basedOn
+        }
+
+    /// Reveal one Reference as a new operation. Returns the status and the GraceError message, if any.
+    let tryRevealAsync (client: HttpClient) repositoryId (branchId: string) (id: Guid) =
+        task {
+            let parameters =
+                Parameters.Branch.RevealReferenceParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    BranchId = branchId,
+                    ReferenceId = id,
+                    OperationId = string (Guid.NewGuid()),
+                    Reason = "Visibility test",
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            use! response = client.PostAsync("/branch/revealReference", createJsonContent parameters)
+            let! body = response.Content.ReadAsStringAsync()
+
+            return
+                response.StatusCode,
+                (if response.IsSuccessStatusCode then
+                     String.Empty
+                 else
+                     (deserialize<GraceError> body).Error)
+        }
+
+    /// Stack two private sets on main. The first builds on main's Private, RepositoryOwned Promotion, which every reader
+    /// of main already sees. The second builds on the first one's terminal, which is still private contributor work.
+    let verifyBasesAsync contributor _ reviewer reviewerId reader _ repositoryId (main: Branch.BranchDto) =
+        task {
+            let branchId = string main.BranchId
+
+            /// Apply one contributor input as a private set and return its terminal Reference and base.
+            let applyInputAsync name =
+                task {
+                    let! work =
+                        VisibilityBaseline.promotedWorkAsync
+                            contributor
+                            repositoryId
+                            main
+                            name
+                            "Private"
+                            "ContributorOwned"
+                            (name + ".bin")
+                            name
+                            (Guid.NewGuid().ToByteArray())
+                            (fun _ _ _ _ -> Task.FromResult(()))
+
+                    let! setId = VisibilityBaseline.openPromotionSetAsync (Guid.NewGuid()) contributor reviewerId reviewer work.Receiving work.Promotion
+                    let! _, terminalId = VisibilityDelivery.applyAsync reviewer repositoryId setId
+                    return! readWithBaseAsync reviewer repositoryId branchId terminalId
+                }
+
+            // A RepositoryReader sees the base before anything is revealed.
+            let! mainBase, _ = readWithBaseAsync reader repositoryId branchId main.LatestPromotion.ReferenceId
+            Assert.That(mainBase.Visibility, Is.EqualTo(ResourceVisibility.Private))
+            Assert.That(mainBase.Ownership, Is.EqualTo(ResourceOwnership.RepositoryOwned))
+
+            let! first, firstBase = applyInputAsync "RepositoryBase"
+            let! second, secondBase = applyInputAsync "ContributorBase"
+            Assert.That(firstBase, Is.EqualTo([ mainBase.ReferenceId ]), "The first set builds on main's Promotion.")
+            Assert.That(secondBase, Is.EqualTo([ first.ReferenceId ]), "The second set builds on the first.")
+
+            for terminal in [ first; second ] do
+                Assert.That(terminal.Visibility, Is.EqualTo(ResourceVisibility.Private))
+                Assert.That(terminal.Ownership, Is.EqualTo(ResourceOwnership.ContributorOwned))
+
+            let! early = tryRevealAsync reviewer repositoryId branchId second.ReferenceId
+            Assert.That(early, Is.EqualTo((HttpStatusCode.BadRequest, privateBaseError)), "Reveal over private contributor work")
+            let! refused, _ = readWithBaseAsync reviewer repositoryId branchId second.ReferenceId
+            Assert.That(refused.Visibility, Is.EqualTo(ResourceVisibility.Private))
+            Assert.That(refused.LastRevealOperationId.IsNone, Is.True)
+
+            let! firstReveal = tryRevealAsync reviewer repositoryId branchId first.ReferenceId
+            Assert.That(firstReveal, Is.EqualTo((HttpStatusCode.OK, String.Empty)), "Reveal over main's RepositoryOwned Promotion")
+            let! secondReveal = tryRevealAsync reviewer repositoryId branchId second.ReferenceId
+            Assert.That(secondReveal, Is.EqualTo((HttpStatusCode.OK, String.Empty)), "Reveal once the base is Public")
+
+            // The reader now sees both, each still naming its base.
+            for terminal, expectedBase in [ first, firstBase; second, secondBase ] do
+                let! revealed, revealedBase = readWithBaseAsync reader repositoryId branchId terminal.ReferenceId
+                Assert.That(revealed.Visibility, Is.EqualTo(ResourceVisibility.Public))
+                Assert.That(revealedBase, Is.EqualTo(expectedBase))
+        }
+
+    /// A Private Branch's first Reference names a Promotion on its parent. Someone who can read the child may not be able
+    /// to read the parent, so Reveal keeps refusing a RepositoryOwned base on another Branch.
+    let verifyOtherBranchAsync () =
+        task {
+            // Other tests make the shared repositories Public. This one needs its Branches to stay Private.
+            let! repositoryId = BranchServerTestHelpers.createRepositoryAsync "OtherBranchBase"
+            let! mainId = stagingBranchId repositoryId
+            let! main = BranchServerTestHelpers.getBranchAsync repositoryId mainId
+            let! child = BranchServerTestHelpers.createBranchAsync repositoryId main $"OtherBranchBase{Guid.NewGuid():N}"
+            let childId = string child.BranchId
+            let! reference, basedOn = readWithBaseAsync Client repositoryId childId child.LatestReference.ReferenceId
+            Assert.That(reference.Visibility, Is.EqualTo(ResourceVisibility.Private))
+            let baseId = basedOn |> List.exactlyOne
+            let! parentBase, _ = readWithBaseAsync Client repositoryId mainId baseId
+            Assert.That(parentBase.BranchId, Is.EqualTo(main.BranchId))
+            Assert.That(parentBase.Visibility, Is.EqualTo(ResourceVisibility.Private))
+            Assert.That(parentBase.Ownership, Is.EqualTo(ResourceOwnership.RepositoryOwned))
+
+            let! outcome = tryRevealAsync Client repositoryId childId reference.ReferenceId
+            Assert.That(outcome, Is.EqualTo((HttpStatusCode.BadRequest, privateBaseError)))
+            let! after, _ = readWithBaseAsync Client repositoryId childId reference.ReferenceId
+            Assert.That(after.Visibility, Is.EqualTo(ResourceVisibility.Private))
+            Assert.That(after.LastRevealOperationId.IsNone, Is.True)
         }
 
 /// Follows one repository through the public routes with independent user identities.
@@ -2838,6 +2968,15 @@ type VisibilityServer() =
     /// Check all three delivery refusals independently of the baseline's branch ordering assertions.
     [<Test>]
     member _.ReaderWatchAndWebhookDelivery() = VisibilityBaseline.protectAsync "Visibility delivery" (fun () -> withSeatsAsync VisibilityDelivery.observeAsync)
+
+    /// Reveal accepts a base that main's readers already see and refuses one that is still private contributor work.
+    [<Test>]
+    member _.RevealAcceptsRepositoryOwnedBaseAndRefusesContributorBase() =
+        VisibilityBaseline.protectAsync "Reveal bases" (fun () -> withSeatsAsync RevealAccess.verifyBasesAsync)
+
+    /// Reveal refuses a private base on another Branch, whoever owns it.
+    [<Test>]
+    member _.RevealRefusesPrivateBaseOnAnotherBranch() = VisibilityBaseline.protectAsync "Reveal other Branch base" RevealAccess.verifyOtherBranchAsync
 
     /// Stop after both users confirm the private set contains the verified Save.
     [<Test>]

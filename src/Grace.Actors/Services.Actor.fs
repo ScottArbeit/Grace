@@ -2188,16 +2188,16 @@ module Services =
         && (referenceDto.Visibility = ResourceVisibility.Public
             || referenceDto.Ownership = ResourceOwnership.RepositoryOwned)
 
-    /// Checks whether a terminal promotion reference can publish public branch/base authority for the supplied workflow.
+    /// Checks whether a PromotionSet may build on a Promotion. Every set builds on what its receiving Branch publishes, so
+    /// the Branch and the set agree on the current Promotion. A private contributor-owned set can also build on its own
+    /// creator's private Promotions.
     let internal terminalPromotionVisibleToPromotionSet (promotionSetDto: Grace.Types.PromotionSet.PromotionSetDto) (referenceDto: ReferenceDto) =
-        isEffectivePromotionBaseCandidate referenceDto
-        && (match referenceDto.Visibility, referenceDto.Ownership, promotionSetDto.Visibility, promotionSetDto.Ownership with
-            | ResourceVisibility.Public, _, _, _ -> true
-            | ResourceVisibility.Private, ResourceOwnership.ContributorOwned, ResourceVisibility.Private, ResourceOwnership.ContributorOwned ->
-                match referenceDto.CreatorUserId, promotionSetDto.CreatorUserId with
-                | Some referenceCreator, Some promotionSetCreator -> referenceCreator = promotionSetCreator
-                | _ -> false
-            | _ -> false)
+        terminalPromotionCanPublishBranchAuthority referenceDto
+        || (isEffectivePromotionBaseCandidate referenceDto
+            && promotionSetDto.Visibility = ResourceVisibility.Private
+            && promotionSetDto.Ownership = ResourceOwnership.ContributorOwned
+            && promotionSetDto.CreatorUserId.IsSome
+            && referenceDto.CreatorUserId = promotionSetDto.CreatorUserId)
 
     /// Attempts to load latest effective promotion reference visible to the supplied PromotionSet workflow.
     let internal tryGetLatestEffectivePromotionReferenceForPromotionSet
