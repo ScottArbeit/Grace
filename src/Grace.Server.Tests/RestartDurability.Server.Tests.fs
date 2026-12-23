@@ -3389,3 +3389,202 @@ type SharedGraceServerRestartScenarios() =
     [<Test>]
     member _.RefusedBranchDeleteEventIsResentByTheReminderServiceAfterRestart() =
         BranchDeletionResendRestartScenario.verifyAfterRestartAsync (requireContext "#1405 Branch delete resend" branchDeletionResendContext)
+
+/// Checks a shared ContentBlock through one isolated restart and a real Reminder delivery.
+[<TestFixture; NonParallelizable>]
+type UploadHoldRestartScenario() =
+    /// Expires A without sending it a command, then completes B and reads its saved bytes.
+    [<Test; Explicit("Run alone to reuse the original staging SAS across a dedicated server restart.")>]
+    member _.SharedBlockSurvivesIdleSessionExpiry() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let! repo = RestartDurabilityHelpers.createRepositoryAsync "hold-restart"
+            let rid = Guid.Parse repo
+            let run = Environment.GetEnvironmentVariable("GRACE_TEST_RUN_ID")
+            TestContext.Out.WriteLine($"run={run} topic={state.ServiceBusTopic} db={state.CosmosDatabaseName} repo={repo}")
+            let a, b = Guid.NewGuid(), Guid.NewGuid()
+            let correlation = generateCorrelationId ()
+
+            let bytes =
+                RandomNumberGenerator.GetBytes(
+                    int ManifestEligibilityPolicy.Default.ThresholdBytes
+                    + 4096
+                )
+
+            let split = bytes.Length / 2
+            let shared = StorageManifestUploadHelpers.encodeBlock bytes[.. split - 1]
+            let last = StorageManifestUploadHelpers.encodeBlock bytes[split..]
+
+            let blocks =
+                [|
+                    shared, 0L, int64 split
+                    last, int64 split, int64 (bytes.Length - split)
+                |]
+
+            let manifest = StorageManifestUploadHelpers.manifestForBlocks StoragePoolRouting.defaultStoragePoolId bytes blocks
+            let scope id = $"/{id}.mp4"
+
+            /// Each session uploads its own staging copy.
+            let prepare id =
+                task {
+                    let! _ = StorageManifestUploadHelpers.startManifestUploadSession repo correlation id (scope id) "start" manifest "restart"
+
+                    let! _, request, uri =
+                        StorageManifestUploadHelpers.confirmUploadedBlockWithRequest repo correlation id (scope id) shared 0L (int64 split) "register" "confirm"
+
+                    return request, uri
+                }
+
+            let! delayed, uri = prepare a
+            let! _ = prepare b
+            let blob = StorageManifestUploadHelpers.finalContentBlockClientFromUploadUri uri shared.Address
+            let! original = blob.GetPropertiesAsync()
+
+            /// Before finalization the shared hold pair identifies the block even when Metadata is empty.
+            let readHolds () =
+                task {
+                    let! histories = LibraryActorSnapshots.read<ContentBlockMetadataEvent array> state Grace.Actors.Constants.StateName.ContentBlockMetadata
+
+                    return
+                        histories
+                        |> Array.map (Array.fold (fun dto e -> ContentBlockMetadataDto.UpdateDto e dto) ContentBlockMetadataDto.Empty)
+                        |> Array.filter (fun dto ->
+                            dto.UploadHolds.Contains(rid, b)
+                            || dto.RetiredUploadHolds.Contains(rid, b))
+                        |> Array.exactlyOne
+                }
+
+            let! before = readHolds ()
+            Assert.That(before.UploadHolds, Is.EqualTo(set [ rid, a; rid, b ]))
+
+            let belongs id (events: UploadSessionEvent array) =
+                events
+                |> Array.exists (fun e ->
+                    match e.Event with
+                    | UploadSessionEventType.Started s -> s.RepositoryId = rid && s.UploadSessionId = id
+                    | _ -> false)
+
+            /// Move each event by the same duration, preserving progress order.
+            let offline () =
+                task {
+                    for id, minutes in [ a, 75L; b, 5L ] do
+                        let! _ =
+                            LibraryActorSnapshots.rewriteFrom<UploadSessionEvent array>
+                                state
+                                state.CosmosContainerName
+                                Grace.Actors.Constants.StateName.UploadSession
+                                (belongs id)
+                                (Array.map (fun e ->
+                                    { e with Metadata = { e.Metadata with Timestamp = e.Metadata.Timestamp.Minus(Duration.FromMinutes minutes) } }))
+                                $"progress {id}"
+
+                        ()
+
+                    let! _ =
+                        LibraryActorSnapshots.rewriteFrom<ReminderWrapper>
+                            state
+                            state.CosmosContainerName
+                            Grace.Actors.Constants.StateName.Reminder
+                            (fun w ->
+                                match w.Reminder.State with
+                                | ReminderState.UploadSessionPhysicalDeletion s -> s.RepositoryId = rid && s.UploadSessionId = a
+                                | _ -> false)
+                            (fun w ->
+                                let next = ReminderWrapper()
+
+                                next.Reminder <-
+                                    { w.Reminder with
+                                        ReminderTime =
+                                            (getCurrentInstant ())
+                                                .Minus(Duration.FromMinutes 1L)
+                                    }
+
+                                next)
+                            $"wake {a}"
+
+                    ()
+                }
+
+            let! restart =
+                AspireTestHost.restartGraceServerWithOfflinePreparationAsync
+                    (RestartDurabilityHelpers.getSharedHostState ())
+                    "SharedBlockSurvivesIdleSessionExpiry"
+                    offline
+
+            let timer = Diagnostics.Stopwatch.StartNew()
+            let mutable expired = false
+            let mutable observation = "No snapshot read"
+
+            while not expired
+                  && timer.Elapsed < TimeSpan.FromMinutes 2. do
+                do! Threading.Tasks.Task.Delay 1500
+                let! sessions = LibraryActorSnapshots.read<UploadSessionEvent array> state Grace.Actors.Constants.StateName.UploadSession
+                let! holds = readHolds ()
+
+                let history = sessions |> Array.tryFind (belongs a)
+
+                let sawExpiry =
+                    history
+                    |> Option.exists (
+                        Array.exists (fun e ->
+                            match e.Event with
+                            | UploadSessionEventType.Expired _ -> true
+                            | _ -> false)
+                    )
+
+                observation <- $"A={a} present={history.IsSome} Expired={sawExpiry} B={b} active={holds.UploadHolds} retired={holds.RetiredUploadHolds}"
+
+                expired <-
+                    sawExpiry
+                    && holds.RetiredUploadHolds.Contains(rid, a)
+
+            Assert.That(expired, Is.True, $"Reminder timeout after {timer.Elapsed} repo={repo} {observation}")
+            let! after = readHolds ()
+            Assert.That(after.UploadHolds, Is.EqualTo(set [ rid, b ]))
+            Assert.That(after.RetiredUploadHolds, Is.EqualTo(set [ rid, a ]))
+            let! stagedETag = StorageManifestUploadHelpers.restageForConfirmation delayed uri "delayed"
+            TestContext.Out.WriteLine($"expired={a} active={b} stagedETag={stagedETag}")
+            let! refusal = StorageManifestUploadHelpers.postUploadSessionBadRequest "/storage/confirmContentBlockUpload" delayed
+            use body = System.Text.Json.JsonDocument.Parse refusal
+
+            Assert.That(
+                body.RootElement.GetProperty("Error").GetString(),
+                Is.EqualTo("UploadSession must be active before confirming a ContentBlock upload; current state is RetentionPending.")
+            )
+            // The final ETag detects an overwrite. It cannot tell us whether materialization was attempted.
+            let! post = blob.GetPropertiesAsync()
+            Assert.That(post.Value.ETag, Is.EqualTo original.Value.ETag)
+            let! refused = readHolds ()
+            Assert.That(refused.UploadHolds, Is.EqualTo after.UploadHolds)
+            Assert.That(refused.RetiredUploadHolds, Is.EqualTo after.RetiredUploadHolds)
+
+            let! _ =
+                StorageManifestUploadHelpers.confirmUploadedBlock
+                    repo
+                    correlation
+                    b
+                    (scope b)
+                    last
+                    (int64 split)
+                    (int64 (bytes.Length - split))
+                    "register2"
+                    "confirm2"
+
+            let! _ = StorageManifestUploadHelpers.finalizeManifestUpload repo correlation b (scope b) "finish" manifest
+            let file = StorageManifestUploadHelpers.manifestBackedFileVersion (RelativePath $"{b}.mp4") bytes manifest
+            let! reference, root = StorageManifestUploadHelpers.saveManifestReferenceWithRoot repo file
+
+            do!
+                AspireTestHost.waitForExactRelationshipAsync
+                    state
+                    (Grace.Types.ManifestContributionAccounting.ExactRelationship.DirectoryVersionManifest
+                        { RepositoryId = rid; StoragePoolId = manifest.StoragePoolId; ManifestAddress = manifest.ManifestAddress; DirectoryVersionId = root })
+
+            let! download = StorageManifestUploadHelpers.getManifestFileDownloadUri repo correlation reference file
+            let! actual = StorageManifestUploadHelpers.downloadFileWithSas download
+            Assert.That(actual, Is.EqualTo bytes)
+
+            TestContext.Out.WriteLine(
+                $"repo={repo} A={a} B={b} stopped={restart.NonReadyResourceState} block={shared.Address} ETag={post.Value.ETag} bytes={actual.Length}"
+            )
+        }
