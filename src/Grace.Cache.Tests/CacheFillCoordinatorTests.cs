@@ -60,6 +60,65 @@ public sealed class CacheFillCoordinatorTests
         });
     }
 
+    /// <summary>Each permit redeems independently, including a late caller that finds verified bytes.</summary>
+    [Test]
+    public async Task DistinctPermitsShareOnlyTheApprovedArtifact()
+    {
+        using var fixture = FillCoordinatorFixture.Create(4);
+        var first = fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "one");
+        await fixture.Handler.SourceStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var second = fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "two");
+        var mismatch = await fixture.Coordinator.Fill(fixture.RepositoryId, Guid.NewGuid().ToString(), "wrong-route");
+        fixture.Handler.ReleaseSource.TrySetResult();
+        var results = await Task.WhenAll(first, second);
+        var late = await fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "late");
+        Assert.Multiple(() =>
+        {
+            Assert.That(mismatch.IsError && mismatch.ErrorValue.IsRedemptionFailed, Is.True);
+            Assert.That(results.All(result => result.IsOk) && late.IsOk, Is.True);
+            Assert.That(fixture.Handler.RedemptionCount, Is.EqualTo(4));
+            Assert.That(fixture.Handler.SourceCount, Is.EqualTo(1));
+        });
+    }
+
+    /// <summary>A canceled caller leaves the shared failed download running and a later attempt can retry.</summary>
+    [Test]
+    public async Task FailedDownloadCanRetryAfterCallerDetaches()
+    {
+        using var fixture = FillCoordinatorFixture.Create(3);
+        using var cancellation = new CancellationTokenSource();
+        fixture.Handler.FailSource = true;
+        var first = fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "one", cancellation.Token);
+        await fixture.Handler.SourceStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var second = fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "two");
+        cancellation.Cancel();
+        await Assert.ThrowsAsync<TaskCanceledException>(async () => await first);
+        fixture.Handler.ReleaseSource.TrySetResult();
+        var failed = await second;
+        Assert.That(failed.IsError && failed.ErrorValue.IsSourceFailed, Is.True);
+        fixture.Handler.FailSource = false;
+        var retry = await fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "two");
+        Assert.That(retry.IsOk, Is.True);
+        Assert.That(fixture.Handler.RedemptionCount, Is.EqualTo(3));
+        Assert.That(fixture.Handler.SourceCount, Is.EqualTo(2));
+    }
+
+    /// <summary>A different approved hash on the same route must verify its own source bytes.</summary>
+    [Test]
+    public async Task DifferentHashCannotBorrowSuccessfulDownload()
+    {
+        using var fixture = FillCoordinatorFixture.Create(2);
+        var first = fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "one");
+        await fixture.Handler.SourceStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        fixture.Handler.WrongHash = true;
+        var second = fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "two");
+        fixture.Handler.ReleaseSource.TrySetResult();
+        Assert.That((await first).IsOk, Is.True);
+        var mismatch = await second;
+        Assert.That(mismatch.IsError && mismatch.ErrorValue.IsIntegrityFailed, Is.True);
+        Assert.That(fixture.Handler.SourceCount, Is.EqualTo(2));
+    }
+
     /// <summary>Confirms a second distinct fill receives typed backpressure rather than entering a queue.</summary>
     [Test]
     public async Task DistinctFillBeyondCapacityReturnsTypedBackpressure()
@@ -168,6 +227,8 @@ internal sealed class FillHttpHandler(byte[] payload) : HttpMessageHandler
 {
     private int redemptionCount;
     private int sourceCount;
+    internal bool WrongHash { get; set; }
+    internal bool FailSource { get; set; }
 
     internal int RedemptionCount => redemptionCount;
     internal int SourceCount => sourceCount;
@@ -179,7 +240,7 @@ internal sealed class FillHttpHandler(byte[] payload) : HttpMessageHandler
         if (request.RequestUri?.AbsolutePath == "/cache/redeemDirectoryVersionZipFill")
         {
             Interlocked.Increment(ref redemptionCount);
-            var blake3 = Hasher.Hash(payload).ToString();
+            var blake3 = Hasher.Hash(WrongHash ? "other"u8.ToArray() : payload).ToString();
             var body = $$"""
                 {
                   "returnValue": {
@@ -204,6 +265,7 @@ internal sealed class FillHttpHandler(byte[] payload) : HttpMessageHandler
             Interlocked.Increment(ref sourceCount);
             SourceStarted.TrySetResult();
             await ReleaseSource.Task.WaitAsync(cancellationToken);
+            if (FailSource) return new HttpResponseMessage(HttpStatusCode.BadGateway);
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(payload) };
         }
 
