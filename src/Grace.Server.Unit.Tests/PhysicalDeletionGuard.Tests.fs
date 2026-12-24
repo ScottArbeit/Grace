@@ -1048,7 +1048,8 @@ module PhysicalDeletionActorChild =
         }
 
     /// A repository with a live Branch that has a Save, and a Branch deleted before the repository, is deleted with Force
-    /// and then undeleted through the real Repository actor. The deleted-repository gate decides from the Repository
+    /// and then undeleted through the real Repository actor, both recorded inside the recovery period. The deletion's own
+    /// reminder is then delivered after its deadline. The deleted-repository gate decides from the Repository
     /// actor's own answer whether `/branch/get` and `/branch/getReference` run; the Branch and Reference actors answer
     /// what those routes read. Storage and the grain factory expose both Branches and the Save, so a delete or undelete
     /// that reached them would change what they answer. Returns the gate's answers and what the actors hold.
@@ -1099,10 +1100,10 @@ module PhysicalDeletionActorChild =
             let! goneBranch = activateWithKeyAsync (Grace.Actors.Branch.BranchActor(goneState)) goneBranchId
 
             // Every Branch and Reference actor is reachable by its ID, as in a running server.
-            installTestGrains [ saveId, saveActor
-                                liveBranchId, liveBranch
-                                goneBranchId, goneBranch ]
-            |> ignore
+            let reminders =
+                installTestGrains [ saveId, saveActor
+                                    liveBranchId, liveBranch
+                                    goneBranchId, goneBranch ]
 
             // Storage answers the way Cosmos would for this repository: a Branch listing in this repository's owner,
             // organization and partition that leaves out deleted Branches finds the live Branch, no Branch has children,
@@ -1187,16 +1188,43 @@ module PhysicalDeletionActorChild =
                     return message.IsSome
                 }
 
-            let! deleted = handleDeleteAsync repositoryActor true "delete"
+            // Deleted 31 days ago and undeleted a day later, so the undelete came before the 30-day deadline, and the
+            // deadline has passed by now.
+            let deletedAt =
+                Grace.Shared.Utilities.getCurrentInstant ()
+                - Duration.FromDays 31
+
+            let undeletedAt = deletedAt + Duration.FromDays 1
+            let! deleted = handleDeleteWithAsync repositoryActor true { metadata "delete" with Timestamp = deletedAt }
             let! branchGateRefusedWhileDeleted = gateRefuses "/branch/get"
             let! saveGateRefusedWhileDeleted = gateRefuses "/branch/getReference"
 
             let! undeleted =
                 task {
-                    match! repositoryProxy.Handle Repository.RepositoryCommand.Undelete (metadata "undelete") with
+                    match! repositoryProxy.Handle Repository.RepositoryCommand.Undelete { metadata "undelete" with Timestamp = undeletedAt } with
                     | Ok _ -> return true
                     | Error _ -> return false
                 }
+
+            // The undone deletion's own reminder arrives after its deadline, before anything below is read.
+            let eventsAfterUndelete = List.ofSeq repositoryState.DurableEvents
+
+            let! undeletedBeforeDeadline, oldReminderDue, oldReminderAnsweredOk =
+                task {
+                    match recordedReminder repositoryState.DurableEvents with
+                    | Some (_, reminderId, deadline) when reminders.Stored.ContainsKey reminderId ->
+                        let due =
+                            deadline
+                            <= Grace.Shared.Utilities.getCurrentInstant ()
+
+                        let! answeredOk = deliverStoredAsync repositoryActor reminders.Stored[reminderId]
+                        return undeletedAt < deadline, due, answeredOk
+                    | _ -> return false, false, false
+                }
+
+            let repositoryKept =
+                repositoryState.ClearCount = 0
+                && List.ofSeq repositoryState.DurableEvents = eventsAfterUndelete
 
             let! branchGateRefused = gateRefuses "/branch/get"
             let! saveGateRefused = gateRefuses "/branch/getReference"
@@ -1208,7 +1236,7 @@ module PhysicalDeletionActorChild =
             // again still needs Force.
             let! liveBranchFound = Services.repositoryHasLiveBranch ownerId organizationId repositoryId "probe"
 
-            // Delete and undelete change only the Repository's record.
+            // Delete, undelete and the old reminder change only the Repository's record.
             let recordsUnchanged =
                 saveState.DurableEvents.Count = 1
                 && liveState.DurableEvents.Count = 2
@@ -1217,6 +1245,8 @@ module PhysicalDeletionActorChild =
             return
                 $"deleted={deleted} branchGateRefusedWhileDeleted={branchGateRefusedWhileDeleted} "
                 + $"saveGateRefusedWhileDeleted={saveGateRefusedWhileDeleted} undeleted={undeleted} "
+                + $"undeletedBeforeDeadline={undeletedBeforeDeadline} oldReminderDue={oldReminderDue} "
+                + $"oldReminderAnsweredOk={oldReminderAnsweredOk} repositoryKept={repositoryKept} "
                 + $"branchGateRefused={branchGateRefused} saveGateRefused={saveGateRefused} "
                 + $"liveBranchDeleted={live.DeletedAt.IsSome} liveBranchLatestSaveIsSave={live.LatestSave.ReferenceId = saveId} "
                 + $"saveDeleted={saveAfter.DeletedAt.IsSome} saveReferenceIsSave={saveAfter.ReferenceId = saveId} "
@@ -1670,8 +1700,9 @@ type PhysicalDeletionFailedWriteTests() =
         Assert.That(Int32.Parse outcome["logicalDeletes"], Is.EqualTo 1, "One LogicalDeleted.")
 
     /// #1220: undeleting a repository makes its live Branch and that Branch's Save readable again, and a Branch deleted
-    /// before the repository stays deleted. Delete and undelete write only the Repository's record. Every assertion is
-    /// checked, so a failure names each outcome that broke.
+    /// before the repository stays deleted. Delete and undelete write only the Repository's record. #1319: when the undelete
+    /// came before the recovery deadline, the deletion's own reminder delivered after that deadline changes none of this.
+    /// Every assertion is checked, so a failure names each outcome that broke.
     [<Test>]
     member _.``undeleting a repository restores its live branch and save, and a deleted branch stays deleted``() =
         let outcome = runChild "repository" PhysicalDeletionActorChild.UndeleteRestoresBranches
@@ -1681,6 +1712,10 @@ type PhysicalDeletionFailedWriteTests() =
             Assert.That(Boolean.Parse outcome["branchGateRefusedWhileDeleted"], Is.True, "While deleted, the gate refuses /branch/get.")
             Assert.That(Boolean.Parse outcome["saveGateRefusedWhileDeleted"], Is.True, "While deleted, the gate refuses /branch/getReference.")
             Assert.That(Boolean.Parse outcome["undeleted"], Is.True, "The undelete succeeds.")
+            Assert.That(Boolean.Parse outcome["undeletedBeforeDeadline"], Is.True, "The undelete came before the recorded deadline.")
+            Assert.That(Boolean.Parse outcome["oldReminderDue"], Is.True, "The old reminder is delivered after its recorded deadline.")
+            Assert.That(Boolean.Parse outcome["oldReminderAnsweredOk"], Is.True, "The old reminder answers Ok, so the service deletes it.")
+            Assert.That(Boolean.Parse outcome["repositoryKept"], Is.True, "The old reminder leaves the Repository's stored events as they were.")
             Assert.That(Boolean.Parse outcome["branchGateRefused"], Is.False, "After undelete, /branch/get runs.")
             Assert.That(Boolean.Parse outcome["liveBranchDeleted"], Is.False, "The live Branch is not deleted.")
             Assert.That(Boolean.Parse outcome["liveBranchLatestSaveIsSave"], Is.True, "The live Branch's latest Save is its original Save.")
