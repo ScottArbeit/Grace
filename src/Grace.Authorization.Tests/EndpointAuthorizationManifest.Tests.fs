@@ -296,22 +296,18 @@ module StartupSource =
     /// from that `|>` on.
     let parseStartupRouteRegistrationsIn (source: string) =
         let _, code, _ = tokenizeSource source
-        let tableStart = code.IndexOf("let endpoints =", StringComparison.Ordinal)
 
-        let tableEnd =
-            if tableStart < 0 then
-                -1
-            else
-                code.IndexOf("let notFoundHandler", tableStart, StringComparison.Ordinal)
+        // The table runs from its opening bracket to the matching one. Brackets in comments and literals are already masked.
+        let table = Regex.Match(code, "\\blet endpoints\\s*=\\s*\\[(?>[^\\[\\]]+|\\[(?<depth>)|\\](?<-depth>))*(?(depth)(?!))\\]")
 
-        if tableEnd < 0 then
-            invalidOp "The source has no endpoints table followed by notFoundHandler."
+        if not table.Success then
+            invalidOp "The source has no complete endpoints table."
 
         // Only the text after the table is dropped, so an offset here is the same offset in `source`.
-        let text = code.Substring(0, tableEnd)
+        let text = code.Substring(0, table.Index + table.Length)
 
         let matches =
-            tokenRegex.Matches(text, tableStart)
+            tokenRegex.Matches(text, table.Index)
             |> Seq.toArray
 
         /// Tracks current Prefix changes so this scenario can assert the resulting side effect explicitly.
@@ -1184,6 +1180,8 @@ type EndpointAuthorizationManifestTests() =
                 "                               Owner.Delete) ]"
                 "            ]"
                 "    ]"
+                ""
+                "let trailing = POST [ route \"/trailing\" Owner.Trailing ]"
                 ""
                 "let notFoundHandler = \"Not Found\""
             ]
