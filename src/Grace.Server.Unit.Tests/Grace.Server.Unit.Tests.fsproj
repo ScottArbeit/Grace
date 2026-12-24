@@ -115,6 +115,7 @@
     <Compile Include="Queue.Server.Tests.fs" />
     <Compile Include="OrleansFilters.Server.Tests.fs" />
     <Compile Include="Branch.Server.Tests.fs" />
+    <Compile Include="Branch.HiddenCommand.Routes.Tests.fs" />
     <Compile Include="Branch.MarkForRecompute.Silo.Tests.fs" />
     <Compile Include="RepositoryPublication.Actor.Tests.fs" />
     <Compile Include="NotificationHub.EntryPoint.Tests.fs" />
