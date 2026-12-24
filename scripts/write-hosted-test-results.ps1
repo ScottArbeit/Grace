@@ -21,9 +21,9 @@ function Get-TrxTime([System.Xml.XmlElement]$Element, [string]$Attribute) {
         $value.Year -ge 2000) { $value.UtcTicks }
 }
 
-# Makes a name safe for one line and drops its argument list, which starts at the first "(" that follows a non-space.
+# Makes a name safe to print. Everything from the first "(" is dropped, because an argument list may follow it.
 function Get-NameWithoutArguments([string]$Name) {
-    $clean = ($Name -replace '(?s)(?<=\S)\(.*$', '' -replace '\p{C}', '?' -replace '~~~', '???').Trim()
+    $clean = ($Name.Split("(")[0] -replace '\p{C}', '?').Trim()
     if ($clean.Length -gt 200) { $clean = $clean.Substring(0, 197) + "..." }
     if ($clean) { $clean } else { "(unnamed)" }
 }
@@ -34,80 +34,69 @@ function Get-TableText([string]$Text) {
 }
 
 # Reads each Grace.Server.Tests result with its times. The adapter puts the full display name, including any argument
-# values, in TestMethod/@name. A case number replaces the arguments; testId still identifies the exact case.
+# values, in TestMethod/@name, so only the name before the arguments is kept. The test ID identifies the exact case.
 function Get-TestTiming([System.Xml.XmlDocument]$Document) {
     $namespace = [System.Xml.XmlNamespaceManager]::new($Document.NameTable)
     $namespace.AddNamespace("t", "http://microsoft.com/schemas/VisualStudio/TeamTest/2010")
-    $definitions = @{}
+    $methods = @{}
     foreach ($test in $Document.SelectNodes("/t:TestRun/t:TestDefinitions/t:UnitTest", $namespace)) {
-        $method = $test.SelectSingleNode("t:TestMethod", $namespace)
-        if ($null -ne $method -and $method.GetAttribute("codeBase") -match '(?:^|[\\/])Grace\.Server\.Tests\.dll$') {
-            $definitions[$test.GetAttribute("id")] = $method
-        }
+        $methods[$test.GetAttribute("id")] = $test.SelectSingleNode("t:TestMethod", $namespace)
     }
+    $undefined = 0
     $rows = @(foreach ($result in $Document.SelectNodes("/t:TestRun/t:Results/t:UnitTestResult", $namespace)) {
-        $method = $definitions[$result.GetAttribute("testId")]
-        if ($null -eq $method) { continue }
+        $method = $methods[$result.GetAttribute("testId")]
+        if ($null -eq $method) { $undefined++; continue }
+        if ($method.GetAttribute("codeBase") -notmatch '(?:^|[\\/])Grace\.Server\.Tests\.dll$') { continue }
         $start = Get-TrxTime $result "startTime"
         $end = Get-TrxTime $result "endTime"
-        $duration = $null
-        $parsed = [timespan]::Zero
-        if ([timespan]::TryParse($result.GetAttribute("duration"), [cultureinfo]::InvariantCulture, [ref]$parsed) -and $parsed -ge [timespan]::Zero) {
-            $duration = $parsed.Ticks
-        }
-        if ($null -ne $duration) {
-            if ($null -ne $start -and $null -eq $end) { $end = $start + $duration }
-            elseif ($null -eq $start -and $null -ne $end) { $start = $end - $duration }
-        }
+        $usable = $null -ne $start -and $null -ne $end -and $end -ge $start
         $outcome = $result.GetAttribute("outcome")
+        $skipped = $outcome -in "NotExecuted", "Skipped"
+        $duration = [timespan]::Zero
+        $elapsed = if ($usable) {
+            $end - $start
+        } elseif ([timespan]::TryParse($result.GetAttribute("duration"), [cultureinfo]::InvariantCulture, [ref]$duration) -and $duration -gt [timespan]::Zero) {
+            $duration.Ticks
+        }
+        $id = [guid]::Empty
         $class = (Get-NameWithoutArguments $method.GetAttribute("className")) -replace '^Grace\.Server\.Tests\.', ''
-        $name = Get-NameWithoutArguments $method.GetAttribute("name")
         [pscustomobject]@{
-            FullName = $method.GetAttribute("name")
-            Class = $class
-            Name = $name
-            Label = "$class.$name"
-            Case = $null
-            TestId = $result.GetAttribute("testId") -replace '[^A-Za-z0-9-]', ''
-            Outcome = if ($outcome -eq "NotExecuted") { "Skipped" } elseif ($outcome -in "Passed", "Failed", "Skipped") { $outcome } else { "Unrecognized" }
-            Timed = $null -ne $start -and $null -ne $end -and $end -ge $start
+            Name = "$class.$(Get-NameWithoutArguments $method.GetAttribute("name"))"
+            Id = if ([guid]::TryParse($result.GetAttribute("testId"), [ref]$id)) { $id.ToString() } else { "(no ID)" }
+            Outcome = if ($skipped) { "Skipped" } elseif ($outcome -in "Passed", "Failed") { $outcome } else { "Unrecognized" }
+            Skipped = $skipped
+            Usable = $usable
             Start = $start
             End = $end
-            Duration = $duration
+            Elapsed = $elapsed
             Alone = [long]0
         }
     })
-    foreach ($group in $rows | Group-Object Label -CaseSensitive) {
-        if ($group.Count -eq 1 -and $group.Group[0].FullName -notmatch '\S\(') { continue }
-        $number = 0
-        foreach ($row in $group.Group | Sort-Object FullName, Start -CaseSensitive) {
-            $row.Case = ++$number
-            $row.Label += " (case $number)"
-        }
-    }
-    $rows
+    [pscustomobject]@{ Rows = $rows; Undefined = $undefined }
 }
 
 # Splits one run's clock time into time with no test running, one test running, and several running. Time with one test
-# running is charged to that test, so the three totals add up to the run. Then writes a short console report and, on
-# GitHub, a job summary that also holds one CSV row per test.
-function Write-TestTiming([System.Xml.XmlDocument]$Document) {
-    $rows = @(Get-TestTiming $Document)
+# running is charged to that test, so the three totals add up to the run. Skipped tests are left out. Returns the log
+# lines and the Markdown for the job summary, or nothing when the file has no Grace.Server.Tests results.
+function Get-TimingReport([System.Xml.XmlDocument]$Document) {
+    $timing = Get-TestTiming $Document
+    $rows = $timing.Rows
     if ($rows.Count -eq 0) { return }
-    $timed = @($rows | Where-Object Timed | Sort-Object Start, End)
+    $skipped = @($rows | Where-Object Skipped)
+    $executed = @($rows | Where-Object { -not $_.Skipped })
+    $timed = @($executed | Where-Object Usable | Sort-Object Start, End)
+    $unusable = $executed.Count - $timed.Count
     $lines = [System.Collections.Generic.List[string]]::new()
-    $lines.Add("== Grace.Server.Tests timing ==")
-    $lines.Add("$($rows.Count) tests; $($rows.Count - $timed.Count) without usable times.")
+    $lines.Add("$($rows.Count) tests: $($timed.Count) timed, $unusable without a usable interval, $($skipped.Count) skipped.")
     $gaps = [System.Collections.Generic.List[object]]::new()
     $origin = $null
-    $alone = @()
 
     if ($timed.Count -gt 0) {
         $times = $Document.SelectSingleNode("/*[local-name()='TestRun']/*[local-name()='Times']")
-        $origin = $timed[0].Start
-        $finish = ($timed | Measure-Object End -Maximum).Maximum -as [long]
         $runStart = Get-TrxTime $times "start"
         $runFinish = Get-TrxTime $times "finish"
+        $origin = $timed[0].Start
+        $finish = [long]($timed | Measure-Object End -Maximum).Maximum
         if ($null -ne $runStart -and $runStart -lt $origin) { $origin = $runStart }
         if ($null -ne $runFinish -and $runFinish -gt $finish) { $finish = $runFinish }
 
@@ -121,7 +110,7 @@ function Write-TestTiming([System.Xml.XmlDocument]$Document) {
         ) | Sort-Object At, Order
         $running = [System.Collections.Generic.HashSet[object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
         $previous = $origin
-        $before = "(run start)"
+        $before = $null
         [long]$none = 0
         [long]$one = 0
         [long]$several = 0
@@ -130,7 +119,7 @@ function Write-TestTiming([System.Xml.XmlDocument]$Document) {
             if ($length -gt 0) {
                 if ($running.Count -eq 0) {
                     $none += $length
-                    $gaps.Add([pscustomobject]@{ Start = $previous; Length = $length; Before = $before; After = $event.Row.Label })
+                    $gaps.Add([pscustomobject]@{ Start = $previous; Length = $length; Before = $before; After = $event.Row })
                 } elseif ($running.Count -eq 1) {
                     $one += $length
                     foreach ($row in $running) { $row.Alone += $length }
@@ -139,58 +128,102 @@ function Write-TestTiming([System.Xml.XmlDocument]$Document) {
                 }
                 $previous = $event.At
             }
-            if ($event.Order -eq 1) { $null = $running.Add($event.Row) } else { $null = $running.Remove($event.Row); $before = $event.Row.Label }
+            if ($event.Order -eq 1) { $null = $running.Add($event.Row) } else { $null = $running.Remove($event.Row); $before = $event.Row }
         }
         if ($finish -gt $previous) {
             $none += $finish - $previous
-            $gaps.Add([pscustomobject]@{ Start = $previous; Length = $finish - $previous; Before = $before; After = "(run end)" })
+            $gaps.Add([pscustomobject]@{ Start = $previous; Length = $finish - $previous; Before = $before; After = $null })
         }
         $lines.Add("Run $(Format-Seconds ($finish - $origin)) s = no test running $(Format-Seconds $none) s + one test running $(Format-Seconds $one) s + several running $(Format-Seconds $several) s.")
-        $alone = @($timed | Where-Object Alone -GT 0 | Sort-Object Alone -Descending | Select-Object -First 25)
-        foreach ($row in $alone | Select-Object -First 10) { $lines.Add("Alone $(Format-Seconds $row.Alone) s: $($row.Label)") }
-        $gaps = @($gaps | Sort-Object Length -Descending | Select-Object -First 15)
-        foreach ($gap in $gaps | Select-Object -First 5) { $lines.Add("No test $(Format-Seconds $gap.Length) s: after $($gap.Before), before $($gap.After)") }
+        if ($null -eq $runStart -or $null -eq $runFinish) {
+            $lines.Add("Incomplete: the run start or finish is missing, so time before the first test or after the last may be missing.")
+        }
     }
-    $lines | ForEach-Object { Write-Host $_ }
-    if ([string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY)) { return }
+    if ($unusable -gt 0) {
+        $lines.Add("Incomplete: $unusable tests ran without a usable interval, so gap and alone times may be too high.")
+    }
+    if ($timing.Undefined -gt 0) {
+        $lines.Add("Incomplete: $($timing.Undefined) results have no test definition, so their project is unknown and they are left out.")
+    }
+    $skippedWithTime = @($skipped | Where-Object { $_.Elapsed -gt 0 })
+    if ($skippedWithTime.Count -gt 0) {
+        $total = [long]($skippedWithTime | Measure-Object Elapsed -Sum).Sum
+        $lines.Add("Left out: $($skippedWithTime.Count) skipped tests that reported $(Format-Seconds $total) s, which may appear as gap time.")
+    }
 
-    $summary = [System.Collections.Generic.List[string]]::new()
-    $summary.Add("### Grace.Server.Tests timing`n")
-    $summary.Add(($lines | Select-Object -Skip 1 -First 2 | Join-String -Separator " ") + "`n")
+    $slowest = @($executed | Where-Object { $_.Elapsed -gt 0 } | Sort-Object Elapsed -Descending | Select-Object -First 15)
+    $alone = @($timed | Where-Object Alone -GT 0 | Sort-Object Alone -Descending | Select-Object -First 15)
+    $longest = @($gaps | Sort-Object Length -Descending | Select-Object -First 15)
+
+    $markdown = [System.Collections.Generic.List[string]]::new()
+    $markdown.Add("### Grace.Server.Tests timing`n")
+    foreach ($line in $lines) { $markdown.Add("- $line") }
     if ($null -ne $origin) {
-        $summary.Add("Offsets are seconds after $([datetime]::new($origin, 'Utc').ToString('o')). `"Alone`" is time when no other Grace.Server.Tests test was running. Test times include SetUp and TearDown. One-time fixture setup shows up as a gap only when no other test was running.`n")
-        $summary.Add("| Alone (s) | Start (s) | End (s) | Outcome | Test |`n| ---: | ---: | ---: | --- | --- |")
-        foreach ($row in $alone) {
-            $summary.Add("| $(Format-Seconds $row.Alone) | $(Format-Seconds ($row.Start - $origin)) | $(Format-Seconds ($row.End - $origin)) | $($row.Outcome) | $(Get-TableText $row.Label) |")
-        }
-        $summary.Add("`n| No test running (s) | From (s) | After | Before |`n| ---: | ---: | --- | --- |")
-        foreach ($gap in $gaps) {
-            $summary.Add("| $(Format-Seconds $gap.Length) | $(Format-Seconds ($gap.Start - $origin)) | $(Get-TableText $gap.Before) | $(Get-TableText $gap.After) |")
+        $markdown.Add("`nStart and From are seconds after $([datetime]::new($origin, 'Utc').ToString('o')). Alone is time when no other Grace.Server.Tests test was running. One-time fixture setup shows up as a gap only when no test was running.")
+    }
+    foreach ($table in @(@{ Title = "Longest tests"; Rows = $slowest }, @{ Title = "Most time alone"; Rows = $alone })) {
+        if ($table.Rows.Count -eq 0) { continue }
+        $markdown.Add("`n#### $($table.Title)`n`n| Elapsed (s) | Alone (s) | Start (s) | Outcome | Test | Test ID |`n| ---: | ---: | ---: | --- | --- | --- |")
+        foreach ($row in $table.Rows) {
+            $aloneText = if ($row.Usable) { Format-Seconds $row.Alone } else { "unknown" }
+            $startText = if ($row.Usable) { Format-Seconds ($row.Start - $origin) } else { "unknown" }
+            $markdown.Add("| $(Format-Seconds $row.Elapsed) | $aloneText | $startText | $($row.Outcome) | $(Get-TableText $row.Name) | $($row.Id) |")
         }
     }
-    $csv = @($timed) + @($rows | Where-Object { -not $_.Timed }) | ForEach-Object {
-        [pscustomobject][ordered]@{
-            start_s = if ($_.Timed) { Format-Seconds ($_.Start - $origin) "0.000" }
-            end_s = if ($_.Timed) { Format-Seconds ($_.End - $origin) "0.000" }
-            duration_s = if ($null -ne $_.Duration) { Format-Seconds $_.Duration "0.000" }
-            alone_s = if ($_.Timed) { Format-Seconds $_.Alone "0.000" }
-            outcome = $_.Outcome
-            class = $_.Class
-            test = $_.Name
-            case = $_.Case
-            test_id = $_.TestId
+    if ($longest.Count -gt 0) {
+        $markdown.Add("`n#### Longest gaps with no test running`n`n| Gap (s) | From (s) | After | Before |`n| ---: | ---: | --- | --- |")
+        foreach ($gap in $longest) {
+            $after = if ($null -eq $gap.Before) { "(run start)" } else { "$(Get-TableText $gap.Before.Name) $($gap.Before.Id)" }
+            $next = if ($null -eq $gap.After) { "(run end)" } else { "$(Get-TableText $gap.After.Name) $($gap.After.Id)" }
+            $markdown.Add("| $(Format-Seconds $gap.Length) | $(Format-Seconds ($gap.Start - $origin)) | $after | $next |")
         }
-    } | ConvertTo-Csv -UseQuotes AsNeeded -Delimiter ","
-    $csvText = $csv -join "`n"
-    # GitHub rejects a step summary over 1 MiB.
-    if ([System.Text.Encoding]::UTF8.GetByteCount($csvText) -gt 900KB) {
-        $summary.Add("`nThe per-test CSV was left out because it would exceed GitHub's summary size limit.`n")
-    } else {
-        $summary.Add("`n<details><summary>All $($rows.Count) tests as CSV</summary>`n`n~~~csv`n$csvText`n~~~`n`n</details>`n")
     }
-    [System.IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, ($summary -join "`n") + "`n")
+
+    foreach ($row in $slowest | Select-Object -First 5) { $lines.Add("Elapsed $(Format-Seconds $row.Elapsed) s: $($row.Name) $($row.Id)") }
+    foreach ($row in $alone | Select-Object -First 5) { $lines.Add("Alone $(Format-Seconds $row.Alone) s: $($row.Name) $($row.Id)") }
+    foreach ($gap in $longest | Select-Object -First 5) {
+        $after = if ($null -eq $gap.Before) { "(run start)" } else { "$($gap.Before.Name) $($gap.Before.Id)" }
+        $next = if ($null -eq $gap.After) { "(run end)" } else { "$($gap.After.Name) $($gap.After.Id)" }
+        $lines.Add("Gap $(Format-Seconds $gap.Length) s: after $after, before $next")
+    }
+    $lines.Insert(0, "== Grace.Server.Tests timing ==")
+    [pscustomobject]@{ Log = $lines; Markdown = ($markdown -join "`n") + "`n`n" }
 }
 
+# Writes the timing of every TRX file to the log and, on GitHub, to the job summary. All files share one limit of 60 log
+# lines, and one summary limit that also counts what the summary already holds. GitHub rejects a summary over 1 MiB.
+function Write-TestTiming([System.Xml.XmlDocument[]]$Documents) {
+    $reports = @(foreach ($document in $Documents) { Get-TimingReport $document })
+    if ($reports.Count -eq 0) { return }
+    $lineCount = 0
+    $leftOut = 0
+    foreach ($report in $reports) {
+        if ($lineCount + $report.Log.Count -gt 60) { $leftOut++; continue }
+        $lineCount += $report.Log.Count
+        $report.Log | ForEach-Object { Write-Host $_ }
+    }
+    if ($leftOut -gt 0) { Write-Host "$leftOut more timing reports were left out of this log." }
+
+    $path = $env:GITHUB_STEP_SUMMARY
+    if ([string]::IsNullOrWhiteSpace($path)) { return }
+    $encoding = [System.Text.UTF8Encoding]::new($false)
+    $limit = 512KB
+    $size = if (Test-Path -LiteralPath $path -PathType Leaf) { (Get-Item -LiteralPath $path -Force).Length } else { 0 }
+    $summary = [System.Text.StringBuilder]::new()
+    $leftOut = 0
+    foreach ($report in $reports) {
+        $bytes = $encoding.GetByteCount($report.Markdown)
+        # Keep 200 bytes for the note below.
+        if ($size + $bytes + 200 -gt $limit) { $leftOut++; continue }
+        $size += $bytes
+        $null = $summary.Append($report.Markdown)
+    }
+    if ($leftOut -gt 0) {
+        $note = "`n$leftOut more timing reports were left out to limit the summary size.`n"
+        if ($size + $encoding.GetByteCount($note) -le $limit) { $null = $summary.Append($note) }
+    }
+    [System.IO.File]::AppendAllText($path, $summary.ToString(), $encoding)
+}
 # This listing shows only names that are plain identifiers. The adapter's names include argument values for
 # parameterized tests and spaces for F# ``quoted names``, so those results are counted as unreportable, not listed.
 $checkoutLabel = if ($Checkout -cmatch '^[0-9a-f]{40}$') { $Checkout } else { "unknown" }
@@ -255,10 +288,8 @@ Write-Host "Recorded: $($outcomes.Count); unreadable TRX files: $unreadable; unr
 if ($outcomes.Count -eq 0) { Write-Host "No named hosted test outcomes were recorded." }
 
 # Timing is an extra. A problem here never hides the outcomes above or fails the caller.
-foreach ($document in $documents) {
-    try {
-        Write-TestTiming $document
-    } catch {
-        Write-Host "Test timing could not be fully reported."
-    }
+try {
+    if ($documents.Count -gt 0) { Write-TestTiming $documents }
+} catch {
+    Write-Host "Test timing could not be fully reported."
 }
