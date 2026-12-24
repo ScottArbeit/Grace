@@ -12,9 +12,7 @@ open System.Text.RegularExpressions
 [<Parallelizable(ParallelScope.All)>]
 type StartupPermissionWrapperManifestTests() =
 
-    let startupPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server", "Startup.Server.fs"))
-
-    let tokenRegex = Regex("(?<method>\\bGET\\b|\\bPOST\\b|\\bPUT\\b)\\s*\\[|(?<kind>subRoute|routef|route)\\s+\"(?<path>[^\"]+)\"", RegexOptions.Multiline)
+    let startupPath = StartupSource.startupPath
 
     /// The operations and resource kinds a security requirement names.
     let rec checksInSecurity security =
@@ -62,15 +60,32 @@ type StartupPermissionWrapperManifestTests() =
             "GET", "/metrics", "MetricsAuthorization", Authorized(Operation.SystemAdmin, ResourceKind.System)
         ]
 
+    /// Routes whose handler makes more checks after its Startup.Server.fs wrapper, with the one handler expression that
+    /// makes them. DirectoryVersion.canStage checks Branch and path permissions for both.
+    let routesThatAlsoCheckInHandler =
+        let stagingChecks =
+            [
+                Authorized(Operation.BranchWrite, ResourceKind.Branch)
+                Authorized(Operation.PathWrite, ResourceKind.Path)
+            ]
+
+        Map.ofList [ ("POST", "/directory/create"), ("(composeHandlers requireRepositoryRead DirectoryVersion.Create)", stagingChecks)
+                     ("POST", "/directory/saveDirectoryVersions"),
+                     ("(composeHandlers requireRepositoryRead DirectoryVersion.SaveDirectoryVersions)", stagingChecks) ]
+
+    /// What StorageAuthorizationResources.requireUploadScope checks for every upload wrapper that delegates to it.
+    let uploadScopeSecurity =
+        AnyOf [ Authorized(Operation.PathWrite, ResourceKind.Repository)
+                AllOf [ Authorized(Operation.RepositoryRead, ResourceKind.Repository)
+                        Authorized(Operation.BranchWrite, ResourceKind.Branch) ] ]
+
     /// What each Startup.Server.fs permission wrapper requires, in the manifest's terms.
     let startupWrapperSecurity =
         let one operation resourceKind = Authorized(operation, resourceKind)
 
         let upload =
             AllOf [ one Operation.PathWrite ResourceKind.Path
-                    AnyOf [ one Operation.PathWrite ResourceKind.Repository
-                            AllOf [ one Operation.RepositoryRead ResourceKind.Repository
-                                    one Operation.BranchWrite ResourceKind.Branch ] ] ]
+                    uploadScopeSecurity ]
 
         let anyOf operations resourceKind =
             AnyOf(
@@ -159,43 +174,11 @@ type StartupPermissionWrapperManifestTests() =
     /// Matches a Startup.Server.fs permission wrapper name, such as `requireOwnerAdmin`, but not `requiresPermission`.
     let wrapperNameRegex = Regex("\\brequire[A-Z]\\w*", RegexOptions.CultureInvariant)
 
-    /// Reads the `endpoints` table of Startup.Server.fs as (method, path, handler text) for every route it registers.
-    /// Comments are removed first, so a commented-out wrapper doesn't count as a check.
-    let parseStartupRouteHandlers () =
-        let text = StartupSource.stripComments (File.ReadAllText(startupPath))
-        let tableStart = text.IndexOf("let endpoints =", StringComparison.Ordinal)
-        let tableEnd = text.IndexOf("let notFoundHandler", tableStart, StringComparison.Ordinal)
-
-        if tableStart < 0 || tableEnd < 0 then
-            invalidOp "Could not find the endpoints table in Startup.Server.fs."
-
-        let table = text.Substring(tableStart, tableEnd - tableStart)
-        let tokens = tokenRegex.Matches(table) |> Seq.toArray
-        let mutable currentPrefix = String.Empty
-        let mutable currentMethod = String.Empty
-        let routes = ResizeArray<string * string * string>()
-
-        for index in 0 .. tokens.Length - 1 do
-            let token = tokens[index]
-
-            if token.Groups["method"].Success then
-                currentMethod <- token.Groups["method"].Value
-            elif token.Groups["kind"].Value = "subRoute" then
-                currentPrefix <- token.Groups["path"].Value
-            else
-                let handlerStart = token.Index + token.Length
-
-                let handlerEnd = if index + 1 < tokens.Length then tokens[index + 1].Index else table.Length
-
-                let path = currentPrefix + token.Groups["path"].Value
-                routes.Add(currentMethod, path, table.Substring(handlerStart, handlerEnd - handlerStart))
-
-        routes |> Seq.toList
-
-    /// Derives what Startup.Server.fs enforces for a route from the permission wrappers around its handler.
-    let startupSecurityFor (handlerText: string) =
+    /// Derives what Startup.Server.fs enforces for a route from the permission wrappers in its handler expression, and
+    /// from its metadata when it has none.
+    let startupSecurityFor (handler: string) (metadata: string) =
         let wrappers =
-            wrapperNameRegex.Matches(handlerText)
+            wrapperNameRegex.Matches(handler)
             |> Seq.map (fun wrapper -> wrapper.Value)
             |> Seq.toList
 
@@ -208,7 +191,7 @@ type StartupPermissionWrapperManifestTests() =
             invalidOp $"Startup.Server.fs uses permission wrappers this test does not know: {unknown}. Add them to startupWrapperSecurity."
 
         match wrappers with
-        | [] when handlerText.Contains("AllowAnonymousAttribute", StringComparison.Ordinal) -> AllowAnonymous
+        | [] when metadata.Contains("AllowAnonymousAttribute", StringComparison.Ordinal) -> AllowAnonymous
         | [] -> Authenticated
         | [ wrapper ] -> startupWrapperSecurity[wrapper]
         | _ ->
@@ -220,7 +203,7 @@ type StartupPermissionWrapperManifestTests() =
     /// Verifies the manifest records the Startup wrappers and any additional checks in the handler.
     [<Test>]
     member _.ManifestAgreesWithStartupPermissionWrappers() =
-        let startupRoutes = parseStartupRouteHandlers ()
+        let startupRoutes = StartupSource.parseStartupRouteRegistrations ()
 
         let checkedOutside =
             routesThatCheckOutsideStartupWrappers
@@ -234,25 +217,31 @@ type StartupPermissionWrapperManifestTests() =
                 && definition.Path = path)
             |> Option.map (fun definition -> definition.Security)
 
+        let registeredMoreThanOnce =
+            startupRoutes
+            |> List.countBy (fun (method_, path, _, _) -> $"{method_} {path}")
+            |> List.filter (fun (_, count) -> count > 1)
+
+        Assert.That(registeredMoreThanOnce, Is.Empty, "Startup.Server.fs must register each route once.")
+
         let disagreements =
             startupRoutes
-            |> List.filter (fun (method_, path, _) -> not (checkedOutside.Contains(method_, path)))
-            |> List.choose (fun (method_, path, handlerText) ->
-                let wrapped = startupSecurityFor handlerText
+            |> List.filter (fun (method_, path, _, _) -> not (checkedOutside.Contains(method_, path)))
+            |> List.choose (fun (method_, path, handler, metadata) ->
+                let wrapped = startupSecurityFor handler metadata
 
-                // DirectoryVersion.canStage checks Branch and path permissions after the RepositoryRead wrapper.
+                // The handler's own checks count only when the route registers the handler that makes them.
                 let enforced =
-                    match method_, path with
-                    | "POST", "/directory/create"
-                    | "POST", "/directory/saveDirectoryVersions" ->
-                        AllOf [ wrapped
-                                Authorized(Operation.BranchWrite, ResourceKind.Branch)
-                                Authorized(Operation.PathWrite, ResourceKind.Path) ]
+                    match
+                        routesThatAlsoCheckInHandler
+                        |> Map.tryFind (method_, path)
+                        with
+                    | Some (checkingHandler, handlerChecks) when handler = checkingHandler -> AllOf(wrapped :: handlerChecks)
                     | _ -> wrapped
 
                 match manifestSecurity (method_, path) with
                 | Some recorded when recorded = enforced -> None
-                | Some recorded -> Some $"{method_} {path}: expected {enforced} from the wrappers and handler, manifest records {recorded}."
+                | Some recorded -> Some $"{method_} {path}: expected {enforced} from the wrappers and handler {handler}, manifest records {recorded}."
                 | None -> Some $"{method_} {path}: Startup.Server.fs registers it, the manifest does not.")
 
         if not disagreements.IsEmpty then
@@ -260,30 +249,32 @@ type StartupPermissionWrapperManifestTests() =
                 $"EndpointAuthorizationManifest disagrees with Startup.Server.fs:{Environment.NewLine}{String.concat Environment.NewLine disagreements}"
             )
 
-        // A route on the checks-outside list must really have no Startup wrapper, must register the handler the list
-        // names, and the manifest must record exactly the check it makes. `/metrics` isn't in the endpoints table.
+        // A route on the checks-outside list must register exactly the handler the list names, with no wrapper around it,
+        // and the manifest must record exactly the check it makes. `/metrics` isn't in the endpoints table: its own
+        // middleware makes the check, so it must have no registration here.
         let staleOutsideEntries =
             routesThatCheckOutsideStartupWrappers
             |> List.choose (fun (method_, path, checkedIn, expected) ->
-                let registeredHandler =
+                let registeredHandlers =
                     startupRoutes
-                    |> List.tryPick (fun (startupMethod, startupPath, handlerText) ->
-                        if startupMethod = method_ && startupPath = path then Some handlerText else None)
+                    |> List.filter (fun (startupMethod, startupPath, _, _) -> startupMethod = method_ && startupPath = path)
+                    |> List.map (fun (_, _, handler, _) -> handler)
 
-                match registeredHandler, manifestSecurity (method_, path) with
-                | Some handlerText, _ when wrapperNameRegex.IsMatch(handlerText) ->
-                    Some $"{method_} {path} has a Startup.Server.fs wrapper; remove it from the checks-outside list."
-                | Some handlerText, _ when not (Regex.IsMatch(handlerText, $"\\b{Regex.Escape(checkedIn)}\\b")) ->
-                    Some $"{method_} {path} does not register {checkedIn}, the handler that makes its permission check."
-                | _, None -> Some $"{method_} {path} is not in the manifest."
-                | _, Some recorded when recorded = expected -> None
-                | _, Some recorded -> Some $"{method_} {path} checks {expected} in {checkedIn}; the manifest records {recorded}.")
+                let expectedHandlers = if path = "/metrics" then [] else [ checkedIn ]
+
+                match manifestSecurity (method_, path) with
+                | _ when registeredHandlers <> expectedHandlers ->
+                    Some $"{method_} {path} must have exactly the handlers %A{expectedHandlers}; Startup.Server.fs registers %A{registeredHandlers}."
+                | None -> Some $"{method_} {path} is not in the manifest."
+                | Some recorded when recorded = expected -> None
+                | Some recorded -> Some $"{method_} {path} checks {expected} in {checkedIn}; the manifest records {recorded}.")
 
         Assert.That(staleOutsideEntries, Is.Empty)
 
     /// Verifies each permission wrapper's entry in startupWrapperSecurity names the operations and resource kinds its
-    /// definition uses, including those in the function a wrapper calls to choose them at request time. It reads source
-    /// text and runs no handler.
+    /// definition uses, including those in the function a wrapper calls to choose them at request time. An upload
+    /// wrapper's own check is compared apart from the upload scope it delegates, because both can name the same operation
+    /// or resource kind. It reads source text and runs no handler.
     [<Test>]
     member _.StartupWrapperTableMatchesWrapperDefinitions() =
         let serverDirectory = Path.GetDirectoryName startupPath
@@ -316,17 +307,21 @@ type StartupPermissionWrapperManifestTests() =
             "startupWrapperSecurity must list every permission wrapper Startup.Server.fs defines, and no others."
         )
 
-        // The functions that hold a check, or choose the operation or resource, on a wrapper's behalf.
+        // The functions that choose the operation or resource on a wrapper's behalf. requireUploadScope isn't one: it
+        // makes checks of its own, compared separately below.
         let resolverRegex =
-            Regex("\\b(?:requiresWholeRootRead|requireUploadScope|artifactRepositoryPermissionFromQuery|resolveStored\\w+|\\w+Resources?FromContext)\\b")
+            Regex(
+                "\\b(?:requiresWholeRootRead|artifactRepositoryPermissionFromQuery|resolveStored\\w+|\\w+Resources?FromContext"
+                + "|(?<=StorageAuthorizationResources\\.)\\w+Resources?|contentBlockDownloadResource|pathResource)\\b"
+            )
 
-        // These helpers build the resource, so the text read here names no kind. The Approval and Webhook helpers return a
-        // Branch or a Repository resource depending on the stored scope.
-        let resourceHelperRegex = Regex("\\bresourceFrom(?:Approval|Webhook)Scope\\b|\\bStorageAuthorizationResources\\.\\w+Resources?\\b")
+        // The Approval and Webhook helpers return a Branch or a Repository resource depending on the scope, so their
+        // wrappers name no single kind.
+        let scopeDependentResourceRegex = Regex("\\bresourceFrom(?:Approval|Webhook)Scope\\b")
 
         /// The source of the one function named `name`, up to the next line indented no deeper than it.
         let resolverDefinition name =
-            let pattern = $"(?ms)^(?<indent> +)let {name}\\b.*?(?=^\\k<indent>\\S|\\z)"
+            let pattern = $"(?ms)^(?<indent> +)let (?:private |internal )?{name}\\b.*?(?=^\\k<indent>\\S|\\z)"
 
             match resolverSources
                   |> List.collect (fun source ->
@@ -337,53 +332,100 @@ type StartupPermissionWrapperManifestTests() =
             | [ definition ] -> definition
             | found -> invalidOp $"Expected one definition of {name} in the resolver sources, found {found.Length}."
 
+        /// Appends to `text` the definition of every resolver it uses, directly or through another resolver.
+        let rec withResolvers (included: Set<string>) (text: string) =
+            let added =
+                (resolverRegex.Matches(text)
+                 |> Seq.map (fun resolver -> resolver.Value)
+                 |> Set.ofSeq)
+                - included
+
+            if added.IsEmpty then
+                text
+            else
+                text
+                + (added
+                   |> Seq.map resolverDefinition
+                   |> String.concat Environment.NewLine)
+                |> withResolvers (included + added)
+
+        /// The case names of `union` that `source` uses.
+        let casesNamed union source =
+            Regex.Matches(source, $"\\b{union}\\.(?<case>\\w+)")
+            |> Seq.map (fun case -> case.Groups["case"].Value)
+            |> Set.ofSeq
+
         Assert.Multiple(
             Action (fun () ->
                 for name, body in definedWrappers do
-                    let checks =
-                        resolverRegex.Matches(body)
-                        |> Seq.map (fun resolver -> resolver.Value)
-                        |> Seq.distinct
-                        |> Seq.map resolverDefinition
-                        |> Seq.append [ body ]
-                        |> String.concat Environment.NewLine
-
-                    /// The case names of `union` the wrapper's source uses.
-                    let casesNamed union =
-                        Regex.Matches(checks, $"\\b{union}\\.(?<case>\\w+)")
-                        |> Seq.map (fun case -> case.Groups["case"].Value)
-                        |> Set.ofSeq
-
-                    let tableChecks = checksInSecurity startupWrapperSecurity[name]
+                    let ownSecurity, tableDelegates =
+                        match startupWrapperSecurity[name] with
+                        | AllOf [ own; scope ] when scope = uploadScopeSecurity -> own, true
+                        | own -> own, false
 
                     Assert.That(
-                        casesNamed "Operation",
+                        body.Contains("|> StorageAuthorizationResources.requireUploadScope", StringComparison.Ordinal),
+                        Is.EqualTo(tableDelegates),
+                        $"{name} upload scope in startupWrapperSecurity"
+                    )
+
+                    let source = withResolvers Set.empty body
+                    let ownChecks = checksInSecurity ownSecurity
+
+                    Assert.That(
+                        casesNamed "Operation" source,
                         Is.EquivalentTo(
-                            tableChecks
+                            ownChecks
                             |> List.map (fst >> string)
                             |> Set.ofList
                         ),
                         $"{name} operations in startupWrapperSecurity"
                     )
 
-                    let namedKinds = casesNamed "Resource"
+                    let namedKinds = casesNamed "Resource" source
 
-                    Assert.That(
-                        namedKinds,
-                        Is.SubsetOf(
-                            tableChecks
-                            |> List.map (snd >> string)
-                            |> Set.ofList
-                        ),
-                        $"{name} resource kinds in startupWrapperSecurity"
-                    )
-
-                    if namedKinds.IsEmpty then
+                    if
+                        not
+                            (
+                                namedKinds.IsEmpty
+                                && scopeDependentResourceRegex.IsMatch source
+                            )
+                    then
                         Assert.That(
-                            resourceHelperRegex.IsMatch(checks),
-                            Is.True,
-                            $"{name} names no resource kind and calls no resource helper this test knows."
-                        ))
+                            namedKinds,
+                            Is.EquivalentTo(
+                                ownChecks
+                                |> List.map (snd >> string)
+                                |> Set.ofList
+                            ),
+                            $"{name} resource kinds in startupWrapperSecurity"
+                        )
+
+                // requireUploadScope binds each resource to a local function, so each operation is read with the kind its
+                // own function builds.
+                let uploadScope = resolverDefinition "requireUploadScope"
+
+                let uploadScopeKinds =
+                    Regex.Matches(uploadScope, "\\blet (\\w+) _ = Task\\.FromResult\\(Resource\\.(\\w+)")
+                    |> Seq.map (fun binding -> binding.Groups[1].Value, binding.Groups[2].Value)
+                    |> Map.ofSeq
+
+                let uploadScopeChecks =
+                    Regex.Matches(uploadScope, "\\bOperation\\.(\\w+)\\s+(\\w+)")
+                    |> Seq.map (fun check ->
+                        check.Groups[1].Value,
+                        uploadScopeKinds
+                        |> Map.tryFind check.Groups[2].Value)
+                    |> Seq.toList
+
+                Assert.That(
+                    uploadScopeChecks,
+                    Is.EquivalentTo(
+                        checksInSecurity uploadScopeSecurity
+                        |> List.map (fun (operation, resourceKind) -> string operation, Some(string resourceKind))
+                    ),
+                    "requireUploadScope checks in the upload scope"
+                ))
         )
 
     /// Verifies the OrganizationAdmin wrapper confirms the request's owner is the one Grace recorded for the organization

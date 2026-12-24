@@ -66,25 +66,23 @@ module StartupSource =
 
         result.ToString()
 
-/// Contains tests covering endpoint authorization manifest behavior.
-[<Parallelizable(ParallelScope.All)>]
-type EndpointAuthorizationManifestTests() =
-
+    /// The path of Startup.Server.fs.
     let startupPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server", "Startup.Server.fs"))
 
     let tokenRegex = Regex("(?<method>\\bGET\\b|\\bPOST\\b|\\bPUT\\b)\\s*\\[|(?<kind>subRoute|routef|route)\\s+\"(?<path>[^\"]+)\"", RegexOptions.Multiline)
 
-    /// Parses startup route registrations from active (comment-free) code as (method, full path, handler expression).
-    /// The handler expression is the whitespace-normalized text after the route's path, up to its `|>` metadata or the
-    /// next route token, so it reads the same whether the registration spans one line or several.
+    /// Parses startup route registrations from active (comment-free) code as (method, full path, handler expression,
+    /// metadata). The handler expression is the whitespace-normalized text after the route's path, up to its `|>`
+    /// metadata or the next route token, so it reads the same whether the registration spans one line or several. The
+    /// metadata is the text from that `|>` on.
     let parseStartupRouteRegistrations () =
-        let text = StartupSource.stripComments (File.ReadAllText(startupPath))
+        let text = stripComments (File.ReadAllText(startupPath))
         let matches = tokenRegex.Matches(text) |> Seq.toArray
         /// Tracks current Prefix changes so this scenario can assert the resulting side effect explicitly.
         let mutable currentPrefix = String.Empty
         /// Tracks current Method changes so this scenario can assert the resulting side effect explicitly.
         let mutable currentMethod = String.Empty
-        let routes = ResizeArray<string * string * string>()
+        let routes = ResizeArray<string * string * string * string>()
 
         for matchIndex in 0 .. matches.Length - 1 do
             let matchItem = matches[matchIndex]
@@ -112,10 +110,17 @@ type EndpointAuthorizationManifestTests() =
                         if matchIndex + 1 < matches.Length then
                             matches[matchIndex + 1].Index
                         else
-                            text.Length
+                            // The last route ends with the endpoints table.
+                            text.IndexOf("let notFoundHandler", handlerStart, StringComparison.Ordinal)
 
                     let handlerText = text.Substring(handlerStart, handlerEnd - handlerStart)
                     let metadataStart = handlerText.IndexOf("|>", StringComparison.Ordinal)
+
+                    let metadata =
+                        if metadataStart >= 0 then
+                            handlerText.Substring(metadataStart)
+                        else
+                            String.Empty
 
                     let handler =
                         (if metadataStart >= 0 then
@@ -127,14 +132,20 @@ type EndpointAuthorizationManifestTests() =
                         |> fun expression -> Regex.Replace(expression, "\\s+", " ")
                         |> fun expression -> Regex.Replace(expression, "\\( | \\)", (fun (m: Match) -> m.Value.Trim()))
 
-                    routes.Add(currentMethod, fullPath, handler)
+                    routes.Add(currentMethod, fullPath, handler, metadata)
 
         routes |> Seq.toList
 
+/// Contains tests covering endpoint authorization manifest behavior.
+[<Parallelizable(ParallelScope.All)>]
+type EndpointAuthorizationManifestTests() =
+
+    let startupPath = StartupSource.startupPath
+
     /// Parses startup routes.
     let parseStartupRoutes () =
-        parseStartupRouteRegistrations ()
-        |> List.map (fun (method_, path, _) -> method_, path)
+        StartupSource.parseStartupRouteRegistrations ()
+        |> List.map (fun (method_, path, _, _) -> method_, path)
         |> List.append [ ("GET", "/metrics")
                          ("GET", "/notifications") ]
 
@@ -878,9 +889,9 @@ type EndpointAuthorizationManifestTests() =
 
         // Check every POST registration of this path across route groups and line breaks.
         let registeredHandlers =
-            parseStartupRouteRegistrations ()
-            |> List.filter (fun (method_, routePath, _) -> method_ = "POST" && routePath = path)
-            |> List.map (fun (_, _, registeredHandler) -> registeredHandler)
+            StartupSource.parseStartupRouteRegistrations ()
+            |> List.filter (fun (method_, routePath, _, _) -> method_ = "POST" && routePath = path)
+            |> List.map (fun (_, _, registeredHandler, _) -> registeredHandler)
 
         Assert.That(
             registeredHandlers,
