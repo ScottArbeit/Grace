@@ -72,6 +72,7 @@
     <Compile Include="StorageAuthorizationResources.Unit.Tests.fs" />
     <Compile Include="ContentBlockMetadata.Persistence.Actor.Tests.fs" />
     <Compile Include="UploadSession.Restart.Actor.Tests.fs" />
+    <Compile Include="Artifact.Reminder.Actor.Tests.fs" />
     <Compile Include="DedupeIndexMeasurement.fs" />
     <Compile Include="DedupeIndex.Actor.Tests.fs" />
     <Compile Include="DedupeIndexLocalRequestUnits.Tests.fs" />
