@@ -91,6 +91,7 @@
     <Compile Include="Reminder.Actor.Tests.fs" />
     <Compile Include="CosmosTestContainer.fs" />
     <Compile Include="EventPublication.Continuation.Server.Tests.fs" />
+    <Compile Include="EventPublication.NoSendRecovery.Tests.fs" />
     <Compile Include="AccessControlBranchRead.Tests.fs" />
     <Compile Include="PhysicalDeletionGuard.Tests.fs" />
     <Compile Include="OrganizationRecordedOwner.Unit.Tests.fs" />
