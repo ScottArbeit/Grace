@@ -5825,6 +5825,35 @@ module LocalStateDbTests =
                 stillExists |> should equal true
             })
 
+    /// Verifies that a process starting during first-time creation cannot mistake an unfinished schema for a damaged database.
+    [<Test>]
+    let ``first-time initialization never exposes a partly created schema`` () =
+        withTempDir (fun _ configuration ->
+            task {
+                let dbPath = configuration.GraceStatusFile
+                use observer = openRawConnection dbPath
+                executeNonQuery observer "PRAGMA journal_mode = WAL;"
+
+                /// Counts the schema objects that another connection can see at this moment.
+                let countSchemaObjects () = executeScalarInt observer "SELECT COUNT(*) FROM sqlite_master;"
+
+                let observedCounts = HashSet<int>([ countSchemaObjects () ])
+                let initialization = Task.Run<unit>(fun () -> LocalStateDb.ensureDbInitialized dbPath)
+
+                while not initialization.IsCompleted do
+                    observedCounts.Add(countSchemaObjects ())
+                    |> ignore
+
+                do! initialization
+                let completeCount = countSchemaObjects ()
+                completeCount |> should be (greaterThan 0)
+
+                observedCounts
+                |> Seq.filter (fun count -> count <> 0 && count <> completeCount)
+                |> Seq.toArray
+                |> should be Empty
+            })
+
     /// Verifies that multi process writers do not crash or corrupt database.
     [<Test>]
     let ``multi-process writers do not crash or corrupt database`` () =
