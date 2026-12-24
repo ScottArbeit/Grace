@@ -223,6 +223,30 @@ module GraceCommand =
             let groupPath = path |> List.take (path.Length - 1)
             CommandOutputContract.commandIdentity groupPath commandName
 
+    /// Parses the arguments, and also returns them with each response file (`@file`) replaced by the tokens that
+    /// System.CommandLine read from it. ParseResult.Tokens can't stand in for these: it splits `--schema=true` in two.
+    let private parseWithExpandedArguments (rootCommand: RootCommand) (args: string array) =
+        let configuration = ParserConfiguration()
+        let readResponseFile = configuration.ResponseFileTokenReplacer
+        let responseFileTokens = Dictionary<string, string seq>()
+
+        configuration.ResponseFileTokenReplacer <-
+            TryReplaceToken (fun path tokens error ->
+                let replaced = readResponseFile.Invoke(path, &tokens, &error)
+                if replaced then responseFileTokens[$"@{path}"] <- tokens
+                replaced)
+
+        let parseResult = rootCommand.Parse(args, configuration)
+
+        let expandedArgs =
+            args
+            |> Array.collect (fun arg ->
+                match responseFileTokens.TryGetValue(arg) with
+                | true, tokens -> Seq.toArray tokens
+                | _ -> [| arg |])
+
+        parseResult, expandedArgs
+
     /// Defines root parser introspection request from tokens behavior for Grace CLI startup and help output.
     let private introspectionRequestFromTokens (args: string array) =
         let tokens =
@@ -1430,10 +1454,11 @@ module GraceCommand =
                     // Build only the requested top-level command's subtree; unrecognized input gets the full tree.
                     let rootCommand = buildRootCommand (tryGetTopLevelCommandFromArgs argvToParse false)
 
-                    parseResult <- rootCommand.Parse(argvToParse)
+                    let parsed, expandedArgv = parseWithExpandedArguments rootCommand argvToParse
+                    parseResult <- parsed
                     parseSucceeded <- parseResult.Errors.Count = 0
 
-                    match introspectionRequestFromTokens argvToParse with
+                    match introspectionRequestFromTokens expandedArgv with
                     | Some (Ok kind) ->
                         isIntrospection <- true
                         Services.parseResult <- parseResult
