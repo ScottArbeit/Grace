@@ -1017,11 +1017,13 @@ module Reference =
                                 return Ok command
                             else
                                 match command with
-                                | Reveal (operationId, reason)
-                                | RevealWithBranch (operationId, reason) when
+                                | Reveal (operationId, reason) when
                                     revealEventMatchesCommand operationId reason metadata.Principal ResourceVisibility.Public state.State
                                     ->
                                     return Ok command
+                                // It carries the Branch Reveal's CorrelationId, which the caller may also have used for a
+                                // command on this Reference. Its operationId keeps a redelivery from storing it twice.
+                                | RevealWithBranch _ -> return Ok command
                                 | _ -> return Error(GraceError.Create (getErrorMessage ReferenceError.DuplicateCorrelationId) metadata.CorrelationId)
                         else
                             match command with

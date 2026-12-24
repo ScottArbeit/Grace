@@ -591,6 +591,133 @@ type BranchRevealHistoryTests() =
             )
         }
 
+    /// The caller reuses one CorrelationId for a Save and then for the Branch Reveal. The Branch accepts it, because the Save
+    /// is stored on its own Reference. The job still reveals that Save once, on the first delivery or, when its write
+    /// fails, on the redelivery. A Save at the cutoff and a PromotionSet's Reference stay Private under the same
+    /// CorrelationId.
+    [<TestCase(false); TestCase(true); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AReferenceThatSharesTheRevealsCorrelationIdIsRevealedOnce(firstWriteFails: bool) =
+        task {
+            let shared = "one-caller-session"
+            let sharing (event: ReferenceEvent) = stored [ { event with Metadata = { event.Metadata with CorrelationId = shared } } ]
+            let sharingSave = sharing (privateSave beforeReveal)
+            let ordinarySave = stored [ privateSave beforeReveal ]
+            let saveAtCutoff = sharing (privateSave revealedAt)
+
+            let promotionSetStep =
+                sharing (
+                    created
+                        ResourceVisibility.Private
+                        ReferenceType.Promotion
+                        [
+                            ReferenceLinkType.IncludedInPromotionSet promotionSetId
+                        ]
+                        beforeReveal
+                )
+
+            let documents =
+                [
+                    sharingSave
+                    ordinarySave
+                    saveAtCutoff
+                    promotionSetStep
+                ]
+
+            let createdBefore = documents |> List.map (eventsOf >> List.head)
+            let sender = RecordingServiceBusSender 0
+            let! answer = reveal sender (branchDocument ()) "operation" true shared revealedBy revealedAt
+            Assert.That(Result.isOk answer, Is.True, $"{answer}")
+
+            let sent =
+                match sender.Accepted |> Array.exactlyOne with
+                | GraceEvent.BranchEvent branchEvent -> branchEvent
+                | other -> failwith $"Unexpected event {other}."
+
+            // The command's write fails, and so does the rewrite when the subscriber reads the Reference back.
+            if firstWriteFails then failWrites 2 sharingSave
+
+            let! first, publishedFirst = deliverEventTo sent (keyed documents) caughtUp
+            let afterFirst = documents |> List.map reveals
+            let! second, publishedSecond = deliverEventTo sent (keyed documents) caughtUp
+            let! third, publishedThird = deliverEventTo sent (keyed documents) caughtUp
+
+            Assert.Multiple(
+                Action (fun () ->
+                    if firstWriteFails then
+                        Assert.That(first, Does.Contain $"{(project (eventsOf sharingSave)).ReferenceId}")
+                        Assert.That(afterFirst, Is.EqualTo [ 0; 1; 0; 0 ], "The failed delivery still revealed the other Save.")
+                    else
+                        Assert.That(first, Is.EqualTo "Ok")
+                        Assert.That(afterFirst, Is.EqualTo [ 1; 1; 0; 0 ])
+
+                    Assert.That([ second; third ], Is.EqualTo [ "Ok"; "Ok" ])
+                    Assert.That(documents |> List.map reveals, Is.EqualTo [ 1; 1; 0; 0 ])
+
+                    Assert.That(
+                        documents
+                        |> List.map (fun document -> document.Writes),
+                        Is.EqualTo [ 1; 1; 0; 0 ]
+                    )
+
+                    Assert.That(
+                        (project (eventsOf sharingSave))
+                            .LastRevealOperationId,
+                        Is.EqualTo(Some "branch-reveal-operation")
+                    )
+
+                    Assert.That(
+                        documents
+                        |> List.map (eventsOf >> List.head)
+                        |> Grace.Shared.Utilities.serialize,
+                        Is.EqualTo(Grace.Shared.Utilities.serialize createdBefore),
+                        "The Created events are unchanged."
+                    )
+
+                    Assert.That(
+                        Array.concat [ publishedFirst
+                                       publishedSecond
+                                       publishedThird ],
+                        Is.Empty
+                    ))
+            )
+        }
+
+    /// A caller's own Reveal of one Reference is still refused when it reuses a CorrelationId that Reference stored.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AnOrdinaryRevealStillRefusesAStoredCorrelationId() =
+        task {
+            let save = privateSave beforeReveal
+            let document = stored [ save ]
+            let references = keyed [ document ]
+            let sender = RecordingServiceBusSender 0
+            let answer = ref (Ok(GraceReturnValue.Create ReferenceDto.Default String.Empty))
+
+            do!
+                withGrains sender (branchDocument ()) references caughtUp (fun _ reference ->
+                    task {
+                        let! answered =
+                            (reference (fst references.Head)).Handle
+                                (ReferenceCommand.Reveal("one-reference", "test"))
+                                (EventMetadata.New save.Metadata.CorrelationId revealedBy)
+
+                        answer.Value <- answered
+                    }
+                    :> Task)
+
+            match answer.Value with
+            | Ok _ -> Assert.Fail "The Reveal was accepted."
+            | Error error ->
+                Assert.That(
+                    error.Error,
+                    Is.EqualTo(
+                        Grace.Shared.Validation.Errors.ReferenceError.getErrorMessage Grace.Shared.Validation.Errors.ReferenceError.DuplicateCorrelationId
+                    )
+                )
+
+            Assert.That(document.Writes, Is.Zero)
+            Assert.That(sender.Accepted, Is.Empty)
+        }
+
     /// Storage commits the write and its reply is lost. The subscriber reads the Reference back, finds it Public, and
     /// finishes without a second Revealed event.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
