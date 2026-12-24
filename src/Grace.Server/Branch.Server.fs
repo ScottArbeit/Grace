@@ -1905,27 +1905,26 @@ module Branch =
             let! branchReferences = getReferences branchDto.RepositoryId branchDto.BranchId Int32.MaxValue correlationId
             let! visibleReferences = filterVisibleReferenceWindowForBranch context branchDto -1 branchReferences
             let matchesByDirectoryVersionId = Dictionary<DirectoryVersionId, Grace.Types.Common.DirectoryVersion>()
-            let mutable referenceIndex = 0
 
-            while referenceIndex < visibleReferences.Length do
-                let referenceDto = visibleReferences[referenceIndex]
+            /// Multiple visible References can name the same DirectoryVersion.
+            let addMatch directoryVersion =
+                if directoryVersionMatchesHashQuery sha256Hash blake3Hash directoryVersion then
+                    matchesByDirectoryVersionId[directoryVersion.DirectoryVersionId] <- directoryVersion
+
+            for referenceDto in visibleReferences do
                 let directoryActorProxy = DirectoryVersion.CreateActorProxy referenceDto.DirectoryId branchDto.RepositoryId correlationId
-                let! directoryVersionDtos = directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
-                let mutable directoryIndex = 0
 
-                while directoryIndex < directoryVersionDtos.Length do
-                    let directoryVersion =
-                        directoryVersionDtos[directoryIndex]
-                            .DirectoryVersion
+                if includeOnlyReferenceRoots then
+                    // An empty recursive listing must not hide a matching root or resolve an ambiguous prefix.
+                    let! root = directoryActorProxy.Get correlationId
 
-                    if (not includeOnlyReferenceRoots
-                        || isReferenceRootDirectoryVersion directoryVersion)
-                       && directoryVersionMatchesHashQuery sha256Hash blake3Hash directoryVersion then
-                        matchesByDirectoryVersionId[directoryVersion.DirectoryVersionId] <- directoryVersion
+                    if isReferenceRootDirectoryVersion root.DirectoryVersion then
+                        addMatch root.DirectoryVersion
+                else
+                    let! directoryVersionDtos = directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
 
-                    directoryIndex <- directoryIndex + 1
-
-                referenceIndex <- referenceIndex + 1
+                    for dto in directoryVersionDtos do
+                        addMatch dto.DirectoryVersion
 
             let matches = matchesByDirectoryVersionId.Values.ToArray()
 
