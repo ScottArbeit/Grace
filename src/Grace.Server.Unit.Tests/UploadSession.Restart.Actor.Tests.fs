@@ -1029,7 +1029,16 @@ type UploadSessionRestartActorTests() =
             })
 
     /// Exercise the HTTP caller and both real actors with a controlled staging read and conditional final PUT.
-    [<TestCase("staging"); TestCase("shared"); TestCase("interrupted"); TestCase("put"); TestCase("hold"); TestCase("lost hold"); TestCase("abandon")>]
+    /// "closed" ends the session during the staging read, after the handler saw it active and before the actor decides.
+    /// A committed final PUT outlives the refusal and the retention cleanup, which deletes only this session's staging.
+    [<TestCase("closed");
+      TestCase("staging");
+      TestCase("shared");
+      TestCase("interrupted");
+      TestCase("put");
+      TestCase("hold");
+      TestCase("lost hold");
+      TestCase("abandon")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member this.ConfirmationAcrossDeadline(scenario: string) =
         let stored = storedEvents ()
@@ -1070,6 +1079,7 @@ type UploadSessionRestartActorTests() =
 
                 let mutable puts = 0
                 let mutable reads = 0
+                let mutable response = String.Empty
 
                 storage.Read <-
                     fun key ->
@@ -1078,6 +1088,12 @@ type UploadSessionRestartActorTests() =
                         if key = placement.ObjectKey then
                             reads <- reads + 1
                             if scenario = "staging" then now <- deadline
+
+                            if scenario = "closed" then
+                                (handle actor (UploadSessionCommand.Abandon "abandon") (metadata "abandon" now))
+                                    .GetAwaiter()
+                                    .GetResult()
+                                |> ignore
 
                         block.Payload
 
@@ -1116,7 +1132,8 @@ type UploadSessionRestartActorTests() =
 
                     let invoke () =
                         task {
-                            let! status, _ = invokeUpload session parameters Grace.Server.Storage.ConfirmContentBlockUpload
+                            let! status, body = invokeUpload session parameters Grace.Server.Storage.ConfirmContentBlockUpload
+                            response <- body
                             TestContext.Out.WriteLine($"{status} reads={reads} puts={puts}")
                             return status
                         }
@@ -1143,8 +1160,12 @@ type UploadSessionRestartActorTests() =
                     let! status = invoke ()
                     this.BlockEvents.AfterCommit <- ignore
 
+                    if scenario = "closed" then
+                        Assert.That(response, Does.Contain "UploadSession is waiting for cleanup and cannot be changed by ConfirmBlockUploaded.")
+
                     let noPut =
-                        scenario = "staging"
+                        scenario = "closed"
+                        || scenario = "staging"
                         || scenario = "hold"
                         || scenario = "lost hold"
 
@@ -1212,6 +1233,29 @@ type UploadSessionRestartActorTests() =
                     Assert.That(after.UploadHolds.Contains(repositoryId, sibling), Is.EqualTo shared)
                     Assert.That(storage.Existing.Contains finalKey, Is.EqualTo(not noPut))
                     Assert.That(storage.Deletes, Does.Not.Contain finalKey)
+
+                    // Restage through the old grant, then deliver the retention Reminder to a fresh activation.
+                    Assert.That(storage.Existing.Add placement.ObjectKey, Is.True, "The handler already removed staging")
+                    storage.Deletes.Clear()
+                    let retention = this.Reminders |> Seq.exactlyOne
+                    now <- retention.ReminderTime
+                    let! closing = activate ()
+
+                    let! cleaned =
+                        (closing :> IGraceReminderWithGuidKey)
+                            .ReceiveReminderAsync retention
+
+                    Assert.That(Result.isOk cleaned, Is.True, "The retention delivery")
+                    Assert.That(storage.Deletes, Is.EqualTo [| placement.ObjectKey |], "Keys deleted by the retention cleanup")
+                    Assert.That(storage.Existing, Is.EquivalentTo(if noPut then [] else [ finalKey ]), "What storage keeps")
+                    Assert.That(this.StoredBlock().UploadHolds.Contains owner, Is.False)
+
+                    Assert.That(
+                        this
+                            .StoredBlock()
+                            .UploadHolds.Contains(repositoryId, sibling),
+                        Is.EqualTo shared
+                    )
                 finally
                     Utilities.memoryCache.Remove cacheKey
             })
