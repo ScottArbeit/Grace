@@ -834,14 +834,19 @@ module ConnectTests =
     /// Runs with captured output for test scenarios.
     let private runWithCapturedOutput (args: string array) = captureOutput (fun () -> GraceCommand.main args)
 
-    /// Runs the supplied action with temp dir applied.
-    let private withTempDir (action: string -> unit) =
-        let tempDir = Path.Combine(Path.GetTempPath(), $"grace-cli-tests-{Guid.NewGuid():N}")
+    /// Runs the supplied action in a new directory below the parent, then restores the working directory and deletes it.
+    /// Refuses to start when Connect would find a configuration in a parent directory, which could belong to a user's workspace.
+    let private withTempDirUnder parent (action: string -> unit) =
+        let tempDir = Path.Combine(parent, $"grace-cli-tests-{Guid.NewGuid():N}")
         Directory.CreateDirectory(tempDir) |> ignore
         let originalDir = Environment.CurrentDirectory
 
         try
             Environment.CurrentDirectory <- tempDir
+
+            if configurationFileExists () then
+                invalidOp $"A parent directory of '{tempDir}' has a Grace configuration. Set TEMP to a directory outside every Grace workspace."
+
             action tempDir
         finally
             Environment.CurrentDirectory <- originalDir
@@ -851,6 +856,9 @@ module ConnectTests =
                     Directory.Delete(tempDir, true)
                 with
                 | _ -> ()
+
+    /// Runs the supplied action with temp dir applied.
+    let private withTempDir (action: string -> unit) = withTempDirUnder (Path.GetTempPath()) action
 
     /// Gets grace config path needed by the test scenario.
     let private getGraceConfigPath root = Path.Combine(root, ".grace", "graceconfig.json")
@@ -1080,6 +1088,50 @@ module ConnectTests =
         File.WriteAllText(getGraceConfigPath root + ".backup", "earlier backup")
         earlier
 
+    /// Runs Connect with a cancellation token, which GraceCommand.main does not accept.
+    let private connectWithToken (arguments: string array) cancellationToken =
+        captureOutput (fun () ->
+            let parsed = GraceCommand.fullRootCommand.Value.Parse arguments
+
+            Connect
+                .Connect()
+                .InvokeAsync(parsed, cancellationToken)
+                .GetAwaiter()
+                .GetResult())
+
+    /// Connect uses a configuration found in any parent directory, so a test must stop before it can reach a user's workspace.
+    [<Test>]
+    let ``test directory below a configured directory is refused before Connect runs`` () =
+        withTempDir (fun ancestor ->
+            withConnectServer
+                false
+                (fun _ _ -> None)
+                (fun server ->
+                    writeEarlierConfiguration ancestor |> ignore
+                    let before = directorySnapshot ancestor
+
+                    let refusal =
+                        try
+                            withTempDirUnder ancestor (fun _ ->
+                                Array.append
+                                    (connectArguments server)
+                                    [|
+                                        "--retrieve-default-branch"
+                                        "false"
+                                    |]
+                                |> runWithCapturedOutput
+                                |> ignore)
+
+                            None
+                        with
+                        | :? InvalidOperationException as ex -> Some ex.Message
+
+                    Assert.Multiple (fun () ->
+                        Assert.That(directorySnapshot ancestor, Is.EqualTo before, "The test changed the configured parent directory.")
+                        Assert.That(server.Requests, Is.Empty, "Connect ran below a configured parent directory.")
+                        Assert.That(refusal |> Option.defaultValue "", Does.Contain "parent directory")
+                        Assert.That(Environment.CurrentDirectory, Is.EqualTo ancestor))))
+
     /// A failure before selection writes nothing, with or without an earlier configuration, and the same command then succeeds.
     [<TestCase("sign-in", true, false)>]
     [<TestCase("sign-in", true, true)>]
@@ -1138,7 +1190,44 @@ module ConnectTests =
                 Assert.That(retried, Is.Zero, output)
                 Assert.That(File.Exists(Path.Combine(root, "one.bin")), Is.EqualTo retrieve)))
 
+    /// Cancelling unfiltered Connect while its last selection request succeeds writes nothing, and the same command then succeeds.
+    [<TestCase(true, false)>]
+    [<TestCase(true, true)>]
+    [<TestCase(false, false)>]
+    [<TestCase(false, true)>]
+    let ``unfiltered Connect writes nothing when cancelled during the Branch lookup`` (retrieve: bool, configured: bool) =
+        withTempDir (fun root ->
+            use cancellation = new CancellationTokenSource()
+
+            let cancelDuringBranchLookup route _ =
+                if route = "/branch/get" then cancellation.Cancel()
+                None
+
+            withConnectServer false cancelDuringBranchLookup (fun server ->
+                if configured then writeEarlierConfiguration root |> ignore
+
+                let arguments =
+                    [|
+                        "--retrieve-default-branch"
+                        string retrieve
+                    |]
+                    |> Array.append (connectArguments server)
+
+                let before = directorySnapshot root
+                let cancelled, output = connectWithToken arguments cancellation.Token
+
+                Assert.Multiple (fun () ->
+                    Assert.That(cancellation.IsCancellationRequested, Is.True)
+                    Assert.That(server.Requests |> Seq.last, Is.EqualTo "/branch/get")
+                    Assert.That(cancelled, Is.Not.Zero, $"Cancelled Connect reported success. {output}")
+                    Assert.That(directorySnapshot root, Is.EqualTo before, "Cancelled Connect changed the directory."))
+
+                let retried, output = runWithCapturedOutput arguments
+                Assert.That(retried, Is.Zero, output)
+                Assert.That(File.Exists(getGraceConfigPath root), Is.True)))
+
     /// A successful Connect saves every selected setting and keeps the earlier settings that it does not select.
+    /// GRACE_SERVER_URI is unset, so every request reaches the server only through --server-address.
     [<TestCase("filtered", false)>]
     [<TestCase("filtered", true)>]
     [<TestCase("unfiltered", false)>]
@@ -1155,6 +1244,7 @@ module ConnectTests =
                 (fun _ _ -> None)
                 (fun server ->
                     let expected = if configured then writeEarlierConfiguration root else GraceConfiguration()
+                    Environment.SetEnvironmentVariable("GRACE_SERVER_URI", null)
 
                     let exitCode, output =
                         [|
@@ -1242,14 +1332,7 @@ module ConnectTests =
 
                 let failed, error =
                     if failure = "cancelled" then
-                        captureOutput (fun () ->
-                            let parsed = GraceCommand.fullRootCommand.Value.Parse arguments
-
-                            Connect
-                                .Connect()
-                                .InvokeAsync(parsed, cancellation.Token)
-                                .GetAwaiter()
-                                .GetResult())
+                        connectWithToken arguments cancellation.Token
                     else
                         connect ()
 

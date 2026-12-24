@@ -1335,6 +1335,7 @@ module Connect =
                                         |> Option.defaultValue Guid.Empty
 
                                     if filtered.IsNone then
+                                        cancellationToken.ThrowIfCancellationRequested()
                                         ensureConfigurationFileExists ()
                                         updateConfigurationForCommand config
                                         reloadConfiguration ()
