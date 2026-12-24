@@ -449,6 +449,13 @@ function Write-Outcome {
         return
     }
 
+    # All of a PR's commits share one comment, and a push doesn't stop an older commit's run. The workflow runs one report
+    # at a time for each PR, so no other report can write after this check. A PR that merged still gets its result.
+    if ((Invoke-GitHub "repos/$Repository/pulls/$PullRequest").head.sha -ne $Head) {
+        Write-Host "PR #$PullRequest has a newer commit than $Head. Nothing to report."
+        return
+    }
+
     $comments = @(Invoke-GitHub "repos/$Repository/issues/$PullRequest/comments?per_page=100")
     $existing = $comments | Where-Object { $_.user.login -eq "github-actions[bot]" -and $_.body.StartsWith($commentMarker) } | Select-Object -First 1
     $comment = if ($existing) {
