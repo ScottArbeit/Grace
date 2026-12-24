@@ -31,8 +31,8 @@ type BranchReferenceDestinationActorTests() =
     let sha256Hash = "1260000000000000000000000000000000000000000000000000000000001260"
     let blake3Hash = "1260000000000000000000000000000000000000000000000000000000001261"
 
-    /// Branch A's durable stream: created with Save enabled.
-    let createdBranchA () =
+    /// Branch A's stored stream: created with the given visibility and Save enabled.
+    let createdBranchAWith visibility =
         let metadata = EventMetadata.New "branch-a-created" Grace.Shared.Constants.GraceSystemUser
         metadata.Properties[ "basedOnReferenceDto" ] <- Grace.Shared.Utilities.serialize ReferenceDto.Default
 
@@ -46,7 +46,7 @@ type BranchReferenceDestinationActorTests() =
                 organizationId,
                 repositoryId,
                 [ ReferenceType.Save ],
-                ResourceVisibility.Public,
+                visibility,
                 ResourceOwnership.RepositoryOwned,
                 UserId String.Empty
             )
@@ -56,6 +56,9 @@ type BranchReferenceDestinationActorTests() =
                 ({ Event = created; Metadata = metadata }: BranchEvent)
             ]
         )
+
+    /// Branch A's stored stream when it is Public.
+    let createdBranchA () = createdBranchAWith ResourceVisibility.Public
 
     /// A Save on Branch A goes through the real Branch grain, and the Reference Create it sends names Branch A.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
@@ -374,6 +377,223 @@ type BranchReferenceDestinationActorTests() =
                         |> Array.map (fun branchEvent -> Grace.Shared.Utilities.getDiscriminatedUnionCaseName branchEvent.Event),
                         Is.EqualTo([| "Created"; "NameSet" |])
                     ))
+            )
+        }
+
+    /// Issue #1521: Branch Reveal will compare each Reference's stored Created timestamp with the stored Branch event's
+    /// timestamp, and exclude References a PromotionSet created. PublishDefault is the only command that makes a Branch
+    /// Public today. The real Branch and Reference grains store both sides here, and every fact is read back from the
+    /// stored documents, so a rounded timestamp, or a CreatedAt that a later event moved, fails.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.StoredReferencesKeepTheirCreatedTimestampAndOriginWhenTheBranchBecomesPublic() =
+        task {
+            let publishedAt = NodaTime.Instant.FromUtc(2026, 12, 24, 9, 0, 5)
+            let before = publishedAt.PlusNanoseconds(-1L)
+            let after = publishedAt.PlusNanoseconds(1L)
+            let revealedAt = publishedAt.Plus(NodaTime.Duration.FromMinutes 1L)
+            let promotionSetId = Guid.Parse("15210000-0000-4000-8000-0000000000a0")
+            let referenceIdFor (n: int) = Guid.Parse($"15210000-0000-4000-8000-0000000000{n:D2}")
+            let saveBefore, saveEqual, saveAfter = referenceIdFor 1, referenceIdFor 2, referenceIdFor 3
+            let assignBefore, promotionSetBefore, saveOnPublicBranch = referenceIdFor 4, referenceIdFor 5, referenceIdFor 6
+
+            let metadataAt timestamp correlationId = { EventMetadata.New correlationId "user:branch-a-writer" with Timestamp = timestamp }
+
+            /// A grain document stored and loaded through the serializer Cosmos grain storage uses.
+            let storedEvents () =
+                StoredGrainDocument<List<'Event>>(
+                    (fun events -> box (ActorTestHarness.toCosmosGrainDocument events)),
+                    (fun stored -> ActorTestHarness.fromCosmosGrainDocument<List<'Event>> (unbox<string> stored)),
+                    (fun () -> List<'Event>())
+                )
+
+            let branchDocument: StoredGrainDocument<List<BranchEvent>> = storedEvents ()
+            branchDocument.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (createdBranchAWith ResourceVisibility.Private)))
+            let referenceDocuments = Dictionary<Guid, StoredGrainDocument<List<ReferenceEvent>>>()
+            let referenceGrains = Dictionary<Guid, IRecordingReferenceActor>()
+
+            let directoryVersion =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDirectoryVersionActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "Get" ->
+                        let root =
+                            DirectoryVersion.CreateWithHashes
+                                directoryVersionId
+                                ownerId
+                                organizationId
+                                repositoryId
+                                Grace.Shared.Constants.RootDirectoryPath
+                                sha256Hash
+                                blake3Hash
+                                (List<DirectoryVersionId>())
+                                (List<FileVersion>())
+                                0L
+
+                        box (Task.FromResult { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = root })
+                    | name -> failwith $"Unexpected DirectoryVersion call {name}.")
+
+            let exactRelationships =
+                ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore> (fun methodInfo _ ->
+                    failwith $"Unexpected exact relationship call {methodInfo.Name}.")
+
+            let turns = SimulatedGrainTurns("branch-a-publication", TimeSpan.FromSeconds 30.0)
+            let directoryTurns = SimulatedGrainTurns("directoryversion", TimeSpan.FromSeconds 30.0)
+            let grainId (grainType: string) (key: Guid) = GrainId.Create(GrainType.Create grainType, GrainIdKeyExtensions.CreateGuidKey key)
+
+            let unusedFactory = ActorTestHarness.grainFactory (fun grainInterface _ -> failwith $"Unexpected grain {grainInterface.Name}.")
+
+            /// Activates the real Reference grain for a key once, over its own stored document. It finds other grains through
+            /// the process-wide factory that withActorContext sets, not through the one attached here.
+            let reference (key: Guid) : IRecordingReferenceActor =
+                match referenceGrains.TryGetValue key with
+                | true, existing -> existing
+                | _ ->
+                    let document = storedEvents ()
+                    let grain = Grace.Actors.Reference.ReferenceActor(document.Activate(), exactRelationships)
+                    ActorTestHarness.attachGrain grain (grainId "referenceactor" key) unusedFactory ignore
+
+                    (grain.OnActivateAsync CancellationToken.None)
+                        .GetAwaiter()
+                        .GetResult()
+
+                    referenceDocuments[key] <- document
+                    referenceGrains[key] <- ActorTestHarness.turnGated<IRecordingReferenceActor> turns (grainId "referenceactor" key) grain
+                    referenceGrains[key]
+
+            let factory =
+                ActorTestHarness.grainFactory (fun grainInterface key ->
+                    if grainInterface = typeof<Grace.Actors.Interfaces.IReferenceActor> then
+                        box (reference (unbox<Guid> key))
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IDirectoryVersionActor> then
+                        box (
+                            ActorTestHarness.turnGated<IGatedDirectoryVersionActor>
+                                directoryTurns
+                                (grainId "directoryversion" directoryVersionId)
+                                directoryVersion
+                        )
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            let mutable published = Unchecked.defaultof<GraceResult<string>>
+            let mutable revealed = Unchecked.defaultof<GraceResult<ReferenceDto>>
+
+            do!
+                ActorTestHarness.withActorContext factory (fun () ->
+                    task {
+                        let grain = Grace.Actors.Branch.BranchActor(branchDocument.Activate())
+                        ActorTestHarness.attachGrain grain (grainId "branchactor" branchA) factory ignore
+                        do! grain.OnActivateAsync CancellationToken.None
+                        let branch = grain :> Grace.Actors.Interfaces.IBranchActor
+
+                        /// The Reference is stored before its Created event is sent to Service Bus, which has no settings here.
+                        let expectOnlyPublicationToFail name (result: Result<'T, GraceError>) =
+                            match result with
+                            | Ok _ -> Assert.Fail($"{name} was expected to fail at Service Bus publication.")
+                            | Error error ->
+                                Assert.That(
+                                    error.Exception.Message,
+                                    Does.Contain("Reference Created publication requires Azure Service Bus"),
+                                    $"{name}: {error}"
+                                )
+
+                        let save referenceId timestamp =
+                            task {
+                                let command = BranchCommand.Save(referenceId, directoryVersionId, sha256Hash, blake3Hash, ReferenceText "save", None)
+                                let! result = branch.Handle command (metadataAt timestamp $"save-{referenceId}")
+                                expectOnlyPublicationToFail $"Save {referenceId}" result
+                            }
+
+                        // The Branch grain handles every one of these while the Branch is still Private.
+                        do! save saveBefore before
+                        do! save saveEqual publishedAt
+                        do! save saveAfter after
+
+                        let assign = BranchCommand.Assign(assignBefore, directoryVersionId, sha256Hash, blake3Hash, ReferenceText "assign")
+                        let! assigned = branch.Handle assign (metadataAt before "assign")
+                        expectOnlyPublicationToFail "Assign" assigned
+
+                        // A PromotionSet sends Create straight to the Reference grain, with these links and its own visibility.
+                        let promotionSetMetadata = metadataAt before "promotion-set-apply"
+                        promotionSetMetadata.Properties[ "InheritedVisibility" ] <- $"{ResourceVisibility.Private}"
+
+                        let! created =
+                            (reference promotionSetBefore).Handle
+                                (ReferenceCommand.Create(
+                                    promotionSetBefore,
+                                    ownerId,
+                                    organizationId,
+                                    repositoryId,
+                                    branchA,
+                                    directoryVersionId,
+                                    sha256Hash,
+                                    blake3Hash,
+                                    ReferenceType.Promotion,
+                                    ReferenceText "promotion set step",
+                                    [
+                                        ReferenceLinkType.IncludedInPromotionSet promotionSetId
+                                        ReferenceLinkType.PromotionSetTerminal promotionSetId
+                                    ],
+                                    None
+                                ))
+                                promotionSetMetadata
+
+                        Assert.That(created |> Result.isOk, Is.True, $"{created}")
+
+                        let publish = BranchCommand.PublishDefault(ownerId, organizationId, repositoryId, branchA, BranchName "branch-a")
+                        let! publishResult = branch.Handle publish (metadataAt publishedAt "publish")
+                        published <- publishResult
+
+                        do! save saveOnPublicBranch after
+
+                        let! revealResult = (reference saveBefore).Handle (ReferenceCommand.Reveal("reveal", "test")) (metadataAt revealedAt "reveal")
+                        revealed <- revealResult
+                    }
+                    :> Task)
+
+            let load (document: StoredGrainDocument<List<'Event>>) =
+                ActorTestHarness.fromCosmosGrainDocument<List<'Event>> (unbox<string> document.Document.Value)
+
+            let storedPublication =
+                load branchDocument
+                |> Seq.filter (fun branchEvent -> branchEvent.Event = BranchEventType.VisibilitySet ResourceVisibility.Public)
+                |> Seq.exactlyOne
+
+            /// Reads one Reference from storage: its first event's time relative to the publication, then its projection.
+            let stored referenceId =
+                let events = load referenceDocuments[referenceId]
+
+                let projected =
+                    events
+                    |> Seq.fold (fun dto referenceEvent -> ReferenceDto.UpdateDto referenceEvent dto) ReferenceDto.Default
+
+                Assert.That(projected.CreatedAt, Is.EqualTo(events[0].Metadata.Timestamp), $"CreatedAt of {referenceId}")
+
+                sign (
+                    events[0]
+                        .Metadata.Timestamp.CompareTo storedPublication.Metadata.Timestamp
+                ),
+                projected
+
+            let assertStored referenceId (expectedOrder: int) (expectedVisibility: ResourceVisibility) (expectedPromotionSet: PromotionSetId option) =
+                let order, projected = stored referenceId
+                Assert.That(order, Is.EqualTo expectedOrder, $"Created time of {referenceId} relative to the Branch event")
+                Assert.That(projected.Visibility, Is.EqualTo expectedVisibility, $"Visibility of {referenceId}")
+                Assert.That(Grace.Actors.Branch.tryGetPromotionSetId projected, Is.EqualTo expectedPromotionSet, $"PromotionSet of {referenceId}")
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(published |> Result.isOk, Is.True, $"{published}")
+                    Assert.That(revealed |> Result.isOk, Is.True, $"{revealed}")
+                    Assert.That(storedPublication.Metadata.Timestamp, Is.EqualTo publishedAt)
+
+                    assertStored saveEqual 0 ResourceVisibility.Private None
+                    assertStored saveAfter 1 ResourceVisibility.Private None
+                    assertStored assignBefore -1 ResourceVisibility.Private None
+                    assertStored promotionSetBefore -1 ResourceVisibility.Private (Some promotionSetId)
+                    assertStored saveOnPublicBranch 1 ResourceVisibility.Public None
+
+                    // A later Reveal changes visibility and UpdatedAt, never the Created time.
+                    assertStored saveBefore -1 ResourceVisibility.Public None
+                    Assert.That((snd (stored saveBefore)).UpdatedAt, Is.EqualTo(Some revealedAt)))
             )
         }
 
