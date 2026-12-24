@@ -1,5 +1,6 @@
 namespace Grace.Server.Unit.Tests
 
+open Giraffe
 open Grace.Actors
 open Grace.Actors.Interfaces
 open Grace.Server.ManifestContributionAccounting
@@ -12,6 +13,8 @@ open Grace.Types.DirectoryVersion
 open Grace.Types.ManifestContributionAccounting
 open Grace.Types.Reference
 open Grace.Types.Reminder
+open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.DependencyInjection
 open NodaTime
 open NUnit.Framework
 open Orleans.Runtime
@@ -3457,6 +3460,386 @@ type ManifestContributionAccountingServerTests() =
             match answered.Value with
             | Some result -> Assert.That(Result.isOk result, Is.True, $"The reminder answered {result}.")
             | None -> Assert.Fail("The reminder never answered.")
+        }
+
+    /// #1398: a blocked PromotionSet's conflicts are read through `/promotion-set/get` by the root IDs it recorded, after
+    /// its input Reference is physically deleted and the root's reclaim is delivered. While another Reference holds that
+    /// root, the caller gets the submitted file's original hashes. With no other holder the root and its child are gone,
+    /// and the answer says the incoming version is unavailable instead of substituting another one. The holder is an
+    /// ordinary ReferenceRoot: a PromotionSet doesn't retain its own roots yet.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ConflictInspectionReadsRecordedRootsAfterTheInputReferenceIsDeleted(anotherReferenceHoldsRoot: bool) =
+        task {
+            let correlationId = "input-reference-deleted"
+            let metadata = EventMetadata.New correlationId "unit-test"
+            let promotionSetId = Guid.NewGuid()
+            let path = RelativePath "nested/private.bin"
+
+            /// Stores a root whose nested child holds the conflicting file, and returns the root's and child's documents.
+            let storeTree rootId (hash: string) =
+                let childId = Guid.NewGuid()
+                let file = FileVersion.CreateWithHashes path (Sha256Hash hash) (Blake3Hash hash) "" true 4L
+                let child = nestedDirectoryVersionDto childId (RelativePath "nested") (List<DirectoryVersionId>()) (List<FileVersion>([ file ]))
+                let root = nestedDirectoryVersionDto rootId (RelativePath ".") (List<DirectoryVersionId>([ childId ])) (List<FileVersion>())
+
+                [ root; child ]
+                |> List.map (fun dto ->
+                    dto.DirectoryVersion.DirectoryVersionId,
+                    directoryVersionDocument [ { Event = DirectoryVersionEventType.Created dto.DirectoryVersion; Metadata = metadata } ])
+
+            let baseHash, accumulatedHash, incomingHash = String.replicate 64 "1", String.replicate 64 "2", String.replicate 64 "3"
+            let baseRootId, accumulatedRootId, incomingRootId = Guid.NewGuid(), Guid.NewGuid(), currentDirectoryVersionId
+            let incomingTree = storeTree incomingRootId incomingHash
+
+            let directoryDocuments =
+                dict (
+                    storeTree baseRootId baseHash
+                    @ storeTree accumulatedRootId accumulatedHash
+                      @ incomingTree
+                )
+
+            let rootEdge holder = ExactRelationship.ReferenceRoot { RepositoryId = repositoryId; RootDirectoryVersionId = incomingRootId; ReferenceId = holder }
+
+            let childEdge =
+                ExactRelationship.ParentChild
+                    { RepositoryId = repositoryId; ParentDirectoryVersionId = incomingRootId; ChildDirectoryVersionId = fst incomingTree[1] }
+
+            let present = HashSet<ExactRelationship>([ rootEdge referenceId; childEdge ])
+
+            if anotherReferenceHoldsRoot then
+                present.Add(rootEdge (Guid.NewGuid())) |> ignore
+
+            let exactRelationships = inMemoryExactStore present
+
+            let storedReference =
+                referenceDocument [ {
+                                        Event =
+                                            ReferenceEventType.Created(
+                                                referenceId,
+                                                ownerId,
+                                                organizationId,
+                                                repositoryId,
+                                                branchId,
+                                                incomingRootId,
+                                                Sha256Hash $"sha-{incomingRootId:N}",
+                                                Blake3Hash $"b3-{incomingRootId:N}",
+                                                ReferenceType.Promotion,
+                                                ReferenceText "submitted",
+                                                [],
+                                                System.Text.Json.Serialization.Skippable.Skip
+                                            )
+                                        Metadata = metadata
+                                    }
+                                    { Event = ReferenceEventType.LogicalDeleted(true, "Branch is being deleted."); Metadata = metadata } ]
+
+            let reclaims = Queue<ReminderDto>()
+            let factory = ref Unchecked.defaultof<Orleans.IGrainFactory>
+            let mutable promotionSet = Unchecked.defaultof<IPromotionSetActor>
+
+            /// Every call loads the stored document into a new activation, as it would after a restart.
+            let activateDirectoryVersion (directoryVersionId: DirectoryVersionId) =
+                let grain =
+                    DirectoryVersionActor.DirectoryVersionActor(
+                        directoryDocuments[directoryVersionId]
+                            .Activate(),
+                        exactRelationships
+                    )
+
+                ActorTestHarness.attachGrain
+                    grain
+                    (GrainId.Create(GrainType.Create("directoryversion"), GrainIdKeyExtensions.CreateGuidKey(directoryVersionId)))
+                    factory.Value
+                    ignore
+
+                (grain.OnActivateAsync CancellationToken.None)
+                    .GetAwaiter()
+                    .GetResult()
+
+                grain :> IDirectoryVersionActor
+
+            let activateReference () =
+                task {
+                    let grain = Grace.Actors.Reference.ReferenceActor(storedReference.Activate(), exactRelationships)
+
+                    ActorTestHarness.attachGrain
+                        grain
+                        (GrainId.Create(GrainType.Create("reference"), GrainIdKeyExtensions.CreateGuidKey(referenceId)))
+                        factory.Value
+                        ignore
+
+                    do! grain.OnActivateAsync CancellationToken.None
+                    return grain :> IReferenceActor
+                }
+
+            // No Reference grain is reachable, so an inspection that needs the original Reference fails.
+            factory.Value <-
+                ActorTestHarness.grainFactory (fun grainInterface key ->
+                    let key = unbox<Guid> key
+                    let grainId = GrainId.Create(GrainType.Create(grainInterface.Name), GrainIdKeyExtensions.CreateGuidKey(key))
+                    let turns = SimulatedGrainTurns(string grainId, TimeSpan.FromSeconds 5.0)
+
+                    if grainInterface = typeof<IDirectoryVersionActor> then
+                        box (ActorTestHarness.turnGated<IGatedDirectoryVersionActor> turns grainId (activateDirectoryVersion key))
+                    elif grainInterface = typeof<IPromotionSetActor>
+                         && key = promotionSetId then
+                        box promotionSet
+                    elif grainInterface = typeof<IBranchActor> then
+                        box (
+                            ActorTestHarness.turnGated<IGatedBranchActor>
+                                turns
+                                grainId
+                                (ActorTestHarness.dispatchProxy<IBranchActor> (fun methodInfo _ ->
+                                    match methodInfo.Name with
+                                    | "MarkForRecompute" -> box Task.CompletedTask
+                                    | name -> failwith $"Unexpected branch call {name}."))
+                        )
+                    elif grainInterface = typeof<IReminderActor> then
+                        box (
+                            ActorTestHarness.turnGated<IGatedReminderActor>
+                                turns
+                                grainId
+                                (ActorTestHarness.dispatchProxy<IReminderActor> (fun methodInfo arguments ->
+                                    match methodInfo.Name with
+                                    | "GetOrAdd" ->
+                                        let reminder = unbox<ReminderDto> arguments[0]
+                                        reclaims.Enqueue reminder
+                                        box (Task.FromResult reminder)
+                                    | name -> failwith $"Unexpected reminder call {name}."))
+                        )
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            /// Loads the PromotionSet from its stored events.
+            let activatePromotionSet (events: Grace.Actors.PromotionSet.StoredPromotionSetEvent list) =
+                task {
+                    let document =
+                        StoredGrainDocument<ResizeArray<Grace.Actors.PromotionSet.StoredPromotionSetEvent>>(
+                            (fun state -> box (ActorTestHarness.toCosmosGrainDocument state)),
+                            (fun json -> ActorTestHarness.fromCosmosGrainDocument (unbox<string> json)),
+                            (fun () -> ResizeArray())
+                        )
+
+                    document.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (ResizeArray events)))
+                    let grain = Grace.Actors.PromotionSet.PromotionSetActor(document.Activate())
+                    ActorTestHarness.attachGrain grain (GrainId.Create("promotionset", string promotionSetId)) factory.Value ignore
+                    do! grain.OnActivateAsync CancellationToken.None
+                    promotionSet <- grain
+                }
+
+            /// Reads the conflicts through the server's route handler as a caller who has only RepositoryRead.
+            let inspect () =
+                task {
+                    use activity = new Diagnostics.Activity("inspect")
+                    activity.Start() |> ignore
+
+                    let evaluator =
+                        { new Grace.Server.Security.IGracePermissionEvaluator with
+                            member _.CheckForRouteAsync(_, _, _, _) = failwith "Unexpected route check."
+                            member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Unexpected visibility check."
+                            member _.ReadScopeAssignmentsAsync(_, _) = failwith "Unexpected assignment read."
+
+                            member _.CheckAsync(_, _, operation, _) =
+                                Task.FromResult(
+                                    Grace.Server.Security.Decided(
+                                        if operation = Grace.Types.Authorization.Operation.RepositoryRead then
+                                            Grace.Types.Authorization.Allowed "read"
+                                        else
+                                            Grace.Types.Authorization.Denied "no access"
+                                    )
+                                )
+                        }
+
+                    use services =
+                        ServiceCollection()
+                            .AddGiraffe()
+                            .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                            .AddSingleton<Grace.Server.Security.IGracePermissionEvaluator>(evaluator)
+                            .BuildServiceProvider()
+
+                    let context = DefaultHttpContext()
+                    context.RequestServices <- services
+                    context.Request.Method <- "POST"
+                    context.Request.Path <- PathString "/promotion-set/get"
+                    context.Request.ContentType <- "application/json"
+                    context.Items[ Constants.CorrelationId ] <- "inspect"
+
+                    context.Items[ nameof GraceIds ] <-
+                        { GraceIds.Default with
+                            OwnerId = ownerId
+                            OwnerIdString = string ownerId
+                            OrganizationId = organizationId
+                            OrganizationIdString = string organizationId
+                            RepositoryId = repositoryId
+                            RepositoryIdString = string repositoryId
+                            CorrelationId = "inspect"
+                        }
+
+                    let request: PromotionSet.ConflictInspectionRequest = { BlockedCorrelationId = "blocked"; Offset = 0; PageSize = 100; Path = "" }
+
+                    let parameters =
+                        Parameters.PromotionSet.GetPromotionSetParameters(PromotionSetId = string promotionSetId, ConflictInspection = Some request)
+
+                    context.Request.Body <- new IO.MemoryStream(Text.Json.JsonSerializer.SerializeToUtf8Bytes(parameters, Constants.JsonSerializerOptions))
+                    use output = new IO.MemoryStream()
+                    context.Response.Body <- output
+                    let! _ = Grace.Server.PromotionSet.Get earlyReturn context
+                    let body = Text.Encoding.UTF8.GetString(output.ToArray())
+                    Assert.That(context.Response.StatusCode, Is.EqualTo 200, body)
+                    let response = deserialize<GraceReturnValue<PromotionSet.PromotionSetDto>> body
+                    return deserialize<PromotionSet.ConflictInspection> (serialize response.Properties["ConflictInspection"])
+                }
+
+            /// Requires the complete inventory, with the hash each recorded root held.
+            let assertOriginalContent (inspection: PromotionSet.ConflictInspection) =
+                Assert.That(inspection.Complete, Is.True, $"{inspection.Recovery}")
+                let entry = List.exactlyOne inspection.Entries
+                Assert.That(entry.RelativePath, Is.EqualTo(string path))
+                Assert.That(entry.Kind, Is.EqualTo "modify/modify")
+                Assert.That(entry.BaseSha256, Is.EqualTo(Some baseHash))
+                Assert.That(entry.AccumulatedSha256, Is.EqualTo(Some accumulatedHash))
+                Assert.That(entry.IncomingSha256, Is.EqualTo(Some incomingHash))
+
+            do!
+                ActorTestHarness.withActorContext factory.Value (fun () ->
+                    task {
+                        let previousProvider = Context.actorStateStorageProvider
+
+                        try
+                            Context.setActorStateStorageProvider ActorStateStorageProvider.Unknown
+
+                            let stored correlationId event : Grace.Actors.PromotionSet.StoredPromotionSetEvent =
+                                {
+                                    Event = event
+                                    Metadata = EventMetadata.New correlationId "unit-test"
+                                    BlockedDetails = System.Text.Json.Serialization.Skippable.Skip
+                                }
+
+                            let submitted =
+                                [
+                                    stored
+                                        "create"
+                                        (PromotionSet.PromotionSetEventType.Created(
+                                            promotionSetId,
+                                            ownerId,
+                                            organizationId,
+                                            repositoryId,
+                                            Guid.NewGuid(),
+                                            Visibility.ResourceVisibility.Public,
+                                            Visibility.ResourceOwnership.RepositoryOwned,
+                                            None
+                                        ))
+                                    stored
+                                        "submit"
+                                        (PromotionSet.PromotionSetEventType.InputPromotionsUpdated [ {
+                                                                                                         BranchId = branchId
+                                                                                                         ReferenceId = referenceId
+                                                                                                         DirectoryVersionId = incomingRootId
+                                                                                                     } ])
+                                ]
+
+                            // Replay assigns the step ID that the blocked computation names.
+                            do! activatePromotionSet submitted
+                            let! pending = promotionSet.Get "step"
+
+                            let blocked =
+                                { stored
+                                      "blocked"
+                                      (PromotionSet.PromotionSetEventType.Blocked(
+                                          PromotionSet.PromotionSetBlockedReason.BinaryConflictRequiresManualOverride,
+                                          None
+                                      )) with
+                                    BlockedDetails =
+                                        System.Text.Json.Serialization.Skippable.Include
+                                            {
+                                                StepId = (List.exactlyOne pending.Steps).StepId
+                                                Paths = [ path ]
+                                                TotalCount = 1
+                                                Inputs =
+                                                    System.Text.Json.Serialization.Skippable.Include
+                                                        { Base = baseRootId; Accumulated = accumulatedRootId; Incoming = incomingRootId }
+                                            }
+                                }
+
+                            let history =
+                                submitted
+                                @ [
+                                    stored "recompute" (PromotionSet.PromotionSetEventType.RecomputeStarted(Guid.NewGuid()))
+                                    blocked
+                                ]
+
+                            do! activatePromotionSet history
+                            let! before = inspect ()
+                            assertOriginalContent before
+
+                            let deletion =
+                                ReminderDto.CreateWithId
+                                    (Guid.NewGuid())
+                                    Grace.Actors.Constants.ActorName.Reference
+                                    $"reference/{referenceId:N}"
+                                    ownerId
+                                    organizationId
+                                    repositoryId
+                                    ReminderTypes.PhysicalDeletion
+                                    (getCurrentInstant ())
+                                    (ReminderState.ReferencePhysicalDeletion
+                                        {
+                                            RepositoryId = repositoryId
+                                            BranchId = branchId
+                                            DirectoryVersionId = incomingRootId
+                                            Sha256Hash = Sha256Hash $"sha-{incomingRootId:N}"
+                                            Blake3Hash = Blake3Hash $"b3-{incomingRootId:N}"
+                                            DeleteReason = "Branch is being deleted."
+                                            CorrelationId = correlationId
+                                        })
+                                    correlationId
+
+                            let! reference = activateReference ()
+                            let! deleted = reference.ReceiveReminderAsync deletion
+                            Assert.That(Result.isOk deleted, Is.True, $"The Reference's deletion answered {deleted}.")
+                            Assert.That(storedReference.Document.IsNone, Is.True, "The input Reference is physically deleted.")
+                            Assert.That(present.Contains(rootEdge referenceId), Is.False, "The input Reference no longer holds the root.")
+
+                            // Deliver the root's reclaim, then any child reclaim it hands off.
+                            let delivered = List<DirectoryVersionId>()
+
+                            while reclaims.Count > 0 do
+                                let reminder = reclaims.Dequeue()
+
+                                let directoryVersionId =
+                                    incomingTree
+                                    |> List.map fst
+                                    |> List.find (fun id -> reminder.ActorId.EndsWith($"{id:N}", StringComparison.OrdinalIgnoreCase))
+
+                                let! reclaimed =
+                                    (activateDirectoryVersion directoryVersionId)
+                                        .ReceiveReminderAsync reminder
+
+                                Assert.That(Result.isOk reclaimed, Is.True, $"The reclaim answered {reclaimed}.")
+                                delivered.Add directoryVersionId
+
+                            // A restarted PromotionSet has only its stored events to read from.
+                            do! activatePromotionSet history
+                            let! after = inspect ()
+
+                            if anotherReferenceHoldsRoot then
+                                assertOriginalContent after
+                                Assert.That(delivered, Is.EqualTo<DirectoryVersionId array>([| incomingRootId |]), "The held root hands its child no reclaim.")
+                            else
+                                Assert.That(delivered, Is.EqualTo<DirectoryVersionId list>(List.map fst incomingTree), "The root and its child are reclaimed.")
+
+                                for _, document in incomingTree do
+                                    Assert.That(document.Document.IsNone, Is.True, "Nothing is stored for the reclaimed tree.")
+
+                                Assert.That(after.Complete, Is.False, "A missing input is never reported as a complete answer.")
+                                Assert.That(after.Recovery.Value, Does.Contain "The incoming DirectoryVersion or a descendant is unavailable.")
+                                let entry = List.exactlyOne after.Entries
+                                Assert.That(entry.RelativePath, Is.EqualTo(string path), "The saved path is still reported.")
+                                Assert.That(entry.IncomingSha256, Is.EqualTo(None: string option), "No other version stands in for the submitted file.")
+                        finally
+                            Context.setActorStateStorageProvider previousProvider
+                    })
         }
 
     /// #1158: the reclaim's incoming check follows a page's continuation token. Cosmos can answer a partition query
