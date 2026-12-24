@@ -2254,6 +2254,98 @@ module LocalStateDbTests =
                 corruptAfter |> should equal (corruptBefore + 1)
             })
 
+    /// Verifies that two processes that find an obsolete schema wait for a third that holds the initialization lock, then upgrade once and keep the original.
+    [<Test>]
+    let ``competing processes upgrade an obsolete database once after the lock holder dies`` () =
+        withTempDir (fun root configuration ->
+            task {
+                match tryGetWorkerCommand () with
+                | None -> Assert.Ignore("Worker binary was not found; build the solution before running this test.")
+                | Some worker ->
+                    let dbPath = configuration.GraceStatusFile
+                    let writesPerProcess = 25
+                    seedSchemaVersionOnly dbPath "12"
+
+                    do
+                        use connection = openRawConnection dbPath
+                        executeNonQuery connection "INSERT INTO meta (key, value) VALUES ('original_marker', 'keep-me');"
+
+                    SqliteConnection.ClearAllPools()
+                    let originalBytes = File.ReadAllBytes(dbPath)
+
+                    /// Starts one worker process with redirected error output.
+                    let startWorker (arguments: string) =
+                        let startInfo = ProcessStartInfo(worker.FileName, $"{worker.ArgumentsPrefix} {arguments}")
+                        startInfo.RedirectStandardError <- true
+                        startInfo.UseShellExecute <- false
+                        startInfo.CreateNoWindow <- true
+                        Process.Start(startInfo)
+
+                    let processes = List<Process>()
+
+                    try
+                        let readyFile = Path.Combine(root, "lock-held.txt")
+                        let holder = startWorker $"hold-file-lease \"{dbPath}.init.lock\" \"{readyFile}\""
+                        processes.Add(holder)
+
+                        let holderStarted = SpinWait.SpinUntil((fun () -> File.Exists(readyFile)), 30000)
+                        holderStarted |> should equal true
+
+                        let competitors = Array.init 2 (fun _ -> startWorker $"\"{dbPath}\" {Guid.NewGuid()} root-hash root-blake3 {writesPerProcess}")
+                        processes.AddRange(competitors)
+
+                        // Both processes normally reach local-state startup well within this time.
+                        do! Task.Delay(3000)
+
+                        getCorruptBackups dbPath |> should be Empty
+
+                        // An obsolete database must stay untouched while another process holds the lock.
+                        (snapshotFile dbPath |> Option.map fst)
+                        |> should equal (Some originalBytes)
+
+                        holder.Kill()
+
+                        for competitor in competitors do
+                            let! errorOutput =
+                                competitor
+                                    .StandardError
+                                    .ReadToEndAsync()
+                                    .WaitAsync(TimeSpan.FromSeconds(60.0))
+
+                            do!
+                                competitor
+                                    .WaitForExitAsync()
+                                    .WaitAsync(TimeSpan.FromSeconds(60.0))
+
+                            Assert.That(competitor.ExitCode, Is.EqualTo(0), errorOutput)
+                    finally
+                        for proc in processes do
+                            if not proc.HasExited then
+                                proc.Kill(true)
+                                proc.WaitForExit()
+
+                            proc.Dispose()
+
+                    use upgraded = openRawConnection dbPath
+
+                    executeScalarString upgraded "SELECT value FROM meta WHERE key = 'schema_version';"
+                    |> should equal LocalStateDb.SchemaVersion
+
+                    // Each write advances the revision once, so a smaller number means a committed write was lost.
+                    executeScalarString upgraded "SELECT value FROM meta WHERE key = 'LocalStatusRevision';"
+                    |> should equal (string (2 * writesPerProcess))
+
+                    let backups = getCorruptBackups dbPath
+                    backups.Length |> should equal 1
+                    use original = openRawConnection backups[0]
+
+                    executeScalarString original "SELECT value FROM meta WHERE key = 'schema_version';"
+                    |> should equal "12"
+
+                    executeScalarString original "SELECT value FROM meta WHERE key = 'original_marker';"
+                    |> should equal "keep-me"
+            })
+
     /// Verifies that ensure db initialized recreates db when Watch recovery metadata is malformed.
     [<TestCase("not-a-number")>]
     [<TestCase("-1")>]
