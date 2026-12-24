@@ -1376,3 +1376,209 @@ type WorkItemTextAcceptanceActorTests() =
                     let! afterRejections = accepted reactivated
                     Assert.That(afterRejections, Is.EqualTo((originalBytes, 1L)))
                 })
+
+/// Holds one Artifact payload in memory. `submit` decides what a PUT without overwrite does, and `read` what a download returns.
+type private ScriptedArtifactBlob(submit: byte array -> unit, read: unit -> byte array) =
+    inherit Azure.Storage.Blobs.BlobClient()
+
+    override _.UploadAsync(stream: IO.Stream, overwrite: bool, _: Threading.CancellationToken) =
+        Assert.That(overwrite, Is.False)
+        use bytes = new IO.MemoryStream()
+        stream.CopyTo bytes
+        submit (bytes.ToArray())
+        Task.FromResult(Azure.Response.FromValue(Azure.Storage.Blobs.Models.BlobsModelFactory.BlobContentInfo(eTag = Azure.ETag "created"), null))
+
+    override _.DownloadContentAsync() =
+        Task.FromResult(Azure.Response.FromValue(Azure.Storage.Blobs.Models.BlobsModelFactory.BlobDownloadResult(content = BinaryData(read ())), null))
+
+/// Checks what AddSummary accepts as a stored payload when the Artifact's recorded Size exists before its upload succeeds.
+[<NonParallelizable>]
+type WorkItemSummaryPayloadActorTests() =
+
+    /// Keeps one actor's events as the grain document JSON that each new activation reads.
+    let storedEvents () =
+        StoredGrainDocument<List<'T>>(
+            (ActorTestHarness.toCosmosGrainDocument >> box),
+            (unbox<string>
+             >> ActorTestHarness.fromCosmosGrainDocument<List<'T>>),
+            (fun () -> List<'T>())
+        )
+
+    /// The recorded Size comes from the submitted bytes and is saved before the PUT. A failed PUT, a stored payload of another
+    /// length, or a failed download must not link the Artifact. Only a download of the submitted bytes completes the retry.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RecordedSizeAloneNeverLinksASummaryWhoseStoredBytesAreMissingDifferentOrUnreadable() =
+        let ownerId, organizationId, repositoryId, workItemId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+        let correlationId = "summary-payload"
+        let content = "é😀"
+        let submitted = Encoding.UTF8.GetBytes content
+
+        let repository =
+            { Grace.Types.Repository.RepositoryDto.Default with
+                OwnerId = ownerId
+                OrganizationId = organizationId
+                RepositoryId = repositoryId
+                StorageAccountName = "summary-payload-test"
+            }
+
+        let artifactId = WorkItem.buildDeterministicAddSummaryArtifactId repositoryId workItemId $"{correlationId}:add-summary:summary-artifact"
+        let path = WorkItem.buildDeterministicAddSummaryBlobPath artifactId
+
+        let artifacts: StoredGrainDocument<List<ArtifactEvent>> = storedEvents ()
+        let workItems: StoredGrainDocument<List<WorkItemEvent>> = storedEvents ()
+
+        let mutable stored: byte array option = None
+        let mutable rejectPut = true
+        let mutable rejectRead = false
+
+        let submit (bytes: byte array) =
+            Assert.That(bytes, Is.EqualTo submitted)
+
+            if rejectPut then
+                raise (Azure.RequestFailedException(403, "rejected PUT", "AuthorizationFailure", null))
+
+            if stored.IsSome then
+                raise (Azure.RequestFailedException(409, "existing", "BlobAlreadyExists", null))
+
+            stored <- Some bytes
+
+        let read () =
+            if rejectRead then
+                raise (Azure.RequestFailedException(403, "rejected GET", "AuthorizationFailure", null))
+
+            stored.Value
+
+        let container =
+            { new Azure.Storage.Blobs.BlobContainerClient() with
+                override _.Name = string repositoryId
+
+                override _.CreateIfNotExistsAsync
+                    (
+                        _: Azure.Storage.Blobs.Models.PublicAccessType,
+                        _: IDictionary<string, string>,
+                        _: Azure.Storage.Blobs.Models.BlobContainerEncryptionScopeOptions,
+                        _: Threading.CancellationToken
+                    ) =
+                    Task.FromResult<Azure.Response<Azure.Storage.Blobs.Models.BlobContainerInfo>>(null)
+
+                override _.ExistsAsync(_) = Task.FromResult(Azure.Response.FromValue(true, null))
+
+                override _.GetBlobClient(key) =
+                    Assert.That(key, Is.EqualTo path)
+                    ScriptedArtifactBlob(submit, read)
+            }
+
+        let mutable factory = Unchecked.defaultof<Orleans.IGrainFactory>
+
+        /// Starts a fresh activation from the saved document.
+        let activate (grain: Orleans.Grain) kind (key: Guid) =
+            ActorTestHarness.attachGrain grain (GrainId.Create(GrainType.Create kind, GrainIdKeyExtensions.CreateGuidKey key)) factory ignore
+
+            (grain.OnActivateAsync Threading.CancellationToken.None)
+                .GetAwaiter()
+                .GetResult()
+
+            box grain
+
+        factory <-
+            ActorTestHarness.grainFactory (fun kind key ->
+                if kind = typeof<IArtifactActor>
+                   && key = box artifactId then
+                    activate (Grace.Actors.Artifact.ArtifactActor(artifacts.Activate())) "artifact" artifactId
+                elif kind = typeof<IWorkItemActor>
+                     && key = box workItemId then
+                    activate (WorkItemActor(workItems.Activate())) "workitem" workItemId
+                elif kind = typeof<IRepositoryActor>
+                     && key = box repositoryId then
+                    box (
+                        ActorTestHarness.dispatchProxy<IRepositoryActor> (fun methodInfo _ ->
+                            match methodInfo.Name with
+                            | "Get" -> box (Task.FromResult repository)
+                            | name -> failwith $"Unexpected Repository call {name}.")
+                    )
+                else
+                    failwith $"Unexpected grain {kind.Name}/{key}.")
+
+        /// Sends the same AddSummary request through the server handler.
+        let addSummary () =
+            let context = Grace.Server.Unit.Tests.EntityNotFoundAnswers.createContext [  ]
+            let parameters = AddSummaryParameters(WorkItemId = string workItemId, SummaryContent = content, SummaryMimeType = "text/plain")
+            context.Request.Body <- new IO.MemoryStream(Encoding.UTF8.GetBytes(Grace.Shared.Utilities.serialize parameters))
+            context.Items[ Grace.Shared.Constants.CorrelationId ] <- correlationId
+
+            context.Items[ nameof GraceIds ] <-
+                { GraceIds.Default with
+                    OwnerId = ownerId
+                    OwnerIdString = string ownerId
+                    OrganizationId = organizationId
+                    OrganizationIdString = string organizationId
+                    RepositoryId = repositoryId
+                    RepositoryIdString = string repositoryId
+                }
+
+            Grace.Server.Unit.Tests.EntityNotFoundAnswers.run WorkItem.AddSummary context
+
+        let links () =
+            workItems.Activate().State
+            |> Seq.filter (fun event -> event.Event = WorkItemEventType.ArtifactLinked artifactId)
+            |> Seq.length
+
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                let seed = workItems.Activate()
+
+                seed.State.Add(
+                    {
+                        Event = WorkItemEventType.Created(workItemId, 1L, ownerId, organizationId, repositoryId, "title", None)
+                        Metadata = EventMetadata.New "create" "tester"
+                    }
+                )
+
+                do! seed.WriteStateAsync()
+                let cacheKey = $"Con:{repository.StorageAccountName}-{repositoryId}"
+                let previousLoggerFactory = ApplicationContext.loggerFactory
+                ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
+
+                Microsoft.Extensions.Caching.Memory.CacheExtensions.Set(Grace.Shared.Utilities.memoryCache, cacheKey, container)
+                |> ignore
+
+                try
+                    let! failedPut = addSummary ()
+                    Assert.That(failedPut.Status, Is.EqualTo 400, failedPut.Body)
+                    Assert.That(failedPut.Body, Does.Contain "rejected PUT")
+                    Assert.That(stored.IsNone, Is.True)
+                    Assert.That(links (), Is.Zero)
+
+                    let created = artifacts.Activate().State |> Seq.exactlyOne
+                    Assert.That(created.Event, Is.EqualTo ArtifactEventNames.Created)
+                    Assert.That(created.BlobPath, Is.EqualTo path)
+                    Assert.That(created.Size, Is.EqualTo 6L)
+                    let recorded = artifacts.Document
+
+                    rejectPut <- false
+                    let shorter = submitted[0..1]
+                    stored <- Some shorter
+                    let! wrongLength = addSummary ()
+                    Assert.That(wrongLength.Status, Is.EqualTo 400, wrongLength.Body)
+                    Assert.That(wrongLength.Body, Does.Contain "Stored Artifact content differs")
+                    Assert.That(stored, Is.EqualTo(Some shorter))
+                    Assert.That(links (), Is.Zero)
+
+                    stored <- Some submitted
+                    rejectRead <- true
+                    let! failedRead = addSummary ()
+                    Assert.That(failedRead.Status, Is.EqualTo 400, failedRead.Body)
+                    Assert.That(failedRead.Body, Does.Contain "rejected GET")
+                    Assert.That(links (), Is.Zero)
+
+                    rejectRead <- false
+                    let! completed = addSummary ()
+                    Assert.That(completed.Status, Is.EqualTo 200, completed.Body)
+                    Assert.That(links (), Is.EqualTo 1)
+
+                    // Completing the upload adds nothing to the Artifact. Its Created event still holds the only recorded length.
+                    Assert.That(artifacts.Document, Is.EqualTo recorded)
+                finally
+                    Grace.Shared.Utilities.memoryCache.Remove cacheKey
+                    ApplicationContext.loggerFactory <- previousLoggerFactory
+            })
