@@ -28,6 +28,7 @@ type private ScriptedWorkItemWriteOutcome =
     | FailBeforePersist
     | PersistThenFail
     | PersistThenFailWithStaleRead
+    | FailWithoutReload of committed: bool
     | Persist
 
 /// Simulates WorkItem persistence outcomes while keeping activation and durable event streams independently observable.
@@ -39,6 +40,7 @@ type private ScriptedWorkItemEventState(initialDurableEvents: seq<WorkItemEvent>
     // Each replacement list is a new version. A stale read retains the previous version for the next conditional write.
     let mutable observed = durableEvents
     let mutable staleRead = false
+    let mutable reloadFails = false
 
     /// Exposes committed events independently of the activation's reads.
     member _.DurableEvents = durableEvents |> Seq.toList
@@ -56,10 +58,13 @@ type private ScriptedWorkItemEventState(initialDurableEvents: seq<WorkItemEvent>
         member _.RecordExists = durableEvents.Count > 0
 
         member _.ReadStateAsync() =
-            if not staleRead then observed <- durableEvents
-            staleRead <- false
-            activationEvents <- List<WorkItemEvent>(observed)
-            Task.CompletedTask
+            if reloadFails then
+                Task.FromException(InvalidOperationException("simulated WorkItem reload failure"))
+            else
+                if not staleRead then observed <- durableEvents
+                staleRead <- false
+                activationEvents <- List<WorkItemEvent>(observed)
+                Task.CompletedTask
 
         member _.WriteStateAsync() =
             writeCount <- writeCount + 1
@@ -75,6 +80,10 @@ type private ScriptedWorkItemEventState(initialDurableEvents: seq<WorkItemEvent>
                 staleRead <- outcome = PersistThenFailWithStaleRead
                 durableEvents <- List<WorkItemEvent>(activationEvents)
                 Task.FromException(InvalidOperationException("simulated WorkItem persistence failure after durable copy"))
+            | FailWithoutReload committed ->
+                reloadFails <- true
+                if committed then durableEvents <- List<WorkItemEvent>(activationEvents)
+                Task.FromException(InvalidOperationException("simulated lost WorkItem write result"))
             | Persist ->
                 durableEvents <- List<WorkItemEvent>(activationEvents)
                 observed <- durableEvents
@@ -1242,3 +1251,128 @@ type WorkItemDescriptionReplaySiloTests() =
                     .GetAwaiter()
                     .GetResult()
         }
+
+/// Checks which create failures let the server delete newly uploaded text, and which saved text counts as accepted.
+[<NonParallelizable>]
+type WorkItemTextAcceptanceActorTests() =
+
+    /// Starts one activation of the real WorkItem grain over scripted storage and counts its deactivation requests.
+    let activate (storage: ScriptedWorkItemEventState) workItemId =
+        let mutable deactivations = 0
+        let grain = WorkItemActor(storage)
+
+        let factory = ActorTestHarness.grainFactory (fun grainInterface _ -> failwith $"Unexpected grain {grainInterface.Name}.")
+
+        ActorTestHarness.attachGrain grain (GrainId.Create(GrainType.Create "workitem", GrainIdKeyExtensions.CreateGuidKey workItemId)) factory (fun () ->
+            deactivations <- deactivations + 1)
+
+        (grain.OnActivateAsync Threading.CancellationToken.None)
+            .GetAwaiter()
+            .GetResult()
+
+        grain :> IWorkItemActor, (fun () -> deactivations)
+
+    /// A lost create result keeps the uploaded text for retry. Only a saved event counts it, once, at its original UTF-8 length.
+    [<TestCase(false); TestCase(true); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.UnknownCreateResultKeepsTextAndOnlySavedEventsCountOriginalBytes(committed: bool) =
+        ActorTestHarness.withActorContext
+            (ActorTestHarness.grainFactory (fun grainInterface _ -> failwith $"Unexpected grain {grainInterface.Name}."))
+            (fun () ->
+                task {
+                    let ownerId, organizationId, repositoryId, workItemId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+                    let scope: Grace.Types.Usage.UsageScope = { OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId }
+                    let text = String.replicate 512 "é😀"
+                    let originalBytes = 3_072L
+
+                    Assert.That(
+                        TextContentStorage.compressText(text).LongLength,
+                        Is.LessThan(originalBytes),
+                        "The sample must distinguish original from stored bytes."
+                    )
+
+                    /// Sends one create carrying the reference that a text upload under this correlation would return.
+                    let create (actor: IWorkItemActor) correlationId text =
+                        let description = TextContentStorage.createDescription repositoryId workItemId correlationId text
+
+                        let metadata: EventMetadata =
+                            {
+                                Timestamp = Instant.FromUnixTimeSeconds 1L
+                                CorrelationId = correlationId
+                                Principal = "tester"
+                                ClientType = Microsoft.FSharp.Core.Option.None
+                                Properties = Dictionary<string, string>()
+                            }
+
+                        actor.Handle (WorkItemCommand.Create(workItemId, 1L, ownerId, organizationId, repositoryId, "title", Some description)) metadata
+
+                    /// Totals accepted text from saved events through the production decoder. No events means no saved document.
+                    let accepted (storage: ScriptedWorkItemEventState) =
+                        task {
+                            let rows =
+                                match storage.DurableEvents with
+                                | [] -> [||]
+                                | events ->
+                                    use document = Text.Json.JsonDocument.Parse(Grace.Shared.Utilities.serialize {| State = events |})
+
+                                    [|
+                                        Grace.Actors.Services.decodeTextContentSizeDocument document.RootElement
+                                    |]
+
+                            let! bytes, count, _, _ =
+                                Grace.Actors.Services.enumerateTextContentSizeWith
+                                    (fun _ -> Task.FromResult(rows, false))
+                                    scope
+                                    Threading.CancellationToken.None
+
+                            return bytes, count
+                        }
+
+                    let storage = ScriptedWorkItemEventState(Seq.empty, [ FailWithoutReload committed ])
+                    let actor, deactivations = activate storage workItemId
+
+                    match! create actor "create" text with
+                    | Ok _ -> Assert.Fail("The actor must not report acceptance when it cannot reload the write result.")
+                    | Error error -> Assert.That(WorkItem.classifyDescriptionAppendFailure error, Is.EqualTo(WorkItem.AmbiguousAppendOutcome))
+
+                    Assert.That(deactivations (), Is.EqualTo(1))
+                    let! afterLostResult = accepted storage
+                    Assert.That(afterLostResult, Is.EqualTo(if committed then (originalBytes, 1L) else (0L, 0L)))
+
+                    let reactivated = storage.CreateReactivatedState()
+                    let retryActor, _ = activate reactivated workItemId
+                    let! state, correlatedEvent = WorkItem.getDescriptionReplayEvidence retryActor "create"
+                    let expected = TextContentStorage.createDescription repositoryId workItemId "create" text
+
+                    let replay =
+                        WorkItem.classifyDescriptionReplay
+                            WorkItem.DescriptionOperation.CreateDescription
+                            workItemId
+                            repositoryId
+                            (Some expected)
+                            state
+                            correlatedEvent
+
+                    Assert.That(
+                        replay,
+                        Is.EqualTo(
+                            if committed then
+                                WorkItem.ExactDescriptionReplay
+                            else
+                                WorkItem.FreshDescriptionOperation
+                        )
+                    )
+
+                    if not committed then
+                        match! create retryActor "create" text with
+                        | Ok _ -> ()
+                        | Error error -> Assert.Fail($"The retry must be accepted, but got {error.Error}.")
+
+                    // Both validation failures happen before a write, so text newly uploaded for them can be deleted.
+                    for correlationId in [ "create"; "another-create" ] do
+                        match! create retryActor correlationId "rejected é😀" with
+                        | Ok _ -> Assert.Fail("A second create must be rejected.")
+                        | Error error -> Assert.That(WorkItem.classifyDescriptionAppendFailure error, Is.EqualTo(WorkItem.ProvenPreAppendRejection))
+
+                    let! afterRejections = accepted reactivated
+                    Assert.That(afterRejections, Is.EqualTo((originalBytes, 1L)))
+                })
