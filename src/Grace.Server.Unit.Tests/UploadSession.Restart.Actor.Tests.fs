@@ -901,6 +901,133 @@ type UploadSessionRestartActorTests() =
                     Utilities.memoryCache.Remove containerKey
             })
 
+    /// An upload abandoned by its client expires only because its Reminder is delivered at the inactivity deadline.
+    /// Its staging copy stays until retention ends, then only that session's key is deleted. Every delivery reaches a
+    /// fresh activation, and state is read from the stored document because Get would itself expire an overdue session.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member this.ReminderExpiryDeletesStagingOnlyAfterRetention() =
+        let stored = storedEvents ()
+
+        /// The committed session, read without asking the grain.
+        let saved () =
+            stored.Activate().State
+            |> Seq.fold (fun dto recorded -> UploadSessionDto.UpdateDto recorded dto) UploadSessionDto.Default
+
+        let route =
+            match StoragePoolRouting.resolveStoragePoolRouteForStoragePoolId repositoryId storagePoolId "route" with
+            | Ok route -> route
+            | Error error -> failwith error.Error
+
+        let stagingKey (sessionId: Guid) =
+            StoragePoolRouting.objectKeyInShard route.Shard $"staging/repositories/{repositoryId}/upload-sessions/{sessionId:N}/content-blocks/{block.Address}"
+
+        let secondKey = stagingKey (Guid.Parse "8e7b1c52-0d4f-4b8e-a1c3-6f9d2e5b3c71")
+        let containerKey = $"CasCon:{route.Shard.StorageAccountName}-{route.Shard.StorageContainerName}"
+
+        this.WithUploadSession stored false (fun activate ->
+            task {
+                let started = Instant.FromUtc(2026, 12, 7, 9, 0)
+                let deadline = started.Plus(Duration.FromHours 1)
+                let retentionEnds = deadline.Plus(Grace.Actors.Constants.DefaultPhysicalDeletionReminderDuration)
+                let tick = Duration.FromTicks 1L
+                let mutable now = started
+
+                this.Clock <-
+                    { new IClock with
+                        member _.GetCurrentInstant() = now
+                    }
+
+                let! first = activate ()
+                let! initial = handle first start (metadata "start" now)
+                let! _ = handle first intent (metadata "intent" now)
+                let ownedKey = stagingKey initial.Session.UploadSessionId
+
+                let storage =
+                    InMemoryStagingStore [ ownedKey
+                                           secondKey ]
+
+                /// Deliver one Reminder to a fresh activation at `instant`; true means it was accepted.
+                let deliver instant reminder =
+                    task {
+                        now <- instant
+                        let! current = activate ()
+
+                        let! result =
+                            (current :> IGraceReminderWithGuidKey)
+                                .ReceiveReminderAsync reminder
+
+                        return Result.isOk result
+                    }
+
+                /// Nothing has been deleted, and the committed session still names the unfinished block.
+                let checkRetained (lifecycle: UploadSessionLifecycleState) step =
+                    let session = saved ()
+                    Assert.That(storage.Deletes, Is.Empty, $"Staging deletes {step}")
+                    Assert.That(session.LifecycleState, Is.EqualTo lifecycle, $"The stored session {step}")
+
+                    Assert.That(
+                        session.BlockUploadIntents
+                        |> Array.map (fun intent -> intent.ContentBlockAddress),
+                        Is.EqualTo [| block.Address |],
+                        $"The stored intents {step}"
+                    )
+
+                Microsoft.Extensions.Caching.Memory.CacheExtensions.Set(
+                    Utilities.memoryCache,
+                    containerKey,
+                    InMemoryStagingContainer storage :> Azure.Storage.Blobs.BlobContainerClient
+                )
+                |> ignore
+
+                try
+                    let inactivity = this.Reminders |> Seq.exactlyOne
+                    Assert.That(inactivity.ReminderTime, Is.EqualTo deadline, "The inactivity Reminder")
+
+                    let! early = deliver (deadline.Minus tick) inactivity
+                    Assert.That(early, Is.False, "A delivery before the deadline stays pending")
+                    checkRetained UploadSessionLifecycleState.UploadingBlocks "before the deadline"
+
+                    let! expired = deliver deadline inactivity
+                    Assert.That(expired, Is.True, "The delivery at the deadline")
+                    checkRetained UploadSessionLifecycleState.RetentionPending "at the deadline"
+
+                    let expirations =
+                        stored.Activate().State
+                        |> Seq.choose (fun recorded ->
+                            match recorded.Event with
+                            | UploadSessionEventType.Expired _ -> Some recorded.Metadata.Timestamp
+                            | _ -> None)
+                        |> Seq.toArray
+
+                    Assert.That(expirations, Is.EqualTo [| deadline |], "Stored Expired events")
+                    let retention = this.Reminders |> Seq.exactlyOne
+                    Assert.That(retention.ReminderTime, Is.EqualTo retentionEnds, "The retention Reminder")
+
+                    let! _ = deliver (retentionEnds.Minus tick) inactivity
+                    checkRetained UploadSessionLifecycleState.RetentionPending "after a repeated inactivity delivery"
+                    Assert.That(this.Reminders |> Seq.exactlyOne, Is.EqualTo retention, "The repeated delivery keeps the retention Reminder")
+
+                    let! beforeEnd = deliver (retentionEnds.Minus tick) retention
+                    Assert.That(beforeEnd, Is.False, "A delivery before retention ends stays pending")
+                    checkRetained UploadSessionLifecycleState.RetentionPending "before retention ends"
+
+                    let! cleaned = deliver retentionEnds retention
+                    Assert.That(cleaned, Is.True, "The delivery when retention ends")
+                    let! reloaded = activate ()
+                    let! deleted = reloaded.Get "deleted"
+
+                    Assert.Multiple(
+                        Action (fun () ->
+                            Assert.That(storage.Deletes, Is.EqualTo [| ownedKey |], "Staging deletes when retention ends")
+                            Assert.That(storage.Existing, Is.EquivalentTo [ secondKey ], "The second session's staging copy stays")
+                            Assert.That(saved().LifecycleState, Is.EqualTo UploadSessionLifecycleState.StateDeleted, "The stored session")
+                            Assert.That(deleted.LifecycleState, Is.EqualTo UploadSessionLifecycleState.StateDeleted, "The reactivated session"))
+                    )
+                finally
+                    Utilities.memoryCache.Remove containerKey
+            })
+
     /// Exercise the HTTP caller and both real actors with a controlled staging read and conditional final PUT.
     [<TestCase("staging"); TestCase("shared"); TestCase("interrupted"); TestCase("put"); TestCase("hold"); TestCase("lost hold"); TestCase("abandon")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
