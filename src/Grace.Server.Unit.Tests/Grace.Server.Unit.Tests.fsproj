@@ -75,6 +75,7 @@
     <Compile Include="Artifact.Reminder.Actor.Tests.fs" />
     <Compile Include="DedupeIndexMeasurement.fs" />
     <Compile Include="DedupeIndex.Actor.Tests.fs" />
+    <Compile Include="DedupeReplayObservation.Disposable.Tests.fs" />
     <Compile Include="DedupeIndexLocalRequestUnits.Tests.fs" />
     <Compile Include="ReminderDelivery.Server.Tests.fs" />
     <Compile Include="DirectoryVersion.CacheCleanup.Actor.Tests.fs" />
@@ -91,6 +92,7 @@
     <Compile Include="Reminder.Actor.Tests.fs" />
     <Compile Include="CosmosTestContainer.fs" />
     <Compile Include="EventPublication.Continuation.Server.Tests.fs" />
+    <Compile Include="EventPublication.NoSendRecovery.Tests.fs" />
     <Compile Include="AccessControlBranchRead.Tests.fs" />
     <Compile Include="PhysicalDeletionGuard.Tests.fs" />
     <Compile Include="OrganizationRecordedOwner.Unit.Tests.fs" />
@@ -118,7 +120,9 @@
     <Compile Include="OrleansFilters.Server.Tests.fs" />
     <Compile Include="Branch.Server.Tests.fs" />
     <Compile Include="Branch.HiddenCommand.Routes.Tests.fs" />
+    <Compile Include="SavePermission.Actor.Tests.fs" />
     <Compile Include="Branch.MarkForRecompute.Silo.Tests.fs" />
+    <Compile Include="PromotionSet.ColdRepository.Silo.Tests.fs" />
     <Compile Include="RepositoryPublication.Actor.Tests.fs" />
     <Compile Include="NotificationHub.EntryPoint.Tests.fs" />
     <Compile Include="TextContent.Server.Tests.fs" />

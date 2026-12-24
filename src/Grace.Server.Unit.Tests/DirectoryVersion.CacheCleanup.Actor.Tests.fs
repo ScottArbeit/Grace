@@ -251,3 +251,167 @@ type DirectoryVersionCacheCleanupActorTests() =
                 finally
                     Utilities.memoryCache.Remove containerKey
             })
+
+    /// #1401: a `DeleteCachedState` Reminder whose RepositoryId names no usable Repository deletes no cache, not even one
+    /// with the same file name in another Repository, and stays stored unchanged. Once its RepositoryId is right, the
+    /// same Reminder deletes only its own DirectoryVersion's cache, so nothing but the RepositoryId stopped it.
+    ///
+    /// Each case is a different way to be unusable: an empty RepositoryId, a Repository with no record, and a Repository
+    /// whose record holds another Repository's RepositoryId.
+    ///
+    /// Real: the reminder service's delivery, the Reminder, DirectoryVersion and Repository grains, and the Blob SDK.
+    /// Simulated: grain storage and Blob responses. The DirectoryVersion has no stored state, as reclaim leaves it.
+    [<TestCase("empty"); TestCase("no record"); TestCase("another Repository's record")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ACacheCleanupReminderWithAnUnusableRepositoryIdDeletesNothingAndStaysStored(unusable: string) =
+        let owningRepositoryId = Guid.NewGuid()
+        let otherRepositoryId = Guid.NewGuid()
+        let unusableRepositoryId = if unusable = "empty" then Guid.Empty else Guid.NewGuid()
+        let directoryVersionId = Guid.NewGuid()
+        let reminderId = Guid.NewGuid()
+        let cachePath (repositoryId: RepositoryId) = $"/{repositoryId}/{directoryVersionId}.msgpack"
+
+        let eventDocument () =
+            StoredGrainDocument<List<'Event>>(
+                (fun events -> box (List<'Event>(events))),
+                (fun stored -> List<'Event>(unbox<List<'Event>> stored)),
+                (fun () -> List<'Event>())
+            )
+
+        /// A Repository record whose Created event holds `recordedId`.
+        let repositoryRecord recordedId =
+            let document: StoredGrainDocument<List<RepositoryEvent>> = eventDocument ()
+
+            let created: RepositoryEvent =
+                {
+                    Event = RepositoryEventType.Created("cache-cleanup", recordedId, Guid.NewGuid(), Guid.NewGuid(), ObjectStorageProvider.AzureBlobStorage)
+                    Metadata = EventMetadata.New "create" "tester"
+                }
+
+            document.Document <- Some(box (List<RepositoryEvent>([ created ])))
+            document
+
+        let repositoryDocuments =
+            dict [ owningRepositoryId, repositoryRecord owningRepositoryId
+                   otherRepositoryId, repositoryRecord otherRepositoryId
+                   unusableRepositoryId,
+                   (if unusable = "another Repository's record" then
+                        repositoryRecord otherRepositoryId
+                    else
+                        eventDocument ()) ]
+
+        let directoryVersionDocument: StoredGrainDocument<List<DirectoryVersionEvent>> = eventDocument ()
+
+        let reminderDocument =
+            StoredGrainDocument<ReminderWrapper>(
+                (fun wrapper -> box wrapper.Reminder),
+                (fun stored -> ReminderWrapper(Reminder = unbox<ReminderDto> stored)),
+                (fun () -> ReminderWrapper())
+            )
+
+        let reminderFor repositoryId =
+            ReminderDto.CreateWithId
+                reminderId
+                ActorName.DirectoryVersion
+                $"directoryversion/{directoryVersionId:N}"
+                Guid.Empty
+                Guid.Empty
+                repositoryId
+                ReminderTypes.DeleteCachedState
+                NodaTime.Instant.MinValue
+                (ReminderState.DirectoryVersionDeleteCachedState { DeleteReason = "expired"; CorrelationId = "cleanup"; ReclaimPosition = 0 })
+                "cleanup"
+
+        // Cleanup neither reads nor changes relationships.
+        let noRelationships =
+            ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore> (fun methodInfo _ ->
+                failwith $"Unexpected relationship call {methodInfo.Name}.")
+
+        let factory = ref Unchecked.defaultof<IGrainFactory>
+
+        /// Activates a grain from its stored document.
+        let activate (grain: Grain) (kind: string) (key: Guid) =
+            ActorTestHarness.attachGrain grain (GrainId.Create(GrainType.Create kind, GrainIdKeyExtensions.CreateGuidKey key)) factory.Value ignore
+
+            (grain.OnActivateAsync CancellationToken.None)
+                .GetAwaiter()
+                .GetResult()
+
+            box grain
+
+        factory.Value <-
+            ActorTestHarness.grainFactory (fun grainInterface key ->
+                let key = unbox<Guid> key
+
+                if grainInterface = typeof<IReminderActor>
+                   && key = reminderId then
+                    activate (Grace.Actors.Reminder.ReminderActor(reminderDocument.Activate())) "reminder" key
+                elif grainInterface = typeof<IDirectoryVersionActor>
+                     && key = directoryVersionId then
+                    activate (Grace.Actors.DirectoryVersion.DirectoryVersionActor(directoryVersionDocument.Activate(), noRelationships)) "directoryversion" key
+                elif grainInterface = typeof<IRepositoryActor> then
+                    activate (Grace.Actors.Repository.RepositoryActor(repositoryDocuments[ key ].Activate(), factory.Value)) "repository" key
+                else
+                    failwith $"Unexpected grain {grainInterface.Name} {key}.")
+
+        ActorTestHarness.withActorContext factory.Value (fun () ->
+            task {
+                use blobs = new InMemoryBlobHandler()
+                let options = BlobClientOptions(Transport = new HttpClientTransport(blobs))
+                options.Retry.MaxRetries <- 0
+
+                // Every container a wrong delivery could reach answers and holds a cache with this DirectoryVersion's file
+                // name, so a wrong delete succeeds here and shows up instead of failing for lack of a container.
+                let repositoryIds =
+                    [
+                        owningRepositoryId
+                        otherRepositoryId
+                        unusableRepositoryId
+                        Guid.Empty
+                    ]
+                    |> List.distinct
+
+                let containerKeys =
+                    repositoryIds
+                    |> List.collect (fun repositoryId ->
+                        blobs.Blobs.Add(cachePath repositoryId) |> ignore
+                        let container = BlobContainerClient(Uri $"http://blobs.invalid/{repositoryId}", options)
+
+                        [
+                            RepositoryDto.Default.StorageAccountName
+                            Constants.DefaultObjectStorageAccount
+                        ]
+                        |> List.map (fun account ->
+                            let containerKey = $"Con:{account}-{repositoryId}"
+
+                            Utilities.memoryCache.Set(containerKey, container)
+                            |> ignore
+
+                            containerKey))
+
+                try
+                    let stored = reminderFor unusableRepositoryId
+                    reminderDocument.Document <- Some(box stored)
+
+                    let! refused = Grace.Server.ReminderService.deliverDueReminder reminderId "unusable-delivery"
+                    TestContext.Out.WriteLine $"The delivery answered %A{refused}"
+
+                    Assert.Multiple (fun () ->
+                        Assert.That(Result.isError refused, Is.True, "A cleanup that deleted nothing is not reported as done.")
+                        Assert.That(blobs.Deletes, Is.Empty, "No delete was sent to any Repository's container.")
+                        Assert.That(blobs.Blobs, Is.EquivalentTo(repositoryIds |> List.map cachePath), "Every cache is still there.")
+                        Assert.That(reminderDocument.Document, Is.EqualTo(Some(box stored)), "The Reminder is still stored, unchanged.")
+                        Assert.That(reminderDocument.Writes, Is.Zero, "Nothing rewrote the Reminder.")
+                        Assert.That(reminderDocument.ClearAttempts, Is.Zero, "Nothing tried to clear the Reminder."))
+
+                    reminderDocument.Document <- Some(box { stored with RepositoryId = owningRepositoryId })
+                    let! cleaned = Grace.Server.ReminderService.deliverDueReminder reminderId "usable-delivery"
+
+                    Assert.Multiple (fun () ->
+                        Assert.That(Result.isOk cleaned, Is.True, $"The delivery with the owning RepositoryId answered {cleaned}.")
+                        Assert.That(blobs.Deletes, Is.EqualTo([ cachePath owningRepositoryId ]), "Only the owning Repository's cache was deleted.")
+                        Assert.That(reminderDocument.Document.IsNone, Is.True, "The Reminder is deleted after the cache."))
+                finally
+                    containerKeys
+                    |> List.iter Utilities.memoryCache.Remove
+            })

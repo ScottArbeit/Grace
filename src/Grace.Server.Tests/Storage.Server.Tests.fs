@@ -180,6 +180,148 @@ module internal LibraryActorSnapshots =
     let rewriteFrom<'T> state containerName grainType matches rewrite description =
         rewriteObserved<'T> state (RewriteObservations()) containerName grainType matches rewrite description
 
+    /// Reads every document in one exact Library partition without scanning other repositories.
+    let private readPartition (container: Container) (components: string list) =
+        task {
+            let builder = PartitionKeyBuilder()
+
+            for value in components do
+                builder.Add(value) |> ignore
+
+            let options = QueryRequestOptions(PartitionKey = Nullable(builder.Build()))
+
+            use iterator = container.GetItemQueryIterator<Dictionary<string, JsonElement>>(QueryDefinition("SELECT * FROM c"), requestOptions = options)
+
+            let documents = ResizeArray<Dictionary<string, JsonElement>>()
+
+            while iterator.HasMoreResults do
+                let! page = iterator.ReadNextAsync()
+                documents.AddRange page
+
+            return documents.ToArray()
+        }
+
+    /// Reads one repository's control document and its decoded state.
+    let private readControl (container: Container) (repositoryId: Guid) =
+        task {
+            let! documents = readPartition container [ repositoryId.ToString("D") ]
+
+            let document =
+                documents
+                |> Array.find (fun document -> document[ "GrainType" ].GetString() = Grace.Actors.LibraryRecords.controlType)
+
+            return document, JsonSerializer.Deserialize<LibraryControlDocument>(document[ "State" ].GetRawText(), Constants.JsonSerializerOptions)
+        }
+
+    /// Runs `work` while a copy of the last accepted change occupies the next cursor, then deletes that copy. The Library
+    /// actor saves a new decision in control before it writes the decision's change, and it refuses to replace a different
+    /// change, so a submit made by `work` fails with its decision saved and nothing after it written. The repository needs
+    /// an accepted change, and its next cursor must fall in the same 200-change partition.
+    let withNextChangeOccupied (state: TestHostState) (repositoryId: Guid) (work: unit -> System.Threading.Tasks.Task<'T>) =
+        task {
+            use client = AspireTestHost.createCosmosClient state
+            let! _, control = readControl (client.GetContainer(state.CosmosDatabaseName, Grace.Actors.LibraryRecords.ControlContainerName)) repositoryId
+            let changes = client.GetContainer(state.CosmosDatabaseName, Grace.Actors.LibraryRecords.ChangesContainerName)
+            let committed = control.CommittedCursor
+            let segment = ((committed - 1L) / 200L).ToString("D20")
+            let committedSuffix = committed.ToString("D20")
+            let! documents = readPartition changes [ repositoryId.ToString("D"); segment ]
+
+            let last =
+                documents
+                |> Array.find (fun document ->
+                    document["id"]
+                        .GetString()
+                        .EndsWith(committedSuffix, StringComparison.Ordinal))
+
+            let lastId = last[ "id" ].GetString()
+
+            let occupiedId =
+                lastId.Substring(0, lastId.Length - committedSuffix.Length)
+                + (committed + 1L).ToString("D20")
+
+            let occupied = writableDocument last
+            occupied["id"] <- occupiedId
+            let key = partitionKey last
+            let! _ = changes.CreateItemAsync(occupied, key)
+
+            let! outcome =
+                task {
+                    try
+                        let! value = work ()
+                        return Ok value
+                    with
+                    | error -> return Error(System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture error)
+                }
+
+            let! _ = changes.DeleteItemAsync<obj>(occupiedId, key)
+
+            return
+                match outcome with
+                | Ok value -> value
+                | Error error ->
+                    error.Throw()
+                    Unchecked.defaultof<'T>
+        }
+
+    /// Runs `work` while rewriting the control document unchanged, and returns its result and the number of rewrites. Control
+    /// must already hold the named operation's saved decision. Rewriting starts before `work` and each rewrite names the ETag
+    /// left by the one before, so the actor's final control write fails once a rewrite lands after the actor reads control.
+    /// The last rewrite, made after `work` ends, succeeds only if nothing else wrote control, so a commit by the actor always
+    /// raises here.
+    let whileRewritingControl (state: TestHostState) (repositoryId: Guid) (operationId: Guid) (work: unit -> System.Threading.Tasks.Task<'T>) =
+        task {
+            use client = AspireTestHost.createCosmosClient state
+            let container = client.GetContainer(state.CosmosDatabaseName, Grace.Actors.LibraryRecords.ControlContainerName)
+            let! document, control = readControl container repositoryId
+
+            match control.Pending with
+            | Some (LibraryPendingDecision.ItemChange record) when record.Change.OperationId = operationId -> ()
+            | _ -> invalidOp $"Library control does not hold the saved decision for operation {operationId:D}."
+
+            let writable = writableDocument document
+            let id = document[ "id" ].GetString()
+            let key = partitionKey document
+            let etag = ref (document[ "_etag" ].GetString())
+            let rewrites = ref 0
+
+            /// Replaces control with the same content under a new ETag.
+            let rewrite () =
+                task {
+                    let! response = container.ReplaceItemAsync(writable, id, key, ItemRequestOptions(IfMatchEtag = etag.Value))
+                    etag.Value <- response.ETag
+                    rewrites.Value <- rewrites.Value + 1
+                }
+
+            // The first rewrite opens the connection, so the rest start without that delay.
+            do! rewrite ()
+            let running = work ()
+            let mutable failure = None
+
+            while not running.IsCompleted && failure.IsNone do
+                try
+                    do! rewrite ()
+                with
+                | error -> failure <- Some error
+
+            let! result = running
+
+            try
+                match failure with
+                | Some error -> raise error
+                | None -> do! rewrite ()
+            with
+            | error ->
+                raise (
+                    InvalidOperationException(
+                        $"Library control for operation {operationId:D} could not be rewritten after {rewrites.Value} rewrites. The interrupted call returned {result}.",
+                        error
+                    )
+                )
+
+            return result, rewrites.Value
+        }
+
     /// Deletes and returns one exact persisted document so a visibility-gap test can restore it unchanged.
     let takeFrom<'T> (state: TestHostState) containerName grainType (matches: 'T -> bool) description =
         task {
@@ -5182,56 +5324,27 @@ module LibraryRestartScenarios =
 
                 match scenario with
                 | PendingRecovery ->
-                    let counts = LibraryActorSnapshots.RewriteObservations()
-
-                    let pendingBump =
-                        LibraryActorSnapshots.rewriteObserved<LibraryControlDocument>
-                            state
-                            counts
-                            "grace-library-control"
-                            "Grace.Library.Control.v2"
-                            (fun control ->
-                                control.Catalog.RepositoryId = Guid.Parse repositoryId
-                                && (match control.Pending with
-                                    | Some (LibraryPendingDecision.ItemChange record) -> record.Change.OperationId = updateYOperationId
-                                    | _ -> false))
-                            id
-                            $"Library control pending operation {updateYOperationId:D}"
-
-                    use submitCancellation = new Threading.CancellationTokenSource()
-                    use submitContent = createJsonContent updateY
-
-                    let interruptedSubmit =
+                    /// Submits the update and returns its HTTP status, giving up after a minute.
+                    let submitStatus () =
                         task {
-                            try
-                                use! response = Client.PostAsync("/libraries/changes/submit", submitContent, submitCancellation.Token)
-                                return Ok response.StatusCode
-                            with
-                            | error -> return Error(error.GetType().Name)
+                            use cancellation = new Threading.CancellationTokenSource(TimeSpan.FromSeconds(60.0))
+                            use content = createJsonContent updateY
+                            use! response = Client.PostAsync("/libraries/changes/submit", content, cancellation.Token)
+                            return response.StatusCode
                         }
 
-                    let submitSummary outcome =
-                        match outcome with
-                        | Ok status -> $"HTTP {int status}"
-                        | Error failure -> failure
+                    // The first submit saves its decision, then fails. The second finishes everything except the final control
+                    // write, which fails because control was rewritten after the actor read it.
+                    let! reserved = LibraryActorSnapshots.withNextChangeOccupied state (Guid.Parse repositoryId) submitStatus
+                    Assert.That(reserved, Is.EqualTo(HttpStatusCode.InternalServerError))
 
-                    try
-                        let! _ = pendingBump
-                        TestContext.Progress.WriteLine($"Library pending operation {updateYOperationId:D} rewritten {counts}")
-                    with
-                    | error ->
-                        // Stop waiting for the response and observe the client task before fixture teardown.
-                        submitCancellation.Cancel()
-                        let! outcome = interruptedSubmit
-                        let submit = submitSummary outcome
-                        raise (InvalidOperationException($"Library pending operation {updateYOperationId:D} rewrite failed. submit={submit} {counts}", error))
+                    let! interrupted, rewrites = LibraryActorSnapshots.whileRewritingControl state (Guid.Parse repositoryId) updateYOperationId submitStatus
 
-                    let! outcome = interruptedSubmit
-                    TestContext.Progress.WriteLine($"Library pending operation {updateYOperationId:D} submit={submitSummary outcome}")
+                    TestContext.Progress.WriteLine(
+                        $"Library pending operation {updateYOperationId:D} submit=HTTP {int interrupted} after {rewrites} control rewrites"
+                    )
 
-                    match outcome with
-                    | Ok status -> Assert.That(status, Is.EqualTo(HttpStatusCode.InternalServerError))
-                    | Error failure -> invalidOp $"Library submit failed with {failure}."
+                    Assert.That(interrupted, Is.EqualTo(HttpStatusCode.InternalServerError))
 
                     // The failed HTTP response has completed; no Library call may recover this repository before restart.
 
