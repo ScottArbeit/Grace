@@ -2989,6 +2989,7 @@ open Grace.Shared.Client
 open NUnit.Framework
 open Spectre.Console
 open System
+open System.Collections.Concurrent
 open System.CommandLine
 open System.IO
 open System.Text.RegularExpressions
@@ -3056,43 +3057,23 @@ module RootHelpGroupingTests =
         settings.Out <- AnsiConsoleOutput(writer)
         AnsiConsole.Console <- AnsiConsole.Create(settings)
 
-    /// Runs with captured output for test scenarios.
-    let private runWithCapturedOutput (args: string array) =
+    /// Runs the CLI with captured output and the given in-memory history, never the user's own configuration or history.
+    let private runWithHistoryAndCapturedOutput (invocationHistory: GraceCommand.InvocationHistory) (args: string array) =
         use writer = new StringWriter()
         let originalOut = Console.Out
 
         try
             Console.SetOut(writer)
             setAnsiConsoleOutput writer
-            let exitCode = GraceCommand.main args
+            let exitCode = GraceCommand.runWithHistory invocationHistory args
             exitCode, writer.ToString()
         finally
             Console.SetOut(originalOut)
             setAnsiConsoleOutput originalOut
 
-    /// Runs the supplied action with file backup applied.
-    let private withFileBackup (path: string) (action: unit -> unit) =
-        let backupPath = path + ".testbackup"
-        let hadExisting = File.Exists(path)
-
-        if hadExisting then File.Copy(path, backupPath, true)
-
-        try
-            action ()
-        finally
-            if hadExisting then
-                File.Copy(backupPath, path, true)
-                File.Delete(backupPath)
-            elif File.Exists(path) then
-                File.Delete(path)
-
-    /// Runs the supplied action with grace user file backups applied.
-    let private withGraceUserFileBackups (action: unit -> unit) =
-        let configPath = UserConfiguration.getUserConfigurationPath ()
-        let historyPath = HistoryStorage.getHistoryFilePath ()
-        let lockPath = HistoryStorage.getHistoryLockPath ()
-
-        withFileBackup configPath (fun () -> withFileBackup historyPath (fun () -> withFileBackup lockPath action))
+    /// Runs the CLI with captured output, reading no user configuration and recording no history.
+    let private runWithCapturedOutput (args: string array) =
+        runWithHistoryAndCapturedOutput { PreloadUserConfiguration = (fun () -> None); RecordInvocation = (fun _ _ -> ()) } args
 
     /// Builds slice between test data used to exercise CLI program behavior.
     let private sliceBetween (text: string) (startText: string) (endText: string) =
@@ -3107,93 +3088,137 @@ module RootHelpGroupingTests =
     /// Verifies that root help groups commands.
     [<Test>]
     let ``root help groups commands`` () =
-        withGraceUserFileBackups (fun () ->
-            /// Verifies that the CLI program scenario exits with the expected process status.
-            let exitCode, output = runWithCapturedOutput [||]
-            exitCode |> should equal 0
+        /// Verifies that the CLI program scenario exits with the expected process status.
+        let exitCode, output = runWithCapturedOutput [||]
+        exitCode |> should equal 0
 
-            output |> should contain "Getting started:"
-            output |> should contain "Day-to-day development:"
-            output |> should contain "Review and promotion:"
+        output |> should contain "Getting started:"
+        output |> should contain "Day-to-day development:"
+        output |> should contain "Review and promotion:"
 
-            output
-            |> should contain "Administration and authorization:"
+        output
+        |> should contain "Administration and authorization:"
 
-            output |> should contain "Local utilities:"
+        output |> should contain "Local utilities:"
 
-            let gettingStarted = sliceBetween output "Getting started:" "Day-to-day development:"
+        let gettingStarted = sliceBetween output "Getting started:" "Day-to-day development:"
 
-            gettingStarted |> should contain "authenticate"
-            gettingStarted |> should contain "connect"
-            gettingStarted |> should contain "config"
+        gettingStarted |> should contain "authenticate"
+        gettingStarted |> should contain "connect"
+        gettingStarted |> should contain "config"
 
-            gettingStarted
-            |> should not' (contain $"{Environment.NewLine}    auth ")
+        gettingStarted
+        |> should not' (contain $"{Environment.NewLine}    auth ")
 
-            gettingStarted |> should not' (contain "branch")
+        gettingStarted |> should not' (contain "branch")
 
-            let dayToDay = sliceBetween output "Day-to-day development:" "Review and promotion:"
+        let dayToDay = sliceBetween output "Day-to-day development:" "Review and promotion:"
 
-            dayToDay |> should contain "branch"
-            dayToDay |> should contain "diff"
-            dayToDay |> should contain "directory-version"
-            dayToDay |> should contain "watch"
-            dayToDay |> should not' (contain "work")
+        dayToDay |> should contain "branch"
+        dayToDay |> should contain "diff"
+        dayToDay |> should contain "directory-version"
+        dayToDay |> should contain "watch"
+        dayToDay |> should not' (contain "work")
 
-            let reviewAndPromotion = sliceBetween output "Review and promotion:" "Administration and authorization:"
+        let reviewAndPromotion = sliceBetween output "Review and promotion:" "Administration and authorization:"
 
-            reviewAndPromotion |> should contain "workitem"
-            reviewAndPromotion |> should contain "review"
-            reviewAndPromotion |> should contain "candidate"
-            reviewAndPromotion |> should contain "queue"
-            reviewAndPromotion |> should contain "agent"
-            reviewAndPromotion |> should contain "approval"
-            reviewAndPromotion |> should contain "webhook"
+        reviewAndPromotion |> should contain "workitem"
+        reviewAndPromotion |> should contain "review"
+        reviewAndPromotion |> should contain "candidate"
+        reviewAndPromotion |> should contain "queue"
+        reviewAndPromotion |> should contain "agent"
+        reviewAndPromotion |> should contain "approval"
+        reviewAndPromotion |> should contain "webhook"
 
-            reviewAndPromotion
-            |> should contain "promotion-set"
+        reviewAndPromotion
+        |> should contain "promotion-set"
 
-            let administration = sliceBetween output "Administration and authorization:" "Local utilities:"
+        let administration = sliceBetween output "Administration and authorization:" "Local utilities:"
 
-            administration |> should contain "authorize"
+        administration |> should contain "authorize"
 
-            administration
-            |> should not' (contain $"{Environment.NewLine}    access "))
+        administration
+        |> should not' (contain $"{Environment.NewLine}    access ")
 
     /// Verifies that subcommand help is not grouped.
     [<Test>]
     let ``subcommand help is not grouped`` () =
-        withGraceUserFileBackups (fun () ->
-            /// Verifies that the CLI program scenario exits with the expected process status.
-            let exitCode, output =
-                runWithCapturedOutput [| "branch"
-                                         "-h" |]
+        /// Verifies that the CLI program scenario exits with the expected process status.
+        let exitCode, output =
+            runWithCapturedOutput [| "branch"
+                                     "-h" |]
 
-            exitCode |> should equal 0
-            output |> should not' (contain "Getting started:")
+        exitCode |> should equal 0
+        output |> should not' (contain "Getting started:")
 
-            output
-            |> should not' (contain "Day-to-day development:")
+        output
+        |> should not' (contain "Day-to-day development:")
 
-            output
-            |> should not' (contain "Review and promotion:")
+        output
+        |> should not' (contain "Review and promotion:")
 
-            output
-            |> should not' (contain "Administration and authorization:")
+        output
+        |> should not' (contain "Administration and authorization:")
 
-            output |> should not' (contain "Local utilities:"))
+        output |> should not' (contain "Local utilities:")
 
     /// Verifies that selected command helps are grouped.
     [<Test>]
     let ``selected command helps are grouped`` () =
-        withGraceUserFileBackups (fun () ->
-            for expectation in groupedHelpExpectations do
-                /// Verifies that the CLI program scenario exits with the expected process status.
-                let exitCode, output = runWithCapturedOutput expectation.Args
-                exitCode |> should equal 0
+        for expectation in groupedHelpExpectations do
+            /// Verifies that the CLI program scenario exits with the expected process status.
+            let exitCode, output = runWithCapturedOutput expectation.Args
+            exitCode |> should equal 0
 
-                for heading in expectation.Headings do
-                    output |> should contain heading)
+            for heading in expectation.Headings do
+                output |> should contain heading
+
+    /// Verifies that help reaches user configuration and history only through the history supplied by the caller.
+    [<Test>]
+    let ``help uses only the supplied user configuration and history`` () =
+        let preloaded: HistoryStorage.PreloadedUserConfiguration =
+            {
+                Stamp = None
+                LoadResult = { Configuration = UserConfiguration.UserConfiguration(); WasCorrupt = false; ErrorMessage = None; CreatedNew = false }
+            }
+
+        let preloads = ConcurrentQueue<unit>()
+        let recorded = ResizeArray<HistoryStorage.PreloadedUserConfiguration option * HistoryStorage.RecordInput>()
+
+        let invocationHistory: GraceCommand.InvocationHistory =
+            {
+                PreloadUserConfiguration =
+                    (fun () ->
+                        preloads.Enqueue(())
+                        Some preloaded)
+                RecordInvocation = (fun configuration input -> recorded.Add((configuration, input)))
+            }
+
+        let args =
+            [|
+                "workitem"
+                "attachments"
+                "--help"
+            |]
+
+        let exitCode, output = runWithHistoryAndCapturedOutput invocationHistory args
+
+        exitCode |> should equal 0
+
+        output
+        |> should contain "workitem attachments [command] [options]"
+
+        preloads.Count |> should equal 1
+        recorded.Count |> should equal 1
+
+        let configuration, input = recorded[0]
+
+        obj.ReferenceEquals(configuration.Value, preloaded)
+        |> should equal true
+
+        input.argvOriginal |> should equal args
+        input.exitCode |> should equal 0
+        input.parseSucceeded |> should equal true
 
     /// Verifies that every command group's help lists exactly that group's own subcommands.
     [<Test>]
@@ -3219,65 +3244,62 @@ module RootHelpGroupingTests =
             |> Seq.sort
             |> Seq.toList
 
-        withGraceUserFileBackups (fun () ->
-            let mismatches =
-                [
-                    for path, command in commandGroups [] GraceCommand.fullRootCommand.Value do
-                        /// Verifies that the CLI program scenario exits with the expected process status.
-                        let exitCode, output =
-                            runWithCapturedOutput [| yield! path
-                                                     "--help" |]
+        let mismatches =
+            [
+                for path, command in commandGroups [] GraceCommand.fullRootCommand.Value do
+                    /// Verifies that the CLI program scenario exits with the expected process status.
+                    let exitCode, output =
+                        runWithCapturedOutput [| yield! path
+                                                 "--help" |]
 
-                        exitCode |> should equal 0
+                    exitCode |> should equal 0
 
-                        let expected =
-                            command.Subcommands
-                            |> Seq.map (fun subcommand -> subcommand.Name)
-                            |> Seq.sort
-                            |> Seq.toList
+                    let expected =
+                        command.Subcommands
+                        |> Seq.map (fun subcommand -> subcommand.Name)
+                        |> Seq.sort
+                        |> Seq.toList
 
-                        let listed = listedCommandNames output
+                    let listed = listedCommandNames output
 
-                        if listed <> expected then
-                            let commandPath = String.Join(" ", "grace" :: path)
-                            yield $"""{commandPath} lists [{String.Join(", ", listed)}] instead of [{String.Join(", ", expected)}]"""
-                ]
+                    if listed <> expected then
+                        let commandPath = String.Join(" ", "grace" :: path)
+                        yield $"""{commandPath} lists [{String.Join(", ", listed)}] instead of [{String.Join(", ", expected)}]"""
+            ]
 
-            Assert.That(mismatches, Is.Empty, String.Join(Environment.NewLine, mismatches)))
+        Assert.That(mismatches, Is.Empty, String.Join(Environment.NewLine, mismatches))
 
     /// Verifies that work item help exposes only the explicit status mutation verb in its update group.
     [<Test>]
     let ``workitem help groups set-status without the old status command`` () =
-        withGraceUserFileBackups (fun () ->
-            /// Verifies that the CLI program scenario exits with the expected process status.
-            let exitCode, output =
-                runWithCapturedOutput [| "workitem"
-                                         "-h" |]
+        /// Verifies that the CLI program scenario exits with the expected process status.
+        let exitCode, output =
+            runWithCapturedOutput [| "workitem"
+                                     "-h" |]
 
-            exitCode |> should equal 0
+        exitCode |> should equal 0
 
-            let createAndUpdate = sliceBetween output "Create and update:" "Link and attach:"
-            createAndUpdate |> should contain "set-status"
+        let createAndUpdate = sliceBetween output "Create and update:" "Link and attach:"
+        createAndUpdate |> should contain "set-status"
 
-            createAndUpdate
-            |> should not' (contain $"{Environment.NewLine}    status "))
+        createAndUpdate
+        |> should not' (contain $"{Environment.NewLine}    status ")
 
     /// Verifies that grouped work-item help exposes only the canonical attachment command tree.
     [<Test>]
     let ``workitem help groups attachments without the old attach command`` () =
-        withGraceUserFileBackups (fun () ->
-            /// Verifies that the CLI program scenario exits with the expected process status.
-            let exitCode, output =
-                runWithCapturedOutput [| "workitem"
-                                         "-h" |]
+        /// Verifies that the CLI program scenario exits with the expected process status.
+        let exitCode, output =
+            runWithCapturedOutput [| "workitem"
+                                     "-h" |]
 
-            exitCode |> should equal 0
+        exitCode |> should equal 0
 
-            let linkAndAttach = output.Substring(output.IndexOf("Link and attach:", StringComparison.Ordinal))
-            linkAndAttach |> should contain "attachments"
+        let linkAndAttach = output.Substring(output.IndexOf("Link and attach:", StringComparison.Ordinal))
+        linkAndAttach |> should contain "attachments"
 
-            linkAndAttach
-            |> should not' (contain $"{Environment.NewLine}    attach "))
+        linkAndAttach
+        |> should not' (contain $"{Environment.NewLine}    attach ")
 
 
 namespace Grace.CLI.Tests

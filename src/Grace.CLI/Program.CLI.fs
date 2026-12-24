@@ -1314,14 +1314,23 @@ module GraceCommand =
 
             result
 
-    /// This is the main entry point for Grace CLI.
-    [<EntryPoint>]
-    let main args =
+    /// The per-user configuration read and history write that surround one invocation. Tests supply their own, so running
+    /// the CLI in a test never touches the profile of the person running it.
+    type internal InvocationHistory =
+        {
+            /// Reads the existing user configuration while the command runs.
+            PreloadUserConfiguration: unit -> HistoryStorage.PreloadedUserConfiguration option
+            /// Records the finished invocation, given the preloaded user configuration.
+            RecordInvocation: HistoryStorage.PreloadedUserConfiguration option -> HistoryStorage.RecordInput -> unit
+        }
+
+    /// Runs one Grace CLI invocation, using the given history for its user configuration read and history write.
+    let internal runWithHistory (invocationHistory: InvocationHistory) (args: string array) =
         let startTime = getCurrentInstant ()
 
         // Read an existing user configuration (warming Grace's JSON serializer) on a background thread while the command runs,
         // so history recording at exit doesn't wait for it.
-        let userConfigurationPreload = Task.Run<HistoryStorage.PreloadedUserConfiguration option>(fun () -> HistoryStorage.preloadUserConfiguration ())
+        let userConfigurationPreload = Task.Run<HistoryStorage.PreloadedUserConfiguration option> invocationHistory.PreloadUserConfiguration
 
         // Create a MemoryCache instance.
         //let memoryCacheOptions = MemoryCacheOptions(TrackStatistics = false, TrackLinkedCacheEntries = false)
@@ -1815,7 +1824,7 @@ module GraceCommand =
                         with
                         | _ -> None
 
-                    HistoryStorage.tryRecordInvocationWith
+                    invocationHistory.RecordInvocation
                         preloadedUserConfiguration
                         {
                             argvOriginal = argvOriginal
@@ -1834,3 +1843,8 @@ module GraceCommand =
                     deleteGraceWatchIpcFileIfOwned ()
         })
             .Result
+
+    /// This is the main entry point for Grace CLI. It uses the current user's configuration and history.
+    [<EntryPoint>]
+    let main args =
+        runWithHistory { PreloadUserConfiguration = HistoryStorage.preloadUserConfiguration; RecordInvocation = HistoryStorage.tryRecordInvocationWith } args
