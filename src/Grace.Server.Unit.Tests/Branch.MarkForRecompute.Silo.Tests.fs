@@ -41,6 +41,7 @@ type IGatedQueueActor =
 
 /// Grain storage for the in-process silo: one JSON document per grain, written with Grace's JSON options.
 /// `BeforeWrite` runs before each write commits; throwing there models a write that never reached storage.
+/// `AfterWrite` runs after each write commits; throwing there models a write whose reply is lost.
 type SiloGrainStorage() =
     let documents = ConcurrentDictionary<GrainId, string>()
 
@@ -49,6 +50,9 @@ type SiloGrainStorage() =
 
     /// Runs before each write commits.
     member val BeforeWrite: GrainId -> unit = ignore with get, set
+
+    /// Runs after each write commits.
+    member val AfterWrite: GrainId -> unit = ignore with get, set
 
     /// Stores `state` as the grain's committed document.
     member _.Seed<'T>(grainId: GrainId, state: 'T) = documents[grainId] <- serialize state
@@ -79,6 +83,7 @@ type SiloGrainStorage() =
             try
                 this.BeforeWrite grainId
                 documents[grainId] <- serialize grainState.State
+                this.AfterWrite grainId
                 grainState.RecordExists <- true
                 grainState.ETag <- "stored"
                 Task.CompletedTask
