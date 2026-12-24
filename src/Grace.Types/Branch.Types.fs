@@ -45,6 +45,9 @@ module Branch =
         | Rebase of referenceId: ReferenceId * basedOn: ReferenceId
         | SetName of newName: BranchName
         | PublishDefault of ownerId: OwnerId * organizationId: OrganizationId * repositoryId: RepositoryId * branchId: BranchId * branchName: BranchName
+        /// Makes a Private Branch Public, once (#1521). The operationId identifies the caller's operation. With
+        /// revealAllReferences, the Branch's earlier Private References become Public in the background.
+        | Reveal of operationId: string * revealAllReferences: bool
         | Assign of
             referenceId: ReferenceId *
             directoryVersionId: DirectoryVersionId *
@@ -132,6 +135,10 @@ module Branch =
         | Rebased of basedOn: ReferenceId
         | NameSet of newName: BranchName
         | VisibilitySet of visibility: ResourceVisibility
+        /// A Branch Reveal made the Branch Public (#1521). The event's Timestamp is the cutoff for its existing References,
+        /// and its metadata names the Repository and the Branch. Publishing the default Branch stores VisibilitySet instead,
+        /// which leaves existing References as they are.
+        | Revealed of operationId: string * revealAllReferences: bool
         | Assigned of
             referenceDto: ReferenceDto *
             directoryVersionId: DirectoryVersionId *
@@ -378,6 +385,7 @@ module Branch =
                     { currentBranchDto with BasedOn = basedOnReferenceDto }
                 | NameSet branchName -> { currentBranchDto with BranchName = branchName }
                 | VisibilitySet visibility -> { currentBranchDto with Visibility = visibility }
+                | Revealed _ -> { currentBranchDto with Visibility = ResourceVisibility.Public }
                 | Assigned (referenceDto, directoryVersion, sha256Hash, blake3Hash, referenceText) ->
                     { currentBranchDto with
                         BasedOn = referenceDto
