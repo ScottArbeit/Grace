@@ -1280,10 +1280,16 @@ type ManifestContributionDiagnosisServerTests() =
             let counterDocument = ActorTestHarness.counterDocument ()
             counterDocument.Document <- Some(box storedCounter)
 
+            // Counted, not thrown: a caller may swallow a failed recent-result write.
+            let recentResultWrites = ref 0
+
             let recentResults =
                 { new IRepositoryCounterRecentResult with
                     member _.TryGetAsync(_, _, _, _, _) = Task.FromResult None
-                    member _.TrySetAsync(_, _, _, _, _) = Task.FromResult false
+
+                    member _.TrySetAsync(_, _, _, _, _) =
+                        recentResultWrites.Value <- recentResultWrites.Value + 1
+                        Task.FromResult false
                 }
 
             /// Answers only a grain's `Get`.
@@ -1292,15 +1298,17 @@ type ManifestContributionDiagnosisServerTests() =
                 | "Get" -> answer ()
                 | name -> failwith $"Diagnosis called {methodInfo.DeclaringType.Name}.{name}."
 
-            let counterReads = ref 0
+            let counterCalls = List<string>()
             let factory = ref Unchecked.defaultof<Orleans.IGrainFactory>
 
             factory.Value <-
                 ActorTestHarness.grainFactory (fun grainInterface key ->
                     if grainInterface = typeof<IRepositoryContentCounterActor> then
-                        counterReads.Value <- counterReads.Value + 1
+                        let counter = ActorTestHarness.activateCounter counterDocument recentResults (string key) factory.Value
 
-                        ActorTestHarness.activateCounter counterDocument recentResults (string key) factory.Value
+                        ActorTestHarness.dispatchProxy<IRepositoryContentCounterActor> (fun methodInfo arguments ->
+                            counterCalls.Add methodInfo.Name
+                            methodInfo.Invoke(counter, arguments))
                         |> box
                     elif grainInterface = typeof<IManifestContributionWorkflowActor> then
                         ActorTestHarness.dispatchProxy<IManifestContributionWorkflowActor> (
@@ -1396,13 +1404,14 @@ type ManifestContributionDiagnosisServerTests() =
                 )
 
                 Assert.That(report.CountEvidence[0].StoredCount, Is.EqualTo(Some 2L))
-                Assert.That(counterReads.Value, Is.EqualTo 1)
+                Assert.That(counterCalls, Is.EqualTo [ "Get" ], "Diagnosis must read the counter exactly once and call nothing else on it.")
             else
                 Assert.That(requests, Is.EqualTo<string array> [| ":1" |], "The page past the bound must not be requested.")
                 Assert.That(body, Does.Contain "exceeded MaxRelationships=1 before the next exact relationship page")
-                Assert.That(counterReads.Value, Is.Zero, "A partial enumeration must not be compared with the counter.")
+                Assert.That(counterCalls, Is.Empty, "A partial enumeration must not be compared with the counter.")
 
             Assert.That(container.PagesRead, Is.EqualTo maximumRelationships)
+            Assert.That(recentResultWrites.Value, Is.Zero, "Diagnosis must not write a recent result.")
             Assert.That(counterDocument.Writes, Is.Zero)
             Assert.That(counterDocument.Document, Is.EqualTo(Some(box storedCounter)), "The pending meter change must still be stored.")
         }
