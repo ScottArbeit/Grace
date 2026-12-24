@@ -348,6 +348,12 @@ module Configuration =
     /// Marks cached repository configuration as stale so the next read reloads it from disk.
     let resetConfiguration () = graceConfiguration.IsPopulated <- false
 
+    /// Makes default settings current for the working directory without writing them. resetConfiguration discards them.
+    let useDefaultConfiguration () =
+        graceConfiguration <-
+            GraceConfiguration()
+            |> populateDerivedFields (Path.Combine(Environment.CurrentDirectory, Constants.GraceConfigDirectory, Constants.GraceConfigFileName))
+
     /// Saves the Grace configuration file after updates. Makes a backup of the previous version of the file.
     let updateConfiguration (newConfiguration: GraceConfiguration) =
         let currentConfiguration = Current()

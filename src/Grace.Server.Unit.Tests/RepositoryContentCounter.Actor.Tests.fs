@@ -2526,6 +2526,7 @@ type RepositoryContentCounterActorTests() =
             let limit = RepositoryContentCounterActor.MaximumAdvisoryCacheWritesInFlight
             let stall = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
             let started = ref 0
+            let limitStarted = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
             let completed = ref 0
             let cancelled = ref 0
             let reads = ref 0
@@ -2537,7 +2538,8 @@ type RepositoryContentCounterActorTests() =
                         Task.FromResult None
 
                     member _.TrySetAsync(_, _, _, _, cancellationToken) =
-                        Interlocked.Increment(&started.contents) |> ignore
+                        if Interlocked.Increment(&started.contents) = limit then
+                            limitStarted.TrySetResult() |> ignore
 
                         task {
                             try
@@ -2653,6 +2655,10 @@ type RepositoryContentCounterActorTests() =
 
                             let skipped = writes.Skipped - skippedBefore
                             Assert.That(writes.InFlight, Is.EqualTo(limit))
+
+                            // A write counts as in flight before the thread pool runs it, so the last ones may not have reached the
+                            // cache yet. The exact check follows whether or not they all arrive in time.
+                            let! _ = Task.WhenAny(limitStarted.Task :> Task, Task.Delay(TimeSpan.FromSeconds 10.0))
                             Assert.That(started.Value, Is.EqualTo(limit), "Only admitted writes ever reach the cache.")
 
                             Assert.That(
