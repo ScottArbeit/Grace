@@ -1519,6 +1519,7 @@ module GraceCommand =
                             obj.ReferenceEquals(helpCommand, rootCommand)
                             || helpCommand :? RootCommand
 
+                        // A command without sections of its own keeps the default help, which lists its own subcommands.
                         let groupedHelpSections =
                             if isRootHelp then
                                 Some rootHelpSections
@@ -1529,34 +1530,6 @@ module GraceCommand =
                                 match groupedHelpSectionsByCommandName.TryGetValue(helpCommand.Name) with
                                 | true, sections -> Some sections
                                 | _ -> None
-
-                        let groupedHelpCommand, groupedHelpSections =
-                            match groupedHelpSections with
-                            | Some sections -> helpCommand, Some sections
-                            | None ->
-                                match tryGetTopLevelCommandFromArgs argvNormalized isCaseInsensitive with
-                                | Some commandName ->
-                                    match groupedHelpSectionsByCommandName.TryGetValue(commandName) with
-                                    | true, sections ->
-                                        let comparison =
-                                            if isCaseInsensitive then
-                                                StringComparison.InvariantCultureIgnoreCase
-                                            else
-                                                StringComparison.InvariantCulture
-
-                                        let command =
-                                            rootCommand.Subcommands
-                                            |> Seq.cast<Command>
-                                            |> Seq.tryFind (fun command ->
-                                                command.Name.Equals(commandName, comparison)
-                                                || command.Aliases
-                                                   |> Seq.exists (fun alias -> alias.Equals(commandName, comparison)))
-
-                                        match command with
-                                        | Some command -> command, Some sections
-                                        | None -> helpCommand, None
-                                    | _ -> helpCommand, None
-                                | None -> helpCommand, None
 
                         if isRootHelp
                            && (parseResult.Tokens.Count = 0
@@ -1645,7 +1618,7 @@ module GraceCommand =
 
                         let finalHelpText =
                             match groupedHelpSections with
-                            | Some sections -> rewriteHelpCommands rewrittenHelpText groupedHelpCommand sections
+                            | Some sections -> rewriteHelpCommands rewrittenHelpText helpCommand sections
                             | None -> rewrittenHelpText
 
                         Console.Write(finalHelpText)

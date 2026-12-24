@@ -2989,7 +2989,9 @@ open Grace.Shared.Client
 open NUnit.Framework
 open Spectre.Console
 open System
+open System.CommandLine
 open System.IO
+open System.Text.RegularExpressions
 
 /// Groups root help grouping coverage for the CLI test project.
 [<NonParallelizable>]
@@ -3192,6 +3194,56 @@ module RootHelpGroupingTests =
 
                 for heading in expectation.Headings do
                     output |> should contain heading)
+
+    /// Verifies that every command group's help lists exactly that group's own subcommands.
+    [<Test>]
+    let ``every command group help lists its own subcommands`` () =
+        /// Finds the argument path and command for every command group in the CLI's command tree.
+        let rec commandGroups (path: string list) (command: Command) =
+            [
+                if command.Subcommands.Count > 0 then yield path, command
+
+                for subcommand in command.Subcommands do
+                    yield! commandGroups (path @ [ subcommand.Name ]) subcommand
+            ]
+
+        /// Reads the command names listed under a help page's Commands heading, whether or not they are in sections.
+        let listedCommandNames (output: string) =
+            let commandsIndex = output.LastIndexOf("Commands:", StringComparison.Ordinal)
+
+            commandsIndex
+            |> should be (greaterThanOrEqualTo 0)
+
+            Regex.Matches(output.Substring(commandsIndex), "^(?:  |    )([a-z][a-z0-9-]*)", RegexOptions.Multiline)
+            |> Seq.map (fun commandLine -> commandLine.Groups[1].Value)
+            |> Seq.sort
+            |> Seq.toList
+
+        withGraceUserFileBackups (fun () ->
+            let mismatches =
+                [
+                    for path, command in commandGroups [] GraceCommand.fullRootCommand.Value do
+                        /// Verifies that the CLI program scenario exits with the expected process status.
+                        let exitCode, output =
+                            runWithCapturedOutput [| yield! path
+                                                     "--help" |]
+
+                        exitCode |> should equal 0
+
+                        let expected =
+                            command.Subcommands
+                            |> Seq.map (fun subcommand -> subcommand.Name)
+                            |> Seq.sort
+                            |> Seq.toList
+
+                        let listed = listedCommandNames output
+
+                        if listed <> expected then
+                            let commandPath = String.Join(" ", "grace" :: path)
+                            yield $"""{commandPath} lists [{String.Join(", ", listed)}] instead of [{String.Join(", ", expected)}]"""
+                ]
+
+            Assert.That(mismatches, Is.Empty, String.Join(Environment.NewLine, mismatches)))
 
     /// Verifies that work item help exposes only the explicit status mutation verb in its update group.
     [<Test>]
