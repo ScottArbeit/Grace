@@ -283,13 +283,13 @@ type DirectoryVersionCacheCleanupActorTests() =
                             | ex -> return Choice2Of2 ex
                         }
 
-                    TestContext.Out.WriteLine $"The first delivery ended with %A{first}"
-
                     match first with
                     | Choice1Of2 answer ->
+                        TestContext.Out.WriteLine $"The first delivery answered %A{answer}"
                         Assert.That(reminderDeleteFails, Is.False, $"A rejected Reminder delete is not swallowed: {answer}.")
                         Assert.That(Result.isError answer, Is.True, "A refused delete is not reported as done.")
                     | Choice2Of2 ex ->
+                        TestContext.Out.WriteLine $"The first delivery threw {ex}"
                         Assert.That(reminderDeleteFails, Is.True, $"A refused cache delete is answered, not thrown: {ex}")
                         Assert.That(ex, Is.InstanceOf<Orleans.Storage.InconsistentStateException>(), "Storage's rejection reaches the reminder service.")
 
