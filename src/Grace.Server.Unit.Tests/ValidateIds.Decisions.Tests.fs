@@ -450,7 +450,10 @@ type DeletedRepositoryGateCoverageTests() =
 
     /// Reads each route Startup registers: its method, full path, and the body type named by addMetadata, if any.
     let startupRoutes () =
-        let lines = IO.File.ReadAllLines startupPath
+        // Keep a route and its path together for both discovery and the metadata lookahead.
+        let startup = Text.RegularExpressions.Regex.Replace(IO.File.ReadAllText startupPath, "\\b(routef?)\\s+(?=\")", "$1 ")
+        let lines = startup.Split('\n')
+
         let subRoute = Text.RegularExpressions.Regex("subRoute\\s*(\"(?<path>[^\"]+)\")?\\s*$|subRoute\\s+\"(?<inline>[^\"]+)\"")
         let methodRegex = Text.RegularExpressions.Regex("\\b(?<method>GET|POST|PUT)\\s*\\[")
         let routeRegex = Text.RegularExpressions.Regex("\\b(route|routef)\\s+\"(?<path>[^\"]+)\"")

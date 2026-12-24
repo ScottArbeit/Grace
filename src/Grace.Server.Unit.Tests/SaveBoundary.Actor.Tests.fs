@@ -21,6 +21,27 @@ module ReferenceActor = Grace.Actors.Reference
 
 module RepositoryContentCounterActor = Grace.Actors.RepositoryContentCounter
 
+/// Holds whole-file payloads and records which reads reached this Repository's container.
+type private WholeFileContainer() =
+    inherit Azure.Storage.Blobs.BlobContainerClient()
+
+    let blobs = Dictionary<string, byte array>()
+    let reads = ResizeArray<string>()
+
+    member _.Blobs = blobs
+    member _.Reads = reads
+
+    override _.GetBlockBlobClientCore(name) =
+        { new Azure.Storage.Blobs.Specialized.BlockBlobClient() with
+            override _.ExistsAsync(_) = Task.FromResult(Azure.Response.FromValue(blobs.ContainsKey name, null))
+
+            override _.OpenReadAsync(position: int64, _: Nullable<int>, _: Azure.Storage.Blobs.Models.BlobRequestConditions, _: Threading.CancellationToken) =
+                let stream = new MemoryStream(blobs[name], false)
+                stream.Position <- position
+                reads.Add name
+                Task.FromResult(stream :> Stream)
+        }
+
 /// Covers save Boundary Actor behavior in no-Aspire server unit tests.
 [<Parallelizable(ParallelScope.All)>]
 type SaveBoundaryActorTests() =
@@ -239,6 +260,60 @@ type SaveBoundaryActorTests() =
                 Assert.That(message, Does.Contain("size mismatch"))
                 Assert.That(message, Does.Contain(string length))
             | other -> Assert.Fail($"Unexpected Save validation result {other}")
+        }
+
+    /// The same FileVersion must be present in each Repository that validates it.
+    [<Test>]
+    member _.SaveLooksUpWholeFileInEachRepository() =
+        task {
+            let bytes = Array.init 100 byte
+            use original = new MemoryStream(bytes)
+            let! sha, blake = Services.computeHashesForFile original "/shared.bin"
+            let file = FileVersion.CreateWithHashes "/shared.bin" sha blake String.Empty true (int64 bytes.Length)
+            let name = StorageKeys.wholeFileContentObjectKey file
+            let a = { Grace.Types.Repository.RepositoryDto.Default with RepositoryId = Guid.NewGuid(); StorageAccountName = StorageAccountName "offline" }
+            let b = { a with RepositoryId = Guid.NewGuid() }
+            let containerA = WholeFileContainer()
+            let containerB = WholeFileContainer()
+            let keyA = $"Con:{a.StorageAccountName}-{a.RepositoryId}"
+            let keyB = $"Con:{b.StorageAccountName}-{b.RepositoryId}"
+            let cache = Utilities.memoryCache
+            containerA.Blobs.Add(name, bytes)
+
+            /// Validate the same metadata and require both computed hashes on success.
+            let validate repository =
+                task {
+                    match! DirectoryVersionActor.validateFileSha256 repository file CorrelationId.Empty with
+                    | DirectoryVersionActor.Valid (_, actualSha, actualBlake, _) ->
+                        Assert.That(actualSha, Is.EqualTo(sha))
+                        Assert.That(actualBlake, Is.EqualTo(blake))
+                    | other -> Assert.Fail($"Expected valid content in {repository.RepositoryId}, got {other}")
+                }
+
+            try
+                Microsoft.Extensions.Caching.Memory.CacheExtensions.Set(cache, keyA, containerA :> Azure.Storage.Blobs.BlobContainerClient)
+                |> ignore
+
+                Microsoft.Extensions.Caching.Memory.CacheExtensions.Set(cache, keyB, containerB :> Azure.Storage.Blobs.BlobContainerClient)
+                |> ignore
+
+                do! validate a
+
+                match! DirectoryVersionActor.validateFileSha256 b file CorrelationId.Empty with
+                | DirectoryVersionActor.MissingInStorage _ -> ()
+                | other -> Assert.Fail($"Expected missing content in {b.RepositoryId}, got {other}")
+
+                containerB.Blobs.Add(name, Array.copy bytes)
+                do! validate b
+                do! validate a
+                Assert.That(containerA.Reads, Is.EqualTo([| name; name |]))
+                Assert.That(containerB.Reads, Is.EqualTo([| name |]))
+            finally
+                cache.Remove keyA
+                cache.Remove keyB
+
+            Assert.That(cache.TryGetValue(keyA) |> fst, Is.False)
+            Assert.That(cache.TryGetValue(keyB) |> fst, Is.False)
         }
 
     /// Verifies that directory Version Whole File Validation Set Ignores Finalized Manifest Backed Files.

@@ -396,6 +396,28 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     /// The terminal Reference Apply stored.
     member _.AppliedTerminal() = references |> Seq.find (isTerminalOf appliedSetId)
 
+    /// Reject only the first attempt to persist A's dequeue.
+    member _.RefuseFirstDequeue() =
+        let mutable refused = false
+
+        queueDocument.BeforeCommit <-
+            fun events ->
+                if (Seq.last events).Event = PromotionSetDequeued appliedSetId then
+                    refused <- true
+                    queueDocument.BeforeCommit <- ignore
+                    failwith "Dequeuing the applied set failed before commit."
+
+        fun () -> refused
+
+    /// Advance the Branch independently and prepare the next queued set against that promotion.
+    member val AdvanceBranch: unit -> ReferenceDto = (fun () -> failwith "Silo not attached.") with get, set
+
+    /// Observe each system recompute admitted by the silo.
+    member val Notifications = ConcurrentQueue<GrainId>()
+
+    /// Snapshot all committed events, including any recompute after Applied.
+    member _.SetHistory() = serialize (storedSetEvents ())
+
     /// The Applied events the applied set stored.
     member _.AppliedEvents() =
         storedSetEvents ()
@@ -541,26 +563,51 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                     Metadata = EventMetadata.New "mark-interleave-set" Grace.Shared.Constants.GraceSystemUser
                 }
 
-            silo.Storage.Seed(
-                appliedSetGrainId,
-                List<Grace.Actors.PromotionSet.StoredPromotionSetEvent>(
-                    [
-                        setEvent (
-                            PromotionSetEventType.Created(
-                                appliedSetId,
-                                ownerId,
-                                organizationId,
-                                repositoryId,
-                                branchId,
-                                visibility,
-                                ResourceOwnership.RepositoryOwned,
-                                Option.Some(UserId "original-creator")
+            let otherSetGrainId =
+                siloFactory
+                    .GetGrain<IPromotionSetActor>(otherSetId)
+                    .GetGrainId()
+
+            let seedReadySet grainId setId terminalId =
+                silo.Storage.Seed(
+                    grainId,
+                    List<Grace.Actors.PromotionSet.StoredPromotionSetEvent>(
+                        [
+                            setEvent (
+                                PromotionSetEventType.Created(
+                                    setId,
+                                    ownerId,
+                                    organizationId,
+                                    repositoryId,
+                                    branchId,
+                                    visibility,
+                                    ResourceOwnership.RepositoryOwned,
+                                    Option.Some(UserId "original-creator")
+                                )
                             )
-                        )
-                        setEvent (PromotionSetEventType.StepsUpdated(steps, earlierTerminal.ReferenceId))
-                    ]
+                            setEvent (PromotionSetEventType.StepsUpdated(steps, terminalId))
+                        ]
+                    )
                 )
-            )
+
+            seedReadySet appliedSetGrainId appliedSetId earlierTerminal.ReferenceId
+
+            this.AdvanceBranch <-
+                fun () ->
+                    let later =
+                        { (promotion 20L []) with
+                            CreatedAt =
+                                this
+                                    .AppliedTerminal()
+                                    .CreatedAt.Plus(Duration.FromSeconds 1L)
+                            Visibility = ResourceVisibility.Public
+                        }
+
+                    references.Enqueue later
+
+                    seedReadySet otherSetGrainId otherSetId later.ReferenceId
+
+                    later
 
             let seed event : PromotionQueueEvent = { Event = event; Metadata = EventMetadata.New (string (Guid.NewGuid())) "seed" }
 
@@ -618,9 +665,11 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
             InProcessSilo.Incoming <-
                 Func<_, _> (fun context ->
                     task {
-                        if isAppliedSet context.TargetId
+                        if (isAppliedSet context.TargetId
+                            || context.TargetId = otherSetGrainId)
                            && context.MethodName = "Handle" then
                             match context.Request.GetArgument(0) :?> PromotionSetCommand with
+                            | PromotionSetCommand.RecomputeStepsIfStale _ -> this.Notifications.Enqueue context.TargetId
                             | PromotionSetCommand.Apply _ ->
                                 this.ApplyCalls.Enqueue(
                                     (context.Request.GetArgument(1) :?> EventMetadata)
@@ -791,7 +840,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                    && key = branchId then
                     box (siloFactory.GetGrain(grainInterface, key))
                 elif grainInterface = typeof<IPromotionSetActor>
-                     && key = appliedSetId then
+                     && (key = appliedSetId || key = otherSetId) then
                     box (siloFactory.GetGrain(grainInterface, key))
                 elif grainInterface = typeof<IPromotionSetActor>
                      && key = earlierSetId then
@@ -1654,6 +1703,81 @@ type BranchMarkForRecomputeSiloTests() =
                     |> Seq.find (fun e -> e.Event = PromotionSetEnqueued fixture.AppliedSetId)
 
                 Assert.That(submitted.Metadata.Principal, Is.EqualTo("seed"))
+            })
+
+    /// A later Branch promotion must let notifications repair a missed dequeue without reopening the applied set.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.NotificationRetriesAfterFailedDequeuePreserveSuccessfulApply() =
+        runFixture (fun fixture ->
+            task {
+                let a, b = fixture.AppliedSetId, fixture.OtherSetId
+                let refused = fixture.RefuseFirstDequeue()
+                let! applied = fixture.Apply()
+                Assert.That(Result.isOk applied, Is.True, string applied)
+                Assert.That(refused (), Is.True, "Apply must attempt the dequeue before returning.")
+                Assert.That(fixture.Queued(), Is.EqualTo([ a; b ]))
+                let terminal = fixture.AppliedTerminal()
+                let history = fixture.SetHistory()
+                do! fixture.ReactivateQueue()
+                let later = fixture.AdvanceBranch()
+                let branch = fixture.Branch "advance"
+                do! branch.MarkForRecompute "advance"
+                let! current = branch.Get "advance"
+                Assert.That(current.LatestPromotion.ReferenceId, Is.EqualTo(later.ReferenceId))
+                let actor id = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy id fixture.RepositoryId "verify"
+                let first, next = actor a, actor b
+
+                for _ in 1..2 do
+                    do!
+                        Grace.Server.Notification.Subscriber.triggerQueuedPromotionSetRecompute
+                            fixture.RepositoryId
+                            fixture.BranchId
+                            $"Target branch advanced to terminal promotion {later.ReferenceId}."
+                            "notify"
+
+                    Assert.That(fixture.Queued(), Is.EqualTo([ b ]))
+
+                Assert.That(
+                    fixture.Notifications.ToArray(),
+                    Is.EqualTo(
+                        [|
+                            first.GetGrainId()
+                            next.GetGrainId()
+                            next.GetGrainId()
+                        |]
+                    )
+                )
+
+                let! repeat = first.Handle (PromotionSetCommand.Apply []) (EventMetadata.New "repeat" "apply-reviewer")
+
+                match repeat with
+                | Error error -> Assert.That(error.Error, Is.EqualTo("PromotionSet has already been applied successfully."))
+                | Ok _ -> Assert.Fail("Repeat Apply succeeded.")
+
+                let! succeeded = first.Get "after"
+                let! ready = next.Get "after"
+                Assert.That(succeeded.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
+                Assert.That(fixture.SetHistory(), Is.EqualTo(history))
+                Assert.That((fixture.AppliedEvents() |> Seq.exactlyOne).Event, Is.EqualTo(PromotionSetEventType.Applied terminal.ReferenceId))
+                Assert.That(fixture.TerminalCount, Is.EqualTo(1))
+                Assert.That(ready.Status, Is.EqualTo(PromotionSetStatus.Ready))
+                Assert.That(ready.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.Computed))
+                Assert.That(ready.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some later.ReferenceId))
+                do! fixture.ReactivateQueue()
+                let queue = Grace.Actors.Extensions.ActorProxy.PromotionQueue.CreateActorProxy fixture.BranchId fixture.RepositoryId "after"
+                let! snapshot = queue.Get "after"
+                Assert.That(snapshot.State, Is.EqualTo(QueueState.Idle))
+                Assert.That(snapshot.RunningPromotionSetId.IsNone, Is.True)
+                let! events = queue.GetEvents "after"
+
+                Assert.That(
+                    events
+                    |> Seq.filter (fun e -> e.Event = PromotionSetDequeued a)
+                    |> Seq.length,
+                    Is.EqualTo(1)
+                )
+
+                Assert.That(fixture.Queued(), Is.EqualTo([ b ]))
             })
 
     /// Drive one seeded head. Failure of the first mark leaves a terminal Reference without an Applied event.
