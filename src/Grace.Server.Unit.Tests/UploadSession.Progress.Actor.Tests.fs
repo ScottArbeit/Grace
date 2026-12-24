@@ -583,11 +583,13 @@ type UploadSessionProgressActorTests() =
             })
 
     /// #1276 "A slow upload can finish": a new reuse range is progress when the silo admits the claim, even if the
-    /// request was stamped earlier. After reactivation, replaying the claim writes nothing, and the session stays open
-    /// until exactly one hour after the first claim. No block is confirmed, so only the claim can move the deadline.
-    [<Test>]
+    /// request was stamped earlier. Replaying the claim writes nothing, and the session stays open until exactly one hour
+    /// after the first claim. No block is confirmed, so only the claim can move the deadline. With `reactivate`, the grain
+    /// reloads before the replay and again before expiry, so the stored events set the deadline. Without it, one
+    /// activation serves every request, so a replay that moved only the deadline held in memory would fail here.
+    [<TestCase(true); TestCase(false)>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.AReplayedReuseClaimKeepsItsDeadlineAfterReactivation() =
+    member _.AReplayedReuseClaimKeepsItsDeadline(reactivate: bool) =
         withExpiry (fun fixture _ ->
             task {
                 do! fixture.StartAndRegister()
@@ -642,13 +644,13 @@ type UploadSessionProgressActorTests() =
                 let saved = fixture.Storage.Document.Value
                 Assert.That(Grace.Actors.UploadSession.inactivityDeadline fixture.StoredEvents, Is.EqualTo(Some deadline))
 
-                do! fixture.Activate()
+                if reactivate then do! fixture.Activate()
                 let! replay = fixture.Handle "claim replay" claim (at 62)
                 Assert.That(replay.Outcome, Is.EqualTo(Ok(Some true): Result<bool option, string>))
                 Assert.That(replay.CommittedWrites, Is.Zero)
                 Assert.That(fixture.Storage.Document.Value, Is.EqualTo saved)
 
-                do! fixture.Activate()
+                if reactivate then do! fixture.Activate()
                 fixture.AdvanceTo(deadline.Minus(Duration.FromTicks 1L))
                 let! openSession = fixture.LiveSession()
                 Assert.That(openSession.LifecycleState, Is.EqualTo UploadSessionLifecycleState.ClaimingRanges)
