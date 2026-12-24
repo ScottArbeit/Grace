@@ -582,6 +582,84 @@ type UploadSessionProgressActorTests() =
                 Assert.That(fixture.Writes - before, Is.EqualTo 2)
             })
 
+    /// #1276 "A slow upload can finish": a new reuse range is progress when the silo admits the claim, even if the
+    /// request was stamped earlier. After reactivation, replaying the claim writes nothing, and the session stays open
+    /// until exactly one hour after the first claim. No block is confirmed, so only the claim can move the deadline.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AReplayedReuseClaimKeepsItsDeadlineAfterReactivation() =
+        withExpiry (fun fixture _ ->
+            task {
+                do! fixture.StartAndRegister()
+                let at minutes = fixture.Started.Plus(Duration.FromMinutes(int64 minutes))
+                let range = { OrdinalStart = 0; OrdinalCount = 1; ActiveManifestCount = 1; PhysicalOffset = 0L; PhysicalLength = 1L }
+
+                let evidence: ContentBlockMetadata =
+                    {
+                        Class = nameof ContentBlockMetadata
+                        StoragePoolId = fixture.StoredSession.StoragePoolId
+                        ContentBlockAddress = fixture.Block.Address
+                        BlockFormatVersion = 1s
+                        StoragePlacement = ContentBlockStoragePlacement.Empty
+                        Ranges = [| range |]
+                        TotalPhysicalBytes = 1L
+                        ActivePhysicalBytes = 1L
+                        MetadataVersion = 1L
+                        UpdatedAt = fixture.Started
+                    }
+
+                let hint: ContentBlockReuseRangeHint =
+                    {
+                        StoragePoolId = evidence.StoragePoolId
+                        ContentBlockAddress = evidence.ContentBlockAddress
+                        OrdinalStart = range.OrdinalStart
+                        OrdinalCount = range.OrdinalCount
+                        MetadataVersion = evidence.MetadataVersion
+                    }
+
+                let discovery =
+                    UploadSessionCommand.IssueDedupeDiscovery { OperationId = "discovery"; ExpiresAt = at 65; MinimumReuseRunLength = 1; Hints = [| hint |] }
+
+                let claim =
+                    UploadSessionCommand.ClaimReuseRanges
+                        {
+                            OperationId = "claim"
+                            DiscoveryOperationId = "discovery"
+                            Ranges =
+                                [|
+                                    { Hint = hint; Metadata = evidence }
+                                |]
+                        }
+
+                let! issued = fixture.Handle "discovery" discovery (at 50)
+                Assert.That(issued.Outcome, Is.EqualTo(Ok(Some false): Result<bool option, string>))
+
+                // The claim waited five minutes between its request stamp and its admission.
+                fixture.AdvanceTo(at 55)
+                let! claimed = fixture.Handle "claim" claim (at 50)
+                Assert.That(claimed.Outcome, Is.EqualTo(Ok(Some false): Result<bool option, string>))
+                let deadline = at 115
+                let saved = fixture.Storage.Document.Value
+                Assert.That(Grace.Actors.UploadSession.inactivityDeadline fixture.StoredEvents, Is.EqualTo(Some deadline))
+
+                do! fixture.Activate()
+                let! replay = fixture.Handle "claim replay" claim (at 62)
+                Assert.That(replay.Outcome, Is.EqualTo(Ok(Some true): Result<bool option, string>))
+                Assert.That(replay.CommittedWrites, Is.Zero)
+                Assert.That(fixture.Storage.Document.Value, Is.EqualTo saved)
+
+                do! fixture.Activate()
+                fixture.AdvanceTo(deadline.Minus(Duration.FromTicks 1L))
+                let! openSession = fixture.LiveSession()
+                Assert.That(openSession.LifecycleState, Is.EqualTo UploadSessionLifecycleState.ClaimingRanges)
+                Assert.That(fixture.Storage.Document.Value, Is.EqualTo saved)
+
+                fixture.AdvanceTo deadline
+                let! closed = fixture.LiveSession()
+                Assert.That(closed.LifecycleState, Is.EqualTo UploadSessionLifecycleState.RetentionPending)
+                Assert.That(closed.CompletedAt, Is.EqualTo(Some deadline))
+            })
+
     /// Neither a failed write nor an unreadable outcome can answer expired. Only a committed refusal survives.
     [<TestCase(false, false); TestCase(true, false); TestCase(false, true); TestCase(true, true)>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
