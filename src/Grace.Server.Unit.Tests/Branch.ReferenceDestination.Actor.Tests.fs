@@ -384,6 +384,7 @@ type BranchReferenceDestinationActorTests() =
     /// timestamp, and exclude References a PromotionSet created. PublishDefault is the only command that makes a Branch
     /// Public today. The real Branch and Reference grains store both sides here, and every fact is read back from the
     /// stored documents, so a rounded timestamp, or a CreatedAt that a later event moved, fails.
+    /// PrivateBranchAndPromotionSetPersistReferenceOriginsBeforePublicationFails covers the origin a real Apply stores.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.StoredReferencesKeepTheirCreatedTimestampAndOriginWhenTheBranchBecomesPublic() =
         task {
@@ -557,25 +558,31 @@ type BranchReferenceDestinationActorTests() =
                 |> Seq.filter (fun branchEvent -> branchEvent.Event = BranchEventType.VisibilitySet ResourceVisibility.Public)
                 |> Seq.exactlyOne
 
-            /// Reads one Reference from storage: its first event's time relative to the publication, then its projection.
+            /// Reads one Reference from storage: its original Created event, then its projection from every event.
             let stored referenceId =
                 let events = load referenceDocuments[referenceId]
 
-                let projected =
+                let created =
                     events
-                    |> Seq.fold (fun dto referenceEvent -> ReferenceDto.UpdateDto referenceEvent dto) ReferenceDto.Default
+                    |> Seq.filter (fun referenceEvent ->
+                        match referenceEvent.Event with
+                        | ReferenceEventType.Created (createdId, _, _, _, _, _, _, _, _, _, _, _) -> createdId = referenceId
+                        | _ -> false)
+                    |> Seq.exactlyOne
 
-                Assert.That(projected.CreatedAt, Is.EqualTo(events[0].Metadata.Timestamp), $"CreatedAt of {referenceId}")
+                created,
+                events
+                |> Seq.fold (fun dto referenceEvent -> ReferenceDto.UpdateDto referenceEvent dto) ReferenceDto.Default
 
-                sign (
-                    events[0]
-                        .Metadata.Timestamp.CompareTo storedPublication.Metadata.Timestamp
-                ),
-                projected
-
-            let assertStored referenceId (expectedOrder: int) (expectedVisibility: ResourceVisibility) (expectedPromotionSet: PromotionSetId option) =
-                let order, projected = stored referenceId
-                Assert.That(order, Is.EqualTo expectedOrder, $"Created time of {referenceId} relative to the Branch event")
+            let assertStored
+                referenceId
+                (suppliedCreatedAt: NodaTime.Instant)
+                (expectedVisibility: ResourceVisibility)
+                (expectedPromotionSet: PromotionSetId option)
+                =
+                let created, projected = stored referenceId
+                Assert.That(created.Metadata.Timestamp, Is.EqualTo suppliedCreatedAt, $"Created event timestamp of {referenceId}")
+                Assert.That(projected.CreatedAt, Is.EqualTo suppliedCreatedAt, $"CreatedAt of {referenceId}")
                 Assert.That(projected.Visibility, Is.EqualTo expectedVisibility, $"Visibility of {referenceId}")
                 Assert.That(Grace.Actors.Branch.tryGetPromotionSetId projected, Is.EqualTo expectedPromotionSet, $"PromotionSet of {referenceId}")
 
@@ -585,14 +592,14 @@ type BranchReferenceDestinationActorTests() =
                     Assert.That(revealed |> Result.isOk, Is.True, $"{revealed}")
                     Assert.That(storedPublication.Metadata.Timestamp, Is.EqualTo publishedAt)
 
-                    assertStored saveEqual 0 ResourceVisibility.Private None
-                    assertStored saveAfter 1 ResourceVisibility.Private None
-                    assertStored assignBefore -1 ResourceVisibility.Private None
-                    assertStored promotionSetBefore -1 ResourceVisibility.Private (Some promotionSetId)
-                    assertStored saveOnPublicBranch 1 ResourceVisibility.Public None
+                    assertStored saveEqual publishedAt ResourceVisibility.Private None
+                    assertStored saveAfter after ResourceVisibility.Private None
+                    assertStored assignBefore before ResourceVisibility.Private None
+                    assertStored promotionSetBefore before ResourceVisibility.Private (Some promotionSetId)
+                    assertStored saveOnPublicBranch after ResourceVisibility.Public None
 
                     // A later Reveal changes visibility and UpdatedAt, never the Created time.
-                    assertStored saveBefore -1 ResourceVisibility.Public None
+                    assertStored saveBefore before ResourceVisibility.Public None
                     Assert.That((snd (stored saveBefore)).UpdatedAt, Is.EqualTo(Some revealedAt)))
             )
         }
