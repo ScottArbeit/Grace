@@ -228,13 +228,15 @@ type ManifestContributionDiagnosisServerTests() =
         | "Get" -> answer ()
         | name -> failwith $"Diagnosis called {methodInfo.DeclaringType.Name}.{name}."
 
-    /// Posts one request to the production `Diagnose` handler over the given grains and container, and returns the status
-    /// and body. Call it only from a grain test: it replaces the server's process-wide grain factory and container.
-    let runDiagnoseHandler
+    /// Posts one request to the production `Diagnose` handler over the given grains and container, and returns any error
+    /// the handler let through, the status and the body. `requestAborted` is the request's own cancellation. Call it only
+    /// from a grain test: it replaces the server's process-wide grain factory and container.
+    let attemptDiagnoseHandler
         (factory: Orleans.IGrainFactory)
         (container: Microsoft.Azure.Cosmos.Container)
         (recentResults: IRepositoryCounterRecentResult)
         (parameters: DiagnoseManifestContributionParameters)
+        (requestAborted: CancellationToken)
         =
         task {
             use services =
@@ -251,25 +253,41 @@ type ManifestContributionDiagnosisServerTests() =
             context.Request.Body <- new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(parameters, Constants.JsonSerializerOptions))
             context.Response.Body <- new MemoryStream()
             context.Items[ Constants.CorrelationId ] <- "diagnosis-handler"
+            context.RequestAborted <- requestAborted
+            let mutable error = None
 
-            do!
-                ActorTestHarness.withActorContext factory (fun () ->
-                    task {
-                        let previousFactory = Grace.Server.ApplicationContext.grainFactory
-                        let previousContainer = Grace.Server.ApplicationContext.cosmosContainer
-                        Grace.Server.ApplicationContext.grainFactory <- factory
-                        Grace.Server.ApplicationContext.cosmosContainer <- container
+            try
+                do!
+                    ActorTestHarness.withActorContext factory (fun () ->
+                        task {
+                            let previousFactory = Grace.Server.ApplicationContext.grainFactory
+                            let previousContainer = Grace.Server.ApplicationContext.cosmosContainer
+                            Grace.Server.ApplicationContext.grainFactory <- factory
+                            Grace.Server.ApplicationContext.cosmosContainer <- container
 
-                        try
-                            let! _ = Diagnose (fun context -> Task.FromResult(Some context)) context
-                            ()
-                        finally
-                            Grace.Server.ApplicationContext.grainFactory <- previousFactory
-                            Grace.Server.ApplicationContext.cosmosContainer <- previousContainer
-                    }
-                    :> Task)
+                            try
+                                let! _ = Diagnose (fun context -> Task.FromResult(Some context)) context
+                                ()
+                            finally
+                                Grace.Server.ApplicationContext.grainFactory <- previousFactory
+                                Grace.Server.ApplicationContext.cosmosContainer <- previousContainer
+                        }
+                        :> Task)
+            with
+            | ex -> error <- Some ex
 
-            return context.Response.StatusCode, Encoding.UTF8.GetString((context.Response.Body :?> MemoryStream).ToArray())
+            return error, context.Response.StatusCode, Encoding.UTF8.GetString((context.Response.Body :?> MemoryStream).ToArray())
+        }
+
+    /// Posts one request that the caller never cancels, and returns the status and body. An error from the handler fails
+    /// the test.
+    let runDiagnoseHandler factory container recentResults parameters =
+        task {
+            let! error, status, body = attemptDiagnoseHandler factory container recentResults parameters CancellationToken.None
+
+            match error with
+            | Some error -> return raise error
+            | None -> return status, body
         }
 
     /// Builds the smallest valid Reference selector.
@@ -1866,6 +1884,201 @@ type ManifestContributionDiagnosisServerTests() =
                 Is.EqualTo storedBefore,
                 "An unknown subtotal must not be backfilled."
             )
+        }
+
+    /// Issue #1367: a DirectoryVersion diagnosis reads the first page of a manifest's two holders, then the second page
+    /// fails or the caller cancels. The handler must return no report and read neither the counter nor the workflow,
+    /// because one holder plus the Library's one looks like an overcount. The same request sent again must start from the
+    /// first page and account for all three holders. Pages are served by continuation token, so a request that resumed
+    /// would skip the first one. Cosmos writes and unexpected grains throw.
+    [<TestCase("failed"); TestCase("canceled")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ProductionDiagnosisReportsNothingWhenTheSecondPageIsInterruptedAndAFreshRequestReadsEveryPage(interruption: string) =
+        task {
+            let afterFirstPage = "after-the-first-page"
+
+            let edges =
+                [|
+                    directoryVersionId
+                    otherDirectoryVersionId
+                |]
+                |> Array.map (fun holder ->
+                    match ExactRelationshipKey.create (manifestRelationship holder) with
+                    | Ok key -> key
+                    | Error error -> invalidOp error)
+
+            /// Applies one Save's holder to the counter.
+            let addHolder counter (holder: DirectoryVersionId) =
+                let command =
+                    RepositoryContentCounterCommand.AddReference(
+                        RepositoryContentCounterOperationId $"holder-{holder:N}",
+                        repositoryId,
+                        storagePoolId,
+                        manifestAddress,
+                        finalizedManifest.Size
+                    )
+
+                match RepositoryContentCounter.decideCommand [] counter command (EventMetadata.New "setup" "unit-test") with
+                | Ok decision -> decision.Counter
+                | Error error -> failwith error.Error
+
+            let saved =
+                [|
+                    directoryVersionId
+                    otherDirectoryVersionId
+                |]
+                |> Array.fold addHolder RepositoryContentCounterDto.Default
+
+            // Two Saves and one Library file hold the manifest. The counter still has a meter change that a usage read would drain.
+            let counter = { saved with Count = saved.Count + 1L; LibraryHolderCount = Some 1L }
+            Assert.That(counter.Count, Is.EqualTo 3L)
+            Assert.That(counter.PendingMeterChanges, Is.Not.Empty)
+            let storedCounter = ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState counter)
+            let counterDocument = ActorTestHarness.counterDocument ()
+            counterDocument.Document <- Some(box storedCounter)
+
+            let recentResultWrites = ref 0
+            let recentResults = recentResultsCounting recentResultWrites
+            let comparisonReads = List<string>()
+            let factory = ref Unchecked.defaultof<Orleans.IGrainFactory>
+
+            factory.Value <-
+                ActorTestHarness.grainFactory (fun grainInterface key ->
+                    if grainInterface = typeof<IRepositoryContentCounterActor> then
+                        let grain = ActorTestHarness.activateCounter counterDocument recentResults (string key) factory.Value
+
+                        ActorTestHarness.dispatchProxy<IRepositoryContentCounterActor> (fun methodInfo arguments ->
+                            comparisonReads.Add $"counter {methodInfo.Name}"
+                            methodInfo.Invoke(grain, arguments))
+                        |> box
+                    elif grainInterface = typeof<IManifestContributionWorkflowActor> then
+                        let workflow = { completedWorkflow (counterTuple ()) with CounterRevision = counter.Revision }
+
+                        ActorTestHarness.dispatchProxy<IManifestContributionWorkflowActor> (
+                            onlyGet (fun () ->
+                                comparisonReads.Add "workflow Get"
+                                box (Task.FromResult workflow))
+                        )
+                        |> box
+                    elif grainInterface = typeof<IDirectoryVersionActor> then
+                        ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (
+                            onlyGet (fun () -> box (Task.FromResult(directoryVersionDto (unbox<Guid> key))))
+                        )
+                        |> box
+                    else
+                        failwith $"Diagnosis requested {grainInterface.Name}.")
+
+            use caller = new CancellationTokenSource()
+            let interrupting = ref true
+            let pageRequests = List<string>()
+
+            let container =
+                { new RecordingCosmosContainer(fun _ -> []) with
+                    override _.GetItemQueryIterator<'T>
+                        (
+                            _queryDefinition: Microsoft.Azure.Cosmos.QueryDefinition,
+                            continuationToken: string,
+                            _requestOptions: Microsoft.Azure.Cosmos.QueryRequestOptions
+                        ) : Microsoft.Azure.Cosmos.FeedIterator<'T> =
+                        let edge, next =
+                            match continuationToken with
+                            | null -> edges[0], afterFirstPage
+                            | token when token = afterFirstPage -> edges[1], null
+                            | token -> failwith $"Unexpected continuation token {token}."
+
+                        let row = Grace.Server.ManifestContributionAccounting.ExactRelationshipDocument()
+                        row.id <- edge.ItemId
+                        row.PartitionKey <- edge.PartitionKey
+
+                        { new Microsoft.Azure.Cosmos.FeedIterator<'T>() with
+                            override _.HasMoreResults = true
+
+                            override _.ReadNextAsync(cancellationToken: CancellationToken) =
+                                pageRequests.Add(if isNull continuationToken then "first" else continuationToken)
+
+                                if interrupting.Value && isNull next then
+                                    if interruption = "canceled" then
+                                        // Only the request's own token stops this read.
+                                        caller.Cancel()
+                                    else
+                                        raise (TimeoutException "The second page failed.")
+
+                                if cancellationToken.IsCancellationRequested then
+                                    Task.FromCanceled<Microsoft.Azure.Cosmos.FeedResponse<'T>> cancellationToken
+                                else
+                                    Task.FromResult(
+                                        new RecordingCosmosFeedResponse<'T>([| unbox<'T> (box row) |], next) :> Microsoft.Azure.Cosmos.FeedResponse<'T>
+                                    )
+                        }
+
+                    override _.ReadItemAsync<'T>
+                        (
+                            id: string,
+                            _partitionKey: Microsoft.Azure.Cosmos.PartitionKey,
+                            _requestOptions: Microsoft.Azure.Cosmos.ItemRequestOptions,
+                            _cancellationToken: CancellationToken
+                        ) : Task<Microsoft.Azure.Cosmos.ItemResponse<'T>> =
+                        if id = edges[0].ItemId then
+                            Task.FromResult Unchecked.defaultof<_>
+                        else
+                            failwith $"Diagnosis read an unexpected edge: {id}."
+                }
+
+            // Both requests send these same parameters.
+            let parameters = DiagnoseManifestContributionParameters()
+            parameters.RepositoryId <- $"{repositoryId:D}"
+            parameters.DirectoryVersionId <- $"{directoryVersionId:D}"
+            parameters.MaxRelationships <- 10
+
+            let! error, _, interruptedBody = attemptDiagnoseHandler factory.Value container recentResults parameters caller.Token
+
+            Assert.That(interruptedBody, Is.Empty, "An interrupted diagnosis must not write a report.")
+
+            match error with
+            | Some (:? TimeoutException) when interruption = "failed" -> ()
+            | Some (:? OperationCanceledException) when interruption = "canceled" -> ()
+            | other -> Assert.Fail($"The interruption must leave the handler as an error, but got {other}.")
+
+            Assert.That(pageRequests, Is.EqualTo [ "first"; afterFirstPage ], "The interruption must come after the first page.")
+            Assert.That(comparisonReads, Is.Empty, "A partial enumeration must not be compared with the counter.")
+
+            interrupting.Value <- false
+            pageRequests.Clear()
+
+            let! status, body = runDiagnoseHandler factory.Value container recentResults parameters
+            Assert.That(status, Is.EqualTo 200, body)
+            Assert.That(pageRequests, Is.EqualTo [ "first"; afterFirstPage ], "A fresh request must start without a continuation token.")
+
+            let report = JsonSerializer.Deserialize<ManifestContributionDiagnosisReport>(body, Constants.JsonSerializerOptions)
+            let evidence = Array.exactlyOne report.CountEvidence
+
+            Assert.That(
+                report.ObservedRelationships,
+                Is.EquivalentTo(
+                    [|
+                        directoryVersionId
+                        otherDirectoryVersionId
+                    |]
+                    |> Array.map (manifestRelationship >> relationshipIdentity)
+                )
+            )
+
+            Assert.That(evidence.StoredCount, Is.EqualTo(Some 3L))
+            Assert.That(evidence.RebuiltCount, Is.EqualTo(Some 3L), "Two DirectoryVersions and one Library holder.")
+            Assert.That(evidence.Completeness, Is.EqualTo "Complete")
+            Assert.That(report.EvidenceGaps, Is.Empty)
+            Assert.That(report.RepairTargets, Is.Empty)
+            Assert.That(report.Outcome, Is.EqualTo DiagnosisOutcome.VerifiedComplete)
+
+            Assert.That(
+                comparisonReads,
+                Is.EqualTo [ "counter Get"
+                             "workflow Get" ]
+            )
+
+            Assert.That(recentResultWrites.Value, Is.Zero, "Diagnosis must not write a recent result.")
+            Assert.That(counterDocument.Writes, Is.Zero)
+            Assert.That(counterDocument.Document, Is.EqualTo(Some(box storedCounter)), "The pending meter change must still be stored.")
         }
 
     /// Verifies ephemeral Redis absence is explicit and does not remove durable actor evidence.
