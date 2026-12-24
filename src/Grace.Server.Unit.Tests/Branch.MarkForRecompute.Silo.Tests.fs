@@ -133,6 +133,15 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: s
     /// The silo's grain factory.
     member _.GrainFactory = host.Services.GetRequiredService<IGrainFactory>()
 
+    /// Disposes a host that failed to start or stop, then rethrows that failure even when disposal fails too.
+    static member private DisposeAfterFailure(host: IHost, failure: exn) =
+        try
+            host.Dispose()
+        with
+        | disposal -> TestContext.Error.WriteLine($"Disposing the silo host also failed: {disposal}")
+
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw failure
+
     /// Starts a localhost silo whose calls time out after `responseTimeout`. With `primary`, it joins that silo's cluster
     /// and shares its grain storage. Otherwise it is a cluster of its own.
     static member Start(responseTimeout: TimeSpan, ?primary: InProcessSilo) =
@@ -194,7 +203,12 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: s
             |> ignore
 
             let host = builder.Build()
-            do! host.StartAsync()
+
+            try
+                do! host.StartAsync()
+            with
+            | failure -> InProcessSilo.DisposeAfterFailure(host, failure)
+
             return new InProcessSilo(host, storage, clusterId)
         }
 
@@ -203,7 +217,12 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: s
             task {
                 InProcessSilo.Incoming <- Func<_, _>(fun context -> context.Invoke())
                 InProcessSilo.Outgoing <- Func<_, _>(fun context -> context.Invoke())
-                do! host.StopAsync()
+
+                try
+                    do! host.StopAsync()
+                with
+                | failure -> InProcessSilo.DisposeAfterFailure(host, failure)
+
                 host.Dispose()
             }
             |> ValueTask
