@@ -573,11 +573,58 @@ module Branch =
         else
             branchDto, currentRebase
 
+    /// Reads the latest Reference this activation already returned when the rebuild didn't pick it and it's newer than what
+    /// the rebuild picked, as when the query hasn't caught up and no slot names it (#1521). Returns its stored state when it
+    /// can still be the latest: it's live, on this Branch, and of a type the rebuild reads, or a Promotion that passes the
+    /// Branch projection rule. Reads nothing when it can't win, so a rebuild whose query is current costs no extra read. A
+    /// Promotion the LatestPromotion slot names was already judged by the Promotion lookup.
+    let internal tryKeepKnownLatestReference
+        (branchDto: BranchDto)
+        (referenceTypes: ReferenceType array)
+        (picked: ReferenceDto option)
+        (readPromotionSetOutcome: PromotionSetId -> Task<Grace.Types.PromotionSet.PromotionSetStatus * ReferenceId option>)
+        (readReference: ReferenceId -> Task<ReferenceDto>)
+        =
+        task {
+            let known = branchDto.LatestReference
+
+            let isTypeEligible =
+                if known.ReferenceType = ReferenceType.Promotion then
+                    known.ReferenceId
+                    <> branchDto.LatestPromotion.ReferenceId
+                else
+                    referenceTypes
+                    |> Array.contains known.ReferenceType
+
+            // A new Branch's latest Reference is its base, which belongs to the parent Branch and stays the fallback.
+            let couldBeLatest =
+                known.ReferenceId <> ReferenceId.Empty
+                && known.RepositoryId = branchDto.RepositoryId
+                && known.BranchId = branchDto.BranchId
+                && isTypeEligible
+                && picked |> Option.forall (isNewerReference known)
+
+            if couldBeLatest then
+                let! stored = readReference known.ReferenceId
+
+                match selectTypedSlotReference branchDto known.ReferenceType None stored with
+                | Some live when live.ReferenceId <> known.ReferenceId -> return None
+                | Some live when live.ReferenceType = ReferenceType.Promotion ->
+                    if publishesBranchAuthority live then
+                        return! tryFindProjectablePromotion readPromotionSetOutcome [| live |]
+                    else
+                        return None
+                | usable -> return usable
+            else
+                return None
+        }
+
     /// Rebuilds a Branch's latest-Reference projection from the latest-Reference query result, the newest projectable
     /// Promotion, and durable Reference reads. `branchDto` is the current projection, `durableBranchDto` the one folded
     /// from durable Branch events, `currentRebaseId` this activation's latest known Rebase (Empty when it knows none),
-    /// and `readReference` reads one Reference's durable state. Returns the projection and the Rebase it selected, if it
-    /// read Rebases and selected one.
+    /// `readPromotionSetOutcome` reads one PromotionSet's status and terminal ReferenceId, and `readReference` reads one
+    /// Reference's durable state, at most once per ReferenceId. Returns the projection and the Rebase it selected, if it read
+    /// Rebases and selected one.
     let internal projectLatestReferences
         (branchDto: BranchDto)
         (durableBranchDto: BranchDto)
@@ -585,9 +632,21 @@ module Branch =
         (referenceTypes: ReferenceType array)
         (queriedReferences: IReadOnlyDictionary<ReferenceType, ReferenceDto>)
         (latestProjectablePromotion: ReferenceDto option)
+        (readPromotionSetOutcome: PromotionSetId -> Task<Grace.Types.PromotionSet.PromotionSetStatus * ReferenceId option>)
         (readReference: ReferenceId -> Task<ReferenceDto>)
         =
         task {
+            let referencesRead = Dictionary<ReferenceId, Task<ReferenceDto>>()
+
+            /// Reads a Reference once, so a slot and the known latest Reference that name the same one share the read.
+            let readReference referenceId =
+                match referencesRead.TryGetValue referenceId with
+                | true, read -> read
+                | false, _ ->
+                    let read = readReference referenceId
+                    referencesRead[referenceId] <- read
+                    read
+
             let mutable newBranchDto = { branchDto with BasedOn = durableBranchDto.BasedOn; LatestPromotion = ReferenceDto.Default }
             let mutable latestRebaseProjection: (ReferenceDto * ReferenceDto) option = None
             let mutable selectedRebase: ReferenceDto option = None
@@ -646,7 +705,7 @@ module Branch =
 
             // The latest Reference of any type is the one created last, as the latest-Reference query orders them. Revealing
             // an old Reference updates it and doesn't make it the latest (#1521).
-            let latestReference =
+            let picked =
                 selectedReferences
                     .Where(fun referenceDto ->
                         referenceDto.ReferenceType
@@ -658,7 +717,14 @@ module Branch =
                     )
                     .OrderByDescending(fun referenceDto -> referenceDto.CreatedAt)
                     .ThenByDescending(fun referenceDto -> referenceDto.ReferenceId)
-                    .FirstOrDefault(durableBranchDto.BasedOn)
+                |> Seq.tryHead
+
+            let! kept = tryKeepKnownLatestReference branchDto referenceTypes picked readPromotionSetOutcome readReference
+
+            let latestReference =
+                kept
+                |> Option.orElse picked
+                |> Option.defaultValue durableBranchDto.BasedOn
 
             newBranchDto <- { newBranchDto with LatestReference = latestReference }
 
@@ -786,6 +852,7 @@ module Branch =
                         referenceTypes
                         (queriedReferences :> IReadOnlyDictionary<ReferenceType, ReferenceDto>)
                         latestProjectablePromotion
+                        (readPromotionSetOutcome branchDto.RepositoryId correlationId)
                         (fun referenceId ->
                             let referenceActorProxy = Reference.CreateActorProxy referenceId branchDto.RepositoryId correlationId
                             referenceActorProxy.Get correlationId)

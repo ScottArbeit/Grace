@@ -936,6 +936,75 @@ type BranchRevealHistoryTests() =
             )
         }
 
+    /// An active Branch returned a Commit as its latest Reference. The next rebuild's query omits it, after an exact retry
+    /// moved the Commit slot to an older, revealed Commit, or while the query returns another Commit created at the same
+    /// instant. The Branch still returns the same latest Reference, and once the query catches up its slot does too.
+    [<TestCase(true); TestCase(false); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AnActiveBranchKeepsItsLatestReferenceWhileTheQueryLags(retryOlder: bool) =
+        task {
+            let otherId = Guid.Parse "10000000-1521-4000-8000-000000000001"
+            let latestId = Guid.Parse "80000000-1521-4000-8000-000000000001"
+            let createdSecond = if retryOlder then afterReveal else beforeReveal
+            let other = stored [ createdAs otherId ResourceVisibility.Private ReferenceType.Commit [] beforeReveal ]
+            let latest = stored [ createdAs latestId ResourceVisibility.Private ReferenceType.Commit [] createdSecond ]
+            let lagging = ref false
+
+            let listed referenceId document =
+                if lagging.Value && referenceId = latestId then
+                    []
+                else
+                    caughtUp referenceId document
+
+            let answers = List<ReferenceId * ReferenceId>()
+
+            do!
+                withGrains (RecordingServiceBusSender 0) (branchDocument ()) (keyed [ other; latest ]) listed (fun branch reference ->
+                    task {
+                        let get step =
+                            task {
+                                let! read = branch.Get step
+                                answers.Add((read.LatestReference.ReferenceId, read.LatestCommit.ReferenceId))
+                            }
+
+                        do! get "before"
+                        lagging.Value <- true
+
+                        if retryOlder then
+                            let! revealed =
+                                (reference otherId).Handle (ReferenceCommand.Reveal("one-reference", "test")) (EventMetadata.New "one-reference" revealedBy)
+
+                            Assert.That(Result.isOk revealed, Is.True, $"{revealed}")
+                            let dto = project (eventsOf other)
+
+                            let! retried =
+                                branch.Handle
+                                    (BranchCommand.Commit(otherId, dto.DirectoryId, dto.Sha256Hash, dto.Blake3Hash, dto.ReferenceText, None))
+                                    (EventMetadata.New "retry-older" revealedBy)
+
+                            Assert.That(Result.isOk retried, Is.True, $"{retried}")
+                        else
+                            do! branch.MarkForRecompute "rebuild-lagging"
+
+                        do! get "lagging"
+                        do! branch.MarkForRecompute "rebuild-lagging-again"
+                        do! get "still lagging"
+                        lagging.Value <- false
+                        do! branch.MarkForRecompute "rebuild-caught-up"
+                        do! get "caught up"
+                    }
+                    :> Task)
+
+            Assert.That(
+                answers,
+                Is.EqualTo [ (latestId, latestId)
+                             (latestId, otherId)
+                             (latestId, otherId)
+                             (latestId, latestId) ]
+            )
+
+            Assert.That(latest.Writes, Is.Zero)
+        }
+
     /// Only a Branch Reveal that asked for existing References publishes them. A Reveal that didn't, and the event that
     /// publishing the default Branch stores, leave them Private.
     [<TestCase(true); TestCase(false); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]

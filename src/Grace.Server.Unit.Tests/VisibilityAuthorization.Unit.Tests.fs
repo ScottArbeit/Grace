@@ -526,6 +526,7 @@ type DirectoryVersionObservableRootScanTests() =
                     referenceTypes
                     queried
                     latestProjectablePromotion
+                    (fun promotionSetId -> failwith $"Unexpected read of PromotionSet {promotionSetId}.")
                     (fun referenceId ->
                         match targets.TryGetValue referenceId with
                         | true, referenceDto -> Task.FromResult referenceDto
@@ -875,8 +876,15 @@ type DirectoryVersionObservableRootScanTests() =
                 queried[ReferenceType.Save] <- save
 
                 let! rebuilt, _ =
-                    Grace.Actors.Branch.projectLatestReferences persisted persisted ReferenceId.Empty [| ReferenceType.Save |] queried None (fun _ ->
-                        Task.FromResult ReferenceDto.Default)
+                    Grace.Actors.Branch.projectLatestReferences
+                        persisted
+                        persisted
+                        ReferenceId.Empty
+                        [| ReferenceType.Save |]
+                        queried
+                        None
+                        (fun promotionSetId -> failwith $"Unexpected read of PromotionSet {promotionSetId}.")
+                        (fun _ -> Task.FromResult ReferenceDto.Default)
 
                 // The rebuild must change the projection, or the comparison below would prove nothing.
                 Assert.That(persisted.ShouldRecomputeLatestReferences, Is.True)
