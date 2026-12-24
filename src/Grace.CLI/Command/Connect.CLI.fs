@@ -484,7 +484,7 @@ module Connect =
 
         parameters
 
-    /// Ensures required command context is present.
+    /// Creates graceconfig.json from default settings and the current server address when no configuration file exists.
     let private ensureConfigurationFileExists () =
         if not <| configurationFileExists () then
             let graceDirPath = Path.Combine(Environment.CurrentDirectory, Constants.GraceConfigDirectory)
@@ -492,7 +492,7 @@ module Connect =
             Directory.CreateDirectory(graceDirPath) |> ignore
 
             if not <| File.Exists(graceConfigPath) then
-                GraceConfiguration()
+                GraceConfiguration(ServerUri = (Current()).ServerUri)
                 |> saveConfigurationFileForCommand graceConfigPath
 
     /// Reads reload configuration data needed by the command workflow without changing remote state.
@@ -500,15 +500,16 @@ module Connect =
         resetConfiguration ()
         Current() |> ignore
 
-    /// Updates CLI authentication state for apply server address override while keeping token handling centralized.
-    let private applyServerAddressOverride (parseResult: ParseResult) =
-        match tryGetExplicitNonEmptyString parseResult Options.serverAddress with
-        | Some serverAddress ->
-            let newConfig = Current()
-            newConfig.ServerUri <- serverAddress
-            updateConfigurationForCommand newConfig
+    /// Loads the existing configuration, or default settings, and applies --server-address in memory only.
+    /// Connect saves nothing until selection succeeds.
+    let private loadConfigurationWithoutSaving (parseResult: ParseResult) =
+        if configurationFileExists () then
             reloadConfiguration ()
-        | None -> ()
+        else
+            useDefaultConfiguration ()
+
+        tryGetExplicitNonEmptyString parseResult Options.serverAddress
+        |> Option.iter (fun serverAddress -> (Current()).ServerUri <- serverAddress)
 
     /// Validates required ids from parsed options and returns a correlated GraceError when input is invalid.
     let private validateRequiredIds (parseResult: ParseResult) (graceIds: GraceIds) =
@@ -866,7 +867,7 @@ module Connect =
         }
 
     /// Rebuild the complete visible graph bottom up. None of these IDs names a stored DirectoryVersion.
-    let private visibleStatus (repo: RepositoryDto) (read: ConnectReadDto) previous =
+    let private visibleStatus (repo: RepositoryDto) (read: ConnectReadDto) =
         let parent (path: string) =
             let i = path.LastIndexOf('/')
             if i < 0 then Constants.RootDirectoryPath else path.Substring(0, i)
@@ -923,7 +924,7 @@ module Connect =
 
         let boundary = { read.Boundary with DirectoryId = root.DirectoryVersionId; Sha256Hash = root.Sha256Hash; Blake3Hash = root.Blake3Hash }
 
-        createTargetStatus previous boundary nodes
+        createTargetStatus GraceStatus.Default boundary nodes
         |> Result.map (fun status -> boundary, status)
 
     /// Keep downloaded objects in preparation until both file hashes and the final access check succeed.
@@ -1000,15 +1001,14 @@ module Connect =
                 }
         }
 
-    /// Repeat the same selection before applying. A changed Reference or visible file list invalidates preparation.
+    /// Repeat the same selection before writing anything. A changed Reference or visible file list invalidates preparation.
     let private retrieveFiltered (parseResult: ParseResult) (graceIds: GraceIds) repo (read: ConnectReadDto) configurationOutput ct =
         task {
             let correlationId = graceIds.CorrelationId
             let fail error = renderOutput parseResult (Error error)
             let reject reason = fail (GraceError.Create reason correlationId)
-            let! previous = readGraceStatusFile ()
 
-            match visibleStatus repo read previous with
+            match visibleStatus repo read with
             | Error error -> return reject error
             | Ok (boundary, status) ->
                 match createPreparedManifest status with
@@ -1045,6 +1045,16 @@ module Connect =
                                     with
                                 | Error error -> return reject error
                                 | Ok target ->
+                                    ct.ThrowIfCancellationRequested()
+                                    ensureConfigurationFileExists ()
+                                    let! previous = readGraceStatusFile ()
+
+                                    let status =
+                                        { status with
+                                            LastSuccessfulDirectoryVersionUpload = previous.LastSuccessfulDirectoryVersionUpload
+                                            LastSuccessfulFileUpload = previous.LastSuccessfulFileUpload
+                                        }
+
                                     // WDU saves the filtered configuration only once it can apply the plan.
                                     let! outcome =
                                         WorkingDirectoryUpdate.Connect.run
@@ -1223,9 +1233,7 @@ module Connect =
     let private connectSelectedImpl retrieval (parseResult: ParseResult) (cancellationToken: CancellationToken) : Task<int> =
         task {
             if parseResult |> verbose then printParseResult parseResult
-            ensureConfigurationFileExists ()
-            reloadConfiguration ()
-            applyServerAddressOverride parseResult
+            loadConfigurationWithoutSaving parseResult
             let validateIncomingParameters = Validations.CommonValidations parseResult
 
             match validateIncomingParameters with
@@ -1327,6 +1335,7 @@ module Connect =
                                         |> Option.defaultValue Guid.Empty
 
                                     if filtered.IsNone then
+                                        ensureConfigurationFileExists ()
                                         updateConfigurationForCommand config
                                         reloadConfiguration ()
 
@@ -1338,11 +1347,7 @@ module Connect =
                                             GraceReturnValue.Create output graceIds.CorrelationId
                                             |> Ok
                                             |> renderOutput parseResult
-                                    | Some read when read.Filtered ->
-                                        try
-                                            return! retrieveFiltered parseResult graceIds repo read output cancellationToken
-                                        finally
-                                            resetConfiguration ()
+                                    | Some read when read.Filtered -> return! retrieveFiltered parseResult graceIds repo read output cancellationToken
                                     | Some read ->
                                         return!
                                             retrieveAfterConfiguration parseResult output graceIds.CorrelationId (fun () ->
@@ -1377,16 +1382,20 @@ module Connect =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: Threading.CancellationToken) : Task<int> =
             task {
                 try
-                    return! connectImpl parseResult cancellationToken
-                with
-                | ConfigurationWriteFailure ex ->
-                    return
-                        Error(GraceError.Create ex.Message (getCorrelationId parseResult))
-                        |> renderOutput parseResult
-                | :? OperationCanceledException -> return -1
-                | ex ->
-                    let error = GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult)
-                    return (Error error |> renderOutput parseResult)
+                    try
+                        return! connectImpl parseResult cancellationToken
+                    with
+                    | ConfigurationWriteFailure ex ->
+                        return
+                            Error(GraceError.Create ex.Message (getCorrelationId parseResult))
+                            |> renderOutput parseResult
+                    | :? OperationCanceledException -> return -1
+                    | ex ->
+                        let error = GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult)
+                        return (Error error |> renderOutput parseResult)
+                finally
+                    // Discard settings that Connect changed in memory but did not save.
+                    resetConfiguration ()
             }
 
     let Build =
