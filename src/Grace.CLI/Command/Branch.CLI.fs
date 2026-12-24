@@ -6302,7 +6302,9 @@ module Branch =
     let private statusHandler (parseResult: ParseResult) =
         task {
             try
-                if (Current()).FilteredReferenceId <> Guid.Empty then
+                match! WorkingDirectoryUpdate.Connect.describeUnfinishedFiltered (Current()) with
+                | Some reason -> return renderOutput parseResult (Error(GraceError.Create reason (getCorrelationId parseResult)))
+                | None when (Current()).FilteredReferenceId <> Guid.Empty ->
                     let! status = readGraceStatusFile ()
                     let! changes = scanForDifferences status
                     let correlation = getCorrelationId parseResult
@@ -6325,8 +6327,7 @@ module Branch =
                             Console.WriteLine(summary)
 
                         return renderOutput parseResult (Ok(GraceReturnValue.Create summary correlation))
-                else
-                    return! statusHandlerImpl parseResult
+                | None -> return! statusHandlerImpl parseResult
             with
             | :? OperationCanceledException -> return 1
             | ex ->
