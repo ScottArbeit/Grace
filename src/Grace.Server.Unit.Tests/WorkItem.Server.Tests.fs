@@ -1404,8 +1404,9 @@ type WorkItemSummaryPayloadActorTests() =
             (fun () -> List<'T>())
         )
 
-    /// The recorded Size comes from the submitted bytes and is saved before the PUT. A failed PUT, a stored payload of another
-    /// length, or a failed download must not link the Artifact. Only a download of the submitted bytes completes the retry.
+    /// The recorded Size comes from the submitted bytes and is saved before the PUT. A failed PUT, a stored payload with other
+    /// bytes at any length, or a failed download must leave both saved documents alone. Only a download of the submitted bytes
+    /// completes the retry, which adds exactly one link.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.RecordedSizeAloneNeverLinksASummaryWhoseStoredBytesAreMissingDifferentOrUnreadable() =
         let ownerId, organizationId, repositoryId, workItemId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
@@ -1518,11 +1519,6 @@ type WorkItemSummaryPayloadActorTests() =
 
             Grace.Server.Unit.Tests.EntityNotFoundAnswers.run WorkItem.AddSummary context
 
-        let links () =
-            workItems.Activate().State
-            |> Seq.filter (fun event -> event.Event = WorkItemEventType.ArtifactLinked artifactId)
-            |> Seq.length
-
         ActorTestHarness.withActorContext factory (fun () ->
             task {
                 let seed = workItems.Activate()
@@ -1535,6 +1531,7 @@ type WorkItemSummaryPayloadActorTests() =
                 )
 
                 do! seed.WriteStateAsync()
+                let unlinked = workItems.Document
                 let cacheKey = $"Con:{repository.StorageAccountName}-{repositoryId}"
                 let previousLoggerFactory = ApplicationContext.loggerFactory
                 ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
@@ -1547,7 +1544,7 @@ type WorkItemSummaryPayloadActorTests() =
                     Assert.That(failedPut.Status, Is.EqualTo 400, failedPut.Body)
                     Assert.That(failedPut.Body, Does.Contain "rejected PUT")
                     Assert.That(stored.IsNone, Is.True)
-                    Assert.That(links (), Is.Zero)
+                    Assert.That(workItems.Document, Is.EqualTo unlinked)
 
                     let created = artifacts.Activate().State |> Seq.exactlyOne
                     Assert.That(created.Event, Is.EqualTo ArtifactEventNames.Created)
@@ -1555,26 +1552,53 @@ type WorkItemSummaryPayloadActorTests() =
                     Assert.That(created.Size, Is.EqualTo 6L)
                     let recorded = artifacts.Document
 
-                    rejectPut <- false
-                    let shorter = submitted[0..1]
-                    stored <- Some shorter
-                    let! wrongLength = addSummary ()
-                    Assert.That(wrongLength.Status, Is.EqualTo 400, wrongLength.Body)
-                    Assert.That(wrongLength.Body, Does.Contain "Stored Artifact content differs")
-                    Assert.That(stored, Is.EqualTo(Some shorter))
-                    Assert.That(links (), Is.Zero)
+                    /// Repeats the request over `payload`, which must be refused without changing either saved document.
+                    let refuse (payload: byte array) (reason: string) =
+                        task {
+                            stored <- Some payload
+                            let! answer = addSummary ()
+                            Assert.That(answer.Status, Is.EqualTo 400, answer.Body)
+                            Assert.That(answer.Body, Does.Contain reason)
+                            Assert.That(stored, Is.EqualTo(Some payload))
+                            Assert.That(artifacts.Document, Is.EqualTo recorded, reason)
+                            Assert.That(workItems.Document, Is.EqualTo unlinked, reason)
+                        }
 
-                    stored <- Some submitted
+                    rejectPut <- false
+                    do! refuse submitted[0..1] "Stored Artifact content differs"
+
+                    let sameLength = Encoding.UTF8.GetBytes "é😁"
+                    Assert.That(sameLength.Length, Is.EqualTo submitted.Length)
+                    do! refuse sameLength "Stored Artifact content differs"
+
                     rejectRead <- true
-                    let! failedRead = addSummary ()
-                    Assert.That(failedRead.Status, Is.EqualTo 400, failedRead.Body)
-                    Assert.That(failedRead.Body, Does.Contain "rejected GET")
-                    Assert.That(links (), Is.Zero)
+                    do! refuse submitted "rejected GET"
 
                     rejectRead <- false
                     let! completed = addSummary ()
                     Assert.That(completed.Status, Is.EqualTo 200, completed.Body)
-                    Assert.That(links (), Is.EqualTo 1)
+
+                    // The WorkItem gains this one link and nothing else.
+                    let added =
+                        workItems.Activate().State
+                        |> Seq.skip 1
+                        |> Seq.map (fun event -> event.Event)
+                        |> Seq.toList
+
+                    Assert.That(
+                        added,
+                        Is.EqualTo(
+                            [
+                                WorkItemEventType.ArtifactLinked artifactId
+                            ]
+                        )
+                    )
+
+                    let! workItem =
+                        (activate (WorkItemActor(workItems.Activate())) "workitem" workItemId :?> IWorkItemActor)
+                            .Get correlationId
+
+                    Assert.That(workItem.ArtifactIds, Is.EqualTo([ artifactId ]))
 
                     // Completing the upload adds nothing to the Artifact. Its Created event still holds the only recorded length.
                     Assert.That(artifacts.Document, Is.EqualTo recorded)
