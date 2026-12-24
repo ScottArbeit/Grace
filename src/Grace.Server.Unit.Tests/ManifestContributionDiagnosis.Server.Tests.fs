@@ -1,7 +1,10 @@
 namespace Grace.Server.Unit.Tests
 
+open Giraffe
 open Grace.Actors
+open Grace.Actors.Interfaces
 open Grace.Server.ManifestContributionDiagnosis
+open Grace.Server.Tests
 open Grace.Shared
 open Grace.Types
 open Grace.Types.Common
@@ -10,9 +13,13 @@ open Grace.Types.ManifestContributionAccounting
 open Grace.Types.ManifestContributionWorkflow
 open Grace.Types.Reference
 open Grace.Types.RepositoryContentCounter
+open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.DependencyInjection
 open NUnit.Framework
 open System
 open System.Collections.Generic
+open System.IO
+open System.Text
 open System.Threading
 open System.Threading.Tasks
 open System.Text.Json
@@ -1232,6 +1239,181 @@ type ManifestContributionDiagnosisServerTests() =
             Assert.That(report.Outcome, Is.EqualTo(DiagnosisOutcome.IncompleteRetain))
             Assert.That(report.CountEvidence[0].RebuiltCount, Is.EqualTo(None))
             Assert.That(report.EvidenceGaps, Has.Some.Contains("no remaining relationship allowance"))
+        }
+
+    /// Issue #1367: runs the production diagnosis handler, exact-relationship store and counter grain for one Repository's
+    /// active counter. The counter still holds a meter change that a usage read would apply to SQL and release. Diagnosis
+    /// must read the counter without doing either, request no more rows than the bound has left, and refuse to report
+    /// when the bound runs out before the last page. An unexpected grain, such as the storage meter, and any Cosmos write
+    /// throw.
+    [<TestCase(2, 200)>]
+    [<TestCase(1, 400)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ProductionDiagnosisReadsOneActiveCounterWithinTheBoundAndWritesNothing(maximumRelationships: int, expectedStatus: int) =
+        task {
+            let correlationId = "diagnosis-active-counter"
+
+            let addHolder (counter: RepositoryContentCounterDto) (holder: DirectoryVersionId) =
+                let command =
+                    RepositoryContentCounterCommand.AddReference(
+                        RepositoryContentCounterOperationId $"holder-{holder:N}",
+                        repositoryId,
+                        storagePoolId,
+                        manifestAddress,
+                        finalizedManifest.Size
+                    )
+
+                match Grace.Actors.RepositoryContentCounter.decideCommand [] counter command (EventMetadata.New correlationId "unit-test") with
+                | Ok decision -> decision.Counter
+                | Error error -> failwith error.Error
+
+            let holders =
+                [|
+                    directoryVersionId
+                    otherDirectoryVersionId
+                |]
+
+            let active = Array.fold addHolder RepositoryContentCounterDto.Default holders
+            Assert.That(active.PendingMeterChanges, Has.Length.EqualTo 1, "The counter must hold a change that a usage read would drain.")
+
+            let storedCounter = ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState active)
+            let counterDocument = ActorTestHarness.counterDocument ()
+            counterDocument.Document <- Some(box storedCounter)
+
+            // Counted, not thrown: a caller may swallow a failed recent-result write.
+            let recentResultWrites = ref 0
+
+            let recentResults =
+                { new IRepositoryCounterRecentResult with
+                    member _.TryGetAsync(_, _, _, _, _) = Task.FromResult None
+
+                    member _.TrySetAsync(_, _, _, _, _) =
+                        recentResultWrites.Value <- recentResultWrites.Value + 1
+                        Task.FromResult false
+                }
+
+            /// Answers only a grain's `Get`.
+            let onlyGet (answer: unit -> obj) (methodInfo: Reflection.MethodInfo) (_: obj array) =
+                match methodInfo.Name with
+                | "Get" -> answer ()
+                | name -> failwith $"Diagnosis called {methodInfo.DeclaringType.Name}.{name}."
+
+            let counterCalls = List<string>()
+            let factory = ref Unchecked.defaultof<Orleans.IGrainFactory>
+
+            factory.Value <-
+                ActorTestHarness.grainFactory (fun grainInterface key ->
+                    if grainInterface = typeof<IRepositoryContentCounterActor> then
+                        let counter = ActorTestHarness.activateCounter counterDocument recentResults (string key) factory.Value
+
+                        ActorTestHarness.dispatchProxy<IRepositoryContentCounterActor> (fun methodInfo arguments ->
+                            counterCalls.Add methodInfo.Name
+                            methodInfo.Invoke(counter, arguments))
+                        |> box
+                    elif grainInterface = typeof<IManifestContributionWorkflowActor> then
+                        ActorTestHarness.dispatchProxy<IManifestContributionWorkflowActor> (
+                            onlyGet (fun () -> box (Task.FromResult(completedWorkflow (counterTuple ()))))
+                        )
+                        |> box
+                    elif grainInterface = typeof<IDirectoryVersionActor> then
+                        ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (
+                            onlyGet (fun () -> box (Task.FromResult(directoryVersionDto (unbox<Guid> key))))
+                        )
+                        |> box
+                    else
+                        failwith $"Diagnosis requested {grainInterface.Name}.")
+
+            // One row per page. Each request starts one page after the previous one; the assertions check its continuation token.
+            let pages =
+                holders
+                |> Array.map (fun holder ->
+                    match ExactRelationshipKey.create (manifestRelationship holder) with
+                    | Ok key ->
+                        let row = Grace.Server.ManifestContributionAccounting.ExactRelationshipDocument()
+                        row.id <- key.ItemId
+                        row.PartitionKey <- key.PartitionKey
+                        Ok [| box row |]
+                    | Error error -> invalidOp error)
+                |> Array.toList
+
+            let opened = ref 0
+
+            let container =
+                RecordingCosmosContainer (fun _ ->
+                    let remaining = List.skip opened.Value pages
+                    opened.Value <- opened.Value + 1
+                    remaining)
+
+            use services =
+                ServiceCollection()
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                    .AddSingleton<IRepositoryCounterRecentResult>(recentResults)
+                    .BuildServiceProvider()
+
+            let parameters = DiagnoseManifestContributionParameters()
+            parameters.RepositoryId <- $"{repositoryId:D}"
+            parameters.StoragePoolId <- $"{storagePoolId}"
+            parameters.ManifestAddress <- $"{manifestAddress}"
+            parameters.MaxRelationships <- maximumRelationships
+
+            let context = DefaultHttpContext()
+            context.RequestServices <- services
+            context.Request.Method <- "POST"
+            context.Request.ContentType <- "application/json"
+            context.Request.Body <- new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(parameters, Constants.JsonSerializerOptions))
+            context.Response.Body <- new MemoryStream()
+            context.Items[ Constants.CorrelationId ] <- correlationId
+
+            do!
+                ActorTestHarness.withActorContext factory.Value (fun () ->
+                    task {
+                        let previousFactory = Grace.Server.ApplicationContext.grainFactory
+                        let previousContainer = Grace.Server.ApplicationContext.cosmosContainer
+                        Grace.Server.ApplicationContext.grainFactory <- factory.Value
+                        Grace.Server.ApplicationContext.cosmosContainer <- container
+
+                        try
+                            let! _ = Diagnose (fun context -> Task.FromResult(Some context)) context
+                            ()
+                        finally
+                            Grace.Server.ApplicationContext.grainFactory <- previousFactory
+                            Grace.Server.ApplicationContext.cosmosContainer <- previousContainer
+                    }
+                    :> Task)
+
+            let body = Encoding.UTF8.GetString((context.Response.Body :?> MemoryStream).ToArray())
+            Assert.That(context.Response.StatusCode, Is.EqualTo expectedStatus, body)
+
+            let requests =
+                container.PageRequests
+                |> Seq.map (fun (token, size) -> $"{token}:{size}")
+                |> Seq.toArray
+
+            if expectedStatus = 200 then
+                Assert.That(requests, Is.EqualTo<string array> [| ":2"; "more:1" |], "Each page may request only the rows the bound has left.")
+                let report = JsonSerializer.Deserialize<ManifestContributionDiagnosisReport>(body, Constants.JsonSerializerOptions)
+                Assert.That(report.RelationshipsRead, Is.EqualTo 2)
+
+                Assert.That(
+                    report.ObservedRelationships,
+                    Is.EquivalentTo(
+                        holders
+                        |> Array.map (manifestRelationship >> relationshipIdentity)
+                    )
+                )
+
+                Assert.That(report.CountEvidence[0].StoredCount, Is.EqualTo(Some 2L))
+                Assert.That(counterCalls, Is.EqualTo [ "Get" ], "Diagnosis must read the counter exactly once and call nothing else on it.")
+            else
+                Assert.That(requests, Is.EqualTo<string array> [| ":1" |], "The page past the bound must not be requested.")
+                Assert.That(body, Does.Contain "exceeded MaxRelationships=1 before the next exact relationship page")
+                Assert.That(counterCalls, Is.Empty, "A partial enumeration must not be compared with the counter.")
+
+            Assert.That(container.PagesRead, Is.EqualTo maximumRelationships)
+            Assert.That(recentResultWrites.Value, Is.Zero, "Diagnosis must not write a recent result.")
+            Assert.That(counterDocument.Writes, Is.Zero)
+            Assert.That(counterDocument.Document, Is.EqualTo(Some(box storedCounter)), "The pending meter change must still be stored.")
         }
 
     /// Verifies ephemeral Redis absence is explicit and does not remove durable actor evidence.
