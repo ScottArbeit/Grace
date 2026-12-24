@@ -2586,8 +2586,9 @@ type RepositoryContentCounterActorTests() =
 
             let unobserved = ref 0
 
-            /// A silo that an earlier test stopped abandons its pending membership reads, which then fault as disposed. The
-            /// task's result type identifies them: no advisory write has it, so a disposed object in a write still counts.
+            /// Recognizes a faulted task whose result type is nested in Orleans' `AsyncEnumerable<T>` and whose exceptions are
+            /// all `ObjectDisposedException`. Stopping an in-process silo can leave such tasks behind. Every other task counts,
+            /// even one that faulted on a disposed object.
             let isStoppedSiloRead (faulted: obj) (failure: AggregateException) =
                 faulted.GetType().GetGenericArguments()
                 |> Array.exists (fun result ->
