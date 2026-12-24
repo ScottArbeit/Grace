@@ -1,7 +1,9 @@
 namespace Grace.Server.Unit.Tests
 
 // Ways a Save's or Checkpoint's expiry can go wrong when its Repository is deleted, including after an interruption and
-// after a repair. This list was written before the tests and the code below. It covers #1219 decisions 1219O1 and 1219R4.
+// after a repair. This list was written before the tests and the code below. It covers #1219 decisions 1219O1, 1219R4 and
+// 1219R7. Under 1219R7 each delivery asks the Repository immediately before it removes the ReferenceRoot, and that check is
+// the cutoff for that delivery.
 //
 //  1. Expiry removes the ReferenceRoot and is interrupted at a later step (the store's reply, the reclaim hand-off, the
 //     Branch mark, or the state clear). The Repository is deleted. The replay leaves the Reference stored.
@@ -25,7 +27,15 @@ namespace Grace.Server.Unit.Tests
 // 12. A Repository delete that never committed keeps a Reference, or one delivered while that write is pending does.
 // 13. The Repository is busy with a call that waits on the Reference, and the expiry waits on the Repository.
 // 14. A Reference is kept forever: the Repository was never deleted, or the recovery deadline and retention have passed.
-// 15. The Repository's delete commits after the expiry read a live Repository and before it removes the ReferenceRoot.
+// 15. The Repository's delete commits after the check answered "live" and before the ReferenceRoot is removed. The delivery,
+//     or the replay of one interrupted after the removal, stops part way or keeps a Reference that has no root.
+// 16. The Repository's delete commits just before the check, and the delivery expires the Reference anyway, because it
+//     checked earlier or did other work between the check and the removal.
+// 17. A delivery passes the check and is interrupted before the ReferenceRoot is removed. The Repository is deleted. The
+//     redelivery trusts the first answer and erases a Reference that is still intact.
+// 18. As 15, interrupted after the removal, and repair then restores the root. The redelivery treats the first delivery's
+//     cutoff as final and erases content 1219R4 keeps.
+// 19. An ordinary expiry reads the Repository more than once, or stores something to coordinate with it.
 
 open Grace.Actors
 open Grace.Actors.Interfaces
@@ -149,7 +159,7 @@ type ExpiryInterruptionHost(referenceType: ReferenceType, saveDays: single, chec
 
     let edges = HashSet<ExactRelationship>()
 
-    /// The step whose next run fails, once: "root-reply", "reclaim", "branch", "clear" or "root-clear".
+    /// The step whose next run fails, once: "root-remove", "root-reply", "reclaim", "branch", "clear" or "root-clear".
     let mutable interruptAt = String.Empty
 
     let interrupt step =
@@ -166,6 +176,9 @@ type ExpiryInterruptionHost(referenceType: ReferenceType, saveDays: single, chec
     let beforeEnsureAbsent: (unit -> Task) option ref = ref None
     let beforeVerify: (unit -> Task) option ref = ref None
     let afterEnumerate: (unit -> Task) option ref = ref None
+
+    /// Work a test runs once just before the Repository answers an expiry's check.
+    let beforeExpiryCheck: (unit -> Task) option ref = ref None
 
     let runOnce (hook: (unit -> Task) option ref) : Task =
         match hook.Value with
@@ -197,6 +210,8 @@ type ExpiryInterruptionHost(referenceType: ReferenceType, saveDays: single, chec
                 task {
                     operations.Enqueue "root.EnsureAbsent"
                     do! runOnce beforeEnsureAbsent
+                    // The delete never reaches storage.
+                    interrupt "root-remove"
                     let removed = edges.Remove relationship
                     // The delete committed, and the caller never hears so.
                     interrupt "root-reply"
@@ -292,6 +307,7 @@ type ExpiryInterruptionHost(referenceType: ReferenceType, saveDays: single, chec
     /// A Repository reference that waits its turn, except for the calls the Repository's own MayInterleave check admits.
     let repositoryReference (turns: SimulatedGrainTurns) (grain: Grain) =
         let gated = ActorTestHarness.turnGated<IGatedRepositoryActor> turns (grainId "repository" repositoryId) grain
+        let repository = box grain :?> IRepositoryActor
 
         ActorTestHarness.dispatchProxy<IGatedRepositoryActor> (fun methodInfo arguments ->
             let request =
@@ -307,7 +323,16 @@ type ExpiryInterruptionHost(referenceType: ReferenceType, saveDays: single, chec
                 else
                     gated
 
-            methodInfo.Invoke(target, arguments))
+            if methodInfo.Name = nameof repository.GetExpiryHold
+               && beforeExpiryCheck.Value.IsSome then
+                box (
+                    task {
+                        do! runOnce beforeExpiryCheck
+                        return! (methodInfo.Invoke(target, arguments) :?> Task<NodaTime.Instant option>)
+                    }
+                )
+            else
+                methodInfo.Invoke(target, arguments))
 
     /// The turns of the DirectoryVersion's current activation.
     let mutable directoryVersionTurns: SimulatedGrainTurns option = None
@@ -404,6 +429,7 @@ type ExpiryInterruptionHost(referenceType: ReferenceType, saveDays: single, chec
     member _.BeforeEnsureAbsent = beforeEnsureAbsent
     member _.BeforeVerify = beforeVerify
     member _.AfterEnumerate = afterEnumerate
+    member _.BeforeExpiryCheck = beforeExpiryCheck
     member _.DirectoryVersionTurns = directoryVersionTurns.Value
     member _.Operations = String.Join(", ", operations)
 
@@ -569,6 +595,21 @@ type ReferenceExpiryInterruptionTests() =
             Assert.That(host.ExpiryReminder.IsSome, Is.True, "The Reminder is kept for a replay.")
             host.Restart()
         }
+
+    /// Deletes the Repository after the next delivery's check and before it removes the ReferenceRoot. The answer says
+    /// whether the Reference was still readable once that delete had committed.
+    let deleteAfterCheck (host: ExpiryInterruptionHost) =
+        let readableAtDelete = ref false
+
+        host.BeforeEnsureAbsent.Value <-
+            Some (fun () ->
+                task {
+                    do! host.DeleteRepository()
+                    readableAtDelete.Value <- host.ReferenceStored && host.RootPresent
+                }
+                :> Task)
+
+        readableAtDelete
 
     /// 1219R4: whichever step follows the root's removal is interrupted, a replay after the Repository's deletion clears the
     /// Reference and its Reminder, hands the root to reclaim once, and leaves the deleted Repository's record alone.
@@ -866,34 +907,111 @@ type ReferenceExpiryInterruptionTests() =
                 assertFinished host
             })
 
-    /// Failure 15: the expiry read a live Repository, and the Repository's delete then commits before the ReferenceRoot is
-    /// removed. The Reference was readable at that delete, so 1219O1's words keep it. The delivery either finishes, or is
-    /// interrupted straight after the removal and replayed. At that replay the stored facts match those of a root removed
-    /// before the delete, which 1219R4 says to finish.
-    [<TestCase("Save", false); TestCase("Save", true); TestCase("Checkpoint", false); TestCase("Checkpoint", true)>]
-    [<Category("ExpiryDecisionEvidence");
-      Explicit("Fails: stored state doesn't say whether the Repository's delete or the root's removal came first. For Scott's review.")>]
-    member _.RepositoryDeletedBetweenTheExpiryCheckAndRootRemovalKeepsTheReference(referenceTypeName: string, interrupted: bool) =
+    /// 1219R7, before the cutoff: the Repository's delete commits just before the check answers, so the Reference is kept.
+    [<TestCase("Save"); TestCase("Checkpoint")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RepositoryDeletedJustBeforeTheExpiryCheckHolds(referenceTypeName: string) =
         withOverdueReference (referenceTypeOf referenceTypeName) (fun host ->
             task {
-                let readableAtDelete = ref false
-
-                host.BeforeEnsureAbsent.Value <-
-                    Some (fun () ->
-                        task {
-                            do! host.DeleteRepository()
-                            readableAtDelete.Value <- host.ReferenceStored && host.RootPresent
-                        }
-                        :> Task)
-
-                if interrupted then do! interruptExpiry host "root-reply"
+                host.BeforeExpiryCheck.Value <- Some(fun () -> host.DeleteRepository() :> Task)
                 let! _ = host.DeliverExpiry()
+                Assert.That(host.BeforeExpiryCheck.Value.IsNone, Is.True, "The delete committed just before the check.")
+                assertHeld host
+            })
 
-                TestContext.Out.WriteLine(
-                    $"TRACE interrupted={interrupted} readableAtDelete={readableAtDelete.Value} referenceStored={host.ReferenceStored} "
-                    + $"rootPresent={host.RootPresent} operations={host.Operations}"
-                )
+    /// 1219R7, after the cutoff: the check answered "live", and the Repository's delete then commits before the
+    /// ReferenceRoot is removed. The Reference was still readable, and it expires. When the delivery is interrupted after the
+    /// removal, its replay finds the root absent and finishes, as 1219R4 says.
+    [<TestCase("Save", ""); TestCase("Checkpoint", "")>]
+    [<TestCase("Save", "root-reply"); TestCase("Checkpoint", "root-reply")>]
+    [<TestCase("Save", "reclaim"); TestCase("Save", "branch"); TestCase("Save", "clear")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RepositoryDeletedJustAfterTheExpiryCheckExpires(referenceTypeName: string, interruptedAt: string) =
+        withOverdueReference (referenceTypeOf referenceTypeName) (fun host ->
+            task {
+                let readableAtDelete = deleteAfterCheck host
+
+                if interruptedAt <> "" then do! interruptExpiry host interruptedAt
+
+                let! delivered = host.DeliverExpiry()
+                Assert.That(readableAtDelete.Value, Is.True, "The Reference was readable when the Repository's delete committed.")
+                Assert.That(Result.isOk delivered, Is.True, $"The delivery answered {delivered}.")
+                assertFinished host
+
+                let! reclaimed = host.DeliverReclaim()
+                Assert.That(Result.isOk reclaimed, Is.True, $"The reclaim answered {reclaimed}.")
+                Assert.That(host.DirectoryVersionStored, Is.False, "The root was handed to reclaim.")
+            })
+
+    /// 1219R7 with 1219R4: a delivery's "live" answer covers that delivery alone. The Repository's delete commits after it,
+    /// and the delivery is interrupted. The redelivery asks again, finds the root present and its DirectoryVersion intact,
+    /// and keeps the Reference. The root is there because its removal never committed, or because accounting restored it.
+    [<TestCase("Save", "root-remove", false)>]
+    [<TestCase("Save", "root-remove", true)>]
+    [<TestCase("Checkpoint", "root-remove", true)>]
+    [<TestCase("Save", "root-reply", true)>]
+    [<TestCase("Save", "clear", true)>]
+    [<TestCase("Checkpoint", "root-reply", true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RedeliveryChecksAgainAndHoldsIntactContent(referenceTypeName: string, interruptedAt: string, restart: bool) =
+        withOverdueReference (referenceTypeOf referenceTypeName) (fun host ->
+            task {
+                let readableAtDelete = deleteAfterCheck host
+
+                if interruptedAt = "root-remove" then
+                    let! interrupted = host.DeliverExpiry interruptedAt
+                    Assert.That(Result.isError interrupted, Is.True, "The delivery is interrupted before the root is removed.")
+                    if restart then host.Restart()
+                else
+                    do! interruptExpiry host interruptedAt
+                    do! host.DeliverCreated()
 
                 Assert.That(readableAtDelete.Value, Is.True, "The Reference was readable when the Repository's delete committed.")
+                Assert.That(host.RootPresent, Is.True, "The redelivery finds the ReferenceRoot.")
+                let! _ = host.DeliverExpiry()
                 assertHeld host
+            })
+
+    /// Failures 16 and 19: every delivery reads the Repository once, and the next thing it does is remove the ReferenceRoot.
+    /// The Repository's record doesn't change, and the expiry's Reminder is never rewritten.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.EveryDeliveryReadsTheRepositoryOnceImmediatelyBeforeRemovingTheRoot() =
+        withOverdueReference ReferenceType.Save (fun host ->
+            task {
+                let repositoryWrites = host.RepositoryStorage.Writes
+                let reminderWrites = host.ExpiryReminderStorage.Writes
+
+                let assertDelivery (delivery: string) =
+                    TestContext.Out.WriteLine $"LOGICAL {delivery} delivery: {host.Operations}"
+                    let operations = host.Operations.Split(", ")
+
+                    let repositoryCalls =
+                        operations
+                        |> Array.filter (fun operation -> operation.StartsWith "Repository.")
+
+                    Assert.That(
+                        repositoryCalls,
+                        Is.EqualTo<string array> [| "Repository.GetExpiryHold" |],
+                        $"The {delivery} delivery reads the Repository once."
+                    )
+
+                    Assert.That(
+                        operations[Array.IndexOf(operations, "Repository.GetExpiryHold")
+                                   + 1],
+                        Is.EqualTo "root.EnsureAbsent",
+                        $"The {delivery} delivery removes the root straight after the check."
+                    )
+
+                let! interrupted = host.DeliverExpiry "root-remove"
+                Assert.That(Result.isError interrupted, Is.True, "The first delivery is interrupted.")
+                assertDelivery "interrupted"
+                host.Restart()
+
+                let! delivered = host.DeliverExpiry()
+                Assert.That(Result.isOk delivered, Is.True, $"The redelivery answered {delivered}.")
+                assertDelivery "repeated"
+                assertFinished host
+
+                Assert.That(host.RepositoryStorage.Writes, Is.EqualTo repositoryWrites, "Nothing is written to the Repository.")
+                Assert.That(host.ExpiryReminderStorage.Writes, Is.EqualTo reminderWrites, "The expiry's Reminder isn't rewritten.")
             })
