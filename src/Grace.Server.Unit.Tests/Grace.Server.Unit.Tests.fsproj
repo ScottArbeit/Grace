@@ -75,6 +75,7 @@
     <Compile Include="Artifact.Reminder.Actor.Tests.fs" />
     <Compile Include="DedupeIndexMeasurement.fs" />
     <Compile Include="DedupeIndex.Actor.Tests.fs" />
+    <Compile Include="DedupeReplayObservation.Disposable.Tests.fs" />
     <Compile Include="DedupeIndexLocalRequestUnits.Tests.fs" />
     <Compile Include="ReminderDelivery.Server.Tests.fs" />
     <Compile Include="DirectoryVersion.CacheCleanup.Actor.Tests.fs" />
