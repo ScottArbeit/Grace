@@ -1,6 +1,7 @@
-# Runs the real runner around a child that exits 0 while Windows' answers about the run's processes are scripted, and
-# checks that an unconfirmed teardown says why. Each case runs a temporary copy of run-bounded.ps1 in which only the
-# imports for QueryInformationJobObject and IsProcessInJob are replaced, so everything else is the runner's own code.
+# Runs the real runner around a synthetic child while Windows' answers about the run's processes are scripted, and
+# checks that an unconfirmed teardown says why and doesn't hide a failed child's own exit code. Each case runs a
+# temporary copy of run-bounded.ps1 in which only the imports for QueryInformationJobObject and IsProcessInJob are
+# replaced, so everything else is the runner's own code.
 # The scripted IsProcessInJob never confirms membership, so a scripted case can never stop a process.
 #Requires -Version 7.6
 $ErrorActionPreference = 'Stop'
@@ -19,8 +20,9 @@ function Edit-Import([string]$Text, [string]$Name, [string]$Replacement) {
 }
 
 # Runs a copy of the runner whose process query answers with $Answer, C# that sets assigned, listed, and error from
-# call (1 for the first query) and room (how many process IDs the buffer holds). Every listed ID is $ListedId.
-function Invoke-ScriptedRunner([string]$Name, [string]$Answer, [string]$ListedId) {
+# call (1 for the first query) and room (how many process IDs the buffer holds). Every listed ID is $ListedId. The child
+# exits with $ChildExit.
+function Invoke-ScriptedRunner([string]$Name, [string]$Answer, [string]$ListedId, [int]$ChildExit) {
     $query = @"
 static int call;
     static bool QueryInformationJobObject(IntPtr job, int informationClass, IntPtr information, int length, out int returned)
@@ -50,7 +52,7 @@ static int call;
     $info.Environment.Clear()
     foreach ($key in $environment.Keys) { $info.Environment[$key] = $environment[$key] }
     foreach ($argument in '-NoProfile', '-NonInteractive', '-File', $runner, '-TimeoutSeconds', '30', '--',
-        $pwsh, '-NoProfile', '-NonInteractive', '-Command', "'PRIVATE1256'; exit 0") { $info.ArgumentList.Add($argument) }
+        $pwsh, '-NoProfile', '-NonInteractive', '-Command', "'PRIVATE1256'; exit $ChildExit") { $info.ArgumentList.Add($argument) }
     $info.RedirectStandardOutput = $info.RedirectStandardError = $true
     $process = [Diagnostics.Process]::Start($info)
     try {
@@ -77,6 +79,9 @@ $cases = @(
     # The query fails for a reason that a larger buffer can't fix.
     @{ Name = 'failed-query'; Id = $self; Answer = 'error = 6;'
         Why = 'Teardown check: Win32Exception; last process query: error 6, assigned -1, listed -1, room for 256.' }
+    # The command fails and the query fails too. The caller gets the command's own exit code, not 125.
+    @{ Name = 'failed-command'; Id = $self; Answer = 'error = 6;'; ChildExit = 17
+        Why = 'Teardown check: Win32Exception; last process query: error 6, assigned -1, listed -1, room for 256.' }
     # The query works, but a listed process can't be shown to have stopped.
     @{ Name = 'unconfirmed-process'; Id = "$PID"; Answer = ''
         Why = 'Teardown check: 1 process(es) not shown to have stopped; last process query: error 0, assigned 1, listed 1, room for 256.' }
@@ -85,15 +90,17 @@ $cases = @(
 $failures = 0
 try {
     foreach ($case in $cases) {
-        $result = Invoke-ScriptedRunner $case.Name $case.Answer $case.Id
+        $childExit = [int]$case.ChildExit
+        $result = Invoke-ScriptedRunner $case.Name $case.Answer $case.Id $childExit
         $lines = @($result.Out -split '\r?\n')
         $why = @($lines | Where-Object { $_.StartsWith('Teardown check:') })
         $problems = @(
             if (($result.Out + $result.Err).Contains('PRIVATE1256')) { 'child output or an argument was printed' }
             if ($case.Why) {
-                if ($result.Code -ne 125) { "returned $($result.Code), not 125" }
+                $expected = if ($childExit) { $childExit } else { 125 }
+                if ($result.Code -ne $expected) { "returned $($result.Code), not $expected" }
                 if ($lines -cnotcontains 'Teardown: could not confirm that every owned process stopped.') { 'the unconfirmed teardown line is missing' }
-                if ($lines -cnotcontains 'Result: the command exited with code 0; exit code 125.') { 'the Result line is missing' }
+                if ($lines -cnotcontains "Result: the command exited with code $childExit; exit code $expected.") { 'the Result line is missing' }
                 if ($result.Err.TrimEnd() -cne 'run-bounded: failed: teardown could not confirm that every owned process stopped.') { 'stderr is not exactly the fixed reason' }
                 if ($why.Count -ne 1 -or $why[0] -cne $case.Why) { "the reason was '$($why -join ' | ')'" }
             } else {
