@@ -47,11 +47,15 @@ function Merge-Commit([string]$Commit) {
 }
 
 # Builds a project or solution. Returns its first ten distinct compile errors, with paths relative to the repository and
-# long ones cut short, or an empty list when it builds.
+# long ones cut short, or an empty list when it builds. A build that fails without an error in a source file runs once
+# more, because MSBuild can crash and a package download can fail.
 function Get-BuildError([string]$Path) {
-    $output = @(dotnet build $Path --configuration Release 2>&1 | ForEach-Object { "$_" })
-    if ($LASTEXITCODE -eq 0) { return }
-    $output | Select-Object -Last 40 | Out-Host
+    foreach ($attempt in 1, 2) {
+        $output = @(dotnet build $Path --configuration Release 2>&1 | ForEach-Object { "$_" })
+        if ($LASTEXITCODE -eq 0) { return }
+        $output | Select-Object -Last 40 | Out-Host
+        if (@($output -match '\(\d+,\d+\): error ').Count -gt 0) { break }
+    }
     $root = [regex]::Escape((Get-Location).Path + [System.IO.Path]::DirectorySeparatorChar)
     $errors = @($output -match '\berror\b[^:]*:' -replace $root, '' -replace '\s*\[[^\]]+\]$', '' | ForEach-Object Trim | Select-Object -Unique -First 10)
     if ($errors.Count -gt 0) { $errors -replace '\p{Cc}+', ' ' -replace '^(.{300}).+$', '$1...' } else { "The build failed without naming an error." }

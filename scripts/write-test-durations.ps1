@@ -32,11 +32,12 @@ foreach ($file in Get-ChildItem -LiteralPath $ResultsDirectory -Recurse -File -F
     $namespace = [System.Xml.XmlNamespaceManager]::new($trx.NameTable)
     $namespace.AddNamespace("t", "http://microsoft.com/schemas/VisualStudio/TeamTest/2010")
 
-    # Everything from the first "(" or "<" is a test case's arguments or the types of a generic method.
+    # NUnit puts a test case's arguments, or a generic method's types, directly after the name. A "(" or "<" after a
+    # space belongs to the name itself.
     $names = @{}
     foreach ($test in $trx.SelectNodes("//t:TestDefinitions/t:UnitTest", $namespace)) {
         $method = $test.SelectSingleNode("t:TestMethod", $namespace)
-        $names[$test.GetAttribute("id")] = ($method.GetAttribute("className"), $method.GetAttribute("name") -replace '\s*[(<].*$') -join "`t"
+        $names[$test.GetAttribute("id")] = ($method.GetAttribute("className"), $method.GetAttribute("name") -replace '(?s)(?<=\S)[(<].*$') -join "`t"
     }
 
     foreach ($result in $trx.SelectNodes("//t:Results/t:UnitTestResult", $namespace)) {

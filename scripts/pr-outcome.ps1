@@ -137,11 +137,13 @@ function Get-ChangedFile {
 }
 
 # A file is a test when it belongs to a test project or scripts/tests. In a test project's own project file, only the
-# list of source files may change, because a new package or build setting is more than a test change.
+# list of source files may change, because a new package or build setting is more than a test change. A project file whose
+# changes git can't show, such as one saved as UTF-16, doesn't count as a test.
 function Test-IsTest([object]$File) {
     if ($File.Path -notmatch '^(src/[^/]+\.Tests/|scripts/tests/)') { return $false }
     if ($File.Path -notmatch '\.(fsproj|csproj|props|targets)$') { return $true }
-    @(@($File.Added) + @($File.Removed) | Where-Object { $_.Trim() -and $_ -notmatch '^\s*<Compile (Include|Remove)="[^"]+"\s*/>\s*$' }).Count -eq 0
+    $changed = @(@($File.Added) + @($File.Removed) | Where-Object { $_.Trim() })
+    $changed.Count -gt 0 -and @($changed | Where-Object { $_ -notmatch '^\s*<Compile (Include|Remove)="[^"]+"\s*/>\s*$' }).Count -eq 0
 }
 
 # Drops blank lines and comments.
@@ -205,15 +207,23 @@ function Get-Question([object[]]$Files, [object[]]$Tests) {
 }
 
 # Lists the tests in F# or C# source as "Class.method". A test is the first member, function or method after a test
-# attribute, and its class is the nearest type or module above it that is indented less.
+# attribute, and its class is the nearest type or module above it that is indented less. A test case with a TestName is
+# listed by that name, as CI does. Cases that a TestCaseSource names with SetName aren't found, so such a test can be
+# reported as having no result.
 function Get-TestName([string[]]$Source) {
     $scopes = [System.Collections.Generic.Stack[object]]::new()
     $root = ""
     $isTest = $false
+    $cases = 0
+    $caseNames = @()
     foreach ($line in $Source) {
         if (-not $line.Trim()) { continue }
         $indent = $line.Length - $line.TrimStart().Length
         if ($line -cmatch '^\s*(?:\[<.*?\b(?:Test|TestCase|TestCaseSource|Property|Theory)\b|\[(?:Test|TestCase|TestCaseSource|Property|Theory)\b)') { $isTest = $true }
+        if ($isTest) {
+            $cases += [regex]::Matches($line, '\bTestCase\(').Count
+            $caseNames += @([regex]::Matches($line, '\bTestName\s*=\s*"([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
+        }
 
         # A module that names its whole file has no "=", and its contents aren't indented.
         if ($line -cmatch '^module\s+(?:\w+\s+)*?(?:[\w.]+\.)?(\w+)\s*$') { $root = $Matches[1]; continue }
@@ -221,6 +231,8 @@ function Get-TestName([string[]]$Source) {
             while ($scopes.Count -gt 0 -and $scopes.Peek().Indent -ge $indent) { $null = $scopes.Pop() }
             $scopes.Push([pscustomobject]@{ Indent = $indent; Name = $Matches[1] })
             $isTest = $false
+            $cases = 0
+            $caseNames = @()
             continue
         }
 
@@ -228,10 +240,13 @@ function Get-TestName([string[]]$Source) {
         $code = $line -replace '^\s*(?:\[<.*?>\]\s*)+', ''
         $isFSharp = $code -cmatch '^\s*(?:static\s+)?(?:member|let|override)\s+(?:(?:private|internal|public|inline|rec)\s+)*(?:\w+\.)?(?:``(?<name>.+?)``|(?<name>\w+))'
         if ($isFSharp -or $code -cmatch '^\s*(?:public|internal)\s+(?:[\w<>\[\],?.]+\s+)+(?<name>\w+)\s*\(') {
-            $name = $Matches.name -replace '\s*[(<].*$'
+            $names = @($caseNames)
+            if ($caseNames.Count -eq 0 -or $cases -gt $caseNames.Count) { $names += $Matches.name }
             $scope = $scopes | Where-Object Indent -LT $indent | Select-Object -First 1
-            "$($scope ? $scope.Name : $root).$name"
+            $names | ForEach-Object { "$($scope ? $scope.Name : $root).$_" }
             $isTest = $false
+            $cases = 0
+            $caseNames = @()
         }
     }
 }
@@ -255,8 +270,10 @@ function Get-NewTestResult([object[]]$Tests, [object[]]$Results) {
     # CI names a class with its namespace and any outer types, and adds a parameterized class's arguments.
     $byName = $Results | Group-Object -AsHashTable -AsString -Property { (($_.class -replace '\(.*$').Split([char[]]'.+')[-1], $_.method) -join "." }
     foreach ($name in $new) {
-        # The same test can run on Linux and Windows. It counts as run if either one ran it.
-        $found = @(if ($byName -and $byName.ContainsKey($name)) { $byName[$name] })
+        # write-test-durations.ps1 cuts names here too. The same test can run on Linux and Windows, and counts as run if
+        # either one ran it.
+        $key = $name -replace '(?<=\S)[(<].*$'
+        $found = @(if ($byName.ContainsKey($key)) { $byName[$key] })
         [pscustomobject]@{
             Name = $name -replace '`', ''
             Outcome = @("Passed", "OwnProcess" | Where-Object { $_ -in @($found | ForEach-Object outcome) }) + "NotRun" | Select-Object -First 1
@@ -283,10 +300,14 @@ function Get-FullJobTime {
     }
 }
 
-# Wraps text in a code block that the text can't close, cut to a length GitHub accepts.
+# Wraps text in a code block that the text can't close. GitHub accepts 65,536 characters in a comment, so long text is cut
+# and goes to this run's log in full.
 function Format-Block([string[]]$Lines, [string]$Language, [int]$MaxLength = 4000) {
     $text = $Lines -join "`n"
-    if ($text.Length -gt $MaxLength) { $text = $text.Substring(0, $MaxLength) + "`n... The rest is in the run." }
+    if ($text.Length -gt $MaxLength) {
+        Write-Host $text
+        $text = $text.Substring(0, $MaxLength) + "`n... The rest is in the log of this run's report job."
+    }
     "``````````$Language`n$($text -replace '`{5,}', '````')`n``````````"
 }
 
@@ -333,19 +354,22 @@ function Write-Outcome {
                 $facts.Add("The help text of all $($build.commandsWithHelp) CLI commands is the same before and after.")
             } else {
                 $shown = @($help | Where-Object { $_ -notmatch '^(index|---|\+\+\+|new file|deleted file) ' } | ForEach-Object { $_ -replace '^diff --git (.+)\.txt \1\.txt$', '# $1' -replace '^@@.*$', '' })
-                $facts.Add("The help text of $changed CLI commands changed.`n`n  <details><summary>Before and after</summary>`n`n$(Format-Block $shown 'diff' 20000)`n`n  </details>`n")
+                $facts.Add("The help text of $changed CLI commands changed.`n`n  <details><summary>Before and after</summary>`n`n$(Format-Block $shown 'diff' 15000)`n`n  </details>`n")
             }
         }
     }
 
     # Each of Validate's two test jobs saves its own file.
-    $durationPaths = @("full", "windows" | ForEach-Object { Join-Path $EvidenceDirectory "test-durations-$_.json" })
-    $missing = @($durationPaths | Where-Object { -not (Test-Path -LiteralPath $_) } | ForEach-Object { Split-Path $_ -Leaf })
+    $durations = [ordered]@{}
+    foreach ($job in "full", "windows") {
+        $path = Join-Path $EvidenceDirectory "test-durations-$job.json"
+        $durations[$job] = @(if (Test-Path -LiteralPath $path) { Get-Content -LiteralPath $path -Raw | ConvertFrom-Json })
+    }
+    $missing = @($durations.Keys | Where-Object { $durations[$_].Count -eq 0 })
     if ($missing.Count -gt 0) {
-        Add-Problem "no-test-times" "``Validate`` saved no test times for this commit ($($missing -join ', ')). Merge the base branch and push."
+        Add-Problem "no-test-times" "``Validate`` saved no test times for this commit from: $($missing -join ', '). Merge the base branch and push."
     } else {
-        $durations = @($durationPaths | ForEach-Object { Get-Content -LiteralPath $_ -Raw | ConvertFrom-Json })
-        $newTests = @(Get-NewTestResult $tests $durations)
+        $newTests = @(Get-NewTestResult $tests @($durations.full + $durations.windows))
         foreach ($slow in $newTests | Where-Object Seconds -GT $slowTestSeconds) {
             Add-Problem "slow-test" "The new test ``$($slow.Name)`` takes $([math]::Round($slow.Seconds)) seconds. The limit is $slowTestSeconds."
         }
@@ -355,8 +379,7 @@ function Write-Outcome {
         if ($ran.Count -gt 0) { $facts.Add(("New tests that passed in CI: {0}, in {1:0.0} seconds." -f $ran.Count, ($ran.Seconds | Measure-Object -Sum).Sum)) }
         if ($ownProcess.Count -gt 0) { $facts.Add("New grain tests that passed in their own process, untimed: $($ownProcess.Count).") }
         if ($notRun.Count -gt 0) {
-            $names = @($notRun | Select-Object -First 20 | ForEach-Object Name) -join "``, ``"
-            $facts.Add("**New tests that CI didn't run: $($notRun.Count).** ``$names``$(if ($notRun.Count -gt 20) { ' and more' }).")
+            $facts.Add("**New tests without a result in CI: $($notRun.Count).**`n`n$(Format-Block $notRun.Name 'text' 10000)`n")
         }
     }
 
