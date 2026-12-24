@@ -1376,3 +1376,120 @@ type WorkItemTextAcceptanceActorTests() =
                     let! afterRejections = accepted reactivated
                     Assert.That(afterRejections, Is.EqualTo((originalBytes, 1L)))
                 })
+
+    /// Superseded and cleared text stays counted. The real actor saves a create, an edit to identical text and a clear,
+    /// and the diagnostic reads that one saved document from two pages. Fixed pages stand in for Cosmos, so this is not E2E.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.SavedIdenticalTextCountsOncePerIdentityAfterClearAndRepeatedPages() =
+        let factory = ActorTestHarness.grainFactory (fun grainInterface _ -> failwith $"Unexpected grain {grainInterface.Name}.")
+
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                let ownerId, organizationId = Guid.NewGuid(), Guid.NewGuid()
+                let repositoryId = Guid.Parse "11111111-1111-1111-1111-111111111111"
+                let workItemId = Guid.Parse "22222222-2222-2222-2222-222222222222"
+                // Seven UTF-8 bytes, but four UTF-16 units and three Unicode scalars.
+                let text = "é😀x"
+                let storage = ScriptedWorkItemEventState(Seq.empty, Seq.empty)
+                let actor, _ = activate storage workItemId
+
+                /// Sends one command that the actor must accept.
+                let accept correlationId command =
+                    task {
+                        let metadata: EventMetadata =
+                            {
+                                Timestamp = Instant.FromUnixTimeSeconds 1L
+                                CorrelationId = correlationId
+                                Principal = "tester"
+                                ClientType = Microsoft.FSharp.Core.Option.None
+                                Properties = Dictionary<string, string>()
+                            }
+
+                        match! actor.Handle command metadata with
+                        | Ok _ -> ()
+                        | Error error -> Assert.Fail($"The {correlationId} command must be accepted, but got {error.Error}.")
+                    }
+
+                let describe correlationId = TextContentStorage.createDescription repositoryId workItemId correlationId text
+                let clearId, _ = TextContentStorage.createIds repositoryId workItemId "clear"
+                do! accept "create" (WorkItemCommand.Create(workItemId, 1L, ownerId, organizationId, repositoryId, "title", Some(describe "create")))
+                do! accept "edit" (WorkItemCommand.SetDescription(describe "edit"))
+                do! accept "clear" (WorkItemCommand.ClearDescription { DescriptionId = clearId; TextContent = Microsoft.FSharp.Core.Option.None })
+
+                // Grain storage's own document envelope and serializer produce the JSON. Grace types take no part in reading it here.
+                let savedJson = ActorTestHarness.toCosmosGrainDocument (List<WorkItemEvent>(storage.DurableEvents))
+                use saved = Text.Json.JsonDocument.Parse savedJson
+                let state = saved.RootElement.GetProperty "State"
+
+                let savedEvents =
+                    state.EnumerateArray()
+                    |> Seq.map (fun item ->
+                        (item.GetProperty "Event").EnumerateObject()
+                        |> Seq.exactlyOne)
+                    |> Seq.toArray
+
+                Assert.That(
+                    savedEvents |> Array.map (fun event -> event.Name),
+                    Is.EqualTo [| "created"
+                                  "descriptionSet"
+                                  "descriptionCleared" |]
+                )
+
+                let createdText =
+                    (savedEvents[ 0 ].Value.GetProperty "description")
+                        .GetProperty "TextContent"
+
+                let editedText = savedEvents[ 1 ].Value.GetProperty "TextContent"
+                let clearedText = savedEvents[ 2 ].Value.GetProperty "TextContent"
+
+                // SHA-256 of "{repository:N}|{work item:N}|{correlation}|text-content", computed outside Grace.
+                Assert.That(
+                    (createdText.GetProperty "TextContentId")
+                        .GetString(),
+                    Is.EqualTo "3786daf6-06a6-f373-73e6-0d5be9235376"
+                )
+
+                Assert.That(
+                    (editedText.GetProperty "TextContentId")
+                        .GetString(),
+                    Is.EqualTo "2a3b014a-1403-f9ca-89d6-3aadc39c07e8"
+                )
+
+                Assert.That(
+                    (createdText.GetProperty "Utf8ByteLength")
+                        .GetInt64(),
+                    Is.EqualTo 7L
+                )
+
+                Assert.That(
+                    (editedText.GetProperty "Utf8ByteLength")
+                        .GetInt64(),
+                    Is.EqualTo 7L
+                )
+
+                Assert.That(
+                    (editedText.GetProperty "Blake3Hash").GetString(),
+                    Is.EqualTo((createdText.GetProperty "Blake3Hash").GetString()),
+                    "Both saved texts must be identical, or deduplication by content would go unnoticed."
+                )
+
+                Assert.That(clearedText.ValueKind, Is.EqualTo Text.Json.JsonValueKind.Null)
+
+                // The diagnostic selects only c.State, so each page holds that part of the JSON inspected above.
+                use row = Text.Json.JsonDocument.Parse($"{{\"State\":{state.GetRawText()}}}")
+                let page: Result<obj array, exn> = Ok [| box row.RootElement |]
+                let container = Grace.Server.Unit.Tests.RecordingCosmosContainer(fun _ -> [ page; page ])
+                let previousProvider = Grace.Actors.Context.actorStateStorageProvider
+                let previousContainer = Grace.Actors.Context.cosmosContainer
+                Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
+                Grace.Actors.Context.setCosmosContainer container
+
+                try
+                    let scope: Grace.Types.Usage.UsageScope = { OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId }
+                    let! bytes, count, _, _ = Grace.Actors.Services.readTextContentSize scope Threading.CancellationToken.None
+                    Assert.That((bytes, count), Is.EqualTo((14L, 2L)))
+                    Assert.That(container.PagesRead, Is.EqualTo 2)
+                finally
+                    Grace.Actors.Context.setActorStateStorageProvider previousProvider
+                    Grace.Actors.Context.setCosmosContainer previousContainer
+            })
