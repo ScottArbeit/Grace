@@ -223,8 +223,32 @@ module GraceCommand =
             let groupPath = path |> List.take (path.Length - 1)
             CommandOutputContract.commandIdentity groupPath commandName
 
-    /// Finds the introspection the user asked for, either directly or through a response file (`@file`).
-    let private tryGetIntrospectionRequest (parseResult: ParseResult) (args: string array) =
+    /// Parses the arguments, and also returns them with each response file (`@file`) replaced by the tokens that
+    /// System.CommandLine read from it. ParseResult.Tokens can't stand in for these: it splits `--schema=true` in two.
+    let private parseWithExpandedArguments (rootCommand: RootCommand) (args: string array) =
+        let configuration = ParserConfiguration()
+        let readResponseFile = configuration.ResponseFileTokenReplacer
+        let responseFileTokens = Dictionary<string, string seq>()
+
+        configuration.ResponseFileTokenReplacer <-
+            TryReplaceToken (fun path tokens error ->
+                let replaced = readResponseFile.Invoke(path, &tokens, &error)
+                if replaced then responseFileTokens[$"@{path}"] <- tokens
+                replaced)
+
+        let parseResult = rootCommand.Parse(args, configuration)
+
+        let expandedArgs =
+            args
+            |> Array.collect (fun arg ->
+                match responseFileTokens.TryGetValue(arg) with
+                | true, tokens -> Seq.toArray tokens
+                | _ -> [| arg |])
+
+        parseResult, expandedArgs
+
+    /// Defines root parser introspection request from tokens behavior for Grace CLI startup and help output.
+    let private introspectionRequestFromTokens (args: string array) =
         let tokens =
             if isNull args then
                 Array.empty
@@ -232,17 +256,13 @@ module GraceCommand =
                 args
                 |> Array.takeWhile (fun token -> not (token.Equals("--", StringComparison.Ordinal)))
 
-        /// Checks that the user supplied the option. Only the parsed result shows options from a response file. Only the
-        /// arguments show an option that the parser took as the previous option's missing value, as in `--source --schema`.
-        let isRequested (option: Option<bool>) =
-            let result = parseResult.GetResult(option)
+        /// Defines the contains option used by this command parser.
+        let containsOption optionName =
+            tokens
+            |> Array.exists (fun token -> token.Equals(optionName, StringComparison.OrdinalIgnoreCase))
 
-            (not (isNull result) && not result.Implicit)
-            || tokens
-               |> Array.exists (fun token -> token.Equals(option.Name, StringComparison.OrdinalIgnoreCase))
-
-        let schema = isRequested Options.schema
-        let examples = isRequested Options.examples
+        let schema = containsOption OptionName.Schema
+        let examples = containsOption OptionName.Examples
 
         match schema, examples with
         | false, false -> None
@@ -1434,10 +1454,11 @@ module GraceCommand =
                     // Build only the requested top-level command's subtree; unrecognized input gets the full tree.
                     let rootCommand = buildRootCommand (tryGetTopLevelCommandFromArgs argvToParse false)
 
-                    parseResult <- rootCommand.Parse(argvToParse)
+                    let parsed, expandedArgv = parseWithExpandedArguments rootCommand argvToParse
+                    parseResult <- parsed
                     parseSucceeded <- parseResult.Errors.Count = 0
 
-                    match tryGetIntrospectionRequest parseResult argvToParse with
+                    match introspectionRequestFromTokens expandedArgv with
                     | Some (Ok kind) ->
                         isIntrospection <- true
                         Services.parseResult <- parseResult

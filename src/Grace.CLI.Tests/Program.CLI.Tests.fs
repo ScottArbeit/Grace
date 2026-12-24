@@ -1176,12 +1176,15 @@ module HelpDoesNotReadConfigTests =
             |> should equal "workitem.attachments.add")
 
     /// Verifies that introspection options read from a response file describe the command instead of running its handler.
+    /// The parser takes the option after `--source` as its value, and that must not run the handler either.
     [<TestCase("--schema", "schema")>]
     [<TestCase("--examples", "examples")>]
-    let ``response file introspection describes alias list instead of running it`` (introspectionOption: string, expectedKind: string) =
+    [<TestCase("--source\n--schema", "schema")>]
+    [<TestCase("--source\n--examples", "examples")>]
+    let ``response file introspection describes alias list instead of running it`` (responseFileText: string, expectedKind: string) =
         withTempDir (fun root ->
             let responseFile = Path.Combine(root, "introspection.rsp")
-            File.WriteAllText(responseFile, introspectionOption)
+            File.WriteAllText(responseFile, responseFileText)
 
             let exitCode, standardOut, standardError =
                 runWithCapturedStdoutAndStderr [| "alias"
@@ -1205,6 +1208,41 @@ module HelpDoesNotReadConfigTests =
                 .GetProperty("Id")
                 .GetString()
             |> should equal "alias.list")
+
+    /// Verifies that a value attached to an introspection option stays an ordinary parser error.
+    [<TestCase("--schema=true", "true")>]
+    [<TestCase("--examples=false", "false")>]
+    let ``attached introspection value keeps the parser error`` (argument: string, rejectedValue: string) =
+        withTempDir (fun _ ->
+            let exitCode, standardOut, standardError =
+                runWithCapturedStdoutAndStderr [| "alias"
+                                                  "list"
+                                                  argument |]
+
+            exitCode |> should equal 1
+
+            standardError.Trim()
+            |> should equal $"Unrecognized command or argument '{rejectedValue}'."
+
+            standardOut
+            |> should contain "alias list [options]")
+
+    /// Verifies that `--` in a response file still ends the options, so a later `--schema` is an unmatched argument.
+    [<Test>]
+    let ``response file schema after terminator keeps the parser error`` () =
+        withTempDir (fun root ->
+            let responseFile = Path.Combine(root, "terminated.rsp")
+            File.WriteAllText(responseFile, "--\n--schema")
+
+            let exitCode, standardOut, _ =
+                runWithCapturedStdoutAndStderr [| "alias"
+                                                  "list"
+                                                  $"@{responseFile}" |]
+
+            exitCode |> should equal 1
+
+            standardOut
+            |> should contain "alias list [options]")
 
     /// Verifies that `--schema` never runs the handler when the preceding option is missing its value.
     [<Test>]
