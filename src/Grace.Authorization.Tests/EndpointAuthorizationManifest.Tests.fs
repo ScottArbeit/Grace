@@ -8,13 +8,8 @@ open System.IO
 open System.Text.RegularExpressions
 open System.Threading.Tasks
 
-/// Contains tests covering endpoint authorization manifest behavior.
-[<Parallelizable(ParallelScope.All)>]
-type EndpointAuthorizationManifestTests() =
-
-    let startupPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server", "Startup.Server.fs"))
-
-    let tokenRegex = Regex("(?<method>\\bGET\\b|\\bPOST\\b|\\bPUT\\b)\\s*\\[|(?<kind>subRoute|routef|route)\\s+\"(?<path>[^\"]+)\"", RegexOptions.Multiline)
+/// Reads F# source text for the tests that compare Startup.Server.fs with the endpoint authorization manifest.
+module StartupSource =
 
     /// Removes F# comments from source text: nested (* *) block comments by depth, and // line comments, while keeping
     /// string literals (including "https://..." and triple-quoted strings) intact. Newlines are kept so layout survives.
@@ -71,11 +66,19 @@ type EndpointAuthorizationManifestTests() =
 
         result.ToString()
 
+/// Contains tests covering endpoint authorization manifest behavior.
+[<Parallelizable(ParallelScope.All)>]
+type EndpointAuthorizationManifestTests() =
+
+    let startupPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server", "Startup.Server.fs"))
+
+    let tokenRegex = Regex("(?<method>\\bGET\\b|\\bPOST\\b|\\bPUT\\b)\\s*\\[|(?<kind>subRoute|routef|route)\\s+\"(?<path>[^\"]+)\"", RegexOptions.Multiline)
+
     /// Parses startup route registrations from active (comment-free) code as (method, full path, handler expression).
     /// The handler expression is the whitespace-normalized text after the route's path, up to its `|>` metadata or the
     /// next route token, so it reads the same whether the registration spans one line or several.
     let parseStartupRouteRegistrations () =
-        let text = stripComments (File.ReadAllText(startupPath))
+        let text = StartupSource.stripComments (File.ReadAllText(startupPath))
         let matches = tokenRegex.Matches(text) |> Seq.toArray
         /// Tracks current Prefix changes so this scenario can assert the resulting side effect explicitly.
         let mutable currentPrefix = String.Empty
