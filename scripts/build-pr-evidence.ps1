@@ -68,7 +68,12 @@ function Save-CliHelp([string]$Directory) {
             $command = $_
             $words = @($command.Split(" ", [StringSplitOptions]::RemoveEmptyEntries))
             $help = @(dotnet $using:cli @words --help 2>&1 | ForEach-Object { "$_".TrimEnd() })
-            $name = if ($command) { "grace $command" } else { "grace" }
+            $name = "grace $command".Trim()
+
+            # The help of "grace workitem attachments" wrongly lists the commands of "grace workitem". Asking for one of
+            # those gets the parent's help again, so without this check the search would never end.
+            $usage = $help[[array]::IndexOf($help, "Usage:") + 1].Trim()
+            if ($usage -ne $name -and -not $usage.StartsWith("$name ")) { return }
             $help | Set-Content -LiteralPath (Join-Path $using:Directory "$name.txt")
 
             # Commands start with a lowercase letter. The headings that group them start with a capital.
