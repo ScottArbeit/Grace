@@ -6602,7 +6602,7 @@ type BranchDeleteReferenceCascadeTests() =
     /// This checks what is stored right after that failure, before the event is redelivered and with no caller retry: the
     /// Branch stays deleted, only the failed Reference is live, and the delivery fails so that it is redelivered. The
     /// Branch's physical-deletion reminder then keeps the Branch while that Reference still needs the delete. With no
-    /// failed write, the same steps delete both References and the reminder goes on to erase the Branch.
+    /// failed write, the same steps delete both References and the reminder starts to erase the Branch.
     [<TestCase(0); TestCase(2); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.AFailedReferenceDeleteLeavesTheBranchDeletedAndOnlyThatReferenceLive(failedWrites: int) =
         task {
@@ -6664,8 +6664,8 @@ type BranchDeleteReferenceCascadeTests() =
                     | Error message when cascadeFails ->
                         Assert.That(message, Does.Contain "1 of its References still need its delete", "The reminder keeps the Branch.")
                     | answer ->
-                        // With nothing pending the reminder goes on to erase, and reaches an erase dependency this harness
-                        // doesn't provide.
+                        // With nothing pending the reminder enters EraseBranch, which stops at the IBranchNameActor this
+                        // harness doesn't provide. The Branch's stored state isn't cleared here.
                         Assert.That(answer, Is.EqualTo(Result<string, string>.Error "Unexpected grain IBranchNameActor.")))
             )
         }
