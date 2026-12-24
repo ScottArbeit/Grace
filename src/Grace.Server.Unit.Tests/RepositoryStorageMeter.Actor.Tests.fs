@@ -414,6 +414,8 @@ type RepositoryStorageMeterTests() =
                             task {
                                 let payload = Grace.Server.Application.storageChangeJson batch
                                 deliveries.Add payload
+                                use encoded = System.Text.Json.JsonDocument.Parse payload
+                                Assert.That(encoded.RootElement.GetArrayLength(), Is.EqualTo 2, "Each payload must hold exactly two rows.")
                                 if faults.Remove "sql" then raise (TimeoutException "SQL unavailable")
                                 commit payload
                                 if faults.Remove "lost" then raise (TimeoutException "SQL acknowledgement lost")
