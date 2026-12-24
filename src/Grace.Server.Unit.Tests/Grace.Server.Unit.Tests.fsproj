@@ -116,6 +116,7 @@
     <Compile Include="OrleansFilters.Server.Tests.fs" />
     <Compile Include="Branch.Server.Tests.fs" />
     <Compile Include="Branch.MarkForRecompute.Silo.Tests.fs" />
+    <Compile Include="PromotionSet.ColdRepository.Silo.Tests.fs" />
     <Compile Include="RepositoryPublication.Actor.Tests.fs" />
     <Compile Include="NotificationHub.EntryPoint.Tests.fs" />
     <Compile Include="TextContent.Server.Tests.fs" />

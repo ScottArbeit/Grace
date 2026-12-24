@@ -44,6 +44,9 @@ type IGatedQueueActor =
 type SiloGrainStorage() =
     let documents = ConcurrentDictionary<GrainId, string>()
 
+    /// Runs before each read, which for Grace's grains is the start of an activation.
+    member val BeforeRead: GrainId -> unit = ignore with get, set
+
     /// Runs before each write commits.
     member val BeforeWrite: GrainId -> unit = ignore with get, set
 
@@ -57,7 +60,9 @@ type SiloGrainStorage() =
         | _ -> Option.None
 
     interface IGrainStorage with
-        member _.ReadStateAsync<'T>(_stateName: string, grainId: GrainId, grainState: IGrainState<'T>) =
+        member this.ReadStateAsync<'T>(_stateName: string, grainId: GrainId, grainState: IGrainState<'T>) =
+            this.BeforeRead grainId
+
             match documents.TryGetValue grainId with
             | true, json ->
                 grainState.State <- deserialize<'T> json
@@ -89,7 +94,7 @@ type SiloGrainStorage() =
 /// One Orleans 10 silo in the test process that hosts the real Branch and PromotionSet grains, so the Orleans runtime,
 /// not a simulation, decides which request may run while another is suspended. Its response timeout stands in for
 /// production's 60 s. `Incoming` and `Outgoing` see every grain call the silo dispatches or sends.
-type InProcessSilo private (host: IHost, storage: SiloGrainStorage) =
+type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: string) =
 
     /// Runs around each call a hosted grain receives.
     static member val Incoming: Func<IIncomingGrainCallContext, Task> = Func<_, _>(fun context -> context.Invoke()) with get, set
@@ -100,6 +105,26 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage) =
     /// The hosted grains' storage.
     member _.Storage = storage
 
+    /// The cluster this silo belongs to.
+    member _.ClusterId = clusterId
+
+    /// The silo's address, including its generation.
+    member _.Address =
+        host
+            .Services
+            .GetRequiredService<ILocalSiloDetails>()
+            .SiloAddress
+
+    /// The silos this silo can place grains on.
+    member _.KnownSilos =
+        host
+            .Services
+            .GetRequiredService<IClusterManifestProvider>()
+            .Current
+            .Silos
+            .Keys
+        |> HashSet
+
     /// Round-trip queue replies that the local grain double would otherwise return by reference.
     member _.RoundTripQueue(queue: PromotionQueue) =
         let serializer = host.Services.GetRequiredService<Serializer>()
@@ -108,8 +133,9 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage) =
     /// The silo's grain factory.
     member _.GrainFactory = host.Services.GetRequiredService<IGrainFactory>()
 
-    /// Starts a single-node localhost silo whose calls time out after `responseTimeout`.
-    static member Start(responseTimeout: TimeSpan) =
+    /// Starts a localhost silo whose calls time out after `responseTimeout`. With `primary`, it joins that silo's cluster
+    /// and shares its grain storage. Otherwise it is a cluster of its own.
+    static member Start(responseTimeout: TimeSpan, ?primary: InProcessSilo) =
         task {
             let freePort () =
                 use slot = new TcpListener(IPAddress.Loopback, 0)
@@ -118,13 +144,17 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage) =
 
             let siloPort = freePort ()
             let gatewayPort = freePort ()
-            let clusterId = $"mark-interleave-{Guid.NewGuid():N}"
-            let storage = SiloGrainStorage()
+
+            let clusterId, storage, primaryPort =
+                match primary with
+                | Some silo -> silo.ClusterId, silo.Storage, silo.Address.Endpoint.Port
+                | Option.None -> $"mark-interleave-{Guid.NewGuid():N}", SiloGrainStorage(), siloPort
+
             let builder = Host.CreateEmptyApplicationBuilder(HostApplicationBuilderSettings())
 
             builder.UseOrleans (fun silo ->
                 silo
-                    .UseLocalhostClustering(siloPort, gatewayPort, IPEndPoint(IPAddress.Loopback, siloPort), clusterId, clusterId)
+                    .UseLocalhostClustering(siloPort, gatewayPort, IPEndPoint(IPAddress.Loopback, primaryPort), clusterId, clusterId)
                     .Configure<EndpointOptions>(fun (options: EndpointOptions) ->
                         options.AdvertisedIPAddress <- IPAddress.Loopback
                         options.SiloListeningEndpoint <- IPEndPoint(IPAddress.Loopback, siloPort)
@@ -165,7 +195,7 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage) =
 
             let host = builder.Build()
             do! host.StartAsync()
-            return new InProcessSilo(host, storage)
+            return new InProcessSilo(host, storage, clusterId)
         }
 
     interface IAsyncDisposable with
