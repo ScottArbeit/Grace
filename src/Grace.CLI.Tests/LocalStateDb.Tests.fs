@@ -2291,17 +2291,39 @@ module LocalStateDbTests =
                         let holderStarted = SpinWait.SpinUntil((fun () -> File.Exists(readyFile)), 30000)
                         holderStarted |> should equal true
 
-                        let competitors = Array.init 2 (fun _ -> startWorker $"\"{dbPath}\" {Guid.NewGuid()} root-hash root-blake3 {writesPerProcess}")
+                        // Each competitor writes its file when the initializer's own attempt to open the lock is refused.
+                        let blockedFiles = Array.init 2 (fun index -> Path.Combine(root, $"competitor-{index}-blocked.txt"))
+
+                        let competitors =
+                            blockedFiles
+                            |> Array.map (fun blockedFile ->
+                                startWorker $"\"{dbPath}\" {Guid.NewGuid()} root-hash root-blake3 {writesPerProcess} \"{blockedFile}\"")
+
                         processes.AddRange(competitors)
 
-                        // Both processes normally reach local-state startup well within this time.
-                        do! Task.Delay(3000)
+                        SpinWait.SpinUntil(
+                            (fun () ->
+                                blockedFiles |> Array.forall File.Exists
+                                || competitors
+                                   |> Array.exists (fun competitor -> competitor.HasExited)),
+                            30000
+                        )
+                        |> ignore
+
+                        for blockedFile in blockedFiles do
+                            Assert.That(File.Exists(blockedFile), Is.True, "A competitor did not wait for the initialization lock.")
+
+                        for competitor in competitors do
+                            competitor.HasExited |> should equal false
 
                         getCorruptBackups dbPath |> should be Empty
 
-                        // An obsolete database must stay untouched while another process holds the lock.
-                        (snapshotFile dbPath |> Option.map fst)
-                        |> should equal (Some originalBytes)
+                        do
+                            // Windows refuses this open if a waiting process already has the database open, which would also block the upgrade.
+                            use exclusive = new FileStream(dbPath, FileMode.Open, FileAccess.Read, FileShare.None)
+                            let currentBytes = Array.zeroCreate<byte> (int exclusive.Length)
+                            exclusive.ReadExactly(currentBytes)
+                            currentBytes |> should equal originalBytes
 
                         holder.Kill()
 
