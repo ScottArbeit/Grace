@@ -623,8 +623,21 @@ module Reference =
                 task {
                     this.correlationId <- reminder.CorrelationId
                     do! this.EnsureStateResolvedAsync()
+                    let! heldUntil = this.ExpiryHeldUntilAsync reminder
 
                     match reminder.ReminderType, reminder.State with
+                    | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState when heldUntil.IsSome ->
+                        log.LogInformation(
+                            "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Held automatic expiry until {heldUntil} because the repository was deleted; RepositoryId: {RepositoryId}; ReferenceId: {ReferenceId}.",
+                            getCurrentInstantExtended (),
+                            getMachineName,
+                            physicalDeletionReminderState.CorrelationId,
+                            heldUntil.Value,
+                            referenceDto.RepositoryId,
+                            referenceDto.ReferenceId
+                        )
+
+                        return Error(Reminder.heldExpiryError heldUntil.Value physicalDeletionReminderState.CorrelationId)
                     | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState when
                         referenceDto.DeletedAt.IsSome
                         && reminder.ReminderId = automaticPhysicalDeletionReminderId referenceDto.RepositoryId referenceDto.ReferenceId
@@ -766,6 +779,59 @@ module Reference =
                                     .enhance ("IsRetryable", "false")
                             )
                 }
+
+        /// Returns the later time this Save's or Checkpoint's automatic expiry is due, when its repository's deletion holds
+        /// it and it is still readable (#1219, 1219O1 and 1219R4). An expiry interrupted after it removed the ReferenceRoot
+        /// finishes, unless the root was restored and its DirectoryVersion is neither erased nor marked for deletion.
+        ///
+        /// The root is read before the DirectoryVersion. Reclaim checks for a root and marks the DirectoryVersion in one
+        /// turn, so a turn that found no root has marked it by the time this read is answered, and a later turn finds the
+        /// root. Read the other way round, reclaim could mark it after both reads passed.
+        ///
+        /// A repository deletion that commits after `GetExpiryHold` answers doesn't stop this delivery.
+        member private this.ExpiryHeldUntilAsync(reminder: ReminderDto) : Task<Instant option> =
+            task {
+                let expires =
+                    reminder.ReminderType = ReminderTypes.PhysicalDeletion
+                    && stateWrite = StateWriteOutcome.Known
+                    && referenceDto.DeletedAt.IsNone
+                    && (referenceDto.ReferenceType = ReferenceType.Save
+                        || referenceDto.ReferenceType = ReferenceType.Checkpoint)
+                    && reminder.ReminderId = automaticPhysicalDeletionReminderId referenceDto.RepositoryId referenceDto.ReferenceId
+
+                if not expires then
+                    return None
+                else
+                    let repositoryActor = Repository.CreateActorProxy referenceDto.RepositoryId reminder.CorrelationId
+                    let isCheckpoint = (referenceDto.ReferenceType = ReferenceType.Checkpoint)
+
+                    match! repositoryActor.GetExpiryHold isCheckpoint reminder.ReminderTime reminder.CorrelationId with
+                    | None -> return None
+                    | Some heldUntil when heldUntil <= getCurrentInstant () -> return None
+                    | Some heldUntil ->
+                        let root =
+                            ExactRelationship.ReferenceRoot
+                                {
+                                    RepositoryId = referenceDto.RepositoryId
+                                    RootDirectoryVersionId = referenceDto.DirectoryId
+                                    ReferenceId = referenceDto.ReferenceId
+                                }
+
+                        match! exactRelationships.VerifyAsync(root, CancellationToken.None) with
+                        | ExactRelationshipPresence.Absent -> return None
+                        | ExactRelationshipPresence.Present ->
+                            let directoryVersionActor =
+                                DirectoryVersion.CreateActorProxy referenceDto.DirectoryId referenceDto.RepositoryId reminder.CorrelationId
+
+                            let! directoryVersionDto = directoryVersionActor.Get reminder.CorrelationId
+
+                            return
+                                if directoryVersionDto.DirectoryVersion.DirectoryVersionId = referenceDto.DirectoryId
+                                   && directoryVersionDto.DeletedAt.IsNone then
+                                    Some heldUntil
+                                else
+                                    None
+            }
 
         /// Rebuilds the snapshot from the winning events so the reminder checks the saved logical delete.
         /// A lagging read leaves the tentative snapshot in place and blocks physical deletion.
