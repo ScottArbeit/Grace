@@ -854,7 +854,10 @@ module ConnectTests =
             if Directory.Exists(tempDir) then
                 // Connect leases are in the user's Grace directory, so deleting the test's root does not remove them.
                 for root in Array.append [| tempDir |] (Directory.GetDirectories tempDir) do
-                    File.Delete(WorkingDirectoryUpdateCoordination.Lease.connectPath root)
+                    try
+                        File.Delete(WorkingDirectoryUpdateCoordination.Lease.connectPath root)
+                    with
+                    | :? DirectoryNotFoundException -> ()
 
                 try
                     Directory.Delete(tempDir, true)
