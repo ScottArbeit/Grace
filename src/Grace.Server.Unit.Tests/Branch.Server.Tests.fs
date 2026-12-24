@@ -6598,6 +6598,78 @@ type BranchDeleteReferenceCascadeTests() =
             )
         }
 
+    /// #1401 partial delete: the Branch is stored as deleted, then one Reference's delete fails while another's commits.
+    /// This checks what is stored right after that failure, before the event is redelivered and with no caller retry: the
+    /// Branch stays deleted, only the failed Reference is live, and the delivery fails so that it is redelivered. The
+    /// Branch's physical-deletion reminder then keeps the Branch while that Reference still needs the delete. With no
+    /// failed write, the same steps delete both References and the reminder goes on to erase the Branch.
+    [<TestCase(0); TestCase(2); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AFailedReferenceDeleteLeavesTheBranchDeletedAndOnlyThatReferenceLive(failedWrites: int) =
+        task {
+            let failing = save featureBranchId 1L
+            let healthy = save featureBranchId 2L
+            let failingDocument = referenceDocument failing
+            let healthyDocument = referenceDocument healthy
+
+            // Two failures stop the Reference's write and its own single rewrite. A third attempt would succeed and leave
+            // the Reference deleted, so finding it live also shows that one delivery tries no more than that.
+            failWrites failedWrites failingDocument
+            let branch = featureBranchDocument ()
+            let cascadeFails = failedWrites > 0
+
+            /// Runs steps over the same stored documents, with no recovery period, so the Branch's reminder is due at once.
+            let run =
+                runSteps
+                    "0"
+                    [ featureBranchId, branch ]
+                    [
+                        failing, failingDocument
+                        healthy, healthyDocument
+                    ]
+                    []
+
+            let! deleted =
+                run [ BranchDeleteCascadeStorage.Command(
+                          featureBranchId,
+                          BranchCommand.DeleteLogical(false, "test delete", false, None),
+                          "branch-delete-partial"
+                      ) ]
+
+            let! delivered = run [ BranchDeleteCascadeStorage.Deliver featureBranchId ]
+
+            // What is stored as soon as the delivery ends, before anything else runs.
+            let branchDeleted = isLogicallyDeleted (BranchDeleteCascadeStorage.storedEvents branch)
+            let branchDeletedBy = (lastDeletion branch).Metadata.CorrelationId
+            let failingHistory = referenceDeletionHistory failingDocument
+            let healthyHistory = referenceDeletionHistory healthyDocument
+
+            let! reminded = run [ BranchDeleteCascadeStorage.RemindBranch(featureBranchId, branchReminder deleted.Reminders "branch-delete-partial") ]
+
+            let deletedOnce = [ "deleted", "branch-delete-partial" ]
+            let expectedFailing = if cascadeFails then [] else deletedOnce
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(deleted.Answers, Is.EqualTo([| answeredOk |]), "The Branch delete answers before any Reference is deleted.")
+                    Assert.That(Result.isError delivered.Answers[0], Is.EqualTo cascadeFails, "Only a delivery that left a Reference live fails.")
+                    Assert.That(branchDeleted, Is.True, "The Branch is stored as deleted when the delivery ends.")
+                    Assert.That(branchDeletedBy, Is.EqualTo "branch-delete-partial")
+                    Assert.That(failingHistory, Is.EqualTo expectedFailing, "The failed Reference stays live.")
+                    Assert.That(healthyHistory, Is.EqualTo deletedOnce, "The other Reference's delete isn't rolled back.")
+                    Assert.That(branch.ClearAttempts, Is.Zero)
+                    Assert.That(referenceDeletionHistory failingDocument, Is.EqualTo expectedFailing, "The reminder doesn't delete the Reference itself.")
+                    Assert.That(referenceDeletionHistory healthyDocument, Is.EqualTo deletedOnce)
+
+                    match reminded.Answers[0] with
+                    | Error message when cascadeFails ->
+                        Assert.That(message, Does.Contain "1 of its References still need its delete", "The reminder keeps the Branch.")
+                    | answer ->
+                        // With nothing pending the reminder goes on to erase, and reaches an erase dependency this harness
+                        // doesn't provide.
+                        Assert.That(answer, Is.EqualTo(Result<string, string>.Error "Unexpected grain IBranchNameActor.")))
+            )
+        }
+
     /// #1405: a Reference delete's write fails once. When the subscriber asks whether it is deleted, the Reference's own
     /// recovery rewrites the event it meant to store, so the delivery completes with each Reference deleted once.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
