@@ -121,6 +121,9 @@ module Common =
     /// The identity of one immutable work-item description event payload.
     type DescriptionId = Guid
 
+    /// The identity of one immutable work-item comment. A retry sends the same CommentId.
+    type CommentId = Guid
+
     /// The text of the reference, generally submitted as the -m parameter in `grace save/checkpoint/commit/etc.`.
     type ReferenceText = string
 

@@ -308,7 +308,8 @@ module EventingPublisher =
                 match workItemEvent.Event with
                 | WorkItemEventType.Created (_, _, _, _, _, _, Some _)
                 | WorkItemEventType.DescriptionSet _
-                | WorkItemEventType.DescriptionCleared _ -> Option.None
+                | WorkItemEventType.DescriptionCleared _
+                | WorkItemEventType.CommentAdded _ -> Option.None
                 | _ ->
                     let eventType =
                         match workItemEvent.Event with
