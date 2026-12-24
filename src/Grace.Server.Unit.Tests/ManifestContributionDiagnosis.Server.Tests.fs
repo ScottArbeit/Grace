@@ -13,8 +13,10 @@ open Grace.Types.ManifestContributionAccounting
 open Grace.Types.ManifestContributionWorkflow
 open Grace.Types.Reference
 open Grace.Types.RepositoryContentCounter
+open Microsoft.AspNetCore.Builder
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
+open Microsoft.Extensions.Logging
 open NUnit.Framework
 open System
 open System.Collections.Generic
@@ -159,8 +161,8 @@ type ManifestContributionDiagnosisServerTests() =
             GetRecentResult = fun _ _ _ -> Task.FromResult recentResult
         }
 
-    /// Diagnoses two persisted directory holders separated by an empty relationship page.
-    let diagnoseWithLibraryHolders storedCount libraryHolderCount =
+    /// Reads two persisted directory holders separated by an empty relationship page, and one counter.
+    let libraryHolderDependencies storedCount libraryHolderCount =
         let sources =
             Map.ofList [ directoryVersionId, directoryVersionDto directoryVersionId
                          otherDirectoryVersionId, directoryVersionDto otherDirectoryVersionId ]
@@ -176,33 +178,34 @@ type ManifestContributionDiagnosisServerTests() =
 
         let reads = dependencies sources firstPage (fun _ -> ExactRelationshipPresence.Present) None storedCount
 
-        let deps =
-            { reads with
-                EnumerateRelationships =
-                    fun partition bound token cancellationToken ->
-                        match token with
-                        | None -> reads.EnumerateRelationships partition bound token cancellationToken
-                        | Some "empty" -> Task.FromResult { Relationships = Array.empty; ContinuationToken = Some "last" }
-                        | Some "last" ->
-                            Task.FromResult
-                                {
-                                    Relationships =
-                                        [|
-                                            manifestRelationship otherDirectoryVersionId
-                                        |]
-                                    ContinuationToken = None
-                                }
-                        | Some unexpected -> invalidOp $"Unexpected continuation token {unexpected}."
-                GetCounter =
-                    fun target cancellationToken ->
-                        task {
-                            let! counter = reads.GetCounter target cancellationToken
-                            return { counter with LibraryHolderCount = libraryHolderCount }
-                        }
-            }
+        { reads with
+            EnumerateRelationships =
+                fun partition bound token cancellationToken ->
+                    match token with
+                    | None -> reads.EnumerateRelationships partition bound token cancellationToken
+                    | Some "empty" -> Task.FromResult { Relationships = Array.empty; ContinuationToken = Some "last" }
+                    | Some "last" ->
+                        Task.FromResult
+                            {
+                                Relationships =
+                                    [|
+                                        manifestRelationship otherDirectoryVersionId
+                                    |]
+                                ContinuationToken = None
+                            }
+                    | Some unexpected -> invalidOp $"Unexpected continuation token {unexpected}."
+            GetCounter =
+                fun target cancellationToken ->
+                    task {
+                        let! counter = reads.GetCounter target cancellationToken
+                        return { counter with LibraryHolderCount = libraryHolderCount }
+                    }
+        }
 
+    /// Diagnoses the DirectoryVersion behind the first of those holders.
+    let diagnoseWithLibraryHolders storedCount libraryHolderCount =
         diagnoseWith
-            deps
+            (libraryHolderDependencies storedCount libraryHolderCount)
             "2026-07-27T00:00:00Z"
             "diagnosis-test"
             CancellationToken.None
@@ -477,6 +480,140 @@ type ManifestContributionDiagnosisServerTests() =
             Assert.That(evidence.RebuiltCount, Is.EqualTo(None))
             Assert.That(report.UnknownFields, Does.Contain("RebuiltCount"))
             Assert.That(report.RepairTargets, Is.Empty)
+        }
+
+    /// An operator runs `scripts/diagnose-manifest-contribution.ps1` as its own process against a loopback server that
+    /// binds, diagnoses, signs and writes as the `Diagnose` handler does, over in-memory reads. The operator must get the
+    /// server's report unchanged, including both counts, and an exit code that tells matching counts (0) from a report that
+    /// needs attention (2). A refused request (4) must leave the earlier report alone.
+    [<TestCase("matching", 0); TestCase("mismatched", 2); TestCase("incomplete", 2); TestCase("refused", 4)>]
+    member _.OperatorScriptSavesTheServersReportAndExitsByItsOutcome(scenario: string, expectedExit: int) =
+        task {
+            let token = "diagnosis-operator-token"
+            let earlierReport = "earlier report"
+            let requests = List<string>()
+            let mutable sent = Array.empty<byte>
+
+            let reads =
+                let matching = libraryHolderDependencies (if scenario = "mismatched" then 4L else 3L) (Some 1L)
+
+                if scenario = "incomplete" then
+                    { matching with GetWorkflow = fun _ _ -> Task.FromResult ManifestContributionWorkflowDto.Default }
+                else
+                    matching
+
+            let respond (context: HttpContext) : Task =
+                task {
+                    requests.Add $"{context.Request.Method} {context.Request.Path} {context.Request.Headers.Authorization}"
+
+                    if scenario = "refused" then
+                        context.Response.StatusCode <- 403
+                    else
+                        let! parameters = context.BindJsonAsync<DiagnoseManifestContributionParameters>()
+
+                        let selector =
+                            match validateParameters parameters with
+                            | Ok selector -> selector
+                            | Error error -> invalidOp error
+
+                        let! report =
+                            diagnoseWith reads "2026-07-27T00:00:00Z" "diagnosis-script" context.RequestAborted (readBound parameters.MaxRelationships) selector
+
+                        // Keep the exact bytes that WriteJsonAsync sends.
+                        let network = context.Response.Body
+                        use buffer = new MemoryStream()
+                        context.Response.Body <- buffer
+                        let! _ = context.WriteJsonAsync report
+                        context.Response.Body <- network
+                        sent <- buffer.ToArray()
+                        do! network.WriteAsync(ReadOnlyMemory sent)
+                }
+
+            let builder = WebApplication.CreateSlimBuilder()
+            builder.Logging.ClearProviders() |> ignore
+
+            builder
+                .Services
+                .AddGiraffe()
+                .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+            |> ignore
+
+            use app = builder.Build()
+            app.Urls.Add "http://127.0.0.1:0"
+            app.Run(RequestDelegate respond)
+            do! app.StartAsync()
+
+            let root = Path.Combine(Path.GetTempPath(), $"grace-diagnosis-script-{Guid.NewGuid():N}")
+            Directory.CreateDirectory root |> ignore
+
+            try
+                let outputPath = Path.Combine(root, "report.json")
+                File.WriteAllText(outputPath, earlierReport)
+                let script = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "..", "scripts", "diagnose-manifest-contribution.ps1"))
+
+                let start =
+                    Diagnostics.ProcessStartInfo(
+                        "pwsh",
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    )
+
+                start.Environment[ "GRACE_SERVER_URI" ] <- Seq.head app.Urls
+                start.Environment[ "GRACE_TOKEN" ] <- token
+
+                [
+                    "-NoProfile"
+                    "-NonInteractive"
+                    "-File"
+                    script
+                    "-DirectoryVersionId"
+                    $"{directoryVersionId:D}"
+                    "-RepositoryId"
+                    $"{repositoryId:D}"
+                    "-MaxRelationships"
+                    "10"
+                    "-OutputPath"
+                    outputPath
+                ]
+                |> List.iter start.ArgumentList.Add
+
+                use operator = Diagnostics.Process.Start start
+                let output = operator.StandardOutput.ReadToEndAsync()
+                let error = operator.StandardError.ReadToEndAsync()
+
+                try
+                    do!
+                        operator
+                            .WaitForExitAsync()
+                            .WaitAsync(TimeSpan.FromSeconds 60.0)
+                finally
+                    if not operator.HasExited then operator.Kill true
+
+                let! output = output
+                let! error = error
+                Assert.That(operator.ExitCode, Is.EqualTo expectedExit, $"{output}{error}")
+
+                Assert.That(requests, Is.EqualTo [ $"POST /admin/manifest-contribution/diagnose Bearer {token}" ])
+
+                Assert.That(Directory.GetFiles root, Is.EqualTo [| outputPath |], "Only the report may remain.")
+
+                if scenario = "refused" then
+                    Assert.That(File.ReadAllText outputPath, Is.EqualTo earlierReport)
+                    Assert.That(error, Does.Contain "403")
+                else
+                    Assert.That(File.ReadAllBytes outputPath, Is.EqualTo sent)
+                    let saved = JsonSerializer.Deserialize<ManifestContributionDiagnosisReport>(File.ReadAllText outputPath, Constants.JsonSerializerOptions)
+                    let counts = Array.exactlyOne saved.CountEvidence
+                    Assert.That(saved.Target, Is.EqualTo(DiagnosisTarget.DirectoryVersion $"{directoryVersionId:D}"))
+                    Assert.That(saved.MaxRelationships, Is.EqualTo 10)
+                    Assert.That(counts.StoredCount, Is.EqualTo(Some(if scenario = "mismatched" then 4L else 3L)))
+                    Assert.That(counts.RebuiltCount, Is.EqualTo(if scenario = "incomplete" then None else Some 3L))
+            finally
+                Directory.Delete(root, true)
+
+            do! app.StopAsync()
         }
 
     /// Verifies only a readable, target-matching completed workflow can support complete diagnosis evidence.
