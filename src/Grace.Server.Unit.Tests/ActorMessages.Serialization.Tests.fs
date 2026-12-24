@@ -174,14 +174,17 @@ module private ActorMessageSamples =
 
         FSharpValue.MakeUnion(unionCase, fields, true)
 
-    /// Returns a sample for each case of a Grace union, and one sample of any other type.
-    let all (messageType: Type) =
-        if
-            FSharpType.IsUnion(messageType, true)
-            && not messageType.IsGenericType
-        then
+    /// Returns a sample for each case of a union, and one sample of any other type. The cases of a generic union hold each
+    /// sample of the type inside, so Result<DiffDto, GraceError> option gives None, Some(Ok ...) and Some(Error ...).
+    let rec all (messageType: Type) : obj array =
+        if FSharpType.IsUnion(messageType, true) then
             FSharpType.GetUnionCases(messageType, true)
-            |> Array.map (createCase 0)
+            |> Array.collect (fun unionCase ->
+                match unionCase.GetFields() with
+                | [| field |] when messageType.IsGenericType ->
+                    all field.PropertyType
+                    |> Array.map (fun value -> FSharpValue.MakeUnion(unionCase, [| value |], true))
+                | _ -> [| createCase 0 unionCase |])
         else
             [| create 0 messageType |]
 
