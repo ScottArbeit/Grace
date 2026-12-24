@@ -5022,41 +5022,13 @@ type BranchServer() =
                                 CorrelationId = generateCorrelationId ()
                             )
 
-                        // #1246 timing only: these lines record where the hosted root-hash lookup spends its time. They emit fixed-format
-                        // step names, durations, counts and a fixed outcome word, never ids, hashes, paths or configuration.
-                        let emitTiming (step: string) (elapsedMilliseconds: int64) (count: int) (detail: string) =
-                            // NUnit progress alone does not reach default `dotnet test` console output, so the same fixed line also goes
-                            // to standard error, as #1157's hosted receipts do.
-                            let timingLine = $"Grace.Server.Tests progress: #1246 timing step={step} ms={elapsedMilliseconds} count={count}{detail}"
-                            TestContext.Progress.WriteLine(timingLine)
-                            TestContext.Progress.Flush()
-                            Console.Error.WriteLine(timingLine)
-                            Console.Error.Flush()
-
-                        let lookupOutcome (result: GraceResult<_>) =
-                            match result with
-                            | Ok _ -> "ok"
-                            | Error error when error.Error.Contains("HttpClient.Timeout", StringComparison.Ordinal) -> "timeout"
-                            | Error _ -> "error"
-
-                        let lookupStopwatch = Diagnostics.Stopwatch.StartNew()
                         let! lookupResult = Grace.SDK.DirectoryVersion.GetBySha256Hash lookup
-                        lookupStopwatch.Stop()
-                        emitTiming "sha256-lookup" lookupStopwatch.ElapsedMilliseconds 1 $" outcome={lookupOutcome lookupResult}"
 
-                        // Counts the inputs the server's observable-root scan walks: branches, then each branch's live references.
-                        // The probe runs after the timed lookup, so it cannot warm that lookup, and a probe failure never fails the test.
+                        // #1246: reads this Repository's Branches, about 125 in hosted runs, then the References of each one returned. NUnit
+                        // records a failed status assertion even though it is caught here, so the test still fails; any other exception
+                        // is only logged, by type name.
                         try
-                            let branchesStopwatch = Diagnostics.Stopwatch.StartNew()
                             let! repositoryBranches = BranchServerTestHelpers.getRepositoryBranchesWithLimitAsync Client repositoryId 1000
-                            branchesStopwatch.Stop()
-                            emitTiming "probe-branches" branchesStopwatch.ElapsedMilliseconds repositoryBranches.Length " calls=1 limit=1000"
-
-                            let referencesStopwatch = Diagnostics.Stopwatch.StartNew()
-                            let mutable liveReferenceCount = 0
-                            let mutable maxLiveReferencesOnOneBranch = 0
-                            // Only the count of distinct root DirectoryVersions the live references name is emitted, never the ids.
-                            let liveRootDirectoryIds = HashSet<DirectoryVersionId>()
 
                             for repositoryBranch in repositoryBranches do
                                 let referencesParameters = Parameters.Branch.GetReferencesParameters()
@@ -5069,45 +5041,10 @@ type BranchServer() =
 
                                 let! referencesResponse = Client.PostAsync("/branch/getReferences", createJsonContent referencesParameters)
                                 do! BranchServerTestHelpers.assertOk referencesResponse
-                                let! references = deserializeContent<GraceReturnValue<Reference.ReferenceDto array>> referencesResponse
-
-                                let liveReferenceDtos =
-                                    references.ReturnValue
-                                    |> Array.filter (fun reference -> reference.DeletedAt.IsNone)
-
-                                for reference in liveReferenceDtos do
-                                    liveRootDirectoryIds.Add(reference.DirectoryId)
-                                    |> ignore
-
-                                let liveReferences = liveReferenceDtos.Length
-                                liveReferenceCount <- liveReferenceCount + liveReferences
-                                maxLiveReferencesOnOneBranch <- max maxLiveReferencesOnOneBranch liveReferences
-
-                            referencesStopwatch.Stop()
-
-                            emitTiming
-                                "probe-references"
-                                referencesStopwatch.ElapsedMilliseconds
-                                liveReferenceCount
-                                $" calls={repositoryBranches.Length} maxPerBranch={maxLiveReferencesOnOneBranch} distinctRoots={liveRootDirectoryIds.Count}"
+                                let! _ = deserializeContent<GraceReturnValue<Reference.ReferenceDto array>> referencesResponse
+                                ()
                         with
-                        | _ -> emitTiming "probe-failed" 0 0 String.Empty
-
-                        // A second identical lookup after the first shows whether the cost is cold activation or the steady-state scan.
-                        // Its result is recorded and discarded; the assertions below use only the first lookup.
-                        let repeatLookup =
-                            Parameters.DirectoryVersion.GetBySha256HashParameters(
-                                OwnerId = ownerId,
-                                OrganizationId = organizationId,
-                                RepositoryId = repositoryId,
-                                Sha256Hash = retainedStatus.RootDirectorySha256Hash,
-                                CorrelationId = generateCorrelationId ()
-                            )
-
-                        let repeatStopwatch = Diagnostics.Stopwatch.StartNew()
-                        let! repeatLookupResult = Grace.SDK.DirectoryVersion.GetBySha256Hash repeatLookup
-                        repeatStopwatch.Stop()
-                        emitTiming "sha256-lookup-repeat" repeatStopwatch.ElapsedMilliseconds 1 $" outcome={lookupOutcome repeatLookupResult}"
+                        | ex -> logToTestConsole $"Grace.Server.Tests progress: #1246 route probe failed: {ex.GetType().Name}"
 
                         match lookupResult with
                         | Ok value ->
