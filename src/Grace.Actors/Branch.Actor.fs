@@ -28,6 +28,7 @@ open System.Diagnostics
 open System.Globalization
 open System.Linq
 open System.Runtime.Serialization
+open System.Security.Cryptography
 open System.Text
 open System.Threading.Tasks
 open System.Text.Json
@@ -227,8 +228,117 @@ module Branch =
         branchEvents
         |> Seq.tryPick (fun branchEvent ->
             match branchEvent.Event with
-            | BranchEventType.Revealed (operationId, revealAllReferences) -> Some(branchEvent, operationId, revealAllReferences)
+            | BranchEventType.Revealed (operationId, revealAllReferences, _) -> Some(branchEvent, operationId, revealAllReferences)
             | _ -> None)
+
+    /// Derives the ReferenceId of the Public copy a Branch Reveal creates (#1521), so the request, its retries and the
+    /// subscriber all create the same Reference.
+    let internal revealCopyReferenceId (repositoryId: RepositoryId) (branchId: BranchId) (sourceReferenceId: ReferenceId) (operationId: string) =
+        let seed = $"grace.branch-reveal-copy.v1|{repositoryId:N}|{branchId:N}|{sourceReferenceId:N}|{operationId}"
+        let guidBytes = (SHA256.HashData(Encoding.UTF8.GetBytes seed))[0..15]
+        guidBytes[7] <- (guidBytes[7] &&& 0x0Fuy) ||| 0x50uy
+        guidBytes[8] <- (guidBytes[8] &&& 0x3Fuy) ||| 0x80uy
+        ReferenceId(guidBytes)
+
+    /// Returns the Reference a Rebase, or a Promotion, is based on.
+    let private tryGetBasedOnReferenceId (referenceDto: ReferenceDto) =
+        referenceDto.Links
+        |> Seq.tryPick (fun link ->
+            match link with
+            | ReferenceLinkType.BasedOn referenceId -> Some referenceId
+            | _ -> None)
+
+    /// Makes sure the Public copy that a saved Branch Reveal promised exists, and that its Created event was sent (#1521).
+    /// The request and the subscriber both call it, in any order and any number of times.
+    ///
+    /// - It copies only the ReferenceType and content of the Reference the Reveal names. The copy has no message and no
+    ///   PromotionSet link, and it keeps a BasedOn link only to a Public Reference.
+    /// - It has the Reveal's own time, principal and CorrelationId. However late it's created, it sorts before work saved
+    ///   after the Reveal.
+    /// - A copy that exists isn't changed. Its Created event is sent again, because an earlier attempt may have saved it
+    ///   without Service Bus accepting that event.
+    ///
+    /// Returns None when there is no copy and the source Reference has since been deleted or has expired, so no retry can
+    /// create one.
+    let ensureRevealCopy repositoryId branchId operationId sourceReferenceId (reveal: BranchEvent) =
+        task {
+            let correlationId = reveal.Metadata.CorrelationId
+
+            try
+                let copyId = revealCopyReferenceId repositoryId branchId sourceReferenceId operationId
+                let copyActor = Reference.CreateActorProxy copyId repositoryId correlationId
+                let! copyExists = copyActor.Exists correlationId
+
+                if copyExists then
+                    let! republished = copyActor.RepublishCreated correlationId
+
+                    return
+                        republished
+                        |> Result.map (fun returnValue -> Some returnValue.ReturnValue)
+                else
+                    let sourceActor = Reference.CreateActorProxy sourceReferenceId repositoryId correlationId
+                    let! source = sourceActor.Get correlationId
+
+                    if source.ReferenceId = ReferenceId.Empty
+                       || source.DeletedAt.IsSome then
+                        return Ok None
+                    else
+                        let! links =
+                            task {
+                                match tryGetBasedOnReferenceId source with
+                                | None -> return []
+                                | Some basedOnReferenceId ->
+                                    let basedOnActor = Reference.CreateActorProxy basedOnReferenceId repositoryId correlationId
+                                    let! basedOn = basedOnActor.Get correlationId
+
+                                    if basedOn.ReferenceId <> ReferenceId.Empty
+                                       && basedOn.DeletedAt.IsNone
+                                       && basedOn.Visibility = ResourceVisibility.Public then
+                                        return
+                                            [
+                                                ReferenceLinkType.BasedOn basedOnReferenceId
+                                            ]
+                                    else
+                                        return []
+                            }
+
+                        let metadata = { EventMetadata.New correlationId reveal.Metadata.Principal with Timestamp = reveal.Metadata.Timestamp }
+                        metadata.Properties[ nameof RepositoryId ] <- $"{repositoryId}"
+                        metadata.Properties[ nameof ReferenceId ] <- $"{copyId}"
+                        metadata.Properties[ "InheritedVisibility" ] <- $"{ResourceVisibility.Public}"
+                        metadata.Properties[ "InheritedOwnership" ] <- $"{source.Ownership}"
+
+                        source.CreatorUserId
+                        |> Option.iter (fun creatorUserId -> metadata.Properties[ "InheritedCreatorUserId" ] <- $"{creatorUserId}")
+
+                        metadata.Properties[
+                            Reference.ReferenceCreatedRequiresBrokerAcceptanceProperty
+                        ] <- string true
+
+                        let! created =
+                            copyActor.Handle
+                                (ReferenceCommand.Create(
+                                    copyId,
+                                    source.OwnerId,
+                                    source.OrganizationId,
+                                    repositoryId,
+                                    branchId,
+                                    source.DirectoryId,
+                                    source.Sha256Hash,
+                                    source.Blake3Hash,
+                                    source.ReferenceType,
+                                    ReferenceText String.Empty,
+                                    links,
+                                    None
+                                ))
+                                metadata
+
+                        return
+                            created
+                            |> Result.map (fun returnValue -> Some returnValue.ReturnValue)
+            with
+            | ex -> return Error(GraceError.CreateWithException ex "The Branch Reveal's Public Reference couldn't be created." correlationId)
+        }
 
     /// Extracts the durable Reference projection carried by one Branch Reference transition.
     let internal tryGetReferenceFromBranchEvent branchEventType =
@@ -674,14 +784,7 @@ module Branch =
                     | ReferenceType.Rebase ->
                         selectedRebase <- Some referenceDto
 
-                        let basedOnReferenceId =
-                            referenceDto.Links
-                            |> Seq.tryPick (fun link ->
-                                match link with
-                                | ReferenceLinkType.BasedOn referenceId -> Some referenceId
-                                | _ -> None)
-
-                        match basedOnReferenceId with
+                        match tryGetBasedOnReferenceId referenceDto with
                         | Some referenceId ->
                             let! basedOnReferenceDto = readReference referenceId
                             latestRebaseProjection <- Some(referenceDto, basedOnReferenceDto)
@@ -860,7 +963,32 @@ module Branch =
                 selectedRebase
                 |> Option.iter (fun rebase -> currentRebase <- rebase)
 
-                return projected
+                let readReference referenceId =
+                    (Reference.CreateActorProxy referenceId branchDto.RepositoryId correlationId)
+                        .Get correlationId
+
+                /// The Rebase a Branch Reveal copied without its link, because its base is Private (#1521). The copy
+                /// doesn't move the Branch's base.
+                let copiedRebaseId =
+                    match selectedRebase, tryFindSavedReveal state.State with
+                    | Some rebase, Some ({ Event = BranchEventType.Revealed (operationId, _, Some sourceReferenceId) }, _, _) when
+                        (tryGetBasedOnReferenceId rebase).IsNone
+                        && rebase.ReferenceId = revealCopyReferenceId branchDto.RepositoryId branchDto.BranchId sourceReferenceId operationId
+                        ->
+                        Some(rebase, sourceReferenceId)
+                    | _ -> None
+
+                match copiedRebaseId with
+                | None -> return projected
+                | Some (copy, sourceReferenceId) ->
+                    let! source = readReference sourceReferenceId
+
+                    match tryGetBasedOnReferenceId source with
+                    | None -> return projected
+                    | Some basedOnReferenceId ->
+                        let! basedOn = readReference basedOnReferenceId
+
+                        return { projected with BasedOn = selectBasedOnProjection durableBranchDto.BasedOn (Some(copy, basedOn)) latestProjectablePromotion }
             }
 
         /// Rebuilds the latest-Reference projection when a mark or a new activation left it stale, so the caller sees the
@@ -935,28 +1063,61 @@ module Branch =
 
             Task.CompletedTask
 
-        /// Sends the Branch Reveal this Branch saved, exactly as saved, and answers the request with the given CorrelationId
-        /// (#1521). The event starts the background job for existing References, so if Service Bus doesn't accept it, the
-        /// caller gets a retryable error instead of success. Repeating the Reveal sends the same saved event again.
-        member private this.SendSavedReveal(savedReveal: BranchEvent, operationId: string, correlationId: CorrelationId) =
+        /// Finishes the Branch Reveal this Branch saved, and answers the request with the given CorrelationId (#1521).
+        ///
+        /// It first sends the saved event, exactly as saved. The subscriber then does the work that follows even if this
+        /// request stops, so if Service Bus doesn't accept the event, the caller gets a retryable error. A Reveal that
+        /// didn't ask for the existing References also answers success only once its Public Reference exists. Repeating
+        /// the Reveal does all of this again with the same saved event.
+        member private this.FinishSavedReveal(savedReveal: BranchEvent, operationId: string, correlationId: CorrelationId) =
             task {
-                match! tryPublishGraceEvent (GraceEvent.BranchEvent savedReveal) savedReveal.Metadata with
-                | true ->
-                    let answer =
-                        createBranchCommandReturnValue branchDto { savedReveal with Metadata = { savedReveal.Metadata with CorrelationId = correlationId } }
+                let answer () =
+                    (createBranchCommandReturnValue branchDto { savedReveal with Metadata = { savedReveal.Metadata with CorrelationId = correlationId } })
+                        .enhance ("OperationId", operationId)
 
-                    return Ok(answer.enhance ("OperationId", operationId))
+                let unfinished message isRetryable =
+                    (GraceError.Create message correlationId)
+                        .enhance(nameof RepositoryId, branchDto.RepositoryId)
+                        .enhance(nameof BranchId, branchDto.BranchId)
+                        .enhance("OperationId", operationId)
+                        .enhance ("IsRetryable", (if isRetryable then "true" else "false"))
+                    |> Error
+
+                match! tryPublishGraceEvent (GraceEvent.BranchEvent savedReveal) savedReveal.Metadata with
                 | false ->
                     return
-                        Error(
-                            (GraceError.Create
-                                "The Branch is Public, but Service Bus didn't accept its Reveal event, so the work that follows it hasn't started. Repeat the Reveal to send the event again."
-                                correlationId)
-                                .enhance(nameof RepositoryId, branchDto.RepositoryId)
-                                .enhance(nameof BranchId, branchDto.BranchId)
-                                .enhance("OperationId", operationId)
-                                .enhance ("IsRetryable", "true")
-                        )
+                        unfinished
+                            "The Branch is Public, but Service Bus didn't accept its Reveal event, so the work that follows it hasn't started. Repeat the Reveal to send the event again."
+                            true
+                | true ->
+                    match savedReveal.Event with
+                    | BranchEventType.Revealed (_, _, Some sourceReferenceId) ->
+                        match! ensureRevealCopy branchDto.RepositoryId branchDto.BranchId operationId sourceReferenceId savedReveal with
+                        | Ok (Some copy) ->
+                            let withCopy, _ = reconcileReferenceProjection branchDto copy
+                            branchDto <- withCopy
+
+                            return
+                                Ok(
+                                    (answer ())
+                                        .enhance (nameof ReferenceId, copy.ReferenceId)
+                                )
+                        | Ok None ->
+                            return
+                                unfinished
+                                    "The Branch is Public, but the Reference it was to publish a copy of has been deleted or has expired, so there is no Public Reference."
+                                    false
+                        | Error error ->
+                            log.LogError(
+                                "{CurrentInstant}: CorrelationId: {CorrelationId}; Branch {BranchId} was revealed without its Public Reference: {Error}",
+                                getCurrentInstantExtended (),
+                                correlationId,
+                                branchDto.BranchId,
+                                error
+                            )
+
+                            return unfinished "The Branch is Public, but its new Public Reference isn't finished. Repeat the Reveal to finish it." true
+                    | _ -> return Ok(answer ())
             }
 
         /// Applies one persisted Branch event to this activation's in-memory state.
@@ -1016,7 +1177,8 @@ module Branch =
                             raise (AggregateException("Branch persistence failed and durable state could not be reloaded.", writeError, reloadError))
 
                     match branchEvent.Event with
-                    | BranchEventType.Revealed (operationId, _) -> return! this.SendSavedReveal(branchEvent, operationId, branchEvent.Metadata.CorrelationId)
+                    | BranchEventType.Revealed (operationId, _, _) ->
+                        return! this.FinishSavedReveal(branchEvent, operationId, branchEvent.Metadata.CorrelationId)
                     | _ ->
                         if shouldPersistAndPublishBranchEvent branchEvent.Event then
                             let graceEvent = GraceEvent.BranchEvent branchEvent
@@ -1705,7 +1867,20 @@ module Branch =
                                             | None ->
                                                 // The subscriber reveals this Branch's References, so the event names it.
                                                 metadata.Properties[ nameof BranchId ] <- $"{branchDto.BranchId}"
-                                                return Ok(BranchEventType.Revealed(operationId, revealAllReferences))
+
+                                                if revealAllReferences then
+                                                    return Ok(BranchEventType.Revealed(operationId, true, None))
+                                                else
+                                                    // The event names the Reference to copy, so a retry never picks a later one.
+                                                    do! refreshLatestReferences metadata.CorrelationId
+                                                    let latest = branchDto.LatestReference
+
+                                                    if latest.ReferenceId = ReferenceId.Empty
+                                                       || latest.RepositoryId <> branchDto.RepositoryId
+                                                       || latest.BranchId <> branchDto.BranchId then
+                                                        return refuse "The branch has no Reference of its own to publish a copy of."
+                                                    else
+                                                        return Ok(BranchEventType.Revealed(operationId, false, Some latest.ReferenceId))
                                     | SetName branchName -> return Ok(NameSet branchName)
                                     | EnableAssign enabled -> return Ok(EnabledAssign enabled)
                                     | EnablePromotion enabled -> return Ok(EnabledPromotion enabled)
@@ -2023,9 +2198,9 @@ module Branch =
 
                             match event, referenceDisposition with
                             | Ok (BranchEventType.Revealed _ as event), _ ->
-                                // A repeat, with the same operationId or a new one, sends the saved event again.
+                                // A repeat, with the same operationId or a new one, finishes the saved Reveal.
                                 match tryFindSavedReveal state.State with
-                                | Some (savedReveal, operationId, _) -> return! this.SendSavedReveal(savedReveal, operationId, metadata.CorrelationId)
+                                | Some (savedReveal, operationId, _) -> return! this.FinishSavedReveal(savedReveal, operationId, metadata.CorrelationId)
                                 | None -> return! this.ApplyEvent { Event = event; Metadata = metadata }
                             | Ok (VisibilitySet visibility as event), _ when branchDto.Visibility = visibility ->
                                 return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })

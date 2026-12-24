@@ -3520,6 +3520,14 @@ module Branch =
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.CreateWithException ex String.Empty correlationId)
             }
 
+    /// Leaves out the Reference a Branch Reveal copied (#1521). It can be Private, and everyone who can see the Branch can
+    /// read its events.
+    let private withoutRevealSource (branchEvent: BranchEvent) =
+        match branchEvent.Event with
+        | BranchEventType.Revealed (operationId, revealAllReferences, Some _) ->
+            { branchEvent with Event = BranchEventType.Revealed(operationId, revealAllReferences, None) }
+        | _ -> branchEvent
+
     /// Gets the events handled by this branch.
     let GetEvents: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
@@ -3535,7 +3543,7 @@ module Branch =
                     let query (context: HttpContext) maxCount (actorProxy: IBranchActor) =
                         task {
                             let! branchEvents = actorProxy.GetEvents(getCorrelationId context)
-                            return branchEvents.Select(fun branchEvent -> serialize branchEvent)
+                            return branchEvents.Select(fun branchEvent -> serialize (withoutRevealSource branchEvent))
                         //return List<Events.Branch.BranchEvent>()
                         }
 
@@ -3783,6 +3791,31 @@ module Branch =
                             ex
                             (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
             }
+
+    /// Reveals the Branch the request names (Issue #1521). Decision 1521G1 requires BranchAdmin on that Branch: a caller with
+    /// only BranchWrite is refused before the Branch grain gets the command, so no event is saved and no notification is
+    /// sent. That includes a repeat, which would send the saved event again. A Branch the caller can't observe answers as
+    /// missing. No route calls this yet, and it doesn't check the Repository's visibility.
+    let internal revealBranch (operationId: string) (revealAllReferences: bool) : HttpHandler =
+        let branchFromContext (context: HttpContext) =
+            let graceIds = getGraceIds context
+            Task.FromResult(Resource.Branch(graceIds.OwnerId, graceIds.OrganizationId, graceIds.RepositoryId, graceIds.BranchId))
+
+        /// Sends the command once the checks have passed.
+        let sendReveal: HttpHandler =
+            fun _ context ->
+                task {
+                    let graceIds = getGraceIds context
+                    let actorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId (getCorrelationId context)
+
+                    match! actorProxy.Handle (BranchCommand.Reveal(operationId, revealAllReferences)) (createMetadata context) with
+                    | Ok graceReturnValue -> return! context |> result200Ok graceReturnValue
+                    | Error graceError -> return! context |> result400BadRequest graceError
+                }
+
+        HiddenBranchCommandAsMissing
+        >=> AuthorizationMiddleware.requiresPermission Operation.BranchAdmin branchFromContext
+        >=> sendReveal
 
     /// Reveals one private reference the caller can observe, after revalidating graph completeness and hidden-link safety.
     let RevealReference: HttpHandler =
