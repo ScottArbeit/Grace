@@ -33,8 +33,9 @@ module ColdGrainPlacement =
     ///
     /// The hint only decides where a grain goes when the calling silo has no address for it. Retiring an activation leaves
     /// its address behind on the silos that called it, and Orleans sends their next call there without looking at the hint.
-    /// By default a silo keeps an unused address for at least 240 seconds, and drops it by about 480. To move a grain that
-    /// will retire first, use this for the call that first activates it.
+    /// By default, an unused address does not expire before the configured 240 seconds, but Orleans can evict or invalidate
+    /// it sooner for other reasons. A sweep every 240 seconds removes expired addresses, so when sweeps run on time, one is
+    /// gone after roughly 480 seconds. To move a grain that will retire first, use this for the call that first activates it.
     let onSilo (silo: SiloAddress) (call: unit -> Task<'T>) =
         task {
             let key = IPlacementDirector.PlacementHintKey
