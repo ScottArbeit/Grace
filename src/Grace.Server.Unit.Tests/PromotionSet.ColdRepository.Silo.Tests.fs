@@ -33,8 +33,8 @@ module ColdGrainPlacement =
     ///
     /// The hint only decides where a grain goes when the calling silo has no address for it. Retiring an activation leaves
     /// its address behind on the silos that called it, and Orleans sends their next call there without looking at the hint.
-    /// Each of those silos forgets the address 240 seconds after its last call to the grain. To move a grain that will
-    /// retire first, use this for the call that first activates it.
+    /// By default a silo keeps an unused address for at least 240 seconds, and drops it by about 480. To move a grain that
+    /// will retire first, use this for the call that first activates it.
     let onSilo (silo: SiloAddress) (call: unit -> Task<'T>) =
         task {
             let key = IPlacementDirector.PlacementHintKey
@@ -601,6 +601,7 @@ type PromotionSetColdRepositoryTests() =
     /// A read before Create chooses the Repository's silo and saves nothing. Create then runs in that activation, and after
     /// it retires, Recompute without a hint loads the Repository on the same silo.
     ///
-    /// This holds because the PromotionSet's silo also sent the read and Create, and Recompute follows within 240 seconds.
+    /// This holds because the PromotionSet's silo also sent the read and Create, and Recompute follows before that silo drops
+    /// the Repository's address.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.RecomputeReloadsARepositoryOnTheSiloChosenBeforeItsCreate() = recomputeOnBothSilos ActivatedThenCreated
