@@ -194,18 +194,13 @@ module private ActorMessageSamples =
 [<Parallelizable(ParallelScope.All)>]
 type ActorMessageSerializationTests() =
 
-    /// Types that lose data today. Issue #1562 covers the ApprovalRequest types. When you fix a type, remove it from this
-    /// list. Don't add to the list. Give the new type [<Id>] on each field, or leave out [<GenerateSerializer>] so that
-    /// Orleans uses Grace's JSON serializer.
+    /// Types that lose data today. When you fix a type, remove it from this list. Don't add to the list. Give the new type
+    /// [<Id>] on each field, or leave out [<GenerateSerializer>] so that Orleans uses Grace's JSON serializer.
     let knownLosses =
         set [ "Appearance"
-              "ApprovalRequest"
-              "ApprovalRequestCommand"
-              "ApprovalRequestDecision"
               "ApprovalRequestIndexCommand"
               "ContentBlockMetadataCommand"
               "ContentBlockRangePresence"
-              "FSharpOption<ApprovalRequest>"
               "FSharpOption<ConflictInspection>"
               "FSharpOption<PolicySnapshot>"
               "FSharpOption<ReviewNotes>"
