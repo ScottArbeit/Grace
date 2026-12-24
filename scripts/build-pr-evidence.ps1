@@ -54,7 +54,7 @@ function Get-BuildError([string]$Path) {
         $output = @(dotnet build $Path --configuration Release 2>&1 | ForEach-Object { "$_" })
         if ($LASTEXITCODE -eq 0) { return }
         $output | Select-Object -Last 40 | Out-Host
-        if (@($output -match '\(\d+,\d+\): error ').Count -gt 0) { break }
+        if (@($output -match '\.(fs|fsi|cs)\(\d+,\d+\): error ').Count -gt 0) { break }
     }
     $root = [regex]::Escape((Get-Location).Path + [System.IO.Path]::DirectorySeparatorChar)
     $errors = @($output -match '\berror\b[^:]*:' -replace $root, '' -replace '\s*\[[^\]]+\]$', '' | ForEach-Object Trim | Select-Object -Unique -First 10)
