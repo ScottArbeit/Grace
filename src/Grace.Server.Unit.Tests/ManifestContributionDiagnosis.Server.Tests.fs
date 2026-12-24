@@ -152,6 +152,56 @@ type ManifestContributionDiagnosisServerTests() =
             GetRecentResult = fun _ _ _ -> Task.FromResult recentResult
         }
 
+    /// Diagnoses two persisted directory holders separated by an empty relationship page.
+    let diagnoseWithLibraryHolders storedCount libraryHolderCount =
+        let sources =
+            Map.ofList [ directoryVersionId, directoryVersionDto directoryVersionId
+                         otherDirectoryVersionId, directoryVersionDto otherDirectoryVersionId ]
+
+        let firstPage () =
+            {
+                Relationships =
+                    [|
+                        manifestRelationship directoryVersionId
+                    |]
+                ContinuationToken = Some "empty"
+            }
+
+        let reads = dependencies sources firstPage (fun _ -> ExactRelationshipPresence.Present) None storedCount
+
+        let deps =
+            { reads with
+                EnumerateRelationships =
+                    fun partition bound token cancellationToken ->
+                        match token with
+                        | None -> reads.EnumerateRelationships partition bound token cancellationToken
+                        | Some "empty" -> Task.FromResult { Relationships = Array.empty; ContinuationToken = Some "last" }
+                        | Some "last" ->
+                            Task.FromResult
+                                {
+                                    Relationships =
+                                        [|
+                                            manifestRelationship otherDirectoryVersionId
+                                        |]
+                                    ContinuationToken = None
+                                }
+                        | Some unexpected -> invalidOp $"Unexpected continuation token {unexpected}."
+                GetCounter =
+                    fun target cancellationToken ->
+                        task {
+                            let! counter = reads.GetCounter target cancellationToken
+                            return { counter with LibraryHolderCount = libraryHolderCount }
+                        }
+            }
+
+        diagnoseWith
+            deps
+            "2026-07-27T00:00:00Z"
+            "diagnosis-test"
+            CancellationToken.None
+            (readBound 10)
+            (DiagnosisSelector.DirectoryVersionId(directoryVersionId, Some repositoryId))
+
     /// Builds the smallest valid Reference selector.
     let referenceParameters () =
         let parameters = DiagnoseManifestContributionParameters()
@@ -383,6 +433,43 @@ type ManifestContributionDiagnosisServerTests() =
             Assert.That(report.CountEvidence, Has.Length.EqualTo(1))
             Assert.That(report.CountEvidence[0].StoredCount, Is.EqualTo(Some 0L))
             Assert.That(report.CountEvidence[0].RebuiltCount, Is.EqualTo(Some 1L))
+        }
+
+    /// Verifies the Library subtotal contributes once across all pages before comparing the stored count.
+    [<TestCase(3L); TestCase(2L); TestCase(4L)>]
+    member _.KnownLibrarySubtotalContributesOnceAcrossPages(storedCount: int64) =
+        task {
+            let! report = diagnoseWithLibraryHolders storedCount (Some 1L)
+            let evidence = Array.exactlyOne report.CountEvidence
+            Assert.That(report.ObservedRelationships, Has.Length.EqualTo(2))
+            Assert.That(evidence.StoredCount, Is.EqualTo(Some storedCount))
+            Assert.That(evidence.RebuiltCount, Is.EqualTo(Some 3L))
+            Assert.That(evidence.Completeness, Is.EqualTo("Complete"))
+
+            if storedCount = 3L then
+                Assert.That(report.Outcome, Is.EqualTo(DiagnosisOutcome.VerifiedComplete))
+                Assert.That(report.RepairTargets, Is.Empty)
+            else
+                Assert.That(report.Outcome, Is.EqualTo(DiagnosisOutcome.IncompleteRetain))
+
+                Assert.That(
+                    Array.exactlyOne report.RepairTargets,
+                    Is.EqualTo($"ReconcileRepositoryContentCount:{repositoryId:D}|{storagePoolId}|{manifestAddress}")
+                )
+        }
+
+    /// Verifies an unknown Library subtotal prevents a directory-only comparison or repair suggestion.
+    [<Test>]
+    member _.UnknownLibrarySubtotalWithholdsRebuiltCountAndRepair() =
+        task {
+            let! report = diagnoseWithLibraryHolders 3L None
+            let evidence = Array.exactlyOne report.CountEvidence
+            Assert.That(report.ObservedRelationships, Has.Length.EqualTo(2))
+            Assert.That(report.Outcome, Is.EqualTo(DiagnosisOutcome.IncompleteRetain))
+            Assert.That(evidence.StoredCount, Is.EqualTo(Some 3L))
+            Assert.That(evidence.RebuiltCount, Is.EqualTo(None))
+            Assert.That(report.UnknownFields, Does.Contain("RebuiltCount"))
+            Assert.That(report.RepairTargets, Is.Empty)
         }
 
     /// Verifies only a readable, target-matching completed workflow can support complete diagnosis evidence.
