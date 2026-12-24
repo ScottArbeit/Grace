@@ -2363,6 +2363,172 @@ type WebhookDispatchUnitTests() =
                 Assert.That(transport.Requests, Has.Length.EqualTo(2)))
         }
 
+    /// Verifies what a retry pass does with deliveries that were queued while their sources were public, after the
+    /// webhook receiver was offline and some sources then changed. Every delivery's first attempt is sent and fails. A
+    /// deleted PromotionSet, a deleted, missing or hidden terminal Reference then stops its delivery without a request or
+    /// a new attempt, while the delivery whose source stayed public is sent in the same pass. No Grace command makes a
+    /// public Reference private again, so the hidden case replaces the stored visibility directly.
+    [<Test>]
+    member _.OfflineDeliveriesQueuedWhilePublicStopWhenTheirSourcesAreHiddenOrDeleted() =
+        task {
+            let ownerId = Guid.NewGuid()
+            let organizationId = Guid.NewGuid()
+            let repositoryId = Guid.NewGuid()
+            let targetBranchId = Guid.NewGuid()
+            let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
+            WebhookStore.upsertRule rule |> ignore
+
+            let promotionSets = Dictionary<PromotionSetId, PromotionSetDto>()
+            let references = Dictionary<ReferenceId, ReferenceDto>()
+
+            // The stored sources, answering a missing id as the actors do, with an empty id.
+            let recheck =
+                WebhookDispatch.recheckDeliverySourceWith
+                    {
+                        ReadPromotionSet = fun _ id _ -> Task.FromResult(promotionSets.GetValueOrDefault(id, PromotionSetDto.Default))
+                        ReadReference = fun _ id _ -> Task.FromResult(references.GetValueOrDefault(id, ReferenceDto.Default))
+                    }
+
+            let sourceNames =
+                [
+                    "deleted PromotionSet"
+                    "deleted terminal"
+                    "missing terminal"
+                    "hidden terminal"
+                    "public control"
+                ]
+
+            // The receiver is offline for every first attempt and answers 200 afterward.
+            let transport =
+                WebhookDispatchTestHelpers.RecordingTransport(
+                    sourceNames
+                    |> List.map (fun _ -> OutboundWebhookResult.TransientFailure(Option.Some 503, "receiver offline"))
+                )
+
+            let queued = Dictionary<string, PromotionSetId * ReferenceId * WebhookDelivery>()
+
+            for name in sourceNames do
+                let promotionSetId = Guid.NewGuid()
+                let terminalReferenceId = Guid.NewGuid()
+
+                promotionSets[promotionSetId] <- { PromotionSetDto.Default with
+                                                     PromotionSetId = promotionSetId
+                                                     RepositoryId = repositoryId
+                                                     Visibility = ResourceVisibility.Public
+                                                     Ownership = ResourceOwnership.ContributorOwned
+                                                 }
+
+                references[terminalReferenceId] <- { ReferenceDto.Default with
+                                                       ReferenceId = terminalReferenceId
+                                                       RepositoryId = repositoryId
+                                                       Visibility = ResourceVisibility.Public
+                                                       Ownership = ResourceOwnership.ContributorOwned
+                                                       Links =
+                                                           [
+                                                               ReferenceLinkType.PromotionSetTerminal promotionSetId
+                                                           ]
+                                                   }
+
+                let! _ =
+                    WebhookDispatch.dispatchCommittedEventAsyncWithCurrentVisibility
+                        WebhookDispatchTestHelpers.logger
+                        WebhookDispatchTestHelpers.configuration
+                        WebhookDispatchTestHelpers.hostEnvironment
+                        transport
+                        recheck
+                        (Option.Some true)
+                        (WebhookDispatchTestHelpers.appliedEvent ownerId organizationId repositoryId targetBranchId promotionSetId terminalReferenceId)
+                        CancellationToken.None
+
+                let delivery =
+                    WebhookStore.tryGetDelivery (Array.last transport.Requests).DeliveryId
+                    |> Option.get
+
+                queued[name] <- (promotionSetId, terminalReferenceId, delivery)
+
+            let firstAttempts = transport.Requests
+
+            Assert.Multiple (fun () ->
+                Assert.That(firstAttempts, Has.Length.EqualTo(sourceNames.Length), "Every source was public when its delivery was queued.")
+
+                for name in sourceNames do
+                    let _, _, delivery = queued[name]
+                    Assert.That(delivery.Status, Is.EqualTo(WebhookDeliveryStatus.RetryScheduled), name)
+                    Assert.That(delivery.AttemptCount, Is.EqualTo(1), name))
+
+            let changedMetadata = EventMetadata.New "source-changed" "tester"
+
+            let deletedSetId, _, _ = queued["deleted PromotionSet"]
+
+            promotionSets[deletedSetId] <- PromotionSetDto.UpdateDto
+                                               { Event = PromotionSetEventType.LogicalDeleted(false, "test delete"); Metadata = changedMetadata }
+                                               promotionSets[deletedSetId]
+
+            let _, deletedTerminalId, _ = queued["deleted terminal"]
+
+            references[deletedTerminalId] <- ReferenceDto.UpdateDto
+                                                 { Event = ReferenceEventType.LogicalDeleted(false, "test delete"); Metadata = changedMetadata }
+                                                 references[deletedTerminalId]
+
+            let _, missingTerminalId, _ = queued["missing terminal"]
+            references.Remove missingTerminalId |> ignore
+
+            let _, hiddenTerminalId, _ = queued["hidden terminal"]
+            references[hiddenTerminalId] <- { references[hiddenTerminalId] with Visibility = ResourceVisibility.Private }
+
+            let lastDueAt =
+                queued.Values
+                |> Seq.map (fun (_, _, delivery) -> delivery.NextAttemptAt.Value)
+                |> Seq.max
+
+            let! retried =
+                WebhookDispatch.processScheduledRetriesAsync
+                    WebhookDispatchTestHelpers.logger
+                    WebhookDispatchTestHelpers.configuration
+                    WebhookDispatchTestHelpers.hostEnvironment
+                    transport
+                    recheck
+                    lastDueAt
+                    WebhookDispatch.DefaultMaxRetryDeliveriesPerTick
+                    CancellationToken.None
+
+            let replayed =
+                transport.Requests
+                |> Array.skip firstAttempts.Length
+                |> Array.map (fun request -> request.DeliveryId)
+
+            let current name =
+                let _, _, delivery = queued[name]
+
+                WebhookStore.tryGetDelivery delivery.WebhookDeliveryId
+                |> Option.get
+
+            for name in sourceNames do
+                let stored = current name
+
+                let wasReplayed = Array.contains stored.WebhookDeliveryId replayed
+
+                TestContext.Out.WriteLine($"Offline webhook retry, {name}: replayed {wasReplayed}; status {stored.Status}; attempts {stored.AttemptCount}.")
+
+            let _, _, control = queued["public control"]
+
+            Assert.Multiple (fun () ->
+                Assert.That(replayed, Is.EqualTo([| control.WebhookDeliveryId |]), "Only the public source's delivery is sent again.")
+                Assert.That((current "public control").Status, Is.EqualTo(WebhookDeliveryStatus.Succeeded))
+                Assert.That((current "public control").AttemptCount, Is.EqualTo(2))
+                Assert.That(retried.DeliveredCount, Is.EqualTo(1))
+                Assert.That(retried.FailedCount, Is.EqualTo(sourceNames.Length - 1))
+
+                for name in sourceNames do
+                    if name <> "public control" then
+                        let _, _, before = queued[name]
+                        let stopped = current name
+                        Assert.That(stopped.Status, Is.EqualTo(WebhookDeliveryStatus.DeadLettered), name)
+                        Assert.That(stopped.AttemptCount, Is.EqualTo(1), name)
+                        Assert.That(stopped.LastAttemptAt, Is.EqualTo(before.LastAttemptAt), name)
+                        Assert.That(stopped.NextAttemptAt, Is.EqualTo(Option<Instant>.None), name))
+        }
+
     /// Verifies the current-source rule for promotion-set.applied: a live PromotionSet and a live, visible terminal
     /// Reference linked to it allow delivery, including a revealed terminal of a private PromotionSet; anything deleted,
     /// missing, hidden, foreign or unlinked does not.
