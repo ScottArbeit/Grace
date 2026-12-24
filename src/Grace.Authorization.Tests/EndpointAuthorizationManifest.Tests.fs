@@ -69,218 +69,6 @@ module StartupSource =
     /// The path of Startup.Server.fs.
     let startupPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server", "Startup.Server.fs"))
 
-    let tokenRegex = Regex("(?<method>\\bGET\\b|\\bPOST\\b|\\bPUT\\b)\\s*\\[|(?<kind>subRoute|routef|route)\\s+\"(?<path>[^\"]+)\"", RegexOptions.Multiline)
-
-    /// Parses startup route registrations from active (comment-free) code as (method, full path, handler expression,
-    /// metadata). The handler expression is the whitespace-normalized text after the route's path, up to its `|>`
-    /// metadata or the next route token, so it reads the same whether the registration spans one line or several. The
-    /// metadata is the text from that `|>` on.
-    let parseStartupRouteRegistrations () =
-        let text = stripComments (File.ReadAllText(startupPath))
-        let matches = tokenRegex.Matches(text) |> Seq.toArray
-        /// Tracks current Prefix changes so this scenario can assert the resulting side effect explicitly.
-        let mutable currentPrefix = String.Empty
-        /// Tracks current Method changes so this scenario can assert the resulting side effect explicitly.
-        let mutable currentMethod = String.Empty
-        let routes = ResizeArray<string * string * string * string>()
-
-        for matchIndex in 0 .. matches.Length - 1 do
-            let matchItem = matches[matchIndex]
-
-            if matchItem.Groups["method"].Success then
-                currentMethod <- matchItem.Groups["method"].Value
-            elif matchItem.Groups["kind"].Success then
-                let kind = matchItem.Groups["kind"].Value
-                let path = matchItem.Groups["path"].Value
-
-                if kind = "subRoute" then
-                    currentPrefix <- path
-                else if String.IsNullOrWhiteSpace currentMethod then
-                    invalidOp $"Missing HTTP method before route '{path}'."
-                else
-                    let fullPath =
-                        if String.IsNullOrWhiteSpace currentPrefix then
-                            path
-                        else
-                            $"{currentPrefix}{path}"
-
-                    let handlerStart = matchItem.Index + matchItem.Length
-
-                    let handlerEnd =
-                        if matchIndex + 1 < matches.Length then
-                            matches[matchIndex + 1].Index
-                        else
-                            // The last route ends with the endpoints table.
-                            text.IndexOf("let notFoundHandler", handlerStart, StringComparison.Ordinal)
-
-                    let handlerText = text.Substring(handlerStart, handlerEnd - handlerStart)
-                    let metadataStart = handlerText.IndexOf("|>", StringComparison.Ordinal)
-
-                    let metadata =
-                        if metadataStart >= 0 then
-                            handlerText.Substring(metadataStart)
-                        else
-                            String.Empty
-
-                    let handler =
-                        (if metadataStart >= 0 then
-                             handlerText.Substring(0, metadataStart)
-                         else
-                             handlerText)
-                            .Trim([| ' '; '\t'; '\r'; '\n'; '['; ']' |])
-                        // Collapse whitespace, then drop it just inside parentheses, so layout never changes the text.
-                        |> fun expression -> Regex.Replace(expression, "\\s+", " ")
-                        |> fun expression -> Regex.Replace(expression, "\\( | \\)", (fun (m: Match) -> m.Value.Trim()))
-
-                    routes.Add(currentMethod, fullPath, handler, metadata)
-
-        routes |> Seq.toList
-
-/// Contains tests covering endpoint authorization manifest behavior.
-[<Parallelizable(ParallelScope.All)>]
-type EndpointAuthorizationManifestTests() =
-
-    let startupPath = StartupSource.startupPath
-
-    /// Parses startup routes.
-    let parseStartupRoutes () =
-        StartupSource.parseStartupRouteRegistrations ()
-        |> List.map (fun (method_, path, _, _) -> method_, path)
-        |> List.append [ ("GET", "/metrics")
-                         ("GET", "/notifications") ]
-
-    /// Asserts route security.
-    let assertRouteSecurity method_ path (expectedSecurity: EndpointSecurity) =
-        let matchingDefinitions =
-            definitions
-            |> List.filter (fun definition ->
-                definition.Method = method_
-                && definition.Path = path)
-
-        match matchingDefinitions with
-        | [ definition ] ->
-            Assert.That(
-                definition.Security,
-                Is.EqualTo(expectedSecurity),
-                $"Expected {method_} {path} to use {expectedSecurity}, but manifest uses {definition.Security}."
-            )
-        | [] -> Assert.Fail($"Expected EndpointAuthorizationManifest to include {method_} {path}.")
-        | _ -> Assert.Fail($"Expected EndpointAuthorizationManifest to include one entry for {method_} {path}.")
-
-    /// Asserts routes use security.
-    let assertRoutesUseSecurity expectedSecurity routes =
-        for method_, path in routes do
-            assertRouteSecurity method_ path expectedSecurity
-
-    /// Exercises includes security coverage for the authorization endpoint Authorization Manifest contract.
-    let rec includesSecurity expectedSecurity actualSecurity =
-        actualSecurity = expectedSecurity
-        || match actualSecurity with
-           | AnyOf requirements
-           | AllOf requirements ->
-               requirements
-               |> List.exists (includesSecurity expectedSecurity)
-           | _ -> false
-
-    /// Asserts route requires security.
-    let assertRouteRequiresSecurity method_ path (expectedSecurity: EndpointSecurity) =
-        let matchingDefinitions =
-            definitions
-            |> List.filter (fun definition ->
-                definition.Method = method_
-                && definition.Path = path)
-
-        match matchingDefinitions with
-        | [ definition ] ->
-            Assert.That(
-                includesSecurity expectedSecurity definition.Security,
-                Is.True,
-                $"Expected {method_} {path} to require {expectedSecurity}, but manifest uses {definition.Security}."
-            )
-        | [] -> Assert.Fail($"Expected EndpointAuthorizationManifest to include {method_} {path}.")
-        | _ -> Assert.Fail($"Expected EndpointAuthorizationManifest to include one entry for {method_} {path}.")
-
-    /// Asserts route does not require security.
-    let assertRouteDoesNotRequireSecurity method_ path (unexpectedSecurity: EndpointSecurity) =
-        let matchingDefinitions =
-            definitions
-            |> List.filter (fun definition ->
-                definition.Method = method_
-                && definition.Path = path)
-
-        match matchingDefinitions with
-        | [ definition ] ->
-            Assert.That(
-                includesSecurity unexpectedSecurity definition.Security,
-                Is.False,
-                $"Expected {method_} {path} not to require {unexpectedSecurity}, but manifest uses {definition.Security}."
-            )
-        | [] -> Assert.Fail($"Expected EndpointAuthorizationManifest to include {method_} {path}.")
-        | _ -> Assert.Fail($"Expected EndpointAuthorizationManifest to include one entry for {method_} {path}.")
-
-    /// Exercises write or admin coverage for the authorization endpoint Authorization Manifest contract.
-    let writeOrAdmin adminOperation writeOperation resourceKind =
-        AnyOf [ Authorized(adminOperation, resourceKind)
-                Authorized(writeOperation, resourceKind) ]
-
-    /// Exercises operations in security coverage for the authorization endpoint Authorization Manifest contract.
-    let rec operationsInSecurity security =
-        match security with
-        | Authorized (operation, _) -> [ operation ]
-        | AnyOf requirements
-        | AllOf requirements -> requirements |> List.collect operationsInSecurity
-        | AllowAnonymous
-        | Authenticated -> []
-
-    /// Asserts route uses canonical operation names.
-    let assertRouteUsesCanonicalOperationNames method_ path (expectedOperationNames: string list) =
-        let matchingDefinitions =
-            definitions
-            |> List.filter (fun definition ->
-                definition.Method = method_
-                && definition.Path = path)
-
-        match matchingDefinitions with
-        | [ definition ] ->
-            let actualOperationNames =
-                definition.Security
-                |> operationsInSecurity
-                |> List.map string
-                |> List.toArray
-
-            Assert.That(actualOperationNames, Is.EquivalentTo(expectedOperationNames), $"{method_} {path} must use canonical full operation names.")
-
-            let abbreviatedNames =
-                actualOperationNames
-                |> Array.filter (fun operationName ->
-                    [
-                        "OrgAdmin"
-                        "OrgWrite"
-                        "RepoAdmin"
-                        "RepoWrite"
-                    ]
-                    |> List.contains operationName)
-
-            Assert.That(abbreviatedNames, Is.Empty, $"{method_} {path} must not use stale abbreviated operation names.")
-        | [] -> Assert.Fail($"Expected EndpointAuthorizationManifest to include {method_} {path}.")
-        | _ -> Assert.Fail($"Expected EndpointAuthorizationManifest to include one entry for {method_} {path}.")
-
-    /// Reads the manifest entry for one route.
-    let manifestSecurity method_ path =
-        definitions
-        |> List.find (fun definition ->
-            definition.Method = method_
-            && definition.Path = path)
-        |> fun definition -> definition.Security
-
-    /// Parses an `Operation` case name as written in Startup.Server.fs.
-    let parseOperation (name: string) =
-        let unionCase =
-            Microsoft.FSharp.Reflection.FSharpType.GetUnionCases(typeof<Operation>)
-            |> Array.find (fun case -> case.Name = name)
-
-        Microsoft.FSharp.Reflection.FSharpValue.MakeUnion(unionCase, [||]) :?> Operation
-
     /// Lexes F# source the way the compiler separates code, comments, and literals. Returns three things:
     /// - the source with every comment blanked out (same length, line breaks kept), so commented-out code never reads as
     ///   active;
@@ -497,15 +285,250 @@ type EndpointAuthorizationManifestTests() =
 
         active.ToString(), code.ToString(), stringSpans.ToArray()
 
+    /// Matches a method block, or a `route`, `routef`, or `subRoute` and its path, in the tokenizer's code view. A string
+    /// literal there is \u0002 followed by \u0001 for each remaining character.
+    let tokenRegex = Regex("(?<method>\\bGET\\b|\\bPOST\\b|\\bPUT\\b)\\s*\\[|(?<![\\w'])(?<kind>subRoute|routef|route)\\s*(?<path>\u0002\u0001*)")
+
+    /// Parses the route registrations in the endpoints table of `source` as (method, full path, handler expression,
+    /// metadata). Only code counts: comments are blank and literals are masked, in the handler and metadata too. The
+    /// handler expression is the whitespace-normalized text after the route's path, up to its `|>` metadata or the next
+    /// route token, so it reads the same whether the registration spans one line or several. The metadata is the text
+    /// from that `|>` on.
+    let parseStartupRouteRegistrationsIn (source: string) =
+        let _, code, _ = tokenizeSource source
+        let tableStart = code.IndexOf("let endpoints =", StringComparison.Ordinal)
+
+        let tableEnd =
+            if tableStart < 0 then
+                -1
+            else
+                code.IndexOf("let notFoundHandler", tableStart, StringComparison.Ordinal)
+
+        if tableEnd < 0 then
+            invalidOp "The source has no endpoints table followed by notFoundHandler."
+
+        // Only the text after the table is dropped, so an offset here is the same offset in `source`.
+        let text = code.Substring(0, tableEnd)
+
+        let matches =
+            tokenRegex.Matches(text, tableStart)
+            |> Seq.toArray
+
+        /// Tracks current Prefix changes so this scenario can assert the resulting side effect explicitly.
+        let mutable currentPrefix = String.Empty
+        /// Tracks current Method changes so this scenario can assert the resulting side effect explicitly.
+        let mutable currentMethod = String.Empty
+        let routes = ResizeArray<string * string * string * string>()
+
+        for matchIndex in 0 .. matches.Length - 1 do
+            let matchItem = matches[matchIndex]
+
+            if matchItem.Groups["method"].Success then
+                currentMethod <- matchItem.Groups["method"].Value
+            elif matchItem.Groups["kind"].Success then
+                let kind = matchItem.Groups["kind"].Value
+                // The path is masked in the code view, so read it, without its quotes, from the source.
+                let path = source.Substring(matchItem.Groups["path"].Index + 1, matchItem.Groups["path"].Length - 2)
+
+                if kind = "subRoute" then
+                    currentPrefix <- path
+                else if String.IsNullOrWhiteSpace currentMethod then
+                    invalidOp $"Missing HTTP method before route '{path}'."
+                else
+                    let fullPath =
+                        if String.IsNullOrWhiteSpace currentPrefix then
+                            path
+                        else
+                            $"{currentPrefix}{path}"
+
+                    let handlerStart = matchItem.Index + matchItem.Length
+
+                    let handlerEnd =
+                        if matchIndex + 1 < matches.Length then
+                            matches[matchIndex + 1].Index
+                        else
+                            text.Length
+
+                    let handlerText = text.Substring(handlerStart, handlerEnd - handlerStart)
+                    let metadataStart = handlerText.IndexOf("|>", StringComparison.Ordinal)
+
+                    let metadata =
+                        if metadataStart >= 0 then
+                            handlerText.Substring(metadataStart)
+                        else
+                            String.Empty
+
+                    let handler =
+                        (if metadataStart >= 0 then
+                             handlerText.Substring(0, metadataStart)
+                         else
+                             handlerText)
+                            .Trim([| ' '; '\t'; '\r'; '\n'; '['; ']' |])
+                        // Collapse whitespace, then drop it just inside parentheses, so layout never changes the text.
+                        |> fun expression -> Regex.Replace(expression, "\\s+", " ")
+                        |> fun expression -> Regex.Replace(expression, "\\( | \\)", (fun (m: Match) -> m.Value.Trim()))
+
+                    routes.Add(currentMethod, fullPath, handler, metadata)
+
+        routes |> Seq.toList
+
+    /// Every active registration in the endpoints table of Startup.Server.fs.
+    let parseStartupRouteRegistrations () = parseStartupRouteRegistrationsIn (File.ReadAllText(startupPath))
+
+/// Contains tests covering endpoint authorization manifest behavior.
+[<Parallelizable(ParallelScope.All)>]
+type EndpointAuthorizationManifestTests() =
+
+    let startupPath = StartupSource.startupPath
+
+    /// Parses startup routes.
+    let parseStartupRoutes () =
+        StartupSource.parseStartupRouteRegistrations ()
+        |> List.map (fun (method_, path, _, _) -> method_, path)
+        |> List.append [ ("GET", "/metrics")
+                         ("GET", "/notifications") ]
+
+    /// Asserts route security.
+    let assertRouteSecurity method_ path (expectedSecurity: EndpointSecurity) =
+        let matchingDefinitions =
+            definitions
+            |> List.filter (fun definition ->
+                definition.Method = method_
+                && definition.Path = path)
+
+        match matchingDefinitions with
+        | [ definition ] ->
+            Assert.That(
+                definition.Security,
+                Is.EqualTo(expectedSecurity),
+                $"Expected {method_} {path} to use {expectedSecurity}, but manifest uses {definition.Security}."
+            )
+        | [] -> Assert.Fail($"Expected EndpointAuthorizationManifest to include {method_} {path}.")
+        | _ -> Assert.Fail($"Expected EndpointAuthorizationManifest to include one entry for {method_} {path}.")
+
+    /// Asserts routes use security.
+    let assertRoutesUseSecurity expectedSecurity routes =
+        for method_, path in routes do
+            assertRouteSecurity method_ path expectedSecurity
+
+    /// Exercises includes security coverage for the authorization endpoint Authorization Manifest contract.
+    let rec includesSecurity expectedSecurity actualSecurity =
+        actualSecurity = expectedSecurity
+        || match actualSecurity with
+           | AnyOf requirements
+           | AllOf requirements ->
+               requirements
+               |> List.exists (includesSecurity expectedSecurity)
+           | _ -> false
+
+    /// Asserts route requires security.
+    let assertRouteRequiresSecurity method_ path (expectedSecurity: EndpointSecurity) =
+        let matchingDefinitions =
+            definitions
+            |> List.filter (fun definition ->
+                definition.Method = method_
+                && definition.Path = path)
+
+        match matchingDefinitions with
+        | [ definition ] ->
+            Assert.That(
+                includesSecurity expectedSecurity definition.Security,
+                Is.True,
+                $"Expected {method_} {path} to require {expectedSecurity}, but manifest uses {definition.Security}."
+            )
+        | [] -> Assert.Fail($"Expected EndpointAuthorizationManifest to include {method_} {path}.")
+        | _ -> Assert.Fail($"Expected EndpointAuthorizationManifest to include one entry for {method_} {path}.")
+
+    /// Asserts route does not require security.
+    let assertRouteDoesNotRequireSecurity method_ path (unexpectedSecurity: EndpointSecurity) =
+        let matchingDefinitions =
+            definitions
+            |> List.filter (fun definition ->
+                definition.Method = method_
+                && definition.Path = path)
+
+        match matchingDefinitions with
+        | [ definition ] ->
+            Assert.That(
+                includesSecurity unexpectedSecurity definition.Security,
+                Is.False,
+                $"Expected {method_} {path} not to require {unexpectedSecurity}, but manifest uses {definition.Security}."
+            )
+        | [] -> Assert.Fail($"Expected EndpointAuthorizationManifest to include {method_} {path}.")
+        | _ -> Assert.Fail($"Expected EndpointAuthorizationManifest to include one entry for {method_} {path}.")
+
+    /// Exercises write or admin coverage for the authorization endpoint Authorization Manifest contract.
+    let writeOrAdmin adminOperation writeOperation resourceKind =
+        AnyOf [ Authorized(adminOperation, resourceKind)
+                Authorized(writeOperation, resourceKind) ]
+
+    /// Exercises operations in security coverage for the authorization endpoint Authorization Manifest contract.
+    let rec operationsInSecurity security =
+        match security with
+        | Authorized (operation, _) -> [ operation ]
+        | AnyOf requirements
+        | AllOf requirements -> requirements |> List.collect operationsInSecurity
+        | AllowAnonymous
+        | Authenticated -> []
+
+    /// Asserts route uses canonical operation names.
+    let assertRouteUsesCanonicalOperationNames method_ path (expectedOperationNames: string list) =
+        let matchingDefinitions =
+            definitions
+            |> List.filter (fun definition ->
+                definition.Method = method_
+                && definition.Path = path)
+
+        match matchingDefinitions with
+        | [ definition ] ->
+            let actualOperationNames =
+                definition.Security
+                |> operationsInSecurity
+                |> List.map string
+                |> List.toArray
+
+            Assert.That(actualOperationNames, Is.EquivalentTo(expectedOperationNames), $"{method_} {path} must use canonical full operation names.")
+
+            let abbreviatedNames =
+                actualOperationNames
+                |> Array.filter (fun operationName ->
+                    [
+                        "OrgAdmin"
+                        "OrgWrite"
+                        "RepoAdmin"
+                        "RepoWrite"
+                    ]
+                    |> List.contains operationName)
+
+            Assert.That(abbreviatedNames, Is.Empty, $"{method_} {path} must not use stale abbreviated operation names.")
+        | [] -> Assert.Fail($"Expected EndpointAuthorizationManifest to include {method_} {path}.")
+        | _ -> Assert.Fail($"Expected EndpointAuthorizationManifest to include one entry for {method_} {path}.")
+
+    /// Reads the manifest entry for one route.
+    let manifestSecurity method_ path =
+        definitions
+        |> List.find (fun definition ->
+            definition.Method = method_
+            && definition.Path = path)
+        |> fun definition -> definition.Security
+
+    /// Parses an `Operation` case name as written in Startup.Server.fs.
+    let parseOperation (name: string) =
+        let unionCase =
+            Microsoft.FSharp.Reflection.FSharpType.GetUnionCases(typeof<Operation>)
+            |> Array.find (fun case -> case.Name = name)
+
+        Microsoft.FSharp.Reflection.FSharpValue.MakeUnion(unionCase, [||]) :?> Operation
+
     /// F# source with its comments blanked out.
     let blankComments (text: string) =
-        let active, _, _ = tokenizeSource text
+        let active, _, _ = StartupSource.tokenizeSource text
         active
 
     /// The Branch guards Startup.Server.fs defines: guard name to the middleware helper it calls and the operations it
     /// checks, in order. A guard may run the hidden-Branch check (Issue #1251) before its permission check.
     let parseBranchGuards () =
-        let _, code, _ = tokenizeSource (File.ReadAllText(startupPath))
+        let _, code, _ = StartupSource.tokenizeSource (File.ReadAllText(startupPath))
 
         Regex.Matches(
             code,
@@ -608,7 +631,7 @@ type EndpointAuthorizationManifestTests() =
     /// branch counts, and a path must be a plain `"..."` string literal; any other path expression isn't read as a
     /// registration, so a checked route written that way fails as unregistered.
     let parseBranchRouteGuardsIn (source: string) =
-        let active, code, stringSpans = tokenizeSource source
+        let active, code, stringSpans = StartupSource.tokenizeSource source
 
         /// The span and content of the plain `"..."` string literal that starts at `index`, if one does.
         let plainStringAt (index: int) =
@@ -1133,6 +1156,51 @@ type EndpointAuthorizationManifestTests() =
         let guard = singleBranchRouteGuard (parseBranchRouteGuardsIn source) "/branch/real"
 
         Assert.That(guard, Is.EqualTo(Ok(Some "requireBranchAdmin"): Result<string option, string>), sprintf "POST /branch/real parsed as %A" guard)
+
+    /// Verifies that the parser behind the all-route checks reads registrations only from code in the endpoints table. A
+    /// registration quoted in a literal or written outside the table never counts, a string ending in `route ` doesn't
+    /// hide the registration after it, and a real registration counts on one line or several.
+    [<Test>]
+    member _.StartupRouteParsingCountsOnlyEndpointsTableCode() =
+        let source =
+            [
+                "let quoted = \"\"\"POST [ route \"/quoted\" (composeHandlers requireOwnerAdmin Owner.Quoted) ]\"\"\""
+                "let helper = POST [ route \"/outside\" Owner.Outside ]"
+                "let endpoints ="
+                "    ["
+                "        GET [ route \"/\" Root.Get ]"
+                "        subRoute"
+                "            \"/owner\""
+                "            ["
+                "                let sample = \"\"\"GET [ subRoute \"/sample\" [ route \"/real\" Owner.Sample ] ]\"\"\""
+                "                let label = \"route \""
+                "                POST [ route \"/create\" (composeHandlers requireOwnerAdmin Owner.Create)"
+                "                       |> addMetadata typeof<Owner.CreateOwnerParameters>"
+                ""
+                "                       route"
+                "                           \"/delete\""
+                "                           (composeHandlers"
+                "                               requireOwnerAdmin"
+                "                               Owner.Delete) ]"
+                "            ]"
+                "    ]"
+                ""
+                "let notFoundHandler = \"Not Found\""
+            ]
+            |> String.concat "\n"
+
+        let registrations =
+            StartupSource.parseStartupRouteRegistrationsIn source
+            |> List.map (fun (method_, path, handler, _) -> method_, path, handler)
+
+        let expected =
+            [
+                "GET", "/", "Root.Get"
+                "POST", "/owner/create", "(composeHandlers requireOwnerAdmin Owner.Create)"
+                "POST", "/owner/delete", "(composeHandlers requireOwnerAdmin Owner.Delete)"
+            ]
+
+        Assert.That((registrations = expected), Is.True, sprintf "Parsed %A" registrations)
 
     /// Verifies that route parsing follows the compiler where a regex scan or a simple literal scan would not: a string
     /// ending in `route ` just before a real registration, `"""` inside a `//` comment within an interpolation hole, and
