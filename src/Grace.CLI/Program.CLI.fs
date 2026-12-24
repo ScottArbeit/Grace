@@ -223,8 +223,8 @@ module GraceCommand =
             let groupPath = path |> List.take (path.Length - 1)
             CommandOutputContract.commandIdentity groupPath commandName
 
-    /// Defines root parser introspection request from tokens behavior for Grace CLI startup and help output.
-    let private introspectionRequestFromTokens (args: string array) =
+    /// Finds the introspection the user asked for, either directly or through a response file (`@file`).
+    let private tryGetIntrospectionRequest (parseResult: ParseResult) (args: string array) =
         let tokens =
             if isNull args then
                 Array.empty
@@ -232,13 +232,17 @@ module GraceCommand =
                 args
                 |> Array.takeWhile (fun token -> not (token.Equals("--", StringComparison.Ordinal)))
 
-        /// Defines the contains option used by this command parser.
-        let containsOption optionName =
-            tokens
-            |> Array.exists (fun token -> token.Equals(optionName, StringComparison.OrdinalIgnoreCase))
+        /// Checks that the user supplied the option. Only the parsed result shows options from a response file. Only the
+        /// arguments show an option that the parser took as the previous option's missing value, as in `--source --schema`.
+        let isRequested (option: Option<bool>) =
+            let result = parseResult.GetResult(option)
 
-        let schema = containsOption OptionName.Schema
-        let examples = containsOption OptionName.Examples
+            (not (isNull result) && not result.Implicit)
+            || tokens
+               |> Array.exists (fun token -> token.Equals(option.Name, StringComparison.OrdinalIgnoreCase))
+
+        let schema = isRequested Options.schema
+        let examples = isRequested Options.examples
 
         match schema, examples with
         | false, false -> None
@@ -1433,7 +1437,7 @@ module GraceCommand =
                     parseResult <- rootCommand.Parse(argvToParse)
                     parseSucceeded <- parseResult.Errors.Count = 0
 
-                    match introspectionRequestFromTokens argvToParse with
+                    match tryGetIntrospectionRequest parseResult argvToParse with
                     | Some (Ok kind) ->
                         isIntrospection <- true
                         Services.parseResult <- parseResult

@@ -1175,6 +1175,59 @@ module HelpDoesNotReadConfigTests =
                 .GetString()
             |> should equal "workitem.attachments.add")
 
+    /// Verifies that introspection options read from a response file describe the command instead of running its handler.
+    [<TestCase("--schema", "schema")>]
+    [<TestCase("--examples", "examples")>]
+    let ``response file introspection describes alias list instead of running it`` (introspectionOption: string, expectedKind: string) =
+        withTempDir (fun root ->
+            let responseFile = Path.Combine(root, "introspection.rsp")
+            File.WriteAllText(responseFile, introspectionOption)
+
+            let exitCode, standardOut, standardError =
+                runWithCapturedStdoutAndStderr [| "alias"
+                                                  "list"
+                                                  $"@{responseFile}" |]
+
+            standardOut
+            |> should not' (contain "Grace command")
+
+            exitCode |> should equal 0
+            standardError |> should equal String.Empty
+
+            use document = parseJsonOutput standardOut
+            let rootElement = document.RootElement
+
+            rootElement.GetProperty("Kind").GetString()
+            |> should equal expectedKind
+
+            rootElement
+                .GetProperty("Command")
+                .GetProperty("Id")
+                .GetString()
+            |> should equal "alias.list")
+
+    /// Verifies that `--schema` never runs the handler when the preceding option is missing its value.
+    [<Test>]
+    let ``schema after source without a value describes alias list instead of running it`` () =
+        withTempDir (fun _ ->
+            let exitCode, output =
+                runWithCapturedOutput [| "alias"
+                                         "list"
+                                         "--source"
+                                         "--schema" |]
+
+            output |> should not' (contain "Grace command")
+
+            exitCode |> should equal 0
+
+            use document = parseJsonOutput output
+
+            document
+                .RootElement
+                .GetProperty("Kind")
+                .GetString()
+            |> should equal "schema")
+
     /// Verifies that set-status machine-readable introspection resolves the renamed command without runtime setup.
     [<TestCase("--schema", "schema")>]
     [<TestCase("--examples", "examples")>]
