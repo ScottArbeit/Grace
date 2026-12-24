@@ -1437,6 +1437,70 @@ type BranchMarkForRecomputeSiloTests() =
                 Assert.That(next.LatestPromotion.ReferenceId, Is.EqualTo(terminal.ReferenceId))
             })
 
+    /// Apply finishes when a Branch.Get starts after the first mark and waits on the applied set while Apply sends the
+    /// second. That Get rebuilds because of the first mark, so the second must stay pending for the next Get.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ApplyFinishesWhenItsSecondMarkMeetsABranchGetTheFirstMarkMadeRebuild() =
+        runFixture (fun fixture ->
+            task {
+                let! _ = fixture.Branch("warm").Get "warm"
+                let asked = fixture.WhenBranchAsksAppliedSet()
+                let mutable subscriber: Task<BranchDto> = null
+                let mutable askedBeforeSubscriber = true
+                let mutable waitingAtSecondMark = false
+                let sendCall = InProcessSilo.Outgoing
+
+                InProcessSilo.Outgoing <-
+                    Func<_, _> (fun context ->
+                        task {
+                            let isMark = context.MethodName = "MarkForRecompute"
+                            let earlierMarks = fixture.MarkCount
+
+                            if isMark && earlierMarks = 1 then
+                                waitingAtSecondMark <- asked.IsCompleted && not subscriber.IsCompleted
+
+                            do! sendCall.Invoke context
+
+                            if isMark && earlierMarks = 0 then
+                                askedBeforeSubscriber <- asked.IsCompleted
+
+                                subscriber <-
+                                    outside (fun () ->
+                                        fixture
+                                            .Branch("subscriber-get")
+                                            .Get "subscriber-get")
+
+                                do! asked.WaitAsync(gateLimit)
+                        }
+                        :> Task)
+
+                let! apply =
+                    task {
+                        try
+                            return! fixture.Apply()
+                        finally
+                            TestContext.Out.WriteLine(
+                                $"marks={fixture.MarkCount} askedBeforeSubscriber={askedBeforeSubscriber} waitingAtSecondMark={waitingAtSecondMark}"
+                            )
+                    }
+
+                Assert.That(Result.isOk apply, Is.True, $"{apply}")
+                Assert.That(askedBeforeSubscriber, Is.False, "No Branch request may wait on the applied set when the first mark returns.")
+                Assert.That(waitingAtSecondMark, Is.True, "The Get must be waiting on the applied set when Apply sends the second mark.")
+
+                let! subscribed = subscriber.WaitAsync(gateLimit)
+                let terminal = fixture.AppliedTerminal()
+                Assert.That(subscribed.LatestPromotion.ReferenceId, Is.EqualTo(terminal.ReferenceId))
+                fixture.AssertMarksInOriginalOrder()
+                fixture.AssertDequeued()
+                fixture.AssertBranchCorrelationsKept()
+
+                let queriesBefore = fixture.Queries
+                let! next = fixture.Branch("next-get").Get "next-get"
+                Assert.That(fixture.Queries, Is.GreaterThan(queriesBefore), "The second mark must make the next Get rebuild.")
+                Assert.That(next.LatestPromotion.ReferenceId, Is.EqualTo(terminal.ReferenceId))
+            })
+
     /// A failed first or second mark fails Apply as before: the set stays queued, Applied is stored only when the
     /// first mark succeeded, and the Branch projects the terminal only when Applied is stored.
     [<TestCase(1); TestCase(2); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
