@@ -1468,13 +1468,16 @@ module BranchServerTestHelpers =
         }
 
     /// Reads a Branch's durable event list, as serialized events, through the public route.
-    let getBranchEventsAsync (repositoryId: string) (branchId: BranchId) =
+    let getBranchEventsWithClientAsync client repositoryId branchId =
         task {
-            let! response = Client.PostAsync("/branch/getEvents", createJsonContent (getBranchParameters repositoryId $"{branchId}"))
+            use! response = postBranchIdRouteAsync client "/branch/getEvents" repositoryId branchId
             do! assertOk response
             let! returnValue = deserializeContent<GraceReturnValue<string array>> response
             return returnValue.ReturnValue
         }
+
+    /// Reads the Branch event list with the fixture's default client.
+    let getBranchEventsAsync (repositoryId: string) (branchId: BranchId) = getBranchEventsWithClientAsync Client repositoryId (string branchId)
 
     /// Posts to a route with the CorrelationId header set, which the server uses as the request's CorrelationId.
     let private postWithCorrelationIdAsync (route: string) (parameters: obj) (correlationId: string) =
