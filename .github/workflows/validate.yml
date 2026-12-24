@@ -235,6 +235,22 @@ jobs:
           GRACE_TEST_RESULTS_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: pwsh ./scripts/validate.ps1 -Full -SkipFormat -SkipBuild -Configuration Release -ReportHostedTestNames
 
+      # The PR outcome workflow reads these times to see which of a PR's new tests ran and how long they took. That
+      # workflow reports missing times itself, so a problem here doesn't fail Validate.
+      - name: Save the test times
+        if: github.event_name == 'pull_request' && env.RUN_HOSTED_TESTS == 'true'
+        continue-on-error: true
+        shell: pwsh
+        run: ./scripts/write-test-durations.ps1 -ResultsDirectory TestResults/validate-full -OutputPath (Join-Path $env:RUNNER_TEMP "test-durations.json")
+      - name: Upload the test times
+        if: github.event_name == 'pull_request' && env.RUN_HOSTED_TESTS == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-durations-full
+          path: ${{ runner.temp }}/test-durations.json
+          retention-days: 7
+
       - name: Test every non-hosted project on fork pull requests
         if: env.RUN_HOSTED_TESTS != 'true'
         shell: pwsh
@@ -281,6 +297,19 @@ jobs:
             pwsh -NoProfile -File "./scripts/tests/diagnose-$kind-size.Tests.ps1"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+      # See the same steps in the full job.
+      - name: Save the test times
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: ./scripts/write-test-durations.ps1 -ResultsDirectory (Join-Path $env:RUNNER_TEMP "windows-cli") -OutputPath (Join-Path $env:RUNNER_TEMP "test-durations.json")
+      - name: Upload the test times
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-durations-windows
+          path: ${{ runner.temp }}/test-durations.json
+          retention-days: 7
 
   # Main only: every push, nightly run, and manual run gets its own quick result for its exact commit: a Release build
   # and every non-hosted test project, with no Docker, Aspire, or Azure credentials.

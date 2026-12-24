@@ -52,7 +52,7 @@ Environment variables, run modes, and test toggles are listed in `src/docs/ENVIR
 | --- | --- |
 | Ready to implement | The outcome, scope, and acceptance checks are clear. Resolve decisions that affect this slice. |
 | Ready to publish | The PR delivers its agreed slice, focused checks pass, and the author has checked the diff. Start CI and independent review together. |
-| Ready to merge | Required evidence, review, repairs, CI, and Scott's approval cover the exact head. |
+| Ready to merge | Required evidence, review, repairs, and CI cover the exact head. So does Scott's approval, unless the PR changes only tests. |
 | Ready to close the issue | The work has landed where promised and all issue checks are satisfied, even if it took several PRs. |
 
 Outside contributors use the GitHub fork and pull request flow. Include any AI prompts that helped with diagnosis or
@@ -208,8 +208,19 @@ they allow in a short HTML report.
 ## Merge and cleanup
 
 Require a completed review, verified repairs, all evidence for this PR, and green `Validate` on the final head.
-Windows-only changes also require green `windows-hosted` on that head. Scott approves every merge for the exact
-head he reviewed. A new head needs his approval.
+Windows-only changes also require green `windows-hosted` on that head.
+
+After `Validate` passes on a PR from a branch in this repository, the `PR outcome` workflow builds it with its current
+base branch and with the other ready PRs. It posts a commit status and a comment, which decide who approves the merge:
+
+| `PR outcome` on the exact head | What to do |
+| --- | --- |
+| Success, tests only | Merge that head once its review passes. It doesn't need Scott's approval. |
+| Success, needs Scott's approval | Scott approves the merge for the exact head he reviewed. A new head needs his approval. |
+| Failure | Fix what the comment names. If the comment is wrong, ask Scott. |
+| None, or still pending | Scott approves the merge, as he does for a PR from a fork. |
+
+After the merge:
 
 1. Confirm the target branch contains the change. Close the issue only after verifying all its checks on the
    intended branch. Otherwise keep it open, update dependencies, and advance the next slice.
