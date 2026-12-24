@@ -137,6 +137,12 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage) =
                 silo.Services.AddKeyedSingleton<IGrainStorage>(Grace.Shared.Constants.GraceActorStorage, storage :> IGrainStorage)
                 |> ignore
 
+                silo.Services.AddSingleton<Grace.Actors.IExactRelationshipStore>(
+                    ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore> (fun methodInfo _ ->
+                        failwith $"Unexpected relationship call {methodInfo.Name}.")
+                )
+                |> ignore
+
                 silo.Services.AddSerializer (fun serializer ->
                     serializer.AddAssembly(typeof<BranchDto>.Assembly)
                     |> ignore
@@ -180,6 +186,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     let appliedSetId = Guid.NewGuid()
     let otherSetId = Guid.NewGuid()
     let appliedDirectoryId = Guid.NewGuid()
+    let referenceIds = ConcurrentDictionary<ReferenceId, GrainId>()
 
     let references = ConcurrentQueue<ReferenceDto>()
     let marks = ConcurrentQueue<string * bool>()
@@ -325,6 +332,26 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     member _.RepositoryId = repositoryId
     member _.BranchId = branchId
     member _.AppliedSetId = appliedSetId
+    member _.AppliedDirectoryId = appliedDirectoryId
+
+    /// Identify the terminal Promotion from the seeded step even when publication prevents Applied.
+    member _.TerminalPromotionId =
+        storedSetEvents ()
+        |> Seq.pick (fun e ->
+            match e.Event with
+            | PromotionSetEventType.StepsUpdated (steps, _) -> Some(Grace.Actors.PromotionSet.buildPromotionReferenceId appliedSetId (List.last steps) true)
+            | _ -> Option.None)
+
+    /// Persist Private Reference creation in real grains before the offline publisher fails.
+    member val PersistPrivateReferences = false with get, set
+
+    /// Read back the serialized streams, excluding lookups that never wrote a Reference.
+    member _.StoredReferenceEvents() =
+        referenceIds.Values
+        |> Seq.choose (fun id -> silo.Storage.Stored<List<ReferenceEvent>>(id))
+        |> Seq.collect id
+        |> Seq.toArray
+
     member _.OtherSetId = otherSetId
 
     /// How many Reference queries the container answered.
@@ -443,6 +470,12 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
             let createdMetadata = EventMetadata.New "mark-interleave-branch-created" Grace.Shared.Constants.GraceSystemUser
             createdMetadata.Properties[ "basedOnReferenceDto" ] <- serialize basedOn
 
+            let visibility =
+                if this.PersistPrivateReferences then
+                    ResourceVisibility.Private
+                else
+                    ResourceVisibility.Public
+
             let created: BranchEvent =
                 {
                     Event =
@@ -454,8 +487,14 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                             ownerId,
                             organizationId,
                             repositoryId,
-                            [| ReferenceType.Promotion |],
-                            ResourceVisibility.Public,
+                            (if this.PersistPrivateReferences then
+                                 [|
+                                     ReferenceType.Promotion
+                                     ReferenceType.Save
+                                 |]
+                             else
+                                 [| ReferenceType.Promotion |]),
+                            visibility,
                             ResourceOwnership.RepositoryOwned,
                             UserId String.Empty
                         )
@@ -493,6 +532,8 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                 else
                     [ step ]
 
+
+
             let setEvent eventType : Grace.Actors.PromotionSet.StoredPromotionSetEvent =
                 {
                     Event = eventType
@@ -511,7 +552,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                                 organizationId,
                                 repositoryId,
                                 branchId,
-                                ResourceVisibility.Public,
+                                visibility,
                                 ResourceOwnership.RepositoryOwned,
                                 Option.Some(UserId "original-creator")
                             )
@@ -684,6 +725,8 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                         let directory =
                             DirectoryVersion(
                                 DirectoryVersionId = appliedDirectoryId,
+                                RepositoryId = repositoryId,
+                                RelativePath = Grace.Shared.Constants.RootDirectoryPath,
                                 Sha256Hash = Sha256Hash "applied-sha256",
                                 Blake3Hash = Blake3Hash "applied-blake3"
                             )
@@ -758,6 +801,13 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                             (grainId "promotionset" key)
                             earlierSetGrain
                     )
+                elif grainInterface = typeof<IReferenceActor>
+                     && this.PersistPrivateReferences
+                     && key <> basedOn.ReferenceId
+                     && key <> earlierTerminal.ReferenceId then
+                    let actor = siloFactory.GetGrain<IReferenceActor>(key)
+                    referenceIds[key] <- actor.GetGrainId()
+                    box actor
                 elif grainInterface = typeof<IReferenceActor> then
                     box (
                         ActorTestHarness.turnGated<IGatedReferenceActor>
@@ -1706,3 +1756,76 @@ type BranchMarkForRecomputeSiloTests() =
                     $"Branch={fixture.BranchId} head={fixture.AppliedSetId} ticks=4 headReads={headReads} Apply={fixture.ApplyCalls.Count} terminal={terminal.ReferenceId} Applied={applied.Length} queued={fixture.Queued().Length} marks={fixture.MarkCount} queries={fixture.Queries}"
                 )
             })
+
+    /// Save, Assign and Apply persist Private Created events before publication fails. Only Apply includes the set.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.PrivateBranchAndPromotionSetPersistReferenceOriginsBeforePublicationFails() =
+        task {
+            let fixture = Fixture.Create(ownerId, organizationId, start)
+            fixture.PersistPrivateReferences <- true
+
+            do!
+                fixture.Run(
+                    responseTimeout,
+                    gateLimit,
+                    applyCorrelation,
+                    fun f ->
+                        task {
+                            Assert.That(Grace.Actors.Context.pubSubSettings.System, Is.EqualTo(GracePubSubSystem.UnknownPubSubProvider))
+
+                            /// Require the offline publisher failure, so an unrelated command error cannot pass.
+                            let assertPublicationFailure command (result: Result<_, GraceError>) =
+                                match result with
+                                | Ok _ -> Assert.Fail($"{command} unexpectedly succeeded")
+                                | Error error ->
+                                    Assert.That(
+                                        error.Exception.Message,
+                                        Does.Contain("Reference Created publication requires Azure Service Bus"),
+                                        $"{command}: {error.Error}"
+                                    )
+
+                            let saveId = Guid.NewGuid()
+                            let save = BranchCommand.Save(saveId, f.AppliedDirectoryId, "applied-sha256", "applied-blake3", "save", Option.None)
+                            let! saved = (f.Branch "save").Handle save (EventMetadata.New "save" "writer")
+                            assertPublicationFailure "Save" saved
+
+                            let assignId = Guid.NewGuid()
+                            let assign = BranchCommand.Assign(assignId, f.AppliedDirectoryId, "applied-sha256", "applied-blake3", "assign")
+                            let! assigned = (f.Branch "assign").Handle assign (EventMetadata.New "assign" "writer")
+                            assertPublicationFailure "Assign" assigned
+
+                            let! applyResult = f.Apply()
+                            assertPublicationFailure "Apply" applyResult
+                            Assert.That(f.AppliedEvents(), Is.Empty)
+
+                            let events = f.StoredReferenceEvents()
+                            Assert.That(events.Length, Is.EqualTo(3))
+
+                            /// Inspect only the original Created event for the producer's exact ReferenceId.
+                            let origin referenceId (kind: ReferenceType) =
+                                let created =
+                                    events
+                                    |> Array.filter (fun e ->
+                                        match e.Event with
+                                        | ReferenceEventType.Created (id, _, _, _, _, _, _, _, _, _, _, _) -> id = referenceId
+                                        | _ -> false)
+                                    |> Array.exactlyOne
+
+                                let dto = ReferenceDto.UpdateDto created ReferenceDto.Default
+                                Assert.That(dto.ReferenceType, Is.EqualTo(kind))
+                                Assert.That(dto.BranchId, Is.EqualTo(f.BranchId))
+                                Assert.That(created.Metadata.Properties["InheritedVisibility"], Is.EqualTo(string ResourceVisibility.Private))
+                                Assert.That(dto.Visibility, Is.EqualTo(ResourceVisibility.Private))
+
+                                dto.Links
+                                |> Seq.choose (function
+                                    | ReferenceLinkType.IncludedInPromotionSet id -> Some id
+                                    | _ -> Option.None)
+                                |> Seq.toArray
+
+                            Assert.That(origin saveId ReferenceType.Save, Is.Empty)
+                            Assert.That(origin assignId ReferenceType.Promotion, Is.Empty)
+                            Assert.That(origin f.TerminalPromotionId ReferenceType.Promotion, Is.EqualTo([| f.AppliedSetId |]))
+                        }
+                )
+        }
