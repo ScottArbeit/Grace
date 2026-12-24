@@ -858,7 +858,14 @@ type BranchActorReferenceRetryTests() =
                             ReferenceDto.Default
                 }
 
-            let readOutcome _ = Task.FromResult((Grace.Types.PromotionSet.PromotionSetStatus.Failed, Some known.ReferenceId))
+            // Only the failed PromotionSet refuses its Promotion. The others are refused by a rule of their own.
+            let status =
+                if scenario = "failed PromotionSet" then
+                    Grace.Types.PromotionSet.PromotionSetStatus.Failed
+                else
+                    Grace.Types.PromotionSet.PromotionSetStatus.Succeeded
+
+            let readOutcome _ = Task.FromResult((status, Some known.ReferenceId))
 
             for picked in [ Some commit; None ] do
                 // Only the durable base is older than a known Reference that the queried Commit beats, so those need the Commit.
