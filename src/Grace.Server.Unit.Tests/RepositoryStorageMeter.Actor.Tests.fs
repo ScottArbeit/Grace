@@ -450,6 +450,122 @@ type RepositoryStorageMeterTests() =
             Assert.That((load ()).PendingMeterChanges, Is.Empty)
         }
 
+    /// #1362: a change recorded on the last clock tick of a UTC day stays in that day when its release and its replay
+    /// happen after midnight. The first sweep delivers and saves the change, then the release fails. Both documents are
+    /// read back from their stored JSON before the caller replays the add and the next sweep retries the release. The
+    /// change must be delivered once, with its original id and instant.
+    [<Test>]
+    member _.``a replay after midnight keeps the change recorded on the previous day's last tick``() =
+        task {
+            let midnight = Instant.FromUtc(2026, 12, 12, 0, 0)
+            let recordedAt = midnight - Duration.FromTicks 1L
+            let storagePoolId, manifestAddress = manifestA
+            let expected = { Revision = 1L; LogicalBytesDelta = 40L; RecordedAt = recordedAt }
+            let expectedId = { StoragePoolId = storagePoolId; ManifestAddress = manifestAddress; Revision = 1L }
+            let expectedBatch: Meter.ChangeBatch = [ expectedId, expected ]
+
+            /// Runs the same add through the counter's own decision, which reads the system clock.
+            let decideAdd counter =
+                let metadata =
+                    {
+                        Timestamp = Instant.FromUtc(2001, 1, 1, 0, 0)
+                        CorrelationId = "midnight-replay-test"
+                        Principal = "tester"
+                        ClientType = None
+                        Properties = Dictionary<string, string>()
+                    }
+
+                let command = RepositoryContentCounterCommand.AddReference("keep", repositoryId, storagePoolId, manifestAddress, 40L)
+
+                match MeterCounter.decideCommand Seq.empty counter command metadata with
+                | Ok decision -> decision
+                | Error error -> failwith error.Error
+
+            let storeCounter counter = ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState counter)
+
+            // Applying the add's own events through UpdateDto records it at the chosen tick without waiting for midnight.
+            let counterDocument =
+                (decideAdd RepositoryContentCounterDto.Default)
+                    .Events
+                |> List.fold (fun current event -> RepositoryContentCounterDto.UpdateDto recordedAt event current) RepositoryContentCounterDto.Default
+                |> storeCounter
+                |> ref
+
+            let meterDocument = ref (ActorTestHarness.toCosmosGrainDocument { RepositoryStorageMeterDto.Default with RepositoryId = repositoryId })
+
+            let loadCounter () =
+                (ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> counterDocument.Value)
+                    .Counter
+
+            let loadMeter () = ActorTestHarness.fromCosmosGrainDocument<RepositoryStorageMeterDto> meterDocument.Value
+            let deliveries = List<Meter.ChangeBatch>()
+            let steps = List<string>()
+            let mutable releaseFails = true
+
+            let deps: Meter.SweepDependencies =
+                {
+                    Collect = fun _ -> Task.FromResult (loadCounter ()).PendingMeterChanges
+                    Record =
+                        fun _ batch ->
+                            steps.Add "deliver"
+                            deliveries.Add batch
+                            Task.CompletedTask
+                    Persist =
+                        fun next ->
+                            steps.Add "save"
+                            meterDocument.Value <- ActorTestHarness.toCosmosGrainDocument next
+                            Task.CompletedTask
+                    Release =
+                        fun _ revisions ->
+                            steps.Add "release"
+
+                            if releaseFails then
+                                Task.FromException(TimeoutException "counter unavailable")
+                            else
+                                counterDocument.Value <-
+                                    loadCounter ()
+                                    |> MeterCounter.releaseMeterChanges revisions
+                                    |> storeCounter
+
+                                Task.CompletedTask
+                    ReportUnreached = fun _ ex -> raise ex
+                }
+
+            /// Sweeps from the stored meter document, as a new activation would.
+            let sweep () = Meter.sweepWith deps (loadMeter ()) [ manifestA ]
+
+            let! _ = sweep ()
+
+            Assert.That(
+                steps,
+                Is.EqualTo [ "deliver"
+                             "save"
+                             "release" ],
+                "The release must fail after the delivery and the save."
+            )
+
+            Assert.That((loadMeter ()).RetainedManifestBytes, Is.EqualTo 40L)
+            Assert.That((loadMeter ()).AppliedChanges, Is.EqualTo [ expectedId ])
+            Assert.That((loadCounter ()).PendingMeterChanges, Is.EqualTo [ expected ])
+
+            // The chosen midnight has passed, so the clock the counter reads during this replay is after it.
+            Assert.That(SystemClock.Instance.GetCurrentInstant(), Is.GreaterThan midnight)
+            let beforeReplay = counterDocument.Value
+            let replay = decideAdd (loadCounter ())
+            counterDocument.Value <- storeCounter replay.Counter
+            Assert.That(replay.WasIdempotentReplay, Is.True)
+            Assert.That(counterDocument.Value, Is.EqualTo beforeReplay, "The replay must not change the count, the change id or its instant.")
+
+            releaseFails <- false
+            let! recovered = sweep ()
+            Assert.That(recovered.Unreached, Is.Empty)
+            Assert.That(deliveries, Is.EqualTo [ expectedBatch ], "The change must be delivered once, with its original id and instant.")
+            Assert.That((loadMeter ()).RetainedManifestBytes, Is.EqualTo 40L)
+            Assert.That((loadMeter ()).AppliedChanges, Is.Empty)
+            Assert.That((loadCounter ()).PendingMeterChanges, Is.Empty)
+            Assert.That((loadCounter ()).PendingMeterChangeCount, Is.Zero)
+        }
+
     /// Done-when check: a replayed counter intent plus a meter restart must not double count.
     [<Test>]
     member _.``replaying a counter add and restarting the meter counts the change once``() =
