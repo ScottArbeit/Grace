@@ -222,6 +222,14 @@ module Branch =
         | Persisted
         | FailedRecovered _ -> false
 
+    /// Finds the Branch Reveal in a Branch's stored events (#1521). A Branch is revealed once, so there is at most one.
+    let internal tryFindSavedReveal (branchEvents: BranchEvent seq) =
+        branchEvents
+        |> Seq.tryPick (fun branchEvent ->
+            match branchEvent.Event with
+            | BranchEventType.Revealed (operationId, revealAllReferences) -> Some(branchEvent, operationId, revealAllReferences)
+            | _ -> None)
+
     /// Extracts the durable Reference projection carried by one Branch Reference transition.
     let internal tryGetReferenceFromBranchEvent branchEventType =
         match branchEventType with
@@ -849,6 +857,30 @@ module Branch =
 
             Task.CompletedTask
 
+        /// Sends the Branch Reveal this Branch saved, exactly as saved, and answers the request with the given CorrelationId
+        /// (#1521). The event starts the background job for existing References, so if Service Bus doesn't accept it, the
+        /// caller gets a retryable error instead of success. Repeating the Reveal sends the same saved event again.
+        member private this.SendSavedReveal(savedReveal: BranchEvent, operationId: string, correlationId: CorrelationId) =
+            task {
+                match! tryPublishGraceEvent (GraceEvent.BranchEvent savedReveal) savedReveal.Metadata with
+                | true ->
+                    let answer =
+                        createBranchCommandReturnValue branchDto { savedReveal with Metadata = { savedReveal.Metadata with CorrelationId = correlationId } }
+
+                    return Ok(answer.enhance ("OperationId", operationId))
+                | false ->
+                    return
+                        Error(
+                            (GraceError.Create
+                                "The Branch is Public, but Service Bus didn't accept its Reveal event, so the work that follows it hasn't started. Repeat the Reveal to send the event again."
+                                correlationId)
+                                .enhance(nameof RepositoryId, branchDto.RepositoryId)
+                                .enhance(nameof BranchId, branchDto.BranchId)
+                                .enhance("OperationId", operationId)
+                                .enhance ("IsRetryable", "true")
+                        )
+            }
+
         /// Applies one persisted Branch event to this activation's in-memory state.
         member private this.ApplyEvent branchEvent =
             task {
@@ -905,11 +937,14 @@ module Branch =
 
                             raise (AggregateException("Branch persistence failed and durable state could not be reloaded.", writeError, reloadError))
 
-                    if shouldPersistAndPublishBranchEvent branchEvent.Event then
-                        let graceEvent = GraceEvent.BranchEvent branchEvent
-                        do! publishGraceEvent graceEvent branchEvent.Metadata
+                    match branchEvent.Event with
+                    | BranchEventType.Revealed (operationId, _) -> return! this.SendSavedReveal(branchEvent, operationId, branchEvent.Metadata.CorrelationId)
+                    | _ ->
+                        if shouldPersistAndPublishBranchEvent branchEvent.Event then
+                            let graceEvent = GraceEvent.BranchEvent branchEvent
+                            do! publishGraceEvent graceEvent branchEvent.Metadata
 
-                    return Ok(createBranchCommandReturnValue branchDto branchEvent)
+                        return Ok(createBranchCommandReturnValue branchDto branchEvent)
                 with
                 | ex ->
                     let graceError = GraceError.CreateWithException ex (getErrorMessage BranchError.FailedWhileApplyingEvent) branchEvent.Metadata.CorrelationId
@@ -1109,12 +1144,15 @@ module Branch =
                             | Some disposition -> shouldRejectDuplicateCorrelation hasDuplicateCorrelation disposition
                             | None -> hasDuplicateCorrelation
 
-                        let alreadyPublic =
+                        // These repeats store no event, so they may reuse a stored CorrelationId.
+                        let repeatsStoredChange =
                             match command with
                             | BranchCommand.PublishDefault _ -> branchDto.Visibility = ResourceVisibility.Public
+                            | BranchCommand.Reveal _ -> (tryFindSavedReveal state.State).IsSome
                             | _ -> false
 
-                        if rejectDuplicateCorrelation && not alreadyPublic then
+                        if rejectDuplicateCorrelation
+                           && not repeatsStoredChange then
                             return Error(GraceError.Create (getErrorMessage BranchError.DuplicateCorrelationId) metadata.CorrelationId)
                         else
                             match command with
@@ -1573,6 +1611,23 @@ module Branch =
                                             return Error(GraceError.Create "Cannot publish the default Branch." metadata.CorrelationId)
                                         else
                                             return Ok(VisibilitySet ResourceVisibility.Public)
+                                    | BranchCommand.Reveal (operationId, revealAllReferences) ->
+                                        /// Refuses this Reveal without storing or sending anything.
+                                        let refuse message = Error(GraceError.Create message metadata.CorrelationId)
+
+                                        if String.IsNullOrWhiteSpace operationId then
+                                            return refuse "Branch reveal operationId is required."
+                                        elif branchDto.DeletedAt.IsSome then
+                                            return refuse "Deleted branches cannot be revealed."
+                                        else
+                                            match tryFindSavedReveal state.State with
+                                            | Some (savedReveal, _, savedChoice) when savedChoice = revealAllReferences -> return Ok savedReveal.Event
+                                            | Some _ -> return refuse "The branch was already revealed with a different choice for its existing references."
+                                            | None when branchDto.Visibility = ResourceVisibility.Public -> return refuse "The branch is already Public."
+                                            | None ->
+                                                // The subscriber reveals this Branch's References, so the event names it.
+                                                metadata.Properties[ nameof BranchId ] <- $"{branchDto.BranchId}"
+                                                return Ok(BranchEventType.Revealed(operationId, revealAllReferences))
                                     | SetName branchName -> return Ok(NameSet branchName)
                                     | EnableAssign enabled -> return Ok(EnabledAssign enabled)
                                     | EnablePromotion enabled -> return Ok(EnabledPromotion enabled)
@@ -1889,6 +1944,11 @@ module Branch =
                                 }
 
                             match event, referenceDisposition with
+                            | Ok (BranchEventType.Revealed _ as event), _ ->
+                                // A repeat, with the same operationId or a new one, sends the saved event again.
+                                match tryFindSavedReveal state.State with
+                                | Some (savedReveal, operationId, _) -> return! this.SendSavedReveal(savedReveal, operationId, metadata.CorrelationId)
+                                | None -> return! this.ApplyEvent { Event = event; Metadata = metadata }
                             | Ok (VisibilitySet visibility as event), _ when branchDto.Visibility = visibility ->
                                 return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
                             | Ok (Created _ as event), _ when branchDto.UpdatedAt.IsSome ->

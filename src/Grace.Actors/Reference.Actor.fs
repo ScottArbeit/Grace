@@ -788,8 +788,9 @@ module Reference =
             else
                 state.ClearStateAsync()
 
-        /// Applies one persisted Reference event to this activation's in-memory state.
-        member private this.ApplyEvent(referenceEvent: ReferenceEvent) =
+        /// Applies one persisted Reference event to this activation's in-memory state. The event is published unless
+        /// `publish` is false.
+        member private this.ApplyEvent(referenceEvent: ReferenceEvent, publish: bool) =
             task {
                 let correlationId = referenceEvent.Metadata.CorrelationId
 
@@ -824,7 +825,9 @@ module Reference =
                         do! persistReferenceCreatedThenPublish persistEvent (fun () -> publishReferenceCreatedGraceEvent referenceEvent)
                     | _ ->
                         do! persistEvent ()
-                        do! publishGraceEvent (GraceEvent.ReferenceEvent referenceEvent) referenceEvent.Metadata
+
+                        if publish then
+                            do! publishGraceEvent (GraceEvent.ReferenceEvent referenceEvent) referenceEvent.Metadata
 
                     let graceReturnValue =
                         (GraceReturnValue.Create referenceDto correlationId)
@@ -1014,7 +1017,8 @@ module Reference =
                                 return Ok command
                             else
                                 match command with
-                                | Reveal (operationId, reason) when
+                                | Reveal (operationId, reason)
+                                | RevealWithBranch (operationId, reason) when
                                     revealEventMatchesCommand operationId reason metadata.Principal ResourceVisibility.Public state.State
                                     ->
                                     return Ok command
@@ -1107,7 +1111,8 @@ module Reference =
                     task {
                         match command with
                         | Create _ when createCommandMatchesReference referenceDto command -> return! republishSavedCreatedEvent ()
-                        | Reveal (operationId, reason) when
+                        | Reveal (operationId, reason)
+                        | RevealWithBranch (operationId, reason) when
                             referenceDto.Visibility = ResourceVisibility.Public
                             && revealEventMatchesCommand operationId reason metadata.Principal ResourceVisibility.Public state.State
                             ->
@@ -1198,7 +1203,8 @@ module Reference =
 
                                         this.DeactivateActorOnIdle()
                                         return Ok PhysicalDeleted
-                                    | Reveal (operationId, reason) ->
+                                    | Reveal (operationId, reason)
+                                    | RevealWithBranch (operationId, reason) ->
                                         if String.IsNullOrWhiteSpace operationId then
                                             return Error(GraceError.Create "Reference reveal operationId is required." metadata.CorrelationId)
                                         elif referenceDto.DeletedAt.IsSome then
@@ -1226,7 +1232,14 @@ module Reference =
                             | Ok ReferenceEventType.PhysicalDeleted -> return Ok(referenceReturnValue PhysicalDeleted)
                             | Ok referenceEventType ->
                                 let referenceEvent: ReferenceEvent = { Event = referenceEventType; Metadata = metadata }
-                                return! this.ApplyEvent referenceEvent
+
+                                // The Branch Reveal's own event is the one notification for every Reference it reveals.
+                                let publish =
+                                    match command with
+                                    | RevealWithBranch _ -> false
+                                    | _ -> true
+
+                                return! this.ApplyEvent(referenceEvent, publish)
                             | Error graceError -> return Error graceError
                     }
 

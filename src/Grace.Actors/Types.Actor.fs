@@ -121,6 +121,43 @@ module Types =
             | global.Grace.Types.Repository.RepositoryEventType.PhysicalDeleted -> Some DeletionEnded
             | _ -> None
 
+    /// Chooses which existing References a Branch Reveal makes Public (#1521).
+    module BranchRevealHistory =
+
+        /// Returns the ReferenceId when the Branch Reveal saved at `revealedAt` makes this Reference Public, given the
+        /// Reference's stored events in order.
+        ///
+        /// The Reference's original Created event decides both rules, whatever happened to the Reference since:
+        /// - It was stored strictly before the Branch Reveal. An equal timestamp is outside the cutoff.
+        /// - A PromotionSet didn't create it. Every Reference a PromotionSet creates names that set in the event's links.
+        ///
+        /// A Reference that is already Public or is logically deleted needs no Reveal.
+        let tryGetEligibleReferenceId (revealedAt: NodaTime.Instant) (referenceEvents: global.Grace.Types.Reference.ReferenceEvent array) =
+            match Array.tryHead referenceEvents with
+            | Some { Event = global.Grace.Types.Reference.ReferenceEventType.Created (referenceId, _, _, _, _, _, _, _, _, _, links, _); Metadata = metadata } when
+                metadata.Timestamp < revealedAt
+                && not
+                   <| Seq.exists
+                       (function
+                       | ReferenceLinkType.IncludedInPromotionSet _ -> true
+                       | _ -> false)
+                       links
+                ->
+                let referenceDto =
+                    referenceEvents
+                    |> Array.fold
+                        (fun current referenceEvent ->
+                            current
+                            |> global.Grace.Types.Reference.ReferenceDto.UpdateDto referenceEvent)
+                        global.Grace.Types.Reference.ReferenceDto.Default
+
+                if referenceDto.Visibility = global.Grace.Types.Visibility.ResourceVisibility.Private
+                   && referenceDto.DeletedAt.IsNone then
+                    Some referenceId
+                else
+                    None
+            | _ -> None
+
     /// Plans the Reference cascade of a Branch's delete-related history (#1405). The subscriber carries the plan out when
     /// Service Bus delivers a Branch LogicalDeleted or Undeleted event, and the Branch's physical-deletion reminder reads
     /// it to tell whether the References still need the current delete's cascade.
