@@ -2982,138 +2982,98 @@ type StorageManifestUploadSessionRoutes() =
             )
         }
 
-    /// Verifies the confirm content block upload deletes final CAS when actor rejects after confirm race scenario.
+    /// #1276 1276A: a confirmation commits its final bytes, then the manifest completes without that block. Completion and
+    /// a refused late confirmation through the old grant remove only staging. The final blob is read back unchanged.
+    /// ConfirmContentBlockUploadRejectsTerminalSessionBeforeFinalCasMaterialization covers completion before the PUT.
     [<Test>]
-    member _.ConfirmContentBlockUploadDeletesFinalCasWhenActorRejectsAfterConfirmRace() =
+    member _.FinalBytesOmittedFromTheManifestSurviveCompletionAndALateConfirmation() =
         task {
             let repositoryId = repositoryIds[0]
             let correlationId = generateCorrelationId ()
             let sessionId = Guid.NewGuid()
-            let acceptedPayload = pseudoRandomBytes 220000
-            acceptedPayload[0] <- 9uy
-            let acceptedBlock = encodeBlock acceptedPayload
-            let manifest = manifestFor acceptedPayload acceptedBlock
-            let racingPayload = pseudoRandomBytes (8 * 1024 * 1024)
-            racingPayload[0] <- 10uy
+            let scope = exactUploadScope sessionId
 
-            Guid
-                .NewGuid()
-                .ToByteArray()
-                .CopyTo(racingPayload, 1)
+            /// Random bytes keep both final keys unique to this run.
+            let uniquePayload () = Security.Cryptography.RandomNumberGenerator.GetBytes 220000
 
-            let racingBlock = encodeBlock racingPayload
+            let includedPayload = uniquePayload ()
+            let includedBlock = encodeBlock includedPayload
+            let omittedPayload = uniquePayload ()
+            let omittedBlock = encodeBlock omittedPayload
 
-            let start = Parameters.Storage.StartManifestUploadSessionParameters()
-            setStorageParameters start repositoryId correlationId
-            start.UploadSessionId <- sessionId
-            start.AuthorizedScope <- exactUploadScope sessionId
-            start.FileContentHash <- manifest.FileContentHash
-            start.ExpectedSize <- manifest.Size
-            start.ChunkingSuiteId <- manifest.ChunkingSuiteId
-            start.SamplingPolicySnapshot <- "sdk-no-global-dedupe-v1"
-            start.OperationId <- "start-actor-race"
+            let! started =
+                startManifestUploadSession
+                    repositoryId
+                    correlationId
+                    sessionId
+                    scope
+                    "start-omitted"
+                    (manifestFor includedPayload includedBlock)
+                    "sdk-no-global-dedupe-v1"
 
-            let! startResult = postUploadSessionDecision "/storage/startManifestUploadSession" start
-            let manifest = manifestForStoragePool startResult.ReturnValue.Session.StoragePoolId acceptedPayload acceptedBlock
+            let manifest = manifestForStoragePool started.ReturnValue.Session.StoragePoolId includedPayload includedBlock
 
-            let register = Parameters.Storage.RegisterContentBlockUploadParameters()
-            setStorageParameters register repositoryId correlationId
-            register.UploadSessionId <- sessionId
-            register.AuthorizedScope <- exactUploadScope sessionId
-            register.OperationId <- "register-accepted"
-            register.ContentBlockAddress <- acceptedBlock.Address
-            register.LogicalOffset <- 0L
-            register.LogicalLength <- int64 acceptedPayload.Length
-            register.ExpectedPayloadLength <- int64 acceptedBlock.Payload.Length
+            let! _ =
+                confirmUploadedBlock
+                    repositoryId
+                    correlationId
+                    sessionId
+                    scope
+                    includedBlock
+                    0L
+                    (int64 includedPayload.Length)
+                    "register-included"
+                    "confirm-included"
 
-            let! _ = postUploadSessionDecision "/storage/registerContentBlockUpload" register
+            // The HTTP 200 orders this confirmation, and so its final PUT, before completion.
+            let! _, omitted, uploadUri =
+                confirmUploadedBlockWithRequest
+                    repositoryId
+                    correlationId
+                    sessionId
+                    scope
+                    omittedBlock
+                    (int64 includedPayload.Length)
+                    (int64 omittedPayload.Length)
+                    "register-omitted"
+                    "confirm-omitted"
 
-            let uploadUriParameters = Parameters.Storage.GetContentBlockUploadUriParameters()
-            setStorageParameters uploadUriParameters repositoryId correlationId
-            uploadUriParameters.UploadSessionId <- sessionId
-            uploadUriParameters.ContentBlockAddress <- acceptedBlock.Address
-            uploadUriParameters.AuthorizedScope <- exactUploadScope sessionId
+            let finalBlob = finalContentBlockClientFromUploadUri uploadUri omittedBlock.Address
+            let! committed = finalBlob.GetPropertiesAsync()
 
-            let! uploadUriResponse = Client.PostAsync("/storage/getContentBlockUploadUri", createJsonContent uploadUriParameters)
-            let! uploadUriBody = uploadUriResponse.Content.ReadAsStringAsync()
-            Assert.That(uploadUriResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), uploadUriBody)
+            /// Staging is gone, and the committed final blob is the same blob with the same bytes.
+            let checkStorage step =
+                task {
+                    let! stagingExists = contentBlockExistsAtPlacement uploadUri omitted.StoragePlacement
+                    Assert.That(stagingExists, Is.False, $"Staging {step}")
+                    let! final = finalBlob.DownloadContentAsync()
+                    Assert.That(final.Value.Details.ETag, Is.EqualTo committed.Value.ETag, $"Final ETag {step}")
 
-            let acceptedUploadUri = Uri uploadUriBody
-            let! acceptedUploadETag = uploadContentBlockWithSas acceptedBlock.Payload acceptedUploadUri
+                    Assert.That(
+                        final
+                            .Value
+                            .Content
+                            .ToArray()
+                            .AsSpan()
+                            .SequenceEqual(omittedBlock.Payload),
+                        Is.True,
+                        $"Final bytes {step}"
+                    )
+                }
 
-            let confirm = Parameters.Storage.ConfirmContentBlockUploadParameters()
-            setStorageParameters confirm repositoryId correlationId
-            confirm.UploadSessionId <- sessionId
-            confirm.AuthorizedScope <- exactUploadScope sessionId
-            confirm.OperationId <- "confirm-accepted"
-            confirm.ContentBlockAddress <- acceptedBlock.Address
-            confirm.Payload <- acceptedBlock.Payload
-            confirm.StoragePlacement <- StoragePlacementTestHelpers.contentBlockPlacementFromUri acceptedUploadUri (Some acceptedUploadETag)
+            let! completed = finalizeManifestUpload repositoryId correlationId sessionId scope "finalize-omitted" manifest
+            Assert.That(completed.ReturnValue.Session.LifecycleState, Is.EqualTo(UploadSessionLifecycleState.RetentionPending))
+            do! checkStorage "after completion"
 
-            let! _ = postUploadSessionDecision "/storage/confirmContentBlockUpload" confirm
-
-            let registerRacing = Parameters.Storage.RegisterContentBlockUploadParameters()
-            setStorageParameters registerRacing repositoryId correlationId
-            registerRacing.UploadSessionId <- sessionId
-            registerRacing.AuthorizedScope <- exactUploadScope sessionId
-            registerRacing.OperationId <- "register-racing"
-            registerRacing.ContentBlockAddress <- racingBlock.Address
-            registerRacing.LogicalOffset <- int64 acceptedPayload.Length
-            registerRacing.LogicalLength <- int64 racingPayload.Length
-            registerRacing.ExpectedPayloadLength <- int64 racingBlock.Payload.Length
-
-            let! _ = postUploadSessionDecision "/storage/registerContentBlockUpload" registerRacing
-
-            let racingUploadUriParameters = Parameters.Storage.GetContentBlockUploadUriParameters()
-            setStorageParameters racingUploadUriParameters repositoryId correlationId
-            racingUploadUriParameters.UploadSessionId <- sessionId
-            racingUploadUriParameters.ContentBlockAddress <- racingBlock.Address
-            racingUploadUriParameters.AuthorizedScope <- exactUploadScope sessionId
-
-            let! racingUploadUriResponse = Client.PostAsync("/storage/getContentBlockUploadUri", createJsonContent racingUploadUriParameters)
-            let! racingUploadUriBody = racingUploadUriResponse.Content.ReadAsStringAsync()
-            Assert.That(racingUploadUriResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), racingUploadUriBody)
-
-            let racingUploadUri = Uri racingUploadUriBody
-            let! racingUploadETag = uploadContentBlockWithSas racingBlock.Payload racingUploadUri
-            let racingStagingPlacement = StoragePlacementTestHelpers.contentBlockPlacementFromUri racingUploadUri (Some racingUploadETag)
-
-            let racingConfirm = Parameters.Storage.ConfirmContentBlockUploadParameters()
-            setStorageParameters racingConfirm repositoryId correlationId
-            racingConfirm.UploadSessionId <- sessionId
-            racingConfirm.AuthorizedScope <- exactUploadScope sessionId
-            racingConfirm.OperationId <- "confirm-racing"
-            racingConfirm.ContentBlockAddress <- racingBlock.Address
-            racingConfirm.Payload <- racingBlock.Payload
-            racingConfirm.StoragePlacement <- racingStagingPlacement
-
-            use racingConfirmContent = createJsonContent racingConfirm
-            let racingConfirmTask = Client.PostAsync("/storage/confirmContentBlockUpload", racingConfirmContent)
-
-            let finalize = Parameters.Storage.FinalizeManifestUploadParameters()
-            setStorageParameters finalize repositoryId correlationId
-            finalize.UploadSessionId <- sessionId
-            finalize.AuthorizedScope <- exactUploadScope sessionId
-            finalize.OperationId <- "finalize-during-confirm-race"
-            finalize.Manifest <- manifest
-
-            let! finalizeResult = postUploadSessionDecision "/storage/finalizeManifestUpload" finalize
-            Assert.That(finalizeResult.ReturnValue.Session.LifecycleState, Is.EqualTo(UploadSessionLifecycleState.RetentionPending))
-
-            let! racingResponse = racingConfirmTask
-            let! racingBody = racingResponse.Content.ReadAsStringAsync()
-            Assert.That(racingResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), racingBody)
+            let! _ = restageForConfirmation omitted uploadUri "confirm-late"
+            let! refusal = postUploadSessionBadRequest "/storage/confirmContentBlockUpload" omitted
 
             Assert.That(
-                (deserialize<GraceError> racingBody).Error,
-                Is.AnyOf(
-                    "UploadSession must be active before confirming a ContentBlock upload; current state is RetentionPending.",
-                    "UploadSession is waiting for cleanup and cannot be changed by ConfirmBlockUploaded."
-                )
+                (deserialize<GraceError> refusal).Error,
+                Is.EqualTo("UploadSession must be active before confirming a ContentBlock upload; current state is RetentionPending.")
             )
 
-            let! finalBlockExists = finalContentBlockExistsByAddress racingUploadUri racingBlock.Address
-            Assert.That(finalBlockExists, Is.False)
+            do! checkStorage "after the late confirmation"
         }
 
     /// Verifies the confirm content block upload rejects terminal session before final CAS materialization scenario.
