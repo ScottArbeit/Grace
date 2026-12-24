@@ -1089,6 +1089,141 @@ type UploadSessionRestartActorTests() =
                     Utilities.memoryCache.Remove cacheKey
             })
 
+    /// #1276 through `/storage/claimReuseRanges`: replaying a recorded claim leaves the deadline one hour after its
+    /// admission. One tick before that deadline a new range is claimed. At the deadline the same request is refused,
+    /// after expiry is saved. One activation serves every request, so a deadline moved only in memory is seen too.
+    [<TestCase(false); TestCase(true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member this.HttpClaimAcrossDeadlineAfterReplay(expired: bool) =
+        let stored = storedEvents ()
+
+        this.WithUploadSession stored false (fun activate ->
+            task {
+                let started = SystemClock.Instance.GetCurrentInstant()
+                let mutable now = started
+
+                this.Clock <-
+                    { new IClock with
+                        member _.GetCurrentInstant() = now
+                    }
+
+                let! actor = activate ()
+                let! initial = handle actor start (metadata "start" now)
+
+                let seed: MergeContentBlockPhysicalRanges =
+                    {
+                        OperationId = "shared"
+                        StoragePoolId = storagePoolId
+                        ContentBlockAddress = block.Address
+                        BlockFormatVersion = 1s
+                        StoragePlacement =
+                            {
+                                StorageAccountName = "cas-account"
+                                StorageContainerName = StorageContainerName "cas-container"
+                                ObjectKey = StorageKeys.contentBlockObjectKey block.Address
+                                ETag = Some "existing"
+                            }
+                        Ranges =
+                            [|
+                                { OrdinalStart = 0; OrdinalCount = 1; PhysicalOffset = 0L; PhysicalLength = 10L; ActiveManifestCount = 1 }
+                                { OrdinalStart = 1; OrdinalCount = 1; PhysicalOffset = 10L; PhysicalLength = 10L; ActiveManifestCount = 1 }
+                            |]
+                        ExpectedMetadataVersion = None
+                        RequireMissingMetadata = true
+                        ExpectedRanges = Array.empty
+                        IsFinalizeContribution = false
+                    }
+
+                let! seeded = this.Block.MergePhysicalRanges seed (metadata "shared" now)
+
+                let version =
+                    match seeded with
+                    | Ok value -> value.ReturnValue.Metadata.MetadataVersion
+                    | Error error -> failwith error.Error
+
+                let hints: ContentBlockReuseRangeHint array =
+                    [| 0; 1 |]
+                    |> Array.map (fun ordinal ->
+                        {
+                            StoragePoolId = storagePoolId
+                            ContentBlockAddress = block.Address
+                            OrdinalStart = ordinal
+                            OrdinalCount = 1
+                            MetadataVersion = version
+                        })
+
+                // The handler reads the system clock for discovery expiry, so a refusal here can come only from the session.
+                let discovery =
+                    UploadSessionCommand.IssueDedupeDiscovery
+                        { OperationId = "discovery"; ExpiresAt = started.Plus(Duration.FromHours 3); MinimumReuseRunLength = 1; Hints = hints }
+
+                let! _ = handle actor discovery (metadata "discovery" now)
+
+                /// Claims one hint through the production handler at the session's current time.
+                let claim operationId hint =
+                    let request =
+                        Parameters.Storage.ClaimReuseRangesParameters(OperationId = operationId, DiscoveryOperationId = "discovery", Hints = [| hint |])
+
+                    invokeUpload initial.Session request Grace.Server.Storage.ClaimReuseRanges
+
+                /// Reads the decision out of a successful response.
+                let decision (status: int, body: string) =
+                    Assert.That(status, Is.EqualTo 200, body)
+
+                    Text
+                        .Json
+                        .JsonSerializer
+                        .Deserialize<GraceReturnValue<UploadSessionDecision>>(
+                            body,
+                            Constants.JsonSerializerOptions
+                        )
+                        .ReturnValue
+
+                /// Folds the committed document, independently of the activation.
+                let saved () =
+                    ActorTestHarness.fromCosmosGrainDocument<List<UploadSessionEvent>> (unbox<string> stored.Document.Value)
+                    |> Seq.fold (fun dto e -> UploadSessionDto.UpdateDto e dto) UploadSessionDto.Default
+
+                now <- started.Plus(Duration.FromMinutes 10L)
+                let deadline = now.Plus(Duration.FromHours 1)
+                let! first = claim "claim" hints[0]
+                Assert.That((decision first).WasIdempotentReplay, Is.False)
+                let recorded = stored.Document.Value
+
+                now <- started.Plus(Duration.FromMinutes 40L)
+                let! replay = claim "claim" hints[0]
+                Assert.That((decision replay).WasIdempotentReplay, Is.True)
+                Assert.That(stored.Document.Value, Is.EqualTo recorded, "The replay writes nothing")
+
+                now <- if expired then deadline else deadline.Minus(Duration.FromTicks 1L)
+                let! next = claim "next" hints[1]
+
+                if expired then
+                    let status, body = next
+                    Assert.That(status, Is.EqualTo 400, body)
+                    Assert.That(body, Does.Contain "UploadSession is waiting for cleanup and cannot be changed by ClaimReuseRanges.")
+                    let closed = saved ()
+                    Assert.That(closed.LifecycleState, Is.EqualTo UploadSessionLifecycleState.RetentionPending)
+                    Assert.That(closed.CompletedAt, Is.EqualTo(Some deadline))
+                    Assert.That(closed.ClaimedReuseRanges, Has.Length.EqualTo 1)
+
+                    // The recorded claim still replays, but it reports the closed session and cannot reopen it.
+                    let refused = stored.Document.Value
+                    now <- deadline.Plus(Duration.FromMinutes 1L)
+                    let! late = claim "claim" hints[0]
+                    let late = decision late
+                    Assert.That(late.WasIdempotentReplay, Is.True)
+                    Assert.That(late.Session.LifecycleState, Is.EqualTo UploadSessionLifecycleState.RetentionPending)
+                    let! retry, retryBody = claim "next" hints[1]
+                    Assert.That(retry, Is.EqualTo 400, retryBody)
+                    Assert.That(stored.Document.Value, Is.EqualTo refused, "Neither retry writes")
+                else
+                    Assert.That((decision next).WasIdempotentReplay, Is.False)
+                    let still = saved ()
+                    Assert.That(still.LifecycleState, Is.EqualTo UploadSessionLifecycleState.ClaimingRanges)
+                    Assert.That(still.ClaimedReuseRanges, Has.Length.EqualTo 2)
+            })
+
     /// A previous intent can have the ID that cleanup will use. Check every committed document so a later retry
     /// cannot hide the loss of the intent before the deletion was recorded.
     [<TestCase(false, false, false)>]
