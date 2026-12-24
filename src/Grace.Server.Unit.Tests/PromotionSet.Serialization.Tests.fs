@@ -128,6 +128,111 @@ type IFirstBlockedRepositoryActor =
 /// Exercises the PromotionSet Get response from event replay through Orleans and API serialization.
 type PromotionSetSerializationTests() =
 
+    /// Replacing the inputs clears computed roots from Get while GetEvents keeps the previous computation.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ReplayKeepsSupersededRootsInHistoryAndProjectsOnlyReplacementSteps() =
+        let factory = ActorTestHarness.grainFactory (fun _ _ -> failwith "Replay should not call another grain.")
+
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                let id = Guid.NewGuid()
+                let p = { BranchId = Guid.NewGuid(); ReferenceId = Guid.NewGuid(); DirectoryVersionId = Guid.NewGuid() }
+                let q = { BranchId = Guid.NewGuid(); ReferenceId = Guid.NewGuid(); DirectoryVersionId = Guid.NewGuid() }
+                let events = ResizeArray<PromotionSetEvent>()
+
+                /// Each command has its own correlation ID.
+                let append correlationId event = events.Add({ Event = event; Metadata = EventMetadata.New correlationId "tester" })
+
+                /// Reload a separate copy of the saved history for each activation.
+                let activate () =
+                    task {
+                        let state =
+                            ActorTestHarness.toCosmosGrainDocument events
+                            |> ActorTestHarness.fromCosmosGrainDocument<ResizeArray<Grace.Actors.PromotionSet.StoredPromotionSetEvent>>
+
+                        let storage =
+                            ActorTestHarness.dispatchProxy<IPersistentState<ResizeArray<Grace.Actors.PromotionSet.StoredPromotionSetEvent>>>
+                                (fun methodInfo _ ->
+                                    match methodInfo.Name with
+                                    | "get_RecordExists" -> box true
+                                    | "get_State" -> box state
+                                    | name -> failwith $"Unexpected storage call {name}.")
+
+                        let actor = Grace.Actors.PromotionSet.PromotionSetActor(storage)
+                        ActorTestHarness.attachGrain actor (GrainId.Create("promotionset", string id)) factory ignore
+                        do! actor.OnActivateAsync CancellationToken.None
+                        return actor :> IPromotionSetActor
+                    }
+
+                append
+                    "create"
+                    (Created(
+                        id,
+                        Guid.NewGuid(),
+                        Guid.NewGuid(),
+                        Guid.NewGuid(),
+                        Guid.NewGuid(),
+                        ResourceVisibility.Private,
+                        ResourceOwnership.ContributorOwned,
+                        Option.None
+                    ))
+
+                append "first" (InputPromotionsUpdated [ p ])
+                let! original = activate ()
+                let! initial = original.Get "initial"
+
+                let computed =
+                    { List.exactlyOne initial.Steps with
+                        OriginalBasePromotionReferenceId = Guid.NewGuid()
+                        OriginalBaseDirectoryVersionId = Guid.NewGuid()
+                        ComputedAgainstBaseDirectoryVersionId = Guid.NewGuid()
+                        AppliedDirectoryVersionId = Guid.NewGuid()
+                    }
+
+                append "compute" (StepsUpdated([ computed ], Guid.NewGuid()))
+                append "replace" (InputPromotionsUpdated [ p; q ])
+
+                /// Check the history and the current projection independently on each restart.
+                let replay () =
+                    task {
+                        let! actor = activate ()
+                        let! current = actor.Get "current"
+                        let! history = actor.GetEvents "history"
+                        Assert.That(history.Count, Is.EqualTo(events.Count))
+
+                        for index in 0 .. events.Count - 1 do
+                            Assert.That(history[index].Event, Is.EqualTo(events[index].Event), $"Event {index}")
+                            Assert.That(history[index].Metadata.CorrelationId, Is.EqualTo(events[index].Metadata.CorrelationId))
+
+                        Assert.That(current.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.NotComputed))
+                        Assert.That(current.ComputedAgainstParentTerminalPromotionReferenceId.IsNone, Is.True)
+
+                        Assert.That(
+                            current.Steps
+                            |> List.map (fun step -> step.Order, step.OriginalPromotion),
+                            Is.EqualTo([ 0, p; 1, q ])
+                        )
+
+                        for step in current.Steps do
+                            Assert.That(step.StepId, Is.Not.EqualTo(Guid.Empty))
+                            Assert.That(step.StepId, Is.Not.EqualTo(computed.StepId))
+                            Assert.That(step.OriginalBasePromotionReferenceId, Is.EqualTo(Guid.Empty))
+                            Assert.That(step.OriginalBaseDirectoryVersionId, Is.EqualTo(Guid.Empty))
+                            Assert.That(step.ComputedAgainstBaseDirectoryVersionId, Is.EqualTo(Guid.Empty))
+                            Assert.That(step.AppliedDirectoryVersionId, Is.EqualTo(Guid.Empty))
+
+                        return
+                            current.Steps
+                            |> List.map (fun step -> step.StepId)
+                    }
+
+                let! first = replay ()
+                let! second = replay ()
+                Assert.That(first, Is.Unique)
+                Assert.That(second, Is.EqualTo(first))
+            })
+
     /// A blocked recomputation retains the previous steps and adds a failure reason.
     [<TestCase(false)>]
     [<TestCase(true)>]
