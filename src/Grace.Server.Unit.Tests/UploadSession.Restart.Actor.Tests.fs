@@ -23,9 +23,9 @@ open System.Collections.Generic
 open System.Threading
 open System.Threading.Tasks
 
-/// In-memory object storage for one CAS container: the keys that exist, every key a delete asked for, and the delete
+/// In-memory object storage for one container: the keys that exist, every key a delete asked for, and the delete
 /// calls (counted from one) that fail the way Azure reports a failed request.
-type private InMemoryStagingStore(existing: string seq) =
+type internal InMemoryStagingStore(existing: string seq) =
     member val Existing = HashSet<string>(existing, StringComparer.Ordinal)
     member val Read: string -> byte array = fun _ -> failwith "Unexpected download" with get, set
     member val Put: string -> byte array -> unit = fun _ _ -> failwith "Unexpected upload" with get, set
