@@ -68,10 +68,8 @@ type BranchRevealHistoryTests() =
     let eventAt timestamp correlationId (eventType: ReferenceEventType) : ReferenceEvent =
         { Event = eventType; Metadata = { EventMetadata.New correlationId "user:writer" with Timestamp = timestamp } }
 
-    /// Builds the Created event of a Reference on the Branch.
-    let created (visibility: ResourceVisibility) (referenceType: ReferenceType) (links: ReferenceLinkType list) timestamp =
-        let referenceId = Guid.NewGuid()
-
+    /// Builds the Created event of a Reference on the Branch with the given ReferenceId.
+    let createdAs (referenceId: ReferenceId) (visibility: ResourceVisibility) (referenceType: ReferenceType) (links: ReferenceLinkType list) timestamp =
         let createdEvent =
             eventAt
                 timestamp
@@ -94,6 +92,9 @@ type BranchRevealHistoryTests() =
         createdEvent.Metadata.Properties[ "InheritedVisibility" ] <- $"{visibility}"
         createdEvent.Metadata.Properties[ "InheritedOwnership" ] <- $"{ResourceOwnership.ContributorOwned}"
         createdEvent
+
+    /// Builds the Created event of a Reference on the Branch with a new ReferenceId.
+    let created visibility referenceType links timestamp = createdAs (Guid.NewGuid()) visibility referenceType links timestamp
 
     let privateSave = created ResourceVisibility.Private ReferenceType.Save []
     let beforeReveal = revealedAt.PlusNanoseconds(-1L)
@@ -829,6 +830,109 @@ type BranchRevealHistoryTests() =
                     )
 
                     Assert.That((after.Value.LatestCommit.ReferenceId, after.Value.LatestCommit.Visibility), Is.EqualTo((commitId, ResourceVisibility.Public))))
+            )
+        }
+
+    /// A Commit is revealed, alone or with its Branch, and is then the Reference updated last. The Branch's latest
+    /// Reference stays the one created last, and the higher ReferenceId when the Commit and the Save were created at the
+    /// same instant. The active Branch, the same Branch after an exact retry of the Commit, a new activation, and a new
+    /// activation whose first request is that retry all answer the same.
+    [<TestCase(false, "10000000-1521-4000-8000-000000000001", 2L, false);
+      TestCase(false, "10000000-1521-4000-8000-000000000001", 0L, false);
+      TestCase(false, "f0000000-1521-4000-8000-000000000001", 0L, true);
+      TestCase(true, "10000000-1521-4000-8000-000000000001", 2L, false);
+      TestCase(true, "10000000-1521-4000-8000-000000000001", 0L, false);
+      TestCase(true, "f0000000-1521-4000-8000-000000000001", 0L, true);
+      Category(ActorTestHarness.InProcessGrains);
+      Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.TheLatestReferenceStaysTheOneCreatedLast(withBranch: bool, commitIdentity: string, saveNanosecondsLater: int64, commitIsLatest: bool) =
+        task {
+            let commitId = Guid.Parse commitIdentity
+            let saveId = Guid.Parse "80000000-1521-4000-8000-000000000001"
+            let commit = stored [ createdAs commitId ResourceVisibility.Private ReferenceType.Commit [] beforeReveal ]
+            let save = stored [ createdAs saveId ResourceVisibility.Private ReferenceType.Save [] (beforeReveal.PlusNanoseconds saveNanosecondsLater) ]
+            let documents = [ commit; save ]
+            let createdBefore = documents |> List.map (eventsOf >> List.head)
+            let branch = branchDocument ()
+            let answers = List<string * BranchDto>()
+
+            let get (branchActor: Grace.Actors.Interfaces.IBranchActor) step =
+                task {
+                    let! read = branchActor.Get step
+                    answers.Add((step, read))
+                }
+
+            /// Sends the Branch the same Commit command again, as a caller whose first answer was lost does.
+            let retryCommit (branchActor: Grace.Actors.Interfaces.IBranchActor) correlationId =
+                task {
+                    let dto = project (eventsOf commit)
+
+                    let! retried =
+                        branchActor.Handle
+                            (BranchCommand.Commit(commitId, dto.DirectoryId, dto.Sha256Hash, dto.Blake3Hash, dto.ReferenceText, None))
+                            (EventMetadata.New correlationId revealedBy)
+
+                    Assert.That(Result.isOk retried, Is.True, $"{retried}")
+                }
+
+            do!
+                withGrains (RecordingServiceBusSender 0) branch (keyed documents) caughtUp (fun branchActor reference ->
+                    task {
+                        do! get branchActor "before the Reveal"
+
+                        if withBranch then
+                            let! answer = deliver (GraceEvent.BranchEvent branchReveal)
+                            Assert.That(answer, Is.EqualTo "Ok")
+                        else
+                            let! revealed =
+                                (reference commitId).Handle (ReferenceCommand.Reveal("one-reference", "test")) (EventMetadata.New "one-reference" revealedBy)
+
+                            Assert.That(Result.isOk revealed, Is.True, $"{revealed}")
+
+                        do! get branchActor "after the Reveal"
+                        do! retryCommit branchActor "retry-active"
+                        do! get branchActor "after the retry"
+                    }
+                    :> Task)
+
+            do! withGrains (RecordingServiceBusSender 0) branch (keyed documents) caughtUp (fun branchActor _ -> get branchActor "new activation")
+
+            do!
+                withGrains (RecordingServiceBusSender 0) branch (keyed documents) caughtUp (fun branchActor _ ->
+                    task {
+                        do! retryCommit branchActor "retry-new-activation"
+                        do! get branchActor "retry on a new activation"
+                    }
+                    :> Task)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(answers, Has.Count.EqualTo 5)
+
+                    for step, answer in answers do
+                        Assert.That(answer.LatestReference.ReferenceId, Is.EqualTo(if commitIsLatest then commitId else saveId), step)
+                        Assert.That((answer.LatestCommit.ReferenceId, answer.LatestSave.ReferenceId), Is.EqualTo((commitId, saveId)), step)
+                        Assert.That(answer.BasedOn.ReferenceId, Is.EqualTo((snd answers[0]).BasedOn.ReferenceId), step)
+
+                        // An ordinary Reveal of a Commit doesn't tell the active Branch, which learns it at its next rebuild.
+                        let knowsTheReveal =
+                            step <> "before the Reveal"
+                            && (withBranch || step <> "after the Reveal")
+
+                        if knowsTheReveal then
+                            Assert.That(answer.LatestCommit.Visibility, Is.EqualTo ResourceVisibility.Public, step)
+
+                    Assert.That(reveals commit, Is.EqualTo 1)
+                    Assert.That(commit.Writes, Is.EqualTo 1, "Only the Reveal wrote the Commit.")
+                    Assert.That(branch.Writes, Is.Zero)
+
+                    Assert.That(
+                        documents
+                        |> List.map (eventsOf >> List.head)
+                        |> Grace.Shared.Utilities.serialize,
+                        Is.EqualTo(Grace.Shared.Utilities.serialize createdBefore),
+                        "The Created events are unchanged."
+                    ))
             )
         }
 

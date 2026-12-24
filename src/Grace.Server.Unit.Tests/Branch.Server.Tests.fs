@@ -316,6 +316,7 @@ type BranchActorReferenceRetryTests() =
             Blake3Hash = blake3Hash
             ReferenceType = ReferenceType.Commit
             ReferenceText = referenceText
+            CreatedAt = timestamp
             UpdatedAt = Some timestamp
         }
 
@@ -615,6 +616,72 @@ type BranchActorReferenceRetryTests() =
         Assert.That(recovered.LatestCommit, Is.EqualTo(newerCommit))
         Assert.That(recovered.LatestReference, Is.EqualTo(newerCommit))
         Assert.That(recovered.ShouldRecomputeLatestReferences, Is.False)
+
+    /// A Commit is revealed after a Save was made, so it has the later UpdatedAt. Both ways the Branch chooses its latest
+    /// Reference, an exact retry of the Commit and a rebuild, go by creation instead (#1521): the newer one wins, and the
+    /// higher ReferenceId wins when both were created at the same instant. The retry still refreshes the Commit slot.
+    [<TestCase("10000000-1521-4000-8000-000000000001", 60, false);
+      TestCase("f0000000-1521-4000-8000-000000000001", 60, false);
+      TestCase("10000000-1521-4000-8000-000000000001", 0, false);
+      TestCase("f0000000-1521-4000-8000-000000000001", 0, true)>]
+    member _.RevealingACommitDoesNotChangeWhichReferenceIsLatest(commitIdentity: string, saveSecondsLater: int, commitIsLatest: bool) =
+        task {
+            let privateCommit = persistedCommitAt (Guid.Parse commitIdentity) earlier
+            let save = saveAt "80000000-1521-4000-8000-000000000001" (earlier.Plus(Duration.FromSeconds(int64 saveSecondsLater)))
+            let revealedCommit = { privateCommit with Visibility = ResourceVisibility.Public; UpdatedAt = Some(later.Plus(Duration.FromHours 1)) }
+            let expected = if commitIsLatest then revealedCommit else save
+
+            for latestBefore in [ save; privateCommit ] do
+                let current = { branchProjection latestBefore privateCommit with LatestSave = save }
+                let afterCommitRetry, _ = reconcileReferenceProjection current revealedCommit
+                let afterBothRetries, _ = reconcileReferenceProjection afterCommitRetry save
+
+                Assert.That(afterBothRetries.LatestReference, Is.EqualTo expected, $"Retries starting from the {latestBefore.ReferenceType}.")
+                Assert.That(afterCommitRetry.LatestCommit, Is.EqualTo revealedCommit)
+                Assert.That(afterBothRetries.LatestSave, Is.EqualTo save)
+
+            for referenceTypes in
+                [
+                    [|
+                        ReferenceType.Commit
+                        ReferenceType.Save
+                    |]
+                    [|
+                        ReferenceType.Save
+                        ReferenceType.Commit
+                    |]
+                ] do
+                let! rebuilt, reads =
+                    projectWith
+                        BranchDto.Default
+                        None
+                        owningBranch
+                        referenceTypes
+                        [
+                            ReferenceType.Commit, revealedCommit
+                            ReferenceType.Save, save
+                        ]
+                        []
+
+                Assert.That(rebuilt.LatestReference, Is.EqualTo expected, $"Rebuild reading {referenceTypes[0]} first.")
+                Assert.That((rebuilt.LatestCommit, rebuilt.LatestSave), Is.EqualTo((revealedCommit, save)))
+                Assert.That(reads, Is.Empty)
+        }
+
+    /// When the Branch's latest Reference is itself revealed, an exact retry replaces the Branch's Private copy with the
+    /// stored Public one and asks for a rebuild. A Tag has no slot of its own, so only LatestReference can show this.
+    [<Test>]
+    member _.RetryRefreshesTheLatestReferencesOwnCopy() =
+        let privateTag = { persistedCommitAt referenceId earlier with ReferenceType = ReferenceType.Tag }
+        let revealedTag = { privateTag with Visibility = ResourceVisibility.Public; UpdatedAt = Some later }
+        let recovered, changed = reconcileReferenceProjection (branchProjection privateTag ReferenceDto.Default) revealedTag
+
+        Assert.That(recovered.LatestReference, Is.EqualTo revealedTag)
+        Assert.That((changed, recovered.ShouldRecomputeLatestReferences), Is.EqualTo((true, true)))
+
+        let repeated, changedAgain = reconcileReferenceProjection { recovered with ShouldRecomputeLatestReferences = false } revealedTag
+        Assert.That(repeated.LatestReference, Is.EqualTo revealedTag)
+        Assert.That(changedAgain, Is.False)
 
     /// Verifies stable Reference reuse with different Commit data remains rejected.
     [<Test>]

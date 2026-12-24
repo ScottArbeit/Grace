@@ -242,7 +242,9 @@ module Branch =
         | ExternalCreated (referenceDto, _, _, _, _) -> Some referenceDto
         | _ -> None
 
-    /// Reconciles one successfully republished durable Reference into missing or older Branch projection slots.
+    /// Reconciles one successfully republished durable Reference into missing or older Branch projection slots. The slot of
+    /// its own type takes the Reference updated last. LatestReference takes the Reference created last, as a rebuild does,
+    /// so revealing an old Reference doesn't make it the latest (#1521).
     let internal reconcileReferenceProjection (branchDto: BranchDto) (referenceDto: ReferenceDto) =
         let shouldAdvance (currentReference: ReferenceDto) =
             if currentReference.ReferenceId = ReferenceId.Empty then
@@ -253,7 +255,14 @@ module Branch =
                 | Some currentTimestamp, Some referenceTimestamp -> referenceTimestamp > currentTimestamp
                 | _ -> false
 
-        let advanceLatestReference = shouldAdvance branchDto.LatestReference
+        let advanceLatestReference =
+            if branchDto.LatestReference.ReferenceId = referenceDto.ReferenceId then
+                // The same Reference: only its stored state can be newer than the Branch's copy.
+                shouldAdvance branchDto.LatestReference
+            else
+                branchDto.LatestReference.ReferenceId = ReferenceId.Empty
+                || isNewerReference referenceDto branchDto.LatestReference
+
         let mutable recovered = branchDto
         let mutable typedProjectionChanged = false
 
@@ -635,7 +644,8 @@ module Branch =
 
                 typeIndex <- typeIndex + 1
 
-            // The latest Reference of any type.
+            // The latest Reference of any type is the one created last, as the latest-Reference query orders them. Revealing
+            // an old Reference updates it and doesn't make it the latest (#1521).
             let latestReference =
                 selectedReferences
                     .Where(fun referenceDto ->
@@ -646,7 +656,8 @@ module Branch =
                         | Some referenceDto -> [| referenceDto |]
                         | None -> Array.Empty<ReferenceDto>()
                     )
-                    .OrderByDescending(fun referenceDto -> referenceDto.UpdatedAt)
+                    .OrderByDescending(fun referenceDto -> referenceDto.CreatedAt)
+                    .ThenByDescending(fun referenceDto -> referenceDto.ReferenceId)
                     .FirstOrDefault(durableBranchDto.BasedOn)
 
             newBranchDto <- { newBranchDto with LatestReference = latestReference }
