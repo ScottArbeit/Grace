@@ -78,18 +78,26 @@ type InMemoryBlobHandler() =
     override this.Send(request, _) = this.Answer request
     override this.SendAsync(request, _) = Task.FromResult(this.Answer request)
 
-/// Covers the recursive DirectoryVersion cache's cleanup when Blob storage refuses the delete (#1401).
+/// Covers the recursive DirectoryVersion cache's cleanup when one of its steps fails or its Reminder is unusable (#1401).
 type DirectoryVersionCacheCleanupActorTests() =
 
-    /// #1401: reclaim clears a DirectoryVersion before its `DeleteCachedState` Reminder is delivered, and the first delete
-    /// of its cache fails. The Reminder stays stored, and its next delivery deletes that cache and no other blob.
+    /// #1401: reclaim clears a DirectoryVersion before its `DeleteCachedState` Reminder is delivered, and one step of the
+    /// first delivery fails. The Reminder stays stored, unchanged, and its next delivery finishes the cleanup without
+    /// touching another blob.
+    ///
+    /// - "cache delete": Blob storage refuses the delete, so the cache is still there for the next delivery.
+    /// - "reminder delete": the cache is deleted, then storage rejects the Reminder's own delete because its ETag is stale.
+    ///   The next delivery finds the cache already gone, which counts as done.
     ///
     /// Real: the recursive read that writes the cache and schedules the Reminder, the reclaim that clears the state, the
     /// reminder service's delivery, the Reminder and DirectoryVersion grains, and the Blob SDK. Simulated: grain storage,
-    /// Blob responses, the Repository grain, and elapsed time. Every grain call gets a new activation, so only stored
+    /// Blob responses, the Repository grain, and elapsed time. Every grain lookup gets a new activation, so only stored
     /// documents carry over from one step to the next.
-    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.AFailedCacheDeleteAfterReclaimIsRetriedFromItsStoredReminder() =
+    [<TestCase("cache delete"); TestCase("reminder delete")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AFailedCacheCleanupAfterReclaimIsRetriedFromItsStoredReminder(failedStep: string) =
+        let reminderDeleteFails = (failedStep = "reminder delete")
+
         let repository =
             { RepositoryDto.Default with
                 OwnerId = Guid.NewGuid()
@@ -168,15 +176,27 @@ type DirectoryVersionCacheCleanupActorTests() =
             let grain = Grace.Actors.DirectoryVersion.DirectoryVersionActor(directoryVersionDocument.Activate(), noRelationships)
             box (activate grain "directoryversion" directoryVersionId) :?> IDirectoryVersionActor
 
+        /// Runs once, when the cleanup next reads its Repository. By then the delivery has activated the Reminder, and the
+        /// cache isn't deleted yet.
+        let onNextRepositoryRead = ref ignore
+
         let repositoryGrain =
             ActorTestHarness.dispatchProxy<IRepositoryActor> (fun methodInfo _ ->
                 match methodInfo.Name with
-                | "Get" -> box (Task.FromResult repository)
+                | "Get" ->
+                    let run = onNextRepositoryRead.Value
+                    onNextRepositoryRead.Value <- ignore
+                    run ()
+                    box (Task.FromResult repository)
                 | name -> failwith $"Unexpected Repository call {name}.")
+
+        /// The interface of every grain asked for, in order.
+        let grainsAskedFor = ResizeArray<string>()
 
         factory.Value <-
             ActorTestHarness.grainFactory (fun grainInterface key ->
                 let key = unbox<Guid> key
+                grainsAskedFor.Add grainInterface.Name
 
                 if grainInterface = typeof<IReminderActor> then
                     box (activate (Grace.Actors.Reminder.ReminderActor((reminderDocument key).Activate())) "reminder" key)
@@ -236,18 +256,62 @@ type DirectoryVersionCacheCleanupActorTests() =
                     Assert.That(directoryVersionDocument.Document.IsNone, Is.True, "Reclaim cleared the DirectoryVersion.")
                     Assert.That(blobs.Blobs, Does.Contain cachePath, "Reclaim leaves the cache to its own Reminder.")
 
-                    blobs.FailDeletes <- true
-                    let! refused = Grace.Server.ReminderService.deliverDueReminder reminderId "first-delivery"
-                    Assert.That(Result.isError refused, Is.True, "A refused delete is not reported as done.")
+                    let writesBefore = document.Writes
+
+                    let readByOneDelivery =
+                        [
+                            nameof IReminderActor
+                            nameof IDirectoryVersionActor
+                            nameof IRepositoryActor
+                        ]
+
+                    grainsAskedFor.Clear()
+
+                    if reminderDeleteFails then
+                        document.EnforceEtag <- true
+                        // The delivery already holds the Reminder's ETag, so moving the stored version makes it stale.
+                        onNextRepositoryRead.Value <- fun () -> document.Version <- document.Version + 1L
+                    else
+                        blobs.FailDeletes <- true
+
+                    let! first =
+                        task {
+                            try
+                                let! answer = Grace.Server.ReminderService.deliverDueReminder reminderId "first-delivery"
+                                return Choice1Of2 answer
+                            with
+                            | ex -> return Choice2Of2 ex
+                        }
+
+                    TestContext.Out.WriteLine $"The first delivery ended with %A{first}"
+
+                    match first with
+                    | Choice1Of2 answer ->
+                        Assert.That(reminderDeleteFails, Is.False, $"A rejected Reminder delete is not swallowed: {answer}.")
+                        Assert.That(Result.isError answer, Is.True, "A refused delete is not reported as done.")
+                    | Choice2Of2 ex ->
+                        Assert.That(reminderDeleteFails, Is.True, $"A refused cache delete is answered, not thrown: {ex}")
+                        Assert.That(ex, Is.InstanceOf<Orleans.Storage.InconsistentStateException>(), "Storage's rejection reaches the reminder service.")
+
+                    let clearsRejected = if reminderDeleteFails then 1 else 0
                     Assert.That(blobs.Deletes, Is.EqualTo([ cachePath ]), "The first delivery asked for this DirectoryVersion's cache.")
+                    Assert.That(blobs.Blobs.Contains cachePath, Is.EqualTo(not reminderDeleteFails), "The cache is gone only if Blob storage deleted it.")
+                    Assert.That(blobs.Blobs, Does.Contain otherCachePath, "The other cache is still there.")
                     Assert.That(document.Document, Is.EqualTo(Some(box scheduled)), "The Reminder is still stored, unchanged.")
+                    Assert.That(document.Writes, Is.EqualTo writesBefore, "Nothing rewrote the Reminder.")
+                    Assert.That((document.ClearAttempts, document.RejectedClears), Is.EqualTo((clearsRejected, clearsRejected)))
+                    Assert.That(grainsAskedFor, Is.EqualTo readByOneDelivery, "The cleanup reads no Branch.")
 
                     blobs.FailDeletes <- false
+                    grainsAskedFor.Clear()
                     let! retried = Grace.Server.ReminderService.deliverDueReminder reminderId "second-delivery"
+                    TestContext.Out.WriteLine $"The second delivery answered %A{retried}"
                     Assert.That(Result.isOk retried, Is.True, $"The retry answered {retried}.")
                     Assert.That(blobs.Deletes, Is.EqualTo([ cachePath; cachePath ]), "The retry asked for the same cache.")
                     Assert.That(blobs.Blobs, Is.EquivalentTo([ otherCachePath ]), "Only this DirectoryVersion's cache is gone.")
                     Assert.That(document.Document.IsNone, Is.True, "The Reminder is deleted after the cache.")
+                    Assert.That((document.ClearAttempts, document.RejectedClears), Is.EqualTo((clearsRejected + 1, clearsRejected)))
+                    Assert.That(grainsAskedFor, Is.EqualTo readByOneDelivery, "The retry reads no Branch.")
                 finally
                     Utilities.memoryCache.Remove containerKey
             })
