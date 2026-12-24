@@ -114,7 +114,8 @@ module Repository =
             (new Option<RepositoryType>(
                 OptionName.Visibility,
                 Required = true,
-                Description = "The default visibility for new RepositoryOwned Branches. Existing Branches and permissions stay the same.",
+                Description =
+                    "Changing a Private Repository to Public also publishes its existing default Branch. Changing to Private leaves existing Branch visibility as it is. Other Branches and permissions stay the same.",
                 Arity = ArgumentArity.ExactlyOne
             ))
                 .AcceptOnlyFromAmong(RepositoryType.Names)
@@ -2208,10 +2209,7 @@ module Repository =
         repositoryCommand.Subcommands.Add(getBranchesCommand)
 
         let setVisibilityCommand =
-            new Command(
-                "set-visibility",
-                Description = "Sets the default visibility for new RepositoryOwned Branches without changing existing Branches or permissions."
-            )
+            new Command("set-visibility", Description = "Sets Repository visibility, the default for new RepositoryOwned Branches.")
             |> addOption Options.visibility
             |> addCommonOptions
 
