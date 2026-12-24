@@ -316,6 +316,115 @@ type SaveBoundaryActorTests() =
             Assert.That(cache.TryGetValue(keyB) |> fst, Is.False)
         }
 
+    /// Issue #1364: after an accurate Create, the DirectoryVersion actor refuses the same stored content with a different
+    /// declared Size and stores no Created event for it.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.CreateStoresNothingWhenOnlyTheDeclaredSizeIsWrong() =
+        task {
+            let bytes = Array.init 100 byte
+            use original = new MemoryStream(bytes)
+            let! sha, blake = Services.computeHashesForFile original "/stored.bin"
+
+            let repository =
+                { Grace.Types.Repository.RepositoryDto.Default with
+                    RepositoryId = repositoryId
+                    StorageAccountName = StorageAccountName "offline-changed-size"
+                }
+
+            let container = WholeFileContainer()
+            let cache = Utilities.memoryCache
+            let key = $"Con:{repository.StorageAccountName}-{repository.RepositoryId}"
+            let factory = ActorTestHarness.grainFactory (fun grainInterface _ -> failwith $"Unexpected grain {grainInterface.Name}.")
+
+            // The Repository's latest validated DirectoryVersion, as the actor's Cosmos query returns it.
+            let latest = Grace.Actors.Services.DirectoryVersionEventValue()
+
+            let cosmos =
+                Grace.Server.Unit.Tests.RecordingCosmosContainer (fun _ ->
+                    [
+                        Ok [| if latest.State.Length > 0 then box latest |]
+                    ])
+
+            /// Sends Create for the stored content with `size` declared, and returns the answer and the events it stored.
+            let create size =
+                task {
+                    let file = FileVersion.CreateWithHashes "/stored.bin" sha blake String.Empty true size
+
+                    container.Blobs[
+                        StorageKeys.wholeFileContentObjectKey file
+                    ] <- bytes
+
+                    let directoryVersion = hashedDirectory (Guid.NewGuid()) (RelativePath "/") [] [ file ]
+
+                    let document =
+                        StoredGrainDocument<List<Grace.Types.DirectoryVersion.DirectoryVersionEvent>>(
+                            (fun events -> box (events.ToArray())),
+                            (fun stored -> List<_>(unbox<Grace.Types.DirectoryVersion.DirectoryVersionEvent array> stored)),
+                            (fun () -> List<_>())
+                        )
+
+                    let grain = DirectoryVersionActor.DirectoryVersionActor(document.Activate(), Unchecked.defaultof<_>)
+
+                    let grainId =
+                        Orleans.Runtime.GrainId.Create(
+                            Orleans.Runtime.GrainType.Create "directoryversion",
+                            Orleans.Runtime.GrainIdKeyExtensions.CreateGuidKey directoryVersion.DirectoryVersionId
+                        )
+
+                    ActorTestHarness.attachGrain grain grainId factory ignore
+                    do! grain.OnActivateAsync Threading.CancellationToken.None
+
+                    let! answer =
+                        (grain :> Grace.Actors.Interfaces.IDirectoryVersionActor)
+                            .Handle
+                            (Grace.Types.DirectoryVersion.DirectoryVersionCommand.Create(directoryVersion, repository))
+                            (metadata $"corr-size-{size}")
+
+                    let stored =
+                        document.Document
+                        |> Option.map unbox<Grace.Types.DirectoryVersion.DirectoryVersionEvent array>
+                        |> Option.defaultValue Array.empty
+
+                    return answer, stored
+                }
+
+            do!
+                ActorTestHarness.withActorContext factory (fun () ->
+                    task {
+                        let previousProvider = Grace.Actors.Context.actorStateStorageProvider
+                        let previousContainer = Grace.Actors.Context.cosmosContainer
+
+                        try
+                            Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
+                            Grace.Actors.Context.setCosmosContainer cosmos
+
+                            Microsoft.Extensions.Caching.Memory.CacheExtensions.Set(cache, key, container :> Azure.Storage.Blobs.BlobContainerClient)
+                            |> ignore
+
+                            let! accurate, accurateEvents = create 100L
+                            Assert.That(Result.isOk accurate, Is.True, $"The accurate Create answered {accurate}.")
+
+                            match accurateEvents with
+                            | [| { Event = Grace.Types.DirectoryVersion.DirectoryVersionEventType.Created stored } |] ->
+                                Assert.That(stored.Files[0].Size, Is.EqualTo 100L)
+                            | other -> Assert.Fail($"Expected one stored Created event, got {other.Length} events.")
+
+                            latest.State <- accurateEvents
+
+                            let! wrong, wrongEvents = create 101L
+                            Assert.That(wrongEvents, Is.Empty, "A Create that declares the wrong Size must store nothing.")
+
+                            match wrong with
+                            | Ok _ -> Assert.Fail("A Create that declares the wrong Size must be refused.")
+                            | Error error -> Assert.That(error.Error, Does.Contain "size mismatch (declared 101 bytes, decoded 100 bytes)")
+                        finally
+                            cache.Remove key
+                            Grace.Actors.Context.setActorStateStorageProvider previousProvider
+                            Grace.Actors.Context.setCosmosContainer previousContainer
+                    }
+                    :> Task)
+        }
+
     /// Verifies that directory Version Whole File Validation Set Ignores Finalized Manifest Backed Files.
     [<Test>]
     member _.DirectoryVersionWholeFileValidationSetIgnoresFinalizedManifestBackedFiles() =
