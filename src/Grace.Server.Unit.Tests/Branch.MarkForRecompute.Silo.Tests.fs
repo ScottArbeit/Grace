@@ -2066,3 +2066,523 @@ type BranchMarkForRecomputeSiloTests() =
                         }
                 )
         }
+
+/// Reveals one contributor's accepted private work through the real HTTP handlers and reads the result back as other
+/// callers. Issue #1252, decision 7: an eligible private terminal Reference on a Public Branch of a Public Repository
+/// becomes public, and nothing else does.
+///
+/// Real: the PromotionSet Apply, Branch.RevealReference and read handlers, the permission checks, and the Branch,
+/// Reference, PromotionSet, PromotionQueue and AccessControl grains in one Orleans silo with serialized storage.
+/// Substituted: the Repository and DirectoryVersion grains, and Cosmos queries, which are answered from the silo's stored
+/// Reference documents. There is no broker, so this proves nothing about publication.
+[<NonParallelizable>]
+type ReferenceRevealSiloTests() =
+    let ownerId = Guid.NewGuid()
+    let organizationId = Guid.NewGuid()
+    let repositoryId = Guid.NewGuid()
+    let branchId = Guid.NewGuid()
+
+    /// Calls one handler as `caller` and returns the status and body.
+    let post (services: IServiceProvider) (caller: string) (handler: HttpHandler) parameters =
+        task {
+            let context = DefaultHttpContext(RequestServices = services)
+
+            context.User <-
+                ClaimsPrincipal(
+                    ClaimsIdentity(
+                        [
+                            Claim("grace_user_id", caller)
+                            Claim(ClaimTypes.Name, caller)
+                        ],
+                        "test"
+                    )
+                )
+
+            context.Items[ Grace.Shared.Constants.CorrelationId ] <- generateCorrelationId ()
+
+            context.Items[ nameof GraceIds ] <-
+                { GraceIds.Default with
+                    OwnerId = ownerId
+                    OwnerIdString = string ownerId
+                    OrganizationId = organizationId
+                    OrganizationIdString = string organizationId
+                    RepositoryId = repositoryId
+                    RepositoryIdString = string repositoryId
+                    BranchId = branchId
+                    BranchIdString = string branchId
+                    HasOwner = true
+                    HasOrganization = true
+                    HasRepository = true
+                    HasBranch = true
+                }
+
+            context.Request.Method <- "POST"
+            context.Request.ContentType <- "application/json"
+            context.Request.Body <- new IO.MemoryStream(Text.Encoding.UTF8.GetBytes(serialize parameters))
+            context.Response.Body <- new IO.MemoryStream()
+            let! answer = Grace.Server.Unit.Tests.EntityNotFoundAnswers.run handler context
+            return answer.Status, answer.Body
+        }
+
+    /// Calls one handler that must succeed and returns only its value, without the echoed request parameters.
+    let read services caller handler parameters : Task<'T> =
+        task {
+            let! status, body = post services caller handler parameters
+            Assert.That(status, Is.EqualTo(200), $"{caller}: {body}")
+
+            return
+                (deserialize<GraceReturnValue<'T>> body)
+                    .ReturnValue
+        }
+
+    /// The Reveal route's guard and handler, composed as Startup composes them.
+    let revealRoute: HttpHandler =
+        Grace.Server.Branch.HiddenBranchCommandAsMissing
+        >=> Grace.Server.Security.AuthorizationMiddleware.requiresAnyPermission
+            [
+                Operation.BranchAdmin
+                Operation.BranchWrite
+            ]
+            (fun _ -> Task.FromResult(Resource.Branch(ownerId, organizationId, repositoryId, branchId)))
+        >=> Grace.Server.Branch.RevealReference
+
+    /// The author reveals their accepted terminal while another contributor's newer accepted terminal stays private.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AuthorRevealsAcceptedTerminalWithoutDisclosingOtherPrivateWork() =
+        task {
+            use! silo = InProcessSilo.Start(TimeSpan.FromSeconds 30.0)
+            let grains = silo.GrainFactory
+            let referenceGrainId (id: ReferenceId) = grains.GetGrain<IReferenceActor>(id).GetGrainId()
+
+            let promotionSetGrainId (id: PromotionSetId) =
+                grains
+                    .GetGrain<IPromotionSetActor>(id)
+                    .GetGrainId()
+
+            // The Branch's current public Promotion, which both PromotionSets were computed against.
+            let earlierEvents =
+                (RecordedReferenceStorage.storedRow
+                    { ReferenceDto.Default with
+                        ReferenceId = Guid.NewGuid()
+                        OwnerId = ownerId
+                        OrganizationId = organizationId
+                        RepositoryId = repositoryId
+                        BranchId = branchId
+                        DirectoryId = Guid.NewGuid()
+                        Sha256Hash = Sha256Hash "earlier-sha256"
+                        Blake3Hash = Blake3Hash "earlier-blake3"
+                        ReferenceType = ReferenceType.Promotion
+                        ReferenceText = ReferenceText "earlier"
+                        CreatedAt = getCurrentInstant().Minus(Duration.FromHours 1)
+                    })
+                    .State
+
+            let earlier =
+                earlierEvents
+                |> Array.fold (fun dto event -> ReferenceDto.UpdateDto event dto) ReferenceDto.Default
+
+            Assert.That(earlier.Visibility, Is.EqualTo(ResourceVisibility.Public))
+            silo.Storage.Seed(referenceGrainId earlier.ReferenceId, List<ReferenceEvent>(earlierEvents))
+
+            let branchCreated: BranchEvent =
+                let metadata = EventMetadata.New "branch-created" Grace.Shared.Constants.GraceSystemUser
+                metadata.Properties[ "basedOnReferenceDto" ] <- serialize earlier
+
+                {
+                    Event =
+                        BranchEventType.Created(
+                            branchId,
+                            BranchName "main",
+                            Grace.Shared.Constants.DefaultParentBranchId,
+                            earlier.ReferenceId,
+                            ownerId,
+                            organizationId,
+                            repositoryId,
+                            [| ReferenceType.Promotion |],
+                            ResourceVisibility.Public,
+                            ResourceOwnership.RepositoryOwned,
+                            UserId String.Empty
+                        )
+                    Metadata = metadata
+                }
+
+            silo.Storage.Seed(
+                grains
+                    .GetGrain<IBranchActor>(branchId)
+                    .GetGrainId(),
+                List<BranchEvent>([ branchCreated ])
+            )
+
+            /// Seeds one contributor's private, computed PromotionSet and names the terminal its Apply will create.
+            let seedPrivateWork (creator: string) =
+                let promotionSetId = Guid.NewGuid()
+                let root = Guid.NewGuid()
+
+                let step =
+                    {
+                        StepId = Guid.NewGuid()
+                        Order = 0
+                        OriginalPromotion = { BranchId = Guid.NewGuid(); ReferenceId = Guid.NewGuid(); DirectoryVersionId = root }
+                        OriginalBasePromotionReferenceId = earlier.ReferenceId
+                        OriginalBaseDirectoryVersionId = earlier.DirectoryId
+                        ComputedAgainstBaseDirectoryVersionId = earlier.DirectoryId
+                        AppliedDirectoryVersionId = root
+                        ConflictSummaryArtifactId = Option.None
+                        ConflictStatus = StepConflictStatus.NoConflicts
+                    }
+
+                let stored event : Grace.Actors.PromotionSet.StoredPromotionSetEvent =
+                    {
+                        Event = event
+                        BlockedDetails = System.Text.Json.Serialization.Skippable.Skip
+                        Metadata = EventMetadata.New (generateCorrelationId ()) creator
+                    }
+
+                silo.Storage.Seed(
+                    promotionSetGrainId promotionSetId,
+                    List<Grace.Actors.PromotionSet.StoredPromotionSetEvent>(
+                        [
+                            stored (
+                                PromotionSetEventType.Created(
+                                    promotionSetId,
+                                    ownerId,
+                                    organizationId,
+                                    repositoryId,
+                                    branchId,
+                                    ResourceVisibility.Private,
+                                    ResourceOwnership.ContributorOwned,
+                                    Some(UserId creator)
+                                )
+                            )
+                            stored (PromotionSetEventType.StepsUpdated([ step ], earlier.ReferenceId))
+                        ]
+                    )
+                )
+
+                {| PromotionSetId = promotionSetId; Root = root; TerminalId = Grace.Actors.PromotionSet.buildPromotionReferenceId promotionSetId step true |}
+
+            let named = seedPrivateWork "author"
+            let unrelated = seedPrivateWork "other"
+
+            /// One user's role on the Repository.
+            let grant user role : RoleAssignment =
+                {
+                    Principal = { PrincipalType = PrincipalType.User; PrincipalId = user }
+                    Scope = Scope.Repository(ownerId, organizationId, repositoryId)
+                    RoleId = role
+                    Source = "test"
+                    SourceDetail = Option.None
+                    CreatedAt = getCurrentInstant ()
+                }
+
+            // An access list needs a stored document at every scope: its state has no parameterless constructor.
+            for scope, assignments in
+                [
+                    Scope.System, []
+                    Scope.Owner ownerId, []
+                    Scope.Organization(ownerId, organizationId), []
+                    Scope.Repository(ownerId, organizationId, repositoryId),
+                    [
+                        grant "author" "RepositoryContributor"
+                        grant "other" "RepositoryContributor"
+                        grant "reviewer" "RepositoryAdmin"
+                        grant "reader" "RepositoryReader"
+                    ]
+                    Scope.Branch(ownerId, organizationId, repositoryId, branchId), []
+                ] do
+                let state: Grace.Actors.AccessControl.AccessControlState = { Assignments = assignments }
+
+                silo.Storage.Seed(
+                    grains
+                        .GetGrain<IAccessControlActor>(Grace.Actors.AccessControl.getScopeKey scope)
+                        .GetGrainId(),
+                    state
+                )
+
+            // Apply asks for broker acceptance of each Created event. Without a broker, take the actor's best-effort path.
+            InProcessSilo.Incoming <-
+                Func<_, _> (fun context ->
+                    if context.Grain :? IReferenceActor
+                       && context.MethodName = "Handle" then
+                        (context.Request.GetArgument(1) :?> EventMetadata)
+                            .Properties.Remove(Grace.Actors.Reference.ReferenceCreatedRequiresBrokerAcceptanceProperty)
+                        |> ignore
+
+                    context.Invoke())
+
+            let turns name = SimulatedGrainTurns(name, TimeSpan.FromSeconds 30.0)
+
+            /// Identifies one substituted grain to the Orleans helpers that log it.
+            let grainId (grainType: string) (key: Guid) = GrainId.Create(GrainType.Create grainType, GrainIdKeyExtensions.CreateGuidKey key)
+
+            /// A complete one-directory root.
+            let directoryGrain (id: DirectoryVersionId) =
+                let root =
+                    { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with
+                        DirectoryVersion =
+                            DirectoryVersion(
+                                DirectoryVersionId = id,
+                                RepositoryId = repositoryId,
+                                RelativePath = Grace.Shared.Constants.RootDirectoryPath,
+                                Sha256Hash = Sha256Hash $"sha256-{id}",
+                                Blake3Hash = Blake3Hash $"blake3-{id}"
+                            )
+                    }
+
+                ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "Get" -> box (Task.FromResult root)
+                    | "GetRecursiveDirectoryVersions" -> box (Task.FromResult [| root |])
+                    | name -> failwith $"Unexpected DirectoryVersion call {name}.")
+
+            let repositoryGrain =
+                ActorTestHarness.dispatchProxy<IRepositoryActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "Get" ->
+                        box (
+                            Task.FromResult
+                                { Grace.Types.Repository.RepositoryDto.Default with
+                                    RepositoryId = repositoryId
+                                    OwnerId = ownerId
+                                    OrganizationId = organizationId
+                                    RepositoryType = RepositoryType.Public
+                                }
+                        )
+                    | name -> failwith $"Unexpected Repository call {name}.")
+
+            let factory =
+                ActorTestHarness.grainFactory (fun grain key ->
+                    if grain = typeof<IAccessControlActor> then
+                        box (grains.GetGrain<IAccessControlActor>(unbox<string> key))
+                    elif grain = typeof<IDirectoryVersionActor> then
+                        let id = unbox<Guid> key
+                        box (ActorTestHarness.turnGated<IGatedDirectoryVersionActor> (turns "directory") (grainId "directoryversion" id) (directoryGrain id))
+                    elif grain = typeof<IRepositoryActor> then
+                        box (ActorTestHarness.turnGated<IGatedRepositoryActor> (turns "repository") (grainId "repository" repositoryId) repositoryGrain)
+                    elif [
+                             typeof<IBranchActor>
+                             typeof<IReferenceActor>
+                             typeof<IPromotionSetActor>
+                             typeof<IPromotionQueueActor>
+                         ]
+                         |> List.contains grain then
+                        box (grains.GetGrain(grain, unbox<Guid> key))
+                    else
+                        failwith $"Unexpected grain {grain.Name} {key}.")
+
+            /// Reads one Reference's committed events.
+            let storedEvents id =
+                silo.Storage.Stored<List<ReferenceEvent>>(referenceGrainId id)
+                |> Option.map Seq.toArray
+                |> Option.defaultValue Array.empty
+
+            /// Answers the Reference queries from committed documents, newest first. Every stored Reference is a Promotion.
+            let container =
+                Grace.Server.Unit.Tests.RecordingReferenceContainer (fun query _ ->
+                    let types = RecordedReferenceStorage.queriedTypes query
+
+                    if
+                        query.QueryText.Contains("created.BranchId")
+                        && (types.Length = 0
+                            || Array.contains (getDiscriminatedUnionCaseName ReferenceType.Promotion) types)
+                    then
+                        [
+                            [|
+                                earlier.ReferenceId
+                                named.TerminalId
+                                unrelated.TerminalId
+                            |]
+                            |> Array.map storedEvents
+                            |> Array.filter (fun events -> events.Length > 0)
+                            |> Array.sortByDescending (fun events -> events[0].Metadata.Timestamp)
+                            |> Array.map (fun events -> box (Grace.Actors.Services.ReferenceEventValue(State = events)))
+                        ]
+                    else
+                        [ Array.empty ])
+
+            let approvalPolicies =
+                { new Grace.Actors.IApprovalPolicySnapshotResolver with
+                    member _.GetCurrentApprovalPoliciesForPromotionApply(_, _, _, _, _) = Task.FromResult([]: PromotionSetApprovalPolicySnapshot list)
+                }
+
+            use services =
+                ServiceCollection()
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Grace.Shared.Constants.JsonSerializerOptions))
+                    .AddSingleton<Grace.Server.Security.IGracePermissionEvaluator>(Grace.Server.Security.GracePermissionEvaluator())
+                    .AddSingleton<Grace.Server.Security.IBranchScopeRoleReader>(Grace.Server.Security.BranchScopeRoleReader())
+                    .AddSingleton<Grace.Actors.IApprovalPolicySnapshotResolver>(approvalPolicies)
+                    .BuildServiceProvider()
+
+            let lookup caller (id: ReferenceId) : Task<ReferenceDto> =
+                read services caller Grace.Server.Branch.GetReference (Branch.GetReferenceParameters(BranchId = string branchId, ReferenceId = string id))
+
+            /// Everything `caller` can read about both accepted PromotionSets and the Branch.
+            let observe caller =
+                task {
+                    let promotionSet (id: PromotionSetId) : Task<PromotionSetDto> =
+                        read services caller Grace.Server.PromotionSet.Get (PromotionSet.GetPromotionSetParameters(PromotionSetId = string id))
+
+                    let! namedReference = lookup caller named.TerminalId
+                    let! unrelatedReference = lookup caller unrelated.TerminalId
+
+                    let! (listed: ReferenceDto array) =
+                        read services caller Grace.Server.Branch.GetReferences (Branch.GetReferencesParameters(BranchId = string branchId))
+
+                    let! (branch: BranchDto) = read services caller Grace.Server.Branch.Get (Branch.GetBranchParameters(BranchId = string branchId))
+                    let! namedSet = promotionSet named.PromotionSetId
+                    let! unrelatedSet = promotionSet unrelated.PromotionSetId
+
+                    return
+                        {|
+                            Named = namedReference
+                            Unrelated = unrelatedReference
+                            Listed = listed
+                            Branch = branch
+                            NamedSet = namedSet
+                            UnrelatedSet = unrelatedSet
+                        |}
+                }
+
+            let previousProvider = Grace.Actors.Context.actorStateStorageProvider
+            let previousContainer = Grace.Actors.Context.cosmosContainer
+            let previousServices = Grace.Actors.Context.hostServiceProvider
+            let previousLogger = Grace.Server.ApplicationContext.loggerFactory
+
+            try
+                Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
+                Grace.Actors.Context.setCosmosContainer container
+                Grace.Actors.Context.setHostServiceProvider services
+                Grace.Server.ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
+
+                do!
+                    ActorTestHarness.withActorContext factory (fun () ->
+                        task {
+                            // Accept the unrelated work last, so its private terminal is the Branch's newest Reference.
+                            for work in [ named; unrelated ] do
+                                let! status, body =
+                                    post
+                                        services
+                                        "reviewer"
+                                        Grace.Server.PromotionSet.Apply
+                                        (PromotionSet.ApplyPromotionSetParameters(PromotionSetId = string work.PromotionSetId))
+
+                                Assert.That(status, Is.EqualTo(200), body)
+
+                            let! accepted = observe "reviewer"
+
+                            for set, terminal in
+                                [
+                                    accepted.NamedSet, accepted.Named
+                                    accepted.UnrelatedSet, accepted.Unrelated
+                                ] do
+                                Assert.That(set.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
+                                Assert.That(terminal.Visibility, Is.EqualTo(ResourceVisibility.Private))
+                                Assert.That(terminal.Ownership, Is.EqualTo(ResourceOwnership.ContributorOwned))
+                                Assert.That(Seq.contains (ReferenceLinkType.PromotionSetTerminal set.PromotionSetId) terminal.Links, Is.True)
+
+                            Assert.That(accepted.Unrelated.CreatedAt, Is.GreaterThan(accepted.Named.CreatedAt))
+
+                            let! missing = lookup "reader" (Guid.NewGuid())
+                            let! readerBefore = observe "reader"
+                            let! otherBefore = observe "other"
+                            Assert.That(serialize readerBefore.Named, Is.EqualTo(serialize missing))
+                            Assert.That(serialize readerBefore.Unrelated, Is.EqualTo(serialize missing))
+                            Assert.That(readerBefore.Branch.LatestPromotion.ReferenceId, Is.EqualTo(earlier.ReferenceId))
+                            Assert.That(otherBefore.Unrelated.ReferenceId, Is.EqualTo(unrelated.TerminalId))
+
+                            /// Every private document that Reveal must leave alone.
+                            let untouched () =
+                                serialize
+                                    {|
+                                        Unrelated = storedEvents unrelated.TerminalId
+                                        Sets =
+                                            [
+                                                for id in
+                                                    [
+                                                        named.PromotionSetId
+                                                        unrelated.PromotionSetId
+                                                    ] -> silo.Storage.Stored<List<Grace.Actors.PromotionSet.StoredPromotionSetEvent>>(promotionSetGrainId id)
+                                            ]
+                                    |}
+
+                            let before = untouched ()
+                            let namedBefore = storedEvents named.TerminalId
+
+                            let! (revealed: ReferenceDto) =
+                                read
+                                    services
+                                    "author"
+                                    revealRoute
+                                    (Branch.RevealReferenceParameters(
+                                        BranchId = string branchId,
+                                        ReferenceId = named.TerminalId,
+                                        OperationId = "reveal-1252",
+                                        Reason = "accepted"
+                                    ))
+
+                            Assert.That(revealed.ReferenceId, Is.EqualTo(named.TerminalId))
+                            Assert.That(revealed.Visibility, Is.EqualTo(ResourceVisibility.Public))
+
+                            let namedAfter = storedEvents named.TerminalId
+                            Assert.That(namedAfter.Length, Is.EqualTo(namedBefore.Length + 1))
+
+                            Assert.That(
+                                (Array.last namedAfter).Event,
+                                Is.EqualTo(
+                                    ReferenceEventType.Revealed("reveal-1252", "author", "accepted", ResourceVisibility.Private, ResourceVisibility.Public)
+                                )
+                            )
+
+                            Assert.That(untouched (), Is.EqualTo(before), "Reveal changed an unrelated Reference or a PromotionSet.")
+
+                            // The reader now has the named Reference by ID, in the list and as the Branch's latest Promotion.
+                            let! readerAfter = observe "reader"
+                            Assert.That(readerAfter.Named.ReferenceId, Is.EqualTo(named.TerminalId))
+                            Assert.That(readerAfter.Named.Visibility, Is.EqualTo(ResourceVisibility.Public))
+                            Assert.That(readerAfter.Named.DirectoryId, Is.EqualTo(named.Root))
+
+                            Assert.That(
+                                readerAfter.Listed
+                                |> Array.map (fun reference -> reference.ReferenceId),
+                                Is.EqualTo(
+                                    [|
+                                        earlier.ReferenceId
+                                        named.TerminalId
+                                    |]
+                                )
+                            )
+
+                            Assert.That(readerAfter.Branch.LatestPromotion.ReferenceId, Is.EqualTo(named.TerminalId))
+
+                            // Both PromotionSets stay hidden, and the unrelated terminal still reads as missing.
+                            Assert.That(readerAfter.NamedSet.PromotionSetId, Is.EqualTo(PromotionSetId.Empty))
+                            Assert.That(serialize readerAfter.UnrelatedSet, Is.EqualTo(serialize readerAfter.NamedSet))
+                            Assert.That(serialize readerAfter.Unrelated, Is.EqualTo(serialize missing))
+                            let everything = serialize readerAfter
+
+                            for id in
+                                [
+                                    unrelated.TerminalId
+                                    unrelated.PromotionSetId
+                                    unrelated.Root
+                                ] do
+                                Assert.That(everything, Does.Not.Contain(string id), "The reader learned about unrelated private work.")
+
+                            // The unrelated contributor keeps the same private view of their own work.
+                            let! otherAfter = observe "other"
+                            Assert.That(serialize otherAfter.Unrelated, Is.EqualTo(serialize otherBefore.Unrelated))
+                            Assert.That(serialize otherAfter.UnrelatedSet, Is.EqualTo(serialize otherBefore.UnrelatedSet))
+                            Assert.That(otherAfter.NamedSet.PromotionSetId, Is.EqualTo(PromotionSetId.Empty))
+
+                            TestContext.Out.WriteLine(
+                                $"earlier={earlier.ReferenceId} revealed={named.TerminalId} events={namedBefore.Length}->{namedAfter.Length}; reader listed {readerBefore.Listed.Length}->{readerAfter.Listed.Length}, latest {readerBefore.Branch.LatestPromotion.ReferenceId}->{readerAfter.Branch.LatestPromotion.ReferenceId}; unrelated={unrelated.TerminalId} still private"
+                            )
+                        }
+                        :> Task)
+            finally
+                Grace.Actors.Context.setActorStateStorageProvider previousProvider
+                Grace.Actors.Context.setCosmosContainer previousContainer
+                Grace.Actors.Context.setHostServiceProvider previousServices
+                Grace.Server.ApplicationContext.loggerFactory <- previousLogger
+        }
