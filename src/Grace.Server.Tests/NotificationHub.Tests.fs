@@ -413,7 +413,7 @@ module private WatchWalkthroughHelpers =
                 let elapsed = Diagnostics.Stopwatch.GetElapsedTime(started)
 
                 let! category = ApplyFailure.applyFailureCategoryAsync stream activity.TraceId
-                // The route identifies the request. It cannot identify which downstream operation failed.
+                // The category can name where Apply stopped. That locates the failure and does not establish its cause.
                 Assert.Fail($"status={int response.StatusCode} request=promotion-set-apply category={category} elapsed_ms={int64 elapsed.TotalMilliseconds}")
         }
 
