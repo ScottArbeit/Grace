@@ -211,13 +211,15 @@ Require a completed review, verified repairs, all evidence for this PR, and gree
 Windows-only changes also require green `windows-hosted` on that head.
 
 After `Validate` passes on a PR from a branch in this repository, the `PR outcome` workflow builds it with its current
-base branch and with the other ready PRs. It posts a commit status and a comment, which decide who approves the merge:
+base branch and with the other ready PRs. It posts a commit status and a comment, which decide who approves the merge.
+"Tests only" means that every changed file is in a test project or `scripts/tests`, and that a changed project file
+changed only its list of source files. A new package or build setting needs Scott.
 
 | `PR outcome` on the exact head | What to do |
 | --- | --- |
-| Success, tests only | Merge that head once its review passes. It doesn't need Scott's approval. |
+| Success, tests only | The thread that coordinates the PR merges that head once its review passes. It doesn't need Scott's approval. |
 | Success, needs Scott's approval | Scott approves the merge for the exact head he reviewed. A new head needs his approval. |
-| Failure | Fix what the comment names. If the comment is wrong, ask Scott. |
+| Failure | Do what the comment says. If the comment is wrong, ask Scott. |
 | None, or still pending | Scott approves the merge, as he does for a PR from a fork. |
 
 After the merge:

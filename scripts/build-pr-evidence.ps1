@@ -89,9 +89,11 @@ function Save-CliHelp([string]$Directory) {
 $result = [ordered]@{
     base              = $null
     mergesWithBase    = $false
+    built             = $false
     errorsWithBase    = @()
     others            = @()
     errorsWithOthers  = @()
+    othersBuildAlone  = $null
     commandsWithHelp  = 0
 }
 
@@ -110,7 +112,10 @@ if ($touchesCli) {
 }
 
 $result.mergesWithBase = Merge-Commit $Head
-if ($result.mergesWithBase -and $touchesBuild) { $result.errorsWithBase = @(Get-BuildError "src/Grace.slnx") }
+if ($result.mergesWithBase -and $touchesBuild) {
+    $result.errorsWithBase = @(Get-BuildError "src/Grace.slnx")
+    $result.built = $true
+}
 
 if ($result.mergesWithBase -and $result.errorsWithBase.Count -eq 0) {
     if ($touchesCli) {
@@ -132,7 +137,15 @@ if ($result.mergesWithBase -and $result.errorsWithBase.Count -eq 0) {
         $result.others = @(foreach ($other in $others) {
             [ordered]@{ number = $other.number; merged = (Merge-Commit $other.head) }
         })
-        if ($result.others.merged -contains $true) { $result.errorsWithOthers = @(Get-BuildError "src/Grace.slnx") }
+        $merged = @($result.others | Where-Object { $_.merged } | ForEach-Object { $_.number })
+        if ($merged.Count -gt 0) { $result.errorsWithOthers = @(Get-BuildError "src/Grace.slnx") }
+
+        # One of the others can be at fault, because a PR whose own check is still running counts as ready.
+        if ($result.errorsWithOthers.Count -gt 0) {
+            Invoke-Git checkout --quiet --detach $Base
+            $mergedAgain = @($others | Where-Object number -in $merged | ForEach-Object { Merge-Commit $_.head })
+            $result.othersBuildAlone = $mergedAgain -notcontains $false -and @(Get-BuildError "src/Grace.slnx").Count -eq 0
+        }
     }
 }
 

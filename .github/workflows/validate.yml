@@ -241,14 +241,14 @@ jobs:
         if: github.event_name == 'pull_request' && env.RUN_HOSTED_TESTS == 'true'
         continue-on-error: true
         shell: pwsh
-        run: ./scripts/write-test-durations.ps1 -ResultsDirectory TestResults/validate-full -OutputPath (Join-Path $env:RUNNER_TEMP "test-durations.json")
+        run: ./scripts/write-test-durations.ps1 -ResultsDirectory TestResults/validate-full -OutputPath (Join-Path $env:RUNNER_TEMP "test-durations-full.json")
       - name: Upload the test times
         if: github.event_name == 'pull_request' && env.RUN_HOSTED_TESTS == 'true'
         continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: test-durations-full
-          path: ${{ runner.temp }}/test-durations.json
+          path: ${{ runner.temp }}/test-durations-full.json
           retention-days: 7
 
       - name: Test every non-hosted project on fork pull requests
@@ -301,14 +301,14 @@ jobs:
       - name: Save the test times
         if: github.event_name == 'pull_request'
         continue-on-error: true
-        run: ./scripts/write-test-durations.ps1 -ResultsDirectory (Join-Path $env:RUNNER_TEMP "windows-cli") -OutputPath (Join-Path $env:RUNNER_TEMP "test-durations.json")
+        run: ./scripts/write-test-durations.ps1 -ResultsDirectory (Join-Path $env:RUNNER_TEMP "windows-cli") -OutputPath (Join-Path $env:RUNNER_TEMP "test-durations-windows.json")
       - name: Upload the test times
         if: github.event_name == 'pull_request'
         continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: test-durations-windows
-          path: ${{ runner.temp }}/test-durations.json
+          path: ${{ runner.temp }}/test-durations-windows.json
           retention-days: 7
 
   # Main only: every push, nightly run, and manual run gets its own quick result for its exact commit: a Release build

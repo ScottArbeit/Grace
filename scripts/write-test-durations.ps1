@@ -32,11 +32,11 @@ foreach ($file in Get-ChildItem -LiteralPath $ResultsDirectory -Recurse -File -F
     $namespace = [System.Xml.XmlNamespaceManager]::new($trx.NameTable)
     $namespace.AddNamespace("t", "http://microsoft.com/schemas/VisualStudio/TeamTest/2010")
 
-    # Everything from the first "(" is a test case's arguments.
+    # Everything from the first "(" or "<" is a test case's arguments or the types of a generic method.
     $names = @{}
     foreach ($test in $trx.SelectNodes("//t:TestDefinitions/t:UnitTest", $namespace)) {
         $method = $test.SelectSingleNode("t:TestMethod", $namespace)
-        $names[$test.GetAttribute("id")] = ($method.GetAttribute("className"), $method.GetAttribute("name") -replace '\(.*$') -join "."
+        $names[$test.GetAttribute("id")] = ($method.GetAttribute("className"), $method.GetAttribute("name") -replace '\s*[(<].*$') -join "`t"
     }
 
     foreach ($result in $trx.SelectNodes("//t:Results/t:UnitTestResult", $namespace)) {
@@ -60,8 +60,10 @@ foreach ($file in Get-ChildItem -LiteralPath $ResultsDirectory -Recurse -File -F
 
 $entries = @(foreach ($name in $methods.Keys | Sort-Object) {
     $outcomes = $methods[$name].Outcomes
+    $class, $method = $name -split "`t"
     [ordered]@{
-        test    = $name
+        class   = $class
+        method  = $method
         outcome = "Failed", "Passed", "OwnProcess", "Skipped" | Where-Object { $_ -in $outcomes } | Select-Object -First 1
         seconds = [math]::Round($methods[$name].Seconds, 2)
     }

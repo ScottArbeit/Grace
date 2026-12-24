@@ -29,8 +29,8 @@ param(
     # Report only: the commit of the base branch that the PR was built on.
     [string]$Base,
 
-    # Report only: the folder that holds build.json, cli-help.diff, and test-durations-*/test-durations.json.
-    [string]$EvidenceDirectory,
+    # Report only: the folder that holds build.json, cli-help.diff, test-durations-full.json and test-durations-windows.json.
+    [string]$EvidenceDirectory = "evidence",
 
     # Report only: the Validate run that passed, for its duration.
     [long]$ValidateRunId,
@@ -106,16 +106,17 @@ query($owner: String!, $name: String!, $base: String!, $status: String!) {
     if ($env:GITHUB_OUTPUT) { $outputs >> $env:GITHUB_OUTPUT }
 }
 
-# Reads the PR's changed files, each with its added and removed lines. A rename counts as both of its paths.
+# Reads the PR's changed files, each with its added and removed lines. A rename counts as both of its paths. Fails when
+# the diff is missing a file that git lists, because a file nobody saw could make a PR look like a test change.
 function Get-ChangedFile {
     $diff = @(git -c core.quotePath=false diff --no-renames --no-color --unified=0 "$Base...$Head")
     if ($LASTEXITCODE -ne 0) { throw "git diff failed with exit code $LASTEXITCODE." }
-    $file = $null
+    $files = [System.Collections.Generic.List[object]]::new()
     $inHeader = $false
     foreach ($line in $diff) {
         if ($line -cmatch '^diff --git a/(.+) b/\1$') {
-            if ($null -ne $file) { $file }
             $file = [pscustomobject]@{ Path = $Matches[1]; Added = [System.Collections.Generic.List[string]]::new(); Removed = [System.Collections.Generic.List[string]]::new() }
+            $files.Add($file)
             $inHeader = $true
         } elseif ($line.StartsWith("@@")) {
             $inHeader = $false
@@ -125,7 +126,14 @@ function Get-ChangedFile {
             $file.Removed.Add($line.Substring(1))
         }
     }
-    if ($null -ne $file) { $file }
+
+    # With -z, git separates paths with a NUL and never quotes them. The diff quotes a path that has a quote in it.
+    $listed = @((git diff --no-renames --name-only -z "$Base...$Head") -join "`n" -split "`0" | Where-Object { $_ })
+    if ($LASTEXITCODE -ne 0) { throw "git diff failed with exit code $LASTEXITCODE." }
+    $read = @($files | ForEach-Object Path)
+    $unread = @($listed | Where-Object { $_ -cnotin $read })
+    if ($unread.Count -gt 0 -or $listed.Count -ne $read.Count) { throw "The diff couldn't be read for every changed file: $($unread -join ', ')" }
+    $files
 }
 
 # A file is a test when it belongs to a test project or scripts/tests. In a test project's own project file, only the
@@ -196,25 +204,66 @@ function Get-Question([object[]]$Files, [object[]]$Tests) {
     if ($lost -gt 0) { New-Question "tests-removed" "Is it right to remove these tests? The PR removes $lost more than it adds." @($Tests | Where-Object { $_.Removed -match $testAttribute } | ForEach-Object Path) }
 }
 
-# Finds the results of the tests this PR adds, by the names of the members on added lines.
-function Get-NewTestResult([object[]]$Tests, [object[]]$Durations) {
-    $declaration = '^\s*(?:member\s+\w+\.|let\s+)(?:``([^`]+)``|(\w+))'
-    $getNames = { param($Lines) foreach ($line in $Lines) { if ($line -match $declaration) { $Matches.ContainsKey(1) ? $Matches[1] : $Matches[2] } } }
-    $old = @(foreach ($file in $Tests) { & $getNames $file.Removed })
-    $new = @(foreach ($file in $Tests) { & $getNames $file.Added }) | Where-Object { $_ -notin $old } | Select-Object -Unique
-    if (-not $new) { return }
+# Lists the tests in F# or C# source as "Class.method". A test is the first member, function or method after a test
+# attribute, and its class is the nearest type or module above it that is indented less.
+function Get-TestName([string[]]$Source) {
+    $scopes = [System.Collections.Generic.Stack[object]]::new()
+    $root = ""
+    $isTest = $false
+    foreach ($line in $Source) {
+        if (-not $line.Trim()) { continue }
+        $indent = $line.Length - $line.TrimStart().Length
+        if ($line -cmatch '^\s*(?:\[<.*?\b(?:Test|TestCase|TestCaseSource|Property|Theory)\b|\[(?:Test|TestCase|TestCaseSource|Property|Theory)\b)') { $isTest = $true }
 
-    # The same test can run on Linux and Windows. It counts as run if either one ran it.
-    $Durations | Where-Object { $_.test.Split(".")[-1] -in $new } | Group-Object test | ForEach-Object {
-        $outcomes = $_.Group.outcome
-        [pscustomobject]@{
-            Name = $_.Name.Split(".")[-1] -replace '`', ''
-            Outcome = "Passed", "OwnProcess", "Skipped" | Where-Object { $_ -in $outcomes } | Select-Object -First 1
-            Seconds = ($_.Group.seconds | Measure-Object -Maximum).Maximum
+        # A module that names its whole file has no "=", and its contents aren't indented.
+        if ($line -cmatch '^module\s+(?:\w+\s+)*?(?:[\w.]+\.)?(\w+)\s*$') { $root = $Matches[1]; continue }
+        if ($line -cmatch '^\s*(?:type|module|and|(?:\w+\s+)*class)\s+(?:(?:private|internal|public|rec)\s+)*(\w+)') {
+            while ($scopes.Count -gt 0 -and $scopes.Peek().Indent -ge $indent) { $null = $scopes.Pop() }
+            $scopes.Push([pscustomobject]@{ Indent = $indent; Name = $Matches[1] })
+            $isTest = $false
+            continue
+        }
+
+        if (-not $isTest) { continue }
+        $code = $line -replace '^\s*(?:\[<.*?>\]\s*)+', ''
+        $isFSharp = $code -cmatch '^\s*(?:static\s+)?(?:member|let|override)\s+(?:(?:private|internal|public|inline|rec)\s+)*(?:\w+\.)?(?:``(?<name>.+?)``|(?<name>\w+))'
+        if ($isFSharp -or $code -cmatch '^\s*(?:public|internal)\s+(?:[\w<>\[\],?.]+\s+)+(?<name>\w+)\s*\(') {
+            $name = $Matches.name -replace '\s*[(<].*$'
+            $scope = $scopes | Where-Object Indent -LT $indent | Select-Object -First 1
+            "$($scope ? $scope.Name : $root).$name"
+            $isTest = $false
         }
     }
 }
 
+# Finds the tests that this PR adds, and what happened to each of them in CI. A test without a result didn't run.
+function Get-NewTestResult([object[]]$Tests, [object[]]$Results) {
+    $mergeBase = git merge-base $Base $Head
+    if ($LASTEXITCODE -ne 0) { throw "git merge-base failed with exit code $LASTEXITCODE." }
+    $getTests = {
+        param($Commit)
+        foreach ($file in $Tests | Where-Object Path -match '\.(fs|cs)$') {
+            # The file doesn't exist on one side when the PR adds or deletes it.
+            $source = @(git show "${Commit}:$($file.Path)" 2>$null)
+            if ($LASTEXITCODE -eq 0) { Get-TestName $source }
+        }
+    }
+    $old = @(& $getTests $mergeBase)
+    $new = @(& $getTests $Head | Where-Object { $_ -cnotin $old } | Select-Object -Unique)
+    if ($new.Count -eq 0) { return }
+
+    # CI names a class with its namespace and any outer types, and adds a parameterized class's arguments.
+    $byName = $Results | Group-Object -AsHashTable -AsString -Property { (($_.class -replace '\(.*$').Split([char[]]'.+')[-1], $_.method) -join "." }
+    foreach ($name in $new) {
+        # The same test can run on Linux and Windows. It counts as run if either one ran it.
+        $found = @(if ($byName -and $byName.ContainsKey($name)) { $byName[$name] })
+        [pscustomobject]@{
+            Name = $name -replace '`', ''
+            Outcome = @("Passed", "OwnProcess" | Where-Object { $_ -in @($found | ForEach-Object outcome) }) + "NotRun" | Select-Object -First 1
+            Seconds = ($found | ForEach-Object seconds | Measure-Object -Maximum).Maximum
+        }
+    }
+}
 # Compares the time of this run's full job with recent PR runs. Returns nothing when GitHub can't say.
 function Get-FullJobTime {
     if (-not $ValidateRunId) { return }
@@ -222,11 +271,13 @@ function Get-FullJobTime {
         $getMinutes = {
             param($Id)
             $job = (Invoke-GitHub "repos/$Repository/actions/runs/$Id/jobs").jobs | Where-Object name -eq "full"
-            if ($job) { ($job.completed_at - $job.started_at).TotalMinutes }
+            if ($job -and $job.status -eq "completed") { ($job.completed_at - $job.started_at).TotalMinutes }
         }
         $recent = (Invoke-GitHub "repos/$Repository/actions/workflows/validate.yml/runs?event=pull_request&status=success&per_page=11").workflow_runs.id
         $minutes = @($recent | Where-Object { $_ -ne $ValidateRunId } | Select-Object -First 10 | ForEach-Object { & $getMinutes $_ } | Sort-Object)
-        "The ``full`` job took {0:0} minutes. The median of the {1} PR runs before it was {2:0}." -f (& $getMinutes $ValidateRunId), $minutes.Count, $minutes[[int][math]::Floor($minutes.Count / 2)]
+        $current = & $getMinutes $ValidateRunId
+        if ($null -eq $current) { return }
+        "The ``full`` job took {0:0} minutes. The median of the {1} PR runs before it was {2:0}." -f $current, $minutes.Count, $minutes[[int][math]::Floor($minutes.Count / 2)]
     } catch {
         Write-Host "The full job's time couldn't be read: $_"
     }
@@ -252,8 +303,8 @@ function Write-Outcome {
     # Records a reason to send the PR back, with optional lines to show under it.
     function Add-Problem([string]$Id, [string]$Text, [string[]]$Lines) { $problems.Add([pscustomobject]@{ Id = $Id; Text = $Text; Lines = $Lines }) }
 
-    $buildPath = if ($EvidenceDirectory) { Join-Path $EvidenceDirectory "build.json" }
-    if (-not $buildPath -or -not (Test-Path -LiteralPath $buildPath)) {
+    $buildPath = Join-Path $EvidenceDirectory "build.json"
+    if (-not (Test-Path -LiteralPath $buildPath)) {
         Add-Problem "no-build-result" "The build check didn't finish, so this hasn't been built on the base branch as it is now. [Open the run]($RunUrl)."
     } else {
         $build = Get-Content -LiteralPath $buildPath -Raw | ConvertFrom-Json
@@ -263,8 +314,12 @@ function Write-Outcome {
             Add-Problem "conflict" "It conflicts with the base branch."
         } elseif ($build.errorsWithBase.Count -gt 0) {
             Add-Problem "build" "It doesn't build on the base branch as it is now." $build.errorsWithBase
-        } elseif ($build.errorsWithOthers.Count -gt 0) {
+        } elseif ($build.errorsWithOthers.Count -gt 0 -and $build.othersBuildAlone) {
             Add-Problem "build-with-others" "It builds alone, but not together with these PRs, which were ready first: $together." $build.errorsWithOthers
+        } elseif ($build.errorsWithOthers.Count -gt 0) {
+            Add-Problem "others-dont-build" "It builds alone. These other PRs don't build together even without it, so it couldn't be checked with them: $together. Nothing here needs a fix. When their own outcomes are in, choose **Re-run all jobs** on [this run]($RunUrl)." $build.errorsWithOthers
+        } elseif (-not $build.built) {
+            $facts.Add("It merges with the base branch as it is now. It changes nothing that the build uses, so it wasn't built.")
         } else {
             $facts.Add("It builds on the base branch as it is now$(if ($together) { ", and together with the other ready PRs ($together)" }).")
         }
@@ -283,31 +338,37 @@ function Write-Outcome {
         }
     }
 
-    $durations = @(if ($EvidenceDirectory) {
-        Get-ChildItem -LiteralPath $EvidenceDirectory -Recurse -File -Filter "test-durations.json" | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json }
-    })
-    if ($durations.Count -eq 0) {
-        Add-Problem "no-test-times" "``Validate`` reported no test times for this commit. Merge the base branch and push."
+    # Each of Validate's two test jobs saves its own file.
+    $durationPaths = @("full", "windows" | ForEach-Object { Join-Path $EvidenceDirectory "test-durations-$_.json" })
+    $missing = @($durationPaths | Where-Object { -not (Test-Path -LiteralPath $_) } | ForEach-Object { Split-Path $_ -Leaf })
+    if ($missing.Count -gt 0) {
+        Add-Problem "no-test-times" "``Validate`` saved no test times for this commit ($($missing -join ', ')). Merge the base branch and push."
     } else {
+        $durations = @($durationPaths | ForEach-Object { Get-Content -LiteralPath $_ -Raw | ConvertFrom-Json })
         $newTests = @(Get-NewTestResult $tests $durations)
         foreach ($slow in $newTests | Where-Object Seconds -GT $slowTestSeconds) {
             Add-Problem "slow-test" "The new test ``$($slow.Name)`` takes $([math]::Round($slow.Seconds)) seconds. The limit is $slowTestSeconds."
         }
         $ran = @($newTests | Where-Object Outcome -eq "Passed")
         $ownProcess = @($newTests | Where-Object Outcome -eq "OwnProcess")
-        $skipped = @($newTests | Where-Object Outcome -eq "Skipped")
+        $notRun = @($newTests | Where-Object Outcome -eq "NotRun")
         if ($ran.Count -gt 0) { $facts.Add(("New tests that passed in CI: {0}, in {1:0.0} seconds." -f $ran.Count, ($ran.Seconds | Measure-Object -Sum).Sum)) }
         if ($ownProcess.Count -gt 0) { $facts.Add("New grain tests that passed in their own process, untimed: $($ownProcess.Count).") }
-        if ($skipped.Count -gt 0) {
-            $names = $skipped.Name -join "``, ``"
-            $facts.Add("**New tests that CI didn't run:** ``$names``.")
+        if ($notRun.Count -gt 0) {
+            $names = @($notRun | Select-Object -First 20 | ForEach-Object Name) -join "``, ``"
+            $facts.Add("**New tests that CI didn't run: $($notRun.Count).** ``$names``$(if ($notRun.Count -gt 20) { ' and more' }).")
         }
     }
 
-    $knownLoss = '^\s*(set \[ )?"[\w<>, \[\]]+"( \])?\s*$'
+    # The list's lines hold one type name each. A name that only moved is on a removed line too.
+    $getLosses = { param($Lines) $Lines | Where-Object { $_ -match '^\s*(?:set \[ )?"([\w<>, \[\]]+)"(?: \])?\s*$' } | ForEach-Object { $Matches[1] } }
     $lossList = $files | Where-Object Path -eq "src/Grace.Server.Unit.Tests/ActorMessages.Serialization.Tests.fs"
-    if ($lossList -and @($lossList.Added -match $knownLoss).Count -gt @($lossList.Removed -match $knownLoss).Count) {
-        Add-Problem "known-loss" "It adds a type to ``knownLosses``, the list of types that lose data between actors. Fix the type instead."
+    if ($lossList) {
+        $removedLosses = @(& $getLosses $lossList.Removed)
+        $addedLosses = @(& $getLosses $lossList.Added | Where-Object { $_ -cnotin $removedLosses })
+        if ($addedLosses.Count -gt 0) {
+            Add-Problem "known-loss" "It adds to ``knownLosses``, the list of types that lose data between actors: ``$($addedLosses -join ', ')``. Fix the type instead."
+        }
     }
 
     $jobTime = Get-FullJobTime

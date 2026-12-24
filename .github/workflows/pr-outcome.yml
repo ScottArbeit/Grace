@@ -12,8 +12,9 @@ on:
     workflows: [Validate]
     types: [completed]
 
+# A PR keeps one run, so an older commit's result can't replace a newer one. Runs for anything else do no work.
 concurrency:
-  group: pr-outcome-${{ github.event.workflow_run.head_sha }}
+  group: pr-outcome-${{ github.event.workflow_run.pull_requests[0].number || github.run_id }}
   cancel-in-progress: true
 
 permissions: {}
@@ -32,6 +33,11 @@ jobs:
       github.event.workflow_run.pull_requests[0] != null }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # One PR at a time. When two PRs pass Validate together, the second one then sees that the first is pending.
+    concurrency:
+      group: pr-outcome-start
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       pull-requests: read
@@ -118,6 +124,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           pattern: test-durations-*
+          merge-multiple: true
           path: ${{ runner.temp }}/evidence
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
