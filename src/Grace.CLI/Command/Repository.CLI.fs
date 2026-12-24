@@ -115,7 +115,7 @@ module Repository =
                 OptionName.Visibility,
                 Required = true,
                 Description =
-                    "Changing a Private Repository to Public also publishes its existing default Branch. Other Branches and permissions stay the same.",
+                    "Changing a Private Repository to Public also publishes its existing default Branch. Changing to Private leaves existing Branch visibility as it is. Other Branches and permissions stay the same.",
                 Arity = ArgumentArity.ExactlyOne
             ))
                 .AcceptOnlyFromAmong(RepositoryType.Names)
