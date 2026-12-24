@@ -1314,14 +1314,23 @@ module GraceCommand =
 
             result
 
-    /// This is the main entry point for Grace CLI.
-    [<EntryPoint>]
-    let main args =
+    /// The per-user configuration read and history write that surround one invocation. Tests supply their own, so running
+    /// the CLI in a test never touches the profile of the person running it.
+    type internal InvocationHistory =
+        {
+            /// Reads the existing user configuration while the command runs.
+            PreloadUserConfiguration: unit -> HistoryStorage.PreloadedUserConfiguration option
+            /// Records the finished invocation, given the preloaded user configuration.
+            RecordInvocation: HistoryStorage.PreloadedUserConfiguration option -> HistoryStorage.RecordInput -> unit
+        }
+
+    /// Runs one Grace CLI invocation, using the given history for its user configuration read and history write.
+    let internal runWithHistory (invocationHistory: InvocationHistory) (args: string array) =
         let startTime = getCurrentInstant ()
 
         // Read an existing user configuration (warming Grace's JSON serializer) on a background thread while the command runs,
         // so history recording at exit doesn't wait for it.
-        let userConfigurationPreload = Task.Run<HistoryStorage.PreloadedUserConfiguration option>(fun () -> HistoryStorage.preloadUserConfiguration ())
+        let userConfigurationPreload = Task.Run<HistoryStorage.PreloadedUserConfiguration option> invocationHistory.PreloadUserConfiguration
 
         // Create a MemoryCache instance.
         //let memoryCacheOptions = MemoryCacheOptions(TrackStatistics = false, TrackLinkedCacheEntries = false)
@@ -1519,6 +1528,7 @@ module GraceCommand =
                             obj.ReferenceEquals(helpCommand, rootCommand)
                             || helpCommand :? RootCommand
 
+                        // A command without sections of its own keeps the default help, which lists its own subcommands.
                         let groupedHelpSections =
                             if isRootHelp then
                                 Some rootHelpSections
@@ -1529,34 +1539,6 @@ module GraceCommand =
                                 match groupedHelpSectionsByCommandName.TryGetValue(helpCommand.Name) with
                                 | true, sections -> Some sections
                                 | _ -> None
-
-                        let groupedHelpCommand, groupedHelpSections =
-                            match groupedHelpSections with
-                            | Some sections -> helpCommand, Some sections
-                            | None ->
-                                match tryGetTopLevelCommandFromArgs argvNormalized isCaseInsensitive with
-                                | Some commandName ->
-                                    match groupedHelpSectionsByCommandName.TryGetValue(commandName) with
-                                    | true, sections ->
-                                        let comparison =
-                                            if isCaseInsensitive then
-                                                StringComparison.InvariantCultureIgnoreCase
-                                            else
-                                                StringComparison.InvariantCulture
-
-                                        let command =
-                                            rootCommand.Subcommands
-                                            |> Seq.cast<Command>
-                                            |> Seq.tryFind (fun command ->
-                                                command.Name.Equals(commandName, comparison)
-                                                || command.Aliases
-                                                   |> Seq.exists (fun alias -> alias.Equals(commandName, comparison)))
-
-                                        match command with
-                                        | Some command -> command, Some sections
-                                        | None -> helpCommand, None
-                                    | _ -> helpCommand, None
-                                | None -> helpCommand, None
 
                         if isRootHelp
                            && (parseResult.Tokens.Count = 0
@@ -1645,7 +1627,7 @@ module GraceCommand =
 
                         let finalHelpText =
                             match groupedHelpSections with
-                            | Some sections -> rewriteHelpCommands rewrittenHelpText groupedHelpCommand sections
+                            | Some sections -> rewriteHelpCommands rewrittenHelpText helpCommand sections
                             | None -> rewrittenHelpText
 
                         Console.Write(finalHelpText)
@@ -1842,7 +1824,7 @@ module GraceCommand =
                         with
                         | _ -> None
 
-                    HistoryStorage.tryRecordInvocationWith
+                    invocationHistory.RecordInvocation
                         preloadedUserConfiguration
                         {
                             argvOriginal = argvOriginal
@@ -1861,3 +1843,8 @@ module GraceCommand =
                     deleteGraceWatchIpcFileIfOwned ()
         })
             .Result
+
+    /// This is the main entry point for Grace CLI. It uses the current user's configuration and history.
+    [<EntryPoint>]
+    let main args =
+        runWithHistory { PreloadUserConfiguration = HistoryStorage.preloadUserConfiguration; RecordInvocation = HistoryStorage.tryRecordInvocationWith } args
