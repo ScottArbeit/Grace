@@ -719,6 +719,8 @@ type BranchRevealHistoryTests() =
                     BranchEventType.VisibilitySet ResourceVisibility.Public
 
             let! answer, _ = deliverEventTo (branchEventAt revealedAt branchEvent) (keyed [ document ]) caughtUp
+            Assert.That(reveals document, Is.Zero, "This event reveals no Reference.")
+
             let! control, _ = deliverTo (keyed [ document ]) caughtUp
 
             Assert.That([ answer; control ], Is.EqualTo [ "Ok"; "Ok" ])
