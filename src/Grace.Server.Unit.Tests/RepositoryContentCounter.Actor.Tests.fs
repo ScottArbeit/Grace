@@ -2586,10 +2586,22 @@ type RepositoryContentCounterActorTests() =
 
             let unobserved = ref 0
 
+            /// Recognizes a faulted task whose result type is nested in Orleans' `AsyncEnumerable<T>` and whose exceptions are
+            /// all `ObjectDisposedException`. Stopping an in-process silo can leave such tasks behind. Every other task counts,
+            /// even one that faulted on a disposed object.
+            let isStoppedSiloRead (faulted: obj) (failure: AggregateException) =
+                faulted.GetType().GetGenericArguments()
+                |> Array.exists (fun result ->
+                    not (isNull result.DeclaringType)
+                    && result.DeclaringType.FullName = "Orleans.Runtime.Utilities.AsyncEnumerable`1")
+                && failure.InnerExceptions
+                   |> Seq.forall (fun ex -> ex :? ObjectDisposedException)
+
             let onUnobserved =
-                EventHandler<UnobservedTaskExceptionEventArgs> (fun _ _ ->
-                    Interlocked.Increment(&unobserved.contents)
-                    |> ignore)
+                EventHandler<UnobservedTaskExceptionEventArgs> (fun faulted args ->
+                    if not (isStoppedSiloRead faulted args.Exception) then
+                        Interlocked.Increment(&unobserved.contents)
+                        |> ignore)
 
             // One more add than removals, so a last removal after the stall still has a reference to release.
             let stored =
