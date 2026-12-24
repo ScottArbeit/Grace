@@ -1628,15 +1628,27 @@ module LocalStateDb =
                         do!
                             executeWithRetry (fun () ->
                                 task {
-                                    /// Coordinates local SQLite state for run schema, including Grace status, object cache, or watch metadata.
+                                    /// Creates the whole schema in one transaction. Another Grace process that saw only some of the tables would treat the database as damaged and recreate it while this process still has it open.
                                     let runSchema (connection: SqliteConnection) =
                                         ensureJournalMode connection
+                                        executeNonQuery connection "BEGIN IMMEDIATE;"
+                                        let mutable committed = false
 
-                                        schemaStatements
-                                        |> Array.iteri (fun index statement ->
-                                            logTraceStatement $"schema[{index}] start" statement
-                                            executeNonQuery connection statement
-                                            logTrace $"schema[{index}] done")
+                                        try
+                                            schemaStatements
+                                            |> Array.iteri (fun index statement ->
+                                                logTraceStatement $"schema[{index}] start" statement
+                                                executeNonQuery connection statement
+                                                logTrace $"schema[{index}] done")
+
+                                            executeNonQuery connection "COMMIT;"
+                                            committed <- true
+                                        finally
+                                            if not committed then
+                                                try
+                                                    executeNonQuery connection "ROLLBACK;"
+                                                with
+                                                | _ -> ()
 
                                     /// Coordinates local SQLite state for schema exists, including Grace status, object cache, or watch metadata.
                                     let schemaExists (connection: SqliteConnection) =
