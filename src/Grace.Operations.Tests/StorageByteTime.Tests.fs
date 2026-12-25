@@ -63,11 +63,21 @@ type StorageByteTimeTests() =
     /// Verifies that a reversal in one counter doesn't move another counter's changes.
     [<Test>]
     member _.CountersAreAdjustedSeparately() =
-        let ahead = fromZero [ change 1L 40L day 18 0 0; change 2L -40L day 18 0 10 ]
-        let behind = fromZero [ change 3L 40L day 6 0 0; change 4L -40L day 6 0 10 ]
+        let ahead =
+            fromZero [ change 1L 40L day 18 0 0
+                       change 2L -40L day 18 0 10 ]
+
+        let behind =
+            fromZero [ change 3L 40L day 6 0 0
+                       change 4L -40L day 6 0 10 ]
 
         Assert.That(calculateDay day true [ ahead; behind ], Is.EqualTo(byteSeconds 800L))
-        Assert.That((clockCorrections [ ahead; behind ]).CorrectedCount, Is.EqualTo(0))
+
+        Assert.That(
+            (clockCorrections [ ahead; behind ])
+                .CorrectedCount,
+            Is.EqualTo(0)
+        )
 
     /// Verifies that a change stored before midnight moves to the next day when the change before it took effect there.
     [<Test>]
@@ -114,9 +124,18 @@ type StorageByteTimeTests() =
             ]
 
         Assert.That(calculateDay day false [ fromZero delivered ], Is.EqualTo(Unknown))
-        Assert.That((clockCorrections [ fromZero delivered ]).LargestNanoseconds, Is.EqualTo(bigint 3_600_000_000_000L))
 
-        for rows in [ delivered @ [ late ]; late :: List.rev delivered ] do
+        Assert.That(
+            (clockCorrections [ fromZero delivered ])
+                .LargestNanoseconds,
+            Is.EqualTo(bigint 3_600_000_000_000L)
+        )
+
+        for rows in
+            [
+                delivered @ [ late ]
+                late :: List.rev delivered
+            ] do
             Assert.That(calculateDay day true [ fromZero rows ], Is.EqualTo(byteSeconds 288_400L))
 
             Assert.That(
@@ -135,7 +154,14 @@ type StorageByteTimeTests() =
                 change 4L -40L day 12 0 30
             ]
 
-        for revision, bytes in [ 0L, 0L; 1L, 40L; 2L, 0L; 3L, 40L; 4L, 0L ] do
+        for revision, bytes in
+            [
+                0L, 0L
+                1L, 40L
+                2L, 0L
+                3L, 40L
+                4L, 0L
+            ] do
             let counter = { Opening = Some { AtRevision = revision; RetainedBytes = bytes }; Changes = changes }
             Assert.That(calculateDay day true [ counter ], Is.EqualTo(byteSeconds 800L), $"Opening at revision {revision}")
 
@@ -160,12 +186,12 @@ type StorageByteTimeTests() =
         let latest = { earliest with RecordedAtSeconds = 253_402_300_799L; RecordedAtNanoseconds = 999_999_999 }
         let largest = fromZero [ earliest ]
 
-        Assert.That(
-            calculateDay day true [ largest; largest; largest ],
-            Is.EqualTo(Known 2390698031952757889174400000000000I)
-        )
+        Assert.That(calculateDay day true [ largest; largest; largest ], Is.EqualTo(Known 2390698031952757889174400000000000I))
 
-        let reversed = fromZero [ latest; { earliest with Revision = 2L; LogicalBytesDelta = -Int64.MaxValue } ]
+        let reversed =
+            fromZero [ latest
+                       { earliest with Revision = 2L; LogicalBytesDelta = -Int64.MaxValue } ]
+
         Assert.That(calculateDay day true [ reversed ], Is.EqualTo(Known 0I))
         Assert.That((clockCorrections [ reversed ]).LargestNanoseconds, Is.EqualTo(315537897599999999999I))
 
@@ -174,5 +200,7 @@ type StorageByteTimeTests() =
     member _.RepeatedRevisionIsRejected() =
         let row = change 1L 40L day 12 0 0
 
-        Assert.Throws<ArgumentException>(fun () -> calculateDay day true [ fromZero [ row; row ] ] |> ignore)
+        Assert.Throws<ArgumentException> (fun () ->
+            calculateDay day true [ fromZero [ row; row ] ]
+            |> ignore)
         |> ignore
