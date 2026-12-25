@@ -570,6 +570,14 @@ module BranchReferenceListHandlerChild =
     [<Literal>]
     let OlderOwnerExpires = "older-owner-expires"
 
+    /// The same, but only the newer root loses its Reference.
+    [<Literal>]
+    let NewerOwnerExpires = "newer-owner-expires"
+
+    /// The permission evaluator throws, as it would for a bug, on a Branch whose References are all public.
+    [<Literal>]
+    let BrokenChecksOnPublicBranch = "broken-public-branch"
+
     /// The failure a permission check that could not run reports.
     let unavailableCheck = TimeoutException("branch-reference-list permission store detail")
 
@@ -598,7 +606,9 @@ module BranchReferenceListHandlerChild =
                         match evaluation with
                         | DecidedChecks
                         | EveryReferenceExpires
-                        | OlderOwnerExpires -> Task.FromResult denied
+                        | OlderOwnerExpires
+                        | NewerOwnerExpires -> Task.FromResult denied
+                        | BrokenChecksOnPublicBranch -> raise (InvalidOperationException "The permission evaluator has a bug.")
                         | UnavailableBranchChecks
                         | UnavailableChecksOnPublicBranch
                         | UnavailableReferenceChecks -> Task.FromResult(CouldNotEvaluate unavailableCheck)
@@ -781,7 +791,8 @@ module BranchReferenceListHandlerChild =
                         |]
 
                     let rows =
-                        if evaluation = UnavailableChecksOnPublicBranch then
+                        if evaluation = UnavailableChecksOnPublicBranch
+                           || evaluation = BrokenChecksOnPublicBranch then
                             publicRows
                         else
                             Array.append publicRows hiddenRows
@@ -803,6 +814,7 @@ module BranchReferenceListHandlerChild =
                             match evaluation with
                             | EveryReferenceExpires -> queriesAnswered.Value = 0
                             | OlderOwnerExpires -> queriesAnswered.Value = 0 || id <> olderOwningRoot
+                            | NewerOwnerExpires -> queriesAnswered.Value = 0 || id <> newerOwningRoot
                             | _ -> true
 
                         let answered =
@@ -1275,11 +1287,23 @@ type BranchReferenceListHandlerTests() =
         Assert.That(missingStatus, Is.EqualTo 200, missingBody)
         Assert.That(body, Is.EqualTo missingBody)
 
-    /// A nested DirectoryVersion is still found when one root that contains it expires during the lookup and another remains.
-    [<Test>]
-    member _.NestedMatchIsFoundWhileAnyOwningRootRemains() =
+    /// A bug in the permission evaluator reaches the caller as an error. It is not an outage, so it reads no Reference.
+    [<TestCase("/branch/getVersion")>]
+    [<TestCase("/branch/listContents")>]
+    member _.HashLookupFailsWhenThePermissionEvaluatorHasABug(route: string) =
+        use outcome = runHashChild route 2 BranchReferenceListHandlerChild.BrokenChecksOnPublicBranch BranchReferenceListHandlerChild.VisibleAndHiddenPrefix
+
+        let response = outcome.RootElement
+        Assert.That(response.GetProperty("Status").GetInt32(), Is.EqualTo 500, response.GetProperty("Body").GetString())
+        Assert.That(response.GetProperty("Queries").GetArrayLength(), Is.EqualTo 0)
+
+    /// A nested DirectoryVersion is still found when one root that contains it expires during the lookup and another remains,
+    /// whichever root the lookup confirms first.
+    [<TestCase(BranchReferenceListHandlerChild.OlderOwnerExpires)>]
+    [<TestCase(BranchReferenceListHandlerChild.NewerOwnerExpires)>]
+    member _.NestedMatchIsFoundWhileAnyOwningRootRemains(expiry: string) =
         let route = "/branch/getRecursiveSize"
-        let status, body = hashLookup route BranchReferenceListHandlerChild.OlderOwnerExpires BranchReferenceListHandlerChild.NestedPrefix
+        let status, body = hashLookup route expiry BranchReferenceListHandlerChild.NestedPrefix
 
         Assert.That(status, Is.EqualTo 200, body)
         Assert.That(body, Does.Contain "4096")

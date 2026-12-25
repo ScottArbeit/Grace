@@ -1892,8 +1892,13 @@ module Branch =
                             do! BranchAudience.resolveBranchAudience context branchDto
                             return true
                         with
-                        // The visibility filter meets the same failed check again if it needs one. A canceled request stops here.
-                        | _ when not context.RequestAborted.IsCancellationRequested -> return false
+                        // The visibility filter meets the same failed check again if it needs one. Any other failure, and a
+                        // canceled request, stops here.
+                        | ex when
+                            not context.RequestAborted.IsCancellationRequested
+                            && AuthorizationMiddleware.isUnavailableVisibilityCheck context ex
+                            ->
+                            return false
                     else
                         return false
                 }
