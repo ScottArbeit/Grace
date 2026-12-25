@@ -145,6 +145,14 @@ module Application =
             else
                 connectionString
 
+    /// Describes Grace Server in every trace and metric it exports. The service name is the same as Grace Server's
+    /// resource name in the Aspire AppHost.
+    let describeTelemetryResource (attributes: IEnumerable<KeyValuePair<string, obj>>) (resourceBuilder: ResourceBuilder) =
+        resourceBuilder
+            .AddService("grace-server")
+            .AddTelemetrySdk()
+            .AddAttributes(attributes)
+
     /// Represents cosmos warmup used by Grace Server APIs and background services.
     type CosmosWarmup(cosmosClient: CosmosClient, configuration: IConfiguration, log: ILogger<CosmosWarmup>) =
         interface IHostedService with
@@ -2152,17 +2160,13 @@ module Application =
             openApiInfo.Contact.Url <- Uri("https://gracevcs.com")
 
             // Telemetry configuration
-            let graceServerAppId = "grace-server-integration-test"
-
             let tracingOtlpEndpoint = Environment.GetEnvironmentVariable("OTLP_ENDPOINT_URL")
             let otel = services.AddOpenTelemetry()
 
             otel
                 .ConfigureResource(fun resourceBuilder ->
                     resourceBuilder
-                        .AddService(graceServerAppId)
-                        .AddTelemetrySdk()
-                        .AddAttributes(globalOpenTelemetryAttributes)
+                    |> describeTelemetryResource globalOpenTelemetryAttributes
                     |> ignore)
 
                 .WithMetrics(fun metricsBuilder ->
@@ -2186,7 +2190,6 @@ module Application =
                     traceBuilder
                         .AddAspNetCoreInstrumentation()
                         .AddHttpClientInstrumentation()
-                        .AddSource(graceServerAppId)
                         .AddSource(ManifestContributionTelemetry.InstrumentationName)
                     |> ignore
 
