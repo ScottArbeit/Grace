@@ -152,6 +152,39 @@ module Repository =
         |> Option.map (fun repositoryEvent -> recordedPhysicalDeletion repositoryEvent.Metadata)
         |> Option.defaultValue NotRecorded
 
+    /// Works out how long this repository's deletions hold a Save or Checkpoint expiry that came due at `due` (#1219,
+    /// 1219O1). A deletion holds an expiry that came due before the repository was undeleted until that deletion's recovery
+    /// deadline plus the full retention. An undelete keeps that time, however late the reminder is delivered. A deletion
+    /// that recorded no readable deadline counts `logicalDeleteDays` from its own time.
+    let internal expiryHeldUntil (events: RepositoryEvent seq) (logicalDeleteDays: single) (retention: Duration) (due: Instant) =
+        let extend heldUntil (deadline: Instant) = Some(Instant.Max(Option.defaultValue due heldUntil, deadline.Plus retention))
+
+        let heldUntil, openDeadline =
+            events
+            |> Seq.fold
+                (fun (heldUntil, openDeadline) repositoryEvent ->
+                    match repositoryEvent.Event, openDeadline with
+                    | LogicalDeleted _, _ ->
+                        let deadline =
+                            match recordedPhysicalDeletion repositoryEvent.Metadata with
+                            | Recorded (_, deadline) -> deadline
+                            | NotRecorded
+                            | Unreadable -> repositoryEvent.Metadata.Timestamp.Plus(Duration.FromDays(float logicalDeleteDays))
+
+                        heldUntil, Some deadline
+                    | Undeleted, Some deadline when
+                        Option.defaultValue due heldUntil
+                        <= repositoryEvent.Metadata.Timestamp
+                        ->
+                        extend heldUntil deadline, None
+                    | Undeleted, _ -> heldUntil, None
+                    | _ -> heldUntil, openDeadline)
+                (None, None)
+
+        match openDeadline with
+        | Some deadline -> extend heldUntil deadline
+        | None -> heldUntil
+
     /// Decides a delete without Force from the live-Branch query (#1220). It proceeds only when the query completes and
     /// finds no live Branch. A live Branch refuses with RepositoryContainsBranches. A query that fails, times out or is
     /// cancelled refuses with its error, so it never counts as an empty result.
@@ -187,6 +220,10 @@ module Repository =
 
         let mutable repositoryDto = RepositoryDto.Default
 
+        /// True from the moment an event joins `state.State` until its write commits. A call that interleaves with the
+        /// write leaves that event out. A failed write retires this activation, so it stays true until then.
+        let mutable lastEventIsUncommitted = false
+
         /// Reports whether a command exactly replays the immutable persisted Repository creation facts.
         let createCommandMatchesPersistedCreation command =
             state.State
@@ -194,10 +231,17 @@ module Repository =
             |> fun repositoryEventTypes -> createCommandMatchesCreationHistory repositoryEventTypes command
 
         /// Branch deletion and Reference work can wait for Get while publication waits for the Branch.
-        /// Only Get may interleave. It reads the immutable DTO and never touches the command in progress.
+        /// Only Get and GetExpiryHold may interleave. They read committed state and never touch the command in progress.
         static member MayInterleaveWhileBusy(request: Orleans.Serialization.Invocation.IInvokable) =
+            let actor = Unchecked.defaultof<IRepositoryActor>
+
             request.GetInterfaceType() = typeof<IRepositoryActor>
-            && request.GetMethod().Name = nameof Unchecked.defaultof<IRepositoryActor>.Get
+            && List.contains
+                (request.GetMethod().Name)
+                [
+                    nameof actor.Get
+                    nameof actor.GetExpiryHold
+                ]
 
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
@@ -260,7 +304,9 @@ module Repository =
                     if not matchingCreatedRetry then
                         // Add the new event to the list of events, and write the state to storage.
                         state.State.Add repositoryEvent
+                        lastEventIsUncommitted <- true
                         do! writeStateOrRetireActivation state (fun () -> this.DeactivateActorOnIdle())
+                        lastEventIsUncommitted <- false
 
                         if Option.isSome (PhysicalDeletionGuard.repositoryDeletionEvent repositoryEvent) then
                             this.ForgetCachedDeletedState()
@@ -728,6 +774,19 @@ module Repository =
         interface IRepositoryActor with
             /// Return the last stored snapshot without changing the active command correlation.
             member _.Get _ = repositoryDto |> returnTask
+
+            /// Reads committed deletion history without changing the active command correlation.
+            member _.GetExpiryHold isCheckpoint due _ =
+                let committedEvents =
+                    if lastEventIsUncommitted then
+                        state.State |> Seq.take (state.State.Count - 1)
+                    else
+                        state.State
+
+                let retentionDays = if isCheckpoint then repositoryDto.CheckpointDays else repositoryDto.SaveDays
+
+                expiryHeldUntil committedEvents repositoryDto.LogicalDeleteDays (Duration.FromDays(float retentionDays)) due
+                |> returnTask
 
             /// Returns the current state when the repository was created with this name; reads only loaded events.
             member this.GetIfCreatedAs repositoryName correlationId =
