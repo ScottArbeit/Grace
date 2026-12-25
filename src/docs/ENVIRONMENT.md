@@ -12,8 +12,8 @@ Local Aspire runs containers and emulators for:
 - Azure Cosmos DB emulator
 - Redis
 
-The Aspire dashboard defaults to <http://localhost:18888> and OTLP export defaults to
-`http://localhost:18889` unless overridden.
+The Aspire dashboard defaults to <http://localhost:18888>. Grace Server sends its traces to the dashboard's OTLP endpoint,
+whose port the launch profile sets. To send them elsewhere, set `grace__otlp_endpoint`.
 
 ## Aspire Run Modes
 
