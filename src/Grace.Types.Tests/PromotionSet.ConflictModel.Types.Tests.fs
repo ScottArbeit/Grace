@@ -15,6 +15,16 @@ type PromotionSetConflictModelTypesTests() =
     let sampleRequest: ConflictResolutionModelRequest =
         { FilePath = "src/app.fs"; BaseContent = Some "let value = 1"; OursContent = Some "let value = 2"; TheirsContent = Some "let value = 3" }
 
+    /// Asks an OpenRouter provider whose key variable is never set, so a request that passes the length check stops at the key error without using the network.
+    let suggestWithoutApiKey (request: ConflictResolutionModelRequest) =
+        let provider =
+            OpenRouterConflictResolutionModelProvider(
+                { ApiBase = "https://openrouter.invalid"; ApiKeyEnvVar = "GRACE_TEST_PROMOTIONSET_KEY_NEVER_SET"; Model = "test/none"; RequestHeaders = None }
+            )
+            :> IConflictResolutionModelProvider
+
+        provider.SuggestResolution request
+
     /// Verifies that create provider defaults to null provider when not configured.
     [<Test>]
     member _.CreateProviderDefaultsToNullProviderWhenNotConfigured() : Task =
@@ -69,6 +79,48 @@ type PromotionSetConflictModelTypesTests() =
                     Assert.That(errorText, Does.Contain("not configured"))
             finally
                 Environment.SetEnvironmentVariable(apiKeyEnvVarName, previousApiKeyValue)
+        }
+
+    /// Verifies that one version over the limit is refused before the provider looks for its API key, and that the error says how to continue.
+    [<TestCase("base")>]
+    [<TestCase("ours")>]
+    [<TestCase("theirs")>]
+    member _.OpenRouterProviderRefusesAnyVersionOverTheLimit(version: string) : Task =
+        task {
+            let tooLong = Some(String('x', 12001))
+
+            let request =
+                match version with
+                | "base" -> { sampleRequest with BaseContent = tooLong }
+                | "ours" -> { sampleRequest with OursContent = tooLong }
+                | _ -> { sampleRequest with TheirsContent = tooLong }
+
+            let! result = suggestWithoutApiKey request
+
+            match result with
+            | Ok _ -> Assert.Fail("Expected a version over the limit to be refused.")
+            | Error errorText ->
+                Assert.That(errorText, Does.Contain(sampleRequest.FilePath))
+                Assert.That(errorText, Does.Contain($"{version} version"))
+                Assert.That(errorText, Does.Contain("override content"))
+        }
+
+    /// Verifies that versions exactly at the limit, and versions that don't exist, pass the length check.
+    [<Test>]
+    member _.OpenRouterProviderAcceptsVersionsAtTheLimit() : Task =
+        task {
+            let atLimit = Some(String('x', 12000))
+
+            for request in
+                [
+                    { sampleRequest with BaseContent = atLimit; OursContent = atLimit; TheirsContent = atLimit }
+                    { sampleRequest with BaseContent = None; TheirsContent = None }
+                ] do
+                let! result = suggestWithoutApiKey request
+
+                match result with
+                | Ok _ -> Assert.Fail("Expected the missing API key to return an error.")
+                | Error errorText -> Assert.That(errorText, Does.Contain("GRACE_TEST_PROMOTIONSET_KEY_NEVER_SET"))
         }
 
     /// Verifies that parse model response rejects missing confidence.
