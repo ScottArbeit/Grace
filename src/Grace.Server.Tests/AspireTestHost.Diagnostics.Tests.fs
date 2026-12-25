@@ -411,6 +411,688 @@ type AspireTestHostDiagnosticsTests() =
                 Assert.That(diagnostics, Does.Not.Contain("must-not-appear")))
         )
 
+/// How one synthetic cleanup differs from a plain one.
+type CleanupScenario =
+    {
+        /// Startup failed, instead of a running host being stopped.
+        FailedStartup: bool
+        /// GRACE_TEST_DOCKER_CLEANUP when the run starts.
+        AtStart: string
+        /// GRACE_TEST_DOCKER_CLEANUP when the run is cleaned up.
+        AtCleanup: string
+        /// How Aspire's disposal fails: "throws" at once, "faults" asynchronously, or null when it succeeds.
+        DisposeFailure: string
+        /// The Docker command that exits 17: "ps", "rm", or null for neither.
+        FailingDockerCommand: string
+    }
+
+/// Covers GRACE_TEST_DOCKER_CLEANUP and run-folder cleanup through the code that failed startup and normal teardown run.
+/// Aspire's application and the run folder are real, but the application wraps a synthetic host, and Docker cleanup and
+/// topic calls are only recorded.
+[<TestFixture>]
+[<NonParallelizable>]
+type DockerCleanupOptOutTests() =
+
+    let setting = "GRACE_TEST_DOCKER_CLEANUP"
+
+    /// Every variable the startup code sets before it creates the topic.
+    let startupVariables =
+        [
+            setting
+            "GRACE_TESTING"
+            "GRACE_TEST_SERVER_CLEANUP"
+            "GRACE_TEST_RUN_ID"
+            "ASPIRE_RESOURCE_MODE"
+            Constants.EnvironmentVariables.GraceAuthOidcAuthority
+            Constants.EnvironmentVariables.GraceAuthOidcAudience
+            Constants.EnvironmentVariables.GraceAuthOidcCliClientId
+            "grace__webhooks__outbound_urls__allow_unsafe_local_development"
+        ]
+
+    /// Runs `act`, then restores the named variables and no others.
+    let restoringAsync (names: string list) (act: unit -> Task<unit>) =
+        task {
+            let original =
+                names
+                |> List.map (fun name -> name, Environment.GetEnvironmentVariable name)
+
+            try
+                do! act ()
+            finally
+                for name, value in original do
+                    Environment.SetEnvironmentVariable(name, value)
+        }
+
+    /// Records cleanup calls, marking those made after the run folder was deleted.
+    let recorder (runFolder: unit -> string) =
+        let calls = ResizeArray<string>()
+
+        calls,
+        fun (call: string) ->
+            let gone = if IO.Directory.Exists(runFolder ()) then "" else " [folder gone]"
+            calls.Add(call + gone)
+
+    /// Runs one cleanup path and returns its calls in order and its failure. It checks that the run folder is deleted,
+    /// except when an opted-out run's disposal fails: a container may still use the Azurite data, so all of it must stay.
+    let runCleanupAsync (scenario: CleanupScenario) =
+        task {
+            let mutable failure: exn option = None
+
+            // An application with no resources, built only for the services Aspire's constructor reads and never started.
+            use empty =
+                DistributedApplication
+                    .CreateBuilder(DistributedApplicationOptions(DisableDashboard = true))
+                    .Build()
+
+            use client = new Net.Http.HttpClient()
+            let mutable run: TestRun = { Id = ""; RemoveContainersByName = false }
+
+            do!
+                restoringAsync [ setting ] (fun () ->
+                    task {
+                        Environment.SetEnvironmentVariable(setting, scenario.AtStart)
+                        run <- AspireTestHost.TestRunResources.startRun ()
+                        Environment.SetEnvironmentVariable(setting, scenario.AtCleanup)
+                    })
+
+            let started = run
+            let runFolder = Program.GetTestRunStateRoot started.Id
+            let calls, record = recorder (fun () -> runFolder)
+
+            let host =
+                { new Microsoft.Extensions.Hosting.IHost with
+                    member _.Services = empty.Services
+                    member _.StartAsync _ = Task.CompletedTask
+                    member _.StopAsync _ = Task.CompletedTask
+
+                    member _.Dispose() = ()
+                  interface IAsyncDisposable with
+                      member _.DisposeAsync() =
+                          record "dispose"
+
+                          match scenario.DisposeFailure with
+                          | "throws" -> invalidOp "dispose failed"
+                          | "faults" ->
+                              ValueTask(
+                                  task {
+                                      do! Task.Yield()
+                                      return invalidOp "dispose failed"
+                                  }
+                                  :> Task
+                              )
+                          | _ -> ValueTask.CompletedTask
+                }
+
+            let app = new DistributedApplication(host)
+
+            let operations: AspireTestHost.RunOperations =
+                {
+                    CreateTopicAsync = fun _ _ _ _ -> Task.FromException<unit>(InvalidOperationException "Cleanup must not create a topic.")
+                    RunDockerAsync =
+                        fun arguments ->
+                            record ("docker " + arguments.Replace(started.Id, "RUN"))
+                            let command = arguments.Split(' ')[0]
+
+                            Task.FromResult<AspireTestHost.ProcessResult>(
+                                {
+                                    ExitCode = Some(if command = scenario.FailingDockerCommand then 17 else 0)
+                                    StdOut = $"redis-{started.Id}\nredis-another-run\n"
+                                    StdErr = ""
+                                    TimedOut = false
+                                    Error = None
+                                }
+                            )
+                    DeleteTopicAsync = fun connection topic -> task { record $"topic {connection}/{topic}" }
+                }
+
+            let state: TestHostState =
+                {
+                    App = app
+                    Client = client
+                    GraceServerBaseAddress = ""
+                    CosmosConnectionString = ""
+                    CosmosDatabaseName = ""
+                    CosmosContainerName = ""
+                    ServiceBusConnectionString = "synthetic"
+                    ServiceBusTopic = "run-topic"
+                    ServiceBusServerSubscription = ""
+                    ServiceBusTestSubscription = ""
+                    Run = Some started
+                }
+
+            try
+                let azuriteData = IO.Path.Combine(runFolder, "azurite", "blob")
+
+                IO.Directory.CreateDirectory(IO.Path.GetDirectoryName azuriteData)
+                |> ignore
+
+                IO.File.WriteAllText(azuriteData, "run data")
+
+                do!
+                    restoringAsync [ setting ] (fun () ->
+                        task {
+                            Environment.SetEnvironmentVariable(setting, scenario.AtCleanup)
+
+                            try
+                                if scenario.FailedStartup then
+                                    let! _ =
+                                        AspireTestHost.failStartupAsync
+                                            operations
+                                            started
+                                            (Some app)
+                                            (Some("synthetic", "run-topic"))
+                                            (InvalidOperationException "startup failed")
+
+                                    ()
+                                else
+                                    do! AspireTestHost.stopWithOperationsAsync operations state
+                            with
+                            | ex -> failure <- Some ex
+                        })
+
+                if
+                    scenario.AtStart = "0"
+                    && not (isNull scenario.DisposeFailure)
+                then
+                    Assert.That(IO.File.Exists azuriteData, Is.True, "Azurite data must stay after an unconfirmed disposal.")
+                    Assert.That(IO.File.ReadAllText azuriteData, Is.EqualTo("run data"))
+                else
+                    Assert.That(IO.Directory.Exists runFolder, Is.False, "The run folder must be deleted.")
+            finally
+                if IO.Directory.Exists runFolder then IO.Directory.Delete(runFolder, true)
+
+            return String.Join("|", calls), failure
+        }
+
+    /// Checks that cleanup reported exactly the failures the scenario caused, with a startup failure first.
+    let assertFailures (scenario: CleanupScenario) (failure: exn option) =
+        /// Lists the innermost failures in the order they were reported.
+        let rec leaves (error: exn) =
+            match error with
+            | :? AggregateException as aggregate ->
+                aggregate.InnerExceptions
+                |> Seq.collect leaves
+                |> Seq.toList
+            | error -> [ error.Message ]
+
+        let expected =
+            [
+                if scenario.FailedStartup then "startup failed"
+                if not (isNull scenario.DisposeFailure) then "dispose failed"
+                match scenario.FailingDockerCommand with
+                | "ps" -> "Docker cleanup list exited with 17"
+                | "rm" -> "Docker cleanup (redis-"
+                | _ -> ()
+            ]
+
+        let actual =
+            failure
+            |> Option.map leaves
+            |> Option.defaultValue []
+
+        Assert.That(actual.Length, Is.EqualTo(expected.Length), String.Join("; ", actual))
+
+        for reported, start in List.zip actual expected do
+            Assert.That(reported, Does.StartWith(start))
+
+    /// Records which attempt made each call. Calls made after that attempt's run folder was deleted are marked.
+    let attemptLog () =
+        let runs = ResizeArray<string>()
+        let calls = ResizeArray<string>()
+
+        /// Registers an attempt's run, creates its folder with some Azurite data, and returns the attempt's number.
+        let start (runId: string) =
+            if not (runs.Contains runId) then runs.Add runId
+            let azurite = IO.Path.Combine(Program.GetTestRunStateRoot runId, "azurite")
+            IO.Directory.CreateDirectory azurite |> ignore
+            IO.File.WriteAllText(IO.Path.Combine(azurite, "blob"), "run data")
+            runs.IndexOf runId + 1
+
+        /// Records one attempt's call.
+        let record (attempt: int) (call: string) =
+            let gone =
+                if IO.Directory.Exists(Program.GetTestRunStateRoot runs[attempt - 1]) then
+                    ""
+                else
+                    " [folder gone]"
+
+            calls.Add($"{call} {attempt}{gone}")
+
+        runs, calls, start, record
+
+    /// Deletes any run folder that a failed check left behind.
+    let deleteRunFolders (runs: string seq) =
+        for runId in runs do
+            let folder = Program.GetTestRunStateRoot runId
+            if IO.Directory.Exists folder then IO.Directory.Delete(folder, true)
+
+    /// Runs the real startup code with synthetic topic calls. `createTopic` gets the attempt number and always fails, so no
+    /// attempt builds the AppHost. Returns the calls and the failure.
+    let runStartupAsync (atStart: string) (createTopic: int -> (unit -> unit) -> exn) (deleteTopic: int -> unit) =
+        task {
+            let runs, calls, start, record = attemptLog ()
+            let topics = Dictionary<string, int>()
+            let mutable failure: exn option = None
+
+            let operations: AspireTestHost.RunOperations =
+                {
+                    CreateTopicAsync =
+                        fun _ topic _ acquired ->
+                            let attempt = start (Environment.GetEnvironmentVariable "GRACE_TEST_RUN_ID")
+                            topics.Add(topic, attempt)
+                            record attempt "create topic"
+                            Task.FromException<unit>(createTopic attempt acquired)
+                    RunDockerAsync = fun _ -> Task.FromException<AspireTestHost.ProcessResult>(InvalidOperationException "Docker must not run.")
+                    DeleteTopicAsync =
+                        fun _ topic ->
+                            task {
+                                record topics[topic] "delete topic"
+                                deleteTopic topics[topic]
+                            }
+                }
+
+            try
+                do!
+                    restoringAsync
+                        ("GRACE_TEST_OPERATIONS_SQL_CONTAINER"
+                         :: "GRACE_TEST_SERVICEBUS_CONNECTION_STRING"
+                            :: startupVariables)
+                        (fun () ->
+                            task {
+                                Environment.SetEnvironmentVariable(setting, atStart)
+                                Environment.SetEnvironmentVariable("GRACE_TEST_OPERATIONS_SQL_CONTAINER", "1")
+
+                                Environment.SetEnvironmentVariable(
+                                    "GRACE_TEST_SERVICEBUS_CONNECTION_STRING",
+                                    "Endpoint=sb://grace-1366-fake.servicebus.windows.net/;SharedAccessKeyName=fake-policy;SharedAccessKey=ZmFrZQ=="
+                                )
+
+                                try
+                                    let! _ = AspireTestHost.startNewHostWithOperationsAsync operations false ""
+                                    ()
+                                with
+                                | ex -> failure <- Some ex
+                            })
+            finally
+                deleteRunFolders runs
+
+            return String.Join("|", calls), failure
+        }
+
+    /// Runs the retry over attempts that each get a synthetic application and fail as if SQL Server had exited. Attempt n
+    /// starts with `choices[n - 1]` as GRACE_TEST_DOCKER_CLEANUP, which changes before that attempt is cleaned up.
+    /// `failingStep` names the first attempt's cleanup step that fails. Returns the calls, the failure, the attempts whose
+    /// folders remain, and which attempt's host was returned.
+    let runAttemptsAsync (choices: string list) (failingStep: string) (secondStarts: bool) =
+        task {
+            let runs, calls, start, record = attemptLog ()
+            let apps = ResizeArray<DistributedApplication>()
+            let mutable failure: exn option = None
+            let mutable returned = 0
+            let mutable remaining: int list = []
+
+            use empty =
+                DistributedApplication
+                    .CreateBuilder(DistributedApplicationOptions(DisableDashboard = true))
+                    .Build()
+
+            use client = new Net.Http.HttpClient()
+
+            let attemptAsync () =
+                task {
+                    let attempt = runs.Count + 1
+                    let choice = choices[attempt - 1]
+                    Environment.SetEnvironmentVariable(setting, choice)
+                    let run = AspireTestHost.TestRunResources.startRun ()
+                    Environment.SetEnvironmentVariable(setting, (if choice = "0" then "1" else "0"))
+                    start run.Id |> ignore
+                    let fails step = attempt = 1 && failingStep = step
+
+                    let host =
+                        { new Microsoft.Extensions.Hosting.IHost with
+                            member _.Services = empty.Services
+                            member _.StartAsync _ = Task.CompletedTask
+                            member _.StopAsync _ = Task.CompletedTask
+                            member _.Dispose() = ()
+                          interface IAsyncDisposable with
+                              member _.DisposeAsync() =
+                                  record attempt "dispose"
+                                  if fails "dispose" then invalidOp "dispose failed"
+                                  ValueTask.CompletedTask
+                        }
+
+                    let app = new DistributedApplication(host)
+                    apps.Add app
+
+                    let operations: AspireTestHost.RunOperations =
+                        {
+                            CreateTopicAsync = fun _ _ _ _ -> Task.FromException<unit>(InvalidOperationException "Cleanup must not create a topic.")
+                            RunDockerAsync =
+                                fun arguments ->
+                                    let command = arguments.Split(' ')[0]
+
+                                    if command = "rm" then
+                                        Assert.That(arguments, Is.EqualTo($"rm -f redis-{run.Id}"))
+
+                                    record attempt $"docker {command}"
+                                    // Docker lists every attempt's container, so removing the wrong one would show.
+                                    let names = runs |> Seq.map (fun runId -> $"redis-{runId}")
+
+                                    Task.FromResult<AspireTestHost.ProcessResult>(
+                                        {
+                                            ExitCode = Some(if fails command then 17 else 0)
+                                            StdOut = String.Join("\n", names)
+                                            StdErr = ""
+                                            TimedOut = false
+                                            Error = None
+                                        }
+                                    )
+                            DeleteTopicAsync =
+                                fun _ topic ->
+                                    task {
+                                        record attempt $"delete {topic}"
+                                        if fails "topic" then invalidOp "topic failed"
+                                    }
+                        }
+
+                    if attempt = 2 && secondStarts then
+                        return
+                            {
+                                App = app
+                                Client = client
+                                GraceServerBaseAddress = ""
+                                CosmosConnectionString = ""
+                                CosmosDatabaseName = ""
+                                CosmosContainerName = ""
+                                ServiceBusConnectionString = ""
+                                ServiceBusTopic = ""
+                                ServiceBusServerSubscription = ""
+                                ServiceBusTestSubscription = ""
+                                Run = Some run
+                            }
+                    else
+                        return!
+                            AspireTestHost.failStartupAsync
+                                operations
+                                run
+                                (Some app)
+                                (Some("synthetic", $"topic-{attempt}"))
+                                (AspireTestHost.SqlServerExitedException($"SQL exit {attempt}", null))
+                }
+
+            try
+                do!
+                    restoringAsync [ setting ] (fun () ->
+                        task {
+                            try
+                                let! state = AspireTestHost.retryOnceAfterSqlServerExitAsync attemptAsync
+                                returned <- apps.IndexOf state.App + 1
+                            with
+                            | ex -> failure <- Some ex
+                        })
+
+                remaining <-
+                    [
+                        for index in 0 .. runs.Count - 1 do
+                            if IO.File.Exists(IO.Path.Combine(Program.GetTestRunStateRoot runs[index], "azurite", "blob")) then
+                                index + 1
+                    ]
+            finally
+                deleteRunFolders runs
+
+            return String.Join("|", calls), failure, remaining, returned
+        }
+
+    /// Lists what cleaning up one attempt does when nothing in it fails.
+    let cleanAttempt (attempt: int) (choice: string) =
+        [
+            $"dispose {attempt}"
+            if choice <> "0" then
+                $"docker ps {attempt}"
+                $"docker rm {attempt}"
+            $"delete topic-{attempt} {attempt} [folder gone]"
+        ]
+
+    /// Only a literal 0 turns name-based removal off. Every other value, like a missing one, keeps it on.
+    [<TestCase("0", false)>]
+    [<TestCase(null, true)>]
+    [<TestCase(" ", true)>]
+    [<TestCase("1", true)>]
+    [<TestCase("true", true)>]
+    [<TestCase("false", true)>]
+    [<TestCase("no", true)>]
+    [<TestCase("00", true)>]
+    [<TestCase(" 0", true)>]
+    [<TestCase("unknown", true)>]
+    member _.OnlyLiteralZeroOptsOut(value: string, removes: bool) =
+        restoringAsync [ setting ] (fun () ->
+            task {
+                Environment.SetEnvironmentVariable(setting, value)
+
+                Assert.That(
+                    AspireTestHost
+                        .TestRunResources
+                        .startRun()
+                        .RemoveContainersByName,
+                    Is.EqualTo(removes)
+                )
+            })
+
+    /// A run that opted out never calls Docker, even when the setting changes or is cleared before cleanup. It disposes
+    /// Aspire, then deletes the run folder only if disposal succeeded, then deletes the topic either way.
+    [<Test>]
+    member _.OptOutHoldsForTheWholeRun
+        (
+            [<Values(true, false)>] failedStartup: bool,
+            [<Values("0", "1", null)>] atCleanup: string,
+            [<Values(null, "throws", "faults")>] disposeFailure: string
+        ) =
+        task {
+            let scenario = { FailedStartup = failedStartup; AtStart = "0"; AtCleanup = atCleanup; DisposeFailure = disposeFailure; FailingDockerCommand = null }
+
+            let! calls, failure = runCleanupAsync scenario
+            let folder = if isNull disposeFailure then " [folder gone]" else ""
+            Assert.That(calls, Is.EqualTo("dispose|topic synthetic/run-topic" + folder))
+            assertFailures scenario failure
+        }
+
+    /// A run that didn't opt out removes its own containers, and no other run's, even when the setting is 0 by cleanup or
+    /// disposal fails, and then deletes its folder.
+    [<Test>]
+    member _.RemovalStaysOnForTheWholeRun
+        (
+            [<Values(true, false)>] failedStartup: bool,
+            [<Values("1", null, "unknown")>] atStart: string,
+            [<Values("0", null)>] atCleanup: string,
+            [<Values(null, "throws")>] disposeFailure: string
+        ) =
+        task {
+            let scenario =
+                { FailedStartup = failedStartup; AtStart = atStart; AtCleanup = atCleanup; DisposeFailure = disposeFailure; FailingDockerCommand = null }
+
+            let! calls, failure = runCleanupAsync scenario
+
+            Assert.That(calls, Is.EqualTo("dispose|docker ps -a --format \"{{.Names}}\"|docker rm -f redis-RUN|topic synthetic/run-topic [folder gone]"))
+            assertFailures scenario failure
+        }
+
+    /// A failed Docker command is reported, after any startup failure, and skips neither the run folder nor the topic.
+    [<Test>]
+    member _.DockerFailureStillDeletesFolderAndTopic([<Values(true, false)>] failedStartup: bool, [<Values("ps", "rm")>] failingCommand: string) =
+        task {
+            let scenario = { FailedStartup = failedStartup; AtStart = "1"; AtCleanup = "1"; DisposeFailure = null; FailingDockerCommand = failingCommand }
+            let! calls, failure = runCleanupAsync scenario
+            Assert.That(calls, Does.EndWith("|topic synthetic/run-topic [folder gone]"))
+            Assert.That(calls.Contains("docker rm"), Is.EqualTo((failingCommand = "rm")))
+            assertFailures scenario failure
+        }
+
+    /// Startup that fails after the run folder exists, but before Aspire returns an application, deletes the folder and
+    /// any topic it acquired, never calls Docker, and raises the original failure. The startup code itself runs here. Its
+    /// synthetic topic creation always fails, so it never builds the AppHost.
+    [<Test>]
+    member _.StartupFailureBeforeTheAppDeletesItsFolder([<Values("0", null)>] atStart: string, [<Values(true, false)>] topicAcquired: bool) =
+        restoringAsync
+            ("GRACE_TEST_OPERATIONS_SQL_CONTAINER"
+             :: "GRACE_TEST_SERVICEBUS_CONNECTION_STRING"
+                :: startupVariables)
+            (fun () ->
+                task {
+                    let original = InvalidOperationException "setup failed"
+                    let mutable runFolder = ""
+                    let calls, record = recorder (fun () -> runFolder)
+
+                    let operations: AspireTestHost.RunOperations =
+                        {
+                            CreateTopicAsync =
+                                fun _ _ _ acquired ->
+                                    runFolder <- Program.GetTestRunStateRoot(Environment.GetEnvironmentVariable "GRACE_TEST_RUN_ID")
+
+                                    IO.Directory.CreateDirectory(IO.Path.Combine(runFolder, "azurite"))
+                                    |> ignore
+
+                                    if topicAcquired then acquired ()
+                                    Task.FromException<unit> original
+                            RunDockerAsync =
+                                fun arguments ->
+                                    record $"docker {arguments}"
+                                    Task.FromException<AspireTestHost.ProcessResult>(InvalidOperationException "Docker must not run.")
+                            DeleteTopicAsync = fun _ _ -> task { record "topic" }
+                        }
+
+                    Environment.SetEnvironmentVariable(setting, atStart)
+                    Environment.SetEnvironmentVariable("GRACE_TEST_OPERATIONS_SQL_CONTAINER", "1")
+
+                    Environment.SetEnvironmentVariable(
+                        "GRACE_TEST_SERVICEBUS_CONNECTION_STRING",
+                        "Endpoint=sb://grace-1366-fake.servicebus.windows.net/;SharedAccessKeyName=fake-policy;SharedAccessKey=ZmFrZQ=="
+                    )
+
+                    try
+                        let! error =
+                            Assert.ThrowsAsync<InvalidOperationException>(fun () -> AspireTestHost.startNewHostWithOperationsAsync operations false "" :> Task)
+
+                        Assert.That(error, Is.SameAs original)
+                        Assert.That(IO.Directory.Exists runFolder, Is.False, "The run folder must be deleted.")
+                        Assert.That(String.Join("|", calls), Is.EqualTo(if topicAcquired then "topic [folder gone]" else ""))
+                    finally
+                        if IO.Directory.Exists runFolder then IO.Directory.Delete(runFolder, true)
+                })
+
+    /// When SQL Server exits, startup runs exactly once more with a new run and topic, after the first attempt's folder and
+    /// topic are gone. An attempt deletes only a topic it acquired itself. The second failure is raised unchanged.
+    [<Test>]
+    member _.SqlServerExitRetriesOnceWithNewOwnership([<Values("0", null)>] atStart: string, [<Values(true, false)>] secondAcquires: bool) =
+        task {
+            let exits =
+                [
+                    for attempt in 1..3 -> AspireTestHost.SqlServerExitedException($"SQL exit {attempt}", null)
+                ]
+
+            let! calls, failure =
+                runStartupAsync
+                    atStart
+                    (fun attempt acquired ->
+                        if attempt = 1 || secondAcquires then acquired ()
+                        exits[attempt - 1])
+                    ignore
+
+            let second = if secondAcquires then "|delete topic 2 [folder gone]" else ""
+
+            Assert.That(
+                calls,
+                Is.EqualTo(
+                    "create topic 1|delete topic 1 [folder gone]|create topic 2"
+                    + second
+                )
+            )
+
+            Assert.That(failure.Value, Is.SameAs exits[1])
+        }
+
+    /// Startup doesn't run again when the first attempt's topic can't be deleted, or when something else failed.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    member _.StartupRunsOnceWhenTopicCleanupFailsOrSqlServerDidNotExit(sqlServerExited: bool) =
+        task {
+            let original =
+                if sqlServerExited then
+                    AspireTestHost.SqlServerExitedException("SQL exit", null) :> exn
+                else
+                    InvalidOperationException "setup failed"
+
+            let! calls, failure =
+                runStartupAsync
+                    "0"
+                    (fun _ acquired ->
+                        acquired ()
+                        original)
+                    (fun _ -> if sqlServerExited then invalidOp "topic failed")
+
+            Assert.That(calls, Is.EqualTo("create topic 1|delete topic 1 [folder gone]"))
+
+            if sqlServerExited then
+                let reported = failure.Value :?> AggregateException
+                Assert.That(reported.InnerExceptions[0], Is.SameAs original)
+                Assert.That(string reported, Does.Contain("topic failed"))
+            else
+                Assert.That(failure.Value, Is.SameAs original)
+        }
+
+    /// Each attempt is cleaned up with its own application, containers, topic and choice. A second attempt that starts is
+    /// returned, and nothing of it is cleaned up.
+    [<Test>]
+    member _.EachAttemptIsCleanedUpWithItsOwnChoice
+        (
+            [<Values("0", null)>] first: string,
+            [<Values("0", null)>] second: string,
+            [<Values(true, false)>] secondStarts: bool
+        ) =
+        task {
+            let! calls, failure, remaining, returned = runAttemptsAsync [ first; second ] null secondStarts
+
+            let expected =
+                cleanAttempt 1 first
+                @ (if secondStarts then [] else cleanAttempt 2 second)
+
+            Assert.That(calls, Is.EqualTo(String.Join("|", expected)))
+            Assert.That(returned, Is.EqualTo(if secondStarts then 2 else 0))
+            Assert.That(remaining, Is.EqualTo(if secondStarts then [ 2 ] else []))
+
+            if secondStarts then
+                Assert.That(failure.IsNone, Is.True)
+            else
+                Assert.That(failure.Value, Is.TypeOf<AspireTestHost.SqlServerExitedException>())
+                Assert.That(failure.Value.Message, Is.EqualTo("SQL exit 2"))
+        }
+
+    /// Any failed cleanup step stops the retry and is reported beside the SQL Server failure. The topic is deleted either
+    /// way, and the Azurite data stays only when an opted-out run's disposal failed.
+    [<TestCase("0", "dispose", "dispose failed", true)>]
+    [<TestCase("0", "topic", "topic failed", false)>]
+    [<TestCase(null, "dispose", "dispose failed", false)>]
+    [<TestCase(null, "ps", "Docker cleanup list exited with 17", false)>]
+    [<TestCase(null, "rm", "exited with 17", false)>]
+    [<TestCase(null, "topic", "topic failed", false)>]
+    member _.FailedCleanupPreventsTheRetry(choice: string, failingStep: string, message: string, keepsData: bool) =
+        task {
+            let! calls, failure, remaining, _ = runAttemptsAsync [ choice; choice ] failingStep false
+            Assert.That(calls, Does.Not.Contain("dispose 2"))
+
+            Assert.That(
+                calls,
+                Does.EndWith(
+                    "delete topic-1 1"
+                    + (if keepsData then "" else " [folder gone]")
+                )
+            )
+
+            Assert.That(remaining, Is.EqualTo(if keepsData then [ 1 ] else []))
+            let reported = failure.Value :?> AggregateException
+            Assert.That(reported.InnerExceptions[0].Message, Is.EqualTo("SQL exit 1"))
+            Assert.That(string reported, Does.Contain(message))
+        }
+
 /// What `start-debuglocal.ps1 -Isolated` would launch from one worktree, as its launcher reports it.
 type IsolatedLaunchPlan =
     {
