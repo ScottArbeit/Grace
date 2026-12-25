@@ -475,8 +475,9 @@ module Storage =
     let private timeToShareLink = TimeSpan.FromSeconds 60.0
 
     /// Extra time that all attempts to upload one ContentBlock share. The Azure client tries up to six times. Every attempt may
-    /// take as long as the block's size allows, but together they get that time once, plus this allowance. A link that carries
-    /// the block has time to send it again after a dropped connection, and dead storage is reported in minutes.
+    /// take as long as the block's size allows, but together they get that time once, plus this allowance. That is usually
+    /// enough to send the block again after a dropped connection, and dead storage is reported in minutes. On the slowest links,
+    /// a connection that drops near the end of a large block can still run out of time.
     let private contentBlockRetryAllowance = TimeSpan.FromSeconds 60.0
 
     /// Uploads an encoded ContentBlock payload directly to object storage and returns its placement metadata.
@@ -520,7 +521,7 @@ module Storage =
                 return
                     Error(
                         GraceError.Create
-                            $"Object storage did not answer in time. ContentBlock {contentBlockAddress} ({payload.Length / 1024} KB) was not uploaded."
+                            $"Object storage did not confirm ContentBlock {contentBlockAddress} ({payload.Length / 1024} KB) in time. Saving again will check whether it arrived."
                             correlationId
                     )
             | ex ->
