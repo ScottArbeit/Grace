@@ -2,6 +2,7 @@ namespace Grace.Server.Tests
 
 open FSharp.Control
 open FSharpPlus
+open Grace.Server.TestDiagnostics
 open Grace.Server.Tests.Services
 open Grace.Shared
 open Grace.Shared.Utilities
@@ -979,12 +980,10 @@ type Repository() =
 
                 use cliProcess = new Process(StartInfo = startInfo)
                 Assert.That(cliProcess.Start(), Is.True)
-                let standardOutput = cliProcess.StandardOutput.ReadToEndAsync()
-                let standardError = cliProcess.StandardError.ReadToEndAsync()
-                use timeout = new System.Threading.CancellationTokenSource(TimeSpan.FromMinutes(2.0))
-                do! cliProcess.WaitForExitAsync(timeout.Token)
-                let! output = standardOutput
-                let! _ = standardError
+
+                let! output =
+                    cliProcess
+                    |> OwnedProcess.readOutputToExitAsync (TimeSpan.FromMinutes(2.0)) "grace connect"
 
                 Assert.That(cliProcess.ExitCode, Is.Zero, "grace connect exited unsuccessfully.")
 
