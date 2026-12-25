@@ -2928,10 +2928,6 @@ module Services =
                     | Some newDirectoryVersion ->
                         let previousDirectoryVersions = newGraceStatus.Index.Values.Where(fun dv -> dv.RelativePath = difference.RelativePath)
 
-                        logToAnsiConsole
-                            Colors.Verbose
-                            $"Processing directory {difference.DifferenceType} for path: {difference.RelativePath}. Previous versions: {serialize previousDirectoryVersions}."
-
                         let mutable previous = LocalDirectoryVersion.Default
                         // Remove the previous directory version from the index.
                         for previousDirectoryVersion in previousDirectoryVersions do
