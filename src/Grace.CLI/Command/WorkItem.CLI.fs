@@ -416,8 +416,10 @@ module WorkItemCommand =
 
     /// Routes the create handler command from parsed options through validation, the SDK call, and result rendering.
     let private createHandlerImpl (parseResult: ParseResult) =
-        if parseResult |> verbose
-           && not (parseResult |> json) then
+        if
+            parseResult |> verbose
+            && not (parseResult |> json)
+        then
             printParseResult parseResult
 
         let graceIds = parseResult |> getNormalizedIdsAndNames
@@ -451,8 +453,10 @@ module WorkItemCommand =
                     CorrelationId = graceIds.CorrelationId
                 )
 
-            if parseResult |> hasOutput
-               && not (parseResult |> json) then
+            if
+                parseResult |> hasOutput
+                && not (parseResult |> json)
+            then
                 createWorkItemWithProgress parameters
             else
                 WorkItem.Create(parameters)
@@ -481,8 +485,10 @@ module WorkItemCommand =
     let private showHandler (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose
-                   && not (parseResult |> json) then
+                if
+                    parseResult |> verbose
+                    && not (parseResult |> json)
+                then
                     printParseResult parseResult
 
                 let graceIds = parseResult |> getNormalizedIdsAndNames
@@ -507,8 +513,10 @@ module WorkItemCommand =
 
                     match result with
                     | Ok graceReturnValue ->
-                        if parseResult |> hasOutput
-                           && not (parseResult |> json) then
+                        if
+                            parseResult |> hasOutput
+                            && not (parseResult |> json)
+                        then
                             let jsonText = JsonText(serialize graceReturnValue.ReturnValue)
                             AnsiConsole.Write(jsonText)
                             AnsiConsole.WriteLine()
