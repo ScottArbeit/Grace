@@ -1034,13 +1034,6 @@ module Review =
                     return! context |> result400BadRequest graceError
             with
             | ex ->
-                log.LogError(
-                    ex,
-                    "{CurrentInstant}: Exception in Review.Server.processCommand. CorrelationId: {correlationId}.",
-                    getCurrentInstantExtended (),
-                    correlationId
-                )
-
                 let graceError =
                     (GraceError.CreateWithException ex String.Empty correlationId)
                         .enhance(parameterDictionary)

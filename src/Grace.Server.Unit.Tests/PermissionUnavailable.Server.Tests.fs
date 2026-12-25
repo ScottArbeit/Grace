@@ -10,6 +10,7 @@ open Grace.Types.Reference
 open Microsoft.AspNetCore.Builder
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
+open Microsoft.Extensions.Logging
 open NodaTime
 open NUnit.Framework
 open System
@@ -653,3 +654,304 @@ type PermissionUnavailableTests() =
                 .Trim(),
             Is.EqualTo registration
         )
+
+/// Covers what the server's log says about a request that fails with an exception (Issue #1767). Every failure is
+/// synthetic: the grain factory throws before any actor, store or network is reached.
+[<NonParallelizable>]
+type RequestFailureLogTests() =
+    let ownerId = Guid.Parse("6a1d0b0e-36c5-4a54-9f33-1a2b3c4d5e11")
+    let organizationId = Guid.Parse("6a1d0b0e-36c5-4a54-9f33-1a2b3c4d5e12")
+    let repositoryId = Guid.Parse("6a1d0b0e-36c5-4a54-9f33-1a2b3c4d5e13")
+    let branchId = Guid.Parse("6a1d0b0e-36c5-4a54-9f33-1a2b3c4d5e14")
+    let correlationId = "request-failure-log-test"
+    let syntheticDetail = "synthetic failure detail"
+
+    /// Records each entry's category, level, exception and text.
+    let recordingFactory (entries: Collections.Concurrent.ConcurrentQueue<string * LogLevel * exn * string>) =
+        { new ILoggerFactory with
+            member _.AddProvider _ = ()
+            member _.Dispose() = ()
+
+            member _.CreateLogger category =
+                { new ILogger with
+                    member _.IsEnabled _ = true
+                    member _.BeginScope _ = null
+                    member _.Log(level, _, state, ex, formatter) = entries.Enqueue(category, level, ex, formatter.Invoke(state, ex))
+                }
+        }
+
+    /// Builds a POST that has passed ValidateIds for one Branch.
+    let createContext (path: string) =
+        let context = DefaultHttpContext()
+        context.Response.Body <- new MemoryStream()
+        context.Request.Method <- "POST"
+        context.Request.Path <- PathString path
+        context.Request.ContentType <- "application/json"
+        context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes "{}")
+        context.Items[ Constants.CorrelationId ] <- correlationId
+
+        context.Items[ nameof Grace.Types.Common.GraceIds ] <-
+            { Grace.Types.Common.GraceIds.Default with
+                OwnerId = ownerId
+                OwnerIdString = $"{ownerId}"
+                OrganizationId = organizationId
+                OrganizationIdString = $"{organizationId}"
+                RepositoryId = repositoryId
+                RepositoryIdString = $"{repositoryId}"
+                BranchId = branchId
+                BranchIdString = $"{branchId}"
+                HasOwner = true
+                HasOrganization = true
+                HasRepository = true
+                HasBranch = true
+            }
+
+        context.RequestServices <-
+            ServiceCollection()
+                .AddGiraffe()
+                .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                .BuildServiceProvider()
+
+        context
+
+    /// Reads everything the response holds.
+    let responseText (context: HttpContext) = Encoding.UTF8.GetString((context.Response.Body :?> MemoryStream).ToArray())
+
+    /// Runs `body` while every actor lookup throws `failure`, and returns the log entries it caused.
+    let captureLog (failure: exn) (body: unit -> Task) =
+        task {
+            let entries = Collections.Concurrent.ConcurrentQueue<string * LogLevel * exn * string>()
+            let previous = ApplicationContext.loggerFactory
+            ApplicationContext.loggerFactory <- recordingFactory entries
+            use activity = new System.Diagnostics.Activity("request-failure-log-test")
+            activity.Start() |> ignore
+
+            try
+                do! Grace.Server.Tests.ActorTestHarness.withActorContext (Grace.Server.Tests.ActorTestHarness.grainFactory (fun _ _ -> raise failure)) body
+            finally
+                ApplicationContext.loggerFactory <- previous
+
+            return entries.ToArray()
+        }
+
+    /// Requires one Error entry that holds `failure`, the path and the correlation ID.
+    let assertLoggedOnce (path: string) (failure: exn) (entries: (string * LogLevel * exn * string) array) =
+        let errors =
+            entries
+            |> Array.filter (fun (_, level, _, _) -> level >= LogLevel.Error)
+
+        Assert.That(errors.Length, Is.EqualTo 1, $"{path} must log one Error entry.")
+        let category, _, logged, message = errors[0]
+        Assert.That(logged, Is.SameAs failure)
+        Assert.That(message, Does.Contain path)
+        Assert.That(message, Does.Contain correlationId)
+        category, message
+
+    /// Sends a request to one real handler or query runner. The Owner, Organization and Policy handlers validate through
+    /// actors first, so their shared query runner is called without validations.
+    let send (path: string) (context: HttpContext) =
+        match path with
+        | "/branch/getReferences" ->
+            let parameters = Parameters.Branch.GetReferencesParameters()
+            Grace.Server.Branch.processQuery context parameters (fun _ -> [||]) 1 (fun _ _ actor -> actor.Get correlationId)
+        | "/branch/get" -> Grace.Server.Branch.Get earlyReturn context
+        | "/branch/replayReferenceEvents" -> Grace.Server.Branch.ReplayReferenceEvents earlyReturn context
+        | "/organization/get" ->
+            let parameters = Parameters.Organization.GetOrganizationParameters()
+            Grace.Server.Organization.processQuery context parameters (fun _ -> [||]) 1 (fun _ _ actor -> actor.Get correlationId)
+        | "/owner/get" ->
+            let parameters = Parameters.Owner.GetOwnerParameters()
+            Grace.Server.Owner.processQuery context parameters (fun _ -> [||]) 1 (fun _ _ actor -> actor.Get correlationId)
+        | "/policy/current" ->
+            let parameters = Parameters.Policy.GetPolicyParameters(TargetBranchId = $"{branchId}")
+            Grace.Server.Policy.processQuery context parameters (fun _ -> [||]) (fun _ _ actor -> actor.GetCurrent correlationId)
+        | "/repository/get" ->
+            let parameters = Parameters.Repository.GetRepositoryParameters()
+            Grace.Server.Repository.processQuery context parameters (fun _ -> [||]) 1 (fun _ _ actor -> actor.Get correlationId)
+        | other -> invalidArg (nameof path) other
+
+    /// A query that fails with an exception answers 500 and leaves one Error entry an operator can find.
+    [<TestCase("/branch/getReferences")>]
+    [<TestCase("/branch/get")>]
+    [<TestCase("/branch/replayReferenceEvents")>]
+    [<TestCase("/organization/get")>]
+    [<TestCase("/owner/get")>]
+    [<TestCase("/policy/current")>]
+    [<TestCase("/repository/get")>]
+    [<Category(Grace.Server.Tests.ActorTestHarness.InProcessGrains); Explicit(Grace.Server.Tests.ActorTestHarness.InProcessGrainsOnly)>]
+    member _.``a failed query answers 500 and logs its exception once``(path: string) =
+        task {
+            let failure = TimeoutException syntheticDetail
+            let context = createContext path
+
+            let! entries =
+                captureLog failure (fun () ->
+                    task {
+                        let! _ = send path context
+                        ()
+                    })
+
+            Assert.That(context.Response.StatusCode, Is.EqualTo 500)
+            assertLoggedOnce path failure entries |> ignore
+        }
+
+    /// A visibility check that could not run still answers 503, with no Error entry and no exception text.
+    [<Test; Category(Grace.Server.Tests.ActorTestHarness.InProcessGrains); Explicit(Grace.Server.Tests.ActorTestHarness.InProcessGrainsOnly)>]
+    member _.``an unavailable visibility check answers 503 without an Error entry``() =
+        task {
+            let failure = TimeoutException syntheticDetail
+            let context = createContext "/branch/get"
+
+            let! entries =
+                captureLog failure (fun () ->
+                    task {
+                        try
+                            AuthorizationMiddleware.failVisibilityCheck context Operation.RepositoryRead Resource.System failure
+                        with
+                        | ex ->
+                            let! _ =
+                                AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                                    ex
+                                    (Grace.Types.Common.GraceError.CreateWithException ex String.Empty correlationId)
+                                    context
+
+                            ()
+                    })
+
+            Assert.That(context.Response.StatusCode, Is.EqualTo 503)
+            Assert.That(responseText context, Does.Not.Contain syntheticDetail)
+
+            Assert.That(
+                entries
+                |> Array.exists (fun (_, level, _, _) -> level >= LogLevel.Error),
+                Is.False
+            )
+        }
+
+    /// An exception that escapes a handler is logged once with its path and correlation ID. Neither the entry nor the
+    /// response blames ValidateIds, and the response holds no exception text.
+    [<Test; Category(Grace.Server.Tests.ActorTestHarness.InProcessGrains); Explicit(Grace.Server.Tests.ActorTestHarness.InProcessGrainsOnly)>]
+    member _.``an escaped exception is logged and answered without blaming ValidateIds``() =
+        task {
+            let path = "/synthetic/escape"
+            let failure = InvalidOperationException syntheticDetail
+            let context = createContext path
+
+            context.Items.Remove(nameof Grace.Types.Common.GraceIds)
+            |> ignore
+
+            let! entries =
+                captureLog failure (fun () ->
+                    Grace
+                        .Server
+                        .Middleware
+                        .ValidateIdsMiddleware(RequestDelegate(fun _ -> Task.FromException failure))
+                        .Invoke context)
+
+            Assert.That(context.Response.StatusCode, Is.EqualTo 500)
+            Assert.That(responseText context, Does.Contain "An unhandled exception occurred")
+            Assert.That(responseText context, Does.Not.Contain "ValidateIds")
+            Assert.That(responseText context, Does.Not.Contain syntheticDetail)
+            let category, message = assertLoggedOnce path failure entries
+            // ApplyFailure finds these entries by category and by the text that ends the message.
+            Assert.That(category, Is.EqualTo "RequestFailure.Server")
+            Assert.That(message, Does.EndWith "The request failed with an exception.")
+            Assert.That(message, Does.Not.Contain "ValidateIds")
+        }
+
+    /// Once the response has started, its status and body can't change. The exception is logged, the connection is
+    /// aborted so the client can't mistake a partial body for a complete one, and no second exception is raised.
+    [<Test; Category(Grace.Server.Tests.ActorTestHarness.InProcessGrains); Explicit(Grace.Server.Tests.ActorTestHarness.InProcessGrainsOnly)>]
+    member _.``an exception after the response started aborts it without a second exception``() =
+        task {
+            let path = "/synthetic/started"
+            let failure = InvalidOperationException syntheticDetail
+            let context = createContext path
+
+            context.Items.Remove(nameof Grace.Types.Common.GraceIds)
+            |> ignore
+
+            let body = context.Response.Body
+
+            context.Features.Set<Features.IHttpResponseFeature>(
+                { new Features.HttpResponseFeature() with
+                    member _.HasStarted = true
+                }
+            )
+
+            let mutable aborted = false
+
+            context.Features.Set<Features.IHttpRequestLifetimeFeature>(
+                { new Features.IHttpRequestLifetimeFeature with
+                    member _.RequestAborted
+                        with get () = Threading.CancellationToken.None
+                        and set _ = ()
+
+                    member _.Abort() = aborted <- true
+                }
+            )
+
+            let! entries =
+                captureLog failure (fun () ->
+                    Grace
+                        .Server
+                        .Middleware
+                        .ValidateIdsMiddleware(RequestDelegate(fun _ -> Task.FromException failure))
+                        .Invoke context)
+
+            Assert.That(context.Response.StatusCode, Is.EqualTo 200)
+            Assert.That(body.Length, Is.Zero)
+            Assert.That(aborted, Is.True)
+            assertLoggedOnce path failure entries |> ignore
+        }
+
+#if DEBUG
+    /// In a Debug build, the completion entry is written after the handler finishes, so it has the handler's status and
+    /// includes the handler's time.
+    [<Test; Category(Grace.Server.Tests.ActorTestHarness.InProcessGrains); Explicit(Grace.Server.Tests.ActorTestHarness.InProcessGrainsOnly)>]
+    member _.``the Debug completion entry has the final status and full duration``() =
+        task {
+            let context = createContext "/synthetic/complete"
+
+            context.Items.Remove(nameof Grace.Types.Common.GraceIds)
+            |> ignore
+
+            let next =
+                RequestDelegate (fun context ->
+                    task {
+                        do! Task.Delay 200
+                        context.Response.StatusCode <- 418
+                    })
+
+            let! entries =
+                captureLog (InvalidOperationException syntheticDetail) (fun () ->
+                    Grace
+                        .Server
+                        .Middleware
+                        .ValidateIdsMiddleware(next)
+                        .Invoke context)
+
+            let message =
+                entries
+                |> Array.pick (fun (_, level, _, message) ->
+                    if level = LogLevel.Debug
+                       && message.Contains "Status code:" then
+                        Some message
+                    else
+                        None)
+
+            Assert.That(message, Does.Contain "Status code: 418")
+
+            let elapsed =
+                RegularExpressions
+                    .Regex
+                    .Match(
+                        message,
+                        @"Elapsed:\s*([0-9.,]+)ms"
+                    )
+                    .Groups[1]
+                    .Value
+
+            Assert.That(Double.Parse(elapsed, Globalization.CultureInfo.InvariantCulture), Is.GreaterThanOrEqualTo 190.0)
+        }
+#endif

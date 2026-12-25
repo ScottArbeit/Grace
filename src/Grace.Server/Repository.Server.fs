@@ -200,14 +200,6 @@ module Repository =
                     return! context |> result400BadRequest graceError
             with
             | ex ->
-                log.LogError(
-                    ex,
-                    "{CurrentInstant}: Exception in Repository.Server.processCommand; Path: {path}; CorrelationId: {correlationId}.",
-                    getCurrentInstantExtended (),
-                    context.Request.Path,
-                    (getCorrelationId context)
-                )
-
                 let graceError =
                     (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context))
                         .enhance(parameterDictionary)
@@ -274,14 +266,6 @@ module Repository =
                     return! context |> result400BadRequest graceError
             with
             | ex ->
-                log.LogError(
-                    ex,
-                    "{CurrentInstant}: Exception in Repository.Server.processQuery; Path: {path}; CorrelationId: {correlationId}.",
-                    getCurrentInstantExtended (),
-                    context.Request.Path,
-                    correlationId
-                )
-
                 let graceError =
                     (GraceError.Create $"{ExceptionResponse.Create ex}" correlationId)
                         .enhance(parameterDictionary)
@@ -718,19 +702,6 @@ module Repository =
                     return result
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; RepositoryId: {repositoryId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        (getCorrelationId context),
-                        context.Request.Path,
-                        graceIds.RepositoryIdString
-                    )
-
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
@@ -771,19 +742,6 @@ module Repository =
                     return result
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; RepositoryId: {repositoryId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        (getCorrelationId context),
-                        context.Request.Path,
-                        graceIds.RepositoryIdString
-                    )
-
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
@@ -861,19 +819,6 @@ module Repository =
                     return result
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; RepositoryId: {repositoryId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        (getCorrelationId context),
-                        context.Request.Path,
-                        graceIds.RepositoryIdString
-                    )
-
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
@@ -932,19 +877,6 @@ module Repository =
                     return result
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; RepositoryId: {repositoryId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        (getCorrelationId context),
-                        context.Request.Path,
-                        graceIds.RepositoryIdString
-                    )
-
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
@@ -1007,19 +939,6 @@ module Repository =
                         return result
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; RepositoryId: {repositoryId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        (getCorrelationId context),
-                        context.Request.Path,
-                        graceIds.RepositoryIdString
-                    )
-
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
@@ -1088,19 +1007,6 @@ module Repository =
                         stringBuilderPool.Return(sb)
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; RepositoryId: {repositoryId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        (getCorrelationId context),
-                        context.Request.Path,
-                        graceIds.RepositoryIdString
-                    )
-
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck

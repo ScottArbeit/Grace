@@ -155,13 +155,6 @@ module Organization =
                     return! context |> result400BadRequest graceError
             with
             | ex ->
-                log.LogError(
-                    ex,
-                    "{CurrentInstant}: Exception in Organization.Server.processCommand. CorrelationId: {correlationId}.",
-                    getCurrentInstantExtended (),
-                    (getCorrelationId context)
-                )
-
                 let graceError =
                     (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context))
                         .enhance(parameterDictionary)
@@ -169,7 +162,7 @@ module Organization =
                         .enhance(nameof OrganizationId, graceIds.OrganizationId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> result500ServerError graceError
+                return! context |> result500FromException ex graceError
         }
 
     /// Coordinates process command with post success processing for Grace Server.
@@ -246,7 +239,7 @@ module Organization =
                         .enhance(nameof OrganizationId, graceIds.OrganizationId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> result500ServerError graceError
+                return! context |> result500FromException ex graceError
         }
 
     /// Generic processor for Organization queries that answer with the query's result wrapped in a GraceReturnValue.
@@ -445,7 +438,7 @@ module Organization =
                 | ex ->
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
+                        |> result500FromException ex (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
             }
 
     /// Delete an organization.
@@ -522,13 +515,11 @@ module Organization =
                     return result
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
                     let graceError =
                         (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
                             .enhance(nameof OwnerId, graceIds.OwnerId)
                             .enhance(nameof OrganizationId, graceIds.OrganizationId)
                             .enhance ("Path", context.Request.Path.Value)
 
-                    return! context |> result500ServerError graceError
+                    return! context |> result500FromException ex graceError
             }

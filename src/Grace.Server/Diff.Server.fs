@@ -227,7 +227,7 @@ module Diff =
                 | ex ->
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context))
+                        |> result500FromException ex (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context))
             }
 
     /// Implements diff hash error for the server request pipeline.

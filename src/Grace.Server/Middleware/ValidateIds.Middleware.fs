@@ -309,13 +309,13 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
                     //logToConsole
                     //    $"********About to call next.Invoke(context) in ValidateIds.Middleware.fs. CorrelationId: {correlationId}. Path: {context.Request.Path}; RepositoryId: {graceIds.RepositoryId}."
 
-                    let nextTask = next.Invoke(context)
+                    do! next.Invoke(context)
 
-                    //logToConsole
-                    //    $"********After call to next.Invoke(context) in ValidateIds.Middleware.fs. CorrelationId: {correlationId}. Path: {context.Request.Path}; RepositoryId: {graceIds.RepositoryId}."
+            //logToConsole
+            //    $"********After call to next.Invoke(context) in ValidateIds.Middleware.fs. CorrelationId: {correlationId}. Path: {context.Request.Path}; RepositoryId: {graceIds.RepositoryId}."
 
-                    // -----------------------------------------------------------------------------------------------------
-                    // On the way out...
+            // -----------------------------------------------------------------------------------------------------
+            // On the way out...
 
 #if DEBUG
                     let middlewareTraceOutHeader = context.Request.Headers["X-MiddlewareTraceOut"]
@@ -327,24 +327,22 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
                             "{CurrentInstant}: Path: {path}; Elapsed: {elapsed}ms; Status code: {statusCode}; graceIds: {graceIds}",
                             getCurrentInstantExtended (),
                             context.Request.Path,
-                            duration_ms,
+                            getDurationRightAligned_ms startTime,
                             context.Response.StatusCode,
                             serialize graceIds
                         )
 #endif
-                    do! nextTask
             with
             | ex ->
-                log.LogError(
-                    ex,
-                    "{CurrentInstant}: An unhandled exception occurred in the {middlewareName} middleware.",
-                    getCurrentInstantExtended (),
-                    nameof ValidateIdsMiddleware
-                )
+                // This also catches what the rest of the pipeline lets escape, so nothing here names this middleware.
+                logRequestFailure context ex
 
-                context.Response.StatusCode <- 500
-
-                do! context.Response.WriteAsync($"{getCurrentInstantExtended ()}: An unhandled exception occurred in the ValidateIdsMiddleware middleware.")
+                if context.Response.HasStarted then
+                    // The status is already sent. Aborting tells the caller that the body is incomplete.
+                    context.Abort()
+                else
+                    context.Response.StatusCode <- 500
+                    do! context.Response.WriteAsync($"{getCurrentInstantExtended ()}: An unhandled exception occurred.")
 
         }
         :> Task

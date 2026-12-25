@@ -158,6 +158,27 @@ module Services =
     /// Adds common attributes to the current OpenTelemetry activity, and returns the result with a 500 Internal server error status.
     let result500ServerError<'T> = returnResult<'T> StatusCodes.Status500InternalServerError
 
+    /// Logs the exception that made a request fail, as the request's one Error entry, with its path and correlation ID.
+    /// The query string and body are left out. The fixed text comes last because the hosted tests' `ApplyFailure` looks
+    /// for it at the end of the message.
+    let logRequestFailure (context: HttpContext) (ex: exn) =
+        // Resolved per call, so the entry goes to the logger factory in use when the request failed.
+        let failureLog = ApplicationContext.loggerFactory.CreateLogger("RequestFailure.Server")
+
+        failureLog.LogError(
+            ex,
+            "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Path: {path}; The request failed with an exception.",
+            getCurrentInstantExtended (),
+            getMachineName,
+            getCorrelationId context,
+            context.Request.Path.ToString()
+        )
+
+    /// Logs the exception that made a request fail, then answers 500 with `graceError`. Callers don't log it themselves.
+    let result500FromException (ex: exn) (graceError: GraceError) (context: HttpContext) =
+        logRequestFailure context ex
+        result500ServerError graceError context
+
     /// Returns the first of the paths that the repository's current Library catalog owns. A save or reference checks
     /// every path it holds, so this reads the catalog once and judges the paths in memory. A request with no paths
     /// can't hold a Library path, so it doesn't read the catalog at all.

@@ -133,13 +133,6 @@ module Policy =
                     return! context |> result400BadRequest graceError
             with
             | ex ->
-                log.LogError(
-                    ex,
-                    "{CurrentInstant}: Exception in Policy.Server.processCommand. CorrelationId: {correlationId}.",
-                    getCurrentInstantExtended (),
-                    correlationId
-                )
-
                 let graceError =
                     (GraceError.CreateWithException ex String.Empty correlationId)
                         .enhance(parameterDictionary)
@@ -148,7 +141,7 @@ module Policy =
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> result500ServerError graceError
+                return! context |> result500FromException ex graceError
         }
 
     /// Coordinates process query processing for Grace Server.
@@ -206,7 +199,7 @@ module Policy =
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> result500ServerError graceError
+                return! context |> result500FromException ex graceError
         }
 
     /// Validates validate acknowledge parameters inputs before server processing continues.

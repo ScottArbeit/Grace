@@ -1450,13 +1450,6 @@ module Branch =
             | ex ->
                 onFailure ()
 
-                log.LogError(
-                    ex,
-                    "{CurrentInstant}: Exception in Branch.Server.processCommand. CorrelationId: {correlationId}.",
-                    getCurrentInstantExtended (),
-                    (getCorrelationId context)
-                )
-
                 let graceError =
                     (GraceError.CreateWithException ex String.Empty correlationId)
                         .enhance(parameterDictionary)
@@ -2999,19 +2992,6 @@ module Branch =
                     return result
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; BranchId: {branchId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        (getCorrelationId context),
-                        context.Request.Path,
-                        graceIds.BranchIdString
-                    )
-
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
@@ -3568,19 +3548,6 @@ module Branch =
                     return result
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; BranchId: {branchId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        (getCorrelationId context),
-                        context.Request.Path,
-                        graceIds.BranchIdString
-                    )
-
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
@@ -3650,19 +3617,6 @@ module Branch =
                     return result
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; BranchId: {branchId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        (getCorrelationId context),
-                        context.Request.Path,
-                        graceIds.BranchIdString
-                    )
-
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
@@ -3715,19 +3669,6 @@ module Branch =
                     return result
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; BranchId: {branchId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        (getCorrelationId context),
-                        context.Request.Path,
-                        graceIds.BranchIdString
-                    )
-
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
@@ -3775,19 +3716,6 @@ module Branch =
                     return result
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; BranchId: {branchId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        (getCorrelationId context),
-                        context.Request.Path,
-                        graceIds.BranchIdString
-                    )
-
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
@@ -4007,19 +3935,6 @@ module Branch =
                                         | Ok () -> return! executeReveal ()
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; BranchId: {branchId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        correlationId,
-                        context.Request.Path,
-                        graceIds.BranchIdString
-                    )
-
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.CreateWithException ex String.Empty correlationId)
@@ -4080,19 +3995,6 @@ module Branch =
                         return! AuthorizationMiddleware.permissionUnavailable context Operation.BranchRead resource ex next context
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; BranchId: {branchId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        correlationId,
-                        context.Request.Path,
-                        graceIds.BranchIdString
-                    )
-
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.CreateWithException ex String.Empty correlationId)
@@ -4148,19 +4050,6 @@ module Branch =
                     return result
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; RepositoryId: {repositoryId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        (getCorrelationId context),
-                        context.Request.Path,
-                        graceIds.RepositoryIdString
-                    )
-
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
@@ -4250,19 +4139,6 @@ module Branch =
                     return result
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; BranchId: {branchId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        correlationId,
-                        context.Request.Path,
-                        graceIds.BranchIdString
-                    )
-
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
@@ -4310,19 +4186,6 @@ module Branch =
                     return result
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; BranchId: {branchId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        (getCorrelationId context),
-                        context.Request.Path,
-                        graceIds.BranchIdString
-                    )
-
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
@@ -4370,19 +4233,6 @@ module Branch =
                     return result
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; BranchId: {branchId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        (getCorrelationId context),
-                        context.Request.Path,
-                        graceIds.BranchIdString
-                    )
-
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
@@ -4430,19 +4280,6 @@ module Branch =
                     return result
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; BranchId: {branchId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        (getCorrelationId context),
-                        context.Request.Path,
-                        graceIds.BranchIdString
-                    )
-
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
@@ -4491,19 +4328,6 @@ module Branch =
                     return result
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; BranchId: {branchId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        (getCorrelationId context),
-                        context.Request.Path,
-                        graceIds.BranchIdString
-                    )
-
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
@@ -4551,19 +4375,6 @@ module Branch =
                     return result
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; BranchId: {branchId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        (getCorrelationId context),
-                        context.Request.Path,
-                        graceIds.BranchIdString
-                    )
-
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
@@ -4611,19 +4422,6 @@ module Branch =
                     return result
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; BranchId: {branchId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        (getCorrelationId context),
-                        context.Request.Path,
-                        graceIds.BranchIdString
-                    )
-
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
@@ -4731,19 +4529,6 @@ module Branch =
                     return result
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; BranchId: {branchId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        correlationId,
-                        context.Request.Path,
-                        graceIds.BranchIdString
-                    )
-
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.CreateWithException ex String.Empty correlationId)
@@ -4852,19 +4637,6 @@ module Branch =
                     return result
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; BranchId: {branchId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        correlationId,
-                        context.Request.Path,
-                        graceIds.BranchIdString
-                    )
-
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.CreateWithException ex String.Empty correlationId)
@@ -5042,19 +4814,6 @@ module Branch =
                     return! getVersionImpl next context
                 with
                 | ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; BranchId: {branchId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        correlationId,
-                        context.Request.Path,
-                        graceIds.BranchIdString
-                    )
-
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.CreateWithException ex String.Empty correlationId)

@@ -478,12 +478,16 @@ type UploadSessionRestartActorTests() =
         ActorTestHarness.withActorContext factory (fun () ->
             task {
                 let previous = Grace.Server.ApplicationContext.grainFactory
+                let previousLoggerFactory = Grace.Server.ApplicationContext.loggerFactory
 
                 try
                     Grace.Server.ApplicationContext.grainFactory <- factory
+                    // A handler that answers 500 logs the exception.
+                    Grace.Server.ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
                     do! body activate
                 finally
                     Grace.Server.ApplicationContext.grainFactory <- previous
+                    Grace.Server.ApplicationContext.loggerFactory <- previousLoggerFactory
             })
 
     /// Starts an upload session and stores its one block, ready to finalize.
