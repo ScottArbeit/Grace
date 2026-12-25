@@ -14,13 +14,13 @@ use serde::{Deserialize, Serialize};
 ///
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum ObjectStorageProvider {
-    #[serde(rename = "AWSS3")]
-    Awss3,
-    #[serde(rename = "AzureBlobStorage")]
+    #[serde(rename = "awsS3")]
+    AwsS3,
+    #[serde(rename = "azureBlobStorage")]
     AzureBlobStorage,
-    #[serde(rename = "GoogleCloudStorage")]
+    #[serde(rename = "googleCloudStorage")]
     GoogleCloudStorage,
-    #[serde(rename = "Unknown")]
+    #[serde(rename = "unknown")]
     Unknown,
 
 }
@@ -28,16 +28,16 @@ pub enum ObjectStorageProvider {
 impl std::fmt::Display for ObjectStorageProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Self::Awss3 => write!(f, "AWSS3"),
-            Self::AzureBlobStorage => write!(f, "AzureBlobStorage"),
-            Self::GoogleCloudStorage => write!(f, "GoogleCloudStorage"),
-            Self::Unknown => write!(f, "Unknown"),
+            Self::AwsS3 => write!(f, "awsS3"),
+            Self::AzureBlobStorage => write!(f, "azureBlobStorage"),
+            Self::GoogleCloudStorage => write!(f, "googleCloudStorage"),
+            Self::Unknown => write!(f, "unknown"),
         }
     }
 }
 
 impl Default for ObjectStorageProvider {
     fn default() -> ObjectStorageProvider {
-        Self::Awss3
+        Self::AwsS3
     }
 }

@@ -188,7 +188,7 @@ impl Default for Blake3Hash {
 ///
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum ReferenceType {
-    #[serde(rename = "Save")]
+    #[serde(rename = "save")]
     Save,
 }
 

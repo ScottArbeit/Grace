@@ -18,9 +18,9 @@
  * @export
  */
 export const ApprovalPolicyStatus = {
-    Enabled: 'Enabled',
-    Disabled: 'Disabled',
-    Deleted: 'Deleted'
+    Enabled: 'enabled',
+    Disabled: 'disabled',
+    Deleted: 'deleted'
 } as const;
 export type ApprovalPolicyStatus = typeof ApprovalPolicyStatus[keyof typeof ApprovalPolicyStatus];
 

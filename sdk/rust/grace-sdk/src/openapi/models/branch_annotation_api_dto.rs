@@ -23,7 +23,7 @@ pub struct BranchAnnotationApiDto {
     #[serde(rename = "Path")]
     pub path: String,
     #[serde(rename = "ReferenceTypeFilter")]
-    pub reference_type_filter: Vec<models::ReferenceType>,
+    pub reference_type_filter: Vec<models::ReferenceTypeName>,
     #[serde(rename = "MaxReferences")]
     pub max_references: i32,
     #[serde(rename = "IncludeLineText")]
@@ -42,7 +42,7 @@ pub struct BranchAnnotationApiDto {
 
 impl BranchAnnotationApiDto {
     /// Branch annotation result for an existing server-known reference.
-    pub fn new(class: String, requested_line_range: models::AnnotationLineRange, target_reference_id: uuid::Uuid, path: String, reference_type_filter: Vec<models::ReferenceType>, max_references: i32, include_line_text: bool, lines: Vec<models::AnnotationLine>, boundaries: Vec<models::AnnotationBoundary>, spans: Vec<models::AnnotationSpan>, source_rows: Vec<models::AnnotationSourceRow>, source_references: Vec<models::AnnotationSourceReference>) -> BranchAnnotationApiDto {
+    pub fn new(class: String, requested_line_range: models::AnnotationLineRange, target_reference_id: uuid::Uuid, path: String, reference_type_filter: Vec<models::ReferenceTypeName>, max_references: i32, include_line_text: bool, lines: Vec<models::AnnotationLine>, boundaries: Vec<models::AnnotationBoundary>, spans: Vec<models::AnnotationSpan>, source_rows: Vec<models::AnnotationSourceRow>, source_references: Vec<models::AnnotationSourceReference>) -> BranchAnnotationApiDto {
         BranchAnnotationApiDto {
             class,
             requested_line_range: Box::new(requested_line_range),

@@ -488,8 +488,8 @@ FileContentReference:
     ReferenceType:
       type: string
       enum:
-        - WholeFileContent
-        - FileManifest
+        - wholeFileContent
+        - fileManifest
     Manifest:
       anyOf:
         - $ref: '#/FileManifest'
@@ -617,17 +617,17 @@ UploadSessionLifecycleState:
   description: Lifecycle state for a manifest upload session.
   type: string
   enum:
-    - NotStarted
-    - Started
-    - Discovering
-    - UploadingBlocks
-    - ClaimingRanges
-    - FinalizingManifest
-    - Finalized
-    - Abandoned
-    - Expired
-    - RetentionPending
-    - StateDeleted
+    - notStarted
+    - started
+    - discovering
+    - uploadingBlocks
+    - claimingRanges
+    - finalizingManifest
+    - finalized
+    - abandoned
+    - expired
+    - retentionPending
+    - stateDeleted
 
 BlockUploadIntent:
   description: Registered intent to upload a logical ContentBlock range.

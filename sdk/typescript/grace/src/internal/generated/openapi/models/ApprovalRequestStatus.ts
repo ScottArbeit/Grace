@@ -18,12 +18,12 @@
  * @export
  */
 export const ApprovalRequestStatus = {
-    Pending: 'Pending',
-    Approved: 'Approved',
-    Rejected: 'Rejected',
-    Expired: 'Expired',
-    Cancelled: 'Cancelled',
-    Superseded: 'Superseded'
+    Pending: 'pending',
+    Approved: 'approved',
+    Rejected: 'rejected',
+    Expired: 'expired',
+    Cancelled: 'cancelled',
+    Superseded: 'superseded'
 } as const;
 export type ApprovalRequestStatus = typeof ApprovalRequestStatus[keyof typeof ApprovalRequestStatus];
 

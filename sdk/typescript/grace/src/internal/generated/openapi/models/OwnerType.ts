@@ -18,8 +18,8 @@
  * @export
  */
 export const OwnerType = {
-    Public: 'Public',
-    Private: 'Private'
+    Public: 'public',
+    Private: 'private'
 } as const;
 export type OwnerType = typeof OwnerType[keyof typeof OwnerType];
 

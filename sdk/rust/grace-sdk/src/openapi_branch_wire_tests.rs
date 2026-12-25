@@ -1,5 +1,5 @@
 // Calls the generated GetBranch operation against an in-process HTTP endpoint. The response bodies below are
-// handwritten PascalCase Grace envelopes, so the check does not depend on the generated serializer.
+// handwritten Grace envelopes with the camelCase enum values Grace Server sends, so the check does not depend on the generated serializer.
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpListener;
@@ -32,7 +32,7 @@ fn promotion() -> Value {
         "DirectoryId": "33a4e36b-828f-4fae-9343-50b6560dc842",
         "Sha256Hash": PROMOTION_SHA256,
         "Blake3Hash": PROMOTION_BLAKE3,
-        "ReferenceType": "Promotion",
+        "ReferenceType": "promotion",
         "ReferenceText": "Promote release candidate.",
         "Links": [],
         "CreatedAt": "2026-06-04T18:15:00Z",
@@ -51,7 +51,7 @@ fn absent() -> Value {
         "DirectoryId": ZERO,
         "Sha256Hash": "",
         "Blake3Hash": "",
-        "ReferenceType": "Save",
+        "ReferenceType": "save",
         "ReferenceText": "",
         "Links": [],
         "CreatedAt": "2000-01-01T00:00:00Z",

@@ -18,9 +18,9 @@
  * @export
  */
 export const DifferenceType = {
-    Add: 'Add',
-    Change: 'Change',
-    Delete: 'Delete'
+    Add: 'add',
+    Change: 'change',
+    Delete: 'delete'
 } as const;
 export type DifferenceType = typeof DifferenceType[keyof typeof DifferenceType];
 

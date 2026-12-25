@@ -237,6 +237,7 @@ export * from './ReferenceReplayEventApiDto.js';
 export * from './ReferenceReplayReturnValue.js';
 export * from './ReferenceReturnValue.js';
 export * from './ReferenceType.js';
+export * from './ReferenceTypeName.js';
 export * from './RegisterContentBlockUploadParameters.js';
 export * from './RemoveLibraryParameters.js';
 export * from './ReplayReferenceEventsParameters.js';

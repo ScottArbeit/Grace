@@ -14,13 +14,13 @@ use serde::{Deserialize, Serialize};
 ///
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum RepositoryStatus {
-    #[serde(rename = "Active")]
+    #[serde(rename = "active")]
     Active,
-    #[serde(rename = "Suspended")]
+    #[serde(rename = "suspended")]
     Suspended,
-    #[serde(rename = "Closed")]
+    #[serde(rename = "closed")]
     Closed,
-    #[serde(rename = "Deleted")]
+    #[serde(rename = "deleted")]
     Deleted,
 
 }
@@ -28,10 +28,10 @@ pub enum RepositoryStatus {
 impl std::fmt::Display for RepositoryStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Self::Active => write!(f, "Active"),
-            Self::Suspended => write!(f, "Suspended"),
-            Self::Closed => write!(f, "Closed"),
-            Self::Deleted => write!(f, "Deleted"),
+            Self::Active => write!(f, "active"),
+            Self::Suspended => write!(f, "suspended"),
+            Self::Closed => write!(f, "closed"),
+            Self::Deleted => write!(f, "deleted"),
         }
     }
 }

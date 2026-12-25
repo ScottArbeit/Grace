@@ -18,10 +18,10 @@
  * @export
  */
 export const ObjectStorageProvider = {
-    Awss3: 'AWSS3',
-    AzureBlobStorage: 'AzureBlobStorage',
-    GoogleCloudStorage: 'GoogleCloudStorage',
-    Unknown: 'Unknown'
+    AwsS3: 'awsS3',
+    AzureBlobStorage: 'azureBlobStorage',
+    GoogleCloudStorage: 'googleCloudStorage',
+    Unknown: 'unknown'
 } as const;
 export type ObjectStorageProvider = typeof ObjectStorageProvider[keyof typeof ObjectStorageProvider];
 

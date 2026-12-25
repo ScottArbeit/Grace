@@ -14,11 +14,11 @@ use serde::{Deserialize, Serialize};
 ///
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum WebhookRuleStatus {
-    #[serde(rename = "Enabled")]
+    #[serde(rename = "enabled")]
     Enabled,
-    #[serde(rename = "Disabled")]
+    #[serde(rename = "disabled")]
     Disabled,
-    #[serde(rename = "Deleted")]
+    #[serde(rename = "deleted")]
     Deleted,
 
 }
@@ -26,9 +26,9 @@ pub enum WebhookRuleStatus {
 impl std::fmt::Display for WebhookRuleStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Self::Enabled => write!(f, "Enabled"),
-            Self::Disabled => write!(f, "Disabled"),
-            Self::Deleted => write!(f, "Deleted"),
+            Self::Enabled => write!(f, "enabled"),
+            Self::Disabled => write!(f, "disabled"),
+            Self::Deleted => write!(f, "deleted"),
         }
     }
 }

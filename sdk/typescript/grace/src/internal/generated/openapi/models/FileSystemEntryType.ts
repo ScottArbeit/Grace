@@ -18,8 +18,8 @@
  * @export
  */
 export const FileSystemEntryType = {
-    Directory: 'Directory',
-    File: 'File'
+    Directory: 'directory',
+    File: 'file'
 } as const;
 export type FileSystemEntryType = typeof FileSystemEntryType[keyof typeof FileSystemEntryType];
 

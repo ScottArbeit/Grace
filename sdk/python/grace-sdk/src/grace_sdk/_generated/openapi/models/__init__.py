@@ -251,6 +251,7 @@ from grace_sdk._generated.openapi.models.reference_replay_event_api_dto import R
 from grace_sdk._generated.openapi.models.reference_replay_return_value import ReferenceReplayReturnValue
 from grace_sdk._generated.openapi.models.reference_return_value import ReferenceReturnValue
 from grace_sdk._generated.openapi.models.reference_type import ReferenceType
+from grace_sdk._generated.openapi.models.reference_type_name import ReferenceTypeName
 from grace_sdk._generated.openapi.models.register_content_block_upload_parameters import RegisterContentBlockUploadParameters
 from grace_sdk._generated.openapi.models.remove_library_parameters import RemoveLibraryParameters
 from grace_sdk._generated.openapi.models.replay_reference_events_parameters import ReplayReferenceEventsParameters

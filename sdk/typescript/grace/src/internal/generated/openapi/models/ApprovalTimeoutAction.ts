@@ -18,8 +18,8 @@
  * @export
  */
 export const ApprovalTimeoutAction = {
-    Reject: 'Reject',
-    Expire: 'Expire'
+    Reject: 'reject',
+    Expire: 'expire'
 } as const;
 export type ApprovalTimeoutAction = typeof ApprovalTimeoutAction[keyof typeof ApprovalTimeoutAction];
 

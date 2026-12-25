@@ -44,8 +44,8 @@ class FileContentReference(BaseModel):
     @field_validator('reference_type')
     def reference_type_validate_enum(cls, value):
         """Validates the enum"""
-        if value not in set(['WholeFileContent', 'FileManifest']):
-            raise ValueError("must be one of enum values ('WholeFileContent', 'FileManifest')")
+        if value not in set(['wholeFileContent', 'fileManifest']):
+            raise ValueError("must be one of enum values ('wholeFileContent', 'fileManifest')")
         return value
 
     model_config = ConfigDict(

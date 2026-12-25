@@ -27,8 +27,8 @@ class FileSystemEntryType(str, Enum):
     """
     allowed enum values
     """
-    DIRECTORY = 'Directory'
-    FILE = 'File'
+    DIRECTORY = 'directory'
+    FILE = 'file'
 
     @classmethod
     def from_json(cls, json_str: str) -> Self:

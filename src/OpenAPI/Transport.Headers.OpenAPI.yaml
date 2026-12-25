@@ -114,7 +114,7 @@ components:
         diagnostics only and must not be used as authentication or authorization proof.
       schema:
         $ref: 'Storage.Components.OpenAPI.yaml#/UploadSessionLifecycleState'
-      example: Finalized
+      example: finalized
     UploadSessionLifecycleReason:
       description: Optional diagnostic explanation for a lifecycle-state response header.
       schema:
