@@ -16385,7 +16385,6 @@ module WatchTests =
             let childRelativePath = "unmatched-parent/child.txt"
             let directoryPath = Path.Combine(root, directoryRelativePath)
             let childPath = Path.Combine(directoryPath, "child.txt")
-            let requeuedChildPath = Path.Combine(root, childRelativePath)
 
             let status =
                 graceStatusTracking [| childRelativePath |] [|
@@ -16457,7 +16456,7 @@ module WatchTests =
             let afterRequeue = Watch.pendingWatchWorkSnapshotForTests ()
 
             afterRequeue.FilesToProcess
-            |> should equal [| requeuedChildPath |]
+            |> should equal [| childPath |]
 
             afterRequeue.StatusUpdateTriggers
             |> should equal [| directoryRelativePath |]
@@ -16611,8 +16610,9 @@ module WatchTests =
     /// Verifies that startup-derived file differences use the shared apply seam without rescanning.
     [<Test>]
     let ``startup file difference applies pre-derived differences without scan-oriented update`` () =
-        withTempRepo (fun _ ->
+        withTempRepo (fun root ->
             let startupDifference = FileSystemDifference.Create Add FileSystemEntryType.File "offline-add.txt"
+            File.WriteAllText(Path.Combine(root, "offline-add.txt"), "offline content")
             /// Tracks scan-oriented update Calls changes so this scenario can assert the resulting side effect explicitly.
             let mutable scanOrientedUpdateCalls = 0
             /// Tracks apply-from-differences Calls changes so this scenario can assert the resulting side effect explicitly.
@@ -16766,6 +16766,7 @@ module WatchTests =
     let ``startup apply retries failed status application without scan`` () =
         withTempRepo (fun root ->
             let startupDifference = FileSystemDifference.Create Add FileSystemEntryType.File "retry-after-failed-status.txt"
+            File.WriteAllText(Path.Combine(root, "retry-after-failed-status.txt"), "startup content")
             let liveFilePath = Path.Combine(root, "live-upload-after-failed-status.txt")
             let liveUploadDifference = FileSystemDifference.Create Add FileSystemEntryType.File "live-upload-after-failed-status.txt"
             /// Tracks apply-from-differences Calls changes so this scenario can assert the resulting side effect explicitly.
@@ -16935,6 +16936,7 @@ module WatchTests =
     let ``startup apply preserves unrelated status-only trigger for later scan`` () =
         withTempRepo (fun root ->
             let startupDifference = FileSystemDifference.Create Add FileSystemEntryType.File "startup-add.txt"
+            File.WriteAllText(Path.Combine(root, "startup-add.txt"), "startup content")
             let unrelatedDeletedPath = Path.Combine(root, "unrelated-delete.txt")
             /// Tracks scan-oriented update Calls changes so this scenario can assert the resulting side effect explicitly.
             let mutable scanOrientedUpdateCalls = 0
@@ -16947,8 +16949,10 @@ module WatchTests =
             /// Reads status needed by the test scenario.
             let readStatus () = Task.FromResult(GraceStatus.Default)
 
-            /// Builds upload test data used to exercise CLI watch behavior.
-            let upload _ _ = Task.FromResult(())
+            /// Records the uploaded content for the startup file.
+            let upload _ filePath =
+                recordUploadedFileVersion $"{filePath}"
+                Task.FromResult(())
 
             /// Builds scan-oriented update test data used to exercise CLI watch behavior.
             let updateGraceStatus status _ =
