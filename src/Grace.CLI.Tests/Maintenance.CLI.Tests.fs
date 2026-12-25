@@ -600,6 +600,11 @@ module MaintenanceCliTests =
             createIndex ()
             File.WriteAllText(Path.Combine(root, "changed.txt"), "changed content")
 
+            Directory.CreateDirectory(Path.Combine(root, "added"))
+            |> ignore
+
+            File.WriteAllText(Path.Combine(root, "added", "new.txt"), "new content")
+
             /// Verifies that the CLI maintenance scenario exits with the expected process status.
             let exitCode, standardOut, standardError = runJsonMaintenance [| "scan" |]
 

@@ -71,6 +71,7 @@
     <Compile Include="WorkingDirectoryUpdate.Watch.Tests.fs" />
     <Compile Include="WorkingDirectoryUpdate.Replacement.Tests.fs" />
     <Compile Include="StorageUsage.CLI.Tests.fs" />
+    <Compile Include="Diff.CLI.Tests.fs" />
     <Compile Include="CliContract.Tests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
