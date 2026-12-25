@@ -334,11 +334,14 @@ module BranchCommandTests =
         root
 
     /// Serves the Save switch control-plane and direct binary Azure Blob exchanges through one loopback listener.
+    /// GetVersion names the selected root and `unreadableIds`; the recursive read leaves those out and still answers 200, as
+    /// the server does for a directory it could not read.
     let private withSaveSwitchLoopback
         (currentBranch: BranchDto)
         (selectedBranch: BranchDto)
         (selectedReference: ReferenceDto)
         (selectedDirectory: LocalDirectoryVersion)
+        (unreadableIds: DirectoryVersionId array)
         (editedBytes: byte array)
         (targetBytes: byte array)
         (beforeTargetBlobRead: unit -> unit)
@@ -495,7 +498,24 @@ module BranchCommandTests =
                             elif line.Contains("/libraries/catalog/get ") then
                                 200, "application/json", envelope (LibraryCatalogDto.CreateInitial(repositoryId, getCurrentInstant (), "principal"))
                             elif line.Contains("/directory/GetDirectoryVersionsRecursive ") then
-                                200, "application/json", envelope (Array.empty<DirectoryVersion>)
+                                let namesSelectedRoot =
+                                    Encoding
+                                        .UTF8
+                                        .GetString(body)
+                                        .Contains($"{selectedDirectory.DirectoryVersionId}", StringComparison.OrdinalIgnoreCase)
+
+                                let graph =
+                                    if
+                                        namesSelectedRoot
+                                        && not (Array.contains selectedDirectory.DirectoryVersionId unreadableIds)
+                                    then
+                                        [|
+                                            { DirectoryVersionDto.Default with DirectoryVersion = selectedDirectory.ToDirectoryVersion }
+                                        |]
+                                    else
+                                        Array.empty
+
+                                200, "application/json", envelope graph
                             elif line.Contains("/storage/getUploadMetadataForFiles ") then
                                 let sha256, blake3 = switchFixtureHashes editedBytes
 
@@ -516,11 +536,16 @@ module BranchCommandTests =
                             elif line.Contains("/branch/GetReference ") then
                                 200, "application/json", envelope selectedReference
                             elif line.Contains("/branch/GetVersion ") then
-                                200, "application/json", envelope [| selectedDirectory.DirectoryVersionId |]
-                            elif line.Contains("/directory/GetByDirectoryIds ") then
                                 200,
                                 "application/json",
-                                envelope [| { DirectoryVersionDto.Default with DirectoryVersion = selectedDirectory.ToDirectoryVersion } |]
+                                envelope (
+                                    Array.append
+                                        [|
+                                            selectedDirectory.DirectoryVersionId
+                                        |]
+                                        unreadableIds
+                                    |> Array.distinct
+                                )
                             elif line.Contains("/storage/getDownloadUri ") then
                                 200, "text/plain", Encoding.UTF8.GetBytes($"{baseUri}/fixture-container/target-object?sig=fake")
                             else
@@ -554,7 +579,7 @@ module BranchCommandTests =
             "POST /branch/GetReference HTTP/1.1"
             "POST /branch/Get HTTP/1.1"
             "POST /branch/GetVersion HTTP/1.1"
-            "POST /directory/GetByDirectoryIds HTTP/1.1"
+            "POST /directory/GetDirectoryVersionsRecursive HTTP/1.1"
             "POST /storage/getDownloadUri HTTP/1.1"
             "GET /fixture-container/target-object?sig=fake HTTP/1.1"
             "POST /libraries/catalog/get HTTP/1.1"
@@ -1122,6 +1147,7 @@ module BranchCommandTests =
                     selectedBranch
                     selectedReference
                     selectedRoot
+                    Array.empty
                     editedBytes
                     targetBytes
                     (fun () -> ())
@@ -1213,6 +1239,95 @@ module BranchCommandTests =
             finally
                 Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalServerUri))
 
+    /// Proves a switch refuses a target tree the server returned with a directory missing, and changes nothing locally. The
+    /// recursive read answers 200 when it could not read a child, or with an empty list when it could not read anything.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``Reference switch command refuses an incomplete target tree without changing local state`` (rootIsUnreadable: bool) =
+        withTempBranchSwitchRepo (fun () ->
+            let configuration = Current()
+            let originalServerUri = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
+            let branchIdBefore = configuration.BranchId
+            let currentBytes = [| 1uy; 2uy; 3uy |]
+            let currentStatus, _ = switchFixtureStatus configuration (DirectoryVersionId.NewGuid()) "tracked.bin" currentBytes
+            let _, selectedRoot = switchFixtureStatus configuration (DirectoryVersionId.NewGuid()) "selected.bin" [| 7uy; 8uy; 9uy |]
+
+            let branch =
+                { BranchDto.Default with
+                    BranchId = configuration.BranchId
+                    BranchName = BranchName configuration.BranchName
+                    RepositoryId = configuration.RepositoryId
+                }
+
+            let selectedReference =
+                { ReferenceDto.Default with ReferenceId = targetReferenceId; BranchId = branch.BranchId; DirectoryId = selectedRoot.DirectoryVersionId }
+
+            let unreadableId =
+                if rootIsUnreadable then
+                    selectedRoot.DirectoryVersionId
+                else
+                    DirectoryVersionId.NewGuid()
+
+            try
+                File.WriteAllBytes(Path.Combine(configuration.RootDirectory, "tracked.bin"), currentBytes)
+
+                LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile currentStatus
+                |> fun task -> task.GetAwaiter().GetResult() |> ignore
+
+                configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+
+                withSaveSwitchLoopback
+                    branch
+                    branch
+                    selectedReference
+                    selectedRoot
+                    [| unreadableId |]
+                    Array.empty
+                    [| 7uy; 8uy; 9uy |]
+                    (fun () -> ())
+                    (fun serverUri requests _ _ ->
+                        configuration.ServerUri <- serverUri
+                        Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, serverUri)
+
+                        let exitCode, output =
+                            captureOutput (fun () ->
+                                (new Branch.Switch())
+                                    .InvokeAsync(
+                                        parse [| "branch"
+                                                 "switch"
+                                                 "--reference-id"
+                                                 targetReferenceId.ToString() |],
+                                        CancellationToken.None
+                                    )
+                                    .GetAwaiter()
+                                    .GetResult())
+
+                        exitCode |> should not' (equal 0)
+
+                        output
+                        |> should contain "The server did not return the complete selected DirectoryVersion graph."
+
+                        File.ReadAllBytes(Path.Combine(configuration.RootDirectory, "tracked.bin"))
+                        |> should equal currentBytes
+
+                        File.Exists(Path.Combine(configuration.RootDirectory, "selected.bin"))
+                        |> should equal false
+
+                        let statusAfter =
+                            LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
+                            |> fun task -> task.GetAwaiter().GetResult()
+
+                        statusAfter.RootDirectoryId
+                        |> should equal currentStatus.RootDirectoryId
+
+                        Current().BranchId |> should equal branchIdBefore
+
+                        requests
+                        |> Seq.exists (fun request -> request.Contains "/storage/")
+                        |> should equal false)
+            finally
+                Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalServerUri))
+
     /// Proves a post-Save local-status drift aborts the public Reference command before it mutates the selected target.
     [<Test>]
     let ``Save Reference switch command rejects drift before target mutation`` () =
@@ -1295,6 +1410,7 @@ module BranchCommandTests =
                     selectedBranch
                     selectedReference
                     selectedRoot
+                    Array.empty
                     editedBytes
                     targetBytes
                     (fun () ->
