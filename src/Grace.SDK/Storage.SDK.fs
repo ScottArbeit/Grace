@@ -521,7 +521,7 @@ module Storage =
                 return
                     Error(
                         GraceError.Create
-                            $"Object storage did not confirm ContentBlock {contentBlockAddress} ({payload.Length / 1024} KB) in time. Saving again will check whether it arrived."
+                            $"Object storage did not confirm ContentBlock {contentBlockAddress} ({payload.Length / 1024} KB) in time. Save again to retry."
                             correlationId
                     )
             | ex ->
