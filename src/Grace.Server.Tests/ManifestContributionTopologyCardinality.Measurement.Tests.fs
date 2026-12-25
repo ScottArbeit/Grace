@@ -15,7 +15,6 @@ open NUnit.Framework
 open System
 open System.Collections.Generic
 open System.IO
-open System.Text
 open System.Text.Json
 
 /// Selects the declared topology graph while keeping one shared R1 measurement runtime.
