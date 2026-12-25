@@ -75,17 +75,21 @@ $serverTests = [ordered]@{
 
 $parts = @("unit") + @($serverTests.Keys) + $otherServerPart
 
-# Files that no build of Grace.Server.Tests reads: Markdown, the generated SDK clients, and the project files and
-# *.Tests.fs files of the other test projects. Grace.Server.Tests compiles a few files from Grace.Server.Unit.Tests, and
-# none of those has a name that ends in .Tests.fs. Every other file runs every part.
-$withoutServerTests = '\.md$|^sdk/|^src/(?!Grace\.Server\.Tests/)[^/]+\.Tests/(.+\.Tests\.(fs|cs)|[^/]+\.(fs|cs)proj)$'
+$source = Join-Path $PSScriptRoot "../src"
+
 if ($List) {
-    $needsServerTests = $ChangedPaths.Count -eq 0 -or @($ChangedPaths | Where-Object { $_ -cnotmatch $withoutServerTests }).Count -gt 0
+    if ($ChangedPaths.Count -eq 0) { return $parts }
+    # Files that no build of Grace.Server.Tests reads: Markdown, the generated SDK clients, and the project files and
+    # *.Tests.fs files of the other test projects, except the files that Grace.Server.Tests links to from its own project
+    # file. Every other file runs every part.
+    $withoutServerTests = '\.md$|^sdk/|^src/(?!Grace\.Server\.Tests/)[^/]+\.Tests/(.+\.Tests\.(fs|cs)|[^/]+\.(fs|cs)proj)$'
+    $projectText = Get-Content -LiteralPath (Join-Path $source $serverProject) -Raw
+    $linked = @([regex]::Matches($projectText, 'Include="\.\.[\\/]([^"]+)"') | ForEach-Object { "src/$($_.Groups[1].Value -replace '\\', '/')" })
+    $needsServerTests = @($ChangedPaths | Where-Object { $_ -cnotmatch $withoutServerTests -or $_ -in $linked }).Count -gt 0
     return $(if ($needsServerTests) { $parts } else { "unit" })
 }
 if ($Part -cnotin $parts) { throw "There is no test part named '$Part'. The parts are: $($parts -join ', ')." }
 
-$source = Join-Path $PSScriptRoot "../src"
 if ($Part -ceq "unit") {
     # Read from the solution, so a new project joins this part without a change here.
     [xml]$solution = Get-Content -LiteralPath (Join-Path $source "Grace.slnx") -Raw

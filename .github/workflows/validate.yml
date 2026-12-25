@@ -134,7 +134,9 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 2
-          sparse-checkout: scripts
+          sparse-checkout: |
+            scripts
+            src/Grace.Server.Tests
       - name: List the test parts
         id: parts
         shell: pwsh
