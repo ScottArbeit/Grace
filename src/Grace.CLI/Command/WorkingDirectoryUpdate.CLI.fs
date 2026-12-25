@@ -13,7 +13,7 @@ open Grace.Types.Common
 
 /// Owns the verified local working-directory update transaction after its private contracts and storage seams exist.
 module internal WorkingDirectoryUpdate =
-    /// Names the temporary files written beside their destinations. A killed process can leave one behind, and the next update removes it.
+    /// Names the temporary files written beside their destinations in the working tree. A killed process can leave one behind, and the next update removes it.
     module private TemporaryFile =
         /// Ends every temporary file name. Scans and Watch already ignore this extension.
         let private extension = ".gracetmp"
@@ -286,8 +286,50 @@ module internal WorkingDirectoryUpdate =
                 | _ -> Error { Path = relativePath; Classification = Untracked }
             | _ -> Error { Path = relativePath; Classification = Ignored }
 
+        /// Finds leftover temporary files directly inside tracked and target directories. The plan accepts only these and removes all of them.
+        /// It skips a directory reached through a link, because the update lease does not cover files outside this working tree.
+        let private removableLeftovers
+            localRoot
+            (trackedFiles: Dictionary<string, LocalFileVersion>)
+            (trackedDirectories: Dictionary<string, LocalDirectoryVersion>)
+            (targetFiles: Dictionary<string, Sha256Hash * Blake3Hash * RelativePath>)
+            (targetDirectories: Dictionary<string, RelativePath>)
+            =
+            let isReachedThroughLink directoryPath =
+                directoryPath :: parentDirectories directoryPath
+                |> List.exists (fun path ->
+                    string path <> Constants.RootDirectoryPath
+                    && match fullPathUnderRoot localRoot path with
+                       | Ok fullPath -> not (isNull (DirectoryInfo(fullPath).LinkTarget))
+                       | Error _ -> true)
+
+            let leftovers = Dictionary<string, RelativePath>(StringComparer.Ordinal)
+
+            for directoryPath in
+                Seq.append
+                    targetDirectories.Values
+                    (trackedDirectories.Values
+                     |> Seq.map (fun directory -> directory.RelativePath)) do
+                match fullPathUnderRoot localRoot directoryPath with
+                | Ok fullPath when Directory.Exists(fullPath) ->
+                    for file in TemporaryFile.list fullPath do
+                        let path =
+                            Path.GetRelativePath(localRoot, file.FullName)
+                            |> Grace.Shared.Utilities.normalizeFilePath
+                            |> RelativePath
+
+                        if
+                            not (trackedFiles.ContainsKey(pathKey path))
+                            && not (targetFiles.ContainsKey(pathKey path))
+                            && not (isReachedThroughLink directoryPath)
+                        then
+                            leftovers[pathKey path] <- path
+                | _ -> ()
+
+            leftovers
+
         /// Finds the first ignored or untracked descendant that would make a tracked directory unsafe to remove.
-        let private firstUnsafeDescendant classifierInput files directories localRoot rootDirectory relativePath =
+        let private firstUnsafeDescendant classifierInput files directories (leftovers: Dictionary<string, RelativePath>) localRoot rootDirectory relativePath =
             let rec visit fullPath currentRelative =
                 let children =
                     DirectoryInfo(fullPath).GetFileSystemInfos()
@@ -307,11 +349,7 @@ module internal WorkingDirectoryUpdate =
                     let childKind = if child :? DirectoryInfo then Directory else File
 
                     match localClassification classifierInput files directories child.FullName childRelative childKind with
-                    | Error _ when
-                        childKind = File
-                        && TemporaryFile.isMatch child.Name
-                        ->
-                        ()
+                    | Error _ when leftovers.ContainsKey(pathKey childRelative) -> ()
                     | Error rejection -> conflict <- Some rejection
                     | Ok "tracked-directory" -> conflict <- visit child.FullName childRelative
                     | Ok _ -> ()
@@ -327,6 +365,7 @@ module internal WorkingDirectoryUpdate =
             classifierInput
             (targetFiles: Dictionary<string, Sha256Hash * Blake3Hash * RelativePath>)
             (targetDirectories: Dictionary<string, RelativePath>)
+            (leftovers: Dictionary<string, RelativePath>)
             localRoot
             rootDirectory
             =
@@ -353,7 +392,7 @@ module internal WorkingDirectoryUpdate =
                         | Services.RepositoryPathClassification.Eligible when targetDirectories.ContainsKey key -> conflict <- visit child.FullName
                         | Services.RepositoryPathClassification.Eligible -> conflict <- Some { Path = childRelative; Classification = Untracked }
                         | _ -> conflict <- Some { Path = childRelative; Classification = Ignored }
-                    elif not (TemporaryFile.isMatch child.Name) then
+                    elif not (leftovers.ContainsKey key) then
                         match Services.classifyRepositoryPath classifierInput Services.RepositoryPathKind.FilePath child.FullName with
                         | Services.RepositoryPathClassification.Eligible ->
                             match targetFiles.TryGetValue key with
@@ -378,6 +417,7 @@ module internal WorkingDirectoryUpdate =
             | Some rejection, _
             | _, Some rejection -> Rejected rejection
             | None, None ->
+                let leftovers = removableLeftovers scanInput.RootDirectory trackedFiles trackedDirectories targetFiles targetDirectories
                 let mutable rejection = None
                 let removals = Dictionary<string, Action>(StringComparer.Ordinal)
                 let creates = Dictionary<string, Action>(StringComparer.Ordinal)
@@ -420,12 +460,22 @@ module internal WorkingDirectoryUpdate =
                                     allowExactAdoption
                                     && value.Classification = Untracked
                                     ->
-                                    match firstUnsafeExactTargetDescendant classifier targetFiles targetDirectories scanInput.RootDirectory fullPath with
+                                    match firstUnsafeExactTargetDescendant classifier targetFiles targetDirectories leftovers scanInput.RootDirectory fullPath
+                                        with
                                     | Some descendant -> rejection <- Some descendant
                                     | None -> ()
                                 | Error value -> rejection <- Some value
                                 | Ok "tracked-directory" ->
-                                    match firstUnsafeDescendant classifier trackedFiles trackedDirectories scanInput.RootDirectory fullPath targetDirectory with
+                                    match
+                                        firstUnsafeDescendant
+                                            classifier
+                                            trackedFiles
+                                            trackedDirectories
+                                            leftovers
+                                            scanInput.RootDirectory
+                                            fullPath
+                                            targetDirectory
+                                        with
                                     | Some value -> rejection <- Some value
                                     | None -> ()
                                 | Ok _ -> rejection <- Some { Path = targetDirectory; Classification = Untracked }
@@ -477,14 +527,16 @@ module internal WorkingDirectoryUpdate =
                                     allowTargetReplacement
                                     && value.Classification = Untracked
                                     ->
-                                    match firstUnsafeDescendant classifier trackedFiles trackedDirectories scanInput.RootDirectory fullPath targetPath with
+                                    match firstUnsafeDescendant classifier trackedFiles trackedDirectories leftovers scanInput.RootDirectory fullPath targetPath
+                                        with
                                     | Some value -> rejection <- Some value
                                     | None ->
                                         addRemoval targetPath (RemoveTargetDirectoryConflict targetPath)
                                         addCopy targetPath
                                 | Error value -> rejection <- Some value
                                 | Ok "tracked-directory" ->
-                                    match firstUnsafeDescendant classifier trackedFiles trackedDirectories scanInput.RootDirectory fullPath targetPath with
+                                    match firstUnsafeDescendant classifier trackedFiles trackedDirectories leftovers scanInput.RootDirectory fullPath targetPath
+                                        with
                                     | Some value -> rejection <- Some value
                                     | None ->
                                         for directoryVersion in orderedTrackedDirectories trackedDirectories.Values do
@@ -545,7 +597,16 @@ module internal WorkingDirectoryUpdate =
                                 match localClassification classifier trackedFiles trackedDirectories fullPath directoryPath Directory with
                                 | Error value -> rejection <- Some value
                                 | Ok "tracked-directory" ->
-                                    match firstUnsafeDescendant classifier trackedFiles trackedDirectories scanInput.RootDirectory fullPath directoryPath with
+                                    match
+                                        firstUnsafeDescendant
+                                            classifier
+                                            trackedFiles
+                                            trackedDirectories
+                                            leftovers
+                                            scanInput.RootDirectory
+                                            fullPath
+                                            directoryPath
+                                        with
                                     | Some value -> rejection <- Some value
                                     | None -> addRemoval directoryPath (RemoveTrackedDirectory directoryPath)
                                 | Ok _ -> rejection <- Some { Path = directoryPath; Classification = Untracked }
@@ -557,26 +618,8 @@ module internal WorkingDirectoryUpdate =
                 match rejection with
                 | Some value -> Rejected value
                 | None ->
-                    // No other update can be using these files, because every caller holds the update lease.
-                    for directoryPath in
-                        Seq.append
-                            targetDirectories.Values
-                            (trackedDirectories.Values
-                             |> Seq.map (fun directory -> directory.RelativePath)) do
-                        match fullPathUnderRoot scanInput.RootDirectory directoryPath with
-                        | Ok fullPath when Directory.Exists(fullPath) ->
-                            for file in TemporaryFile.list fullPath do
-                                let path =
-                                    Path.GetRelativePath(scanInput.RootDirectory, file.FullName)
-                                    |> Grace.Shared.Utilities.normalizeFilePath
-                                    |> RelativePath
-
-                                if
-                                    not (trackedFiles.ContainsKey(pathKey path))
-                                    && not (targetFiles.ContainsKey(pathKey path))
-                                then
-                                    addRemoval path (RemoveLeftoverTemporaryFile path)
-                        | _ -> ()
+                    for path in leftovers.Values do
+                        addRemoval path (RemoveLeftoverTemporaryFile path)
 
                     let orderedRemovals =
                         removals.Values
@@ -715,8 +758,8 @@ module internal WorkingDirectoryUpdate =
                     .Replace('/', Path.DirectorySeparatorChar)
             )
 
-        /// Atomically publishes verified prepared bytes at one destination.
-        let private publishPreparedFile preparedContent relativePath (destination: string) =
+        /// Atomically publishes verified prepared bytes at one destination, through a temporary path in the same folder.
+        let private publishPreparedFile preparedContent relativePath (temporary: string) (destination: string) =
             task {
                 match WorkingDirectoryUpdateContracts.PreparedContent.openRead preparedContent relativePath with
                 | Error error -> return invalidOp error
@@ -725,8 +768,6 @@ module internal WorkingDirectoryUpdate =
 
                     Directory.CreateDirectory(Path.GetDirectoryName(destination))
                     |> ignore
-
-                    let temporary = TemporaryFile.create destination
 
                     try
                         do!
@@ -1011,7 +1052,7 @@ module internal WorkingDirectoryUpdate =
                         if Directory.Exists(fullPath) then
                             invalidOp $"Expected file path '{path}' became a directory before copy."
 
-                        do! publishPreparedFile preparedContent path fullPath
+                        do! publishPreparedFile preparedContent path (TemporaryFile.create fullPath) fullPath
 
                     actionIndex <- actionIndex + 1
                     failureInjection.ThrowAt DuringApplication
@@ -1080,7 +1121,8 @@ module internal WorkingDirectoryUpdate =
                             )
 
                         try
-                            do! publishPreparedFile preparedContent file.RelativePath objectPath
+                            // Object names are already long, so the temporary name must stay short.
+                            do! publishPreparedFile preparedContent file.RelativePath $"{objectPath}.wdu-{Guid.NewGuid():N}.tmp" objectPath
                             failureInjection.ThrowAt AfterObjectPublication
 
                             match verifyPublishedObject objectPath file.Blake3Hash with
