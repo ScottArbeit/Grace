@@ -604,7 +604,11 @@ module CacheFullTests =
                     let name = request.RequestUri.AbsolutePath.TrimStart('/')
                     sourceGets.Enqueue name
                     started[ name ].TrySetResult() |> ignore
-                    do! released[name].Task
+                    // The limit only stops a broken Cache from hanging the test; a passing run never reaches it.
+                    do!
+                        released[name]
+                            .Task.WaitAsync(TimeSpan.FromSeconds 30.0)
+
                     let response = new HttpResponseMessage(HttpStatusCode.OK)
                     response.Content <- new ByteArrayContent(zips[name].Bytes)
                     return response
