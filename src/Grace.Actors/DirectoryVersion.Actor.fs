@@ -1664,7 +1664,7 @@ module DirectoryVersion =
                             do!
                                 Parallel.ForEachAsync(
                                     directoryVersionDto.DirectoryVersion.Directories,
-                                    Constants.ParallelOptions,
+                                    Constants.ServerStorageParallelOptions,
                                     (fun subdirectoryVersionId ct ->
                                         ValueTask(
                                             task {
@@ -1937,7 +1937,7 @@ module DirectoryVersion =
                                                 do!
                                                     Parallel.ForEachAsync(
                                                         filesToValidate,
-                                                        Constants.ParallelOptions,
+                                                        Constants.ServerStorageParallelOptions,
                                                         (fun fileVersion ct ->
                                                             ValueTask(
                                                                 task {
@@ -2223,7 +2223,7 @@ module DirectoryVersion =
                         do!
                             Parallel.ForEachAsync(
                                 directoryVersion.Directories,
-                                Constants.ParallelOptions,
+                                Constants.ServerStorageParallelOptions,
                                 fun child _ ->
                                     ValueTask(
                                         task {

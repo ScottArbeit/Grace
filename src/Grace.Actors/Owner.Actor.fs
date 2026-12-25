@@ -150,7 +150,7 @@ module Owner =
                 do!
                     Parallel.ForEachAsync(
                         organizations,
-                        Constants.ParallelOptions,
+                        Constants.ServerStorageParallelOptions,
                         (fun organization ct ->
                             ValueTask(
                                 task {

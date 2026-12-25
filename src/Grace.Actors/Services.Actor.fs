@@ -3623,7 +3623,7 @@ module Services =
                         do!
                             Parallel.ForEachAsync(
                                 referenceTypes,
-                                Constants.ParallelOptions,
+                                Constants.ServerStorageParallelOptions,
                                 (fun referenceType ct ->
                                     ValueTask(
                                         task {

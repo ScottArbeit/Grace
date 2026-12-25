@@ -2353,7 +2353,7 @@ module Storage =
                             do!
                                 Parallel.ForEachAsync(
                                     parameters.FileVersions,
-                                    Constants.ParallelOptions,
+                                    Constants.ServerStorageParallelOptions,
                                     (fun fileVersion ct ->
                                         ValueTask(
                                             task {

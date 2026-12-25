@@ -145,7 +145,7 @@ module Organization =
                 do!
                     Parallel.ForEachAsync(
                         repositories,
-                        Constants.ParallelOptions,
+                        Constants.ServerStorageParallelOptions,
                         (fun repository ct ->
                             ValueTask(
                                 task {
