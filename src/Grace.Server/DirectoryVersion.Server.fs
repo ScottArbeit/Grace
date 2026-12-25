@@ -1052,7 +1052,7 @@ module DirectoryVersion =
                     task {
                         let! directoryVersionDtos = actorProxy.GetRecursiveDirectoryVersions false (getCorrelationId context)
 
-                        return directoryVersionDtos :> IEnumerable<DirectoryVersionDto>
+                        return directoryVersionDtos.Value :> IEnumerable<DirectoryVersionDto>
                     }
 
 

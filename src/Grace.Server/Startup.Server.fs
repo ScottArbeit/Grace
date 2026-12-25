@@ -2072,6 +2072,10 @@ module Application =
                                route "/manifest-contribution/diagnose" (composeHandlers requireSystemAdmin ManifestContributionDiagnosis.Diagnose)
                                |> addMetadata typeof<ManifestContributionDiagnosis.DiagnoseManifestContributionParameters>
 
+                               // Without a registered body type, ValidateIds can't look up the Repository before this permission check.
+                               // The handler makes the deleted-Repository check itself.
+                               route "/manifest-contribution/compare" (composeHandlers requireSystemAdmin ManifestHolderComparison.Compare)
+
                                route "/manifest-contribution/repair" (composeHandlers requireSystemAdmin ManifestContributionRepair.Repair)
 #if DEBUG
                                route "/deleteAllFromCosmosDB" (composeHandlers requireSystemAdmin Storage.DeleteAllFromCosmosDB)

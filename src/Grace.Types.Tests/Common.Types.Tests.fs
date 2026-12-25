@@ -80,6 +80,12 @@ module ManifestEligibilityTestData =
         Assert.That(gzipSize bytes, Is.GreaterThanOrEqualTo(int64 thresholdBytes))
         bytes
 
+    /// Text one byte shorter than the threshold that gzip expands to at least the threshold.
+    let textExpandsToThreshold =
+        let bytes = pseudoRandomTextBytes (thresholdBytes - 1)
+        Assert.That(gzipSize bytes, Is.GreaterThanOrEqualTo(int64 thresholdBytes))
+        bytes
+
     let nulAtLastScannedByte =
         let bytes = Array.create (thresholdBytes - 1) 0xFFuy
         bytes[8191] <- 0uy
@@ -98,6 +104,7 @@ module ManifestEligibilityTestData =
             textCompressesBelowThreshold,
             FileContentReferenceType.WholeFileContent
             "text becomes manifest-backed when Grace gzip size reaches threshold", textCompressesAtOrAboveThreshold, FileContentReferenceType.FileManifest
+            "text below threshold becomes manifest-backed when gzip expands it to the threshold", textExpandsToThreshold, FileContentReferenceType.FileManifest
         |]
 
     let binaryDetectionCases =

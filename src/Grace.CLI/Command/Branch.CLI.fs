@@ -3729,8 +3729,10 @@ module Branch =
                                 |> Seq.distinct
                                 |> Seq.toArray
 
+                            // The recursive read checks access once, at the root. It answers 200 even when it leaves out a directory it
+                            // could not read, so the checks below are what prove the tree is complete.
                             let getDirectoriesParameters =
-                                GetByDirectoryIdsParameters(
+                                Parameters.DirectoryVersion.GetParameters(
                                     OwnerId = graceIds.OwnerIdString,
                                     OwnerName = graceIds.OwnerName,
                                     OrganizationId = graceIds.OrganizationIdString,
@@ -3738,11 +3740,10 @@ module Branch =
                                     RepositoryId = graceIds.RepositoryIdString,
                                     RepositoryName = graceIds.RepositoryName,
                                     DirectoryVersionId = $"{directoryIds[0]}",
-                                    DirectoryIds = List<DirectoryVersionId>(directoryIds),
                                     CorrelationId = graceIds.CorrelationId
                                 )
 
-                            match! DirectoryVersion.GetByDirectoryIds getDirectoriesParameters with
+                            match! DirectoryVersion.GetDirectoryVersionsRecursive getDirectoriesParameters with
                             | Error error -> return renderOutput parseResult (GraceResult.Error error)
                             | Ok directoryResult ->
                                 let directoryDtos = directoryResult.ReturnValue |> Seq.toArray
@@ -3996,8 +3997,10 @@ module Branch =
                                 tryValidateReferenceTargetGraphRoot reference directoryIds
                                 |> Result.defaultWith (ReferenceSwitchValidationFailure >> raise)
 
+                            // The recursive read checks access once, at the root. It answers 200 even when it leaves out a directory it
+                            // could not read, so the checks below are what prove the tree is complete.
                             let getDirectoriesParameters =
-                                GetByDirectoryIdsParameters(
+                                Parameters.DirectoryVersion.GetParameters(
                                     OwnerId = graceIds.OwnerIdString,
                                     OwnerName = graceIds.OwnerName,
                                     OrganizationId = graceIds.OrganizationIdString,
@@ -4005,11 +4008,10 @@ module Branch =
                                     RepositoryId = graceIds.RepositoryIdString,
                                     RepositoryName = graceIds.RepositoryName,
                                     DirectoryVersionId = $"{directoryIds[0]}",
-                                    DirectoryIds = List<DirectoryVersionId>(directoryIds),
                                     CorrelationId = graceIds.CorrelationId
                                 )
 
-                            match! DirectoryVersion.GetByDirectoryIds getDirectoriesParameters with
+                            match! DirectoryVersion.GetDirectoryVersionsRecursive getDirectoriesParameters with
                             | Error error -> return renderOutput parseResult (GraceResult.Error error)
                             | Ok directoryResult ->
                                 let directoryDtos = directoryResult.ReturnValue |> Seq.toArray
@@ -4916,8 +4918,10 @@ module Branch =
                                     return
                                         Error(GraceError.Create "The server did not return a selected DirectoryVersion graph." (getCorrelationId parseResult))
                                 else
+                                    // The recursive read checks access once, at the root. It answers 200 even when it leaves out a directory it
+                                    // could not read, so the checks below are what prove the tree is complete.
                                     let getDirectoriesParameters =
-                                        GetByDirectoryIdsParameters(
+                                        Parameters.DirectoryVersion.GetParameters(
                                             OwnerId = graceIds.OwnerIdString,
                                             OwnerName = graceIds.OwnerName,
                                             OrganizationId = graceIds.OrganizationIdString,
@@ -4925,11 +4929,10 @@ module Branch =
                                             RepositoryId = graceIds.RepositoryIdString,
                                             RepositoryName = graceIds.RepositoryName,
                                             DirectoryVersionId = $"{selectedDirectoryIds[0]}",
-                                            DirectoryIds = List<DirectoryVersionId>(selectedDirectoryIds),
                                             CorrelationId = graceIds.CorrelationId
                                         )
 
-                                    match! DirectoryVersion.GetByDirectoryIds getDirectoriesParameters with
+                                    match! DirectoryVersion.GetDirectoryVersionsRecursive getDirectoriesParameters with
                                     | Error error -> return Error error
                                     | Ok directoryResult ->
                                         let directoryDtos = directoryResult.ReturnValue |> Seq.toArray
