@@ -15,6 +15,7 @@ open Microsoft.Extensions.Logging
 open NUnit.Framework
 open System
 open System.Collections.Generic
+open System.Data.Common
 open System.Diagnostics
 open System.IO
 open System.Net
@@ -785,9 +786,34 @@ module AspireTestHost =
                     | None -> part)
                 |> String.concat ";"
 
-        /// Finds a connection-string setting that holds a secret, and its value.
+        /// The connection-string settings that hold a secret.
+        let private secretNames =
+            [
+                "SharedAccessKeyName"
+                "SharedAccessKey"
+                "SharedAccessSignature"
+                "AccountKey"
+                "Password"
+                "Pwd"
+            ]
+
+        /// Finds one of those settings in some text, with its plain or quoted value.
         let private secretSetting =
-            Regex(@"\b(SharedAccessKeyName|SharedAccessKey|SharedAccessSignature|AccountKey|Password|Pwd)\s*=\s*([^;\s'""]+)", RegexOptions.IgnoreCase)
+            let names = String.Join("|", secretNames)
+            Regex($@"\b({names})\s*=\s*(""[^""]*""|'[^']*'|[^;\s'""]+)", RegexOptions.IgnoreCase)
+
+        /// Reads the secrets from one of Grace.Server's settings. A setting that isn't a connection string has none.
+        let private connectionSecrets (setting: string) =
+            try
+                let parsed = DbConnectionStringBuilder(ConnectionString = setting)
+
+                secretNames
+                |> List.choose (fun name ->
+                    match parsed.TryGetValue name with
+                    | true, value when not (String.IsNullOrWhiteSpace(string value)) -> Some(string value)
+                    | _ -> None)
+            with
+            | :? ArgumentException -> []
 
         /// Hides secrets in logs before they reach the test output, which is public in CI. It hides every key and password
         /// in Grace.Server's settings wherever the text repeats it, then the value of any other setting of that kind.
@@ -795,10 +821,7 @@ module AspireTestHost =
             let known =
                 env
                 |> Map.toList
-                |> List.collect (fun (_, value) ->
-                    secretSetting.Matches(if isNull value then String.Empty else value)
-                    |> Seq.map (fun setting -> setting.Groups[2].Value)
-                    |> Seq.toList)
+                |> List.collect (fun (_, value) -> connectionSecrets value)
                 |> List.distinct
                 |> List.sortByDescending String.length
 
@@ -1297,6 +1320,7 @@ module AspireTestHost =
 
     let private waitForCosmosReadyAsync
         (app: DistributedApplication)
+        (env: Map<string, string>)
         (cosmosResourceName: string option)
         (connectionString: string)
         (databaseName: string)
@@ -1373,7 +1397,7 @@ module AspireTestHost =
                         let diagnostics =
                             $"Timed out waiting for Cosmos emulator. Attempts={attempt}. Elapsed={sw.Elapsed.TotalSeconds:n1}s. LastError={lastError}. Database={databaseName}. Container={containerName}. ConnectionString={redactedConnectionString}{Environment.NewLine}{resourceDetails}{Environment.NewLine}{dockerDetails}"
 
-                        raise (TimeoutException(diagnostics))
+                        raise (TimeoutException(FixtureDiagnostics.redactSecrets env diagnostics))
 
                     attempt <- attempt + 1
 
@@ -1757,7 +1781,7 @@ module AspireTestHost =
                 |> Map.tryFind Constants.EnvironmentVariables.AzureCosmosDBContainerName
                 |> Option.defaultValue String.Empty
 
-            do! waitForCosmosReadyAsync app cosmosResourceName cosmosConnectionString cosmosDatabaseName cosmosContainerName
+            do! waitForCosmosReadyAsync app env cosmosResourceName cosmosConnectionString cosmosDatabaseName cosmosContainerName
 
             try
                 do! waitForResourceHealthyAsync notificationService graceServerResourceName cts.Token
