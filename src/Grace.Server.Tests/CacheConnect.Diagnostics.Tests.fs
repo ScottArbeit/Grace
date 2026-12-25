@@ -209,7 +209,7 @@ module CacheConnectFillTests =
         },
         file
 
-    /// Lists a working copy's files, outside its .grace directory, by relative path and lowercase SHA-256.
+    /// Lists a working copy's files, outside its .grace directory, by relative path and lowercase BLAKE3 hash.
     let private workingCopyFiles (root: string) =
         Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
         |> Seq.map (fun path ->
@@ -218,11 +218,7 @@ module CacheConnectFillTests =
                 .Replace('\\', '/'),
             path)
         |> Seq.filter (fun (relativePath, _) -> not (relativePath.StartsWith($"{Constants.GraceConfigDirectory}/", StringComparison.Ordinal)))
-        |> Seq.map (fun (relativePath, path) ->
-            relativePath,
-            (SHA256.HashData(File.ReadAllBytes(path))
-             |> Convert.ToHexString)
-                .ToLowerInvariant())
+        |> Seq.map (fun (relativePath, path) -> relativePath, ContentAddress.computeBlake3Hex (File.ReadAllBytes(path)))
         |> Map.ofSeq
 
     /// Plays the Grace Server and the approved source for a real in-process Cache: it publishes the grant validation key,
@@ -300,11 +296,7 @@ module CacheConnectFillTests =
             let zipBytes = createZip [ selectedPath, selectedBytes ]
             let artifact = DirectoryVersionZipCacheArtifact.Create(repositoryId, targetStatus.RootDirectoryId, Hasher.Hash(zipBytes).ToString())
 
-            let expectedFiles =
-                Map.ofList [ selectedPath,
-                             (SHA256.HashData(selectedBytes)
-                              |> Convert.ToHexString)
-                                 .ToLowerInvariant() ]
+            let expectedFiles = Map.ofList [ selectedPath, ContentAddress.computeBlake3Hex selectedBytes ]
 
             let retrieval =
                 match
@@ -345,9 +337,7 @@ module CacheConnectFillTests =
             saveConfigFile startingConfigFile (GraceConfiguration())
             File.WriteAllText(startingBackupFile, "dummy backup of a dummy configuration")
 
-            let fileHash (path: string) =
-                SHA256.HashData(File.ReadAllBytes(path))
-                |> Convert.ToHexString
+            let fileHash (path: string) = ContentAddress.computeBlake3Hex (File.ReadAllBytes(path))
 
             let startingConfigHash = fileHash startingConfigFile
             let startingBackupHash = fileHash startingBackupFile
