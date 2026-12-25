@@ -298,7 +298,17 @@ type NormalFileMaterializationServerTests() =
                 }
 
             let id = Guid.NewGuid()
-            let build () = Grace.Actors.DirectoryVersion.buildZip id [] [ target ] (fun _ -> failwith "unexpected child") openSource publish
+
+            let build () =
+                Grace.Actors.DirectoryVersion.buildZip
+                    id
+                    []
+                    [ target ]
+                    (fun _ _ -> Task.FromResult None)
+                    (fun _ -> failwith "unexpected child")
+                    openSource
+                    publish
+
             let mutable failed = false
 
             try
@@ -349,6 +359,7 @@ type NormalFileMaterializationServerTests() =
                         (Guid.NewGuid())
                         []
                         [ fileVersion "item" (bytes "absent") ]
+                        (fun _ _ -> Task.FromResult None)
                         (fun _ -> failwith "unexpected child")
                         (fun _ -> Task.FromResult None)
                         (fun _ _ -> failwith "unexpected publish")

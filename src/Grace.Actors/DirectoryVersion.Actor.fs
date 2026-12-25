@@ -1,5 +1,6 @@
 namespace Grace.Actors
 
+open Azure
 open Azure.Storage.Blobs
 open Azure.Storage.Blobs.Models
 open Azure.Storage.Blobs.Specialized
@@ -48,11 +49,78 @@ open Azure.Storage
 /// Groups Orleans actor helpers for directory version keys, proxies, state, or workflow transitions.
 module DirectoryVersion =
 
-    /// Publishes a finished directory archive after copying child entries and stored file payloads.
+    /// How many ZIP sources one build reads at the same time.
+    [<Literal>]
+    let private zipReadAheadCount = 8
+
+    /// Bytes that all ZIP builds in this process may hold before their turn. Production servers have 1 GiB of memory.
+    [<Literal>]
+    let private zipReadAheadBytes = 16777216L
+
+    /// Bytes currently promised to or held by read-ahead sources.
+    let mutable private zipReadAheadHeld = 0L
+
+    /// Takes room for read-ahead bytes without waiting. A negative count gives room back and always succeeds.
+    let private tryHoldZipBytes (count: int64) =
+        if Interlocked.Add(&zipReadAheadHeld, count) > zipReadAheadBytes
+           && count > 0L then
+            Interlocked.Add(&zipReadAheadHeld, -count)
+            |> ignore
+
+            false
+        else
+            true
+
+    /// Serves read-ahead bytes and gives their room back when disposed.
+    type private ReadAheadStream(bytes: byte array) =
+        inherit MemoryStream(bytes, false)
+
+        let mutable room = bytes.LongLength
+
+        /// ZipArchive and its caller both dispose a child stream, so give the room back once.
+        override _.Dispose(disposing) =
+            tryHoldZipBytes -(Interlocked.Exchange(&room, 0L))
+            |> ignore
+
+            base.Dispose disposing
+
+    /// Reads a whole Blob into memory before its turn in the ZIP. Returns None when it doesn't fit or doesn't exist, so the
+    /// caller opens it at its turn instead. Disposing the stream gives its room back.
+    let internal tryReadAhead (client: BlockBlobClient) (expectedBytes: int64) (cancellationToken: CancellationToken) =
+        task {
+            if not (tryHoldZipBytes expectedBytes) then
+                return None
+            else
+                let mutable held = expectedBytes
+                let mutable result = None
+
+                try
+                    try
+                        let! response = client.DownloadStreamingAsync(cancellationToken = cancellationToken)
+                        use download = response.Value
+                        let length = download.Details.ContentLength
+
+                        // Gzip can store a little more than the declared size, and a child ZIP's size is unknown until now.
+                        if tryHoldZipBytes (length - held) then
+                            held <- length
+                            let bytes = GC.AllocateUninitializedArray<byte>(int length)
+                            do! download.Content.ReadExactlyAsync(bytes.AsMemory(), cancellationToken)
+                            result <- Some(new ReadAheadStream(bytes) :> Stream)
+                    with
+                    | :? RequestFailedException as ex when ex.Status = 404 -> ()
+                finally
+                    if result.IsNone then tryHoldZipBytes -held |> ignore
+
+                return result
+        }
+
+    /// Publishes a finished directory archive after copying child entries and stored file payloads. Sources are read ahead
+    /// through readAhead; one that returns None is opened at its turn.
     let internal buildZip
         (directoryVersionId: DirectoryVersionId)
         (children: seq<DirectoryVersionId>)
         (files: seq<FileVersion>)
+        (readAhead: Choice<DirectoryVersionId, FileVersion> -> CancellationToken -> Task<Stream option>)
         (openChild: DirectoryVersionId -> Task<Stream>)
         (openFile: FileVersion -> Task<Stream option>)
         (publish: Stream -> BlobUploadOptions -> Task<unit>)
@@ -74,24 +142,73 @@ module DirectoryVersion =
                 }
 
             // Child production can finish in any order. Only the immutable IDs determine traversal.
-            for child in children |> Seq.sort do
-                use! childStream = openChild child
-                use childZip = new ZipArchive(childStream, ZipArchiveMode.Read)
+            let sources =
+                [|
+                    yield! children |> Seq.sort |> Seq.map Choice1Of2
+                    yield!
+                        files
+                        |> Seq.sortWith (fun a b -> String.CompareOrdinal(a.RelativePath, b.RelativePath))
+                        |> Seq.map Choice2Of2
+                |]
 
-                // The child already wrote a stable order. Reordering by path would seek back and forth through the Blob.
-                for entry in childZip.Entries do
-                    if not (String.IsNullOrEmpty(entry.Name)) then
-                        use input = entry.Open()
-                        do! copyEntry entry.FullName entry.Comment input
+            let reads = Queue<Task<Stream option>>()
+            use cancellation = new CancellationTokenSource()
 
-            for file in
-                files
-                |> Seq.sortWith (fun a b -> String.CompareOrdinal(a.RelativePath, b.RelativePath)) do
-                match! openFile file with
-                | None -> raise (NormalFileMaterialization.missingZipSource ())
-                | Some stream ->
-                    use input = stream
-                    do! copyEntry file.RelativePath file.GetObjectFileName input
+            // After a failure, stop the reads that were not used and give back what they hold.
+            use _ =
+                { new IAsyncDisposable with
+                    member _.DisposeAsync() =
+                        ValueTask(
+                            task {
+                                cancellation.Cancel()
+
+                                for read in reads do
+                                    try
+                                        let! unused = read
+
+                                        unused
+                                        |> Option.iter (fun stream -> stream.Dispose())
+                                    with
+                                    | _ -> ()
+                            }
+                        )
+                }
+
+            let mutable started = 0
+
+            for source in sources do
+                while started < sources.Length
+                      && reads.Count < zipReadAheadCount do
+                    reads.Enqueue(readAhead sources[started] cancellation.Token)
+                    started <- started + 1
+
+                let! early = reads.Dequeue()
+
+                match source with
+                | Choice1Of2 child ->
+                    use! childStream =
+                        match early with
+                        | Some stream -> Task.FromResult stream
+                        | None -> openChild child
+
+                    use childZip = new ZipArchive(childStream, ZipArchiveMode.Read)
+
+                    // The child already wrote a stable order. Reordering by path would seek back and forth through the Blob.
+                    for entry in childZip.Entries do
+                        if not (String.IsNullOrEmpty(entry.Name)) then
+                            use input = entry.Open()
+                            do! copyEntry entry.FullName entry.Comment input
+                | Choice2Of2 file ->
+                    let! opened =
+                        match early with
+                        | Some _ -> Task.FromResult early
+                        | None -> openFile file
+
+                    match opened with
+                    | None -> raise (NormalFileMaterialization.missingZipSource ())
+                    | Some stream ->
+                        use input = stream
+                        do! copyEntry file.RelativePath file.GetObjectFileName input
 
             // Flush the central directory before describing and publishing these exact bytes.
             archive.Dispose()
@@ -2248,6 +2365,19 @@ module DirectoryVersion =
                                     return None
                             }
 
+                        // A manifest file needs several times its size in memory while it is rebuilt, so it waits for its turn.
+                        let readAhead source cancellationToken =
+                            task {
+                                match source with
+                                | Choice1Of2 child ->
+                                    let! client = getAzureBlobClient repositoryDto (getZipFileBlobName child) correlationId
+                                    return! tryReadAhead client 0L cancellationToken
+                                | Choice2Of2 file when NormalFileMaterialization.isWholeFile file ->
+                                    let! client = getReadableAzureBlobClientForFileVersion repositoryDto file correlationId
+                                    return! tryReadAhead client file.Size cancellationToken
+                                | Choice2Of2 _ -> return None
+                            }
+
                         let publish (stream: Stream) (options: BlobUploadOptions) =
                             task {
                                 let! _ = target.UploadAsync(stream, options)
@@ -2255,7 +2385,16 @@ module DirectoryVersion =
                             }
 
                         let openFile = NormalFileMaterialization.openZipSource repositoryDto openWholeFile correlationId
-                        do! buildZip directoryVersion.DirectoryVersionId directoryVersion.Directories directoryVersion.Files openChild openFile publish
+
+                        do!
+                            buildZip
+                                directoryVersion.DirectoryVersionId
+                                directoryVersion.Directories
+                                directoryVersion.Files
+                                readAhead
+                                openChild
+                                openFile
+                                publish
                     }
 
                 task {

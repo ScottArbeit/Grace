@@ -6,6 +6,7 @@ open NUnit.Framework
 open System
 open System.IO
 open System.IO.Compression
+open System.Threading
 open System.Threading.Tasks
 
 /// Runs the ZIP producer against in-memory source and publication streams.
@@ -13,6 +14,16 @@ open System.Threading.Tasks
 type DirectoryVersionZipTests() =
     /// Builds a file whose stored bytes are its UTF-8 path.
     let file path = FileVersion.CreateWithHashes path (String.replicate 64 "a") (String.replicate 64 "b") "" true (int64 (String.length path))
+
+    /// Reads every source before its turn, so these builds take their bytes from the read-ahead path.
+    let readAll openChild openFile source (_: CancellationToken) =
+        task {
+            match source with
+            | Choice1Of2 child ->
+                let! stream = openChild child
+                return Some stream
+            | Choice2Of2 file -> return! openFile file
+        }
 
     /// Rebuilds the root, optionally retaining the child from an earlier publication.
     let build (published: Collections.Generic.Dictionary<Guid, byte []>) (child: Guid) (root: Guid) missing reverse =
@@ -46,9 +57,9 @@ type DirectoryVersionZipTests() =
 
         task {
             if not (published.ContainsKey child) then
-                do! DirectoryVersion.buildZip child [] (files "nested/") openChild openFile (publish child)
+                do! DirectoryVersion.buildZip child [] (files "nested/") (readAll openChild openFile) openChild openFile (publish child)
 
-            do! DirectoryVersion.buildZip root [ child ] (files "") openChild openFile (publish root)
+            do! DirectoryVersion.buildZip root [ child ] (files "") (readAll openChild openFile) openChild openFile (publish root)
         }
 
     /// Reads every entry so an empty or truncated archive cannot pass by matching itself.
@@ -109,7 +120,7 @@ type DirectoryVersionZipTests() =
                         published[id] <- output.ToArray()
                     }
 
-                DirectoryVersion.buildZip id children files openChild openFile publish
+                DirectoryVersion.buildZip id children files (readAll openChild openFile) openChild openFile publish
 
             let rebuild children =
                 task {
@@ -170,4 +181,98 @@ type DirectoryVersionZipTests() =
 
             do! build published child root "" true
             check published[root]
+        }
+
+    /// Later reads finish first and the middle one was not held. Entries must still follow path order.
+    [<Test; CancelAfter(30000)>]
+    member _.ReadsOverlapAndKeepOrder() =
+        task {
+            let content (source: FileVersion) = new MemoryStream(Text.Encoding.UTF8.GetBytes source.RelativePath) :> Stream
+            let first = TaskCompletionSource<Stream option>()
+
+            // The first file only arrives once the last one was asked for, so one-at-a-time reading never finishes.
+            let readAhead source _ =
+                match source with
+                | Choice2Of2 (source: FileVersion) when source.RelativePath = "a" -> first.Task
+                | Choice2Of2 source when source.RelativePath = "b" -> Task.FromResult None
+                | Choice2Of2 source ->
+                    first.TrySetResult(Some(content (file "a")))
+                    |> ignore
+
+                    Task.FromResult(Some(content source))
+                | Choice1Of2 _ -> failwith "unexpected child"
+
+            let mutable published = Array.empty
+
+            let publish (stream: Stream) _ =
+                task {
+                    use output = new MemoryStream()
+                    do! stream.CopyToAsync output
+                    published <- output.ToArray()
+                }
+
+            let openFile source = Task.FromResult(Some(content source))
+            do! DirectoryVersion.buildZip (Guid.NewGuid()) [] [ file "c"; file "a"; file "b" ] readAhead (fun _ -> failwith "unexpected child") openFile publish
+            use zip = new ZipArchive(new MemoryStream(published), ZipArchiveMode.Read)
+
+            let entries =
+                [
+                    for entry in zip.Entries do
+                        use reader = new StreamReader(entry.Open())
+                        entry.FullName, reader.ReadToEnd()
+                ]
+
+            Assert.That(entries, Is.EqualTo([ "a", "a"; "b", "b"; "c", "c" ]))
+        }
+
+    /// One failed read must stop the build, publish nothing, and give back what other reads hold or are still fetching.
+    [<Test; CancelAfter(30000)>]
+    member _.FailedReadAheadReleasesOtherReads() =
+        task {
+            let mutable opened = 0
+            let mutable closed = 0
+
+            let held () =
+                Interlocked.Increment &opened |> ignore
+
+                { new MemoryStream([| 1uy |]) with
+                    override _.Dispose(disposing) =
+                        Interlocked.Increment &closed |> ignore
+                        base.Dispose disposing
+                }
+                :> Stream
+
+            let readAhead source (token: CancellationToken) =
+                task {
+                    match source with
+                    | Choice2Of2 (source: FileVersion) when source.RelativePath = "b" -> return raise (IOException "offline")
+                    | Choice2Of2 source when source.RelativePath = "d" ->
+                        do! Task.Delay(Timeout.Infinite, token)
+                        return None
+                    | _ -> return Some(held ())
+                }
+
+            let mutable failure = null
+
+            try
+                do!
+                    DirectoryVersion.buildZip
+                        (Guid.NewGuid())
+                        []
+                        [
+                            file "a"
+                            file "b"
+                            file "c"
+                            file "d"
+                        ]
+                        readAhead
+                        (fun _ -> failwith "unexpected child")
+                        (fun _ -> failwith "unexpected open")
+                        (fun _ _ -> failwith "unexpected publish")
+            with
+            | ex -> failure <- ex.Message
+
+            Assert.That(failure, Is.EqualTo "offline")
+            Assert.That(opened, Is.EqualTo 2)
+            Assert.That(closed, Is.EqualTo opened)
         }
