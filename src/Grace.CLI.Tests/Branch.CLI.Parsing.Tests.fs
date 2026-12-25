@@ -366,7 +366,9 @@ module BranchCommandParsingTests =
     [<TestCase("tag")>]
     [<TestCase("create-external")>]
     let ``branch commands that require a message refuse leaving it out`` commandName =
-        let parseResult = assertDoesNotParse [| "branch"; commandName |]
+        let parseResult =
+            assertDoesNotParse [| "branch"
+                                  commandName |]
 
         parseResult.Errors
         |> Seq.map (fun error -> error.Message)
