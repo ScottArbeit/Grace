@@ -525,7 +525,7 @@ type CacheServerIntegrationTests() =
 
         total
 
-    /// Maps each file's relative path in a working directory to its SHA-256, leaving out Grace's own .grace folder.
+    /// Maps each file's relative path in a working directory to its BLAKE3 hash, leaving out Grace's own .grace folder.
     let workingDirectoryHashes root =
         Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
         |> Seq.map (fun path ->
@@ -534,7 +534,7 @@ type CacheServerIntegrationTests() =
                 .Replace('\\', '/'),
             path)
         |> Seq.filter (fun (relative, _) -> not (relative.StartsWith(Constants.GraceConfigDirectory + "/", StringComparison.Ordinal)))
-        |> Seq.map (fun (relative, path) -> relative, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))))
+        |> Seq.map (fun (relative, path) -> relative, BranchServerTestHelpers.blake3Hex (File.ReadAllBytes(path)))
         |> Map.ofSeq
 
     /// Counts the ZIP downloads a process started through an object-storage proxy, and the ZIP bytes it read. Only a

@@ -124,7 +124,10 @@ public sealed class DirectoryVersionZipEndpointTests
         Assert.That(response.StatusCode, state == "Staging" ? Is.EqualTo(HttpStatusCode.OK) : Is.EqualTo(HttpStatusCode.NotFound));
 
         if (state != "Staging")
+        {
             Assert.That(await response.Content.ReadAsByteArrayAsync(), Is.Empty);
+            Assert.That(fixture.Snapshot(), Is.EqualTo(before));
+        }
     }
 
     /// <summary>Confirms missing required locations fail startup without creating a database, root, schema, or lock.</summary>
@@ -355,7 +358,7 @@ internal sealed class CacheHostFixture : IDisposable
         using var command = connection.CreateCommand();
         command.CommandText = "SELECT kind || ':' || canonical_identity || ':' || repository_id || ':' || directory_version_id || ':' || expected_blake3 || ':' || state || ':' || COALESCE(operation_identity, '') FROM cache_artifact_states ORDER BY artifact_key;";
         var state = Convert.ToString(command.ExecuteScalar()) ?? string.Empty;
-        var final = File.Exists(FinalPath) ? Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(FinalPath))) : "missing";
+        var final = File.Exists(FinalPath) ? Hasher.Hash(File.ReadAllBytes(FinalPath)).ToString() : "missing";
         return $"{state}\n{final}";
     }
 

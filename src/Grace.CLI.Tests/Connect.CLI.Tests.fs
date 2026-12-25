@@ -881,7 +881,7 @@ module ConnectTests =
                 if Directory.Exists path then
                     "directory"
                 else
-                    Convert.ToHexString(SHA256.HashData(File.ReadAllBytes path))
+                    ContentAddress.computeBlake3Hex (File.ReadAllBytes path)
 
             $"{Path.GetRelativePath(root, path)}={content}")
         |> Array.sort

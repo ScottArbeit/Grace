@@ -2,7 +2,6 @@ namespace Grace.Cache.Storage.Tests
 
 open System
 open System.IO
-open System.Security.Cryptography
 open System.Text
 open Blake3
 open Grace.Cache.Storage
@@ -27,7 +26,7 @@ module CacheArtifactStoreTestSupport =
         let repositoryId = "11111111-1111-1111-1111-111111111111"
 
         let directoryVersionId =
-            Guid(SHA256.HashData(Encoding.UTF8.GetBytes(identitySeed))[0..15])
+            Guid((digest (Encoding.UTF8.GetBytes(identitySeed)))[0..31])
                 .ToString("D")
 
         let blake3 = digest bytes

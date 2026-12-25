@@ -691,9 +691,20 @@ type ManifestContributionAccountingServerTests() =
             )
 
     /// Asserts no follow-up was lost: every manifest edge's last removal is followed by its confirmation, every child
-    /// link's by its hand-off, and every child, its link written or not, is handed its reclaim.
+    /// link's by its hand-off, and every child, its link written or not, is handed its reclaim. The interruption tests
+    /// call this hundreds of times over hundreds of edges, so it indexes the log once and formats an edge, which is slow,
+    /// only for a failure.
     let assertEveryFollowUpAfterItsRemoval (reclaim: BatchedReclaim) (edges: ResizeArray<ExactRelationship>) =
-        let lastIndex name edge = reclaim.Log.FindLastIndex(fun (entry, relationship) -> entry = name && relationship = edge)
+        let lastIndexes = Dictionary<struct (string * ExactRelationship), int>()
+
+        for index in 0 .. reclaim.Log.Count - 1 do
+            let name, relationship = reclaim.Log[index]
+            lastIndexes[struct (name, relationship)] <- index
+
+        let lastIndex name edge =
+            match lastIndexes.TryGetValue(struct (name, edge)) with
+            | true, index -> index
+            | _ -> -1
 
         for edge in edges do
             let followUp =
@@ -702,8 +713,10 @@ type ManifestContributionAccountingServerTests() =
                 | _ -> "schedule-child"
 
             let last = lastIndex followUp edge
-            Assert.That(last, Is.GreaterThanOrEqualTo 0, $"{edge} gets its {followUp}.")
-            Assert.That(last, Is.GreaterThan(lastIndex "edge-delete" edge), $"{edge}'s {followUp} follows its last removal.")
+            if last < 0 then Assert.Fail($"{edge} gets its {followUp}.")
+
+            if last <= lastIndex "edge-delete" edge then
+                Assert.Fail($"{edge}'s {followUp} follows its last removal.")
 
     /// An in-memory exact relationship store that answers each partition from its edges, as the Cosmos store does.
     let inMemoryExactStore (present: HashSet<ExactRelationship>) =

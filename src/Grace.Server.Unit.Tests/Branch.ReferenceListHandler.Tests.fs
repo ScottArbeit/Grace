@@ -340,7 +340,7 @@ type BranchHashReadProxy() =
         match methodInfo.Name with
         | "GetPathPermissions" -> box (Task.FromResult<PathPermission list> [])
         | "Get" -> box (Task.FromResult this.Root)
-        | "GetRecursiveDirectoryVersions" -> box (Task.FromResult(if this.EmptyListing then [||] else [| this.Root |]))
+        | "GetRecursiveDirectoryVersions" -> box (Task.FromResult(Orleans.Concurrency.Immutable(if this.EmptyListing then [||] else [| this.Root |])))
         | other -> failwith $"Unexpected hash lookup call {other}."
 
 /// Supplies the fixed Branch and any roots configured for hash lookup.

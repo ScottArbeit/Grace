@@ -602,7 +602,8 @@ module Branch =
     let private getReferenceContents repositoryId correlationId (referenceDto: Reference.ReferenceDto) =
         task {
             let directoryActorProxy = DirectoryVersion.CreateActorProxy referenceDto.DirectoryId repositoryId correlationId
-            return! directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
+            let! contents = directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
+            return contents.Value
         }
 
     /// Why an annotation request failed: a request the caller must fix (400), or a branch-read check on a reference in
@@ -767,7 +768,7 @@ module Branch =
             return
                 Reference.validateRecursiveDirectoryVersionsComplete
                     referenceDto.DirectoryId
-                    (directoryVersionDtos
+                    (directoryVersionDtos.Value
                      |> Seq.map (fun directoryVersionDto -> directoryVersionDto.DirectoryVersion))
                     correlationId
                 |> Result.map (fun _ -> ())
@@ -1587,7 +1588,7 @@ module Branch =
                 let! descendants = directoryVersionActor.GetRecursiveDirectoryVersions false correlationId
 
                 // The traversal is already read for the Library check; checking it in memory adds no reads.
-                let missingDirectoryVersionIds = Grace.Actors.MissingDirectoryVersionChecks.inTraversal directoryVersion descendants
+                let missingDirectoryVersionIds = Grace.Actors.MissingDirectoryVersionChecks.inTraversal directoryVersion descendants.Value
 
                 let candidatePaths =
                     seq {
@@ -1598,7 +1599,7 @@ module Branch =
                             |> Seq.map (fun file -> string file.RelativePath)
 
                         yield!
-                            descendants
+                            descendants.Value
                             |> Seq.collect (fun descendant ->
                                 seq {
                                     yield string descendant.DirectoryVersion.RelativePath
@@ -1923,7 +1924,7 @@ module Branch =
                 else
                     let! directoryVersionDtos = directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
 
-                    for dto in directoryVersionDtos do
+                    for dto in directoryVersionDtos.Value do
                         addMatch dto.DirectoryVersion
 
             let matches = matchesByDirectoryVersionId.Values.ToArray()
@@ -3491,6 +3492,14 @@ module Branch =
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.CreateWithException ex String.Empty correlationId)
             }
 
+    /// Leaves out the Reference a Branch Reveal copied (#1521). It can be Private, and everyone who can see the Branch can
+    /// read its events.
+    let private withoutRevealSource (branchEvent: BranchEvent) =
+        match branchEvent.Event with
+        | BranchEventType.Revealed (operationId, revealAllReferences, Some _) ->
+            { branchEvent with Event = BranchEventType.Revealed(operationId, revealAllReferences, None) }
+        | _ -> branchEvent
+
     /// Gets the events handled by this branch.
     let GetEvents: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
@@ -3506,7 +3515,7 @@ module Branch =
                     let query (context: HttpContext) maxCount (actorProxy: IBranchActor) =
                         task {
                             let! branchEvents = actorProxy.GetEvents(getCorrelationId context)
-                            return branchEvents.Select(fun branchEvent -> serialize branchEvent)
+                            return branchEvents.Select(fun branchEvent -> serialize (withoutRevealSource branchEvent))
                         //return List<Events.Branch.BranchEvent>()
                         }
 
@@ -3754,6 +3763,92 @@ module Branch =
                             ex
                             (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
             }
+
+    /// Reveals the Branch the request names (Issue #1521). Decision 1521G1 requires BranchAdmin on that Branch: a caller with
+    /// only BranchWrite is refused before the Branch grain gets the command, so no event is saved and no notification is
+    /// sent. That includes a repeat, which would send the saved event again. A Branch the caller can't observe answers as
+    /// missing. The Repository must also be Public (Issue #638, decision 7). That is checked last, so only a BranchAdmin learns
+    /// it, and it covers a repeat too: one refused because the Repository is now Private works once it's Public again. The
+    /// subscriber doesn't check it, because a Reveal that Service Bus accepted finishes even if the Repository becomes
+    /// Private.
+    ///
+    /// No route calls this yet. Before one does, the client must also explain a connection that drops without a response.
+    /// Today the SDK returns only the transport error. The text must fit a Reveal that was saved, where a retry finishes the
+    /// original one, and one that wasn't, where the retry is the first Reveal and uses the Branch as it is then.
+    let internal revealBranch (operationId: string) (revealAllReferences: bool) : HttpHandler =
+        let branchFromContext (context: HttpContext) =
+            let graceIds = getGraceIds context
+            Task.FromResult(Resource.Branch(graceIds.OwnerId, graceIds.OrganizationId, graceIds.RepositoryId, graceIds.BranchId))
+
+        /// Refuses a Reveal in a Repository that isn't Public.
+        let requirePublicRepository: HttpHandler =
+            fun next context ->
+                task {
+                    let correlationId = getCorrelationId context
+
+                    let! repositoryDto =
+                        (Grace.Actors.Extensions.ActorProxy.Repository.CreateActorProxy (getGraceIds context).RepositoryId correlationId)
+                            .Get correlationId
+
+                    if repositoryDto.RepositoryType = RepositoryType.Public then
+                        return! next context
+                    else
+                        return!
+                            context
+                            |> result400BadRequest (GraceError.Create "Branch reveal requires a Public Repository." correlationId)
+                }
+
+        /// Sends the command once the checks have passed. When the Branch grain's answer never arrives, for example because
+        /// its silo stopped or the call timed out, the Reveal may or may not be saved. The caller gets a 500 that says how
+        /// to retry it. A cancellation because the caller aborted the request isn't a failure and passes through. If this
+        /// server process stops instead, the caller gets no response, only a connection error.
+        let sendReveal: HttpHandler =
+            fun _ context ->
+                task {
+                    let graceIds = getGraceIds context
+                    let correlationId = getCorrelationId context
+
+                    /// Whether the caller aborted the request, rather than something else cancelling or losing the call.
+                    let callerCancelled (ex: exn) =
+                        ex :? OperationCanceledException
+                        && context.RequestAborted.IsCancellationRequested
+
+                    try
+                        let actorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId correlationId
+
+                        match! actorProxy.Handle (BranchCommand.Reveal(operationId, revealAllReferences)) (createMetadata context) with
+                        | Ok graceReturnValue -> return! context |> result200Ok graceReturnValue
+                        | Error graceError -> return! context |> result400BadRequest graceError
+                    with
+                    | ex when
+                        not (callerCancelled ex)
+                        && not context.Response.HasStarted
+                        ->
+                        log.LogError(
+                            ex,
+                            "{CurrentInstant}: CorrelationId: {CorrelationId}; The Reveal of branch {BranchId} got no answer from the Branch grain.",
+                            getCurrentInstantExtended (),
+                            correlationId,
+                            graceIds.BranchId
+                        )
+
+                        return!
+                            context
+                            |> result500ServerError (
+                                Grace.Actors.Branch.revealRetryError
+                                    "Grace cannot tell whether the Reveal finished."
+                                    revealAllReferences
+                                    graceIds.RepositoryId
+                                    graceIds.BranchId
+                                    operationId
+                                    correlationId
+                            )
+                }
+
+        HiddenBranchCommandAsMissing
+        >=> AuthorizationMiddleware.requiresPermission Operation.BranchAdmin branchFromContext
+        >=> requirePublicRepository
+        >=> sendReveal
 
     /// Reveals one private reference the caller can observe, after revalidating graph completeness and hidden-link safety.
     let RevealReference: HttpHandler =
@@ -4654,7 +4749,8 @@ module Branch =
 
                                     if allowed then
                                         let proxy = DirectoryVersion.CreateActorProxy directoryId repositoryId correlationId
-                                        return! proxy.GetRecursiveDirectoryVersions listContentsParameters.ForceRecompute correlationId
+                                        let! contents = proxy.GetRecursiveDirectoryVersions listContentsParameters.ForceRecompute correlationId
+                                        return contents.Value
                                     else
                                         return Array.Empty<DirectoryVersion.DirectoryVersionDto>()
                                 }
@@ -4702,7 +4798,7 @@ module Branch =
 
                                     let! contents = directoryActorProxy.GetRecursiveDirectoryVersions listContentsParameters.ForceRecompute correlationId
 
-                                    return contents
+                                    return contents.Value
                                 | None -> return Array.Empty<DirectoryVersion.DirectoryVersionDto>()
                         }
 
@@ -4807,6 +4903,7 @@ module Branch =
 
                 directoryIds.AddRange(
                     directoryVersionDtos
+                        .Value
                         .Select(fun dv -> dv.DirectoryVersion.DirectoryVersionId)
                         .Where(fun directoryVersionId -> directoryVersionId <> rootDirectoryId)
                 )
