@@ -4271,38 +4271,12 @@ module Services =
         let newGraceIndex = GraceIndex(graceStatus.Index)
         let mutable dvForDeletions = LocalDirectoryVersion.Default
 
-        // Finds entries by RelativePath without searching the index for each new DirectoryVersion.
+        // Finds the entry for a RelativePath without searching the index. Each path has one entry, because the index comes from
+        //   the local database, where relative_path is the primary key, or from a scan that replaces the entry for a changed path.
         let directoryVersionIdsByPath = Dictionary<RelativePath, DirectoryVersionId>()
 
-        // Paths that more than one entry may use. Only these still search the index, so the same entry is replaced as before.
-        let ambiguousPaths = HashSet<RelativePath>()
-
-        /// Records the entry that now holds a RelativePath. An empty id is never replaced, so its path can get a second entry.
-        let recordPath (relativePath: RelativePath) directoryVersionId =
-            directoryVersionIdsByPath[relativePath] <- directoryVersionId
-
-            if directoryVersionId = DirectoryVersionId.Empty then
-                ambiguousPaths.Add(relativePath) |> ignore
-
         for kvp in newGraceIndex do
-            if directoryVersionIdsByPath.ContainsKey(kvp.Value.RelativePath) then
-                ambiguousPaths.Add(kvp.Value.RelativePath)
-                |> ignore
-
-            recordPath kvp.Value.RelativePath kvp.Key
-
-        /// Finds the entry that a new DirectoryVersion with this RelativePath replaces, or the default when there is none.
-        let findExistingDirectoryVersion (relativePath: RelativePath) =
-            if ambiguousPaths.Contains(relativePath) then
-                newGraceIndex.Values.FirstOrDefault((fun dv -> dv.RelativePath = relativePath), LocalDirectoryVersion.Default)
-            else
-                match directoryVersionIdsByPath.TryGetValue(relativePath) with
-                | true, directoryVersionId ->
-                    match newGraceIndex.TryGetValue(directoryVersionId) with
-                    // The same id may have been received again with another RelativePath, which leaves this path without an entry.
-                    | true, directoryVersion when directoryVersion.RelativePath = relativePath -> directoryVersion
-                    | _ -> LocalDirectoryVersion.Default
-                | _ -> LocalDirectoryVersion.Default
+            directoryVersionIdsByPath[kvp.Value.RelativePath] <- kvp.Key
 
         if parseResult |> isOutputFormat "Verbose" then
             logToAnsiConsole
@@ -4316,42 +4290,30 @@ module Services =
             if parseResult |> isOutputFormat "Verbose" then
                 logToAnsiConsole Colors.Verbose $"Processing new DirectoryVersion: {newDirectoryVersion.RelativePath}."
 
-            let existingDirectoryVersion = findExistingDirectoryVersion newDirectoryVersion.RelativePath
-
-            if existingDirectoryVersion.DirectoryVersionId
-               <> LocalDirectoryVersion.Default.DirectoryVersionId then
-                // We already have an entry with the same RelativePath, so remove the old one and add the new one.
+            match directoryVersionIdsByPath.TryGetValue newDirectoryVersion.RelativePath with
+            | true, existingDirectoryVersionId ->
+                // We already have an entry with the same RelativePath, so remove the old one before adding the new one.
                 if parseResult |> isOutputFormat "Verbose" then
                     logToAnsiConsole Colors.Verbose $"Replacing existing DirectoryVersion for path: {newDirectoryVersion.RelativePath}."
 
-                newGraceIndex.TryRemove(existingDirectoryVersion.DirectoryVersionId, &dvForDeletions)
+                newGraceIndex.TryRemove(existingDirectoryVersionId, &dvForDeletions)
                 |> ignore
 
                 if parseResult |> isOutputFormat "Verbose" then
                     logToAnsiConsole Colors.Verbose $"Removed old DirectoryVersion for path: {newDirectoryVersion.RelativePath}."
+            | _ -> ()
 
-                newGraceIndex.AddOrUpdate(
-                    newDirectoryVersion.DirectoryVersionId,
-                    (fun _ -> newDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow),
-                    (fun _ _ -> newDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow)
-                )
-                |> ignore
+            newGraceIndex.AddOrUpdate(
+                newDirectoryVersion.DirectoryVersionId,
+                (fun _ -> newDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow),
+                (fun _ _ -> newDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow)
+            )
+            |> ignore
 
-                if parseResult |> isOutputFormat "Verbose" then
-                    logToAnsiConsole Colors.Verbose $"Added new DirectoryVersion for path: {newDirectoryVersion.RelativePath}."
-            else
-                // We didn't find the RelativePath, so it's a new DirectoryVersion.
-                newGraceIndex.AddOrUpdate(
-                    newDirectoryVersion.DirectoryVersionId,
-                    (fun _ -> newDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow),
-                    (fun _ _ -> newDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow)
-                )
-                |> ignore
+            directoryVersionIdsByPath[newDirectoryVersion.RelativePath] <- newDirectoryVersion.DirectoryVersionId
 
-                if parseResult |> isOutputFormat "Verbose" then
-                    logToAnsiConsole Colors.Verbose $"Added new DirectoryVersion for path: {newDirectoryVersion.RelativePath}."
-
-            recordPath newDirectoryVersion.RelativePath newDirectoryVersion.DirectoryVersionId
+            if parseResult |> isOutputFormat "Verbose" then
+                logToAnsiConsole Colors.Verbose $"Added new DirectoryVersion for path: {newDirectoryVersion.RelativePath}."
 
         // Finally, delete any that don't exist anymore.
         // Get the list of the all of the subdirectories referenced in the DirectoryVersions left after replacing existing ones and adding new ones.
