@@ -73,7 +73,11 @@ type DiffCommandTests() =
             )
 
             Console.SetOut output
-            AnsiConsole.Console <- AnsiConsole.Create(AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput output))
+            // Without the default enrichers, Spectre does not turn colour back on when it detects GitHub Actions.
+            let settings =
+                AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput output, Enrichment = ProfileEnrichment(UseDefaultEnrichers = false))
+
+            AnsiConsole.Console <- AnsiConsole.Create settings
 
             let exitCode =
                 GraceCommand
