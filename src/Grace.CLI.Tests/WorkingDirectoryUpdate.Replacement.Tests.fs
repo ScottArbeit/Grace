@@ -498,12 +498,28 @@ module WorkingDirectoryUpdateReplacementTests =
         | "extra file in retained directory" ->
             write root "src/more/mine.txt" "mine"
             fun () -> File.Delete(full "src/more/mine.txt")
+        | "unchanged file was deleted" ->
+            File.Delete(full "src/stay.txt")
+            fun () -> write root "src/stay.txt" "stay"
+        | "edited file was deleted" ->
+            File.Delete(full "src/edit.txt")
+            fun () -> write root "src/edit.txt" "new"
+        | "retained directory was deleted" ->
+            let files =
+                Directory.GetFiles(full "src", "*", SearchOption.AllDirectories)
+                |> Array.map (fun path -> path, File.ReadAllText path)
+
+            Directory.Delete(full "src", true)
+
+            fun () ->
+                for path, text in files do
+                    write root path text
         | other -> invalidArg (nameof change) other
 
     /// A retry refuses anything but the exact recorded new state, changes nothing, keeps the marker, and resumes once the change is undone.
     [<Test>]
     let ``retry refuses a mismatch and keeps the marker until it is undone``
-        ([<Values("Switch", "Reference", "Watch", "Connect")>] caller: string)
+        ([<Values("Switch", "Reference", "Watch", "Connect", "ConnectForce")>] caller: string)
         ([<Values("file-to-directory|new file has other bytes",
                   "file-to-directory|extra file in new directory",
                   "file-to-directory|extra directory in new directory",
@@ -512,7 +528,10 @@ module WorkingDirectoryUpdateReplacementTests =
                   "directory-to-file|directory where the new file was",
                   "edit-add-remove|edited file has neither old nor new bytes",
                   "edit-add-remove|added file has other bytes",
-                  "edit-add-remove|extra file in retained directory")>] case: string)
+                  "edit-add-remove|extra file in retained directory",
+                  "edit-add-remove|unchanged file was deleted",
+                  "edit-add-remove|edited file was deleted",
+                  "edit-add-remove|retained directory was deleted")>] case: string)
         =
         let parts = case.Split '|'
         let before, after = shape parts[0]
@@ -543,6 +562,7 @@ module WorkingDirectoryUpdateReplacementTests =
     [<TestCase("Reference")>]
     [<TestCase("Watch")>]
     [<TestCase("Connect")>]
+    [<TestCase("ConnectForce")>]
     let ``cancelled retry keeps the marker of a half changed tree`` (caller: string) =
         let before, after = shape "file-to-directory"
 
@@ -594,6 +614,32 @@ module WorkingDirectoryUpdateReplacementTests =
                 Assert.That(tree repository.Root, Is.EqualTo half)
                 Assert.That(repository.Marker(), Is.EqualTo(if forget then None else recorded))
                 Assert.That(repository.Saved requested, Is.False)))
+
+    /// Without a marker, nothing explains a tracked path that is already gone from a directory that becomes a file, so a new update refuses.
+    [<Test>]
+    let ``new update refuses to replace a directory with a missing tracked entry``
+        ([<Values("Switch", "Reference", "Watch", "Connect", "ConnectForce")>] caller: string)
+        ([<Values("item/side.txt", "item/deep/old.txt", "item/deep")>] missing: string)
+        =
+        let before, after = shape "directory-to-file"
+
+        withRepository caller before (fun repository ->
+            let full = Path.Combine(repository.Root, missing)
+            if Directory.Exists full then Directory.Delete(full, true) else File.Delete full
+            let changed = tree repository.Root
+            let refused = repository.Attempt after normal
+            TestContext.Out.WriteLine refused
+
+            Assert.Multiple (fun () ->
+                Assert.That(refused, Does.StartWith "Rejected")
+                Assert.That(tree repository.Root, Is.EqualTo changed)
+                Assert.That(repository.Marker(), Is.EqualTo None)
+                Assert.That(repository.Saved after, Is.False))
+
+            for KeyValue (path, text) in before do
+                write repository.Root path text
+
+            assertFinished repository after (repository.Attempt after normal))
 
     /// A change made just before one step of a replacement is refused, and the changed file stays on disk.
     [<TestCase("file-to-directory", 0, "item")>]

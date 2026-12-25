@@ -39,6 +39,7 @@ module internal WorkingDirectoryUpdate =
         type RejectionClassification =
             | Ignored
             | Untracked
+            | Deleted
             | AmbiguousTarget
             | EscapesLocalRoot
 
@@ -400,6 +401,26 @@ module internal WorkingDirectoryUpdate =
                 let firstUnsafeDescendant fullPath =
                     firstUnsafeDescendant classifier trackedFiles trackedDirectories leftovers isExactTarget scanInput.RootDirectory fullPath
 
+                // A retry never recreates a tracked path that keeps its kind. The recorded operation does not remove one, so somebody else did.
+                let isDeletedByUser isTracked = allowExactAdoption && isTracked
+
+                /// Finds the first tracked path that is already gone from a directory that becomes a file.
+                let firstMissingTrackedDescendant (directoryPath: RelativePath) =
+                    Seq.append
+                        (trackedDirectories.Values
+                         |> Seq.map (fun directory -> directory.RelativePath))
+                        (trackedFiles.Values
+                         |> Seq.map (fun file -> file.RelativePath))
+                    |> Seq.filter (fun path ->
+                        (string path)
+                            .StartsWith(string directoryPath + "/", StringComparison.OrdinalIgnoreCase))
+                    |> Seq.sortWith comparePaths
+                    |> Seq.tryPick (fun path ->
+                        match fullPathUnderRoot scanInput.RootDirectory path with
+                        | Error value -> Some value
+                        | Ok fullPath when actualKind fullPath = Missing -> Some { Path = path; Classification = Deleted }
+                        | Ok _ -> None)
+
                 let addRemoval path action = removals[pathKey path] <- action
                 let addCreate path = creates[pathKey path] <- EnsureDirectory path
                 let addCopy path = copies[pathKey path] <- CopyVerifiedFile path
@@ -412,6 +433,8 @@ module internal WorkingDirectoryUpdate =
                         | Error value -> rejection <- Some value
                         | Ok fullPath ->
                             match actualKind fullPath with
+                            | Missing when isDeletedByUser (trackedDirectories.ContainsKey(pathKey targetDirectory)) ->
+                                rejection <- Some { Path = targetDirectory; Classification = Deleted }
                             | Missing -> addCreate targetDirectory
                             | File ->
                                 match localClassification classifier trackedFiles trackedDirectories fullPath targetDirectory File with
@@ -450,6 +473,8 @@ module internal WorkingDirectoryUpdate =
                         | Error value -> rejection <- Some value
                         | Ok fullPath ->
                             match actualKind fullPath with
+                            | Missing when isDeletedByUser (trackedFiles.ContainsKey(pathKey targetPath)) ->
+                                rejection <- Some { Path = targetPath; Classification = Deleted }
                             | Missing -> addCopy targetPath
                             | File ->
                                 match localClassification classifier trackedFiles trackedDirectories fullPath targetPath File with
@@ -492,6 +517,10 @@ module internal WorkingDirectoryUpdate =
                                     // The loops below plan the removal of this directory and of whatever is still inside it.
                                     match firstUnsafeDescendant fullPath with
                                     | Some value -> rejection <- Some value
+                                    // Only a retry explains an entry that is already gone from this directory.
+                                    | None when not allowExactAdoption ->
+                                        rejection <- firstMissingTrackedDescendant targetPath
+                                        addCopy targetPath
                                     | None -> addCopy targetPath
                                 | Ok _ -> rejection <- Some { Path = targetPath; Classification = Untracked }
 
@@ -625,8 +654,7 @@ module internal WorkingDirectoryUpdate =
         let planExactAdoption (currentStatus: GraceStatus) manifest = task { return planSynchronously true false currentStatus manifest }
 
         /// Allows Connect force to replace only exact eligible target conflicts while preserving every unrelated path.
-        /// A forced retry also accepts what its own recorded operation already wrote.
-        let planConnectForce exactAdoption (currentStatus: GraceStatus) manifest = task { return planSynchronously exactAdoption true currentStatus manifest }
+        let planConnectForce (currentStatus: GraceStatus) manifest = task { return planSynchronously false true currentStatus manifest }
 
     /// Recognizes only the empty local-state snapshot created before a fresh Connect has a rooted status graph.
     let private isFreshConnectBootstrapStatus operation (status: GraceStatus) =
@@ -1199,6 +1227,9 @@ module internal WorkingDirectoryUpdate =
                 let operation = WorkingDirectoryUpdateContracts.Request.operation request
                 let preparedContent = WorkingDirectoryUpdateContracts.Request.preparedContent request
                 let rejectAndClean = rejectAndClean root manifest acceptedStatus exactAdoption
+
+                // Force approves replacing what was there before the update started. In a retry, a different entry may be newer work, so force does not apply.
+                let allowTargetReplacement = allowTargetReplacement && not exactAdoption
                 let mutable mutationStarted = false
 
                 try
@@ -1245,12 +1276,9 @@ module internal WorkingDirectoryUpdate =
                                     "Working Directory Update marker evidence changed while prepared objects were being published."
                         | Ok freshStatus ->
                             let planning =
-                                if allowTargetReplacement then
-                                    Topology.planConnectForce exactAdoption freshStatus manifest
-                                elif exactAdoption then
-                                    Topology.planExactAdoption freshStatus manifest
-                                else
-                                    Topology.plan freshStatus manifest
+                                if allowTargetReplacement then Topology.planConnectForce freshStatus manifest
+                                elif exactAdoption then Topology.planExactAdoption freshStatus manifest
+                                else Topology.plan freshStatus manifest
 
                             match! planning with
                             | Topology.Rejected rejection ->
