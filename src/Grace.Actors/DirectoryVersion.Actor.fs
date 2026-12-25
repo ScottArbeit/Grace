@@ -53,9 +53,10 @@ module DirectoryVersion =
     [<Literal>]
     let private zipReadAheadCount = 8
 
-    /// Bytes that all ZIP builds in this process may hold before their turn. Production servers have 1 GiB of memory.
+    /// Bytes that all ZIP builds in this process may hold before their turn. Small files gain the most and need little room,
+    /// and production servers have 1 GiB of memory.
     [<Literal>]
-    let private zipReadAheadBytes = 16777216L
+    let private zipReadAheadBytes = 4194304L
 
     /// Bytes currently promised to or held by read-ahead sources.
     let mutable private zipReadAheadHeld = 0L
