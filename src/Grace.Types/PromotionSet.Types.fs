@@ -568,7 +568,7 @@ module PromotionSetConflictModel =
     let private maxPromptVersionLength = 12000
 
     /// Returns an error when any version of the file is too long to send whole. The model's answer replaces the whole file, so it must see every character.
-    let private tryGetLengthError (request: ConflictResolutionModelRequest) =
+    let tryGetLengthError (request: ConflictResolutionModelRequest) =
         [
             "base", request.BaseContent
             "ours", request.OursContent
