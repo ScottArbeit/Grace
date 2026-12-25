@@ -6,6 +6,7 @@ open Grace.Shared
 open Grace.Types.Common
 open Grace.Types.Reminder
 open Grace.Types.UploadSession
+open Microsoft.Extensions.Configuration
 open NodaTime
 open NUnit.Framework
 open Orleans
@@ -1128,3 +1129,44 @@ type ReminderDeliveryTests() =
 
                 ignore afterFourth
             })
+
+/// Covers how ReminderService reads `grace__reminder__batch__size` from configuration (#1696), using in-memory values.
+[<Parallelizable(ParallelScope.All)>]
+type ReminderBatchSizeSetting() =
+
+    /// Reads the batch size from a configuration that holds only the given value, under the key .NET configuration uses
+    /// for the setting's environment variable name. A null value leaves the setting out.
+    let readBatchSize (configured: string) =
+        let settings = Dictionary<string, string>()
+
+        if not (isNull configured) then
+            settings.Add("grace:reminder:batch:size", configured)
+
+        ConfigurationBuilder()
+            .AddInMemoryCollection(settings)
+            .Build()
+        |> Grace.Server.ReminderService.getReminderBatchSize
+
+    /// Unset or blank uses 1,000. A positive whole number is used as given.
+    [<TestCase(null, 1000)>]
+    [<TestCase("", 1000)>]
+    [<TestCase("  ", 1000)>]
+    [<TestCase("5", 5)>]
+    [<TestCase(" 1 ", 1)>]
+    [<TestCase("2500", 2500)>]
+    member _.UsesTheConfiguredBatchSizeOrTheDefault(configured: string, expected: int) =
+        match readBatchSize configured with
+        | Ok batchSize -> Assert.That(batchSize, Is.EqualTo expected)
+        | Error error -> Assert.Fail error
+
+    /// Anything but a positive whole number is an error that names the setting.
+    [<TestCase("0")>]
+    [<TestCase("-5")>]
+    [<TestCase("1.5")>]
+    [<TestCase("1,000")>]
+    [<TestCase("ten")>]
+    [<TestCase("2147483648")>]
+    member _.RejectsABatchSizeThatIsNotAPositiveWholeNumber(configured: string) =
+        match readBatchSize configured with
+        | Ok batchSize -> Assert.Fail $"'{configured}' was accepted as {batchSize}."
+        | Error error -> Assert.That(error, Does.Contain "grace__reminder__batch__size")
