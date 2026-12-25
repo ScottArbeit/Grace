@@ -49,6 +49,7 @@ open System.Threading.Tasks
 // 14. A recheck repeats the saved page's counter instead of asking the counter grain, or changes the grain.
 // 15. A canceled request keeps waiting for a slow counter grain, or loses the pages it finished.
 // 16. A failed or canceled counter read is retried, isn't counted, or becomes a mismatch.
+
 /// Holds one Repository's records in memory. `OnRead` runs before every read, so a test can change a record or fail
 /// the read at an exact point.
 type ComparisonRecords(repositoryId: RepositoryId, counterPages: RepositoryContentCounterDto array array) =
@@ -1180,9 +1181,13 @@ type ManifestHolderComparisonProductionTests() =
                        && records.Reads.Contains "Get C" then
                         caller.Cancel()
 
-            let! report =
-                (compare records caller.Token)
-                    .WaitAsync(TimeSpan.FromSeconds 30.0)
+            let comparing = compare records caller.Token
+
+            // Releasing the counter read afterward keeps a comparison that ignored the cancellation from holding the grain tests.
+            let! finished = Task.WhenAny(comparing, Task.Delay(TimeSpan.FromSeconds 10.0))
+            neverAnswers.TrySetCanceled() |> ignore
+            Assert.That(finished, Is.SameAs comparing, "A canceled comparison must not wait for the counter grain.")
+            let! report = comparing
 
             Assert.That(outcomes report, Is.EqualTo "A mismatch,B matches|C incomplete,D incomplete,E matches")
 
