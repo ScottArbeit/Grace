@@ -458,12 +458,19 @@ type ServicesReferenceOrderingTests() =
         )
 
         // findLatestPromotion builds its own partition-routed paged options, checked by the ordering test above.
-        // openLatestReferenceQuery routes its own first-page options, so the check is that every iterator is routed.
-        let unrouted =
-            requestOptionsArguments
-            |> Array.filter (fun argument -> not (Regex.IsMatch(argument, @"^routeToRepositoryPartition \w+ repositoryId$")))
-
-        Assert.That(unrouted, Is.EqualTo([| "requestOptions" |]), "Reference iterators never use the unrouted options.")
+        // openLatestReferenceQuery opens its small first page with its own options, routed the same way.
+        Assert.That(
+            requestOptionsArguments,
+            Is.EquivalentTo(
+                Array.append
+                    (Array.replicate (requestOptionsArguments.Length - 2) "routeToRepositoryPartition queryRequestOptions repositoryId")
+                    [|
+                        "routeToRepositoryPartition latestReferenceFirstPageOptions repositoryId"
+                        "requestOptions"
+                    |]
+            ),
+            "Reference iterators never use the unrouted options."
+        )
 
     /// Characterizes the stored EventMetadata.Timestamp text: NodaTime's extended ISO pattern trims trailing fractional zeros.
     [<Test>]
