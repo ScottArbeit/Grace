@@ -1534,7 +1534,7 @@ module Storage =
                     let! recursiveDirectoryVersions = directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
 
                     return
-                        recursiveDirectoryVersions
+                        recursiveDirectoryVersions.Value
                         |> Seq.collect (fun directoryVersionDto -> directoryVersionDto.DirectoryVersion.Files)
                         |> Seq.tryFind (fileVersionMatchesDownloadProof parameters)
         }
