@@ -3798,7 +3798,11 @@ module Branch =
     /// missing. The Repository must also be Public (Issue #638, decision 7). That is checked last, so only a BranchAdmin learns
     /// it, and it covers a repeat too: one refused because the Repository is now Private works once it's Public again. The
     /// subscriber doesn't check it, because a Reveal that Service Bus accepted finishes even if the Repository becomes
-    /// Private. No route calls this yet.
+    /// Private.
+    ///
+    /// No route calls this yet. Before one does, the client must also explain a connection that drops without a response.
+    /// Today the SDK returns only the transport error. The text must fit a Reveal that was saved, where a retry finishes the
+    /// original one, and one that wasn't, where the retry is the first Reveal and uses the Branch as it is then.
     let internal revealBranch (operationId: string) (revealAllReferences: bool) : HttpHandler =
         let branchFromContext (context: HttpContext) =
             let graceIds = getGraceIds context
@@ -3824,12 +3828,18 @@ module Branch =
 
         /// Sends the command once the checks have passed. When the Branch grain's answer never arrives, for example because
         /// its silo stopped or the call timed out, the Reveal may or may not be saved. The caller gets a 500 that says how
-        /// to retry it. If this server process stops instead, the caller gets no response, only a connection error.
+        /// to retry it. A cancellation because the caller aborted the request isn't a failure and passes through. If this
+        /// server process stops instead, the caller gets no response, only a connection error.
         let sendReveal: HttpHandler =
             fun _ context ->
                 task {
                     let graceIds = getGraceIds context
                     let correlationId = getCorrelationId context
+
+                    /// Whether the caller aborted the request, rather than something else cancelling or losing the call.
+                    let callerCancelled (ex: exn) =
+                        ex :? OperationCanceledException
+                        && context.RequestAborted.IsCancellationRequested
 
                     try
                         let actorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId correlationId
@@ -3838,7 +3848,10 @@ module Branch =
                         | Ok graceReturnValue -> return! context |> result200Ok graceReturnValue
                         | Error graceError -> return! context |> result400BadRequest graceError
                     with
-                    | ex when not context.Response.HasStarted ->
+                    | ex when
+                        not (callerCancelled ex)
+                        && not context.Response.HasStarted
+                        ->
                         log.LogError(
                             ex,
                             "{CurrentInstant}: CorrelationId: {CorrelationId}; The Reveal of branch {BranchId} got no answer from the Branch grain.",
@@ -3852,6 +3865,7 @@ module Branch =
                             |> result500ServerError (
                                 Grace.Actors.Branch.revealRetryError
                                     "Grace cannot tell whether the Reveal finished."
+                                    revealAllReferences
                                     graceIds.RepositoryId
                                     graceIds.BranchId
                                     operationId

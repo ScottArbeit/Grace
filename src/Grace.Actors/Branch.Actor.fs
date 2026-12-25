@@ -342,11 +342,18 @@ module Branch =
 
     /// Builds the retryable error for a Branch Reveal that stopped before Grace could answer success (#1521).
     /// `whatHappened` says what the caller knows so far, and the rest says what to do next. The text says the Branch may be
-    /// Public, because a failed write or a lost reply can hide a saved Reveal. It has no quotes or apostrophes: a client
-    /// shows a 400's JSON body as is, and JSON escapes them.
-    let revealRetryError (whatHappened: string) (repositoryId: RepositoryId) (branchId: BranchId) (operationId: string) correlationId =
+    /// Public, because a failed write or a lost reply can hide a saved Reveal. What a retry of a saved Reveal keeps depends
+    /// on its mode: the Reference it copies, or the time that decides which existing References it reveals. It has no quotes
+    /// or apostrophes: a client shows a 400's JSON body as is, and JSON escapes them.
+    let revealRetryError (whatHappened: string) revealAllReferences (repositoryId: RepositoryId) (branchId: BranchId) (operationId: string) correlationId =
+        let whatRetryKeeps =
+            if revealAllReferences then
+                "the retry still covers only the existing References created before the original Reveal and leaves out newer work."
+            else
+                "the retry keeps the original Reference and leaves out newer work."
+
         (GraceError.Create
-            $"{whatHappened} The Branch may already be Public. While the Repository is Public, a BranchAdmin should retry the same Reveal in the same mode, with the same choice for existing References. If the Branch is already Public, the retry keeps the original Reference and leaves out newer work."
+            $"{whatHappened} The Branch may already be Public. While the Repository is Public, a BranchAdmin should retry the same Reveal in the same mode, with the same choice for existing References. If the Branch is already Public, {whatRetryKeeps}"
             correlationId)
             .enhance(nameof RepositoryId, repositoryId)
             .enhance(nameof BranchId, branchId)
@@ -1082,7 +1089,7 @@ module Branch =
         /// request stops, so if Service Bus doesn't accept the event, the caller gets a retryable error. A Reveal that
         /// didn't ask for the existing References also answers success only once its Public Reference exists. Repeating
         /// the Reveal does all of this again with the same saved event.
-        member private this.FinishSavedReveal(savedReveal: BranchEvent, operationId: string, correlationId: CorrelationId) =
+        member private this.FinishSavedReveal(savedReveal: BranchEvent, operationId: string, revealAllReferences: bool, correlationId: CorrelationId) =
             task {
                 let answer () =
                     (createBranchCommandReturnValue branchDto { savedReveal with Metadata = { savedReveal.Metadata with CorrelationId = correlationId } })
@@ -1097,7 +1104,17 @@ module Branch =
                     |> Error
 
                 match! tryPublishGraceEvent (GraceEvent.BranchEvent savedReveal) savedReveal.Metadata with
-                | false -> return Error(revealRetryError "The Reveal has not finished." branchDto.RepositoryId branchDto.BranchId operationId correlationId)
+                | false ->
+                    return
+                        Error(
+                            revealRetryError
+                                "The Reveal has not finished."
+                                revealAllReferences
+                                branchDto.RepositoryId
+                                branchDto.BranchId
+                                operationId
+                                correlationId
+                        )
                 | true ->
                     match savedReveal.Event with
                     | BranchEventType.Revealed (_, _, Some sourceReferenceId) ->
@@ -1190,8 +1207,8 @@ module Branch =
                             raise (AggregateException("Branch persistence failed and durable state could not be reloaded.", writeError, reloadError))
 
                     match branchEvent.Event with
-                    | BranchEventType.Revealed (operationId, _, _) ->
-                        return! this.FinishSavedReveal(branchEvent, operationId, branchEvent.Metadata.CorrelationId)
+                    | BranchEventType.Revealed (operationId, revealAllReferences, _) ->
+                        return! this.FinishSavedReveal(branchEvent, operationId, revealAllReferences, branchEvent.Metadata.CorrelationId)
                     | _ ->
                         if shouldPersistAndPublishBranchEvent branchEvent.Event then
                             let graceEvent = GraceEvent.BranchEvent branchEvent
@@ -1209,15 +1226,16 @@ module Branch =
                         branchDto.BranchId
                     )
 
-                    let operationId =
+                    let operationId, revealAllReferences =
                         match branchEvent.Event with
-                        | BranchEventType.Revealed (operationId, _, _) -> operationId
-                        | _ -> String.Empty
+                        | BranchEventType.Revealed (operationId, revealAllReferences, _) -> operationId, revealAllReferences
+                        | _ -> String.Empty, false
 
                     return
                         Error(
                             revealRetryError
                                 "The Reveal has not finished."
+                                revealAllReferences
                                 branchDto.RepositoryId
                                 branchDto.BranchId
                                 operationId
@@ -2237,7 +2255,8 @@ module Branch =
                             | Ok (BranchEventType.Revealed _ as event), _ ->
                                 // A repeat, with the same operationId or a new one, finishes the saved Reveal.
                                 match tryFindSavedReveal state.State with
-                                | Some (savedReveal, operationId, _) -> return! this.FinishSavedReveal(savedReveal, operationId, metadata.CorrelationId)
+                                | Some (savedReveal, operationId, savedChoice) ->
+                                    return! this.FinishSavedReveal(savedReveal, operationId, savedChoice, metadata.CorrelationId)
                                 | None -> return! this.ApplyEvent { Event = event; Metadata = metadata }
                             | Ok (VisibilitySet visibility as event), _ when branchDto.Visibility = visibility ->
                                 return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
