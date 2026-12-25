@@ -84,10 +84,10 @@ module WorkItemAttachments =
             | Some artifactMetadata ->
                 visibleArtifactIds.Add(artifactId)
 
-                match artifactMetadata.ArtifactType with
-                | ArtifactType.AgentSummary -> agentSummaryArtifactIds.Add(artifactId)
-                | ArtifactType.Prompt -> promptArtifactIds.Add(artifactId)
-                | ArtifactType.ReviewNotes -> reviewNotesArtifactIds.Add(artifactId)
+                match tryClassifyArtifactType artifactMetadata.ArtifactType with
+                | Some "summary" -> agentSummaryArtifactIds.Add(artifactId)
+                | Some "prompt" -> promptArtifactIds.Add(artifactId)
+                | Some "notes" -> reviewNotesArtifactIds.Add(artifactId)
                 | _ -> otherArtifactIds.Add(artifactId)
             | None ->
                 visibleArtifactIds.Add(artifactId)
