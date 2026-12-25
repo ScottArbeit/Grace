@@ -467,6 +467,7 @@ type BranchPromotionModeParsingTests() =
     member _.``mode names are accepted under a Turkish culture``() =
         let expected: Result<BranchPromotionMode, BranchError> = Ok BranchPromotionMode.IndividualOnly
         Assert.That(Validation.Branch.toPromotionMode "individualonly", Is.EqualTo(expected))
+        Assert.That(Validation.Branch.toPromotionMode "IndividualOnly", Is.EqualTo(expected))
 
     /// Verifies anything other than a mode name is refused, so it can't become IndividualOnly.
     [<TestCase(null)>]
