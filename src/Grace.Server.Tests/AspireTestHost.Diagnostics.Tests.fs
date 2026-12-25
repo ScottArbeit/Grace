@@ -10,6 +10,7 @@ open Microsoft.Extensions.Configuration
 open NUnit.Framework
 open System
 open System.Collections.Generic
+open System.IO
 open System.Linq
 open System.Threading.Tasks
 
@@ -708,6 +709,274 @@ type UnfinishedStartReportTests() =
                     Assert.That(report, Does.Contain("write\ttab ***"))
                     Assert.That(report, Does.Not.Contain("canary"))
                     Assert.That(report, Does.Not.Contain(serviceBusKey)))
+            )
+        }
+
+/// Covers the logs a failed hosted start puts in its report. Real processes that only print a file or wait stand in for the
+/// Docker CLI, and the server log is a file this test writes. Nothing calls Docker, Aspire or Grace.Server.
+///
+/// Ways this can fail:
+/// - a container's log is larger than the process pipe, on stdout, stderr or both, and is reported as a timeout;
+/// - a container that wrote only to stderr is reported as empty, or its stderr skips the redaction;
+/// - another run's container logs are collected;
+/// - a command that hangs outlives its time limit, or leaves its child process running;
+/// - a command exits but leaves a child that holds its output open, and that child is neither stopped nor reported;
+/// - a server log that is still open for writing, or can't be read at all, is reported as if there were none;
+/// - the log tail isn't limited to its last 50 lines;
+/// - the readiness timeout is reported twice, or replaces the last answer from Grace.Server.
+[<TestFixture>]
+type StartupFailureLogTests() =
+
+    let mutable root = String.Empty
+
+    let runId = "synthetic-run"
+
+    /// Runs one shell command line through the helper that runs the Docker CLI.
+    let runShellAsync (windows: string) (unix: string) (limit: TimeSpan) =
+        if OperatingSystem.IsWindows() then
+            // /d skips the user's AutoRun commands.
+            AspireTestHost.runProcessAsync (Path.Combine(Environment.SystemDirectory, "cmd.exe")) $"/d /s /c \"{windows}\"" limit
+        else
+            AspireTestHost.runProcessAsync "/bin/sh" $"-c \"{unix}\"" limit
+
+    /// Prints files the way `docker logs` prints a container's output: one to stdout, then one to stderr.
+    let printAsync (stdOut: string) (stdErr: string) limit =
+        runShellAsync $"type \"{stdOut}\" & type \"{stdErr}\" 1>&2" $"cat '{stdOut}'; cat '{stdErr}' 1>&2" limit
+
+    /// Writes a file under this test's folder and returns its path.
+    let write name (lines: string seq) =
+        let path = Path.Combine(root, name)
+        File.WriteAllLines(path, lines)
+        path
+
+    /// Names `count` lines. Each is about 1,000 characters long, so 200 of them are larger than any process pipe.
+    let longLines (label: string) count =
+        let padding = String('x', 1000)
+        List.init count (fun index -> $"{label} line {index + 1} {padding}")
+
+    /// Describes this run's one container from a stand-in for the Docker CLI that also lists another run's container.
+    let describeContainerAsync stdOut stdErr =
+        let commands = ResizeArray<string>()
+
+        let runDockerAsync (arguments: string) limit =
+            commands.Add arguments
+
+            if arguments.StartsWith("ps ", StringComparison.Ordinal) then
+                Task.FromResult<AspireTestHost.ProcessResult>
+                    { ExitCode = Some 0; StdOut = $"id-own redis-{runId}\nid-other redis-another-run\n"; StdErr = ""; TimedOut = false; Error = None }
+            else
+                printAsync stdOut stdErr limit
+
+        task {
+            let! report = AspireTestHost.describeDockerContainersAsync runDockerAsync (Some runId)
+
+            Assert.That(commands |> Seq.tail |> Seq.toList, Is.EqualTo<string list> [ "logs --tail 200 id-own" ])
+            return report
+        }
+
+    /// Opens a log the way Grace.Server does: others may read it, but not write to it.
+    let openServerLog share =
+        let path = Path.Combine(root, "grace-server.log")
+        new StreamWriter(new FileStream(path, FileMode.CreateNew, FileAccess.Write, share))
+
+    /// Reports whether the child that a test started has gone. On Windows it kept `held` open. Elsewhere `held` names it.
+    let childStopped (held: string) =
+        if OperatingSystem.IsWindows() then
+            try
+                use _ = new FileStream(held, FileMode.Open, FileAccess.Read, FileShare.None)
+                true
+            with
+            | :? IOException -> false
+        else
+            try
+                use child = Diagnostics.Process.GetProcessById(int (File.ReadAllText held))
+                child.HasExited
+            with
+            | :? ArgumentException -> true
+
+    /// Creates this test's folder.
+    [<SetUp>]
+    member _.CreateRoot() =
+        root <-
+            Directory
+                .CreateTempSubdirectory(
+                    "grace-startup-logs-"
+                )
+                .FullName
+
+    /// Deletes this test's folder. This fails on Windows if a process the test started still has a file open there.
+    [<TearDown>]
+    member _.DeleteRoot() = Directory.Delete(root, true)
+
+    /// Verifies that every line of a container's output is reported when it is larger than the process pipe.
+    [<TestCase(200, 0)>]
+    [<TestCase(0, 200)>]
+    [<TestCase(100, 100)>]
+    member _.ContainerOutputLargerThanThePipeIsReported(stdOutLines: int, stdErrLines: int) =
+        task {
+            let expected =
+                longLines "stdout" stdOutLines
+                @ longLines "stderr" stdErrLines
+
+            let stdOut = write "stdout.txt" (List.take stdOutLines expected)
+            let stdErr = write "stderr.txt" (List.skip stdOutLines expected)
+            let! report = describeContainerAsync stdOut stdErr
+
+            let reported =
+                report.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+                |> Array.filter (fun line -> line.EndsWith("xxx", StringComparison.Ordinal))
+
+            Assert.That(report, Does.Not.Contain("timed out"))
+            Assert.That(reported, Is.EqualTo(List.toArray expected))
+        }
+
+    /// Verifies that a container that wrote nothing is still reported as empty.
+    [<Test>]
+    member _.AContainerWithoutOutputIsReportedAsEmpty() =
+        task {
+            let! report = describeContainerAsync (write "stdout.txt" []) (write "stderr.txt" [])
+            Assert.That(report, Does.EndWith($"Docker logs (redis-{runId}): <empty>"))
+        }
+
+    /// Verifies that a command that hangs is stopped at its time limit, together with the child process it started.
+    [<Test>]
+    member _.AHungCommandAndItsChildAreStopped() =
+        task {
+            let held = Path.Combine(root, "held.txt")
+            let timer = Diagnostics.Stopwatch.StartNew()
+
+            // The child would run for 30 seconds. On Windows it keeps the file open. Elsewhere the file names its process.
+            let! result = runShellAsync $"ping -n 31 127.0.0.1 > \"{held}\"" $"sleep 30 & echo $! > '{held}'; wait" (TimeSpan.FromSeconds 2.0)
+
+            Assert.That(result.TimedOut, Is.True)
+            Assert.That(result.ExitCode, Is.EqualTo<int option> None)
+            Assert.That(timer.Elapsed, Is.LessThan(TimeSpan.FromSeconds 20.0))
+            Assert.That(File.Exists held, Is.True, "The child never started.")
+
+            Assert.That(Func<bool>(fun () -> childStopped held), Is.True.After(5000, 100), "The child is still running.")
+        }
+
+    /// Verifies what happens to a child whose parent has already exited, so nothing can find it through its parent. Windows
+    /// stops it with the command. Elsewhere it can't be stopped safely, so the report says it is there and it ends by itself.
+    [<Test>]
+    member _.AChildThatOutlivesItsParentIsStoppedOrReported() =
+        task {
+            let held = Path.Combine(root, "held.txt")
+            let timer = Diagnostics.Stopwatch.StartNew()
+
+            // On Windows .NET still finds the direct child of a process that exited, so a second shell comes between them.
+            let runDockerAsync (_: string) (_: TimeSpan) =
+                runShellAsync $"cmd /d /c start /b ping -n 31 127.0.0.1 > \"{held}\"" $"sleep 12 & echo $! > '{held}'" (TimeSpan.FromSeconds 2.0)
+
+            let! report = AspireTestHost.describeDockerContainersAsync runDockerAsync (Some runId)
+
+            Assert.That(timer.Elapsed, Is.LessThan(TimeSpan.FromSeconds 11.0), "The child held up the report.")
+            Assert.That(File.Exists held, Is.True, "The child never started.")
+
+            if OperatingSystem.IsWindows() then
+                Assert.That(report, Is.EqualTo "Docker ps timed out.")
+                Assert.That(Func<bool>(fun () -> childStopped held), Is.True.After(2000, 100), "The child is still running.")
+            else
+                Assert.That(report, Is.EqualTo "Docker ps timed out. A process it started still has its output open.")
+                Assert.That(Func<bool>(fun () -> childStopped held), Is.True.After(15000, 100), "The child did not end by itself.")
+        }
+
+    /// Verifies that the end of a server log is read while the server still has it open, and that only its last 50 lines are.
+    [<Test>]
+    member _.AnOpenServerLogIsReported() =
+        use log = openServerLog FileShare.Read
+
+        for index in 1..60 do
+            log.WriteLine $"server line {index}."
+
+        log.Flush()
+
+        let tail =
+            AspireTestHost.FixtureDiagnostics.tryGetLatestLogTail root
+            |> Option.defaultValue String.Empty
+
+        let lines =
+            tail.Split(Environment.NewLine)
+            |> Array.skip 1
+            |> Array.toList
+
+        Assert.That(tail, Does.StartWith("Latest Grace.Server log: "))
+        Assert.That(lines, Is.EqualTo(List.init 50 (fun index -> $"server line {index + 11}.")))
+
+    /// Verifies that a log file that can't be read is reported, rather than reported as missing.
+    [<Test>]
+    member _.AnUnreadableServerLogIsNotReportedAsMissing() =
+        use _ = openServerLog FileShare.None
+
+        Assert.That(AspireTestHost.FixtureDiagnostics.tryGetLatestLogTail root, Is.EqualTo(Some "The latest Grace.Server log could not be read (IOException)."))
+
+    /// Verifies that a readiness failure gives the timeout once with Grace.Server's last answer, then the open server log
+    /// and the container's stderr without their secrets. The last request is refused or is still waiting at the deadline.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    member _.AReadinessTimeoutKeepsTheLastAnswerAndTheRedactedLogs(lastRequestHangs: bool) =
+        task {
+            let accountKey = "synthetic-account-key"
+            use log = openServerLog FileShare.Read
+            log.WriteLine $"server could not use {accountKey}"
+            log.Flush()
+
+            let env =
+                Map.ofList [ Constants.EnvironmentVariables.GraceLogDirectory, root
+                             Constants.EnvironmentVariables.AzureStorageConnectionString, $"AccountName=grace;AccountKey={accountKey}" ]
+
+            let stdErr =
+                write
+                    "stderr.txt"
+                    [
+                        $"container could not use {accountKey}"
+                        "login failed with Password=synthetic-password"
+                    ]
+
+            let sources: AspireTestHost.FixtureDiagnostics.HttpReadinessFailureSources =
+                {
+                    DescribeState = fun () -> "State=Running"
+                    GetGraceServerLogsAsync = fun () -> Task.FromResult []
+                    GetResourceLogSnapshotAsync = fun () -> Task.FromResult "no snapshot"
+                    GetDockerDiagnosticsAsync = fun () -> describeContainerAsync (write "stdout.txt" []) stdErr
+                }
+
+            let mutable requests = 0
+
+            let handler =
+                { new Net.Http.HttpMessageHandler() with
+                    override _.SendAsync(_, cancellationToken) =
+                        task {
+                            if lastRequestHangs
+                               && Threading.Interlocked.Increment &requests > 1 then
+                                do! Task.Delay(Threading.Timeout.Infinite, cancellationToken)
+
+                            return new Net.Http.HttpResponseMessage(Net.HttpStatusCode.ServiceUnavailable)
+                        }
+                }
+
+            use client = new Net.Http.HttpClient(handler, BaseAddress = Uri "http://synthetic.invalid/")
+            use deadline = new Threading.CancellationTokenSource(TimeSpan.FromSeconds 1.5)
+
+            let wait =
+                AspireTestHost.FixtureDiagnostics.waitWithReadinessDiagnosticsAsync
+                    (AspireTestHost.FixtureDiagnostics.describeHttpReadinessFailureAsync sources env)
+                    (fun () -> AspireTestHost.waitForGraceServerHttpReadyAsync client deadline.Token)
+
+            let! failure = Assert.ThrowsAsync<Exception>(Func<Task>(fun () -> wait :> Task))
+
+            let timeout = "Timed out waiting for Grace.Server HTTP readiness. Last error: Status 503 ServiceUnavailable"
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(failure.InnerException, Is.InstanceOf<TimeoutException>())
+                    Assert.That(failure.InnerException.Message, Is.EqualTo timeout)
+                    Assert.That(failure.Message, Does.Contain($"Error: {timeout}{Environment.NewLine}Env: "))
+                    Assert.That(failure.Message, Does.Contain("server could not use ***"))
+                    Assert.That(failure.Message, Does.Contain("container could not use ***"))
+                    Assert.That(failure.Message, Does.Contain("login failed with Password=***"))
+                    Assert.That(failure.Message, Does.Not.Contain(accountKey))
+                    Assert.That(failure.Message, Does.Not.Contain("synthetic-password")))
             )
         }
 
