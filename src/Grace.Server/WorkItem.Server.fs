@@ -190,8 +190,14 @@ module WorkItem =
                 return result
         }
 
-    /// Coordinates process command processing for Grace Server.
-    let processCommand<'T when 'T :> WorkItemParameters> (context: HttpContext) (validations: Validations<'T>) (command: 'T -> ValueTask<WorkItemCommand>) =
+    /// Validates and runs one WorkItem command. `completeMetadata` runs after validation passes and before the command is
+    /// sent, so it can add facts to the event's metadata.
+    let private processCommandWithMetadata<'T when 'T :> WorkItemParameters>
+        (context: HttpContext)
+        (validations: Validations<'T>)
+        (command: 'T -> ValueTask<WorkItemCommand>)
+        (completeMetadata: EventMetadata -> Task<EventMetadata>)
+        =
         task {
             let commandName = context.Items["Command"] :?> string
             let graceIds = getGraceIds context
@@ -227,7 +233,7 @@ module WorkItem =
                     | Ok workItemId ->
                         let! cmd = command parameters
                         let actorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
-                        let metadata = createMetadata context
+                        let! metadata = completeMetadata (createMetadata context)
 
                         let! promotionSetForCommand =
                             match cmd with
@@ -312,6 +318,10 @@ module WorkItem =
                     context
                     |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
         }
+
+    /// Coordinates process command processing for Grace Server.
+    let processCommand<'T when 'T :> WorkItemParameters> (context: HttpContext) (validations: Validations<'T>) (command: 'T -> ValueTask<WorkItemCommand>) =
+        processCommandWithMetadata context validations command Task.FromResult
 
     /// Coordinates process query processing for Grace Server.
     let processQuery<'T, 'U when 'T :> WorkItemParameters>
@@ -775,6 +785,33 @@ module WorkItem =
         properties[ObservedArtifactLengthProperty] <- $"{length}"
         properties[ObservedArtifactAtProperty] <- NodaTime.Text.InstantPattern.ExtendedIso.Format observedAt
         { metadata with Properties = properties }
+
+    /// The longest a direct link waits for the stored length. Linking doesn't depend on the length, so a slow or unavailable
+    /// store must not hold the request through the Azure client's default retries.
+    let private artifactLengthReadLimit = TimeSpan.FromSeconds 5.0
+
+    /// Adds the length that storage reports for a directly linked Artifact, and when Grace learned it. When the read fails,
+    /// the metadata stays as it was: the length is unknown, and the link still goes ahead. The upload URI allows overwrites
+    /// until it expires, so this describes the Blob only at that moment.
+    let private observeStoredArtifactLength
+        (readLength: RepositoryId -> string -> Threading.CancellationToken -> Task<int64>)
+        (artifact: ArtifactMetadata)
+        (metadata: EventMetadata)
+        =
+        task {
+            use limit = new Threading.CancellationTokenSource(artifactLengthReadLimit)
+
+            try
+                let! length = readLength artifact.RepositoryId artifact.BlobPath limit.Token
+                return withObservedArtifactLength (length, getCurrentInstant ()) metadata
+            with
+            | _ ->
+                // The exception can carry storage details, and callers can choose the CorrelationId and ArtifactId, so none of
+                // them are logged.
+                log.LogWarning("{CurrentInstant}: The stored length of a linked Artifact could not be read.", getCurrentInstantExtended ())
+
+                return metadata
+        }
 
     /// Coordinates add summary correlation id processing for Grace Server.
     let private addSummaryCorrelationId (baseCorrelationId: CorrelationId) (segment: string) = $"{baseCorrelationId}:add-summary:{segment}"
@@ -2491,10 +2528,14 @@ module WorkItem =
                 return! processCommand context validations command
             }
 
-    /// Links an artifact to a work item.
-    let LinkArtifact: HttpHandler =
+    /// Links an Artifact to a WorkItem with an injected length read, so tests can choose what storage answers. The read runs
+    /// once per request, and only for an Artifact that this WorkItem may link.
+    let internal linkArtifactWith (readLength: RepositoryId -> string -> Threading.CancellationToken -> Task<int64>) : HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
+                // Validation already loads the Artifact, so its Blob path is kept here instead of loading it again.
+                let mutable linkableArtifact: ArtifactMetadata option = None
+
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: LinkArtifactParameters) =
                     let graceIds = getGraceIds context
@@ -2518,6 +2559,7 @@ module WorkItem =
                                             && (artifact.WorkItemId.IsNone
                                                 || artifact.WorkItemId = Some workItemId)
                                             ->
+                                            linkableArtifact <- Some artifact
                                             return Ok()
                                         | _ -> return Error WorkItemError.InvalidArtifactId
                                 }
@@ -2529,9 +2571,18 @@ module WorkItem =
                     WorkItemCommand.LinkArtifact(Guid.Parse(parameters.ArtifactId))
                     |> returnValueTask
 
-                context.Items[ "Command" ] <- nameof LinkArtifact
-                return! processCommand context validations command
+                /// Records what storage holds for the Artifact that validation accepted.
+                let completeMetadata (metadata: EventMetadata) =
+                    match linkableArtifact with
+                    | Some artifact -> observeStoredArtifactLength readLength artifact metadata
+                    | None -> Task.FromResult metadata
+
+                context.Items[ "Command" ] <- "LinkArtifact"
+                return! processCommandWithMetadata context validations command completeMetadata
             }
+
+    /// Links an artifact to a work item.
+    let LinkArtifact: HttpHandler = fun (next: HttpFunc) (context: HttpContext) -> linkArtifactWith readArtifactBlobLength next context
 
     /// The attachment lifecycle routes' missing response, shared by unknown, ineligible and hidden attachments.
     let private attachmentUnavailableError correlationId = GraceError.Create "Attachment is unavailable for this work item." correlationId

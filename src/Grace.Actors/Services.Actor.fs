@@ -724,6 +724,16 @@ module Services =
             | ex -> return Error(GraceError.Create $"Artifact payload could not be deleted from object storage: {ex.Message}" correlationId)
         }
 
+    /// Reads one Artifact Blob's stored length with a single properties request. This doesn't use getContainerClient, because
+    /// that also reads the Owner and Organization and tries to create the container when its client isn't cached.
+    let readArtifactBlobLength (repositoryId: RepositoryId) (blobPath: string) (cancellationToken: CancellationToken) =
+        task {
+            let containerClient = createBlobContainerClientFromEndpoint $"{repositoryId}"
+            let blobClient = containerClient.GetBlobClient(blobPath)
+            let! properties = blobClient.GetPropertiesAsync(cancellationToken = cancellationToken)
+            return properties.Value.ContentLength
+        }
+
     /// Gets an Azure Blob Storage client instance for the given repository and file version.
     let getAzureBlobClient (repositoryDto: RepositoryDto) (blobName: string) (correlationId: CorrelationId) =
         task {
