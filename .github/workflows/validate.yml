@@ -15,8 +15,8 @@ on:
 # A pull request keeps one Validate run, and a newer push to it replaces it. Every other run (a push, the nightly run,
 # or a manual run on any branch) gets a group of its own, so a newer run can't cancel hosted testing or its Azure
 # teardown, though a job's timeout or a maintainer still can. On main, each push waits five minutes on its own, a tip
-# check drops pushes that a newer one has superseded, and the main-hosted job group decides what waits for the hosted
-# slot. A workflow-level group that cancels would override that job-level group.
+# check drops pushes that a newer one has superseded, and one main-hosted job group for each test part decides what
+# waits. A workflow-level group that cancels would override those job-level groups.
 #
 # A manual run uses the workflow file from the branch picked in "Use workflow from", so start hosted runs by hand only
 # on main or on a branch that already contains this file. An older branch runs its own older workflow, which doesn't
@@ -121,8 +121,7 @@ jobs:
         run: cargo test --locked
 
   # Lists the parts that the full job runs, from scripts/test-part.ps1, so the workflow and the script can't disagree.
-  # A fork pull request has no Service Bus credential, so it gets only the unit part. A manual run gets one job that runs
-  # every test, because it holds the main-hosted slot.
+  # A fork pull request has no Service Bus credential, so it gets only the unit part.
   parts:
     if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -139,17 +138,17 @@ jobs:
         env:
           FROM_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
-          $parts = if ($env:GITHUB_EVENT_NAME -ne "pull_request") { "all" } elseif ($env:FROM_FORK -eq "true") { "unit" } else { ./scripts/test-part.ps1 -List }
+          $parts = if ($env:FROM_FORK -eq "true") { "unit" } else { ./scripts/test-part.ps1 -List }
           "parts=$(ConvertTo-Json -InputObject @($parts) -Compress)" | Tee-Object -FilePath $env:GITHUB_OUTPUT -Append
 
   full:
     # Pull requests and manual runs on other branches. Each part of the suite gets its own machine, and every part but
     # unit starts its own Aspire resources and Service Bus topic, so the parts share nothing. On main, fast and hosted
-    # below split this job's work and reuse the steps marked with an anchor (&). A manual run on another branch runs
-    # hosted tests, so its full job joins the main-hosted group and follows the same queue rules as main's candidates
-    # (see the hosted job's comment). A pull request's jobs each get a group of their own, so they never wait on
-    # main-hosted; they still wait for a runner like any job, and a newer push to the same pull request still cancels
-    # its run through the workflow-level group.
+    # below split this job's work and reuse the steps marked with an anchor (&). Each part of a manual run on another
+    # branch joins the main-hosted group for that part and follows the same queue rules as main's candidates (see the
+    # hosted job's comment). A pull request's jobs each get a group of their own, so they never wait on main-hosted; they
+    # still wait for a runner like any job, and a newer push to the same pull request still cancels its run through the
+    # workflow-level group.
     needs: parts
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -159,7 +158,7 @@ jobs:
       matrix:
         part: ${{ fromJSON(needs.parts.outputs.parts) }}
     concurrency:
-      group: ${{ github.event_name == 'pull_request' && format('validate-full-{0}-{1}', github.run_id, matrix.part) || 'main-hosted' }}
+      group: ${{ github.event_name == 'pull_request' && format('validate-full-{0}-{1}', github.run_id, matrix.part) || format('main-hosted-{0}', matrix.part) }}
       cancel-in-progress: false
       queue: max
     env:
@@ -167,12 +166,11 @@ jobs:
       GraceBuildNumber: ${{ github.run_number }}
       GraceSourceRevisionId: ${{ github.sha }}
       RUN_HOSTED_TESTS: ${{ matrix.part != 'unit' }}
-      # Empty for a manual run, which runs every test.
-      TEST_PART: ${{ matrix.part != 'all' && matrix.part || '' }}
+      TEST_PART: ${{ matrix.part }}
     steps:
       - uses: actions/checkout@v6
-      - name: Choose what this part builds
-        if: env.TEST_PART != ''
+      - &choose
+        name: Choose what this part builds
         shell: pwsh
         run: |
           "BUILD_TARGET=$((./scripts/test-part.ps1 -Part $env:TEST_PART).Target)" >> $env:GITHUB_ENV
@@ -394,6 +392,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       current: ${{ steps.tip.outputs.current }}
+      parts: ${{ steps.parts.outputs.parts }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -405,25 +404,37 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: ./scripts/main-hosted-candidate.ps1 -CandidateSha $env:GITHUB_SHA
+      - name: List the hosted test parts
+        id: parts
+        shell: pwsh
+        run: |
+          $parts = @(./scripts/test-part.ps1 -List | Where-Object { $_ -cne "unit" })
+          "parts=$(ConvertTo-Json -InputObject $parts -Compress)" | Tee-Object -FilePath $env:GITHUB_OUTPUT -Append
 
-  # Main only: the Full profile against one exact commit at a time. A job that reaches main-hosted while another holds
-  # it waits for that one to finish its tests and Azure teardown, unless 100 are already waiting (below). With
-  # cancel-in-progress: false, a newer arrival can't cancel a running or waiting job, though its timeout or a maintainer
-  # still can. With queue: max, GitHub keeps up to 100 jobs waiting in main-hosted (candidates and manual runs on other
-  # branches together), and no later arrival replaces one; they generally start in the order they began waiting, though
-  # GitHub doesn't guarantee it, and an arrival beyond 100 is cancelled. Once this job holds the slot and has built, it
-  # checks the tip again, just before the step that creates Azure resources, and skips that step if main has moved on;
-  # the job then succeeds with a summary saying no hosted validation ran, and the report job below is skipped. Only that
-  # report's pass line, which names the commit, shows hosted tests ran. A push after that check doesn't stop this run,
-  # which still reports only its own commit.
+  # Main only: the hosted tests against one exact commit, in the same parts as a pull request's full job. The unit part
+  # is left out, because this commit's fast job has already passed the same tests. Each part has a main-hosted group of
+  # its own and runs one commit at a time. A job that reaches its group while another holds it waits for that one to
+  # finish its tests and Azure teardown, unless 100 are already waiting (below). With cancel-in-progress: false, a newer
+  # arrival can't cancel a running or waiting job, though its timeout or a maintainer still can. With queue: max, GitHub
+  # keeps up to 100 jobs waiting in each group (candidates and manual runs on other branches together), and no later
+  # arrival replaces one; they generally start in the order they began waiting, though GitHub doesn't guarantee it, and
+  # an arrival beyond 100 is cancelled. Once a job holds its slot and has built, it checks the tip again, just before the
+  # step that creates Azure resources, and skips that step if main has moved on; the job then succeeds with a summary
+  # saying no hosted validation ran. If that happens in any part, the report job below is skipped. Only that report's
+  # pass line, which names the commit, shows every hosted test ran. A push after that check doesn't stop a part, which
+  # still tests only its own commit.
   hosted:
     name: Hosted slot
     needs: hosted-candidate
     if: needs.hosted-candidate.outputs.current == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.hosted-candidate.outputs.parts) }}
     concurrency:
-      group: main-hosted
+      group: main-hosted-${{ matrix.part }}
       cancel-in-progress: false
       queue: max
     env:
@@ -431,12 +442,15 @@ jobs:
       GraceBuildNumber: ${{ github.run_number }}
       GraceSourceRevisionId: ${{ github.sha }}
       RUN_HOSTED_TESTS: "true"
+      TEST_PART: ${{ matrix.part }}
     outputs:
-      tested: ${{ steps.tests.outcome }}
+      # The parts share this output, and GitHub ignores an empty value. So only a stale part may set it.
+      stale: ${{ steps.stale.outputs.stale }}
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
+      - *choose
       - *setup-dotnet
       - *restore
       - *build
@@ -446,27 +460,30 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: ./scripts/main-hosted-candidate.ps1 -CandidateSha $env:GITHUB_SHA
-      - name: Test every solution project through the shared Full profile
-        id: tests
+      - name: Record that this commit is stale
+        id: stale
+        if: steps.tip.outputs.current != 'true'
+        run: echo "stale=true" >> "${GITHUB_OUTPUT}"
+      - name: Test this part through the shared Full profile
         if: steps.tip.outputs.current == 'true'
         env:
           GRACE_TEST_SERVER_CLEANUP: "0"
           GRACE_TEST_OPERATIONS_SQL_CONTAINER: "1"
           GRACE_TEST_SERVICEBUS_CONNECTION_STRING: ${{ secrets.GRACE_TEST_SERVICEBUS_CONNECTION_STRING }}
-        run: pwsh ./scripts/validate.ps1 -Full -SkipFormat -SkipBuild -Configuration Release -ReportHostedTestNames
+        run: pwsh ./scripts/validate.ps1 -Full -Part "${TEST_PART}" -SkipFormat -SkipBuild -Configuration Release -ReportHostedTestNames
 
-  # Main only: the verdict for this commit. It succeeds only when hosted tests ran on this exact commit and passed. It
-  # fails when the Hosted slot failed, which can happen before the tests start (a build failure, for example). It is
-  # skipped when the slot was skipped (a failed gate, or stale at the first tip check), when the slot succeeded without
-  # running tests (stale at the second tip check), and when the slot was cancelled (a full queue, or by hand). Hosted
-  # runs cover only commits that were still the tip at both checks, so a failure may come from any commit merged since
-  # the last green hosted run; bisect across those commits.
+  # Main only: the verdict for this commit. It succeeds only when every part's tests ran on this exact commit and passed.
+  # It fails when any part of the Hosted slot failed, which can happen before the tests start (a build failure, for
+  # example). It is skipped when the slot was skipped (a failed gate, or stale at the first tip check), when any part
+  # succeeded without running tests (stale at the second tip check), and when a part was cancelled (a full queue, or by
+  # hand). Hosted runs cover only commits that were still the tip at both checks, so a failure may come from any commit
+  # merged since the last green hosted run; bisect across those commits.
   hosted-validated:
     name: Hosted validation report
     needs: hosted
     if: >-
       ${{ !cancelled() && (needs.hosted.result == 'failure' ||
-      (needs.hosted.result == 'success' && needs.hosted.outputs.tested == 'success')) }}
+      (needs.hosted.result == 'success' && needs.hosted.outputs.stale != 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
