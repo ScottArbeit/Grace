@@ -120,6 +120,7 @@
     <Compile Include="Queue.Server.Tests.fs" />
     <Compile Include="OrleansFilters.Server.Tests.fs" />
     <Compile Include="Branch.Server.Tests.fs" />
+    <Compile Include="Reference.ExpiryInterruption.Tests.fs" />
     <Compile Include="Branch.RevealHistory.Actor.Tests.fs" />
     <Compile Include="Branch.HiddenCommand.Routes.Tests.fs" />
     <Compile Include="SavePermission.Actor.Tests.fs" />
