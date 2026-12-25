@@ -14,7 +14,11 @@ open Grace.Shared.Validation.Utilities
 open Grace.Types.Artifact
 open Grace.Types.Common
 open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.Options
 open NodaTime
+open Orleans
+open Orleans.Configuration
+open Orleans.Persistence.Cosmos
 open System
 open System.Collections.Generic
 open System.Diagnostics
@@ -308,6 +312,15 @@ module Artifact =
                 raise (InvalidDataException "Repository is missing, deleted or outside the requested scope.")
         }
 
+    /// Returns the id the Orleans Cosmos provider gives an Artifact's document, computed by the provider's own code from the
+    /// configured service id and the grain id. It makes no grain or storage call.
+    let private artifactDocumentId (context: HttpContext) (scope: UsageScope) correlationId (artifactId: ArtifactId) =
+        let clusterOptions = context.GetService<IOptions<ClusterOptions>>()
+        let artifactActor = Artifact.CreateActorProxy artifactId scope.RepositoryId correlationId
+
+        DefaultDocumentIdProvider(clusterOptions)
+            .GetId(Grace.Actors.Constants.StateName.Artifact, GrainExtensions.GetGrainId artifactActor)
+
     /// Serves a fresh declaration scan after route-level SystemAdmin authorization, without publishing partial quantities.
     /// `POST /admin/artifact-size/diagnose` requires SystemAdmin before parsing and reuses explicit three-ID repository
     /// parameters. It uses the provider-dispatched reader in Services.Actor.fs, checks the nondeleted repository scope
@@ -335,7 +348,7 @@ module Artifact =
                                 (checkArtifactSizeRepository scope correlationId)
                                 (fun token ->
                                     task {
-                                        let! total, count, started, finished = readArtifactSize scope token
+                                        let! total, count, started, finished = readArtifactSize (artifactDocumentId context scope correlationId) scope token
 
                                         return
                                             {

@@ -2649,34 +2649,7 @@ module Services =
     /// Reads retained declarations through the configured actor storage provider until exhaustion, cancellation or failure.
     let readTextContentSize scope cancellationToken = readTextContentSizeWith actorStateStorageProvider (fun () -> cosmosContainer) scope cancellationToken
 
-    /// Recognizes the item the Orleans Cosmos provider keeps after `ClearStateAsync`: the Artifact grain's own id and key,
-    /// with no `State` property. The provider omits `State` only when it clears a grain, so that record holds no events. An
-    /// item with a null `State`, or without this identity, is not recognized.
-    let private isClearedArtifactDocument (document: JsonElement) =
-        /// Reads one top-level string, or an empty string when it is absent or another kind.
-        let text (name: string) =
-            let mutable value = Unchecked.defaultof<JsonElement>
-
-            if
-                document.TryGetProperty(name, &value)
-                && value.ValueKind = JsonValueKind.String
-            then
-                value.GetString()
-            else
-                String.Empty
-
-        let mutable state = Unchecked.defaultof<JsonElement>
-        let mutable artifactId = Guid.Empty
-
-        document.ValueKind = JsonValueKind.Object
-        && not (document.TryGetProperty("State", &state))
-        && Guid.TryParseExact(text "PartitionKey3", "N", &artifactId)
-        && artifactId <> Guid.Empty
-        && (text "id")
-            .EndsWith($"__artifactactor_{artifactId:N}", StringComparison.Ordinal)
-
-    /// Requires current snapshot fields that determine declaration quantity and immutable source identity. A record the
-    /// provider cleared decodes to no events.
+    /// Requires current snapshot fields that determine declaration quantity and immutable source identity.
     let internal decodeArtifactSizeDocument (document: JsonElement) =
         /// Checks field presence before typed deserialization can apply defaults.
         let require (name: string) (element: JsonElement) =
@@ -2690,52 +2663,49 @@ module Services =
 
             value
 
-        if isClearedArtifactDocument document then
-            Array.empty
-        else
-            let state = require "State" document
+        let state = require "State" document
 
-            if state.ValueKind <> JsonValueKind.Array then
-                raise (InvalidDataException "Artifact State must be an array.")
+        if state.ValueKind <> JsonValueKind.Array then
+            raise (InvalidDataException "Artifact State must be an array.")
 
-            for snapshot in state.EnumerateArray() do
-                for name in
-                    [
-                        "ArtifactId"
-                        "OwnerId"
-                        "OrganizationId"
-                        "RepositoryId"
-                    ] do
-                    let value = require name snapshot
-                    let mutable id = Guid.Empty
+        for snapshot in state.EnumerateArray() do
+            for name in
+                [
+                    "ArtifactId"
+                    "OwnerId"
+                    "OrganizationId"
+                    "RepositoryId"
+                ] do
+                let value = require name snapshot
+                let mutable id = Guid.Empty
 
-                    if value.ValueKind <> JsonValueKind.String
-                       || not (value.TryGetGuid(&id))
-                       || id = Guid.Empty then
-                        raise (InvalidDataException "Artifact source identity is invalid.")
+                if value.ValueKind <> JsonValueKind.String
+                   || not (value.TryGetGuid(&id))
+                   || id = Guid.Empty then
+                    raise (InvalidDataException "Artifact source identity is invalid.")
 
-                for name in [ "Size"; "CreatedAtUnixTimeTicks" ] do
-                    let value = require name snapshot
-                    let mutable number = 0L
+            for name in [ "Size"; "CreatedAtUnixTimeTicks" ] do
+                let value = require name snapshot
+                let mutable number = 0L
 
-                    if value.ValueKind <> JsonValueKind.Number
-                       || not (value.TryGetInt64(&number))
-                       || (name = "Size" && number < 0L) then
-                        raise (InvalidDataException "Artifact declaration is invalid.")
+                if value.ValueKind <> JsonValueKind.Number
+                   || not (value.TryGetInt64(&number))
+                   || (name = "Size" && number < 0L) then
+                    raise (InvalidDataException "Artifact declaration is invalid.")
 
-                for name in [ "Event"; "BlobPath" ] do
-                    let value = require name snapshot
+            for name in [ "Event"; "BlobPath" ] do
+                let value = require name snapshot
 
-                    if
-                        value.ValueKind <> JsonValueKind.String
-                        || String.IsNullOrWhiteSpace(value.GetString())
-                    then
-                        raise (InvalidDataException "Artifact source identity is invalid.")
+                if
+                    value.ValueKind <> JsonValueKind.String
+                    || String.IsNullOrWhiteSpace(value.GetString())
+                then
+                    raise (InvalidDataException "Artifact source identity is invalid.")
 
-            try
-                JsonSerializer.Deserialize<Grace.Types.Artifact.ArtifactEvent array>(state.GetRawText(), Constants.JsonSerializerOptions)
-            with
-            | :? JsonException as error -> raise (InvalidDataException("Artifact source could not be decoded.", error))
+        try
+            JsonSerializer.Deserialize<Grace.Types.Artifact.ArtifactEvent array>(state.GetRawText(), Constants.JsonSerializerOptions)
+        with
+        | :? JsonException as error -> raise (InvalidDataException("Artifact source could not be decoded.", error))
 
     /// Projects one surviving stream and rejects a change of identity or scope inside it.
     let internal projectArtifactSize (scope: UsageScope) (events: Grace.Types.Artifact.ArtifactEvent array) =
@@ -2832,12 +2802,39 @@ module Services =
             return total, int64 distinct.Count, started, getCurrentInstant ()
         }
 
-    /// Queries every Artifact document in the existing repository partition, including the records that
-    /// cleanup cleared. The id and grain key let the decoder tell those from items that lost their `State`.
-    let internal readArtifactSizeFromContainer (container: Container) (scope: UsageScope) cancellationToken =
+    /// Recognizes the item the Orleans Cosmos provider keeps after `ClearStateAsync`: no `State` property, and exactly the
+    /// identity the provider writes for that Artifact. The query has already matched both partition values.
+    /// `providerDocumentId` returns the provider's own document id for an Artifact.
+    let private isClearedArtifactDocument (providerDocumentId: ArtifactId -> string) (document: JsonElement) =
+        /// Requires one top-level string to equal the provider's value exactly.
+        let matches (name: string) (expected: string) =
+            let mutable value = Unchecked.defaultof<JsonElement>
+
+            document.TryGetProperty(name, &value)
+            && value.ValueKind = JsonValueKind.String
+            && String.Equals(value.GetString(), expected, StringComparison.Ordinal)
+
+        let mutable value = Unchecked.defaultof<JsonElement>
+        let mutable artifactId = Guid.Empty
+
+        document.ValueKind = JsonValueKind.Object
+        && not (document.TryGetProperty("State", &value))
+        && document.TryGetProperty("PartitionKey3", &value)
+        && value.ValueKind = JsonValueKind.String
+        && Guid.TryParse(value.GetString(), &artifactId)
+        && artifactId <> Guid.Empty
+        && matches "PartitionKey3" (artifactId.ToString "N")
+        && matches "GrainType" Grace.Actors.Constants.StateName.Artifact
+        && matches "id" (providerDocumentId artifactId)
+
+    /// Queries every Artifact document in the existing repository partition. Records that cleanup cleared hold no events;
+    /// the selected identity tells them from items that are missing their `State`.
+    let internal readArtifactSizeFromContainer (container: Container) providerDocumentId (scope: UsageScope) cancellationToken =
         task {
             let query =
-                QueryDefinition("SELECT c.id, c.PartitionKey3, c.State FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey")
+                QueryDefinition(
+                    "SELECT c.id, c.GrainType, c.PartitionKey3, c.State FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey"
+                )
                     .WithParameter("@grainType", Grace.Actors.Constants.StateName.Artifact)
                     .WithParameter("@partitionKey", string scope.RepositoryId)
 
@@ -2853,7 +2850,11 @@ module Services =
 
                             return
                                 page.Resource
-                                |> Seq.map decodeArtifactSizeDocument
+                                |> Seq.map (fun document ->
+                                    if isClearedArtifactDocument providerDocumentId document then
+                                        Array.empty
+                                    else
+                                        decodeArtifactSizeDocument document)
                                 |> Seq.toArray,
                                 iterator.HasMoreResults
                         })
@@ -2862,18 +2863,19 @@ module Services =
         }
 
     /// Selects actor storage before acquiring a container for retained Artifact declarations.
-    let internal readArtifactSizeWith provider getContainer scope (cancellationToken: CancellationToken) =
+    let internal readArtifactSizeWith provider getContainer providerDocumentId scope (cancellationToken: CancellationToken) =
         task {
             match provider with
             | AzureCosmosDb ->
                 cancellationToken.ThrowIfCancellationRequested()
-                return! readArtifactSizeFromContainer (getContainer ()) scope cancellationToken
+                return! readArtifactSizeFromContainer (getContainer ()) providerDocumentId scope cancellationToken
             | MongoDB
             | Unknown -> return raise (NotSupportedException "Artifact size diagnosis is not supported by the configured actor state storage provider.")
         }
 
     /// Reads retained Artifact declarations through the configured provider until exhaustion, cancellation or failure.
-    let readArtifactSize scope cancellationToken = readArtifactSizeWith actorStateStorageProvider (fun () -> cosmosContainer) scope cancellationToken
+    let readArtifactSize providerDocumentId scope cancellationToken =
+        readArtifactSizeWith actorStateStorageProvider (fun () -> cosmosContainer) providerDocumentId scope cancellationToken
 
     /// Returns root directory version by directory version id data from Services storage or actor state.
     let internal getRootDirectoryVersionByDirectoryVersionId (repositoryId: RepositoryId) (directoryVersionId: DirectoryVersionId) correlationId =

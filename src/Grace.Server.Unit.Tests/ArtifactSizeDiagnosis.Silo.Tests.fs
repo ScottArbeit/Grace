@@ -122,7 +122,7 @@ type ArtifactSizeClearedRecordTests() =
 
             let items = Dictionary<string, JsonObject>()
             let container = new ArtifactItemContainer(items)
-            let clusterOptions = Options.Create(ClusterOptions(ServiceId = "grace", ClusterId = "grace"))
+            let clusterOptions = Options.Create(ClusterOptions(ServiceId = "grace/test", ClusterId = "grace"))
 
             let scopes =
                 { new IPartitionKeyProvider with
@@ -192,6 +192,18 @@ type ArtifactSizeClearedRecordTests() =
                             RepositoryId = string repository.RepositoryId
                         )
 
+                    let services = context.RequestServices
+
+                    // The host gives the handler the same cluster options as the storage provider.
+                    context.RequestServices <-
+                        { new IServiceProvider with
+                            member _.GetService kind =
+                                if kind = typeof<IOptions<ClusterOptions>> then
+                                    box clusterOptions
+                                else
+                                    services.GetService kind
+                        }
+
                     context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes(serialize parameters))
                     let! answer = EntityNotFoundAnswers.run Grace.Server.Artifact.DiagnoseSize context
                     Assert.That(container.Writes, Is.EqualTo writes)
@@ -222,20 +234,25 @@ type ArtifactSizeClearedRecordTests() =
                     )
                 }
 
-            /// Requires the existing refusal, with no quantity in it.
+            /// Recognizes the existing refusal, which carries no quantity.
+            let isRefusal (answer: WrittenAnswer) =
+                answer.Status = 400
+                && EntityNotFoundAnswers.messageOf answer.Body = "Repository scope or retained Artifact source is invalid; no quantity was produced."
+                && not (answer.Body.Contains "DeclaredArtifactBytes")
+
+            /// Requires the existing refusal.
             let expectRefusal () =
                 task {
                     let! answer = diagnose ()
-                    Assert.That(answer.Status, Is.EqualTo 400, answer.Body)
-
-                    Assert.That(
-                        EntityNotFoundAnswers.messageOf answer.Body,
-                        Is.EqualTo "Repository scope or retained Artifact source is invalid; no quantity was produced."
-                    )
+                    Assert.That(isRefusal answer, Is.True, answer.Body)
                 }
 
             let factory =
-                ActorTestHarness.grainFactory (fun _ _ -> box (ActorTestHarness.dispatchProxy<IRepositoryActor> (fun _ _ -> box (Task.FromResult repository))))
+                ActorTestHarness.grainFactory (fun kind key ->
+                    if kind = typeof<IRepositoryActor> then
+                        box (ActorTestHarness.dispatchProxy<IRepositoryActor> (fun _ _ -> box (Task.FromResult repository)))
+                    else
+                        box (silo.GrainFactory.GetGrain(kind, unbox<Guid> key)))
 
             let previousProvider = Grace.Actors.Context.actorStateStorageProvider
             let previousContainer = Grace.Actors.Context.cosmosContainer
@@ -263,21 +280,56 @@ type ArtifactSizeClearedRecordTests() =
                             do! storage.ClearStateAsync(stateName, liveId, live)
                             do! expectQuantity 0L 0L
 
-                            // The same item with an explicit null, or under an id the provider never wrote, is unknown.
-                            let clearedId = cleared[ "id" ].GetValue<string>()
+                            // The same item with an explicit null is unknown.
                             cleared["State"] <- null
                             do! expectRefusal ()
                             cleared.Remove "State" |> ignore
 
-                            for unknown in
-                                [
-                                    cleared[ "PartitionKey3" ].GetValue<string>()
-                                    clearedId.Replace("_artifactactor_", "_reminderactor_")
-                                ] do
-                                cleared["id"] <- JsonValue.Create unknown
-                                do! expectRefusal ()
+                            // So is one with any identity the provider would not have written.
+                            let clearedId = cleared[ "id" ].GetValue<string>()
+                            let key = cleared[ "PartitionKey3" ].GetValue<string>()
+                            Assert.That(clearedId, Is.EqualTo $"grace~0test__artifactactor_{key}")
 
-                            cleared["id"] <- JsonValue.Create clearedId
+                            let malformed =
+                                [
+                                    "another service", "id", clearedId.Replace("grace~0test", "other")
+                                    "unescaped service", "id", clearedId.Replace("~0", "/")
+                                    "text before the service", "id", "x" + clearedId
+                                    "no service", "id", clearedId.Replace("grace~0test", "")
+                                    "no service or separator", "id", clearedId.Replace("grace~0test__", "")
+                                    "key alone", "id", key
+                                    "another grain type", "id", clearedId.Replace("artifactactor", "reminderactor")
+                                    "another key in the id", "id", clearedId.Replace(key, Guid.NewGuid().ToString "N")
+                                    "space after the id", "id", clearedId + " "
+                                    "uppercase id", "id", clearedId.ToUpperInvariant()
+                                    "space before the key", "PartitionKey3", " " + key
+                                    "space after the key", "PartitionKey3", key + " "
+                                    "line break after the key", "PartitionKey3", key + "\n"
+                                    "uppercase key", "PartitionKey3", key.ToUpperInvariant()
+                                    "dashed key", "PartitionKey3", (Guid.Parse key).ToString "D"
+                                    "another key", "PartitionKey3", Guid.NewGuid().ToString "N"
+                                    "empty key", "PartitionKey3", ""
+                                    "another state name", "GrainType", "WorkItem"
+                                ]
+
+                            let accepted = List<string>()
+
+                            for name, property, value in malformed do
+                                let original = cleared[ property ].GetValue<string>()
+                                cleared[property] <- JsonValue.Create value
+                                let! answer = diagnose ()
+                                if not (isRefusal answer) then accepted.Add name
+                                cleared[property] <- JsonValue.Create original
+
+                            for property in [ "id"; "PartitionKey3"; "GrainType" ] do
+                                let original = cleared[ property ].GetValue<string>()
+                                cleared.Remove property |> ignore
+                                let! answer = diagnose ()
+                                if not (isRefusal answer) then accepted.Add $"no {property}"
+                                cleared[property] <- JsonValue.Create original
+
+                            Assert.That(accepted, Is.Empty, "These identities must yield no quantity.")
+
                             do! expectQuantity 0L 0L
                         })
             finally
