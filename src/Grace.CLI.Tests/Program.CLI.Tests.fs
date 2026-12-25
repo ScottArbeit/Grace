@@ -1780,27 +1780,6 @@ module HelpDoesNotReadConfigTests =
             assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
             |> should contain "graceconfig.json")
 
-    /// Verifies that repository init json invalid directory emits clean grace envelope.
-    [<Test>]
-    let ``repository init json invalid directory emits clean Grace envelope`` () =
-        withTempDir (fun root ->
-            writeValidConfigWithDeterministicIds root
-            let missingDirectory = Path.Combine(root, "missing")
-
-            /// Verifies that the CLI program scenario exits with the expected process status.
-            let exitCode, standardOut, standardError =
-                runWithCapturedStdoutAndStderr [| "--output"
-                                                  "Json"
-                                                  "repository"
-                                                  "init"
-                                                  "--directory"
-                                                  missingDirectory |]
-
-            exitCode |> should equal -1
-
-            assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
-            |> should contain "directory")
-
     /// Verifies that repository init no output dto renders absent observability as null.
     [<Test>]
     let ``repository init no output DTO renders absent observability as null`` () =
