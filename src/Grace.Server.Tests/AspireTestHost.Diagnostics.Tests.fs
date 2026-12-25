@@ -423,8 +423,9 @@ type UnfinishedStartReportTests() =
 
     let serviceBusConnection = $"Endpoint=sb://grace-validation.servicebus.windows.net/;SharedAccessKeyName=validation-policy;SharedAccessKey={serviceBusKey}"
 
-    /// Starts a synthetic application whose start is `start`, and returns every line it reported.
-    let startAsync reportAfter (runDocker: string -> Task<AspireTestHost.ProcessResult>) (start: unit -> Task) =
+    /// Starts a synthetic application whose start is `start`, and returns every line it reported. SQL Server has one
+    /// failed health report, and `readLogs` supplies each resource's log.
+    let startWithAsync (health: HealthReportSnapshot) readLogs reportAfter (runDocker: string -> Task<AspireTestHost.ProcessResult>) (start: unit -> Task) =
         task {
             let builder = DistributedApplication.CreateBuilder(DistributedApplicationOptions(DisableDashboard = true))
 
@@ -437,6 +438,11 @@ type UnfinishedStartReportTests() =
                                 .Empty,
                         State = ResourceStateSnapshot(state, null)
                     )
+
+                // Only Aspire can set health reports through its API.
+                typeof<CustomResourceSnapshot>
+                    .GetProperty("HealthReports")
+                    .SetValue(snapshot, Collections.Immutable.ImmutableArray.Create health)
 
                 resource.WithInitialState(snapshot).Resource
 
@@ -458,9 +464,6 @@ type UnfinishedStartReportTests() =
 
             for resource in [ sql; server ] do
                 do! notifications.PublishUpdateAsync(resource, Func<_, _>(id))
-
-            // Aspire reads a container's log through its orchestrator, so the log is supplied too.
-            let readLogs _ = Task.FromResult $"SQL Server is recovering. {sqlPassword} {serviceBusKey}"
 
             let host =
                 { new Microsoft.Extensions.Hosting.IHost with
@@ -486,11 +489,40 @@ type UnfinishedStartReportTests() =
                     override _.StartAsync _ = start ()
                 }
 
-            let started = AspireTestHost.startApplicationAsync operations readLogs run serviceBusConnection reportAfter reported.Enqueue app
+            let started =
+                AspireTestHost.startApplicationAsync operations (fun _ name -> readLogs name) run serviceBusConnection reportAfter reported.Enqueue app
+
             let! finished = Task.WhenAny(started, Task.Delay(TimeSpan.FromSeconds 30.0))
             Assert.That(obj.ReferenceEquals(finished, started), Is.True, "The start did not finish.")
             return started, String.Join(Environment.NewLine, reported)
         }
+
+    /// Starts a synthetic application with a plain failed health check and a log that repeats two secrets.
+    let startAsync reportAfter runDocker start =
+        startWithAsync
+            (HealthReportSnapshot("sql", Nullable(), "not ready", null))
+            // Aspire reads a container's log through its orchestrator, so the log is supplied.
+            (fun _ -> Task.FromResult [ $"SQL Server is recovering. {sqlPassword} {serviceBusKey}" ])
+            reportAfter
+            runDocker
+            start
+
+    /// Reports a start that finishes once Docker has answered with `result`.
+    let reportAsync health log (result: AspireTestHost.ProcessResult) =
+        task {
+            let release = TaskCompletionSource()
+
+            let runDocker _ =
+                release.SetResult()
+                Task.FromResult result
+
+            let! started, report = startWithAsync health (fun _ -> Task.FromResult [ log ]) (TimeSpan.FromMilliseconds 50.0) runDocker (fun () -> release.Task)
+
+            do! started
+            return report
+        }
+
+    let healthy = HealthReportSnapshot("sql", Nullable Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Healthy, null, null)
 
     /// Answers `docker ps` with this run's SQL Server container and a container from another run.
     let docker (_: string) =
@@ -583,6 +615,99 @@ type UnfinishedStartReportTests() =
                     Assert.That(error.Message, Is.EqualTo("start failed"))
                     Assert.That(report, Does.Contain("[grace-server] State=ResourceStateSnapshot { Text = Waiting"))
                     Assert.That(report, Does.Contain("InvalidOperationException")))
+            )
+        }
+
+    /// A health check's own text can hold anything, so only its name and status are reported.
+    [<Test>]
+    member _.HealthTextIsNeverReported() =
+        task {
+            let health =
+                HealthReportSnapshot(
+                    "sql",
+                    Nullable Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Unhealthy,
+                    $"description-canary {sqlPassword}",
+                    $"exception-canary {sqlPassword}"
+                )
+
+            let! answer = docker ""
+            let! report = reportAsync health "log line" answer
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(report, Does.Contain("sql=Unhealthy"))
+                    Assert.That(report, Does.Contain("log line"))
+                    Assert.That(report, Does.Not.Contain("description-canary"))
+                    Assert.That(report, Does.Not.Contain("exception-canary"))
+                    Assert.That(report, Does.Not.Contain(sqlPassword)))
+            )
+        }
+
+    /// A failed `docker ps` can still print other runs' containers, so only how it failed is reported.
+    [<TestCase("exit", "Docker ps exited with 17.")>]
+    [<TestCase("timeout", "Docker ps timed out.")>]
+    [<TestCase("start", "Docker ps could not be run.")>]
+    member _.AFailedDockerListReportsNoOutput(failure: string, expected: string) =
+        task {
+            let! report =
+                reportAsync
+                    healthy
+                    "log line"
+                    {
+                        ExitCode = if failure = "exit" then Some 17 else None
+                        StdOut = "redis-another-run stdout-canary"
+                        StdErr = "redis-another-run stderr-canary"
+                        TimedOut = (failure = "timeout")
+                        Error = if failure = "start" then Some "redis-another-run error-canary" else None
+                    }
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(report, Does.Contain(expected))
+                    Assert.That(report, Does.Contain("log line"))
+                    Assert.That(report, Does.Not.Contain("another-run"))
+                    Assert.That(report, Does.Not.Contain("canary")))
+            )
+        }
+
+    /// No terminal control sequence reaches the output, and one inside a secret doesn't keep the secret from being hidden.
+    [<Test>]
+    member _.TerminalControlSequencesAreRemoved() =
+        task {
+            let health = HealthReportSnapshot("sql\u001b[31m-check", Nullable(), null, null)
+            let splitSecret = serviceBusKey.Insert(9, "\u001b[0m")
+
+            let log =
+                $"\u001b[1;31mred\u001b[0m \u001b]0;title-canary\u0007bell \u001b]8;;link-canary\u001b\\link \u001bPdevice-canary\u001b\\device \u009b32mgreen \u001b(Bset \u001bcreset back\bspace over\rwrite\ttab {splitSecret}"
+
+            let! answer = docker ""
+            let! report = reportAsync health log { answer with StdOut = "operations-sql-synthetic-run Up\u001b[2J 3 minutes\n" }
+
+            let controls =
+                report
+                |> Seq.filter (fun character ->
+                    Char.IsControl character
+                    && character <> '\n'
+                    && character <> '\t')
+                |> Seq.map (fun character -> int character)
+                |> Seq.toList
+
+            // Only a line ending may use a carriage return.
+            let controls =
+                if report.Replace("\r\n", "\n").Contains '\r' then
+                    controls
+                else
+                    controls |> List.filter ((<>) 13)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(controls, Is.Empty)
+                    Assert.That(report, Does.Contain("sql-check=Unknown"))
+                    Assert.That(report, Does.Contain("operations-sql-synthetic-run Up 3 minutes"))
+                    Assert.That(report, Does.Contain("red bell link device green set reset backspace over"))
+                    Assert.That(report, Does.Contain("write\ttab ***"))
+                    Assert.That(report, Does.Not.Contain("canary"))
+                    Assert.That(report, Does.Not.Contain(serviceBusKey)))
             )
         }
 
