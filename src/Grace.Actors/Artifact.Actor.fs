@@ -81,6 +81,43 @@ module Artifact =
         && (workItem.ArtifactIds
             |> List.contains artifact.ArtifactId)
 
+    /// "True" when the delete call reported that it removed the Blob. "False" when it reported that no Blob was there, so
+    /// an earlier attempt whose reply or saved event was lost may have removed it.
+    [<Literal>]
+    let BlobDeleteRemovedProperty = "ArtifactBlobDeleteRemoved"
+
+    /// When Grace started the delete call that returned the recorded result.
+    [<Literal>]
+    let BlobDeleteStartedAtProperty = "ArtifactBlobDeleteStartedAt"
+
+    /// When Grace received that call's result.
+    [<Literal>]
+    let BlobDeleteFinishedAtProperty = "ArtifactBlobDeleteFinishedAt"
+
+    /// Records one completed Blob delete call in the metadata of the BlobDeleted event.
+    let internal recordBlobDelete (removed: bool) (startedAt: Instant) (finishedAt: Instant) (metadata: EventMetadata) =
+        metadata.Properties[ BlobDeleteRemovedProperty ] <- $"{removed}"
+        metadata.Properties[ BlobDeleteStartedAtProperty ] <- NodaTime.Text.InstantPattern.ExtendedIso.Format startedAt
+        metadata.Properties[ BlobDeleteFinishedAtProperty ] <- NodaTime.Text.InstantPattern.ExtendedIso.Format finishedAt
+
+    /// Copies this deletion's saved Blob delete record to the unlink event. Cleanup clears the Artifact's own events, while
+    /// the WorkItem keeps its unlink event. A BlobDeleted event saved without the record copies nothing.
+    let internal copyBlobDelete (deletionGeneration: Guid) (events: seq<ArtifactEvent>) (metadata: EventMetadata) =
+        events
+        |> Seq.tryFindBack (fun event ->
+            event.Event = ArtifactEventNames.BlobDeleted
+            && event.DeletionGeneration = deletionGeneration)
+        |> Option.iter (fun event ->
+            for name in
+                [
+                    BlobDeleteRemovedProperty
+                    BlobDeleteStartedAtProperty
+                    BlobDeleteFinishedAtProperty
+                ] do
+                match event.Metadata.Properties.TryGetValue name with
+                | true, value -> metadata.Properties[ name ] <- value
+                | _ -> ())
+
     /// Implements the Orleans grain for artifact actor.
     type ArtifactActor([<PersistentState(StateName.Artifact, Constants.GraceActorStorage)>] eventState: IPersistentState<List<ArtifactEvent>>) =
         inherit Grain()
@@ -232,10 +269,14 @@ module Artifact =
                             let mutable cleanupError: GraceError option = None
 
                             if not artifact.BlobDeleted then
+                                let deleteStartedAt = getCurrentInstant ()
+
                                 match! deleteArtifactBlobIfExists repositoryDto artifact.BlobPath reminder.CorrelationId with
                                 | Error graceError -> cleanupError <- Some graceError
-                                | Ok _ ->
+                                | Ok removed ->
+                                    let deleteFinishedAt = getCurrentInstant ()
                                     let cleanupMetadata = EventMetadata.New $"{reminderState.DeletionGeneration:N}:artifact-blob-deleted" GraceSystemUser
+                                    recordBlobDelete removed deleteStartedAt deleteFinishedAt cleanupMetadata
 
                                     match! this.ApplyCleanupProgress(ArtifactEventNames.BlobDeleted, { artifact with BlobDeleted = true }, cleanupMetadata) with
                                     | Error graceError -> cleanupError <- Some graceError
@@ -249,6 +290,7 @@ module Artifact =
                                    |> List.contains artifact.ArtifactId then
                                     let unlinkCorrelationId = $"{reminderState.DeletionGeneration:N}:artifact-physical-unlink"
                                     let unlinkMetadata = EventMetadata.New unlinkCorrelationId GraceSystemUser
+                                    copyBlobDelete reminderState.DeletionGeneration eventState.State unlinkMetadata
 
                                     match! workItemActorProxy.Handle (WorkItemCommand.UnlinkArtifact artifact.ArtifactId) unlinkMetadata with
                                     | Error graceError -> cleanupError <- Some graceError
