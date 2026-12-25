@@ -160,6 +160,7 @@ type ServicesReferenceOrderingTests() =
         let unorderedReaders =
             set [ "getReferencesCreatedAtOrAfter"
                   "getReferencesByDirectoryVersionId"
+                  "getReferencesByRootHashPrefix"
                   "getReferenceHistories" ]
 
         // The DirectoryVersion visibility walk asks only whether any row is a confirmed path, so it reads rows in any order
@@ -438,7 +439,10 @@ type ServicesReferenceOrderingTests() =
 
         // The options each Reference iterator is opened with, whether the call spans one line or several.
         let requestOptionsArguments =
-            Regex.Matches(servicesSource, @"GetItemQueryIterator<ReferenceEventValue>\(\s*\w+,\s*requestOptions\s*=\s*([^\r\n]+?)\s*\)")
+            Regex.Matches(
+                servicesSource,
+                @"GetItemQueryIterator<ReferenceEventValue>\(\s*\w+,\s*(?:continuationToken\s*=\s*[\w.]+,\s*)?requestOptions\s*=\s*([^\r\n]+?)\s*\)"
+            )
             |> Seq.map (fun m -> m.Groups[1].Value)
             |> Seq.toArray
 
@@ -454,15 +458,12 @@ type ServicesReferenceOrderingTests() =
         )
 
         // findLatestPromotion builds its own partition-routed paged options, checked by the ordering test above.
-        Assert.That(
-            requestOptionsArguments,
-            Is.EquivalentTo(
-                Array.append
-                    (Array.replicate (requestOptionsArguments.Length - 1) "routeToRepositoryPartition queryRequestOptions repositoryId")
-                    [| "requestOptions" |]
-            ),
-            "Reference iterators never use the unrouted options."
-        )
+        // openLatestReferenceQuery routes its own first-page options, so the check is that every iterator is routed.
+        let unrouted =
+            requestOptionsArguments
+            |> Array.filter (fun argument -> not (Regex.IsMatch(argument, @"^routeToRepositoryPartition \w+ repositoryId$")))
+
+        Assert.That(unrouted, Is.EqualTo([| "requestOptions" |]), "Reference iterators never use the unrouted options.")
 
     /// Characterizes the stored EventMetadata.Timestamp text: NodaTime's extended ISO pattern trims trailing fractional zeros.
     [<Test>]

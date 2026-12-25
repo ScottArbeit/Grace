@@ -1839,7 +1839,8 @@ module DirectoryVersion =
 
             /// Routes a public actor command to the domain operation that validates and persists it.
             member this.Handle command metadata =
-                /// Checks whether command validation succeeded before emitting the domain event.
+                /// Checks whether command validation succeeded before emitting the domain event. For Create, also returns the most
+                /// recent DirectoryVersion at the same RelativePath, so processCommand doesn't query for it again.
                 let isValid command (metadata: EventMetadata) =
                     task {
                         match command with
@@ -1878,17 +1879,18 @@ module DirectoryVersion =
                                             previouslyValidatedFiles
                                         with
                                     | Error graceError -> return Error graceError
-                                    | Ok () -> return Ok command
+                                    | Ok () -> return Ok(command, mostRecentDirectoryVersion)
 
                         | _ ->
                             if directoryVersionDto.DirectoryVersion.CreatedAt = DirectoryVersion.Default.CreatedAt then
                                 return Error(GraceError.Create (DirectoryVersionError.getErrorMessage DirectoryDoesNotExist) metadata.CorrelationId)
                             else
-                                return Ok command
+                                return Ok(command, None)
                     }
 
                 /// Runs DirectoryVersion command decisions, applies emitted events, and persists the result.
-                let processCommand (command: DirectoryVersionCommand) (metadata: EventMetadata) =
+                /// mostRecentDirectoryVersion is the one isValid read for a Create.
+                let processCommand (command: DirectoryVersionCommand) (mostRecentDirectoryVersion: DirectoryVersion option) (metadata: EventMetadata) =
                     task {
                         try
                             let! event =
@@ -1904,12 +1906,6 @@ module DirectoryVersion =
 
                                                 // Determine which whole-file entries need validation using incremental validation logic.
                                                 // Manifest-backed files are accepted only after their ContentBlock metadata ranges exist.
-                                                let! mostRecentDirectoryVersion =
-                                                    getMostRecentDirectoryVersionByRelativePath
-                                                        repositoryDto.RepositoryId
-                                                        directoryVersion.RelativePath
-                                                        metadata.CorrelationId
-
                                                 let filesToValidate =
                                                     match mostRecentDirectoryVersion with
                                                     | Some previousDirectoryVersion ->
@@ -2177,7 +2173,7 @@ module DirectoryVersion =
                             | _ -> command
 
                         match! isValid normalizedCommand metadata with
-                        | Ok command -> return! processCommand command metadata
+                        | Ok (command, mostRecentDirectoryVersion) -> return! processCommand command mostRecentDirectoryVersion metadata
                         | Error error -> return Error error
                     with
                     | ex ->
