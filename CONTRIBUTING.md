@@ -38,11 +38,15 @@ access token, along with the commands that set `GRACE_SERVER_URI` and `GRACE_TOK
 locally" section walks through a first repository. `pwsh ./scripts/start-debugazure.ps1` runs against real Azure
 resources instead.
 
-Keep local secrets in .NET user-secrets for `Grace.Server`; keys use `__` for hierarchy:
+Keep local secrets in .NET user-secrets for `Grace.Server`. Keys use `:` for hierarchy, where environment variable names
+use `__`:
 
 ```powershell
-dotnet user-secrets set --project ./src/Grace.Server/Grace.Server.fsproj "grace__azurecosmosdb__connectionstring" "<value>"
+dotnet user-secrets set --project ./src/Grace.Server/Grace.Server.fsproj "grace:operations:sql:connectionstring" "<value>"
 ```
+
+`Grace.Server` reads some settings, including its Azure Storage and Service Bus connection strings, only from environment
+variables. See [User secrets](src/docs/ENVIRONMENT.md#user-secrets) for the list.
 
 Environment variables, run modes, and test toggles are listed in `src/docs/ENVIRONMENT.md`.
 
