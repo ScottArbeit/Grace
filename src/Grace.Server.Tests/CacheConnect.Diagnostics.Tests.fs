@@ -528,3 +528,173 @@ module CacheConnectFillTests =
                     with
                     | _ -> ()
         }
+
+/// Checks, through the real in-process Grace.Cache fill route, which callers a Cache with no free place still serves.
+[<NonParallelizable>]
+module CacheFullTests =
+    /// One ZIP the fake source can serve, with the artifact identity the Cache must verify.
+    type private SourceZip = { Artifact: DirectoryVersionZipCacheArtifact; Bytes: byte array }
+
+    /// Creates one ZIP payload for a new DirectoryVersion. The Cache checks its hash and never opens it.
+    let private createSourceZip repositoryId (text: string) =
+        let bytes = Encoding.UTF8.GetBytes text
+        { Artifact = DirectoryVersionZipCacheArtifact.Create(repositoryId, Guid.NewGuid(), ContentAddress.computeBlake3Hex bytes); Bytes = bytes }
+
+    /// Plays the Grace Server and the approved source. A permit reads "<ZIP name>/<caller>". The Server refuses permits
+    /// from the caller "refused", and every download waits until the test releases that ZIP.
+    type private HeldUpstream(zips: Map<string, SourceZip>) =
+        inherit HttpMessageHandler()
+
+        let signalPerZip () =
+            zips
+            |> Map.map (fun _ _ -> TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously))
+
+        let started = signalPerZip ()
+        let released = signalPerZip ()
+        let redeemed = System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource>()
+        let sourceGets = System.Collections.Concurrent.ConcurrentQueue<string>()
+
+        let redemptionSignal permit = redeemed.GetOrAdd(permit, (fun _ -> TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)))
+
+        /// Completes when the Cache asks the source for this ZIP.
+        member _.DownloadStarted name = started[name].Task
+
+        /// Completes when the Cache asks the Server to redeem this permit.
+        member _.RedemptionAsked permit = (redemptionSignal permit).Task
+
+        /// Lets this ZIP's download finish.
+        member _.Release name = released[ name ].SetResult()
+
+        /// Lists the ZIPs the Cache downloaded, in order.
+        member _.SourceGets = sourceGets.ToArray()
+
+        override _.SendAsync(request: HttpRequestMessage, _: CancellationToken) =
+            task {
+                match request.RequestUri.Host with
+                | "server" ->
+                    let! redemption =
+                        Net.Http.Json.HttpContentJsonExtensions.ReadFromJsonAsync<RedeemDirectoryVersionZipFillParameters>(
+                            request.Content,
+                            Constants.JsonSerializerOptions
+                        )
+
+                    let permitParts = redemption.Permit.Split('/')
+
+                    (redemptionSignal redemption.Permit)
+                        .TrySetResult()
+                    |> ignore
+
+                    if permitParts[1] = "refused" then
+                        return new HttpResponseMessage(HttpStatusCode.Forbidden)
+                    else
+                        let source: DirectoryVersionZipFillSource =
+                            {
+                                Artifact = zips[permitParts[0]].Artifact
+                                SourceUri = $"http://source/{permitParts[0]}"
+                                SourceExpiresAt = DateTimeOffset.UtcNow.AddMinutes(5.0)
+                            }
+
+                        let response = new HttpResponseMessage(HttpStatusCode.OK)
+
+                        response.Content <-
+                            Net.Http.Json.JsonContent.Create(GraceReturnValue.Create source "cache-full", options = Constants.JsonSerializerOptions)
+
+                        return response
+                | _ ->
+                    let name = request.RequestUri.AbsolutePath.TrimStart('/')
+                    sourceGets.Enqueue name
+                    started[ name ].TrySetResult() |> ignore
+                    do! released[name].Task
+                    let response = new HttpResponseMessage(HttpStatusCode.OK)
+                    response.Content <- new ByteArrayContent(zips[name].Bytes)
+                    return response
+            }
+
+    /// A Cache with one place serves callers that don't need a place: one that joins the download in progress and one
+    /// whose ZIP is already stored. It still refuses a second download, and a caller whose own permit the Server refuses.
+    [<Test>]
+    let ``a full Cache lets permitted callers join a download and refuses a different ZIP`` () =
+        task {
+            let repositoryId = Guid.NewGuid()
+
+            let zips =
+                Map.ofList [ "a", createSourceZip repositoryId "ZIP a"
+                             "b", createSourceZip repositoryId "ZIP b" ]
+
+            let testRoot = Path.Combine(Path.GetTempPath(), $"grace-cache-full-{Guid.NewGuid():N}")
+            Directory.CreateDirectory(testRoot) |> ignore
+
+            try
+                use upstream = new HeldUpstream(zips)
+                let upstreamClient = new HttpClient(upstream, disposeHandler = false)
+                use baseFactory = new WebApplicationFactory<Grace.Cache.Program>()
+
+                use factory =
+                    baseFactory.WithWebHostBuilder (fun builder ->
+                        builder
+                            .UseSetting("Cache:DatabasePath", Path.Combine(testRoot, "cache.db"))
+                            .UseSetting("Cache:ManagedRoot", Path.Combine(testRoot, "managed"))
+                            .UseSetting("GRACE_SERVER_URI", "http://server/")
+                            .UseSetting("GRACE_CACHE_MAX_CONCURRENT_FILLS", "1")
+                            .ConfigureServices(
+                                Action<IServiceCollection> (fun services ->
+                                    services.AddSingleton<HttpClient>(upstreamClient)
+                                    |> ignore)
+                            )
+                        |> ignore)
+
+                use cacheClient = new HttpClient(factory.Server.CreateHandler(), BaseAddress = Uri("http://127.0.0.1/"))
+
+                // Asks the Cache to fill one ZIP for one caller and returns the HTTP status.
+                let fill name caller =
+                    task {
+                        let artifact = zips[name].Artifact
+
+                        use content =
+                            Net.Http.Json.JsonContent.Create(
+                                { Grace.Cache.CacheFillRequest.Permit = $"{name}/{caller}" },
+                                options = Constants.JsonSerializerOptions
+                            )
+
+                        use! response =
+                            cacheClient.PostAsync($"repositories/{artifact.RepositoryId}/directory-version-zips/{artifact.DirectoryVersionId}/fill", content)
+
+                        return response.StatusCode
+                    }
+
+                let first = fill "a" "first"
+                let! _ = Task.WhenAny(first, upstream.DownloadStarted "a")
+                let joining = fill "a" "joining"
+                let! _ = Task.WhenAny(joining, upstream.RedemptionAsked "a/joining")
+                Assert.That(joining.IsCompleted, Is.False, "A caller for the ZIP being downloaded waits for it instead of being refused.")
+
+                let! refusedPermit = fill "a" "refused"
+                let! differentZip = fill "b" "first"
+
+                Assert.That(refusedPermit, Is.EqualTo(HttpStatusCode.Forbidden), "A caller can't join on someone else's permit.")
+                Assert.That(differentZip, Is.EqualTo(HttpStatusCode.TooManyRequests), "A second download needs its own place.")
+
+                upstream.Release "a"
+                let! firstStatus = first
+                let! joiningStatus = joining
+                Assert.That(firstStatus, Is.EqualTo(HttpStatusCode.NoContent), "The first caller gets the ZIP.")
+                Assert.That(joiningStatus, Is.EqualTo(HttpStatusCode.NoContent), "A caller with its own permit joins the download in progress.")
+
+                let retried = fill "b" "retry"
+                let! _ = Task.WhenAny(retried, upstream.DownloadStarted "b")
+                let! storedZip = fill "a" "later"
+                Assert.That(storedZip, Is.EqualTo(HttpStatusCode.NoContent), "A stored ZIP needs no place.")
+
+                upstream.Release "b"
+                let! retriedStatus = retried
+                Assert.That(retriedStatus, Is.EqualTo(HttpStatusCode.NoContent), "The refused ZIP downloads once the place is free.")
+                Assert.That(upstream.SourceGets, Is.EqualTo([| "a"; "b" |]), "Each ZIP is downloaded once.")
+            finally
+                SqliteConnection.ClearAllPools()
+
+                if Directory.Exists(testRoot) then
+                    try
+                        Directory.Delete(testRoot, true)
+                    with
+                    | _ -> ()
+        }
