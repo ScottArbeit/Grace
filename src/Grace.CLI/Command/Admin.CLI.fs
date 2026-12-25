@@ -158,6 +158,25 @@ module Admin =
                     Arity = ArgumentArity.ZeroOrOne
                 )
 
+            /// The actor name that create requires. List uses the optional actorName filter instead.
+            let createActorName =
+                new Option<String>(
+                    "--actor-name",
+                    Required = true,
+                    Description = "The target actor name (e.g., Branch, Repository, Owner).",
+                    Arity = ArgumentArity.ExactlyOne
+                )
+
+            /// The reminder type that create requires. List uses the optional reminderType filter instead.
+            let createReminderType =
+                (new Option<String>(
+                    "--reminder-type",
+                    Required = true,
+                    Description = "The type of reminder (Maintenance, PhysicalDeletion, DeleteCachedState, DeleteZipFile).",
+                    Arity = ArgumentArity.ExactlyOne
+                ))
+                    .AcceptOnlyFromAmong(ReminderTypes.Names)
+
         /// Lists reminders with progress data through the CLI service call and output pipeline.
         let private listRemindersWithProgress (parameters: ListRemindersParameters) =
             progress
@@ -519,67 +538,77 @@ module Admin =
                 }
 
         // Create subcommand
+        /// Runs the create command, sending the request with the given function and printing the server's confirmation.
+        let internal createHandlerWith (createReminder: CreateReminderParameters -> Task<GraceResult<String>>) (parseResult: ParseResult) =
+            task {
+                try
+                    if parseResult |> verbose then printParseResult parseResult
+
+                    let validateIncomingParameters =
+                        parseResult
+                        |> Grace.CLI.Common.Validations.CommonValidations
+
+                    match validateIncomingParameters with
+                    | Ok _ ->
+                        let graceIds = parseResult |> getNormalizedIdsAndNames
+
+                        let parameters =
+                            CreateReminderParameters(
+                                OwnerId = graceIds.OwnerIdString,
+                                OwnerName = graceIds.OwnerName,
+                                OrganizationId = graceIds.OrganizationIdString,
+                                OrganizationName = graceIds.OrganizationName,
+                                RepositoryId = graceIds.RepositoryIdString,
+                                RepositoryName = graceIds.RepositoryName,
+                                ActorName = parseResult.GetValue(Options.createActorName),
+                                ActorId = parseResult.GetValue(Options.actorId),
+                                ReminderType = parseResult.GetValue(Options.createReminderType),
+                                FireAt = parseResult.GetValue(Options.fireAt),
+                                StateJson =
+                                    (parseResult.GetValue(Options.stateJson)
+                                     |> Option.ofObj
+                                     |> Option.defaultValue ""),
+                                CorrelationId = getCorrelationId parseResult
+                            )
+
+                        let! result =
+                            if parseResult |> hasOutput then
+                                progress
+                                    .Columns(progressColumns)
+                                    .StartAsync(fun progressContext ->
+                                        task {
+                                            let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
+                                            let! response = createReminder parameters
+                                            t0.Increment(100.0)
+                                            return response
+                                        })
+                            else
+                                createReminder parameters
+
+                        match result with
+                        | Ok graceReturnValue when parseResult |> hasOutput ->
+                            // The server's confirmation holds the ReminderId that get, delete and reschedule need.
+                            AnsiConsole.MarkupLine($"[{Colors.Highlighted}]{Markup.Escape(graceReturnValue.ReturnValue)}[/]")
+                        | _ -> ()
+
+                        return result |> renderOutput parseResult
+                    | Error error -> return Error error |> renderOutput parseResult
+
+                with
+                | ex ->
+                    return
+                        renderOutput
+                            parseResult
+                            (GraceResult.Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)))
+            }
+
         /// Executes the create command by binding ParseResult values to the SDK request and CLI output contract.
         type Create() =
             inherit AsynchronousCommandLineAction()
 
             /// Runs the asynchronous create action when System.CommandLine dispatches the parsed command.
             override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
-                task {
-                    try
-                        if parseResult |> verbose then printParseResult parseResult
-
-                        let validateIncomingParameters =
-                            parseResult
-                            |> Grace.CLI.Common.Validations.CommonValidations
-
-                        match validateIncomingParameters with
-                        | Ok _ ->
-                            let graceIds = parseResult |> getNormalizedIdsAndNames
-
-                            let parameters =
-                                CreateReminderParameters(
-                                    OwnerId = graceIds.OwnerIdString,
-                                    OwnerName = graceIds.OwnerName,
-                                    OrganizationId = graceIds.OrganizationIdString,
-                                    OrganizationName = graceIds.OrganizationName,
-                                    RepositoryId = graceIds.RepositoryIdString,
-                                    RepositoryName = graceIds.RepositoryName,
-                                    ActorName = parseResult.GetValue(Options.actorName),
-                                    ActorId = parseResult.GetValue(Options.actorId),
-                                    ReminderType = parseResult.GetValue(Options.reminderType),
-                                    FireAt = parseResult.GetValue(Options.fireAt),
-                                    StateJson =
-                                        (parseResult.GetValue(Options.stateJson)
-                                         |> Option.ofObj
-                                         |> Option.defaultValue ""),
-                                    CorrelationId = getCorrelationId parseResult
-                                )
-
-                            let! result =
-                                if parseResult |> hasOutput then
-                                    progress
-                                        .Columns(progressColumns)
-                                        .StartAsync(fun progressContext ->
-                                            task {
-                                                let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
-                                                let! response = Reminder.Create(parameters)
-                                                t0.Increment(100.0)
-                                                return response
-                                            })
-                                else
-                                    Reminder.Create(parameters)
-
-                            return result |> renderOutput parseResult
-                        | Error error -> return Error error |> renderOutput parseResult
-
-                    with
-                    | ex ->
-                        return
-                            renderOutput
-                                parseResult
-                                (GraceResult.Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)))
-                }
+                createHandlerWith (fun parameters -> Reminder.Create(parameters)) parseResult
 
         /// Builds the Reminder subcommand.
         let Build =
@@ -649,29 +678,12 @@ module Admin =
             reminderCommand.Subcommands.Add(rescheduleCommand)
 
             // Create subcommand
-            let createActorNameOption =
-                new Option<String>(
-                    "--actor-name",
-                    Required = true,
-                    Description = "The target actor name (e.g., Branch, Repository, Owner).",
-                    Arity = ArgumentArity.ExactlyOne
-                )
-
-            let createReminderTypeOption =
-                (new Option<String>(
-                    "--reminder-type",
-                    Required = true,
-                    Description = "The type of reminder (Maintenance, PhysicalDeletion, DeleteCachedState, DeleteZipFile).",
-                    Arity = ArgumentArity.ExactlyOne
-                ))
-                    .AcceptOnlyFromAmong(ReminderTypes.Names)
-
             let createCommand =
                 new Command("create", Description = "Create a new manual reminder.")
                 |> addCommonOptions
-                |> addOption createActorNameOption
+                |> addOption Options.createActorName
                 |> addOption Options.actorId
-                |> addOption createReminderTypeOption
+                |> addOption Options.createReminderType
                 |> addOption Options.fireAt
                 |> addOption Options.stateJson
 

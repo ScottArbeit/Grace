@@ -42,6 +42,7 @@
     <Compile Include="WebhookApproval.CLI.Parsing.Tests.fs" />
     <Compile Include="WebhookApproval.CLI.Tests.fs" />
     <Compile Include="PromotionSet.CLI.Tests.fs" />
+    <Compile Include="Reminder.CLI.Tests.fs" />
     <Compile Include="Maintenance.CLI.Tests.fs" />
     <Compile Include="Doctor.CLI.Parsing.Tests.fs" />
     <Compile Include="Library.CLI.Parsing.Tests.fs" />
