@@ -442,6 +442,10 @@ type DeletedRepositoryGateCoverageTests() =
 
     let startupPath = IO.Path.GetFullPath(IO.Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server", "Startup.Server.fs"))
 
+    /// The one route whose body names a repository but registers no body type, so ValidateIds doesn't look the repository
+    /// up before the route's SystemAdmin check. Its handler refuses a deleted repository after that check (#1367).
+    let routeThatChecksDeletionAfterPermission = "/admin/manifest-contribution/compare"
+
     /// POST routes that register no body type, because their body has no RepositoryId property.
     let routesWithoutRepositoryBody =
         set [ "/admin/manifest-contribution/repair"
@@ -549,10 +553,20 @@ type DeletedRepositoryGateCoverageTests() =
             |> List.filter (fun (method_, path, bodyType) ->
                 (method_ = "POST" || method_ = "PUT")
                 && bodyType.IsNone
-                && not (routesWithoutRepositoryBody.Contains path))
+                && not (routesWithoutRepositoryBody.Contains path)
+                && path <> routeThatChecksDeletionAfterPermission)
             |> List.map (fun (method_, path, _) -> $"{method_} {path}")
 
         Assert.That(unregistered, Is.Empty, "Register the body type with addMetadata, so the deleted-repository gate can read it.")
+
+    /// ValidateIds must not know the body of the route that checks permission first.
+    [<Test>]
+    member _.TheRouteThatChecksPermissionFirstRegistersNoBodyType() =
+        let registered =
+            startupRoutes ()
+            |> List.filter (fun (_, path, _) -> path = routeThatChecksDeletionAfterPermission)
+
+        Assert.That(registered, Is.EqualTo [ "POST", routeThatChecksDeletionAfterPermission, (None: string option) ])
 
     /// Every route whose body names a repository by RepositoryId gets the deleted-repository gate.
     [<Test>]

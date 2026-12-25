@@ -3,6 +3,13 @@ WORKDIR /src
 
 # Cache the Grace Server project graph restore separately from source changes.
 COPY ["nuget.config", "nuget.config"]
+# Temporary: this build has no GitHub Packages credentials, so download the pinned Orleans Cosmos package, check its
+# SHA-256, and point the image's copy of the "github" source at that folder. The name keeps its package source mapping.
+# Keep sha256sum here: the classic Docker builder accepts ADD --checksum but ignores a mismatch.
+RUN mkdir /nuget-local \
+    && curl --fail --silent --show-error --output /nuget-local/microsoft.orleans.persistence.cosmos.10.4.2-hpk.1.nupkg https://woodlakefoundry.blob.core.windows.net/nuget/microsoft.orleans.persistence.cosmos.10.4.2-hpk.1.nupkg \
+    && echo "ae33394dc2e20744a3cc59f820dfe5234b1c672cafae2c1505caa9aaa6e3e17f  /nuget-local/microsoft.orleans.persistence.cosmos.10.4.2-hpk.1.nupkg" | sha256sum --check --strict - \
+    && dotnet nuget update source github --source /nuget-local --configfile nuget.config
 COPY ["Directory.Build.props", "Directory.Build.props"]
 COPY ["Grace.Types/Grace.Types.fsproj", "Grace.Types/"]
 COPY ["Grace.Operations.Data/Grace.Operations.Data.fsproj", "Grace.Operations.Data/"]

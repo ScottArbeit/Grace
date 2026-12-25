@@ -1082,7 +1082,7 @@ type DiffOwnershipTests() =
                     let target =
                         ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDirectoryVersionActor> (fun methodInfo _ ->
                             match methodInfo.Name with
-                            | "GetRecursiveDirectoryVersions" -> box (Task.FromResult [| dto |])
+                            | "GetRecursiveDirectoryVersions" -> box (Task.FromResult(Orleans.Concurrency.Immutable [| dto |]))
                             | name -> failwith $"Unexpected directory call {name}")
 
                     box (ActorTestHarness.turnGated<IGatedDirectoryVersionActor> turns (GrainId.Create("directoryversion", string id)) target)
