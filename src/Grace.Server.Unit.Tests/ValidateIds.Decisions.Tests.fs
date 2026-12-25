@@ -488,6 +488,7 @@ type DeletedRepositoryGateCoverageTests() =
     /// POST routes that register no body type, because their body has no RepositoryId property.
     let routesWithoutRepositoryBody =
         set [ "/admin/manifest-contribution/repair"
+              "/admin/usage/scopes/list"
               "/admin/deleteAllFromCosmosDB"
               "/admin/deleteAllRemindersFromCosmosDB" ]
 

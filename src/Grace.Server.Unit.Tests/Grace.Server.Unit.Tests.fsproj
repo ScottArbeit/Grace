@@ -104,6 +104,7 @@
     <Compile Include="ManifestContributionDiagnosis.Server.Tests.fs" />
     <Compile Include="ManifestContributionRepair.Server.Tests.fs" />
     <Compile Include="ManifestHolderComparison.Server.Tests.fs" />
+    <Compile Include="UsageScopeListing.Server.Tests.fs" />
     <Compile Include="RepositoryCounterRecentResult.Server.Tests.fs" />
     <Compile Include="Reference.Actor.Tests.fs" />
     <Compile Include="SaveBoundary.Actor.Tests.fs" />

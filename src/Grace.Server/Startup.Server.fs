@@ -2068,6 +2068,9 @@ module Application =
                                route "/manifest-contribution/compare" (composeHandlers requireSystemAdmin ManifestHolderComparison.Compare)
 
                                route "/manifest-contribution/repair" (composeHandlers requireSystemAdmin ManifestContributionRepair.Repair)
+
+                               // The body names Owners to list, not one Repository, so it registers no body type.
+                               route "/usage/scopes/list" (composeHandlers requireSystemAdmin UsageScopeListing.List)
 #if DEBUG
                                route "/deleteAllFromCosmosDB" (composeHandlers requireSystemAdmin Storage.DeleteAllFromCosmosDB)
                                route "/deleteAllRemindersFromCosmosDB" (composeHandlers requireSystemAdmin Storage.DeleteAllRemindersFromCosmosDB)

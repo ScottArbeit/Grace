@@ -1080,6 +1080,132 @@ foreach ($file in Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.response')
                 Directory.Delete(root, true)
         }
 
+/// Runs one request to an internal admin route in a grain test, over the test's own grains and Cosmos container.
+module AdminRouteRequest =
+
+    /// Runs `body` with a signed-in request. `grant` is the caller's role and its scope, and without one the caller isn't
+    /// signed in. The role `unavailable` makes the permission check fail. Call it only from a grain test, because it
+    /// replaces the server's process-wide grains and container.
+    let run
+        (grant: (string * Scope) option)
+        (requestAborted: CancellationToken)
+        (addServices: IServiceCollection -> unit)
+        (factory: Orleans.IGrainFactory)
+        (container: Container)
+        (body: HttpContext -> Task)
+        =
+        task {
+            let principal = { PrincipalType = PrincipalType.User; PrincipalId = "operator" }
+
+            let assignmentsAt scope =
+                match grant with
+                | Some ("unavailable", _) -> raise (TimeoutException "private detail")
+                | Some (roleId, grantedScope) when grantedScope = scope ->
+                    [
+                        {
+                            Principal = principal
+                            Scope = scope
+                            RoleId = roleId
+                            Source = "test"
+                            SourceDetail = None
+                            CreatedAt = Instant.FromUnixTimeSeconds 1L
+                        }
+                    ]
+                | _ -> []
+
+            let registrations =
+                ServiceCollection()
+                    .AddLogging()
+                    .AddRouting()
+                    .AddSingleton<Diagnostics.DiagnosticListener>(new Diagnostics.DiagnosticListener "admin-route")
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                    .AddSingleton<IGracePermissionEvaluator>(
+                        GracePermissionEvaluator((fun (scope, _) -> Task.FromResult(assignmentsAt scope)), (fun _ -> Task.FromResult []))
+                    )
+
+
+            addServices registrations
+            use services = registrations.BuildServiceProvider()
+            let context = DefaultHttpContext()
+            context.RequestServices <- services
+            context.RequestAborted <- requestAborted
+            context.Response.Body <- new MemoryStream()
+            context.Items[ Constants.CorrelationId ] <- "admin-route"
+
+            if grant.IsSome then
+                context.User <-
+                    ClaimsPrincipal(
+                        ClaimsIdentity(
+                            [
+                                Claim(PrincipalMapper.GraceUserIdClaim, principal.PrincipalId)
+                            ],
+                            "test"
+                        )
+                    )
+
+            do!
+                ActorTestHarness.withActorContext factory (fun () ->
+                    task {
+                        let previousFactory = ApplicationContext.grainFactory
+                        let previousContainer = ApplicationContext.cosmosContainer
+                        let previousLoggerFactory = ApplicationContext.loggerFactory
+                        ApplicationContext.grainFactory <- factory
+                        ApplicationContext.cosmosContainer <- container
+                        ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
+
+                        try
+                            do! body context
+                        finally
+                            ApplicationContext.grainFactory <- previousFactory
+                            ApplicationContext.cosmosContainer <- previousContainer
+                            ApplicationContext.loggerFactory <- previousLoggerFactory
+                    }
+                    :> Task)
+        }
+
+    /// Sends one JSON body through routing, the real ValidateIds middleware and the endpoints that Startup registers, in
+    /// Startup's order. Returns the status and the response text. Startup's constructor reads the pub-sub provider from
+    /// the environment, which the grain test process doesn't set, so it is named here only while the constructor runs.
+    let send (path: string) (body: string) (context: HttpContext) =
+        task {
+            let endpoints =
+                let pubSubSystem = Constants.EnvironmentVariables.GracePubSubSystem
+                let previousPubSubSystem = Environment.GetEnvironmentVariable pubSubSystem
+                let previousConfiguration = ApplicationContext.Configuration()
+
+                try
+                    Environment.SetEnvironmentVariable(pubSubSystem, "none")
+                    let startup = Application.Startup(ConfigurationBuilder().Build())
+
+                    typeof<Application.Startup>
+                        .GetField("endpoints", BindingFlags.Instance ||| BindingFlags.NonPublic)
+                        .GetValue(startup)
+                    :?> Routers.Endpoint list
+                finally
+                    Environment.SetEnvironmentVariable(pubSubSystem, previousPubSubSystem)
+                    ApplicationContext.setConfiguration previousConfiguration
+
+            let pipeline =
+                ApplicationBuilder(context.RequestServices)
+                    .UseRouting()
+                    .UseMiddleware<ValidateIdsMiddleware>()
+                    .UseEndpoints(fun builder -> builder.MapGiraffeEndpoints endpoints)
+                    .Build()
+
+            context.Request.Method <- "POST"
+            context.Request.Path <- PathString path
+            context.Request.ContentType <- "application/json"
+            context.Request.Body <- new MemoryStream(Text.Encoding.UTF8.GetBytes body)
+
+            // The web host starts an activity for each request, and Grace's 400 answers add tags to it.
+            use activity = new Diagnostics.Activity "request"
+            activity.Start() |> ignore
+            do! pipeline.Invoke context
+            let sent = context.Response.Body :?> MemoryStream
+            return context.Response.StatusCode, Text.Encoding.UTF8.GetString(sent.ToArray())
+        }
+
 /// One Repository's stored counters, relationships and Library control, served to the production reads. Counters load
 /// through the real counter grain. A Cosmos write, an unexpected grain and any counter call except `Get` throw.
 type ProductionComparisonRecords(repositoryId: RepositoryId, counterPages: ManifestAddress list list) =
@@ -1305,77 +1431,17 @@ type ProductionComparisonRecords(repositoryId: RepositoryId, counterPages: Manif
     /// Runs `body` with a request over these records. `grant` is the caller's role and its scope; without one the caller
     /// isn't signed in. Call it only from a grain test, because it replaces the server's process-wide grains and container.
     member this.WithRequest (grant: (string * Scope) option) (requestAborted: CancellationToken) (body: HttpContext -> Task) =
-        task {
-            let principal = { PrincipalType = PrincipalType.User; PrincipalId = "operator" }
-
-            let assignmentsAt scope =
-                match grant with
-                | Some ("unavailable", _) -> raise (TimeoutException "private detail")
-                | Some (roleId, grantedScope) when grantedScope = scope ->
-                    [
-                        {
-                            Principal = principal
-                            Scope = scope
-                            RoleId = roleId
-                            Source = "test"
-                            SourceDetail = None
-                            CreatedAt = Instant.FromUnixTimeSeconds 1L
-                        }
-                    ]
-                | _ -> []
-
-            use services =
-                ServiceCollection()
-                    .AddLogging()
-                    .AddRouting()
-                    .AddSingleton<Diagnostics.DiagnosticListener>(new Diagnostics.DiagnosticListener "manifest-holder-comparison")
-                    .AddGiraffe()
-                    .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+        AdminRouteRequest.run
+            grant
+            requestAborted
+            (fun services ->
+                services
                     .AddSingleton<IRepositoryCounterRecentResult>(recentResults)
-                    .AddSingleton<IGracePermissionEvaluator>(
-                        GracePermissionEvaluator((fun (scope, _) -> Task.FromResult(assignmentsAt scope)), (fun _ -> Task.FromResult []))
-                    )
                     .AddKeyedSingleton<IGrainStorage>(LibraryRecords.ControlStorageName, libraryStorage)
-                    .BuildServiceProvider()
-
-            let context = DefaultHttpContext()
-            context.RequestServices <- services
-            context.RequestAborted <- requestAborted
-            context.Response.Body <- new MemoryStream()
-            context.Items[ Constants.CorrelationId ] <- "manifest-holder-comparison"
-
-            if grant.IsSome then
-                context.User <-
-                    ClaimsPrincipal(
-                        ClaimsIdentity(
-                            [
-                                Claim(PrincipalMapper.GraceUserIdClaim, principal.PrincipalId)
-                            ],
-                            "test"
-                        )
-                    )
-
-            let factory = this.GrainFactory
-
-            do!
-                ActorTestHarness.withActorContext factory (fun () ->
-                    task {
-                        let previousFactory = ApplicationContext.grainFactory
-                        let previousContainer = ApplicationContext.cosmosContainer
-                        let previousLoggerFactory = ApplicationContext.loggerFactory
-                        ApplicationContext.grainFactory <- factory
-                        ApplicationContext.cosmosContainer <- this.Container
-                        ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
-
-                        try
-                            do! body context
-                        finally
-                            ApplicationContext.grainFactory <- previousFactory
-                            ApplicationContext.cosmosContainer <- previousContainer
-                            ApplicationContext.loggerFactory <- previousLoggerFactory
-                    }
-                    :> Task)
-        }
+                |> ignore)
+            this.GrainFactory
+            this.Container
+            body
 
 /// Runs the comparison as a request would, through the production Cosmos queries, Library control read, diagnosis
 /// counter proxy and real counter grain.
@@ -1444,9 +1510,7 @@ type ManifestHolderComparisonProductionTests() =
     let assertCounted (records: ProductionComparisonRecords) (report: ComparisonReport) =
         Assert.That(report.Reads.Total, Is.EqualTo(records.Reads.Count + records.LibraryControlReads))
 
-    /// Sends one request through routing, the real ValidateIds middleware and the endpoints that Startup registers, in
-    /// Startup's order. Returns the status, and the response text. Startup's constructor reads the pub-sub provider from
-    /// the environment, which the grain test process doesn't set, so it is named here only while the constructor runs.
+    /// Sends one request through `AdminRouteRequest.send` over these records. Returns the status and the response text.
     let sendTo (path: string) (records: ProductionComparisonRecords) grant requestAborted (body: string) =
         task {
             let mutable response = 0, String.Empty
@@ -1454,41 +1518,8 @@ type ManifestHolderComparisonProductionTests() =
             do!
                 records.WithRequest grant requestAborted (fun context ->
                     task {
-                        let endpoints =
-                            let pubSubSystem = Constants.EnvironmentVariables.GracePubSubSystem
-                            let previousPubSubSystem = Environment.GetEnvironmentVariable pubSubSystem
-                            let previousConfiguration = ApplicationContext.Configuration()
-
-                            try
-                                Environment.SetEnvironmentVariable(pubSubSystem, "none")
-                                let startup = Application.Startup(ConfigurationBuilder().Build())
-
-                                typeof<Application.Startup>
-                                    .GetField("endpoints", BindingFlags.Instance ||| BindingFlags.NonPublic)
-                                    .GetValue(startup)
-                                :?> Routers.Endpoint list
-                            finally
-                                Environment.SetEnvironmentVariable(pubSubSystem, previousPubSubSystem)
-                                ApplicationContext.setConfiguration previousConfiguration
-
-                        let pipeline =
-                            ApplicationBuilder(context.RequestServices)
-                                .UseRouting()
-                                .UseMiddleware<ValidateIdsMiddleware>()
-                                .UseEndpoints(fun builder -> builder.MapGiraffeEndpoints endpoints)
-                                .Build()
-
-                        context.Request.Method <- "POST"
-                        context.Request.Path <- PathString path
-                        context.Request.ContentType <- "application/json"
-                        context.Request.Body <- new MemoryStream(Text.Encoding.UTF8.GetBytes body)
-
-                        // The web host starts an activity for each request, and Grace's 400 answers add tags to it.
-                        use activity = new Diagnostics.Activity "request"
-                        activity.Start() |> ignore
-                        do! pipeline.Invoke context
-                        let sent = context.Response.Body :?> MemoryStream
-                        response <- context.Response.StatusCode, Text.Encoding.UTF8.GetString(sent.ToArray())
+                        let! answer = AdminRouteRequest.send path body context
+                        response <- answer
                     })
 
             return response
