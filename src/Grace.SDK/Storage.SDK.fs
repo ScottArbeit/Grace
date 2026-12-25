@@ -469,6 +469,10 @@ module Storage =
     [<Literal>]
     let private SlowestContentBlockUploadRate = 8192.0
 
+    /// Extra time for a small request that Grace sends while other ContentBlocks of the file upload. On a slow link the
+    /// request waits behind their bytes: three blocks of 700 KB take 17 seconds at 1 Mbps.
+    let private timeToShareLink = TimeSpan.FromSeconds 60.0
+
     /// Uploads an encoded ContentBlock payload directly to object storage and returns its placement metadata.
     let SaveContentBlockToObjectStorage (contentBlockAddress: ContentBlockAddress) (payload: byte array) (blobUriWithSasToken: Uri) correlationId =
         task {
@@ -586,6 +590,7 @@ module Storage =
                 | ObjectStorageProvider.Unknown -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId)
                 | ObjectStorageProvider.AzureBlobStorage ->
                     let httpClient = ClientIdentity.getHttpClient parameters.CorrelationId
+                    httpClient.Timeout <- httpClient.Timeout + timeToShareLink
                     do! Auth.addAuthorizationHeader httpClient
                     let serviceUrl = $"{Current().ServerUri}/storage/getContentBlockUploadUri"
                     let jsonContent = createJsonContent parameters
@@ -677,10 +682,9 @@ module Storage =
 
     /// Confirms the object-storage placement for a ContentBlock payload uploaded by the SDK.
     let ConfirmContentBlockUpload (parameters: ConfirmContentBlockUploadParameters) =
-        Common.postServer<ConfirmContentBlockUploadParameters, UploadSessionDecision> (
-            parameters |> Common.ensureCorrelationIdIsSet,
-            "storage/confirmContentBlockUpload"
-        )
+        Common.postServerWithExtraTime<ConfirmContentBlockUploadParameters, UploadSessionDecision>
+            timeToShareLink
+            (parameters |> Common.ensureCorrelationIdIsSet, "storage/confirmContentBlockUpload")
 
     /// Finalizes a manifest upload session after all reused and uploaded blocks are accounted for. The server reads back and
     /// verifies every block of the file first, so the response may take an extra second per MiB.
