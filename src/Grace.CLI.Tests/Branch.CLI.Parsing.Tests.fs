@@ -301,6 +301,123 @@ module BranchCommandParsingTests =
                         blake3Hash |]
         |> ignore
 
+    /// Parses one Branch command with a message, without running the command.
+    let private parseWithMessage commandName message =
+        assertParses [| "branch"
+                        commandName
+                        "--message"
+                        message
+                        "--correlation-id"
+                        "message-validation" |]
+
+    /// Asserts that validation refuses the parsed message with the expected text.
+    let private assertMessageRefused expected parseResult =
+        match Branch.CommonValidations parseResult with
+        | Ok _ -> Assert.Fail("Expected validation to refuse the message.")
+        | Error error -> error.Error |> should equal expected
+
+    /// Asserts that validation accepts the parsed message.
+    let private assertMessageAccepted parseResult =
+        match Branch.CommonValidations parseResult with
+        | Ok _ -> ()
+        | Error error -> Assert.Fail(error.Error)
+
+    /// Verifies that commands with an optional message pass validation when it is left out.
+    [<TestCase("save")>]
+    [<TestCase("checkpoint")>]
+    [<TestCase("assign")>]
+    let ``branch commands with an optional message accept leaving it out`` commandName =
+        assertParses [| "branch"; commandName |]
+        |> assertMessageAccepted
+
+    /// Verifies that promote refuses to run without a message.
+    [<Test>]
+    let ``branch promote refuses to run without a message`` () =
+        let parseResult =
+            assertParses [| "branch"
+                            "promote"
+                            "--correlation-id"
+                            "message-validation" |]
+
+        match Branch.requireMessage parseResult with
+        | Ok _ -> Assert.Fail("Expected promote to refuse a missing message.")
+        | Error error ->
+            error.Error
+            |> should equal "A message is required for this reference."
+
+    /// Verifies that promote runs with a message.
+    [<Test>]
+    let ``branch promote accepts a supplied message`` () =
+        match Branch.requireMessage (parseWithMessage "promote" "Release 5") with
+        | Ok _ -> ()
+        | Error error -> Assert.Fail(error.Error)
+
+    /// Verifies that promote's schema and examples can be requested without a message.
+    [<TestCase("--schema")>]
+    [<TestCase("--examples")>]
+    let ``branch promote introspection parses without a message`` introspectionOption =
+        assertParses [| "branch"
+                        "promote"
+                        introspectionOption |]
+        |> ignore
+
+    /// Verifies that commands requiring a message stop at the parser when it is left out.
+    [<TestCase("commit")>]
+    [<TestCase("tag")>]
+    [<TestCase("create-external")>]
+    let ``branch commands that require a message refuse leaving it out`` commandName =
+        let parseResult = assertDoesNotParse [| "branch"; commandName |]
+
+        parseResult.Errors
+        |> Seq.map (fun error -> error.Message)
+        |> should contain "Option '--message' is required."
+
+    /// Verifies that a message supplied as blank text is refused, even where the message is optional.
+    [<Test>]
+    let ``branch commands refuse a message supplied as blank text``
+        ([<Values("save", "checkpoint", "assign", "promote", "commit", "tag", "create-external")>] commandName: string)
+        ([<Values("", "   ")>] message: string)
+        =
+        parseWithMessage commandName message
+        |> assertMessageRefused "A message is required for this reference."
+
+    /// Verifies the 2048-character limit, which doesn't count surrounding whitespace.
+    [<TestCase("save")>]
+    [<TestCase("checkpoint")>]
+    [<TestCase("assign")>]
+    [<TestCase("promote")>]
+    [<TestCase("commit")>]
+    [<TestCase("tag")>]
+    [<TestCase("create-external")>]
+    let ``branch commands accept 2048 message characters and refuse 2049`` commandName =
+        let longest = String('a', 2048)
+
+        parseWithMessage commandName longest
+        |> assertMessageAccepted
+
+        parseWithMessage commandName $"  {longest}  "
+        |> assertMessageAccepted
+
+        parseWithMessage commandName $"{longest}a"
+        |> assertMessageRefused "The provided string is longer than allowed."
+
+    /// Verifies that a message left out stays empty and that supplied text is still cleaned.
+    [<TestCase("", "")>]
+    [<TestCase("  first line  \r\nsecond line  ", "first line\nsecond line")>]
+    let ``branch message cleaning returns the text to store`` (message: string) (expected: string) =
+        match Branch.validateAndCleanMessage message "message-validation" with
+        | Ok cleaned -> cleaned |> should equal expected
+        | Error error -> Assert.Fail(error.Error)
+
+    /// Verifies that message cleaning still refuses control characters.
+    [<Test>]
+    let ``branch message cleaning refuses control characters`` () =
+        match Branch.validateAndCleanMessage "first\u0001second" "message-validation" with
+        | Ok _ -> Assert.Fail("Expected the control character to be refused.")
+        | Error error ->
+            error.Error
+            |> should equal "Message contains disallowed control characters."
+
     /// Verifies every public Branch Reference producer accepts and preserves an explicit retry identity.
     [<Test>]
     let ``branch reference producers preserve explicit reference identity`` () =
