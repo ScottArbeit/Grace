@@ -24,17 +24,18 @@ module internal LibraryManifestUpload =
         (prepared: LibraryContentPreparationDto)
         correlationId
         =
-        task {
-            /// Use the same prepared session for both storage calls.
-            let scoped (parameters: #UploadSessionStorageParameters) =
-                parameters.OwnerId <- string configuration.OwnerId
-                parameters.OrganizationId <- string configuration.OrganizationId
-                parameters.RepositoryId <- string configuration.RepositoryId
-                parameters.UploadSessionId <- prepared.UploadSessionId
-                parameters.AuthorizedScope <- prepared.AuthorizedScope
-                parameters.CorrelationId <- correlationId
-                parameters
+        /// Use the same prepared session for both storage calls. This generic helper stays outside the task because a Debug build
+        /// can't statically compile a task that defines one (FS3511).
+        let scoped (parameters: #UploadSessionStorageParameters) =
+            parameters.OwnerId <- string configuration.OwnerId
+            parameters.OrganizationId <- string configuration.OrganizationId
+            parameters.RepositoryId <- string configuration.RepositoryId
+            parameters.UploadSessionId <- prepared.UploadSessionId
+            parameters.AuthorizedScope <- prepared.AuthorizedScope
+            parameters.CorrelationId <- correlationId
+            parameters
 
+        task {
             /// Reject a new operation, a changed binding, or a snapshot for other content.
             let verified expectedId (result: GraceResult<UploadSessionDecision>) =
                 let decision =
