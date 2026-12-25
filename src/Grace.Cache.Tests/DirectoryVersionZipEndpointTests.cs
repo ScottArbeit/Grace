@@ -124,7 +124,10 @@ public sealed class DirectoryVersionZipEndpointTests
         Assert.That(response.StatusCode, state == "Staging" ? Is.EqualTo(HttpStatusCode.OK) : Is.EqualTo(HttpStatusCode.NotFound));
 
         if (state != "Staging")
+        {
             Assert.That(await response.Content.ReadAsByteArrayAsync(), Is.Empty);
+            Assert.That(fixture.Snapshot(), Is.EqualTo(before));
+        }
     }
 
     /// <summary>Confirms missing required locations fail startup without creating a database, root, schema, or lock.</summary>
