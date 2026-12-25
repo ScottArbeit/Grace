@@ -55,7 +55,8 @@ module ReminderCommandTests =
         :: (options
             |> List.collect (fun (name, value) -> [ name; value ]))
 
-    /// Runs create with a made-up answer in place of the request. Returns the exit code, stdout and the parameters sent.
+    /// Runs create with a made-up answer in place of the request. Returns the exit code, stdout, the parameters sent,
+    /// and whether the progress display was running when the request was made.
     let private runCreate (extraArguments: string list) (answer: GraceResult<string>) =
         let parseResult =
             parse (
@@ -66,9 +67,13 @@ module ReminderCommandTests =
         parseResult.Errors.Count |> should equal 0
         let sent = ResizeArray<CreateReminderParameters>()
 
-        /// Records the parameters and gives the made-up answer.
+        let mutable progressShown = false
+
+        /// Records the parameters and gives the made-up answer. The progress display may write to a console this test
+        /// can't capture, so look for it among the callers instead.
         let send parameters =
             sent.Add parameters
+            progressShown <- Environment.StackTrace.Contains("Spectre.Console.Progress", StringComparison.Ordinal)
             Task.FromResult answer
 
         // Spectre binds the shared progress display to the console in use when Common loads, so load it before redirecting.
@@ -89,7 +94,7 @@ module ReminderCommandTests =
                     .GetResult()
 
             sent.Count |> should equal 1
-            exitCode, writer.ToString(), sent[0]
+            exitCode, writer.ToString(), sent[0], progressShown
         finally
             Console.SetOut(originalOut)
             AnsiConsole.Console <- originalAnsiConsole
@@ -103,7 +108,7 @@ module ReminderCommandTests =
     /// Verifies that create sends every value given on the command line.
     [<Test>]
     let ``reminder create sends the values it was given`` () =
-        let exitCode, _, parameters =
+        let exitCode, _, parameters, _ =
             runCreate
                 [
                     "--state-json"
@@ -136,7 +141,7 @@ module ReminderCommandTests =
     /// Verifies that leaving out the optional state sends an empty string.
     [<Test>]
     let ``reminder create sends empty state when none is given`` () =
-        let _, _, parameters = runCreate [ "--output"; "Silent" ] created
+        let _, _, parameters, _ = runCreate [ "--output"; "Silent" ] created
 
         parameters.StateJson |> should equal String.Empty
 
@@ -144,19 +149,20 @@ module ReminderCommandTests =
     /// Verbose output isn't run here, because it looks for a configuration file in every directory above the test.
     [<Test>]
     let ``reminder create prints the confirmation once`` () =
-        let exitCode, stdout, _ = runCreate [ "--output"; "Normal" ] created
+        let exitCode, stdout, _, progressShown = runCreate [ "--output"; "Normal" ] created
         exitCode |> should equal 0
         occurrences confirmation stdout |> should equal 1
+        progressShown |> should equal true
 
     /// Verifies that quiet output stays empty and JSON output is one document holding the confirmation.
     [<Test>]
     let ``reminder create keeps Minimal, Silent and JSON output free of extra text`` () =
         for output in [ "Minimal"; "Silent" ] do
-            let exitCode, stdout, _ = runCreate [ "--output"; output ] created
+            let exitCode, stdout, _, _ = runCreate [ "--output"; output ] created
             exitCode |> should equal 0
             stdout |> should equal String.Empty
 
-        let exitCode, stdout, _ = runCreate [ "--output"; "Json" ] created
+        let exitCode, stdout, _, _ = runCreate [ "--output"; "Json" ] created
         exitCode |> should equal 0
         use json = JsonDocument.Parse(stdout)
 
@@ -166,10 +172,29 @@ module ReminderCommandTests =
             .GetString()
         |> should equal confirmation
 
+    /// Verifies that --select asks for JSON whatever the output format is, so stdout is one JSON document and no progress
+    /// shows. The confirmation is plain text with no ReminderId property, so a created Reminder still gives a projection error.
+    [<Test>]
+    let ``reminder create with select prints only JSON``
+        ([<Values("default", "Normal", "Verbose")>] output: string)
+        ([<Values("created", "rejected")>] answer: string)
+        =
+        let outputArguments = if output = "default" then [] else [ "--output"; output ]
+        let expectedError = if answer = "created" then "ReminderId" else "The server said no."
+
+        let exitCode, stdout, _, progressShown = runCreate (outputArguments @ [ "--select"; "ReminderId" ]) (if answer = "created" then created else rejected)
+
+        progressShown |> should equal false
+        exitCode |> should equal -1
+        use json = JsonDocument.Parse(stdout)
+
+        json.RootElement.GetProperty("Error").GetString()
+        |> should contain expectedError
+
     /// Verifies that a rejected request prints its error and no confirmation.
     [<Test>]
     let ``reminder create prints only the error when the server rejects it`` () =
-        let exitCode, stdout, _ = runCreate [ "--output"; "Normal" ] rejected
+        let exitCode, stdout, _, _ = runCreate [ "--output"; "Normal" ] rejected
         exitCode |> should equal -1
 
         occurrences "The server said no." stdout

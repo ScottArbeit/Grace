@@ -540,9 +540,14 @@ module Admin =
         // Create subcommand
         /// Runs the create command, sending the request with the given function and printing the server's confirmation.
         let internal createHandlerWith (createReminder: CreateReminderParameters -> Task<GraceResult<String>>) (parseResult: ParseResult) =
+            // --select asks for JSON even when the output format is Normal or Verbose, so nothing else may reach stdout.
+            let showText =
+                (parseResult |> hasOutput)
+                && not (parseResult |> json)
+
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if showText && (parseResult |> verbose) then printParseResult parseResult
 
                     let validateIncomingParameters =
                         parseResult
@@ -572,7 +577,7 @@ module Admin =
                             )
 
                         let! result =
-                            if parseResult |> hasOutput then
+                            if showText then
                                 progress
                                     .Columns(progressColumns)
                                     .StartAsync(fun progressContext ->
@@ -586,7 +591,7 @@ module Admin =
                                 createReminder parameters
 
                         match result with
-                        | Ok graceReturnValue when parseResult |> hasOutput ->
+                        | Ok graceReturnValue when showText ->
                             // The server's confirmation holds the ReminderId that get, delete and reschedule need.
                             AnsiConsole.MarkupLine($"[{Colors.Highlighted}]{Markup.Escape(graceReturnValue.ReturnValue)}[/]")
                         | _ -> ()
