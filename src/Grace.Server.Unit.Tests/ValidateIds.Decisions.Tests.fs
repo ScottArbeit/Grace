@@ -356,6 +356,45 @@ type ValidateIdsDecisionsTests() =
             Assert.That(error, Is.EqualTo(Some expected))
         }
 
+    /// A create or lookup whose name ends with a newline gets that entity's invalid-name error before anything is resolved (#1788).
+    [<TestCase("Owner", "/owner/create")>]
+    [<TestCase("Owner", "/owner/get")>]
+    [<TestCase("Organization", "/organization/create")>]
+    [<TestCase("Organization", "/organization/get")>]
+    [<TestCase("Repository", "/repository/create")>]
+    [<TestCase("Repository", "/repository/get")>]
+    [<TestCase("Branch", "/branch/create")>]
+    [<TestCase("Branch", "/branch/get")>]
+    member _.FirstFormatErrorRejectsANameThatEndsWithANewline(entity: string, path: string) =
+        task {
+            let nameFor kind = if kind = entity then "acme\n" else "acme"
+
+            let body =
+                BodyWithAllEntityProperties(
+                    OwnerId = Guid.NewGuid().ToString(),
+                    OwnerName = nameFor "Owner",
+                    OrganizationId = Guid.NewGuid().ToString(),
+                    OrganizationName = nameFor "Organization",
+                    RepositoryId = Guid.NewGuid().ToString(),
+                    RepositoryName = nameFor "Repository",
+                    BranchId = Guid.NewGuid().ToString(),
+                    BranchName = nameFor "Branch"
+                )
+
+            let properties = ValidateIdsDecisions.discoverEntityProperties typeof<BodyWithAllEntityProperties>
+            let! error = ValidateIdsDecisions.firstFormatError path properties body
+
+            let expected =
+                match entity with
+                | "Owner" -> OwnerError.getErrorMessage OwnerError.InvalidOwnerName
+                | "Organization" -> OrganizationError.getErrorMessage OrganizationError.InvalidOrganizationName
+                | "Repository" -> RepositoryError.getErrorMessage RepositoryError.InvalidRepositoryName
+                | "Branch" -> BranchError.getErrorMessage BranchError.InvalidBranchName
+                | _ -> failwith "Unexpected test case."
+
+            Assert.That(error, Is.EqualTo(Some expected))
+        }
+
     /// With more than one malformed entity, the first in Owner, Organization, Repository, Branch order is reported.
     [<Test>]
     member _.FirstFormatErrorReportsTheEarliestEntity() =
