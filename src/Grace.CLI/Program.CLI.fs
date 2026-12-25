@@ -893,42 +893,119 @@ module GraceCommand =
 
         rootCommand
 
+    /// Finds the argument that Grace reads as the top-level command or alias. Text after a standalone `--` is never a command.
+    let private tryFindTopLevelCommandIndex (args: string array) (isCaseInsensitive: bool) =
+        let comparison =
+            if isCaseInsensitive then
+                StringComparison.InvariantCultureIgnoreCase
+            else
+                StringComparison.InvariantCulture
+
+        /// Checks if a token is a global option whose value is the next argument.
+        let isOptionWithValue (token: string) =
+            token.Equals(OptionName.Output, comparison)
+            || token.Equals("-o", comparison)
+            || token.Equals(OptionName.CorrelationId, comparison)
+            || token.Equals("-c", comparison)
+            || token.Equals(OptionName.Source, comparison)
+            || token.Equals(OptionName.Select, comparison)
+
+        /// Skips options and their values until the first ordinary argument.
+        let rec loop index =
+            if index >= args.Length
+               || args[index] = ArgumentText.Separator then
+                None
+            elif args[index]
+                     .StartsWith("-", StringComparison.Ordinal) then
+                loop (if isOptionWithValue args[index] then index + 2 else index + 1)
+            else
+                Some index
+
+        loop 0
+
+    /// Replaces a built-in alias, such as `commit`, with the command it stands for.
+    let private expandAlias (args: string array) (isCaseInsensitive: bool) =
+        match tryFindTopLevelCommandIndex args isCaseInsensitive with
+        | Some index ->
+            let token = if isCaseInsensitive then args[ index ].ToLowerInvariant() else args[index]
+
+            match aliases.TryGetValue(token) with
+            | true, commandPath ->
+                Array.concat [ args[.. index - 1]
+                               Seq.toArray commandPath
+                               args[index + 1 ..] ]
+            | _ -> args
+        | None -> args
+
     /// Replaces option names typed in another case with the spelling Grace declares, and leaves every other argument exactly
-    /// as typed. When names are case-sensitive, only `--OUTPUT=value` changes.
+    /// as typed. When names are case-sensitive, only `--OUTPUT=value` changes. Expects arguments after alias expansion.
     ///
-    /// The declared names come from the root options and the requested top-level command. Those commands are built only when
-    /// a name typed with an uppercase letter isn't a root option, so ordinary input doesn't delay the start bar.
+    /// The declared names come from the root and from each command on the way to the selected one, so a value that names
+    /// some other command's option is left alone. A value that names one of these options is still read as that option.
+    /// Commands are built only when a name typed with an uppercase letter isn't a root option, so ordinary input doesn't
+    /// delay the start bar.
     let internal normalizeOptionNameCase (args: string array) (isCaseInsensitive: bool) =
         if isCaseInsensitive then
-            /// Lists every option name and alias a command and its subcommands declare.
-            let rec declaredNames (command: Command) =
-                seq {
-                    for option in command.Options do
-                        yield option.Name
-                        yield! option.Aliases
+            /// Lists an option's name and aliases.
+            let namesOf (option: Option) = Seq.append [ option.Name ] option.Aliases
 
-                    for subcommand in command.Subcommands do
-                        yield! declaredNames subcommand
-                }
+            /// Checks if a whole argument is an option's name. Only names starting with `--` ignore case.
+            let isNameOf (token: string) (option: Option) =
+                let comparison =
+                    if token.StartsWith("--", StringComparison.Ordinal) then
+                        StringComparison.OrdinalIgnoreCase
+                    else
+                        StringComparison.Ordinal
+
+                namesOf option
+                |> Seq.exists (fun name -> name.Equals(token, comparison))
+
+            /// Follows subcommand names from the given argument, collecting each command's options. It skips the argument
+            /// after an option that requires a value, because that value may also be a subcommand's name.
+            let rec optionsOnPath (options: Option list) (command: Command) index =
+                if index >= args.Length
+                   || args[index] = ArgumentText.Separator then
+                    options
+                else
+                    let token = args[index]
+
+                    match options |> List.tryFind (isNameOf token) with
+                    | Some option when option.Arity.MinimumNumberOfValues > 0 -> optionsOnPath options command (index + 2)
+                    | Some _ -> optionsOnPath options command (index + 1)
+                    | None ->
+                        let subcommand =
+                            command.Subcommands
+                            |> Seq.tryFind (fun subcommand ->
+                                subcommand.Name = token
+                                || subcommand.Aliases.Contains token)
+
+                        match subcommand with
+                        | Some subcommand -> optionsOnPath (options @ List.ofSeq subcommand.Options) subcommand (index + 1)
+                        | None -> optionsOnPath options command (index + 1)
+
+            let rootOptions =
+                lazy
+                    (createRootCommand []
+                     |> fun root -> List.ofSeq root.Options)
 
             let rootNames =
                 lazy
-                    (createRootCommand []
-                     |> declaredNames
+                    (rootOptions.Value
+                     |> Seq.collect namesOf
                      |> Seq.toArray)
 
             let commandNames =
                 lazy
-                    (tryGetTopLevelCommandFromArgs args true
-                     |> Option.map (fun token ->
-                         match aliases.TryGetValue(token.ToLowerInvariant()) with
-                         | true, commandPath -> Seq.head commandPath
-                         | _ -> token)
-                     |> Option.bind (fun token ->
+                    (tryFindTopLevelCommandIndex args true
+                     |> Option.bind (fun index ->
                          topLevelCommands
-                         |> Array.tryFind (fun (names, _) -> names |> Array.contains token))
-                     |> Option.map (fun (_, build) -> build () |> declaredNames |> Seq.toArray)
-                     |> Option.defaultValue Array.empty)
+                         |> Array.tryFind (fun (names, _) -> names |> Array.contains args[index])
+                         |> Option.map (fun (_, build) ->
+                             let command = build ()
+                             optionsOnPath (rootOptions.Value @ List.ofSeq command.Options) command (index + 1)))
+                     |> Option.defaultValue []
+                     |> Seq.collect namesOf
+                     |> Seq.toArray)
 
             /// Finds the declared spelling of a name in one list, preferring an exact match.
             let tryFind (name: string) (names: string array) =
@@ -1288,6 +1365,12 @@ module GraceCommand =
 
         normalizedArgs
 
+    /// Prepares typed arguments for parsing and history. It corrects the case of output values, expands a built-in alias, and
+    /// corrects the case of option names.
+    let internal normalizeArguments (args: string array) (isCaseInsensitive: bool) =
+        let withOutputValues = normalizeOutputArguments args isCaseInsensitive
+        normalizeOptionNameCase (expandAlias withOutputValues isCaseInsensitive) isCaseInsensitive
+
     /// Models feedback section values passed between the parser and program handlers.
     type FeedbackSection(action: HelpAction) =
         inherit SynchronousCommandLineAction()
@@ -1333,73 +1416,7 @@ module GraceCommand =
         let isCaseInsensitive = Environment.OSVersion.Platform = PlatformID.Win32NT
         let argvOriginal = args |> Array.copy
 
-        /// Normalizes Grace ids for args for history by keeping explicit scope values and clearing implicit child scopes.
-        let normalizeArgsForHistory (args: string array) =
-            if args.Length = 0 then
-                Array.empty<string>
-            else
-                /// Tries to map find top level command index and returns a GraceError instead of throwing on unsupported input.
-                let tryFindTopLevelCommandIndex (args: string array) =
-                    let comparison =
-                        if isCaseInsensitive then
-                            StringComparison.InvariantCultureIgnoreCase
-                        else
-                            StringComparison.InvariantCulture
-
-                    /// Evaluates is option with value against parsed options and command state.
-                    let isOptionWithValue (token: string) =
-                        token.Equals(OptionName.Output, comparison)
-                        || token.Equals("-o", comparison)
-                        || token.Equals(OptionName.CorrelationId, comparison)
-                        || token.Equals("-c", comparison)
-                        || token.Equals(OptionName.Source, comparison)
-                        || token.Equals(OptionName.Select, comparison)
-
-                    /// Defines root parser rec behavior for Grace CLI startup and help output.
-                    let rec loop index =
-                        if index >= args.Length then
-                            None
-                        else
-                            let token = args[index]
-
-                            if token = "--" then
-                                if index + 1 < args.Length then Some(index + 1) else None
-                            elif token.StartsWith("-", StringComparison.Ordinal) then
-                                let nextIndex = if isOptionWithValue token then index + 2 else index + 1
-                                loop nextIndex
-                            else
-                                Some index
-
-                    loop 0
-
-                let properCasedArgs = normalizeOptionNameCase args isCaseInsensitive
-
-                match tryFindTopLevelCommandIndex args with
-                | Some commandIndex ->
-                    let aliasToken =
-                        if isCaseInsensitive then
-                            args[ commandIndex ].ToLowerInvariant()
-                        else
-                            args[commandIndex]
-
-                    if aliases.ContainsKey(aliasToken) then
-                        let newArgs = List<string>()
-
-                        for token in properCasedArgs[0 .. commandIndex - 1] do
-                            newArgs.Add(token)
-
-                        for token in aliases[aliasToken] do
-                            newArgs.Add(token)
-
-                        for token in properCasedArgs[commandIndex + 1 ..] do
-                            newArgs.Add(token)
-
-                        newArgs.ToArray()
-                    else
-                        properCasedArgs
-                | None -> properCasedArgs
-
-        let mutable argvNormalized = normalizeArgsForHistory (normalizeOutputArguments args isCaseInsensitive)
+        let mutable argvNormalized = normalizeArguments args isCaseInsensitive
 
         // Draw the start bar now, before the command tree is built, when the arguments show the command will draw one.
         let earlyStartBanner = startBannerFromArgs argvNormalized configurationFileExists

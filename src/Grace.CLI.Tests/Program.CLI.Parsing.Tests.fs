@@ -662,25 +662,122 @@ module OptionNameCaseTests =
                 "Hello"
             )
                 .SetName("commit after a differently cased global option")
+            TestCaseData([| "commit"; "-m"; "--Force" |], "--Force")
+                .SetName("commit message that names another command's option")
+            TestCaseData(
+                [|
+                    "branch"
+                    "commit"
+                    "--Message"
+                    "--To-Branch-Name"
+                |],
+                "--To-Branch-Name"
+            )
+                .SetName("commit message after a differently cased option name")
+            TestCaseData(
+                [|
+                    "branch"
+                    "-c"
+                    "delete"
+                    "commit"
+                    "-m"
+                    "--Force"
+                |],
+                "--Force"
+            )
+                .SetName("commit after an option value that names another command")
+            TestCaseData(
+                [|
+                    "branch"
+                    "commit"
+                    "-m"
+                    "--Message=Hello"
+                |],
+                "Hello"
+            )
+                .SetName("the selected command's own option is still an option after -m")
         ]
 
     /// Verifies the message Grace's own commit command parses, without running the command.
     [<TestCaseSource(nameof commitMessages)>]
     let ``commit parses the message exactly as typed`` (args: string array) (expected: string) =
-        let normalized = GraceCommand.normalizeOptionNameCase args true
-
-        let normalized =
-            if normalized[0] = "commit" then
-                Array.append [| "branch" |] normalized
-            else
-                normalized
-
-        let parseResult = GraceCommand.fullRootCommand.Value.Parse(normalized)
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(GraceCommand.normalizeArguments args true)
 
         parseResult.Errors |> should be Empty
 
         Services.getValueByName<string> parseResult OptionName.Message
         |> should equal expected
+
+    /// Verifies every long option Grace declares still works in uppercase on the command that declares it.
+    [<Test>]
+    let ``every declared option name works in uppercase on its own command`` () =
+        let rec check (path: string array) (command: Command) =
+            [
+                for option in command.Options do
+                    for name in Seq.append [ option.Name ] option.Aliases do
+                        if name.StartsWith("--", StringComparison.Ordinal) then
+                            let actual = GraceCommand.normalizeArguments (Array.append path [| name.ToUpperInvariant() |]) true
+
+                            if actual <> Array.append path [| name |] then
+                                yield $"""{String.Join(" ", path)} {name}: got {String.Join(" ", actual)}"""
+
+                for subcommand in command.Subcommands do
+                    yield! check (Array.append path [| subcommand.Name |]) subcommand
+            ]
+
+        check Array.empty GraceCommand.fullRootCommand.Value
+        |> should be Empty
+
+    let private aliasCases =
+        [
+            TestCaseData([| "Commit"; "-m"; "Hi" |], [| "branch"; "commit"; "-m"; "Hi" |])
+                .SetName("a leading alias expands")
+            TestCaseData(
+                [| "--Output"; "json"; "status" |],
+                [|
+                    "--output"
+                    "Json"
+                    "branch"
+                    "status"
+                |]
+            )
+                .SetName("an alias after a global option expands")
+            TestCaseData([| "status"; "--"; "Commit" |], [| "branch"; "status"; "--"; "Commit" |])
+                .SetName("only the alias before the separator expands")
+            TestCaseData([| "--"; "commit" |], [| "--"; "commit" |])
+                .SetName("an alias name after a leading separator is text")
+            TestCaseData(
+                [|
+                    "--output"
+                    "Json"
+                    "--"
+                    "Status"
+                    "--Force"
+                |],
+                [|
+                    "--output"
+                    "Json"
+                    "--"
+                    "Status"
+                    "--Force"
+                |]
+            )
+                .SetName("an alias name after an option and a separator is text")
+            TestCaseData([| "branch"; "commit"; "-m"; "status" |], [| "branch"; "commit"; "-m"; "status" |])
+                .SetName("an alias name used as a message is text")
+        ]
+
+    /// Verifies built-in aliases expand only where Grace reads a command, on both platform policies.
+    [<TestCaseSource(nameof aliasCases)>]
+    let ``aliases expand only before the separator`` (args: string array) (expected: string array) =
+        GraceCommand.normalizeArguments args true
+        |> should equal expected
+
+    /// Verifies platforms with case-sensitive names also leave text after the separator alone.
+    [<Test>]
+    let ``case-sensitive policy leaves an alias name after the separator`` () =
+        GraceCommand.normalizeArguments [| "--"; "commit" |] false
+        |> should equal [| "--"; "commit" |]
 
     /// Verifies help and version still work in any case, since the root command declares them.
     [<TestCase("--HELP", "--help")>]
