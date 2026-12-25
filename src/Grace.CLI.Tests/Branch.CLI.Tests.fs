@@ -3392,3 +3392,104 @@ module BranchCommandTests =
 
         document.RootElement.GetString()
         |> should equal "src/App.fs"
+
+    /// Builds one Reference in the listed Branch, created the given number of minutes after a fixed time.
+    let private listedReference referenceType (text: string) minutes =
+        { referenceDto (ReferenceId.NewGuid()) with
+            BranchId = branchId
+            ReferenceType = referenceType
+            ReferenceText = ReferenceText text
+            CreatedAt =
+                Instant.FromUtc(2026, 1, 1, 0, 0)
+                + Duration.FromMinutes(int64 minutes)
+        }
+
+    /// Merges the References as get-checkpoints does and renders them, without the full command line, configuration, or a server.
+    let private renderCheckpoints outputFormat maxCount checkpoints commits =
+        let command = System.CommandLine.Command("get-checkpoints")
+        command.Options.Add(Common.Options.output)
+        let parseResult = command.Parse([| "--output"; outputFormat |])
+
+        captureOutput (fun () ->
+            let references = Branch.newestCheckpointsAndCommits maxCount checkpoints commits
+            let branch = { BranchDto.Default with BranchId = branchId; BranchName = BranchName "small-branch" }
+
+            Ok(GraceReturnValue.Create (branch, references) correlationId)
+            |> Branch.renderReferencesOutput parseResult "Checkpoints")
+
+    /// Reads the ReferenceIds, in order, from the (BranchDto, ReferenceDto array) pair in JSON output.
+    let private jsonReferenceIds (output: string) =
+        use document = JsonDocument.Parse(output)
+        let returnValue = document.RootElement.GetProperty("ReturnValue")
+
+        returnValue.GetArrayLength() |> should equal 2
+
+        returnValue[ 0 ].GetProperty("BranchId").GetGuid()
+        |> should equal branchId
+
+        returnValue[ 1 ].EnumerateArray()
+        |> Seq.map (fun reference -> reference.GetProperty("ReferenceId").GetGuid())
+        |> Seq.toArray
+
+    /// Verifies that a Branch with fewer References than max-count lists all of them, newest first.
+    [<Test>]
+    let ``get-checkpoints lists one checkpoint and one commit newest first`` () =
+        let checkpoint = listedReference ReferenceType.Checkpoint "older-checkpoint" 1
+        let commit = listedReference ReferenceType.Commit "newer-commit" 2
+
+        let jsonExitCode, json = renderCheckpoints "Json" 30 [| checkpoint |] [| commit |]
+        jsonExitCode |> should equal 0
+
+        jsonReferenceIds json
+        |> should
+            equal
+            [|
+                commit.ReferenceId
+                checkpoint.ReferenceId
+            |]
+
+        let exitCode, text = renderCheckpoints "Normal" 30 [| checkpoint |] [| commit |]
+        exitCode |> should equal 0
+        text |> should contain "Returned 2 rows."
+
+        // The table can wrap text at a hyphen, so compare the first word of each message.
+        let commitPosition = text.IndexOf("newer", StringComparison.Ordinal)
+        let checkpointPosition = text.IndexOf("older", StringComparison.Ordinal)
+        commitPosition |> should be (greaterThan -1)
+
+        checkpointPosition
+        |> should be (greaterThan commitPosition)
+
+    /// Verifies that a Branch with no checkpoints or commits lists nothing and succeeds.
+    [<Test>]
+    let ``get-checkpoints returns an empty list for a Branch with none`` () =
+        let jsonExitCode, json = renderCheckpoints "Json" 30 [||] [||]
+        jsonExitCode |> should equal 0
+        jsonReferenceIds json |> should be Empty
+
+        let exitCode, text = renderCheckpoints "Normal" 30 [||] [||]
+        exitCode |> should equal 0
+        text |> should contain "Returned 0 rows."
+
+    /// Verifies that max-count limits the merged list, not each kind of Reference, and keeps the newest.
+    [<Test>]
+    let ``get-checkpoints returns exactly max-count newest checkpoints and commits`` () =
+        let checkpoints =
+            [| 1; 4; 5 |]
+            |> Array.map (listedReference ReferenceType.Checkpoint "checkpoint")
+
+        let commits =
+            [| 2; 3; 6 |]
+            |> Array.map (listedReference ReferenceType.Commit "commit")
+
+        let exitCode, json = renderCheckpoints "Json" 3 checkpoints commits
+        exitCode |> should equal 0
+
+        jsonReferenceIds json
+        |> should
+            equal
+            [|
+                commits[2].ReferenceId
+                checkpoints[2].ReferenceId
+                checkpoints[1].ReferenceId
+            |]

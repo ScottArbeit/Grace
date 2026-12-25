@@ -3104,7 +3104,7 @@ module Branch =
         AnsiConsole.MarkupLine($"[{Colors.Important}]Returned {references.Length} rows.[/]")
 
     /// Renders references output results only when the selected output mode includes human-readable console text.
-    let private renderReferencesOutput (parseResult: ParseResult) (label: string) (result: GraceResult<BranchDto * ReferenceDto array>) =
+    let internal renderReferencesOutput (parseResult: ParseResult) (label: string) (result: GraceResult<BranchDto * ReferenceDto array>) =
         match result with
         | Ok graceReturnValue ->
             let (branchDto, references) = graceReturnValue.ReturnValue
@@ -3177,6 +3177,13 @@ module Branch =
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
 
+    /// Merges a Branch's checkpoints and commits, newest first, and returns at most maxCount of them.
+    let internal newestCheckpointsAndCommits (maxCount: int) (checkpoints: ReferenceDto array) (commits: ReferenceDto array) =
+        Seq.append checkpoints commits
+        |> Seq.sortByDescending (fun reference -> reference.CreatedAt)
+        |> Seq.truncate maxCount
+        |> Seq.toArray
+
     /// Executes the get checkpoints command by binding ParseResult values to the SDK request and CLI output contract.
     type GetCheckpoints() =
         inherit AsynchronousCommandLineAction()
@@ -3198,11 +3205,7 @@ module Branch =
 
                                 match commitsResult with
                                 | Ok commitsValue ->
-                                    let combined =
-                                        Seq.append checkpointsValue.ReturnValue commitsValue.ReturnValue
-                                        |> Seq.sortByDescending (fun reference -> reference.CreatedAt)
-                                        |> Seq.take maxCount
-                                        |> Seq.toArray
+                                    let combined = newestCheckpointsAndCommits maxCount checkpointsValue.ReturnValue commitsValue.ReturnValue
 
                                     return Ok(GraceReturnValue.Create combined (getCorrelationId parseResult))
                                 | Error error -> return Error error
