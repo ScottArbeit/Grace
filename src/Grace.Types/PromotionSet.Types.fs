@@ -522,7 +522,8 @@ module PromotionSet =
                 | ApplyStarted -> { currentDto with Status = PromotionSetStatus.Running }, false
                 | Applied _ -> { currentDto with Status = PromotionSetStatus.Succeeded }, false
                 | ApplyFailed reason -> { currentDto with Status = PromotionSetStatus.Failed; StepsComputationError = Some reason }, false
-                | LogicalDeleted (_, deleteReason) -> { currentDto with DeletedAt = Some(getCurrentInstant ()); DeleteReason = deleteReason }, false
+                | LogicalDeleted (_, deleteReason) ->
+                    { currentDto with DeletedAt = Some promotionSetEvent.Metadata.Timestamp; DeleteReason = deleteReason }, false
 
             let onBehalfOf =
                 updatedDto.OnBehalfOf

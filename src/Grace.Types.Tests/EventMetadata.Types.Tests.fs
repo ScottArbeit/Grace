@@ -44,14 +44,7 @@ type EventTimestampUpdateDtoTests() =
     let reason: DeleteReason = "no longer needed"
 
     /// Builds event metadata recorded at the synthetic event time.
-    let metadata =
-        {
-            Timestamp = eventTime
-            CorrelationId = "corr-event-time"
-            Principal = "tester"
-            ClientType = Option.None
-            Properties = Dictionary<string, string>()
-        }
+    let metadata = { EventMetadata.New "corr-event-time" "tester" with Timestamp = eventTime }
 
     /// Checks that a deleted item shows the deletion event's time and reason.
     let assertDeleted (deletedAt: Instant option) (deleteReason: DeleteReason) =

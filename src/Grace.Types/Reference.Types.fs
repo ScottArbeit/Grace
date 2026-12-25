@@ -219,7 +219,8 @@ module Reference =
                             currentReferenceDto.Links
                             |> Seq.except (Seq.singleton link)
                     }
-                | LogicalDeleted (force, deleteReason) -> { currentReferenceDto with DeletedAt = Some(getCurrentInstant ()); DeleteReason = deleteReason }
+                | LogicalDeleted (force, deleteReason) ->
+                    { currentReferenceDto with DeletedAt = Some referenceEvent.Metadata.Timestamp; DeleteReason = deleteReason }
                 | PhysicalDeleted -> currentReferenceDto // Do nothing because it's about to be deleted anyway.
                 | Revealed (operationId, revealedBy, reason, _, toVisibility) ->
                     { currentReferenceDto with
