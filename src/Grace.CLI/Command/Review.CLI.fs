@@ -94,14 +94,6 @@ module ReviewCommand =
                 Arity = ArgumentArity.ExactlyOne
             )
 
-        let targetBranch =
-            new Option<string>(
-                "--target-branch",
-                Required = false,
-                Description = "Target branch ID or name for review inbox.",
-                Arity = ArgumentArity.ExactlyOne
-            )
-
         let ownerId =
             new Option<OwnerId>(
                 OptionName.OwnerId,
@@ -372,25 +364,6 @@ module ReviewCommand =
                 AnsiConsole.MarkupLine($"[bold]Summary:[/] {Markup.Escape(notes.Summary)}")
 
             AnsiConsole.MarkupLine($"[bold]Chapters:[/] {notes.Chapters.Length}  [bold]Findings:[/] {notes.Findings.Length}")
-
-    /// Routes the inbox command from parsed options through validation, the SDK call, and result rendering.
-    let private inboxHandler (parseResult: ParseResult) =
-        task {
-            let graceError = GraceError.Create "Review inbox is not implemented yet." (getCorrelationId parseResult)
-
-            return Error graceError
-        }
-
-    /// Executes the inbox command by binding ParseResult values to the SDK request and CLI output contract.
-    type Inbox() =
-        inherit AsynchronousCommandLineAction()
-
-        /// Runs the asynchronous inbox action when System.CommandLine dispatches the parsed command.
-        override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) : Task<int> =
-            task {
-                let! result = inboxHandler parseResult
-                return result |> renderOutput parseResult
-            }
 
     /// Routes the open command from parsed options through validation, the SDK call, and result rendering.
     let private openHandler (parseResult: ParseResult) =
@@ -769,16 +742,6 @@ module ReviewCommand =
             |> addOption Options.repositoryId
 
         let reviewCommand = new Command("review", Description = "Promotion-set review operations plus candidate report output.")
-
-        let inboxCommand = new Command("inbox", Description = "Show review inbox (stub).")
-
-        inboxCommand
-        |> addOption Options.targetBranch
-        |> addCommonOptions
-        |> ignore
-
-        inboxCommand.Action <- new Inbox()
-        reviewCommand.Subcommands.Add(inboxCommand)
 
         let openCommand = new Command("open", Description = "Open review notes for a promotion set.")
 
