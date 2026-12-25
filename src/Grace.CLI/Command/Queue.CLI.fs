@@ -30,15 +30,6 @@ module QueueCommand =
                 Arity = ArgumentArity.ExactlyOne
             )
 
-        let promotionSetIdOptional =
-            new Option<string>(
-                "--promotion-set",
-                [| "--promotion-set-id" |],
-                Required = false,
-                Description = "The promotion set ID <Guid>.",
-                Arity = ArgumentArity.ExactlyOne
-            )
-
         let workItemId =
             new Option<string>(
                 "--work",
@@ -315,8 +306,26 @@ module QueueCommand =
                 return result |> renderOutput parseResult
             }
 
-    /// Routes the pause command from parsed options through validation, the SDK call, and result rendering.
-    let private pauseHandler (parseResult: ParseResult) =
+    /// Prints a queue action's success line, unless the server rejected the request or the output is JSON or Silent.
+    let private writeActionResult (parseResult: ParseResult) (successMarkup: string) (result: GraceResult<string>) =
+        match result with
+        | Ok _ when
+            not (parseResult |> json)
+            && not (parseResult |> silent)
+            ->
+            AnsiConsole.MarkupLine(successMarkup)
+        | _ -> ()
+
+    /// Prints a pause or resume result. The server answers a skipped one with 200 but without the event type a stored event carries,
+    /// so that answer prints the server's message in place of the success line.
+    let private writePauseOrResumeResult (parseResult: ParseResult) (successMarkup: string) (result: GraceResult<string>) =
+        match result with
+        | Ok returnValue when not (returnValue.Properties.ContainsKey(nameof PromotionQueueEventType)) ->
+            writeActionResult parseResult (Markup.Escape(returnValue.ReturnValue)) result
+        | _ -> writeActionResult parseResult successMarkup result
+
+    /// Routes the pause command from parsed options through validation, the supplied pause request, and result rendering.
+    let internal pauseHandler (send: Parameters.Queue.QueueActionParameters -> Task<GraceResult<string>>) (parseResult: ParseResult) =
         task {
             try
                 if parseResult |> verbose then printParseResult parseResult
@@ -339,13 +348,9 @@ module QueueCommand =
                             CorrelationId = graceIds.CorrelationId
                         )
 
-                    let! result = Queue.Pause(parameters)
+                    let! result = send parameters
 
-                    if
-                        not (parseResult |> json)
-                        && not (parseResult |> silent)
-                    then
-                        AnsiConsole.MarkupLine("[green]Queue paused.[/]")
+                    writePauseOrResumeResult parseResult "[green]Queue paused.[/]" result
 
                     return result
             with
@@ -359,12 +364,12 @@ module QueueCommand =
         /// Runs the asynchronous pause action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) : Task<int> =
             task {
-                let! result = pauseHandler parseResult
+                let! result = pauseHandler Queue.Pause parseResult
                 return result |> renderOutput parseResult
             }
 
-    /// Routes the resume command from parsed options through validation, the SDK call, and result rendering.
-    let private resumeHandler (parseResult: ParseResult) =
+    /// Routes the resume command from parsed options through validation, the supplied resume request, and result rendering.
+    let internal resumeHandler (send: Parameters.Queue.QueueActionParameters -> Task<GraceResult<string>>) (parseResult: ParseResult) =
         task {
             try
                 if parseResult |> verbose then printParseResult parseResult
@@ -387,13 +392,9 @@ module QueueCommand =
                             CorrelationId = graceIds.CorrelationId
                         )
 
-                    let! result = Queue.Resume(parameters)
+                    let! result = send parameters
 
-                    if
-                        not (parseResult |> json)
-                        && not (parseResult |> silent)
-                    then
-                        AnsiConsole.MarkupLine("[green]Queue resumed.[/]")
+                    writePauseOrResumeResult parseResult "[green]Queue resumed.[/]" result
 
                     return result
             with
@@ -407,7 +408,7 @@ module QueueCommand =
         /// Runs the asynchronous resume action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) : Task<int> =
             task {
-                let! result = resumeHandler parseResult
+                let! result = resumeHandler Queue.Resume parseResult
                 return result |> renderOutput parseResult
             }
 
@@ -427,15 +428,12 @@ module QueueCommand =
             CorrelationId = graceIds.CorrelationId
         )
 
-    /// Routes the enqueue handler command from parsed options through validation, the SDK call, and result rendering.
-    let private enqueueHandlerImpl (parseResult: ParseResult) =
+    /// Routes the enqueue handler command from parsed options through validation, the supplied enqueue request, and result rendering.
+    let private enqueueHandlerImpl (send: Parameters.Queue.EnqueueParameters -> Task<GraceResult<string>>) (parseResult: ParseResult) =
         task {
             if parseResult |> verbose then printParseResult parseResult
 
-            let promotionSetIdRaw =
-                parseResult.GetValue(Options.promotionSetIdOptional)
-                |> Option.ofObj
-                |> Option.defaultValue (Guid.NewGuid().ToString())
+            let promotionSetIdRaw = parseResult.GetValue(Options.promotionSetId)
 
             let workItemIdRaw =
                 parseResult.GetValue(Options.workItemId)
@@ -461,22 +459,18 @@ module QueueCommand =
                         | Ok policySnapshotId ->
                             let parameters = buildEnqueueParameters graceIds targetBranchId promotionSetId workItemId policySnapshotId
 
-                            let! result = Queue.Enqueue(parameters)
+                            let! result = send parameters
 
-                            if
-                                not (parseResult |> json)
-                                && not (parseResult |> silent)
-                            then
-                                AnsiConsole.MarkupLine($"[green]Enqueued promotion set[/] {Markup.Escape(promotionSetId.ToString())}")
+                            writeActionResult parseResult $"[green]Enqueued promotion set[/] {Markup.Escape(promotionSetId.ToString())}" result
 
                             return result
         }
 
-    /// Routes the enqueue command from parsed options through validation, the SDK call, and result rendering.
-    let private enqueueHandler (parseResult: ParseResult) =
+    /// Routes the enqueue command from parsed options through validation, the supplied enqueue request, and result rendering.
+    let internal enqueueHandler (send: Parameters.Queue.EnqueueParameters -> Task<GraceResult<string>>) (parseResult: ParseResult) =
         task {
             try
-                return! enqueueHandlerImpl parseResult
+                return! enqueueHandlerImpl send parseResult
             with
             | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
@@ -488,12 +482,12 @@ module QueueCommand =
         /// Runs the asynchronous enqueue action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) : Task<int> =
             task {
-                let! result = enqueueHandler parseResult
+                let! result = enqueueHandler Queue.Enqueue parseResult
                 return result |> renderOutput parseResult
             }
 
-    /// Routes the dequeue command from parsed options through validation, the SDK call, and result rendering.
-    let private dequeueHandler (parseResult: ParseResult) =
+    /// Routes the dequeue command from parsed options through validation, the supplied dequeue request, and result rendering.
+    let internal dequeueHandler (send: Parameters.Queue.PromotionSetActionParameters -> Task<GraceResult<string>>) (parseResult: ParseResult) =
         task {
             try
                 if parseResult |> verbose then printParseResult parseResult
@@ -522,13 +516,9 @@ module QueueCommand =
                                 CorrelationId = graceIds.CorrelationId
                             )
 
-                        let! result = Queue.Dequeue(parameters)
+                        let! result = send parameters
 
-                        if
-                            not (parseResult |> json)
-                            && not (parseResult |> silent)
-                        then
-                            AnsiConsole.MarkupLine($"[green]Dequeued promotion set[/] {Markup.Escape(promotionSetId.ToString())}")
+                        writeActionResult parseResult $"[green]Dequeued promotion set[/] {Markup.Escape(promotionSetId.ToString())}" result
 
                         return result
             with
@@ -542,7 +532,7 @@ module QueueCommand =
         /// Runs the asynchronous dequeue action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) : Task<int> =
             task {
-                let! result = dequeueHandler parseResult
+                let! result = dequeueHandler Queue.Dequeue parseResult
                 return result |> renderOutput parseResult
             }
 
@@ -576,7 +566,7 @@ module QueueCommand =
 
         let enqueueCommand =
             new Command("enqueue", Description = "Enqueue a promotion set in a promotion queue.")
-            |> addOption Options.promotionSetIdOptional
+            |> addOption Options.promotionSetId
             |> addOption Options.workItemId
             |> addOption Options.policySnapshotId
             |> addBranchOptions
