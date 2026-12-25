@@ -1,0 +1,745 @@
+namespace Grace.Server.Unit.Tests
+
+open Grace.Actors
+open Grace.Actors.Services
+open Grace.Shared
+open Grace.Types.Common
+open Grace.Types.DirectoryVersion
+open Grace.Types.ManifestContributionAccounting
+open NodaTime
+open NUnit.Framework
+open System
+open System.Collections.Generic
+open System.Threading
+open System.Threading.Tasks
+
+// Ways whole-file retention could be wrong, listed before the code was written (Issue #1364, decision 1364C):
+//
+//  1. A stored DirectoryVersion that no Reference retains starts a count.
+//  2. A second DirectoryVersion, a repeated delivery, or the same content with another IsBinary counts a file again.
+//  3. Releasing one of two DirectoryVersions, or a reclaim that a Reference still blocks, ends the count.
+//  4. The last release never ends the count, ends it twice, or records the time of a retry.
+//  5. One Repository's DirectoryVersion holds another Repository's file.
+//  6. A manifest-backed file is counted here as well as by its manifest.
+//  7. A stop before or after any storage call loses or repeats a change after redelivery.
+//  8. A DirectoryVersion saved, retained or marked deleted while another is released is missed, or leaks a count.
+//  9. The release query still shows the released DirectoryVersion as unmarked, so it holds its own files forever.
+// 10. A file outside its DirectoryVersion's path starts a count that its release query can't end, or ends one it shares.
+// 11. A root saved as "." doesn't see one saved as "/".
+// 12. A missing length counts as zero bytes, or a release subtracts bytes that were never added.
+// 13. An unreadable or failed page reads as "no other DirectoryVersion holds this file".
+
+/// Stops a modeled process at one storage call.
+exception private Stopped
+
+/// In-memory storage that counts each call and can stop, or run other work, at any of them.
+type private RetentionStore() =
+    let directoryVersions = Dictionary<DirectoryVersionId, DirectoryVersionDto>()
+    /// The roots a Reference still retains.
+    let references = HashSet<DirectoryVersionId>()
+    let states = Dictionary<struct (RepositoryId * string), WholeFileRetention.State>()
+    let mutable steps = 0
+
+    member val Now = Instant.FromUtc(2026, 12, 25, 0, 0) with get, set
+    member val Reads = 0 with get, set
+    member val Queries = 0 with get, set
+    member val Writes = 0 with get, set
+    /// The storage call to stop at, and whether its effect is stored first.
+    member val StopAt: (int * bool) option = None with get, set
+    /// The storage call to run other work before.
+    member val RunAt: (int * (unit -> unit)) option = None with get, set
+    /// A DirectoryVersion whose deletion mark the release query doesn't show yet.
+    member val StaleInQuery: DirectoryVersionId option = None with get, set
+
+    member _.Steps = steps
+    member _.DirectoryVersions = directoryVersions
+    member _.States = states
+
+    /// Clears the counts and injected faults before one operation.
+    member this.Begin() =
+        steps <- 0
+        this.Reads <- 0
+        this.Queries <- 0
+        this.Writes <- 0
+        this.StopAt <- None
+        this.RunAt <- None
+
+    /// Runs one storage call.
+    member private this.Call(effect: unit -> 'T) =
+        let step = steps
+        steps <- steps + 1
+
+        match this.RunAt with
+        | Some (at, work) when at = step -> work ()
+        | _ -> ()
+
+        if this.StopAt = Some(step, false) then raise Stopped
+        let result = effect ()
+        if this.StopAt = Some(step, true) then raise Stopped
+        Task.FromResult result
+
+    /// The storage effects given to the code under test.
+    member this.Dependencies: WholeFileRetention.Dependencies =
+        {
+            ReadDirectoryVersion =
+                fun repositoryId directoryVersionId _ ->
+                    this.Reads <- this.Reads + 1
+
+                    this.Call (fun () ->
+                        match directoryVersions.TryGetValue directoryVersionId with
+                        | true, dto when dto.DirectoryVersion.RepositoryId = repositoryId -> Some dto
+                        | _ -> None)
+            VisitStoredDirectoryVersions =
+                fun repositoryId relativePath visit _ ->
+                    this.Queries <- this.Queries + 1
+
+                    task {
+                        let! rows =
+                            this.Call (fun () ->
+                                directoryVersions.Values
+                                |> Seq.filter (fun dto ->
+                                    dto.DirectoryVersion.RepositoryId = repositoryId
+                                    && WholeFileRetention.turnKey repositoryId dto.DirectoryVersion.RelativePath = WholeFileRetention.turnKey
+                                                                                                                       repositoryId
+                                                                                                                       relativePath)
+                                |> Seq.map (fun dto ->
+                                    if this.StaleInQuery = Some dto.DirectoryVersion.DirectoryVersionId then
+                                        { dto with DeletedAt = None }
+                                    else
+                                        dto)
+                                |> Seq.toArray)
+
+                        rows
+                        |> Array.chunkBySize 1
+                        |> Array.forall visit
+                        |> ignore
+                    }
+            ReadState =
+                fun repositoryId key _ ->
+                    this.Reads <- this.Reads + 1
+
+                    this.Call (fun () ->
+                        match states.TryGetValue(struct (repositoryId, key)) with
+                        | true, state -> state
+                        | _ -> WholeFileRetention.State.Default)
+            WriteState =
+                fun repositoryId key state _ ->
+                    this.Writes <- this.Writes + 1
+                    this.Call(fun () -> states[struct (repositoryId, key)] <- state)
+            GetCurrentInstant = fun () -> this.Now
+        }
+
+    /// Stores a DirectoryVersion, as Save does.
+    member _.Save (repositoryId: RepositoryId) (path: string) (files: FileVersion list) =
+        let id = Guid.NewGuid()
+
+        let directoryVersion =
+            DirectoryVersion.CreateWithHashes
+                id
+                Guid.Empty
+                Guid.Empty
+                repositoryId
+                (RelativePath path)
+                (Sha256Hash "sha")
+                (Blake3Hash "blake3")
+                (List<DirectoryVersionId>())
+                (List<FileVersion>(files))
+                (files |> List.sumBy (fun file -> file.Size))
+
+        directoryVersions[id] <- { DirectoryVersionDto.Default with DirectoryVersion = directoryVersion }
+        id
+
+    /// Records that a Reference retains this root, without counting its files yet.
+    member _.Reference id = references.Add id |> ignore
+
+    /// Counts the files of a retained root.
+    member this.Retain(repositoryId, id) = WholeFileRetention.retainWith this.Dependencies repositoryId id CancellationToken.None
+
+    /// Removes the Reference, as its physical deletion does.
+    member _.DeleteReference id = references.Remove id |> ignore
+
+    /// Sets the mark that reclaim saves before it releases anything.
+    member this.Mark id = directoryVersions[id] <- { directoryVersions[id] with DeletedAt = Some this.Now }
+
+    /// Delivers one reclaim through the real reclaim code, then releases the files and clears the DirectoryVersion.
+    member this.Reclaim(id: DirectoryVersionId) =
+        task {
+            match directoryVersions.TryGetValue id with
+            | false, _ -> ()
+            | true, dto ->
+                let unused () = failwith "These DirectoryVersions have no outgoing relationships."
+
+                let dependencies: DirectoryVersion.PhysicalDeletionDependencies =
+                    {
+                        EnumerateIncoming =
+                            fun repositoryId rootId _ ->
+                                Task.FromResult [| if references.Contains rootId then
+                                                       ExactRelationship.ReferenceRoot
+                                                           { RepositoryId = repositoryId; RootDirectoryVersionId = rootId; ReferenceId = rootId } |]
+                        Verify = fun _ _ -> Task.FromResult ExactRelationshipPresence.Absent
+                        EnsureAbsent = fun _ _ -> unused ()
+                        ReleaseManifest = fun _ _ _ _ -> unused ()
+                        ConfirmManifestRelease = fun _ _ _ -> Task.CompletedTask
+                        BatchLimit = 100
+                    }
+
+                let! outcome =
+                    DirectoryVersion.reclaimWith
+                        dependencies
+                        (fun () -> this.Call(fun () -> this.Mark id) :> Task)
+                        (fun _ -> Task.CompletedTask)
+                        dto
+                        (EventMetadata.New "whole-file-retention" "unit-test")
+                        0
+                        CancellationToken.None
+
+                if outcome.Disposition = DirectoryVersion.ReadyToClear then
+                    do! WholeFileRetention.releaseWith this.Dependencies directoryVersions[id] CancellationToken.None
+                    let! _ = this.Call(fun () -> directoryVersions.Remove id)
+                    ()
+        }
+
+    /// Every change recorded for a Repository, in the order it happened.
+    member _.Changes repositoryId =
+        states
+        |> Seq.filter (fun pair ->
+            let struct (owner, _) = pair.Key
+            owner = repositoryId)
+        |> Seq.collect (fun pair -> pair.Value.PendingChanges)
+        |> Seq.sortBy (fun change -> change.RecordedAt)
+        |> Seq.toList
+
+    /// The bytes a Repository's recorded changes add up to.
+    member this.Bytes repositoryId =
+        this.Changes repositoryId
+        |> List.sumBy (fun change -> change.LogicalBytesDelta)
+
+/// Covers when a Repository starts and stops counting a stored whole file.
+[<Parallelizable(ParallelScope.All)>]
+type WholeFileRetentionTests() =
+    let repositoryId = Guid.Parse "13640000-0000-4000-8000-000000000001"
+    let otherRepositoryId = Guid.Parse "13640000-0000-4000-8000-000000000002"
+
+    /// A 100-byte whole file whose content is named by `content`.
+    let wholeFile (path: string) (content: string) =
+        let hash = ContentAddress.computeBlake3Hex (Text.Encoding.UTF8.GetBytes content)
+        FileVersion.CreateWithHashes (RelativePath path) (Sha256Hash hash) (Blake3Hash hash) String.Empty true 100L
+
+    let shared () = wholeFile "shared.bin" "shared"
+
+    /// Saves a root DirectoryVersion with these files and retains it through a Reference.
+    let retained (store: RetentionStore) repositoryId files =
+        task {
+            let id = store.Save repositoryId "." files
+            store.Reference id
+            do! store.Retain(repositoryId, id)
+            return id
+        }
+
+    /// Deletes the Reference and delivers the reclaim of its root.
+    let release (store: RetentionStore) id =
+        task {
+            store.DeleteReference id
+            do! store.Reclaim id
+        }
+
+    /// The Issue's example. Failures 1 to 5.
+    [<Test>]
+    member _.CountsOnceFromTheFirstRetainedDirectoryVersionToTheLastPhysicalRelease() =
+        task {
+            let store = RetentionStore()
+            let start = store.Now
+            let first = store.Save repositoryId "." [ shared () ]
+            Assert.That(store.Bytes repositoryId, Is.Zero, "A stored DirectoryVersion alone counts nothing.")
+
+            store.Reference first
+            do! store.Retain(repositoryId, first)
+            do! store.Retain(repositoryId, first)
+            Assert.That(store.Bytes repositoryId, Is.EqualTo 100L)
+
+            // IsBinary isn't part of the stored object's key, so this is the same Blob.
+            let otherIsBinary = shared ()
+            otherIsBinary.IsBinary <- false
+            let! second = retained store repositoryId [ otherIsBinary ]
+            Assert.That(store.Bytes repositoryId, Is.EqualTo 100L)
+
+            let! elsewhere = retained store otherRepositoryId [ shared () ]
+            Assert.That(store.Bytes otherRepositoryId, Is.EqualTo 100L)
+
+            // A reclaim delivered while a Reference still reaches the root changes nothing.
+            store.Now <- start.Plus(Duration.FromHours 6)
+            do! store.Reclaim second
+            do! release store first
+            do! store.Reclaim first
+            Assert.That(store.Bytes repositoryId, Is.EqualTo 100L)
+
+            store.Now <- start.Plus(Duration.FromHours 12)
+            let lastRelease = store.Now
+            let stored = store.DirectoryVersions[second]
+            do! release store second
+            store.Now <- start.Plus(Duration.FromHours 18)
+            do! store.Reclaim second
+            do! WholeFileRetention.releaseWith store.Dependencies { stored with DeletedAt = Some lastRelease } CancellationToken.None
+
+            let changes =
+                store.Changes repositoryId
+                |> List.map (fun change -> change.Revision, change.LogicalBytesDelta, change.RecordedAt)
+
+            Assert.That(
+                changes,
+                Is.EqualTo [ (1L, 100L, start)
+                             (2L, -100L, lastRelease) ]
+            )
+
+            Assert.That(store.Bytes otherRepositoryId, Is.EqualTo 100L)
+            do! release store elsewhere
+            Assert.That(store.Bytes otherRepositoryId, Is.Zero)
+
+            // Retaining it again continues the revisions, so no change repeats an earlier change's identity.
+            let! _ = retained store repositoryId [ shared () ]
+            Assert.That((store.Changes repositoryId |> List.last).Revision, Is.EqualTo 3L)
+        }
+
+    /// The calls that a 100-file DirectoryVersion adds, with one file changed in the second. Each starts from storage.
+    [<Test>]
+    member _.UnchangedFilesNeedNoWriteAndOneQueryCoversARelease() =
+        task {
+            let store = RetentionStore()
+
+            let files version =
+                [
+                    yield wholeFile "file000.txt" $"{version}"
+                    for index in 1..99 do
+                        yield wholeFile $"file{index:D3}.txt" "same"
+                ]
+
+            let first, second = store.Save repositoryId "." (files 1), store.Save repositoryId "." (files 2)
+
+            let calls (operation: unit -> Task) =
+                task {
+                    store.Begin()
+                    do! operation ()
+                    return store.Reads, store.Queries, store.Writes
+                }
+
+            let retain id () = store.Retain(repositoryId, id)
+
+            let releaseFiles id () =
+                store.Mark id
+                WholeFileRetention.releaseWith store.Dependencies store.DirectoryVersions[id] CancellationToken.None
+
+            let! firstHolder = calls (retain first)
+            let! secondHolder = calls (retain second)
+            let! again = calls (retain second)
+            let! oneRelease = calls (releaseFiles first)
+            let! lastRelease = calls (releaseFiles second)
+
+            // Each retain reads the DirectoryVersion once, then one state per file.
+            Assert.That(firstHolder, Is.EqualTo((101, 0, 100)))
+            Assert.That(secondHolder, Is.EqualTo((101, 0, 1)))
+            Assert.That(again, Is.EqualTo((101, 0, 0)))
+            Assert.That(oneRelease, Is.EqualTo((1, 1, 1)))
+            Assert.That(lastRelease, Is.EqualTo((100, 1, 100)))
+            Assert.That(store.Bytes repositoryId, Is.Zero)
+        }
+
+    /// Decision 1364C: an abandoned upload's DirectoryVersion keeps a count that a Reference started, but starts none.
+    [<Test>]
+    member _.AbandonedUploadKeepsAnExistingCountUntilItIsDeleted() =
+        task {
+            let store = RetentionStore()
+            let! holder = retained store repositoryId [ shared () ]
+
+            let abandoned =
+                store.Save
+                    repositoryId
+                    "."
+                    [
+                        shared ()
+                        wholeFile "only-abandoned.bin" "x"
+                    ]
+
+            do! release store holder
+            Assert.That(store.Bytes repositoryId, Is.EqualTo 100L)
+            do! store.Reclaim abandoned
+            Assert.That(store.Bytes repositoryId, Is.Zero)
+            Assert.That(store.Changes repositoryId, Has.Length.EqualTo 2)
+        }
+
+    /// Failure 6.
+    [<Test>]
+    member _.ManifestBackedFileIsNotCounted() =
+        task {
+            let store = RetentionStore()
+            let manifestBacked = shared ()
+
+            manifestBacked.ContentReference <-
+                FileContentReference.FileManifest(
+                    FileManifest.Create(ManifestAddress "manifest", ChunkingSuiteId "suite", FileContentHash "hash", 100L, StoragePoolId "pool", [])
+                )
+
+            let! holder = retained store repositoryId [ manifestBacked ]
+            Assert.That(store.States, Is.Empty)
+
+            // It doesn't hold the whole file stored under the same path and hashes either.
+            let! whole = retained store repositoryId [ shared () ]
+            do! release store whole
+            Assert.That(store.Bytes repositoryId, Is.Zero)
+            store.Mark holder
+            do! WholeFileRetention.releaseWith store.Dependencies store.DirectoryVersions[holder] CancellationToken.None
+            Assert.That(store.Changes repositoryId, Has.Length.EqualTo 2)
+        }
+
+    /// Failures 10 and 11: the key contains the path, so only DirectoryVersions at the file's own directory hold it.
+    [<Test>]
+    member _.PathDecidesWhichDirectoryVersionsHoldAFile() =
+        task {
+            let store = RetentionStore()
+
+            let retainAt path file =
+                task {
+                    let id = store.Save repositoryId path [ file ]
+                    store.Reference id
+                    do! store.Retain(repositoryId, id)
+                    return id
+                }
+
+            let! atSource = retainAt "src" (wholeFile "src/shared.bin" "shared")
+            let! atRoot = retainAt "." (shared ())
+            Assert.That(store.Bytes repositoryId, Is.EqualTo 200L, "The same content at two paths is two Blobs.")
+
+            // The root lists a file that belongs to `src`. It neither starts, holds nor ends that file's count.
+            let! outside = retainAt "." (wholeFile "src/shared.bin" "shared")
+            do! release store outside
+            Assert.That(store.Bytes repositoryId, Is.EqualTo 200L)
+            let! _ = retainAt "." (wholeFile "src/shared.bin" "shared")
+            let! _ = retainAt "." (wholeFile "src/outside-only.bin" "outside")
+            let! _ = retainAt "Src" (wholeFile "src/shared.bin" "shared")
+            do! release store atSource
+            Assert.That(store.Bytes repositoryId, Is.EqualTo 100L)
+
+            let! slashRoot = retainAt "/" (shared ())
+            do! release store atRoot
+            Assert.That(store.Bytes repositoryId, Is.EqualTo 100L, "A root saved as '/' holds the same file.")
+            do! release store slashRoot
+            Assert.That(store.Bytes repositoryId, Is.Zero)
+
+            let! leadingSlash = retainAt "/" (wholeFile "/shared.bin" "shared")
+            Assert.That(store.Bytes repositoryId, Is.EqualTo 100L)
+            do! release store leadingSlash
+            Assert.That(store.Bytes repositoryId, Is.Zero)
+        }
+
+    /// Failure 7: stop before and after every storage call, optionally let the other DirectoryVersion's work run, then
+    /// deliver again.
+    [<Test>]
+    member _.RedeliveryAfterAStopAtAnyStorageCallRecordsEachChangeOnce([<Values>] afterEffect: bool, [<Values>] otherRunsFirst: bool) =
+        task {
+            let files () =
+                [
+                    shared ()
+                    wholeFile "second.bin" "second"
+                ]
+
+            for phase in 0..3 do
+                let mutable at = 0
+                let mutable stopped = true
+
+                while stopped do
+                    let store = RetentionStore()
+                    let first, second = store.Save repositoryId "." (files ()), store.Save repositoryId "." (files ())
+                    store.Reference first
+                    store.Reference second
+
+                    let phases: (unit -> Task) array =
+                        [|
+                            fun () -> store.Retain(repositoryId, first)
+                            fun () -> store.Retain(repositoryId, second)
+                            fun () -> release store first
+                            fun () -> release store second
+                        |]
+
+                    for earlier in 0 .. phase - 1 do
+                        do! phases[earlier]()
+
+                    store.Begin()
+                    store.StopAt <- Some(at, afterEffect)
+
+                    try
+                        do! phases[phase]()
+                        stopped <- false
+                    with
+                    | Stopped -> ()
+
+                    store.Begin()
+
+                    // The other DirectoryVersion's next piece of work, where the phases allow it to overtake.
+                    if otherRunsFirst && (phase = 0 || phase = 2) then do! phases[phase + 1]()
+                    do! phases[phase]()
+
+                    let expected = if phase < 2 || (phase = 2 && not otherRunsFirst) then 200L else 0L
+                    Assert.That(store.Bytes repositoryId, Is.EqualTo expected, $"Phase {phase}, call {at}.")
+
+                    for later in phase + 1 .. 3 do
+                        do! phases[later]()
+
+                    Assert.That(store.Bytes repositoryId, Is.Zero, $"Phase {phase}, call {at}, at the end.")
+                    Assert.That(store.Changes repositoryId, Has.Length.EqualTo 4, $"Phase {phase}, call {at}: one start and one end per file.")
+                    at <- at + 1
+
+                Assert.That(at, Is.GreaterThan 1, "The phase made no storage call to stop at.")
+        }
+
+    /// Failure 8: work that doesn't wait for the turn (Save, and reclaim's deletion mark) lands before every storage
+    /// call of a retain or a release. The work that does need the turn follows it.
+    [<Test>]
+    member _.SaveOrDeletionMarkDuringATurnIsNeitherMissedNorLeaked() =
+        task {
+            for case in 0..2 do
+                let mutable at = 0
+                let mutable ran = true
+
+                while ran do
+                    let store = RetentionStore()
+                    let first = store.Save repositoryId "." [ shared () ]
+                    store.Reference first
+                    let mutable second = Guid.Empty
+                    ran <- false
+
+                    let saveSecond () =
+                        second <- store.Save repositoryId "." [ shared () ]
+                        store.Reference second
+
+                    let markSecond () =
+                        store.DeleteReference second
+                        store.Mark second
+
+                    /// Sets the work that runs before storage call `at`.
+                    let during work =
+                        store.Begin()
+
+                        store.RunAt <-
+                            Some(
+                                at,
+                                fun () ->
+                                    ran <- true
+                                    work ()
+                            )
+
+                    match case with
+                    | 0 ->
+                        // The DirectoryVersion being retained is marked deleted. Its release needs this turn, so it follows.
+                        second <- first
+                        during markSecond
+                        do! store.Retain(repositoryId, first)
+                        store.RunAt <- None
+                        if ran then do! store.Reclaim first else do! release store first
+                        Assert.That(store.Bytes repositoryId, Is.Zero, $"Case {case}, call {at}.")
+                    | 1 ->
+                        // A new DirectoryVersion with the file is saved while the only other one is released.
+                        do! store.Retain(repositoryId, first)
+                        during saveSecond
+                        do! release store first
+                        store.RunAt <- None
+                        if not ran then saveSecond ()
+                        do! store.Retain(repositoryId, second)
+                        Assert.That(store.Bytes repositoryId, Is.EqualTo 100L, $"Case {case}, call {at}.")
+                        do! release store second
+                        Assert.That(store.Bytes repositoryId, Is.Zero, $"Case {case}, call {at}, at the end.")
+                    | _ ->
+                        // The other holder is marked deleted during the release. Between them they end the count once.
+                        do! store.Retain(repositoryId, first)
+                        saveSecond ()
+                        do! store.Retain(repositoryId, second)
+                        during markSecond
+                        do! release store first
+                        store.RunAt <- None
+                        if ran then do! store.Reclaim second else do! release store second
+                        Assert.That(store.Bytes repositoryId, Is.Zero, $"Case {case}, call {at}.")
+                        Assert.That(store.Changes repositoryId, Has.Length.EqualTo 2)
+
+                    at <- at + 1
+
+                Assert.That(at, Is.GreaterThan 1, $"Case {case} never ran the other work.")
+        }
+
+    /// Failure 8: a retain delivered late gets its turn before or after the release, or after the clear. The mark is all
+    /// that stops it from starting a count between the release and the clear, which nothing would then end.
+    [<Test>]
+    member _.LateRetainDuringAReclaimLeavesNoCount() =
+        task {
+            let reclaim (retainBefore: int option) =
+                task {
+                    let store = RetentionStore()
+                    let id = store.Save repositoryId "." [ shared () ]
+                    do! store.Retain(repositoryId, id)
+                    store.Begin()
+
+                    store.RunAt <-
+                        retainBefore
+                        |> Option.map (fun call ->
+                            call,
+                            fun () ->
+                                store
+                                    .Retain(repositoryId, id)
+                                    .GetAwaiter()
+                                    .GetResult())
+
+                    do! store.Reclaim id
+                    if retainBefore.IsNone then do! store.Retain(repositoryId, id)
+                    Assert.That(store.Bytes repositoryId, Is.Zero, $"Retain before call {retainBefore}.")
+                    Assert.That(store.Changes repositoryId, Has.Length.EqualTo 2)
+                    return store
+                }
+
+            // Reclaim's calls outside the turn: it marks the DirectoryVersion first and clears it last.
+            let! whole = reclaim None
+            let clear = 4
+            Assert.That(whole.Steps, Is.EqualTo(clear + 2), "Mark, query, read, write, clear, then the late retain's read.")
+            let! _ = reclaim (Some 0)
+            let! _ = reclaim (Some clear)
+            ()
+        }
+
+    /// Failure 9.
+    [<Test>]
+    member _.ReleasedDirectoryVersionNeverHoldsItsOwnFiles() =
+        task {
+            let store = RetentionStore()
+            let! only = retained store repositoryId [ shared () ]
+            store.StaleInQuery <- Some only
+            do! release store only
+            Assert.That(store.Bytes repositoryId, Is.Zero)
+        }
+
+    /// A DirectoryVersion that isn't marked deleted can still be reached, so releasing it is refused.
+    [<Test>]
+    member _.UnmarkedDirectoryVersionCannotBeReleased() =
+        task {
+            let store = RetentionStore()
+            let! only = retained store repositoryId [ shared () ]
+
+            Assert.ThrowsAsync<ArgumentException> (fun () ->
+                WholeFileRetention.releaseWith store.Dependencies store.DirectoryVersions[only] CancellationToken.None)
+            |> ignore
+
+            Assert.That(store.Bytes repositoryId, Is.EqualTo 100L)
+        }
+
+    /// Failure 12. Save rejects a wrong length today, so this covers a document stored some other way.
+    [<Test>]
+    member _.MissingLengthIsAGapAndNeverSubtractsUncountedBytes() =
+        task {
+            let withoutLength () =
+                let file = shared ()
+                file.Size <- 0L
+                file
+
+            let store = RetentionStore()
+            let! first = retained store repositoryId [ withoutLength () ]
+            Assert.That((Seq.exactlyOne store.States).Value.Retention, Is.EqualTo WholeFileRetention.RetainedWithoutLength)
+            do! release store first
+            Assert.That(store.Changes repositoryId, Is.Empty)
+
+            // A later DirectoryVersion with the length closes the gap from then on.
+            let! gap = retained store repositoryId [ withoutLength () ]
+            let! verified = retained store repositoryId [ shared () ]
+            Assert.That(store.Bytes repositoryId, Is.EqualTo 100L)
+            do! release store gap
+            do! release store verified
+            Assert.That(store.Bytes repositoryId, Is.Zero)
+
+            // The last release has no length for bytes that were counted. It fails and leaves the count for a retry.
+            let! counted = retained store repositoryId [ shared () ]
+            let! last = retained store repositoryId [ withoutLength () ]
+            do! release store counted
+            store.DeleteReference last
+
+            Assert.ThrowsAsync<InvalidOperationException>(fun () -> store.Reclaim last :> Task)
+            |> ignore
+
+            Assert.That(store.Bytes repositoryId, Is.EqualTo 100L)
+            Assert.That(store.DirectoryVersions.ContainsKey last, Is.True)
+
+            // An empty file really has zero bytes.
+            let empty = wholeFile "empty.bin" String.Empty
+            empty.Size <- 0L
+            let emptyStore = RetentionStore()
+            let! id = retained emptyStore repositoryId [ empty ]
+            Assert.That((Seq.exactlyOne emptyStore.States).Value.Retention, Is.EqualTo WholeFileRetention.Retained)
+            do! release emptyStore id
+            Assert.That(emptyStore.Bytes repositoryId, Is.Zero)
+        }
+
+    /// Failures 11 and 13, through the Cosmos reader. The container returns fixed pages and evaluates no query.
+    [<Test>]
+    member _.StoredDirectoryVersionQueryReadsEveryPageItNeedsAndFailsOnAnUnreadableOne() =
+        task {
+            let store = RetentionStore()
+            let metadata = EventMetadata.New "whole-file-query" "unit-test"
+
+            let row events =
+                let value = DirectoryVersionEventValue()
+
+                value.State <-
+                    events
+                    |> List.map (fun event -> { Event = event; Metadata = metadata })
+                    |> List.toArray
+
+                box value
+
+            let created () =
+                DirectoryVersionEventType.Created
+                    store.DirectoryVersions[store.Save repositoryId "." [ shared () ]]
+                        .DirectoryVersion
+
+            let pages =
+                [
+                    Ok [| row [ created ()
+                                DirectoryVersionEventType.LogicalDeleted "Reclaimed." ] |]
+                    Ok Array.empty
+                    Ok [| row [ created () ] |]
+                    Ok [| row [ created () ] |]
+                ]
+
+            let visit pages relativePath visitor =
+                task {
+                    let container = RecordingCosmosContainer(fun _ -> pages)
+                    do! WholeFileRetention.visitStoredDirectoryVersions container repositoryId relativePath visitor CancellationToken.None
+                    return container
+                }
+
+            let seen = List<bool>()
+
+            let! container =
+                visit pages "." (fun rows ->
+                    rows
+                    |> Array.iter (fun row -> seen.Add row.DeletedAt.IsSome)
+
+                    seen.Count < 2)
+
+            Assert.That(seen, Is.EqualTo [ true; false ], "A deletion mark reaches the visitor, and an empty page doesn't end the read.")
+            Assert.That(container.PagesRead, Is.EqualTo 3, "No page is read after the visitor has its answer.")
+
+            let parameters (container: RecordingCosmosContainer) =
+                container.Received[ 0 ].GetQueryParameters()
+                |> Seq.map (fun struct (_, value) -> $"{value}")
+                |> Set.ofSeq
+
+            Assert.That(Set.isSubset (set [ "."; "/"; $"{repositoryId}" ]) (parameters container), Is.True)
+            let! nested = visit [] "src" (fun _ -> true)
+            Assert.That(parameters nested |> Set.contains "src", Is.True)
+            Assert.That(parameters nested |> Set.contains ".", Is.False)
+
+            for unreadable in
+                [
+                    Error(TimeoutException() :> exn)
+                    Ok [| row [] |]
+                ] do
+                Assert.CatchAsync(fun () -> visit [ unreadable ] "." (fun _ -> true) :> Task)
+                |> ignore
+
+            Assert.ThrowsAsync<InvalidOperationException> (fun () ->
+                WholeFileRetention.visitStoredDirectoryVersions null repositoryId "." (fun _ -> true) CancellationToken.None)
+            |> ignore
+        }

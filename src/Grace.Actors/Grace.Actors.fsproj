@@ -48,6 +48,7 @@
         <Compile Include="DedupeIndex.Actor.fs" />
         <Compile Include="NormalFileMaterialization.Actor.fs" />
         <Compile Include="DirectoryVersion.Actor.fs" />
+        <Compile Include="WholeFileRetention.Actor.fs" />
         <Compile Include="Reference.Actor.fs" />
         <Compile Include="Branch.Actor.fs" />
         <Compile Include="BranchName.Actor.fs" />
