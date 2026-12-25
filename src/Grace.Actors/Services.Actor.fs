@@ -58,7 +58,6 @@ open System
 open Microsoft.Extensions.DependencyInjection
 open System.Runtime.Serialization
 open System.Reflection
-open System.Text.RegularExpressions
 open Microsoft.Azure.Amqp
 open Azure.Core.Amqp
 
@@ -543,35 +542,6 @@ module Services =
             ()
         }
         :> Task
-
-    /// Prints a Cosmos DB QueryDefinition with parameters replaced for easier debugging.
-    let printQueryDefinition (queryDefinition: QueryDefinition) =
-        let sb = stringBuilderPool.Get()
-
-        try
-            sb.Append(queryDefinition.QueryText) |> ignore
-
-            queryDefinition.GetQueryParameters()
-            |> Seq.iter (fun struct (name, value: obj) ->
-                match value with
-                | :? int64 as intValue -> sb.Replace(name, $"{intValue}")
-                | :? int as intValue -> sb.Replace(name, $"{intValue}")
-                | :? double as doubleValue -> sb.Replace(name, $"{doubleValue}")
-                | :? bool as boolValue -> sb.Replace(name, $"{boolValue.ToString().ToLower()}")
-                | :? single as floatValue -> sb.Replace(name, $"{floatValue}")
-                | :? Guid as guidValue -> sb.Replace(name, $"\"{guidValue}\"")
-                | _ -> sb.Replace(name, $"\"{value}\"")
-                |> ignore)
-
-            // Replaces any leading spaces or tabs at the start of each line with four spaces (multiline) and then trims leading/trailing whitespace from the entire multi-line string.
-            let trimmedSql =
-                Regex
-                    .Replace(sb.ToString(), @"(?m)^[ \t]+", "    ")
-                    .Trim()
-
-            trimmedSql
-        finally
-            stringBuilderPool.Return sb
 
     /// Custom QueryRequestOptions that requests Index Metrics only in DEBUG build.
     let queryRequestOptions = QueryRequestOptions()
@@ -1232,8 +1202,6 @@ module Services =
                             .WithParameter("@grainType", StateName.Owner)
                             .WithParameter("@partitionKey", StateName.Owner)
 
-                    //logToConsole $"QueryDefinition in ownerNameExists:{Environment.NewLine}{printQueryDefinition queryDefinition}"
-
                     let iterator =
                         DefaultRetryPolicy.Execute (fun () ->
                             cosmosContainer.GetItemQueryIterator<OwnerEventValue>(queryDefinition, requestOptions = queryRequestOptions))
@@ -1794,7 +1762,6 @@ module Services =
                                     .WithParameter("@partitionKey", repositoryId)
 
                             use iterator = DefaultRetryPolicy.Execute(fun () -> cosmosContainer.GetItemQueryIterator<BranchIdRecord>(queryDefinition))
-                            //logToConsole $"QueryDefinition in resolveBranchId:{Environment.NewLine}{printQueryDefinition queryDefinition}"
 
                             let! row = firstStoredRow iterator
 
@@ -5386,8 +5353,6 @@ module Services =
                         |> Seq.iteri (fun i referenceId ->
                             queryDefinition.WithParameter($"@referenceId{i}", $"{referenceId}")
                             |> ignore)
-
-                        //logToConsole $"In getReferencesByReferenceId(): QueryText:{Environment.NewLine}{printQueryDefinition queryDefinition}."
 
                         // Execute the query.
                         let iterator =
