@@ -426,6 +426,7 @@ module MaintenanceCliTests =
     /// Gives `action` a repository with three files, and a function that runs the real CLI there against a loopback stand-in for
     /// Grace Server and its object storage and returns the exit code, stdout, and stderr.
     /// `refuse` receives each request path and returns the HTTP status and error text to answer with, or None to succeed.
+    /// Status 0 closes the connection without an answer.
     let private withLoopbackServer (refuse: string -> (int * string) option) (action: string -> (string list -> int * string * string) -> unit) =
         withTempRepo (fun root ->
             File.WriteAllText(Path.Combine(root, "second.txt"), "second content")
@@ -462,6 +463,7 @@ module MaintenanceCliTests =
 
                             let body =
                                 match refuse route with
+                                | Some (0, _) -> null
                                 | Some (status, error) ->
                                     response.StatusCode <- status
                                     serialize (GraceError.Create error "loopback")
@@ -500,12 +502,57 @@ module MaintenanceCliTests =
                                         }
 
                                     serialize (GraceReturnValue.Create catalog "loopback")
+                                | None when route.EndsWith("/discoverContentBlocks", StringComparison.OrdinalIgnoreCase) ->
+                                    let discovery: Grace.Shared.Parameters.Storage.DiscoverContentBlocksResult =
+                                        {
+                                            RequestedKeyChunkCount = 0
+                                            AcceptedKeyChunkCount = 0
+                                            Policy =
+                                                {
+                                                    MaxKeyChunkAddresses = 256
+                                                    MaxCandidateWindowsPerKeyChunk = 4
+                                                    MaxWindowChunks = 256
+                                                    MaxResponseProtectedChunks = 16384
+                                                    ResponseTtlSeconds = 300
+                                                    MinimumAcceptedReuseRunLength = 8
+                                                    PositiveCandidatesEnabled = true
+                                                    EmptyResponseMeansAbsent = false
+                                                    IsAuthoritative = false
+                                                }
+                                            CandidateContentBlocks = Array.empty
+                                            IsPartial = false
+                                            Message = "none"
+                                        }
+
+                                    serialize (GraceReturnValue.Create discovery "loopback")
+                                | None when route.EndsWith("/getContentBlockUploadUri", StringComparison.OrdinalIgnoreCase) ->
+                                    $"{uri}/blobs/container/{Guid.NewGuid():N}"
+                                | None when
+                                    route.EndsWith("ManifestUploadSession", StringComparison.OrdinalIgnoreCase)
+                                    || route.EndsWith("ContentBlockUpload", StringComparison.OrdinalIgnoreCase)
+                                    || route.EndsWith("/finalizeManifestUpload", StringComparison.OrdinalIgnoreCase)
+                                    ->
+                                    let decision: Grace.Types.UploadSession.UploadSessionDecision =
+                                        {
+                                            Session = Grace.Types.UploadSession.UploadSessionDto.Default
+                                            OperationId = "loopback"
+                                            Events = []
+                                            WasIdempotentReplay = false
+                                            Message = "accepted"
+                                        }
+
+                                    serialize (GraceReturnValue.Create decision "loopback")
+                                | None when route.EndsWith("/getDirectoryVersionsRecursive", StringComparison.OrdinalIgnoreCase) ->
+                                    serialize (GraceReturnValue.Create Array.empty<Grace.Types.DirectoryVersion.DirectoryVersionDto> "loopback")
                                 | None -> serialize (GraceReturnValue.Create "Saved." "loopback")
 
-                            response.ContentType <- "application/json"
-                            let bytes = Encoding.UTF8.GetBytes(body)
-                            response.ContentLength64 <- int64 bytes.Length
-                            do! response.OutputStream.WriteAsync(bytes, 0, bytes.Length)
+                            if isNull body then
+                                response.Abort()
+                            else
+                                response.ContentType <- "application/json"
+                                let bytes = Encoding.UTF8.GetBytes(body)
+                                response.ContentLength64 <- int64 bytes.Length
+                                do! response.OutputStream.WriteAsync(bytes, 0, bytes.Length)
                     with
                     | :? OperationCanceledException when stop.IsCancellationRequested -> ()
                 }
@@ -684,6 +731,67 @@ module MaintenanceCliTests =
                 Assert.That(output, Is.Empty)
 
             Assert.That(error, Is.Empty))
+
+    /// A connection lost while a large file uploads in ContentBlocks never prints outside the result. Without an upload
+    /// address the save fails and its error gives the cause. Without discovery the save uploads every block and succeeds.
+    [<TestCase("Json", "/storage/getContentBlockUploadUri", false)>]
+    [<TestCase("Silent", "/storage/getContentBlockUploadUri", false)>]
+    [<TestCase("Normal", "/storage/getContentBlockUploadUri", false)>]
+    [<TestCase("Json", "/storage/discoverContentBlocks", true)>]
+    [<TestCase("Silent", "/storage/discoverContentBlocks", true)>]
+    let ``branch save reports a dropped connection only in its result`` (outputMode: string) (droppedRoute: string) (succeeds: bool) =
+        let requests = ConcurrentQueue<string>()
+
+        let refuse (route: string) =
+            requests.Enqueue(route)
+
+            if route.Equals(droppedRoute, StringComparison.OrdinalIgnoreCase) then
+                Some(0, String.Empty)
+            else
+                None
+
+        withLoopbackServer refuse (fun root run ->
+            let indexed, indexOutput, _ = run [ "maintenance"; "update-index" ]
+            Assert.That(indexed, Is.Zero, indexOutput)
+
+            let content = Array.zeroCreate<byte> (2 * 1024 * 1024)
+            Random(1639).NextBytes(content)
+            File.WriteAllBytes(Path.Combine(root, "second.txt"), content)
+
+            let exitCode, output, error =
+                run [ "branch"
+                      "save"
+                      "--message"
+                      "dropped"
+                      "--output"
+                      outputMode ]
+
+            let sent (route: string) =
+                requests
+                |> Seq.exists (fun request -> request.Equals(route, StringComparison.OrdinalIgnoreCase))
+
+            Assert.That(sent droppedRoute, Is.True, output)
+            Assert.That((exitCode = 0), Is.EqualTo(succeeds), output)
+            Assert.That(sent "/branch/save", Is.EqualTo(succeeds))
+            Assert.That(error, Is.Empty)
+
+            let cause = "An error occurred while sending the request."
+
+            match outputMode with
+            | "Json" ->
+                // Parsing the whole of stdout fails if anything but the JSON document was printed.
+                use document = JsonDocument.Parse(output)
+
+                if not succeeds then
+                    Assert.That(
+                        document
+                            .RootElement
+                            .GetProperty("Error")
+                            .GetString(),
+                        Does.Contain(cause)
+                    )
+            | "Silent" -> Assert.That(output, Is.Empty)
+            | _ -> Assert.That(output.ReplaceLineEndings(" "), Does.Contain(cause)))
 
     /// Verifies that maintenance scan json emits scan envelope with clean stdout.
     [<Test>]

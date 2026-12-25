@@ -2290,7 +2290,10 @@ module Services =
                         errors
                         |> Seq.fold (fun acc error -> $"{acc}\n{error.Error}") ""
 
-                    let graceError = GraceError.Create (getErrorMessage StorageError.FailedUploadingFilesToObjectStorage) parameters.CorrelationId
+                    // Callers show only this error's text, so it has to include the causes.
+                    let graceError =
+                        GraceError.Create $"{getErrorMessage StorageError.FailedUploadingFilesToObjectStorage}{errorMessage}" parameters.CorrelationId
+
                     return Error graceError |> enhance "Errors" errorMessage
                 else
                     let fallback = fallbackFileVersions.ToArray()
