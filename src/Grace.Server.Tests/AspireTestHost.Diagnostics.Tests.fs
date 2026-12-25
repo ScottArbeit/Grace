@@ -3425,7 +3425,7 @@ type TestRunIsolationTests() =
                 let! debugLocal, aspireChoice = endpointsAsync [||] (debugLocalRun null)
                 let! configured, _ = endpointsAsync [||] (debugLocalRun configuredEndpoint)
                 let! blank, _ = endpointsAsync [||] (debugLocalRun " ")
-                let! hosted, hostedAspireChoice = endpointsAsync [||] (testRun liveRunId null)
+                let! hosted, _ = endpointsAsync [||] (testRun liveRunId null)
 
                 let! isolated, _ =
                     endpointsAsync
@@ -3440,8 +3440,7 @@ type TestRunIsolationTests() =
                         Assert.That(debugLocal, Is.EqualTo aspireChoice)
                         Assert.That(configured, Is.EqualTo(Some configuredEndpoint))
                         Assert.That(blank, Is.EqualTo(Some " "))
-                        Assert.That(hosted.IsSome, Is.True)
-                        Assert.That(hosted, Is.Not.EqualTo hostedAspireChoice)
+                        Assert.That(hosted, Is.EqualTo(Some "http://localhost:18889"))
                         Assert.That(isolated, Is.EqualTo(Some Program.UnsetValue)))
                 )
             finally
