@@ -785,6 +785,29 @@ module AspireTestHost =
                     | None -> part)
                 |> String.concat ";"
 
+        /// Finds a connection-string setting that holds a secret, and its value.
+        let private secretSetting =
+            Regex(@"\b(SharedAccessKeyName|SharedAccessKey|SharedAccessSignature|AccountKey|Password|Pwd)\s*=\s*([^;\s'""]+)", RegexOptions.IgnoreCase)
+
+        /// Hides secrets in logs before they reach the test output, which is public in CI. It hides every key and password
+        /// in Grace.Server's settings wherever the text repeats it, then the value of any other setting of that kind.
+        let redactSecrets (env: Map<string, string>) (text: string) =
+            let known =
+                env
+                |> Map.toList
+                |> List.collect (fun (_, value) ->
+                    secretSetting.Matches(if isNull value then String.Empty else value)
+                    |> Seq.map (fun setting -> setting.Groups[2].Value)
+                    |> Seq.toList)
+                |> List.distinct
+                |> List.sortByDescending String.length
+
+            let withoutKnown =
+                known
+                |> List.fold (fun (current: string) secret -> current.Replace(secret, "***")) text
+
+            secretSetting.Replace(withoutKnown, "$1=***")
+
         /// Describes only the broker endpoint. SAS fields never enter the diagnostics.
         let describeServiceBusEndpoint (connectionString: string) =
             if String.IsNullOrWhiteSpace connectionString then
@@ -932,7 +955,9 @@ module AspireTestHost =
                 else
                     $"Last grace-server logs:{Environment.NewLine}{lastLines}"
 
-            $"Grace-server failed to start. {details}{Environment.NewLine}Env: {envDetails}{Environment.NewLine}{logDetails}{Environment.NewLine}{graceLogDetails}"
+            redactSecrets
+                env
+                $"Grace-server failed to start. {details}{Environment.NewLine}Env: {envDetails}{Environment.NewLine}{logDetails}{Environment.NewLine}{graceLogDetails}"
 
         /// Where an HTTP readiness failure reads Grace.Server's state and logs. A hosted run reads them from Aspire's
         /// resource notifications and logs and from Docker.
@@ -969,7 +994,9 @@ module AspireTestHost =
 
                 return
                     Exception(
-                        $"Grace-server HTTP readiness failed. {details}{Environment.NewLine}Error: {ex.Message}{Environment.NewLine}Env: {envDetails}{Environment.NewLine}{graceResourceLogDetails}{Environment.NewLine}{graceFileLog}{Environment.NewLine}{aspireLogSnapshot}{Environment.NewLine}{dockerDiagnostics}",
+                        redactSecrets
+                            env
+                            $"Grace-server HTTP readiness failed. {details}{Environment.NewLine}Error: {ex.Message}{Environment.NewLine}Env: {envDetails}{Environment.NewLine}{graceResourceLogDetails}{Environment.NewLine}{graceFileLog}{Environment.NewLine}{aspireLogSnapshot}{Environment.NewLine}{dockerDiagnostics}",
                         ex
                     )
             }
@@ -1743,7 +1770,10 @@ module AspireTestHost =
                 let! dockerDetails = tryGetDockerDiagnosticsAsync ()
 
                 // Every test repeats the exception below, so the longer details are written once, here.
-                logProgress $"grace-server failed to start.{Environment.NewLine}{resourceDetails}{Environment.NewLine}{dockerDetails}"
+                $"grace-server failed to start.{Environment.NewLine}{resourceDetails}{Environment.NewLine}{dockerDetails}"
+                |> FixtureDiagnostics.redactSecrets env
+                |> logProgress
+
                 raise (Exception(FixtureDiagnostics.formatStartupFailure details env logLines, ex))
 
             let describeHttpReadinessFailureAsync = describeStartupFailure app notificationService graceServerResourceName env
