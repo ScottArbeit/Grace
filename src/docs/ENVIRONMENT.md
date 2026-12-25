@@ -291,6 +291,11 @@ These capture failure classification, retryability, cleanup notes, and runtime m
 - `grace__azure_service_bus__topic`: Service Bus topic name.
 - `grace__azure_service_bus__subscription`: Service Bus subscription name.
 
+Every `GraceEvent` goes to the topic as one JSON message, so other subscriptions on it receive the same events. A
+`directoryVersionEvent` whose event is `created` carries only `DirectoryVersionId`, `OwnerId`, `OrganizationId`, and
+`RepositoryId`, along with the event metadata. A subscriber that needs the DirectoryVersion's files or child
+DirectoryVersions gets them from the Grace API with those IDs.
+
 ### Operations SQL
 
 - `grace__operations__sql__connectionstring` selects the persistent SQL Server 2025 development database on Workstation
