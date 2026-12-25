@@ -115,7 +115,8 @@ module WorkItemCommandTests =
 
         Encoding.UTF8.GetString(body.ToArray())
 
-    /// Reads only the exception messages from a JSON CLI error. Other error text may quote a server response, so it is withheld.
+    /// Names the kind of failure in a JSON CLI error. It returns only fixed text and a known HTTP status name, because the
+    /// error can quote a server response that looks like anything, including an exception.
     let private describeSdkError (cliOutput: string) =
         try
             use document = JsonDocument.Parse(cliOutput)
@@ -126,33 +127,56 @@ module WorkItemCommandTests =
                     .GetProperty("Error")
                     .GetString()
 
-            if error.StartsWith("Exception: Message:", StringComparison.Ordinal) then
-                error.Split('\n')
-                |> Array.filter (fun line ->
-                    line.StartsWith("Exception: Message:", StringComparison.Ordinal)
-                    || line.StartsWith("Inner exception: Message:", StringComparison.Ordinal))
-                |> Array.map (fun line -> line.Trim())
-                |> String.concat " "
-            else
-                "not an exception; text withheld because it may quote a server response"
-        with
-        | _ -> "the CLI printed no readable error"
+            /// Reports whether the error text contains any of the phrases .NET uses for one kind of failure.
+            let mentions phrases =
+                phrases
+                |> List.exists (fun (phrase: string) -> error.Contains(phrase, StringComparison.OrdinalIgnoreCase))
 
-    /// Formats a server address without user information, path, or query, any of which could hold a credential.
+            let status =
+                match document.RootElement.TryGetProperty("Properties") with
+                | true, properties when properties.ValueKind = JsonValueKind.Object ->
+                    match properties.TryGetProperty("StatusCode") with
+                    | true, value ->
+                        Enum.GetValues<HttpStatusCode>()
+                        |> Array.tryFind (fun status -> string status = value.ToString())
+                    | _ -> None
+                | _ -> None
+
+            match status with
+            | Some status -> $"HTTP error response ({status})"
+            | None when mentions [ "HttpClient.Timeout" ] -> "HTTP timeout"
+            | None when
+                mentions [ "actively refused"
+                           "Connection refused" ]
+                ->
+                "connection refused"
+            | None when
+                mentions [ "ended prematurely"
+                           "forcibly closed"
+                           "Connection reset"
+                           "Broken pipe" ]
+                ->
+                "connection dropped"
+            | None -> "unrecognized error"
+        with
+        | _ -> "no readable error"
+
+    /// Formats a loopback server address without user information, path, or query, and withholds any other address.
     let private describeServerAddress (address: string) =
         match Uri.TryCreate(address, UriKind.Absolute) with
-        | true, uri -> $"{uri.Scheme}://{uri.Host}:{uri.Port}"
-        | _ -> "not an absolute URI"
+        | true, uri when uri.IsLoopback && uri.Scheme = Uri.UriSchemeHttp -> $"{uri.Scheme}://{uri.Host}:{uri.Port}"
+        | _ -> "not a loopback HTTP address"
 
-    /// Formats a request line without its query, which could hold a credential.
+    /// Names the expected request, or says that another one arrived. An unexpected request line could hold a credential.
     let private describeRequestLine (requestLine: string) =
-        match requestLine.Split(' ') with
-        | [| method; path; _ |] when path.StartsWith('/') -> $"{method} {path.Split('?')[0]}"
-        | _ -> "not an HTTP request line"
+        if requestLine.StartsWith("POST /work/description/set HTTP/", StringComparison.Ordinal) then
+            "POST /work/description/set"
+        else
+            "an unexpected request"
 
     /// Runs one action against a response listener that owns its assigned loopback port for the listener lifetime. The
     /// action also gets a function that describes what the listener has received so far.
-    let private observeDescriptionSetDispatch (action: string -> (unit -> string) -> unit) =
+    let private observeDescriptionSetReply (status: string) (responseBody: string) (action: string -> (unit -> string) -> unit) =
         use listener = new TcpListener(IPAddress.Loopback, 0)
         use cancellation = new CancellationTokenSource()
         listener.Start()
@@ -235,13 +259,10 @@ module WorkItemCommandTests =
                         | None, true -> readChunkedRequestBody rawRequest headerLength
                         | None, false -> String.Empty
 
-                    let responseBody =
-                        "{\"ReturnValue\":\"ok\",\"EventTime\":\"2026-08-10T00:00:00Z\",\"CorrelationId\":\"description-source-test\",\"Properties\":{}}"
-
                     let responseBytes = Encoding.UTF8.GetBytes(responseBody)
 
                     let responseHeaders =
-                        $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {responseBytes.Length}\r\nConnection: close\r\n\r\n"
+                        $"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {responseBytes.Length}\r\nConnection: close\r\n\r\n"
 
                     let headerBytes = Encoding.ASCII.GetBytes(responseHeaders)
                     stream.Write(headerBytes, 0, headerBytes.Length)
@@ -268,6 +289,13 @@ module WorkItemCommandTests =
             listener.Stop()
 
         Interlocked.CompareExchange(&requestCount, 0, 0), requestTask.GetAwaiter().GetResult()
+
+    /// Runs one action against a listener that answers with a successful SetDescription response.
+    let private observeDescriptionSetDispatch action =
+        observeDescriptionSetReply
+            "200 OK"
+            "{\"ReturnValue\":\"ok\",\"EventTime\":\"2026-08-10T00:00:00Z\",\"CorrelationId\":\"description-source-test\",\"Properties\":{}}"
+            action
 
     /// Captures one SetDescription SDK request with a deterministic loopback response.
     let private captureDescriptionSetRequest (action: string -> (unit -> string) -> unit) =
@@ -300,35 +328,37 @@ module WorkItemCommandTests =
                 parseResult.Errors.Count |> should equal 0
                 parseResult.Invoke() |> should equal -1))
 
+    /// Runs description set and returns its exit code with a description of what happened, for use when it fails (Issue #1635).
+    let private invokeDescriptionSet (sourceArgs: string array) (describeListener: unit -> string) =
+        let parseResult =
+            GraceCommand.fullRootCommand.Value.Parse(
+                withIds [| "--output"
+                           "Json"
+                           "workitem"
+                           "description"
+                           "set"
+                           "42"
+                           yield! sourceArgs |]
+            )
+
+        parseResult.Errors.Count |> should equal 0
+
+        let mutable exitCode = -99
+        let elapsed = Diagnostics.Stopwatch.StartNew()
+        let output = captureStandardOutput (fun () -> exitCode <- parseResult.Invoke())
+        elapsed.Stop()
+
+        exitCode,
+        $"failure: {describeSdkError output}; elapsed: {elapsed.ElapsedMilliseconds} ms; "
+        + $"server used: {describeServerAddress (Grace.SDK.Common.resolveGraceServerUri ())}\n{describeListener ()}"
+
     /// Verifies that one successful source reaches the existing SetDescription SDK route with its exact text payload.
-    /// A failed command reports the SDK error, elapsed time, server address, and listener state (Issue #1635).
     let private assertDescriptionSetDispatch (sourceArgs: string array) (expectedText: string) =
         let method, path, requestBody =
             captureDescriptionSetRequest (fun serverUri describeListener ->
                 withTemporaryGraceConfiguration serverUri (fun _ ->
-                    let parseResult =
-                        GraceCommand.fullRootCommand.Value.Parse(
-                            withIds [| "--output"
-                                       "Json"
-                                       "workitem"
-                                       "description"
-                                       "set"
-                                       "42"
-                                       yield! sourceArgs |]
-                        )
-
-                    parseResult.Errors.Count |> should equal 0
-
-                    let mutable exitCode = -99
-                    let elapsed = Diagnostics.Stopwatch.StartNew()
-                    let output = captureStandardOutput (fun () -> exitCode <- parseResult.Invoke())
-                    elapsed.Stop()
-
-                    let describeFailure () =
-                        $"SDK error: {describeSdkError output}\nelapsed: {elapsed.ElapsedMilliseconds} ms; "
-                        + $"server used: {describeServerAddress (Grace.SDK.Common.resolveGraceServerUri ())}\n{describeListener ()}"
-
-                    Assert.That(exitCode, Is.EqualTo(0), (if exitCode = 0 then String.Empty else describeFailure ()))))
+                    let exitCode, description = invokeDescriptionSet sourceArgs describeListener
+                    Assert.That(exitCode, Is.EqualTo(0), description)))
 
         method |> should equal "POST"
         path |> should equal "/work/description/set"
@@ -599,6 +629,21 @@ module WorkItemCommandTests =
             assertDescriptionSetDispatch [| "--stdin" |] expectedText
         finally
             Console.SetIn(originalIn)
+
+    /// Verifies that a failed description set names the failure without repeating the response, request text, or address
+    /// credentials, even when the server's reply looks like an SDK exception.
+    [<TestCase("Exception: Message: synthetic-secret")>]
+    [<TestCase("Exception: Message: HttpClient.Timeout synthetic-secret")>]
+    let ``workitem description set failure description omits secrets`` (responseBody: string) =
+        observeDescriptionSetReply "400 Bad Request" responseBody (fun serverUri describeListener ->
+            withTemporaryGraceConfiguration (serverUri.Replace("//", "//synthetic-secret:synthetic-secret@")) (fun _ ->
+                let exitCode, description = invokeDescriptionSet [| "--text"; "synthetic-secret" |] describeListener
+                exitCode |> should equal -1
+                Assert.That(description, Does.Not.Contain "synthetic-secret")
+                Assert.That(description, Does.StartWith "failure: HTTP error response (BadRequest); elapsed: ")
+                Assert.That(description, Does.Contain $"server used: {serverUri}\nlistener: {serverUri}; ")
+                Assert.That(description, Does.Contain "first request: POST /work/description/set;")))
+        |> ignore
 
     /// Verifies that workitem link ref rejects invalid reference id.
     [<Test>]
