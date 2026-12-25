@@ -47,6 +47,7 @@
     <Compile Include="Library.CLI.Parsing.Tests.fs" />
     <Compile Include="Library.CLI.Tests.fs" />
     <Compile Include="Organization.CLI.Tests.fs" />
+    <Compile Include="Repository.CLI.Tests.fs" />
     <Compile Include="LibraryLocalState.Tests.fs" />
     <Compile Include="LibraryWatch.Tests.fs" />
     <Compile Include="LibraryBaseline.Tests.fs" />
