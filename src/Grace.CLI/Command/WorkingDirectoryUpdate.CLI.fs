@@ -39,6 +39,7 @@ module internal WorkingDirectoryUpdate =
         type RejectionClassification =
             | Ignored
             | Untracked
+            | Deleted
             | AmbiguousTarget
             | EscapesLocalRoot
 
@@ -328,44 +329,13 @@ module internal WorkingDirectoryUpdate =
 
             leftovers
 
-        /// Finds the first ignored or untracked descendant that would make a tracked directory unsafe to remove.
-        let private firstUnsafeDescendant classifierInput files directories (leftovers: Dictionary<string, RelativePath>) localRoot rootDirectory relativePath =
-            let rec visit fullPath currentRelative =
-                let children =
-                    DirectoryInfo(fullPath).GetFileSystemInfos()
-                    |> Array.sortWith (fun left right -> StringComparer.OrdinalIgnoreCase.Compare(left.FullName, right.FullName))
-
-                let mutable conflict = None
-                let mutable index = 0
-
-                while index < children.Length && Option.isNone conflict do
-                    let child = children[index]
-
-                    let childRelative =
-                        Path.GetRelativePath(localRoot, child.FullName)
-                        |> Grace.Shared.Utilities.normalizeFilePath
-                        |> RelativePath
-
-                    let childKind = if child :? DirectoryInfo then Directory else File
-
-                    match localClassification classifierInput files directories child.FullName childRelative childKind with
-                    | Error _ when leftovers.ContainsKey(pathKey childRelative) -> ()
-                    | Error rejection -> conflict <- Some rejection
-                    | Ok "tracked-directory" -> conflict <- visit child.FullName childRelative
-                    | Ok _ -> ()
-
-                    index <- index + 1
-
-                conflict
-
-            visit rootDirectory relativePath
-
-        /// Finds the first descendant that is not an exact prepared target entry during retained-operation adoption.
-        let private firstUnsafeExactTargetDescendant
+        /// Finds the first descendant that is not tracked, a leftover temporary file or, for a retry, an exact entry that the recorded operation already wrote.
+        let private firstUnsafeDescendant
             classifierInput
-            (targetFiles: Dictionary<string, Sha256Hash * Blake3Hash * RelativePath>)
-            (targetDirectories: Dictionary<string, RelativePath>)
+            files
+            directories
             (leftovers: Dictionary<string, RelativePath>)
+            isExactTarget
             localRoot
             rootDirectory
             =
@@ -385,20 +355,17 @@ module internal WorkingDirectoryUpdate =
                         |> Grace.Shared.Utilities.normalizeFilePath
                         |> RelativePath
 
-                    let key = pathKey childRelative
+                    let childKind = if child :? DirectoryInfo then Directory else File
 
-                    if child :? DirectoryInfo then
-                        match Services.classifyRepositoryPath classifierInput Services.RepositoryPathKind.DirectoryPath child.FullName with
-                        | Services.RepositoryPathClassification.Eligible when targetDirectories.ContainsKey key -> conflict <- visit child.FullName
-                        | Services.RepositoryPathClassification.Eligible -> conflict <- Some { Path = childRelative; Classification = Untracked }
-                        | _ -> conflict <- Some { Path = childRelative; Classification = Ignored }
-                    elif not (leftovers.ContainsKey key) then
-                        match Services.classifyRepositoryPath classifierInput Services.RepositoryPathKind.FilePath child.FullName with
-                        | Services.RepositoryPathClassification.Eligible ->
-                            match targetFiles.TryGetValue key with
-                            | true, (_, blake3Hash, _) when hasVerifiedTargetBytes child.FullName blake3Hash -> ()
-                            | _ -> conflict <- Some { Path = childRelative; Classification = Untracked }
-                        | _ -> conflict <- Some { Path = childRelative; Classification = Ignored }
+                    match localClassification classifierInput files directories child.FullName childRelative childKind with
+                    | Error _ when leftovers.ContainsKey(pathKey childRelative) -> ()
+                    | Error rejection when
+                        rejection.Classification <> Untracked
+                        || not (isExactTarget child.FullName childRelative childKind)
+                        ->
+                        conflict <- Some rejection
+                    | _ when childKind = Directory -> conflict <- visit child.FullName
+                    | _ -> ()
 
                     index <- index + 1
 
@@ -423,6 +390,37 @@ module internal WorkingDirectoryUpdate =
                 let creates = Dictionary<string, Action>(StringComparer.Ordinal)
                 let copies = Dictionary<string, Action>(StringComparer.Ordinal)
 
+                // A retry of the recorded operation may find a path already in its new state: the same kind and, for a file, the same bytes.
+                let isExactTarget fullPath path kind =
+                    allowExactAdoption
+                    && match kind, targetFiles.TryGetValue(pathKey path) with
+                       | File, (true, (_, targetBlake3, _)) -> hasVerifiedTargetBytes fullPath targetBlake3
+                       | Directory, _ -> targetDirectories.ContainsKey(pathKey path)
+                       | _ -> false
+
+                let firstUnsafeDescendant fullPath =
+                    firstUnsafeDescendant classifier trackedFiles trackedDirectories leftovers isExactTarget scanInput.RootDirectory fullPath
+
+                // A retry never recreates a tracked path that keeps its kind. The recorded operation does not remove one, so somebody else did.
+                let isDeletedByUser isTracked = allowExactAdoption && isTracked
+
+                /// Finds the first tracked path that is already gone from a directory that becomes a file.
+                let firstMissingTrackedDescendant (directoryPath: RelativePath) =
+                    Seq.append
+                        (trackedDirectories.Values
+                         |> Seq.map (fun directory -> directory.RelativePath))
+                        (trackedFiles.Values
+                         |> Seq.map (fun file -> file.RelativePath))
+                    |> Seq.filter (fun path ->
+                        (string path)
+                            .StartsWith(string directoryPath + "/", StringComparison.OrdinalIgnoreCase))
+                    |> Seq.sortWith comparePaths
+                    |> Seq.tryPick (fun path ->
+                        match fullPathUnderRoot scanInput.RootDirectory path with
+                        | Error value -> Some value
+                        | Ok fullPath when actualKind fullPath = Missing -> Some { Path = path; Classification = Deleted }
+                        | Ok _ -> None)
+
                 let addRemoval path action = removals[pathKey path] <- action
                 let addCreate path = creates[pathKey path] <- EnsureDirectory path
                 let addCopy path = copies[pathKey path] <- CopyVerifiedFile path
@@ -435,6 +433,8 @@ module internal WorkingDirectoryUpdate =
                         | Error value -> rejection <- Some value
                         | Ok fullPath ->
                             match actualKind fullPath with
+                            | Missing when isDeletedByUser (trackedDirectories.ContainsKey(pathKey targetDirectory)) ->
+                                rejection <- Some { Path = targetDirectory; Classification = Deleted }
                             | Missing -> addCreate targetDirectory
                             | File ->
                                 match localClassification classifier trackedFiles trackedDirectories fullPath targetDirectory File with
@@ -457,27 +457,12 @@ module internal WorkingDirectoryUpdate =
                                     ->
                                     ()
                                 | Error value when
-                                    allowExactAdoption
-                                    && value.Classification = Untracked
+                                    value.Classification <> Untracked
+                                    || not (isExactTarget fullPath targetDirectory Directory)
                                     ->
-                                    match firstUnsafeExactTargetDescendant classifier targetFiles targetDirectories leftovers scanInput.RootDirectory fullPath
-                                        with
-                                    | Some descendant -> rejection <- Some descendant
-                                    | None -> ()
-                                | Error value -> rejection <- Some value
-                                | Ok "tracked-directory" ->
-                                    match
-                                        firstUnsafeDescendant
-                                            classifier
-                                            trackedFiles
-                                            trackedDirectories
-                                            leftovers
-                                            scanInput.RootDirectory
-                                            fullPath
-                                            targetDirectory
-                                        with
-                                    | Some value -> rejection <- Some value
-                                    | None -> ()
+                                    rejection <- Some value
+                                | Error _
+                                | Ok "tracked-directory" -> rejection <- firstUnsafeDescendant fullPath
                                 | Ok _ -> rejection <- Some { Path = targetDirectory; Classification = Untracked }
 
                 for targetFile in orderedTargetFiles targetFiles.Values do
@@ -488,23 +473,23 @@ module internal WorkingDirectoryUpdate =
                         | Error value -> rejection <- Some value
                         | Ok fullPath ->
                             match actualKind fullPath with
+                            | Missing when isDeletedByUser (trackedFiles.ContainsKey(pathKey targetPath)) ->
+                                rejection <- Some { Path = targetPath; Classification = Deleted }
                             | Missing -> addCopy targetPath
                             | File ->
                                 match localClassification classifier trackedFiles trackedDirectories fullPath targetPath File with
+                                | Error value when
+                                    value.Classification = Untracked
+                                    && isExactTarget fullPath targetPath File
+                                    ->
+                                    ()
                                 | Error value when
                                     allowTargetReplacement
                                     && value.Classification = Untracked
                                     ->
                                     addCopy targetPath
-                                | Error value when
-                                    allowExactAdoption
-                                    && value.Classification = Untracked
-                                    ->
-                                    let _, targetBlake3, _ = targetFile
-
-                                    if not (hasVerifiedTargetBytes fullPath targetBlake3) then
-                                        rejection <- Some value
                                 | Error value -> rejection <- Some value
+                                | Ok "tracked-file" when isExactTarget fullPath targetPath File -> ()
                                 | Ok "tracked-file" ->
                                     let targetSha256, targetBlake3, _ = targetFile
                                     let tracked = trackedFiles[pathKey targetPath]
@@ -515,11 +500,6 @@ module internal WorkingDirectoryUpdate =
                                         || not (hasVerifiedTargetBytes fullPath targetBlake3)
                                     then
                                         addCopy targetPath
-                                | Ok _ when allowExactAdoption ->
-                                    let _, targetBlake3, _ = targetFile
-
-                                    if not (hasVerifiedTargetBytes fullPath targetBlake3) then
-                                        rejection <- Some { Path = targetPath; Classification = Untracked }
                                 | Ok _ -> rejection <- Some { Path = targetPath; Classification = Untracked }
                             | Directory ->
                                 match localClassification classifier trackedFiles trackedDirectories fullPath targetPath Directory with
@@ -527,36 +507,21 @@ module internal WorkingDirectoryUpdate =
                                     allowTargetReplacement
                                     && value.Classification = Untracked
                                     ->
-                                    match firstUnsafeDescendant classifier trackedFiles trackedDirectories leftovers scanInput.RootDirectory fullPath targetPath
-                                        with
+                                    match firstUnsafeDescendant fullPath with
                                     | Some value -> rejection <- Some value
                                     | None ->
                                         addRemoval targetPath (RemoveTargetDirectoryConflict targetPath)
                                         addCopy targetPath
                                 | Error value -> rejection <- Some value
                                 | Ok "tracked-directory" ->
-                                    match firstUnsafeDescendant classifier trackedFiles trackedDirectories leftovers scanInput.RootDirectory fullPath targetPath
-                                        with
+                                    // The loops below plan the removal of this directory and of whatever is still inside it.
+                                    match firstUnsafeDescendant fullPath with
                                     | Some value -> rejection <- Some value
-                                    | None ->
-                                        for directoryVersion in orderedTrackedDirectories trackedDirectories.Values do
-                                            let directoryPath = directoryVersion.RelativePath
-
-                                            if string directoryPath
-                                               <> Constants.RootDirectoryPath
-                                               && (pathKey directoryPath = pathKey targetPath
-                                                   || (string directoryPath)
-                                                       .StartsWith(string targetPath + "/", StringComparison.OrdinalIgnoreCase)) then
-                                                addRemoval directoryPath (RemoveTrackedDirectory directoryPath)
-
-                                        for fileVersion in orderedTrackedFiles trackedFiles.Values do
-                                            let filePath = fileVersion.RelativePath
-
-                                            if (string filePath)
-                                                .StartsWith(string targetPath + "/", StringComparison.OrdinalIgnoreCase) then
-                                                addRemoval filePath (RemoveTrackedFile filePath)
-
+                                    // Only a retry explains an entry that is already gone from this directory.
+                                    | None when not allowExactAdoption ->
+                                        rejection <- firstMissingTrackedDescendant targetPath
                                         addCopy targetPath
+                                    | None -> addCopy targetPath
                                 | Ok _ -> rejection <- Some { Path = targetPath; Classification = Untracked }
 
                 for fileVersion in orderedTrackedFiles trackedFiles.Values do
@@ -576,6 +541,11 @@ module internal WorkingDirectoryUpdate =
                                 | Ok _ -> rejection <- Some { Path = fileVersion.RelativePath; Classification = Untracked }
                             | Directory ->
                                 match localClassification classifier trackedFiles trackedDirectories fullPath fileVersion.RelativePath Directory with
+                                | Error value when
+                                    value.Classification = Untracked
+                                    && isExactTarget fullPath fileVersion.RelativePath Directory
+                                    ->
+                                    ()
                                 | Error value -> rejection <- Some value
                                 | Ok _ -> rejection <- Some { Path = fileVersion.RelativePath; Classification = Untracked }
 
@@ -597,21 +567,17 @@ module internal WorkingDirectoryUpdate =
                                 match localClassification classifier trackedFiles trackedDirectories fullPath directoryPath Directory with
                                 | Error value -> rejection <- Some value
                                 | Ok "tracked-directory" ->
-                                    match
-                                        firstUnsafeDescendant
-                                            classifier
-                                            trackedFiles
-                                            trackedDirectories
-                                            leftovers
-                                            scanInput.RootDirectory
-                                            fullPath
-                                            directoryPath
-                                        with
+                                    match firstUnsafeDescendant fullPath with
                                     | Some value -> rejection <- Some value
                                     | None -> addRemoval directoryPath (RemoveTrackedDirectory directoryPath)
                                 | Ok _ -> rejection <- Some { Path = directoryPath; Classification = Untracked }
                             | File ->
                                 match localClassification classifier trackedFiles trackedDirectories fullPath directoryPath File with
+                                | Error value when
+                                    value.Classification = Untracked
+                                    && isExactTarget fullPath directoryPath File
+                                    ->
+                                    ()
                                 | Error value -> rejection <- Some value
                                 | Ok _ -> rejection <- Some { Path = directoryPath; Classification = Untracked }
 
@@ -816,6 +782,7 @@ module internal WorkingDirectoryUpdate =
             let targetFiles = Dictionary<string, Blake3Hash>(StringComparer.OrdinalIgnoreCase)
             let acceptedFiles = Dictionary<string, Blake3Hash>(StringComparer.OrdinalIgnoreCase)
             let lastActionByPath = Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+            let trackedRemovals = HashSet<string>(StringComparer.OrdinalIgnoreCase)
 
             let pathOf =
                 function
@@ -838,7 +805,13 @@ module internal WorkingDirectoryUpdate =
                     | _ -> ()
 
                 actions
-                |> Array.iteri (fun index action -> lastActionByPath[string (pathOf action)] <- index)
+                |> Array.iteri (fun index action ->
+                    lastActionByPath[string (pathOf action)] <- index
+
+                    match action with
+                    | Topology.RemoveTrackedFile path
+                    | Topology.RemoveTrackedDirectory path -> trackedRemovals.Add(string path) |> ignore
+                    | _ -> ())
 
             let verifyFile path blake3Hash =
                 let fullPath = workingPath root path
@@ -888,10 +861,15 @@ module internal WorkingDirectoryUpdate =
                         None
                 | Topology.CopyVerifiedFile _ -> verifyFile path targetFiles[string path]
 
-            /// Checks everything one action is about to remove or overwrite, so that it never destroys a concurrent edit.
-            member _.VerifyPendingAction index =
+            /// Checks everything one action will remove or overwrite, either before the first action or just before that action.
+            let verifyPendingAction beforeFirstAction index =
                 let path = pathOf actions[index]
                 let fullPath = workingPath root path
+
+                // A replaced path keeps its old kind until its own removal runs, and that removal checks the old entry.
+                let awaitsRemoval =
+                    beforeFirstAction
+                    && trackedRemovals.Contains(string path)
 
                 match actions[index] with
                 | Topology.RemoveTrackedFile _ ->
@@ -929,12 +907,12 @@ module internal WorkingDirectoryUpdate =
                         None
                 | Topology.RemoveLeftoverTemporaryFile _ -> None
                 | Topology.EnsureDirectory _ ->
-                    if File.Exists(fullPath) then
+                    if File.Exists(fullPath) && not awaitsRemoval then
                         Some $"Directory target '{path}' became a file before creation."
                     else
                         None
                 | Topology.CopyVerifiedFile _ ->
-                    if Directory.Exists(fullPath) then
+                    if Directory.Exists(fullPath) && not awaitsRemoval then
                         Some $"File target '{path}' became a directory before copy."
                     elif not (File.Exists(fullPath)) then
                         None
@@ -945,10 +923,13 @@ module internal WorkingDirectoryUpdate =
                         | false, _ when allowTargetReplacement -> None
                         | false, _ -> Some $"File '{path}' was created before copy."
 
+            /// Checks what one action is about to remove or overwrite, so that it never destroys a concurrent edit.
+            member _.VerifyPendingAction index = verifyPendingAction false index
+
             /// Checks every planned and retained path, either before the first action or after the last one.
             /// This reads and hashes the whole tree, so it must never run once per action.
-            member checks.VerifyWholeTree applied =
-                let verifyAction = if applied then verifyCompletedAction else checks.VerifyPendingAction
+            member _.VerifyWholeTree applied =
+                let verifyAction = if applied then verifyCompletedAction else verifyPendingAction true
 
                 let verifyRetained entry =
                     match entry with
@@ -1171,10 +1152,48 @@ module internal WorkingDirectoryUpdate =
                     | true, directory -> directoryMatches entry.Value directory
                     | false, _ -> false))
 
-        /// Removes only the marker token created for this invocation before any verified-root transition.
-        let private rejectAndClean scope attemptToken reason =
+        /// Returns whether every tracked path still has its accepted kind and bytes and no new target path exists.
+        let private predecessorIsIntact root manifest (acceptedStatus: GraceStatus) =
+            let hasAcceptedBytes (file: LocalFileVersion) =
+                let fullPath = workingPath root file.RelativePath
+
+                File.Exists(fullPath)
+                && Blake3Hash(ContentAddress.computeBlake3Hex (File.ReadAllBytes(fullPath))) = file.Blake3Hash
+
+            let trackedPaths = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+
+            for directory in acceptedStatus.Index.Values do
+                trackedPaths.Add(string directory.RelativePath)
+                |> ignore
+
+                for file in directory.Files do
+                    trackedPaths.Add(string file.RelativePath)
+                    |> ignore
+
+            try
+                acceptedStatus.Index.Values
+                |> Seq.forall (fun directory ->
+                    Directory.Exists(workingPath root directory.RelativePath)
+                    && directory.Files |> Seq.forall hasAcceptedBytes)
+                && WorkingDirectoryUpdateContracts.PreparedManifest.entries manifest
+                   |> Seq.forall (function
+                       | WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory path
+                       | WorkingDirectoryUpdateContracts.PreparedManifestEntry.File (path, _, _) ->
+                           trackedPaths.Contains(string path)
+                           || not (Path.Exists(workingPath root path)))
+            with
+            | :? IOException
+            | :? UnauthorizedAccessException -> false
+
+        /// Refuses this attempt before it changes the working tree, and removes only the marker token that it created.
+        /// A retry keeps the marker unless the tree is untouched, because only the marker explains a half changed tree.
+        let private rejectAndClean root manifest acceptedStatus exactAdoption scope attemptToken reason =
             task {
-                let! _ = WorkingDirectoryUpdateCoordination.Marker.tryRemoveOwned scope attemptToken
+                if not exactAdoption
+                   || predecessorIsIntact root manifest acceptedStatus then
+                    let! _ = WorkingDirectoryUpdateCoordination.Marker.tryRemoveOwned scope attemptToken
+                    ()
+
                 return Rejected(failure reason)
             }
 
@@ -1207,6 +1226,10 @@ module internal WorkingDirectoryUpdate =
                 let target = WorkingDirectoryUpdateContracts.Request.target request
                 let operation = WorkingDirectoryUpdateContracts.Request.operation request
                 let preparedContent = WorkingDirectoryUpdateContracts.Request.preparedContent request
+                let rejectAndClean = rejectAndClean root manifest acceptedStatus exactAdoption
+
+                // Force approves replacing what was there before the update started. In a retry, a different entry may be newer work, so force does not apply.
+                let allowTargetReplacement = allowTargetReplacement && not exactAdoption
                 let mutable mutationStarted = false
 
                 try
