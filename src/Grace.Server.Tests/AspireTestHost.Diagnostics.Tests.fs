@@ -411,6 +411,181 @@ type AspireTestHostDiagnosticsTests() =
                 Assert.That(diagnostics, Does.Not.Contain("must-not-appear")))
         )
 
+/// Covers the report on an Aspire start that doesn't finish. The resources and their states are Aspire's own, but
+/// nothing is launched: the start, the logs and Docker's answer are supplied.
+[<TestFixture>]
+type UnfinishedStartReportTests() =
+
+    /// The password Aspire's SQL Server resource would generate. It has no "Password=" beside it in the log.
+    let sqlPassword = "synthetic;sql'password"
+
+    let serviceBusKey = "synthetic-service-bus-key"
+
+    let serviceBusConnection = $"Endpoint=sb://grace-validation.servicebus.windows.net/;SharedAccessKeyName=validation-policy;SharedAccessKey={serviceBusKey}"
+
+    /// Starts a synthetic application whose start is `start`, and returns every line it reported.
+    let startAsync reportAfter (runDocker: string -> Task<AspireTestHost.ProcessResult>) (start: unit -> Task) =
+        task {
+            let builder = DistributedApplication.CreateBuilder(DistributedApplicationOptions(DisableDashboard = true))
+
+            let withState (state: string) (resource: IResourceBuilder<ContainerResource>) =
+                let snapshot =
+                    CustomResourceSnapshot(
+                        ResourceType = "Container",
+                        Properties =
+                            Collections.Immutable.ImmutableArray<ResourcePropertySnapshot>
+                                .Empty,
+                        State = ResourceStateSnapshot(state, null)
+                    )
+
+                resource.WithInitialState(snapshot).Resource
+
+            let sql =
+                builder.AddContainer("operations-sql", "synthetic")
+                |> withState "Running"
+
+            let server =
+                builder.AddContainer("grace-server", "synthetic")
+                |> withState "Waiting"
+
+            builder.AddParameter("operations-sql-password", sqlPassword, secret = true)
+            |> ignore
+
+            use services = builder.Build()
+
+            let notifications =
+                Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService<ResourceNotificationService>(services.Services)
+
+            for resource in [ sql; server ] do
+                do! notifications.PublishUpdateAsync(resource, Func<_, _>(id))
+
+            // Aspire reads a container's log through its orchestrator, so the log is supplied too.
+            let readLogs _ = Task.FromResult $"SQL Server is recovering. {sqlPassword} {serviceBusKey}"
+
+            let host =
+                { new Microsoft.Extensions.Hosting.IHost with
+                    member _.Services = services.Services
+                    member _.StartAsync _ = Task.CompletedTask
+                    member _.StopAsync _ = Task.CompletedTask
+                    member _.Dispose() = ()
+                }
+
+            let run: TestRun = { Id = "synthetic-run"; RemoveContainersByName = false }
+
+            let operations: AspireTestHost.RunOperations =
+                {
+                    CreateTopicAsync = fun _ _ _ _ -> Task.FromException<unit>(InvalidOperationException "The report must not create a topic.")
+                    RunDockerAsync = runDocker
+                    DeleteTopicAsync = fun _ _ -> Task.FromException<unit>(InvalidOperationException "The report must not delete a topic.")
+                }
+
+            let reported = Collections.Concurrent.ConcurrentQueue<string>()
+            // Aspire's own start needs its orchestrator, so this stands in for it.
+            let app =
+                { new DistributedApplication(host) with
+                    override _.StartAsync _ = start ()
+                }
+
+            let started = AspireTestHost.startApplicationAsync operations readLogs run serviceBusConnection reportAfter reported.Enqueue app
+            let! finished = Task.WhenAny(started, Task.Delay(TimeSpan.FromSeconds 30.0))
+            Assert.That(obj.ReferenceEquals(finished, started), Is.True, "The start did not finish.")
+            return started, String.Join(Environment.NewLine, reported)
+        }
+
+    /// Answers `docker ps` with this run's SQL Server container and a container from another run.
+    let docker (_: string) =
+        Task.FromResult<AspireTestHost.ProcessResult>(
+            {
+                ExitCode = Some 0
+                StdOut = "operations-sql-synthetic-run Up 3 minutes\nredis-another-run Up 2 hours\n"
+                StdErr = ""
+                TimedOut = false
+                Error = None
+            }
+        )
+
+    /// A start that is still waiting names each resource's state, this run's containers and the log lines that say why,
+    /// without a secret. It is only reported: a start that finishes afterwards still succeeds. A start that blocks its
+    /// caller is reported too.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    member _.AnUnfinishedStartIsReportedAndCanStillSucceed(blocksCaller: bool) =
+        task {
+            use release = new Threading.ManualResetEventSlim(false)
+
+            let runDocker arguments =
+                release.Set()
+                docker arguments
+
+            let wait () =
+                if not (release.Wait(TimeSpan.FromSeconds 20.0)) then
+                    failwith "Nothing was reported."
+
+            let start () : Task =
+                if blocksCaller then
+                    wait ()
+                    Task.CompletedTask
+                else
+                    Task.Run wait
+
+            let! started, report = startAsync (TimeSpan.FromMilliseconds 50.0) runDocker start
+            do! started
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(report, Does.Contain("[grace-server] State=ResourceStateSnapshot { Text = Waiting"))
+                    Assert.That(report, Does.Contain("[operations-sql] State=ResourceStateSnapshot { Text = Running"))
+                    Assert.That(report, Does.Contain("operations-sql-synthetic-run Up 3 minutes"))
+                    Assert.That(report, Does.Not.Contain("redis-another-run"))
+                    Assert.That(report, Does.Contain("SQL Server is recovering."))
+                    Assert.That(report, Does.Not.Contain(sqlPassword))
+                    Assert.That(report, Does.Not.Contain(serviceBusKey)))
+            )
+        }
+
+    /// A start that finishes in time reports nothing, and its failure is the one the caller sees.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    member _.AFinishedStartReportsNothing(fails: bool) =
+        task {
+            let start () : Task =
+                if fails then
+                    Task.FromException(InvalidOperationException "start failed")
+                else
+                    Task.CompletedTask
+
+            let! started, report = startAsync (TimeSpan.FromMinutes 5.0) docker start
+
+            if fails then
+                let! error = Assert.ThrowsAsync<InvalidOperationException>(fun () -> started)
+                Assert.That(error.Message, Is.EqualTo("start failed"))
+            else
+                do! started
+
+            Assert.That(report, Is.Empty)
+        }
+
+    /// A report that fails partway keeps the resource states, and the start's own failure still reaches the caller.
+    [<Test>]
+    member _.AFailedReportKeepsTheStatesAndTheStartFailure() =
+        task {
+            let release = TaskCompletionSource()
+
+            let runDocker _ : Task<AspireTestHost.ProcessResult> =
+                release.SetException(InvalidOperationException "start failed")
+                invalidOp "docker failed"
+
+            let! started, report = startAsync (TimeSpan.FromMilliseconds 50.0) runDocker (fun () -> release.Task)
+            let! error = Assert.ThrowsAsync<InvalidOperationException>(fun () -> started)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(error.Message, Is.EqualTo("start failed"))
+                    Assert.That(report, Does.Contain("[grace-server] State=ResourceStateSnapshot { Text = Waiting"))
+                    Assert.That(report, Does.Contain("InvalidOperationException")))
+            )
+        }
+
 /// How one synthetic cleanup differs from a plain one.
 type CleanupScenario =
     {
