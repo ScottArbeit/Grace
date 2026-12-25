@@ -235,7 +235,7 @@ module Owner =
                         .enhance(nameof OwnerId, graceIds.OwnerId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> loggedServerError ex graceError
+                return! context |> result500ServerError graceError
         }
 
     /// Generic processor for Owner queries that answer with the query's result wrapped in a GraceReturnValue.
@@ -417,7 +417,7 @@ module Owner =
                 | ex ->
                     return!
                         context
-                        |> loggedServerError ex (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
+                        |> result500ServerError (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
             }
 
     /// Delete an owner.

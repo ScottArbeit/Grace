@@ -206,7 +206,7 @@ module Policy =
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> loggedServerError ex graceError
+                return! context |> result500ServerError graceError
         }
 
     /// Validates validate acknowledge parameters inputs before server processing continues.

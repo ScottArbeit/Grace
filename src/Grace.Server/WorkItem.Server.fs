@@ -381,7 +381,7 @@ module WorkItem =
 
                 return!
                     context
-                    |> Grace.Server.Security.AuthorizationMiddleware.loggedServerErrorOrUnavailableVisibilityCheck ex graceError
+                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
         }
 
     /// Converts non-empty update parameters into the ordered work-item actor commands for a PATCH request.
@@ -2068,7 +2068,7 @@ module WorkItem =
                 | ex ->
                     return!
                         context
-                        |> Grace.Server.Security.AuthorizationMiddleware.loggedServerErrorOrUnavailableVisibilityCheck
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
                             ex
                             (GraceError.CreateWithException ex String.Empty correlationId
                              |> withContext)

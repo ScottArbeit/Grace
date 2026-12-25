@@ -246,7 +246,7 @@ module Organization =
                         .enhance(nameof OrganizationId, graceIds.OrganizationId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> loggedServerError ex graceError
+                return! context |> result500ServerError graceError
         }
 
     /// Generic processor for Organization queries that answer with the query's result wrapped in a GraceReturnValue.
@@ -445,7 +445,7 @@ module Organization =
                 | ex ->
                     return!
                         context
-                        |> loggedServerError ex (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
+                        |> result500ServerError (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
             }
 
     /// Delete an organization.
@@ -530,5 +530,5 @@ module Organization =
                             .enhance(nameof OrganizationId, graceIds.OrganizationId)
                             .enhance ("Path", context.Request.Path.Value)
 
-                    return! context |> loggedServerError ex graceError
+                    return! context |> result500ServerError graceError
             }

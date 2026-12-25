@@ -655,435 +655,67 @@ type PermissionUnavailableTests() =
             Is.EqualTo registration
         )
 
-/// Covers what the server's log says about a request that fails with an exception (Issue #1767). Every failure is
-/// synthetic: the grain factory throws before any actor, store or network is reached. `syntheticDetail` stands in for
-/// private text wherever a real failure could carry some.
+/// Covers how an exception that escapes a handler is described (Issue #1767). The exception is made up.
 [<NonParallelizable>]
-type RequestFailureLogTests() =
-    let ownerId = Guid.Parse("6a1d0b0e-36c5-4a54-9f33-1a2b3c4d5e11")
-    let organizationId = Guid.Parse("6a1d0b0e-36c5-4a54-9f33-1a2b3c4d5e12")
-    let repositoryId = Guid.Parse("6a1d0b0e-36c5-4a54-9f33-1a2b3c4d5e13")
-    let branchId = Guid.Parse("6a1d0b0e-36c5-4a54-9f33-1a2b3c4d5e14")
-    let correlationId = "request-failure-log-test"
-    let syntheticDetail = "synthetic-private-detail"
+type EscapedExceptionWordingTests() =
 
-    /// Records each entry's category, level, exception, text and structured values.
-    let recordingFactory (entries: Collections.Concurrent.ConcurrentQueue<string * LogLevel * exn * string * (string * string) list>) =
-        { new ILoggerFactory with
-            member _.AddProvider _ = ()
-            member _.Dispose() = ()
+    /// ValidateIds catches what the rest of the pipeline lets escape. Its one entry and its response describe the request
+    /// as failing, not ValidateIds, and the entry's text and the response hold nothing from the exception or request.
+    [<Test; Category(Grace.Server.Tests.ActorTestHarness.InProcessGrains); Explicit(Grace.Server.Tests.ActorTestHarness.InProcessGrainsOnly)>]
+    member _.``an escaped exception isn't blamed on ValidateIds``() =
+        task {
+            let placeholder = "synthetic-placeholder"
+            let failure = InvalidOperationException placeholder
+            let entries = ResizeArray<LogLevel * exn * string * string list>()
 
-            member _.CreateLogger category =
+            let logger =
                 { new ILogger with
                     member _.IsEnabled _ = true
                     member _.BeginScope _ = null
 
                     member _.Log(level, _, state, ex, formatter) =
-                        let values =
-                            match box state with
-                            | :? Collections.Generic.IReadOnlyList<Collections.Generic.KeyValuePair<string, obj>> as pairs ->
-                                [
-                                    for pair in pairs do
-                                        if pair.Key <> "{OriginalFormat}" then pair.Key, $"{pair.Value}"
-                                ]
-                            | _ -> []
+                        let names =
+                            (box state :?> Collections.Generic.IReadOnlyList<Collections.Generic.KeyValuePair<string, obj>>)
+                            |> Seq.map (fun pair -> pair.Key)
+                            |> List.ofSeq
 
-                        entries.Enqueue(category, level, ex, formatter.Invoke(state, ex), values)
+                        entries.Add((level, ex, formatter.Invoke(state, ex), names))
                 }
-        }
 
-    /// Builds a POST that has passed ValidateIds for one Branch.
-    let createContext (path: string) =
-        let context = DefaultHttpContext()
-        context.Response.Body <- new MemoryStream()
-        context.Request.Method <- "POST"
-        context.Request.Path <- PathString $"{path}/{syntheticDetail}"
-        context.Request.QueryString <- QueryString $"?detail={syntheticDetail}"
-        context.Request.ContentType <- "application/json"
-        context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes $"""{{"Unknown":"{syntheticDetail}"}}""")
-        context.Items[ Constants.CorrelationId ] <- correlationId
-
-        context.SetEndpoint(
-            Microsoft.AspNetCore.Routing.RouteEndpoint(
-                (fun _ -> Task.CompletedTask),
-                Microsoft.AspNetCore.Routing.Patterns.RoutePatternFactory.Parse path,
-                0,
-                EndpointMetadataCollection.Empty,
-                path
-            )
-        )
-
-        context.Items[ nameof Grace.Types.Common.GraceIds ] <-
-            { Grace.Types.Common.GraceIds.Default with
-                OwnerId = ownerId
-                OwnerIdString = $"{ownerId}"
-                OrganizationId = organizationId
-                OrganizationIdString = $"{organizationId}"
-                RepositoryId = repositoryId
-                RepositoryIdString = $"{repositoryId}"
-                BranchId = branchId
-                BranchIdString = $"{branchId}"
-                HasOwner = true
-                HasOrganization = true
-                HasRepository = true
-                HasBranch = true
-            }
-
-        context.RequestServices <-
-            ServiceCollection()
-                .AddGiraffe()
-                .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
-                .BuildServiceProvider()
-
-        context
-
-    /// Reads everything the response holds.
-    let responseText (context: HttpContext) = Encoding.UTF8.GetString((context.Response.Body :?> MemoryStream).ToArray())
-
-    /// Runs `body` while every actor lookup throws `failure`, and returns the log entries it caused.
-    let captureLog (failure: exn) (body: unit -> Task) =
-        task {
-            let entries = Collections.Concurrent.ConcurrentQueue<string * LogLevel * exn * string * (string * string) list>()
+            let context = DefaultHttpContext()
+            context.Request.Path <- PathString $"/{placeholder}"
+            context.Items[ Constants.CorrelationId ] <- placeholder
+            use body = new MemoryStream()
+            context.Response.Body <- body
             let previous = ApplicationContext.loggerFactory
-            ApplicationContext.loggerFactory <- recordingFactory entries
-            use activity = new System.Diagnostics.Activity("request-failure-log-test")
-            activity.Start() |> ignore
 
             try
-                do! Grace.Server.Tests.ActorTestHarness.withActorContext (Grace.Server.Tests.ActorTestHarness.grainFactory (fun _ _ -> raise failure)) body
+                ApplicationContext.loggerFactory <-
+                    { new ILoggerFactory with
+                        member _.AddProvider _ = ()
+                        member _.CreateLogger _ = logger
+                        member _.Dispose() = ()
+                    }
+
+                do!
+                    Grace
+                        .Server
+                        .Middleware
+                        .ValidateIdsMiddleware(RequestDelegate(fun _ -> Task.FromException failure))
+                        .Invoke context
             finally
                 ApplicationContext.loggerFactory <- previous
 
-            return entries.ToArray()
-        }
+            let errors = entries.FindAll(fun (level, _, _, _) -> level >= LogLevel.Error)
 
-    /// A failure with private text in its message, inner exception and data. It is thrown, so it has a stack trace.
-    let privateFailure () =
-        try
-            let failure = TimeoutException(syntheticDetail, InvalidOperationException syntheticDetail)
-            failure.Data[ syntheticDetail ] <- syntheticDetail
-            raise failure
-        with
-        | ex -> ex
-
-    /// The Error entries.
-    let errorsIn (entries: (string * LogLevel * exn * string * (string * string) list) array) =
-        entries
-        |> Array.filter (fun (_, level, _, _, _) -> level >= LogLevel.Error)
-
-    /// Requires exactly one Error entry, holding exactly the redacted summary and no exception.
-    let assertOnlySummary (category: string) (route: string) (loggedCorrelationId: string) entries =
-        let errors = errorsIn entries
-        Assert.That(errors.Length, Is.EqualTo 1, $"{route} must log one Error entry.")
-        let logger, _, logged, message, values = errors[0]
-        Assert.That(logger, Is.EqualTo "RequestFailure.Server")
-        Assert.That(isNull logged, Is.True, "The exception must not reach the logger.")
-        Assert.That(message, Is.EqualTo $"Request failed. Category: {category}; Route: {route}; CorrelationId: {loggedCorrelationId}.")
-
-        let expected =
-            [
-                "Category", category
-                "Route", route
-                "CorrelationId", loggedCorrelationId
-            ]
-
-        Assert.That((values = expected), Is.True, $"Unexpected structured values: {values}")
-
-        for _, _, _, message, values in entries do
-            Assert.That($"{message} {values}", Does.Not.Contain syntheticDetail)
-
-    /// Requires one Error entry for an escaped exception, naming the route but not ValidateIds.
-    let assertEscaped (route: string) (failure: exn) entries =
-        let errors = errorsIn entries
-        Assert.That(errors.Length, Is.EqualTo 1)
-        let logger, _, logged, message, _ = errors[0]
-        // ApplyFailure finds these entries by logger and by the text that ends the message.
-        Assert.That(logger, Is.EqualTo "RequestFailure.Server")
-        Assert.That(logged, Is.SameAs failure)
-        Assert.That(message, Is.EqualTo $"Route: {route}; CorrelationId: {correlationId}; An unhandled exception escaped the request handler.")
-
-    /// Sends a request to one real handler or query runner. The Owner, Organization and Policy handlers validate through
-    /// actors first, so their shared query runner is called without validations.
-    let send (path: string) (context: HttpContext) =
-        match path with
-        | "/branch/getReferences" ->
-            let parameters = Parameters.Branch.GetReferencesParameters()
-            Grace.Server.Branch.processQuery context parameters (fun _ -> [||]) 1 (fun _ _ actor -> actor.Get correlationId)
-        | "/branch/get" -> Grace.Server.Branch.Get earlyReturn context
-        | "/branch/replayReferenceEvents" -> Grace.Server.Branch.ReplayReferenceEvents earlyReturn context
-        | "/organization/get" ->
-            let parameters = Parameters.Organization.GetOrganizationParameters()
-            Grace.Server.Organization.processQuery context parameters (fun _ -> [||]) 1 (fun _ _ actor -> actor.Get correlationId)
-        | "/owner/get" ->
-            let parameters = Parameters.Owner.GetOwnerParameters()
-            Grace.Server.Owner.processQuery context parameters (fun _ -> [||]) 1 (fun _ _ actor -> actor.Get correlationId)
-        | "/policy/current" ->
-            let parameters = Parameters.Policy.GetPolicyParameters(TargetBranchId = $"{branchId}")
-            Grace.Server.Policy.processQuery context parameters (fun _ -> [||]) (fun _ _ actor -> actor.GetCurrent correlationId)
-        | "/repository/get" ->
-            let parameters = Parameters.Repository.GetRepositoryParameters()
-            Grace.Server.Repository.processQuery context parameters (fun _ -> [||]) 1 (fun _ _ actor -> actor.Get correlationId)
-        | other -> invalidArg (nameof path) other
-
-    /// A query whose catch logged nothing answers 500 and leaves one redacted Error entry.
-    [<TestCase("/branch/getReferences")>]
-    [<TestCase("/branch/replayReferenceEvents")>]
-    [<TestCase("/organization/get")>]
-    [<TestCase("/owner/get")>]
-    [<TestCase("/policy/current")>]
-    [<Category(Grace.Server.Tests.ActorTestHarness.InProcessGrains); Explicit(Grace.Server.Tests.ActorTestHarness.InProcessGrainsOnly)>]
-    member _.``a failed query answers 500 and logs one redacted summary``(path: string) =
-        task {
-            let context = createContext path
-
-            let! entries =
-                captureLog (privateFailure ()) (fun () ->
-                    task {
-                        let! _ = send path context
-                        ()
-                    })
-
+            Assert.That(errors.Count, Is.EqualTo 1)
+            let _, logged, message, names = errors[0]
+            Assert.That(logged, Is.SameAs failure)
+            Assert.That(message, Does.Match @"^\S+: An unhandled exception occurred while handling the request\.$")
+            Assert.That(message, Does.Not.Contain placeholder)
+            Assert.That((names = [ "CurrentInstant"; "{OriginalFormat}" ]), Is.True, $"Unexpected values: {names}")
             Assert.That(context.Response.StatusCode, Is.EqualTo 500)
-            assertOnlySummary "Timeout" path correlationId entries
+            let response = Encoding.UTF8.GetString(body.ToArray())
+            Assert.That(response, Does.Match @"^\S+: An unhandled exception occurred while handling the request\.$")
+            Assert.That(response, Does.Not.Contain placeholder)
         }
-
-    /// A catch that already logs its exception doesn't log the summary too. Its own logger is fixed when its module
-    /// loads, so in the shared grain process that entry can go to an earlier test's logger.
-    [<TestCase("/branch/get")>]
-    [<TestCase("/repository/get")>]
-    [<Category(Grace.Server.Tests.ActorTestHarness.InProcessGrains); Explicit(Grace.Server.Tests.ActorTestHarness.InProcessGrainsOnly)>]
-    member _.``a catch that already logs doesn't log a summary too``(path: string) =
-        task {
-            let context = createContext path
-
-            let! entries =
-                captureLog (privateFailure ()) (fun () ->
-                    task {
-                        let! _ = send path context
-                        ()
-                    })
-
-            Assert.That(context.Response.StatusCode, Is.EqualTo 500)
-            let errors = errorsIn entries
-            Assert.That(errors.Length, Is.LessThanOrEqualTo 1)
-
-            Assert.That(
-                errors
-                |> Array.exists (fun (logger, _, _, _, _) -> logger = "RequestFailure.Server"),
-                Is.False
-            )
-        }
-
-    /// Categories come from a fixed list, and nothing in the exception or its type name changes that.
-    [<Test; Category(Grace.Server.Tests.ActorTestHarness.InProcessGrains); Explicit(Grace.Server.Tests.ActorTestHarness.InProcessGrainsOnly)>]
-    member _.``each failure is named from the fixed category list``() =
-        task {
-            let cosmos status = Microsoft.Azure.Cosmos.CosmosException(syntheticDetail, status, 0, syntheticDetail, 0.0) :> exn
-
-            let cases: (exn * string) list =
-                [
-                    TimeoutException syntheticDetail, "Timeout"
-                    TaskCanceledException syntheticDetail, "Canceled"
-                    cosmos Net.HttpStatusCode.RequestTimeout, "Timeout"
-                    cosmos Net.HttpStatusCode.TooManyRequests, "StorageThrottled"
-                    cosmos Net.HttpStatusCode.Forbidden, "Storage"
-                    Azure.RequestFailedException(503, syntheticDetail), "Storage"
-                    JsonException syntheticDetail, "InvalidJson"
-                    ArgumentException(syntheticDetail, syntheticDetail), "InvalidArgument"
-                    InvalidOperationException syntheticDetail, "InvalidOperation"
-                    Exception syntheticDetail, "Unexpected"
-                ]
-
-            for failure, category in cases do
-                let context = createContext "/synthetic/category"
-
-                let! entries =
-                    captureLog failure (fun () ->
-                        Services.logFailureSummary context failure
-                        Task.CompletedTask)
-
-                assertOnlySummary category "/synthetic/category" correlationId entries
-        }
-
-    /// A caller chooses the correlation ID header, so only a short identifier is logged. A request that matched no
-    /// route is logged as unmatched, because its path is the caller's text.
-    [<Test; Category(Grace.Server.Tests.ActorTestHarness.InProcessGrains); Explicit(Grace.Server.Tests.ActorTestHarness.InProcessGrainsOnly)>]
-    member _.``caller text can't enter the summary``() =
-        task {
-            let generated = Utilities.generateCorrelationId ()
-
-            for sent, logged in
-                [
-                    generated, generated
-                    String('a', 64), String('a', 64)
-                    String('a', 65), "omitted"
-                    "synthetic@example.test", "omitted"
-                    "synthetic\nsecond line", "omitted"
-                    "", "omitted"
-                    null, "omitted"
-                ] do
-                let context = createContext "/synthetic/caller"
-                context.SetEndpoint null
-                context.Items[ Constants.CorrelationId ] <- sent
-                let failure = privateFailure ()
-
-                let! entries =
-                    captureLog failure (fun () ->
-                        Services.logFailureSummary context failure
-                        Task.CompletedTask)
-
-                assertOnlySummary "Timeout" "unmatched" logged entries
-        }
-
-    /// A visibility check that could not run still answers 503, with no Error entry and no exception text.
-    [<Test; Category(Grace.Server.Tests.ActorTestHarness.InProcessGrains); Explicit(Grace.Server.Tests.ActorTestHarness.InProcessGrainsOnly)>]
-    member _.``an unavailable visibility check answers 503 without an Error entry``() =
-        task {
-            let failure = TimeoutException syntheticDetail
-            let context = createContext "/branch/get"
-
-            let! entries =
-                captureLog failure (fun () ->
-                    task {
-                        try
-                            AuthorizationMiddleware.failVisibilityCheck context Operation.RepositoryRead Resource.System failure
-                        with
-                        | ex ->
-                            let! _ =
-                                AuthorizationMiddleware.loggedServerErrorOrUnavailableVisibilityCheck
-                                    ex
-                                    (Grace.Types.Common.GraceError.CreateWithException ex String.Empty correlationId)
-                                    context
-
-                            ()
-                    })
-
-            Assert.That(context.Response.StatusCode, Is.EqualTo 503)
-            Assert.That(responseText context, Does.Not.Contain syntheticDetail)
-
-            Assert.That((errorsIn entries).Length, Is.Zero)
-        }
-
-    /// An exception that escapes a handler is logged once with its route and correlation ID. Neither the entry nor the
-    /// response blames ValidateIds, and the response holds no exception text.
-    [<Test; Category(Grace.Server.Tests.ActorTestHarness.InProcessGrains); Explicit(Grace.Server.Tests.ActorTestHarness.InProcessGrainsOnly)>]
-    member _.``an escaped exception is logged and answered without blaming ValidateIds``() =
-        task {
-            let path = "/synthetic/escape"
-            let failure = InvalidOperationException syntheticDetail
-            let context = createContext path
-
-            context.Items.Remove(nameof Grace.Types.Common.GraceIds)
-            |> ignore
-
-            let! entries =
-                captureLog failure (fun () ->
-                    Grace
-                        .Server
-                        .Middleware
-                        .ValidateIdsMiddleware(RequestDelegate(fun _ -> Task.FromException failure))
-                        .Invoke context)
-
-            Assert.That(context.Response.StatusCode, Is.EqualTo 500)
-            Assert.That(responseText context, Does.Contain "An unhandled exception occurred")
-            Assert.That(responseText context, Does.Not.Contain "ValidateIds")
-            Assert.That(responseText context, Does.Not.Contain syntheticDetail)
-            assertEscaped path failure entries
-        }
-
-    /// Once the response has started, its status and body can't change. The exception is logged, the connection is
-    /// aborted so the client can't mistake a partial body for a complete one, and no second exception is raised.
-    [<Test; Category(Grace.Server.Tests.ActorTestHarness.InProcessGrains); Explicit(Grace.Server.Tests.ActorTestHarness.InProcessGrainsOnly)>]
-    member _.``an exception after the response started aborts it without a second exception``() =
-        task {
-            let path = "/synthetic/started"
-            let failure = InvalidOperationException syntheticDetail
-            let context = createContext path
-
-            context.Items.Remove(nameof Grace.Types.Common.GraceIds)
-            |> ignore
-
-            let body = context.Response.Body
-
-            context.Features.Set<Features.IHttpResponseFeature>(
-                { new Features.HttpResponseFeature() with
-                    member _.HasStarted = true
-                }
-            )
-
-            let mutable aborted = false
-
-            context.Features.Set<Features.IHttpRequestLifetimeFeature>(
-                { new Features.IHttpRequestLifetimeFeature with
-                    member _.RequestAborted
-                        with get () = Threading.CancellationToken.None
-                        and set _ = ()
-
-                    member _.Abort() = aborted <- true
-                }
-            )
-
-            let! entries =
-                captureLog failure (fun () ->
-                    Grace
-                        .Server
-                        .Middleware
-                        .ValidateIdsMiddleware(RequestDelegate(fun _ -> Task.FromException failure))
-                        .Invoke context)
-
-            Assert.That(context.Response.StatusCode, Is.EqualTo 200)
-            Assert.That(body.Length, Is.Zero)
-            Assert.That(aborted, Is.True)
-            assertEscaped path failure entries
-        }
-
-#if DEBUG
-    /// In a Debug build, the completion entry is written after the handler finishes, so it has the handler's status and
-    /// includes the handler's time.
-    [<Test; Category(Grace.Server.Tests.ActorTestHarness.InProcessGrains); Explicit(Grace.Server.Tests.ActorTestHarness.InProcessGrainsOnly)>]
-    member _.``the Debug completion entry has the final status and full duration``() =
-        task {
-            let context = createContext "/synthetic/complete"
-
-            context.Items.Remove(nameof Grace.Types.Common.GraceIds)
-            |> ignore
-
-            let next =
-                RequestDelegate (fun context ->
-                    task {
-                        do! Task.Delay 200
-                        context.Response.StatusCode <- 418
-                    })
-
-            let! entries =
-                captureLog (InvalidOperationException syntheticDetail) (fun () ->
-                    Grace
-                        .Server
-                        .Middleware
-                        .ValidateIdsMiddleware(next)
-                        .Invoke context)
-
-            let message =
-                entries
-                |> Array.pick (fun (_, level, _, message, _) ->
-                    if level = LogLevel.Debug
-                       && message.Contains "Status code:" then
-                        Some message
-                    else
-                        None)
-
-            Assert.That(message, Does.Contain "Status code: 418")
-
-            let elapsed =
-                RegularExpressions
-                    .Regex
-                    .Match(
-                        message,
-                        @"Elapsed:\s*([0-9.,]+)ms"
-                    )
-                    .Groups[1]
-                    .Value
-
-            Assert.That(Double.Parse(elapsed, Globalization.CultureInfo.InvariantCulture), Is.GreaterThanOrEqualTo 190.0)
-        }
-#endif

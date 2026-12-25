@@ -438,7 +438,7 @@ module Queue =
 
                 return!
                     context
-                    |> Grace.Server.Security.AuthorizationMiddleware.loggedServerErrorOrUnavailableVisibilityCheck ex graceError
+                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
         }
 
     /// Returns queue status for a target branch.

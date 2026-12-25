@@ -17,12 +17,12 @@ module internal ApplyFailure =
 
     /// Match the activity after its 16-digit span ID. Nested scopes may quote other traces.
     let private isApplyError (trace: string) (line: string) =
-        let marker = "An unhandled exception escaped the request handler. [Scope: SpanId:"
+        let marker = "An unhandled exception occurred while handling the request. [Scope: SpanId:"
         let index = line.IndexOf(marker, StringComparison.Ordinal)
         let traceStart = index + marker.Length + 16
 
         index >= 0
-        && line.Contains(" [Error] RequestFailure.Server: ")
+        && line.Contains(" [Error] ValidateIdsMiddleware.Server: ")
         && traceStart <= line.Length
         && line
             .AsSpan(traceStart)

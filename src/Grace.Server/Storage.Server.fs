@@ -1635,7 +1635,6 @@ module Storage =
                     match AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context ex with
                     | Some unavailable -> return! unavailable earlyReturn context
                     | None ->
-                        logFailureSummary context ex
                         context.SetStatusCode StatusCodes.Status500InternalServerError
                         return! context.WriteTextAsync $"Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
             }

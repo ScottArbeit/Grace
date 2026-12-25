@@ -1716,7 +1716,7 @@ module Branch =
 
                 return!
                     context
-                    |> AuthorizationMiddleware.loggedServerErrorOrUnavailableVisibilityCheck ex graceError
+                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
         }
 
     /// Runs the normal branch query pipeline only after the target branch is observable to the caller.
@@ -3336,9 +3336,7 @@ module Branch =
                 | ex ->
                     return!
                         context
-                        |> AuthorizationMiddleware.loggedServerErrorOrUnavailableVisibilityCheck
-                            ex
-                            (GraceError.CreateWithException ex String.Empty correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.CreateWithException ex String.Empty correlationId)
             }
 
     /// Returns the stored root and cursor for existing clients.
@@ -3440,9 +3438,7 @@ module Branch =
                 | ex ->
                     return!
                         context
-                        |> AuthorizationMiddleware.loggedServerErrorOrUnavailableVisibilityCheck
-                            ex
-                            (GraceError.CreateWithException ex String.Empty correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.CreateWithException ex String.Empty correlationId)
             }
 
     /// Replays the branch's eligible References created after a branch-scoped opaque cursor: one Branch Get for its
@@ -3524,9 +3520,7 @@ module Branch =
                 | ex ->
                     return!
                         context
-                        |> AuthorizationMiddleware.loggedServerErrorOrUnavailableVisibilityCheck
-                            ex
-                            (GraceError.CreateWithException ex String.Empty correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.CreateWithException ex String.Empty correlationId)
             }
 
     /// Leaves out the Reference a Branch Reveal copied (#1521). It can be Private, and everyone who can see the Branch can

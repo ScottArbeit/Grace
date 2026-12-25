@@ -29,12 +29,11 @@ type ApplyFailureTests() =
     /// Use the server's actual record formatting and lock across concurrent writers.
     let logWithScope detail writer (trace: ActivityTraceId) (error: exn) =
         let scopes = LoggerExternalScopeProvider() :> IExternalScopeProvider
-        let logger = Grace.Server.Program.FileLogger("RequestFailure.Server", LogLevel.Error, writer, (fun () -> scopes)) :> ILogger
+        let logger = Grace.Server.Program.FileLogger("ValidateIdsMiddleware.Server", LogLevel.Error, writer, (fun () -> scopes)) :> ILogger
         use scope = scopes.Push($"SpanId:1234567890abcdef, TraceId:{trace}, ParentId:0123456789abcdef => {detail}")
+        logger.LogError(error, "2026-12-12T12:36:29Z: An unhandled exception occurred while handling the request.")
 
-        logger.LogError(error, "Route: /synthetic/apply; CorrelationId: synthetic; An unhandled exception escaped the request handler.")
-
-    /// Write a request failure with private scope data.
+    /// Write a middleware failure with private scope data.
     let log = logWithScope "private-scope"
 
     /// Orleans' warning or exception text for one call that got no response, as the server log records it.
@@ -132,7 +131,7 @@ type ApplyFailureTests() =
             Assert.That(actual, Is.EqualTo($"unknown reason={reason}"))
         }
 
-    /// Orleans logs each unanswered call separately, before or after the request's error. Only a call sent by the grain
+    /// Orleans logs each unanswered call separately, before or after the middleware error. Only a call sent by the grain
     /// this request waited on may be reported. Its absence must be stated, because Orleans can log it after the response.
     [<TestCase("before", "Branch.MarkForRecompute")>]
     [<TestCase("after", "Branch.MarkForRecompute")>]
