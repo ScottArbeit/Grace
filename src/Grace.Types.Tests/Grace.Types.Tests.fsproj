@@ -26,6 +26,7 @@
     <Compile Include="ContentBlockMetadata.Types.Tests.fs" />
     <Compile Include="ManifestContributionAccounting.Types.Tests.fs" />
     <Compile Include="StorageKeys.Shared.Tests.fs" />
+    <Compile Include="UserConfiguration.Shared.Tests.fs" />
     <Compile Include="ContentAddress.Types.Tests.fs" />
     <Compile Include="ArtifactGrant.Types.Tests.fs" />
     <Compile Include="DirectoryVersionPreimage.Shared.Tests.fs" />
