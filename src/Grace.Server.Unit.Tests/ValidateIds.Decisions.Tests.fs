@@ -667,16 +667,34 @@ open Giraffe
 open Giraffe.EndpointRouting
 open Microsoft.AspNetCore.Builder
 
-/// Covers how the deleted-repository gate identifies a route (#1220): from the endpoint routing selects, so each request
-/// path that routing maps to one endpoint gets that endpoint's open, gate-only, and gated decisions.
+/// Covers how ValidateIds identifies a route: from the endpoint routing selects, so each request path that routing maps to
+/// one endpoint gets that endpoint's create, open, gate-only, and gated decisions (#1220, #1763).
 [<Parallelizable(ParallelScope.All)>]
 type DeletedRepositoryGateEndpointTests() =
 
     static let handler: HttpHandler = fun _ context -> Task.FromResult(Some context)
 
-    /// Routes shaped like Startup's, for the routes whose gate decision differs.
+    /// Routes shaped like Startup's, for the routes whose gate or create decision differs.
     static let routes =
         [
+            subRoute
+                "/owner"
+                [
+                    POST [ route "/create" handler
+                           route "/get" handler ]
+                ]
+            subRoute
+                "/organization"
+                [
+                    POST [ route "/create" handler
+                           route "/get" handler ]
+                ]
+            subRoute
+                "/branch"
+                [
+                    POST [ route "/create" handler
+                           route "/get" handler ]
+                ]
             subRoute
                 "/repository"
                 [
@@ -737,6 +755,49 @@ type DeletedRepositoryGateEndpointTests() =
             Assert.That(resolvable.RepositoryName.IsSome, Is.EqualTo(not gateOnly), $"{requestPath}: resolves names")
             Assert.That(ValidateIdsDecisions.deletedRepositoryGateApplies gatePath properties, Is.EqualTo gated, $"{requestPath}: gated")
             Assert.That(gatePath, Is.EqualTo routePath, $"{requestPath}: decided as its endpoint's route")
+        }
+
+    /// A trailing slash doesn't change whether a route creates its entity (#1763). The body has names and no Ids: a create
+    /// route requires the new entity's Id, and any other route accepts the names and goes on to look the entity up.
+    [<TestCase("/owner", ValidateIdsDecisions.EntityKind.Owner)>]
+    [<TestCase("/organization", ValidateIdsDecisions.EntityKind.Organization)>]
+    [<TestCase("/repository", ValidateIdsDecisions.EntityKind.Repository)>]
+    [<TestCase("/branch", ValidateIdsDecisions.EntityKind.Branch)>]
+    member _.ATrailingSlashKeepsTheRoutesCreateDecision(area: string, entityKind: ValidateIdsDecisions.EntityKind) =
+        task {
+            let idIsRequired =
+                match entityKind with
+                | ValidateIdsDecisions.EntityKind.Owner -> OwnerError.getErrorMessage OwnerError.OwnerIdIsRequired
+                | ValidateIdsDecisions.EntityKind.Organization -> OrganizationError.getErrorMessage OrganizationError.OrganizationIdIsRequired
+                | ValidateIdsDecisions.EntityKind.Repository -> RepositoryError.getErrorMessage RepositoryError.RepositoryIdIsRequired
+                | ValidateIdsDecisions.EntityKind.Branch -> BranchError.getErrorMessage BranchError.BranchIdIsRequired
+                | _ -> failwith "Unexpected test case."
+
+            let body =
+                BodyWithAllEntityProperties(
+                    OwnerName = "owner-name",
+                    OrganizationName = "organization-name",
+                    RepositoryName = "repository-name",
+                    BranchName = "branch-name"
+                )
+
+            let properties = ValidateIdsDecisions.discoverEntityProperties typeof<BodyWithAllEntityProperties>
+
+            for requestPath, expectedMode, expectedError in
+                [
+                    $"{area}/create", ValidateIdsDecisions.EntityValidationMode.Create, Some idIsRequired
+                    $"{area}/create/", ValidateIdsDecisions.EntityValidationMode.Create, Some idIsRequired
+                    $"{area}/get", ValidateIdsDecisions.EntityValidationMode.Existing, None
+                    $"{area}/get/", ValidateIdsDecisions.EntityValidationMode.Existing, None
+                ] do
+                let! endpoint = selectEndpoint "POST" requestPath
+                Assert.That(endpoint, Is.Not.Null, $"Routing selects an endpoint for {requestPath}.")
+
+                let gatePath = ValidateIdsDecisions.endpointPath endpoint requestPath
+                Assert.That(ValidateIdsDecisions.validationModeForPath entityKind gatePath, Is.EqualTo expectedMode, $"{requestPath}: mode")
+
+                let! error = ValidateIdsDecisions.firstFormatError gatePath properties body
+                Assert.That(error, Is.EqualTo expectedError, $"{requestPath}: format error")
         }
 
     /// Without a selected route endpoint, the decision falls back to the request path.
