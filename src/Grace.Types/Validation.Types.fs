@@ -231,7 +231,7 @@ module Validation =
                 | ValidationSetEventType.Created validationSet -> validationSet
                 | ValidationSetEventType.Updated validationSet -> validationSet
                 | ValidationSetEventType.LogicalDeleted (_, deleteReason) ->
-                    { current with DeletedAt = Some(getCurrentInstant ()); DeleteReason = deleteReason }
+                    { current with DeletedAt = Some validationSetEvent.Metadata.Timestamp; DeleteReason = deleteReason }
 
             let onBehalfOf =
                 updated.OnBehalfOf
