@@ -309,61 +309,6 @@ module GraceCommand =
             0
         | None -> writeIntrospectionError parseResult $"Command '{identity.CommandId}' does not have CLI output contract metadata."
 
-    /// Evaluates is json output requested from tokens against parsed options and command state.
-    let private isJsonOutputRequestedFromTokens (args: string array) =
-        let tokens =
-            if isNull args then
-                Array.empty
-            else
-                args
-                |> Array.takeWhile (fun token -> not (token.Equals("--", StringComparison.Ordinal)))
-
-        /// Defines root parser rec behavior for Grace CLI startup and help output.
-        let rec loop index =
-            if index >= tokens.Length then
-                false
-            else
-                let token = tokens[index]
-                let outputEqualsPrefix = $"{OptionName.Output}="
-
-                if
-                    token.Equals(OptionName.Output, StringComparison.OrdinalIgnoreCase)
-                    || token.Equals("-o", StringComparison.OrdinalIgnoreCase)
-                then
-                    if index + 1 < tokens.Length
-                       && tokens[index + 1]
-                           .Equals("Json", StringComparison.OrdinalIgnoreCase) then
-                        true
-                    elif index + 1 < tokens.Length
-                         && tokens[index + 1]
-                             .StartsWith("-", StringComparison.Ordinal) then
-                        loop (index + 1)
-                    else
-                        loop (index + 2)
-                elif token.StartsWith(outputEqualsPrefix, StringComparison.OrdinalIgnoreCase) then
-                    if token
-                        .Substring(outputEqualsPrefix.Length)
-                           .Equals("Json", StringComparison.OrdinalIgnoreCase) then
-                        true
-                    else
-                        loop (index + 1)
-                elif token.StartsWith("-o=", StringComparison.OrdinalIgnoreCase) then
-                    if token
-                        .Substring("-o=".Length)
-                           .Equals("Json", StringComparison.OrdinalIgnoreCase) then
-                        true
-                    else
-                        loop (index + 1)
-                elif
-                    token.Equals(OptionName.Select, StringComparison.OrdinalIgnoreCase)
-                    || token.StartsWith($"{OptionName.Select}=", StringComparison.OrdinalIgnoreCase)
-                then
-                    true
-                else
-                    loop (index + 1)
-
-        loop 0
-
     /// Writes json parse error data through the CLI output contract.
     let private writeJsonParseError (parseResult: ParseResult) =
         let message =
@@ -948,6 +893,66 @@ module GraceCommand =
 
         rootCommand
 
+    /// Replaces option names typed in another case with the spelling Grace declares, and leaves every other argument exactly
+    /// as typed. When names are case-sensitive, only `--OUTPUT=value` changes.
+    ///
+    /// The declared names come from the root options and the requested top-level command. Those commands are built only when
+    /// a name typed with an uppercase letter isn't a root option, so ordinary input doesn't delay the start bar.
+    let internal normalizeOptionNameCase (args: string array) (isCaseInsensitive: bool) =
+        if isCaseInsensitive then
+            /// Lists every option name and alias a command and its subcommands declare.
+            let rec declaredNames (command: Command) =
+                seq {
+                    for option in command.Options do
+                        yield option.Name
+                        yield! option.Aliases
+
+                    for subcommand in command.Subcommands do
+                        yield! declaredNames subcommand
+                }
+
+            let rootNames =
+                lazy
+                    (createRootCommand []
+                     |> declaredNames
+                     |> Seq.toArray)
+
+            let commandNames =
+                lazy
+                    (tryGetTopLevelCommandFromArgs args true
+                     |> Option.map (fun token ->
+                         match aliases.TryGetValue(token.ToLowerInvariant()) with
+                         | true, commandPath -> Seq.head commandPath
+                         | _ -> token)
+                     |> Option.bind (fun token ->
+                         topLevelCommands
+                         |> Array.tryFind (fun (names, _) -> names |> Array.contains token))
+                     |> Option.map (fun (_, build) -> build () |> declaredNames |> Seq.toArray)
+                     |> Option.defaultValue Array.empty)
+
+            /// Finds the declared spelling of a name in one list, preferring an exact match.
+            let tryFind (name: string) (names: string array) =
+                if names |> Array.contains name then
+                    Some name
+                else
+                    names
+                    |> Array.tryFind (fun declared -> declared.Equals(name, StringComparison.OrdinalIgnoreCase))
+
+            args
+            |> ArgumentText.normalizeOptionNames (fun name ->
+                tryFind name rootNames.Value
+                |> Option.orElseWith (fun () -> tryFind name commandNames.Value))
+        else
+            let outputEqualsPrefix = $"{OptionName.Output}="
+
+            args
+            |> ArgumentText.mapBeforeSeparator (fun arg ->
+                if arg.StartsWith(outputEqualsPrefix, StringComparison.OrdinalIgnoreCase) then
+                    outputEqualsPrefix
+                    + arg.Substring(outputEqualsPrefix.Length)
+                else
+                    arg)
+
     /// The full command tree (every top-level command), as root help, suggestions, and tests see it. Wrapped in `lazy`
     /// so reading other values in this file at startup doesn't build every command.
     let fullRootCommand = lazy (createRootCommand [ for (_, build) in topLevelCommands -> build () ])
@@ -992,18 +997,6 @@ module GraceCommand =
                 args
                 |> Array.takeWhile (fun token -> not (token.Equals("--", StringComparison.Ordinal)))
 
-        /// Reads an option value written directly after its name: `=value`, `:value`, or attached `value`.
-        let attachedValue (nameLength: int) (token: string) =
-            let rest = token.Substring(nameLength)
-
-            if
-                rest.StartsWith("=", StringComparison.Ordinal)
-                || rest.StartsWith(":", StringComparison.Ordinal)
-            then
-                rest.Substring(1)
-            else
-                rest
-
         // Every output value supplied, in any form System.CommandLine accepts. Anything starting with `--output` or `-o`
         // counts, so an unreadable form never looks like Normal output.
         let outputValues =
@@ -1016,12 +1009,12 @@ module GraceCommand =
                 then
                     Some(if index + 1 < tokens.Length then tokens[index + 1] else String.Empty)
                 elif token.StartsWith(OptionName.Output, StringComparison.OrdinalIgnoreCase) then
-                    Some(attachedValue OptionName.Output.Length token)
+                    Some(ArgumentText.attachedValue OptionName.Output.Length token)
                 elif
                     token.StartsWith("-o", StringComparison.OrdinalIgnoreCase)
                     && not (token.StartsWith("--", StringComparison.Ordinal))
                 then
-                    Some(attachedValue "-o".Length token)
+                    Some(ArgumentText.attachedValue "-o".Length token)
                 elif token.StartsWith("-", StringComparison.Ordinal)
                      && not (token.StartsWith("--", StringComparison.Ordinal))
                      && token
@@ -1345,15 +1338,6 @@ module GraceCommand =
             if args.Length = 0 then
                 Array.empty<string>
             else
-                /// Normalizes Grace ids for output equals token by keeping explicit scope values and clearing implicit child scopes.
-                let normalizeOutputEqualsToken (arg: string) =
-                    let outputEqualsPrefix = $"{OptionName.Output}="
-
-                    if arg.StartsWith(outputEqualsPrefix, StringComparison.OrdinalIgnoreCase) then
-                        $"{OptionName.Output}={arg.Substring(outputEqualsPrefix.Length)}"
-                    else
-                        arg
-
                 /// Tries to map find top level command index and returns a GraceError instead of throwing on unsupported input.
                 let tryFindTopLevelCommandIndex (args: string array) =
                     let comparison =
@@ -1388,29 +1372,7 @@ module GraceCommand =
 
                     loop 0
 
-                let properCasedArgs =
-                    args
-                    |> Array.map (fun arg ->
-                        let normalizedArg = normalizeOutputEqualsToken arg
-
-                        if
-                            isCaseInsensitive
-                            && normalizedArg.StartsWith("--")
-                        then
-                            let equalsIndex = normalizedArg.IndexOf("=", StringComparison.Ordinal)
-
-                            if equalsIndex > 0 then
-                                let optionName =
-                                    normalizedArg
-                                        .Substring(0, equalsIndex)
-                                        .ToLowerInvariant()
-
-                                let optionValue = normalizedArg.Substring(equalsIndex)
-                                $"{optionName}{optionValue}"
-                            else
-                                normalizedArg.ToLowerInvariant()
-                        else
-                            normalizedArg)
+                let properCasedArgs = normalizeOptionNameCase args isCaseInsensitive
 
                 match tryFindTopLevelCommandIndex args with
                 | Some commandIndex ->
@@ -1489,7 +1451,7 @@ module GraceCommand =
                         Services.parseResult <- parseResult
 
                         if parseResult.Errors.Count > 0
-                           && isJsonOutputRequestedFromTokens argvToParse then
+                           && ArgumentText.requestsJson argvToParse then
                             returnValue <- writeJsonParseError parseResult
                             raise (IntrospectionExit returnValue)
 
@@ -1797,7 +1759,7 @@ module GraceCommand =
                 with
                 | IntrospectionExit exitCode -> return exitCode
                 | ex ->
-                    if isJsonOutputRequestedFromTokens argvNormalized then
+                    if ArgumentText.requestsJson argvNormalized then
                         returnValue <- writeJsonException parseResult ex
                     else
                         AnsiConsole.WriteException ex
