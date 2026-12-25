@@ -345,7 +345,6 @@ module MissingDirectoryVersionRecoveryTests =
             PreviousRootId: DirectoryVersionId
             NewRootId: DirectoryVersionId
             GrandchildFile: TestFile
-            SiblingFile: TestFile
         }
 
     /// Builds a working copy whose previous save (root -> a -> a/b, and c) is fully on the server, and whose next save
@@ -452,7 +451,6 @@ module MissingDirectoryVersionRecoveryTests =
             PreviousRootId = previousRootId
             NewRootId = newRootId
             GrandchildFile = grandchildFile
-            SiblingFile = siblingFile
         }
 
     /// The standard working copy.
@@ -1116,7 +1114,6 @@ module MissingDirectoryVersionRecoveryTests =
             PreviousRootId = previousRootId
             NewRootId = newRootId
             GrandchildFile = cFile
-            SiblingFile = aFile
         },
         (aId, bId, cId)
 
