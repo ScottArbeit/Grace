@@ -170,12 +170,12 @@ When `Validate` fails, read the newest run for the current head and separate fai
 ones before fixing anything. Before you re-run a failure your change didn't cause, record it: open an issue titled
 `Flaky: <test name>` with the run link and the failing output, or add the run to the issue that already exists.
 
-On `main`, `Validate` runs hosted tests for one commit at a time, in the `main-hosted` slot. A manual run uses the
-workflow file from the branch you pick in **Use workflow from**, so start a hosted run by hand only on `main` or on a
-branch that already contains the current `.github/workflows/validate.yml`. An older branch runs its older workflow,
-which doesn't wait for that slot. A re-run reuses the original event's commit and ref, so it can't show that a later
-workflow change works. To see one take effect, use a new event: the next push to `main`, or a new manual run on `main`.
-To check what a run used:
+On `main`, `Validate` splits the hosted tests into parts. Each part tests one commit at a time, in its own `main-hosted`
+slot. A manual run uses the workflow file from the branch you pick in **Use workflow from**, so start a hosted run by
+hand only on `main` or on a branch that already contains the current `.github/workflows/validate.yml`. An older branch
+runs its older workflow, which doesn't wait for those slots. A re-run reuses the original event's commit and ref, so it
+can't show that a later workflow change works. To see one take effect, use a new event: the next push to `main`, or a
+new manual run on `main`. To check what a run used:
 
 - Event, ref, and attempt: `gh run view <run-id> --json event,headBranch,headSha,attempt`. An `attempt` above 1 is a
   re-run of the original event.
