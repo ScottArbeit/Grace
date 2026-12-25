@@ -559,7 +559,8 @@ module HistoryStorage =
             else
                 historyConfig.MaxFileBytes
 
-        // Walk back from the newest entry. The stack then yields the kept lines oldest first.
+        // Walk back from the newest entry. The stack then yields the kept lines oldest first. An entry that is larger than the
+        // whole limit is skipped, so it doesn't push out every other entry.
         let lines = Stack<string>()
         let mutable bytes = int64 Encoding.UTF8.Preamble.Length
         let mutable index = retained.Length - 1
@@ -567,15 +568,17 @@ module HistoryStorage =
         while index >= 0 && lines.Count < entriesToKeep do
             let line = JsonSerializer.Serialize(retained[index], jsonlOptions)
 
-            bytes <-
-                bytes
-                + int64 (
+            let lineBytes =
+                int64 (
                     Encoding.UTF8.GetByteCount(line)
                     + Environment.NewLine.Length
                 )
 
-            if bytes <= bytesToKeep then
+            if bytes + lineBytes <= bytesToKeep then
                 lines.Push(line)
+                bytes <- bytes + lineBytes
+                index <- index - 1
+            elif lineBytes > bytesToKeep then
                 index <- index - 1
             else
                 index <- -1

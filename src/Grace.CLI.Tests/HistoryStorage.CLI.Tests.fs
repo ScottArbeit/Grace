@@ -262,6 +262,24 @@ module HistoryStorageTests =
                     for index in 50 - kept.Length .. 49 -> $"branch command{index}"
                 ])
 
+    /// Verifies that one entry too large for the size limit is dropped without taking the rest of the history with it.
+    [<Test>]
+    let ``an entry larger than the size limit does not remove the others`` () =
+        let maxFileBytes = 8L * 1024L
+
+        withHistoryLimits 1000 maxFileBytes 365 (fun historyPath ->
+            let start = getCurrentInstant ()
+            recordCommand [| "branch"; "before" |] start
+            recordCommand [| "branch"; String('x', 10000) |] (start.Plus(Duration.FromMinutes(1.0)))
+            recordCommand [| "branch"; "after" |] (start.Plus(Duration.FromMinutes(2.0)))
+
+            (HistoryStorage.readHistoryEntries ()).Entries
+            |> List.map (fun entry -> entry.commandLine)
+            |> should equal [ "branch before"; "branch after" ]
+
+            FileInfo(historyPath).Length
+            |> should be (lessThanOrEqualTo maxFileBytes))
+
     /// Verifies that entries older than the retention period are removed, even when the file starts with a damaged line.
     [<Test>]
     let ``entries past the retention period are removed`` () =
