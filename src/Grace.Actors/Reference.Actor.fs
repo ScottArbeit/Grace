@@ -626,6 +626,19 @@ module Reference =
 
                     match reminder.ReminderType, reminder.State with
                     | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState when
+                        stateWrite <> StateWriteOutcome.Known
+                        ->
+                        // Wait before trusting the logical delete, testing the deletion identity or handing the root to
+                        // reclaim. An unconfirmed delete may have lost (#1401, Decision 45A), and an Ok here would delete the
+                        // only Reminder that expires the Reference.
+                        return
+                            Error(
+                                (GraceError.Create
+                                    "Reference state is still being confirmed after a failed write; retry."
+                                    physicalDeletionReminderState.CorrelationId)
+                                    .enhance ("IsRetryable", "true")
+                            )
+                    | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState when
                         referenceDto.DeletedAt.IsSome
                         && reminder.ReminderId = automaticPhysicalDeletionReminderId referenceDto.RepositoryId referenceDto.ReferenceId
                         ->
@@ -642,17 +655,6 @@ module Reference =
                         )
 
                         return Ok()
-                    | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState when
-                        stateWrite <> StateWriteOutcome.Known
-                        ->
-                        // Wait before testing the deletion identity or handing the root to reclaim.
-                        return
-                            Error(
-                                (GraceError.Create
-                                    "Reference state is still being confirmed after a failed write; retry."
-                                    physicalDeletionReminderState.CorrelationId)
-                                    .enhance ("IsRetryable", "true")
-                            )
                     | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState when
                         reminder.ReminderId
                         <> automaticPhysicalDeletionReminderId physicalDeletionReminderState.RepositoryId (this.GetPrimaryKey())
