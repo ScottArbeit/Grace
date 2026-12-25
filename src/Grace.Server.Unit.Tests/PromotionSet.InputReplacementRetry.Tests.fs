@@ -105,7 +105,7 @@ type PromotionSetInputReplacementRetryTests() =
 
                         match methodInfo.Name with
                         | "Get" -> box (Task.FromResult(dto ()))
-                        | "GetRecursiveDirectoryVersions" -> box (Task.FromResult [| dto () |])
+                        | "GetRecursiveDirectoryVersions" -> box (Task.FromResult(Orleans.Concurrency.Immutable [| dto () |]))
                         | "Handle" ->
                             match unbox<DirectoryVersionCommand> arguments[0] with
                             | DirectoryVersionCommand.Create (directoryVersion, _) ->
