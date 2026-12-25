@@ -3233,6 +3233,13 @@ type ManifestContributionAccountingServerTests() =
             let directoryVersion =
                 ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo _ -> failwith $"Unexpected DirectoryVersion call {methodInfo.Name}.")
 
+            // The Repository was never deleted, so it holds no expiry.
+            let repository =
+                ActorTestHarness.dispatchProxy<IRepositoryActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "GetExpiryHold" -> box (Task.FromResult<Instant option> None)
+                    | name -> failwith $"Unexpected Repository call {name}.")
+
             let turns (grainType: string) (key: Guid) = SimulatedGrainTurns($"{grainType}/{key:N}", TimeSpan.FromSeconds 5.0)
             let grainId (grainType: string) (key: Guid) = GrainId.Create(GrainType.Create(grainType), GrainIdKeyExtensions.CreateGuidKey(key))
 
@@ -3242,6 +3249,8 @@ type ManifestContributionAccountingServerTests() =
 
                     if grainInterface = typeof<IReminderActor> then
                         box (ActorTestHarness.turnGated<IGatedReminderActor> (turns "reminder" key) (grainId "reminder" key) (reminderFor key))
+                    elif grainInterface = typeof<IRepositoryActor> then
+                        box repository
                     elif grainInterface = typeof<IBranchActor> then
                         box (ActorTestHarness.turnGated<IGatedBranchActor> (turns "branch" key) (grainId "branch" key) branch)
                     elif grainInterface = typeof<IDirectoryVersionActor> then

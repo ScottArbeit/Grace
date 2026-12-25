@@ -66,6 +66,23 @@ module Program =
             do! Task.Delay(Timeout.Infinite, CancellationToken.None)
         }
 
+    /// Writes a file the first time this process fails to open the initialization lock because another process holds it.
+    /// The runtime reports the exception before the product code catches it, so the test learns about a refused attempt without a product change.
+    let private reportFirstRefusedInitLock (dbPath: string) (blockedFile: string) =
+        let lockPath = Path.GetFullPath(dbPath) + ".init.lock"
+        let reported = ref 0
+
+        AppDomain.CurrentDomain.FirstChanceException.Add (fun args ->
+            match args.Exception with
+            | :? FileNotFoundException
+            | :? DirectoryNotFoundException -> ()
+            | :? IOException as ex when
+                ex.Message.Contains(lockPath, StringComparison.Ordinal)
+                && Interlocked.Exchange(reported, 1) = 0
+                ->
+                File.WriteAllText(blockedFile, ex.Message)
+            | _ -> ())
+
     /// Runs the process entry point.
     [<EntryPoint>]
     let main argv =
@@ -76,7 +93,7 @@ module Program =
 
                 0
             elif argv.Length < 5 then
-                Console.Error.WriteLine("Usage: <dbPath> <rootId> <rootSha256Hash> <rootBlake3Hash> <iterations>")
+                Console.Error.WriteLine("Usage: <dbPath> <rootId> <rootSha256Hash> <rootBlake3Hash> <iterations> [initLockBlockedFile]")
                 2
             else
                 let dbPath = argv[0]
@@ -84,6 +101,8 @@ module Program =
                 let rootSha256Hash = argv[2]
                 let rootBlake3Hash = argv[3]
                 let iterations = Int32.Parse(argv[4])
+
+                if argv.Length > 5 then reportFirstRefusedInitLock dbPath argv[5]
 
                 run dbPath rootId rootSha256Hash rootBlake3Hash iterations
                 |> fun task -> task.GetAwaiter().GetResult()

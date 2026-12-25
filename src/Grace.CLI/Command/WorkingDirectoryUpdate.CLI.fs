@@ -2347,6 +2347,54 @@ module internal WorkingDirectoryUpdate =
         /// Exposes the deterministic boundary immediately before the atomic Connect completion commit.
         let BeforeCommit = LocalApplication.BeforeCommit
 
+        /// Tells the user which directory a filtered Connect left incomplete and how to continue without losing anything in it.
+        let incompleteMessage rootDirectory =
+            $"Filtered Connect did not finish in '{rootDirectory}', so its files are incomplete. Grace kept the files that are there, including your edits. Connect in a new directory outside this one."
+
+        /// Explains why a filtered directory cannot be used yet, or returns None when nothing shows that its Connect is unfinished.
+        /// Connect writes its marker before the filtered configuration and removes it after saving its completion. So a Connect
+        /// marker without that exact operation's completion is an unfinished Connect, even beside an earlier Connect's completion.
+        /// A missing completion alone proves nothing, because a finished directory can lose its local database.
+        let describeUnfinishedFiltered (configuration: GraceConfiguration) =
+            task {
+                if configuration.FilteredReferenceId = Guid.Empty then
+                    return None
+                else
+                    match WorkingDirectoryUpdateCoordination.Scope.create configuration.RepositoryId configuration.RootDirectory with
+                    | Error _ -> return None
+                    | Ok scope ->
+                        // Check the lease first. A Connect that finishes after this check has saved its completion.
+                        let running = WorkingDirectoryUpdateCoordination.Lease.isHeld scope
+                        let connect = WorkingDirectoryUpdateCoordination.callerKindText WorkingDirectoryUpdateContracts.CallerKind.Connect
+
+                        match! WorkingDirectoryUpdateCoordination.Marker.readEvidence scope with
+                        | Some evidence when evidence.CallerKind = connect ->
+                            let! saved =
+                                LocalStateDb.hasTerminalWorkingDirectoryUpdateEvidence configuration.GraceStatusFile evidence.OperationId evidence.Target
+
+                            if saved
+                               || WorkingDirectoryUpdateCoordination.Sidecar.records scope evidence.OperationId then
+                                return None
+                            elif running then
+                                return Some $"Filtered Connect is still running in '{configuration.RootDirectory}'. Wait for it to finish."
+                            else
+                                return Some(incompleteMessage configuration.RootDirectory)
+                        | _ -> return None
+            }
+
+        /// Explains why a command must not change a filtered directory, or returns None when the directory is not filtered.
+        let describeFilteredRefusal (configuration: GraceConfiguration) =
+            task {
+                if configuration.FilteredReferenceId = Guid.Empty then
+                    return None
+                else
+                    let! unfinished = describeUnfinishedFiltered configuration
+
+                    return
+                        unfinished
+                        |> Option.orElse (Some "This filtered working directory is read-only. Use grace status or connect in a new directory.")
+            }
+
         /// Requires prepared content to describe every selected directory and file exactly once.
         let private manifestMatchesTargetStatus (targetStatus: GraceStatus) manifest =
             let expected =
