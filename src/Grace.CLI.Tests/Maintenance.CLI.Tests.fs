@@ -520,6 +520,8 @@ module MaintenanceCliTests =
                 Constants.EnvironmentVariables.GraceServerUri
             ] <- uri
 
+            TestUserDirectory.addTo startInfo
+
             try
                 use cli = Process.Start(startInfo)
                 let standardOut = cli.StandardOutput.ReadToEndAsync()
