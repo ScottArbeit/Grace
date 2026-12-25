@@ -35,6 +35,19 @@ module WorkItem =
                 nameof WorkItemStatus.Canceled
             |]
 
+    /// One immutable work-item comment. The event that saves it records its time, and its place in the WorkItem's events
+    /// is its position. A correction is a later comment that names the comment it corrects.
+    type WorkItemComment =
+        {
+            CommentId: CommentId
+            TextContent: TextContent
+            CorrectsCommentId: CommentId option
+            /// The creator's authenticated `grace_user_id`, which decides who may retry the comment. The metadata's
+            /// Principal can't, because it is a display name or `http`. Skippable so an event stored without it still
+            /// loads, as Skip. Skip means the creator is unknown, so nobody may retry the comment.
+            CreatorUserId: System.Text.Json.Serialization.Skippable<UserId>
+        }
+
     /// Defines the commands for the WorkItem actor.
     [<KnownType("GetKnownTypes")>]
     type WorkItemCommand =
@@ -74,6 +87,7 @@ module WorkItem =
         | UnlinkReviewCheckpoint of reviewCheckpointId: ReviewCheckpointId
         | LinkValidationResult of validationResultId: ValidationResultId
         | UnlinkValidationResult of validationResultId: ValidationResultId
+        | AddComment of comment: WorkItemComment
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<WorkItemCommand>()
@@ -117,6 +131,7 @@ module WorkItem =
         | ReviewCheckpointUnlinked of reviewCheckpointId: ReviewCheckpointId
         | ValidationResultLinked of validationResultId: ValidationResultId
         | ValidationResultUnlinked of validationResultId: ValidationResultId
+        | CommentAdded of comment: WorkItemComment
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<WorkItemEventType>()
@@ -349,6 +364,7 @@ module WorkItem =
                             currentWorkItemDto.ValidationResultIds
                             |> List.filter (fun existing -> existing <> validationResultId)
                     }
+                | CommentAdded _ -> currentWorkItemDto
 
             let onBehalfOf =
                 newWorkItemDto.OnBehalfOf

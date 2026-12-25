@@ -488,7 +488,8 @@ type DedupeReplayObservationTests() =
         observe "claim-expiry" (fun _ harness ->
             task {
                 let! hints = hintsFrom harness "discover"
-                let discovery = issue "discovery" (Duration.FromSeconds 10L) hints
+                // Every other grain test waits while this one does, so the discovery lives only as long as the calls below need.
+                let discovery = issue "discovery" (Duration.FromSeconds 3L) hints
                 let! issued = harness.Issue "issue" discovery
                 assertRecorded issued
                 let request = claim "claim" "discovery" hints

@@ -353,12 +353,17 @@ jobs:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      started: ${{ steps.started.outputs.started }}
     env:
       GraceBuildKind: ci
       GraceBuildNumber: ${{ github.run_number }}
       GraceSourceRevisionId: ${{ github.sha }}
       RUN_HOSTED_TESTS: "false"
     steps:
+      - name: Record when this job started, for the wait in hosted-candidate
+        id: started
+        run: echo "started=$(date +%s)" >> "${GITHUB_OUTPUT}"
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
@@ -372,35 +377,26 @@ jobs:
           dotnet test (./scripts/test-part.ps1 -Part unit).Target -c Release --no-build --no-restore
           exit $LASTEXITCODE
 
-  # Main pushes only: each push waits here for five minutes, creating no Azure resources, so a push followed by another
-  # within that time is found superseded at its tip check and skips hosted tests. This doesn't make a burst of merges
-  # host exactly one commit: a push can clear its wait and both tip checks before the next merge lands and then run in
-  # full, and a burst can end with no hosted run if its last commit fails a gate or arrives when the queue is full. The
-  # waits share no cancelling group: GitHub cancels by the order jobs reach a group, not push order, so a late older
-  # wait could cancel the newest one. Nightly and manual runs skip it.
-  quiet-period:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Wait five minutes for a newer push to main
-        run: sleep 300
-
   # Main only: after its own fast and windows-cli jobs pass, a commit that is still the tip of main joins main-hosted,
   # under the queue rules in the hosted job's comment. A run that is already stale stops here instead of taking a place
   # in the queue. This check and the queueing are not atomic, so a run that goes stale while it waits is caught by the
-  # second check inside hosted. Nightly and manual runs on main skip the push wait and join the queue like a push, so
-  # one commit can get Full twice: if a nightly or manual run picks up a commit that a push already queued or validated,
-  # and that run is admitted and finds the commit still the tip at its final read, Full runs on it again.
+  # second check inside hosted.
+  #
+  # A push is checked no sooner than five minutes after its fast job started, so a push followed by another within that
+  # time is found superseded and skips hosted tests. Fast usually takes longer than that, so this job rarely sleeps, and
+  # no runner sits idle for the whole five minutes. This doesn't make a burst of merges host exactly one commit: a push
+  # can clear its wait and both tip checks before the next merge lands and then run in full, and a burst can end with no
+  # hosted run if its last commit fails a gate or arrives when the queue is full. The waits share no cancelling group:
+  # GitHub cancels by the order jobs reach a group, not push order, so a late older wait could cancel the newest one.
+  #
+  # Nightly and manual runs on main skip the push wait and join the queue like a push, so one commit can get Full twice:
+  # if a nightly or manual run picks up a commit that a push already queued or validated, and that run is admitted and
+  # finds the commit still the tip at its final read, Full runs on it again.
   hosted-candidate:
-    needs: [fast, windows-cli, quiet-period]
-    if: >-
-      ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
-      needs.fast.result == 'success' && needs.windows-cli.result == 'success' &&
-      (needs.quiet-period.result == 'success' ||
-      (github.event_name != 'push' && needs.quiet-period.result == 'skipped')) }}
+    needs: [fast, windows-cli]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     outputs:
       current: ${{ steps.tip.outputs.current }}
       parts: ${{ steps.parts.outputs.parts }}
@@ -409,6 +405,14 @@ jobs:
         with:
           ref: ${{ github.sha }}
           sparse-checkout: scripts
+      - name: Wait out the rest of the five minutes since the push
+        if: github.event_name == 'push'
+        env:
+          STARTED: ${{ needs.fast.outputs.started }}
+        run: |
+          remaining=$(( STARTED + 300 - $(date +%s) ))
+          echo "Seconds left to wait: ${remaining}"
+          if [ "${remaining}" -gt 0 ]; then sleep "${remaining}"; fi
       - name: Check that this commit is still the tip of main
         id: tip
         shell: pwsh
