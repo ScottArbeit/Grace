@@ -355,8 +355,8 @@ function Remove-EmptyTestResultsDirectory([string]$ResultsDirectory) {
 # The Grace.Server.Tests classes that have a shard of their own, chosen so that the shards take about as long as each
 # other. The rest shard runs every hosted class not named here, so a new or renamed class always runs in exactly one.
 $hostedShards = [ordered]@{
-    branch  = "BranchServer", "PhysicalDeletionAspireTests"
-    restart = "SharedGraceServerRestartScenarios", "ContributorOwnedWorkGateServer", "DirectoryVersionServer"
+    branch  = "BranchServer", "PhysicalDeletionAspireTests", "DirectoryVersionServer"
+    restart = "SharedGraceServerRestartScenarios", "ContributorOwnedWorkGateServer"
     storage = "StorageUsageAspireTests", "CacheServerIntegrationTests", "ServiceBusEventingIntegrationTests", "ManifestCounterCapacityAspireTests", "VisibilityServer"
 }
 

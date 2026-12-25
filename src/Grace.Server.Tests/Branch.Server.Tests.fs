@@ -33,7 +33,9 @@ open System.Threading.Tasks
 module BranchServerTestHelpers =
     /// Runs one public Grace CLI command while capturing its machine-readable stdout contract.
     let runGraceCommandWithCapturedStdout args =
-        use writer = new StringWriter()
+        // The CLI builds its progress display once, on the console that is current then, and keeps it for the whole process.
+        // The first command run here can give it this writer, so the writer stays open for the commands after it.
+        let writer = new StringWriter()
         let originalOut = Console.Out
         let originalConsole = AnsiConsole.Console
 
