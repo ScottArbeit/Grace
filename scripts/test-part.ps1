@@ -83,8 +83,8 @@ if ($List) {
     # *.Tests.fs files of the other test projects, except the files that Grace.Server.Tests links to from its own project
     # file. Every other file runs every part.
     $withoutServerTests = '\.md$|^sdk/|^src/(?!Grace\.Server\.Tests/)[^/]+\.Tests/(.+\.Tests\.(fs|cs)|[^/]+\.(fs|cs)proj)$'
-    $projectText = Get-Content -LiteralPath (Join-Path $source $serverProject) -Raw
-    $linked = @([regex]::Matches($projectText, 'Include="\.\.[\\/]([^"]+)"') | ForEach-Object { "src/$($_.Groups[1].Value -replace '\\', '/')" })
+    [xml]$project = Get-Content -LiteralPath (Join-Path $source $serverProject) -Raw
+    $linked = @($project.SelectNodes("//@Include").Value -replace '\\', '/' -match '^\.\./' -replace '^\.\.', 'src')
     $needsServerTests = @($ChangedPaths | Where-Object { $_ -cnotmatch $withoutServerTests -or $_ -in $linked }).Count -gt 0
     return $(if ($needsServerTests) { $parts } else { "unit" })
 }
