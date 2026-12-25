@@ -8,9 +8,6 @@
 		<GenerateProgramFile>false</GenerateProgramFile>
 		<AccelerateBuildsInVisualStudio>true</AccelerateBuildsInVisualStudio>
 		<SuppressNETCoreSdkPreviewMessage>true</SuppressNETCoreSdkPreviewMessage>
-		<OtherFlags>--test:GraphBasedChecking</OtherFlags>
-		<OtherFlags>--test:ParallelOptimization</OtherFlags>
-		<OtherFlags>--test:ParallelIlxGen</OtherFlags>
 	</PropertyGroup>
 
   <ItemGroup>

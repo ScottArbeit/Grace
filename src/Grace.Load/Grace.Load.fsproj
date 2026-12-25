@@ -7,9 +7,6 @@
 		<NoWarn>1057,3391</NoWarn>
 		<AccelerateBuildsInVisualStudio>true</AccelerateBuildsInVisualStudio>
         <SuppressNETCoreSdkPreviewMessage>true</SuppressNETCoreSdkPreviewMessage>
-		<OtherFlags>--test:GraphBasedChecking</OtherFlags>
-		<OtherFlags>--test:ParallelOptimization</OtherFlags>
-		<OtherFlags>--test:ParallelIlxGen</OtherFlags>
 	</PropertyGroup>
 
 	<ItemGroup>
