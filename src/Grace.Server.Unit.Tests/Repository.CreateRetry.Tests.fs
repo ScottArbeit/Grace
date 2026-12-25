@@ -108,7 +108,7 @@ type RepositoryCreateRetryTests() =
                     let grains = ConcurrentDictionary<Type * Guid, Lazy<obj>>()
                     let factory = ref Unchecked.defaultof<IGrainFactory>
 
-                    let activate name key (grain: #Grain) =
+                    let activate name key (grain: Grain) =
                         ActorTestHarness.attachGrain grain (grainId name key) factory.Value ignore
 
                         (grain.OnActivateAsync CancellationToken.None)
