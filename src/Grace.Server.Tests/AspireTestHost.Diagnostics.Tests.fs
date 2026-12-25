@@ -3378,6 +3378,76 @@ type TestRunIsolationTests() =
                 removeRunFolders runId
         }
 
+    /// DebugLocal's Grace.Server sends traces to the endpoint Aspire gives it for the dashboard. An endpoint set through
+    /// grace:otlp_endpoint wins, including a blank one, which turns the export off. A hosted test run doesn't use the
+    /// endpoint Aspire's test host picks, because a developer's own collector may listen there. An isolated stack exports
+    /// nothing, even with an endpoint configured.
+    [<Test>]
+    member _.LocalTracesGoToTheAspireDashboardUnlessConfigured() =
+        task {
+            let runId =
+                "wt-"
+                + Guid.NewGuid().ToString("N").Substring(0, 12)
+
+            let configuredEndpoint = "http://collector.invalid:4317"
+
+            /// A test run's launch with the given run id and grace:otlp_endpoint.
+            let testRun runId configured =
+                [
+                    "GRACE_TESTING", "1"
+                    "GRACE_TEST_RUN_ID", runId
+                    "GRACE_TEST_FIXED_PORTS", null
+                    "ASPIRE_RESOURCE_MODE", "Local"
+                    "grace__otlp_endpoint", configured
+                ]
+
+            /// DebugLocal's launch with the given grace:otlp_endpoint.
+            let debugLocalRun configured =
+                debugLocalProfile
+                @ [ "grace__otlp_endpoint", configured ]
+
+            /// The endpoint Grace.Server exports traces to, and the one Aspire gave it.
+            let endpointsAsync args environment =
+                task {
+                    let! settings =
+                        graceServerLaunchEnvironmentWithArgsAsync
+                            args
+                            environment
+                            [
+                                "OTLP_ENDPOINT_URL"
+                                "OTEL_EXPORTER_OTLP_ENDPOINT"
+                            ]
+
+                    return settings["OTLP_ENDPOINT_URL"], settings["OTEL_EXPORTER_OTLP_ENDPOINT"]
+                }
+
+            try
+                let! debugLocal, aspireChoice = endpointsAsync [||] (debugLocalRun null)
+                let! configured, _ = endpointsAsync [||] (debugLocalRun configuredEndpoint)
+                let! blank, _ = endpointsAsync [||] (debugLocalRun " ")
+                let! hosted, hostedAspireChoice = endpointsAsync [||] (testRun liveRunId null)
+
+                let! isolated, _ =
+                    endpointsAsync
+                        [|
+                            Program.IsolatedRunArgumentPrefix + runId
+                        |]
+                        (testRun runId configuredEndpoint)
+
+                Assert.Multiple(
+                    Action (fun () ->
+                        Assert.That(aspireChoice.IsSome, Is.True)
+                        Assert.That(debugLocal, Is.EqualTo aspireChoice)
+                        Assert.That(configured, Is.EqualTo(Some configuredEndpoint))
+                        Assert.That(blank, Is.EqualTo(Some " "))
+                        Assert.That(hosted.IsSome, Is.True)
+                        Assert.That(hosted, Is.Not.EqualTo hostedAspireChoice)
+                        Assert.That(isolated, Is.EqualTo(Some Program.UnsetValue)))
+                )
+            finally
+                removeRunFolders runId
+        }
+
     /// Only an isolated DebugLocal launch runs the AppHost without the Aspire dashboard, and only with its own run id.
     [<Test>]
     member _.OnlyAnIsolatedLaunchRunsWithoutTheDashboard() =
