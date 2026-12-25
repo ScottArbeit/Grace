@@ -39,6 +39,39 @@ module Owner =
         with
         | ex -> raise (ConfigurationWriteFailure ex)
 
+    /// Reads the ID the server returned under a property name. A missing, malformed or empty ID is an error, and so is one that differs from the ID the
+    /// request sent. An empty requested ID means that the request identified the entity by name.
+    let internal getReturnedId (propertyName: string) (requestedId: string) (returnValue: GraceReturnValue<string>) =
+        let mutable value: obj = null
+        let mutable returnedId = Guid.Empty
+        let mutable requestedGuid = Guid.Empty
+
+        if not (returnValue.Properties.TryGetValue(propertyName, &value))
+           || not (Guid.TryParse($"{value}", &returnedId))
+           || returnedId = Guid.Empty then
+            Error $"The command succeeded, but the server didn't return a usable {propertyName}. Your local configuration wasn't changed."
+        elif
+            not (String.IsNullOrEmpty requestedId)
+            && not (
+                Guid.TryParse(requestedId, &requestedGuid)
+                && requestedGuid = returnedId
+            )
+        then
+            Error
+                $"The command succeeded, but the server returned {propertyName} {returnedId} instead of {requestedId}. Your local configuration wasn't changed."
+        else
+            Ok returnedId
+
+    /// Saves a renamed Owner's new name only when the server says that the renamed Owner is the configured one.
+    let internal saveRenamedOwner readConfiguration saveConfiguration requestedOwnerId (newName: string) returnValue =
+        getReturnedId (nameof OwnerId) requestedOwnerId returnValue
+        |> Result.map (fun renamedOwnerId ->
+            let configuration: GraceConfiguration = readConfiguration ()
+
+            if configuration.OwnerId = renamedOwnerId then
+                configuration.OwnerName <- newName
+                saveConfiguration configuration)
+
     /// Defines the options parsed by the owner command handlers.
     module private Options =
         let ownerId =
@@ -266,8 +299,8 @@ module Owner =
                                 CorrelationId = getCorrelationId parseResult
                             )
 
-                        if parseResult |> hasOutput then
-                            let! result =
+                        let! result =
+                            if parseResult |> hasOutput then
                                 progress
                                     .Columns(progressColumns)
                                     .StartAsync(fun progressContext ->
@@ -275,32 +308,20 @@ module Owner =
                                             let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
 
                                             let! result = Owner.SetName(parameters)
-
-                                            match result with
-                                            | Ok returnValue ->
-                                                // Update the Grace configuration file with the new Owner name.
-                                                let newConfig = Current()
-                                                newConfig.OwnerName <- parseResult.GetValue(Options.newName)
-                                                updateConfigurationForCommand newConfig
-                                            | Error _ -> ()
-
                                             t0.Increment(100.0)
                                             return result
                                         })
+                            else
+                                Owner.SetName(parameters)
 
-                            return result |> renderOutput parseResult
-                        else
-                            let! result = Owner.SetName(parameters)
+                        match result with
+                        | Ok returnValue ->
+                            match saveRenamedOwner Current updateConfigurationForCommand parameters.OwnerId parameters.NewName returnValue with
+                            | Ok () -> ()
+                            | Error message -> raise (ConfigurationWriteFailure(InvalidOperationException message))
+                        | Error _ -> ()
 
-                            match result with
-                            | Ok graceReturnValue ->
-                                // Update the Grace configuration file with the new Owner name.
-                                let newConfig = Current()
-                                newConfig.OwnerName <- parseResult.GetValue(Options.newName)
-                                updateConfigurationForCommand newConfig
-                            | Error _ -> ()
-
-                            return result |> renderOutput parseResult
+                        return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
                 with

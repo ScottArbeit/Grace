@@ -148,6 +148,37 @@ module Organization =
             CorrelationId = graceIds.CorrelationId
         )
 
+    /// Makes a new Organization current, together with the Owner it was created under. A new Organization under the configured Owner keeps the configured
+    /// Owner name. Otherwise the Owner name comes from the request, and only when the server used it to find the Owner. If the request also sent an Owner ID,
+    /// the server didn't check the name, so the configured name is cleared.
+    let internal saveCreatedOrganization
+        doNotSwitch
+        readConfiguration
+        saveConfiguration
+        (request: Parameters.Organization.CreateOrganizationParameters)
+        returnValue
+        =
+        if doNotSwitch then
+            Ok()
+        else
+            match Grace.CLI.Command.Owner.getReturnedId (nameof OwnerId) request.OwnerId returnValue,
+                  Grace.CLI.Command.Owner.getReturnedId (nameof OrganizationId) request.OrganizationId returnValue
+                with
+            | Error message, _
+            | _, Error message -> Error message
+            | Ok ownerId, Ok organizationId ->
+                let configuration: GraceConfiguration = readConfiguration ()
+
+                if configuration.OwnerId <> ownerId then
+                    configuration.OwnerId <- ownerId
+
+                    configuration.OwnerName <- if String.IsNullOrEmpty request.OwnerId then request.OwnerName else String.Empty
+
+                configuration.OrganizationId <- organizationId
+                configuration.OrganizationName <- request.OrganizationName
+                saveConfiguration configuration
+                Ok()
+
     // Create subcommand.
     /// Executes the create command by binding ParseResult values to the SDK request and CLI output contract.
     type Create() =
@@ -168,8 +199,8 @@ module Organization =
                     | Ok _ ->
                         let parameters = buildCreateParameters graceIds
 
-                        if parseResult |> hasOutput then
-                            let! result =
+                        let! result =
+                            if parseResult |> hasOutput then
                                 progress
                                     .Columns(progressColumns)
                                     .StartAsync(fun progressContext ->
@@ -180,30 +211,19 @@ module Organization =
                                             t0.Increment(100.0)
                                             return result
                                         })
+                            else
+                                Organization.Create(parameters)
 
-                            match result with
-                            | Ok returnValue ->
-                                if not <| parseResult.GetValue(Options.doNotSwitch) then
-                                    let newConfig = Current()
-                                    newConfig.OrganizationId <- Guid.Parse($"{returnValue.Properties[nameof OrganizationId]}")
-                                    newConfig.OrganizationName <- $"{returnValue.Properties[nameof OrganizationName]}"
-                                    updateConfigurationForCommand newConfig
+                        match result with
+                        | Ok returnValue ->
+                            let doNotSwitch = parseResult.GetValue(Options.doNotSwitch)
 
-                                return result |> renderOutput parseResult
-                            | Error _ -> return result |> renderOutput parseResult
-                        else
-                            let! result = Organization.Create(parameters)
+                            match saveCreatedOrganization doNotSwitch Current updateConfigurationForCommand parameters returnValue with
+                            | Ok () -> ()
+                            | Error message -> raise (ConfigurationWriteFailure(InvalidOperationException message))
+                        | Error _ -> ()
 
-                            match result with
-                            | Ok returnValue ->
-                                if not <| parseResult.GetValue(Options.doNotSwitch) then
-                                    let newConfig = Current()
-                                    newConfig.OrganizationId <- Guid.Parse($"{returnValue.Properties[nameof OrganizationId]}")
-                                    newConfig.OrganizationName <- $"{returnValue.Properties[nameof OrganizationName]}"
-                                    updateConfigurationForCommand newConfig
-
-                                return result |> renderOutput parseResult
-                            | Error _ -> return result |> renderOutput parseResult
+                        return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
                 with
