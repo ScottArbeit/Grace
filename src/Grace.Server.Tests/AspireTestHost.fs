@@ -1738,7 +1738,7 @@ module AspireTestHost =
             | ex ->
                 let details = describeResourceState notificationService graceServerResourceName
                 let! logLines = getResourceLogsAsync app graceServerResourceName
-                // Grace.Server also fails to start, without a log of its own, when a resource it waits for fails.
+                // Grace.Server also fails to start when a resource it waits for fails, so this shows every resource.
                 let! resourceDetails = getResourceLogSnapshotAsync app
                 let! dockerDetails = tryGetDockerDiagnosticsAsync ()
 
