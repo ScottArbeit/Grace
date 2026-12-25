@@ -413,6 +413,128 @@ type General() =
             Assert.That(content, Does.Contain("Grace"))
         }
 
+    /// A caller that lists compressed encodings gets a large JSON reply compressed, and every other caller gets the
+    /// same JSON with its length. A small reply is never compressed, even when the server doesn't send its length.
+    [<Test>]
+    member public _.LargeJsonRepliesAreCompressedOnlyForCallersThatAsk() =
+        task {
+            use client =
+                new HttpClient(new SocketsHttpHandler(AutomaticDecompression = DecompressionMethods.None), true, BaseAddress = Services.Client.BaseAddress)
+
+            client.DefaultRequestHeaders.Add("x-grace-user-id", Services.testUserId)
+
+            /// The Content-Length header the server sent, if any. The typed property would measure a body that has
+            /// already been read and report that instead.
+            let sentLength (response: HttpResponseMessage) =
+                match response.Content.Headers.NonValidated.TryGetValues "Content-Length" with
+                | true, values -> Some(values.ToString())
+                | _ -> None
+
+            /// Reads a route and returns the reply, the length the server sent, and the body bytes exactly as they arrived.
+            let get (path: string) (acceptEncoding: string) =
+                task {
+                    use request = new HttpRequestMessage(HttpMethod.Get, path)
+                    request.Headers.Add(Constants.CorrelationIdHeaderKey, "compressed-replies")
+
+                    if not (String.IsNullOrEmpty acceptEncoding) then
+                        request.Headers.Add("Accept-Encoding", acceptEncoding)
+
+                    let! response = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead)
+                    response.EnsureSuccessStatusCode() |> ignore
+                    let length = sentLength response
+                    let! bytes = response.Content.ReadAsByteArrayAsync()
+                    return response, length, bytes
+                }
+
+            /// The roles in a reply body. The body also holds the time of the reply, which differs between requests.
+            let roles (bytes: byte array) =
+                use document = JsonDocument.Parse(ReadOnlyMemory bytes)
+
+                document
+                    .RootElement
+                    .GetProperty("ReturnValue")
+                    .GetRawText()
+
+            let! plainResponse, plainLength, plainBytes = get "/authorize/list-roles" ""
+            Assert.That(plainResponse.Content.Headers.ContentEncoding, Is.Empty)
+            Assert.That(plainLength, Is.EqualTo(Some $"{plainBytes.Length}"))
+
+            for acceptEncoding, expected in
+                [
+                    "gzip, deflate, br, zstd", "zstd"
+                    "gzip", "gzip"
+                ] do
+                let! response, _, bytes = get "/authorize/list-roles" acceptEncoding
+                Assert.That(response.Content.Headers.ContentEncoding, Is.EqualTo([ expected ]), acceptEncoding)
+                Assert.That(bytes.Length, Is.LessThan(plainBytes.Length / 2), acceptEncoding)
+
+                use body = new IO.MemoryStream(bytes)
+
+                use decoder: IO.Stream =
+                    if expected = "zstd" then
+                        new IO.Compression.ZstandardStream(body, IO.Compression.CompressionMode.Decompress)
+                    else
+                        new IO.Compression.GZipStream(body, IO.Compression.CompressionMode.Decompress)
+
+                use decoded = new IO.MemoryStream()
+                do! decoder.CopyToAsync(decoded)
+                Assert.That(roles (decoded.ToArray()), Is.EqualTo(roles plainBytes), acceptEncoding)
+
+            let! smallResponse, smallLength, smallBytes = get "/authenticate/me" "gzip, deflate, br, zstd"
+            Assert.That(smallResponse.Content.Headers.ContentEncoding, Is.Empty)
+            Assert.That(smallLength, Is.EqualTo(Some $"{smallBytes.Length}"))
+
+            // The reply to an unsupported client version is small JSON that the server sends without a length.
+            use unsupportedRequest = new HttpRequestMessage(HttpMethod.Get, "/authenticate/me")
+            unsupportedRequest.Headers.Add(Constants.ClientTypeHeaderKey, "CLI")
+            unsupportedRequest.Headers.Add(Constants.ClientVersionHeaderKey, "0.0.1")
+            unsupportedRequest.Headers.Add("Accept-Encoding", "gzip, deflate, br, zstd")
+            use! unsupportedResponse = client.SendAsync(unsupportedRequest, HttpCompletionOption.ResponseHeadersRead)
+            Assert.That(unsupportedResponse.StatusCode, Is.EqualTo(HttpStatusCode.UpgradeRequired))
+            Assert.That(sentLength unsupportedResponse, Is.EqualTo(None))
+            Assert.That(unsupportedResponse.Content.Headers.ContentEncoding, Is.Empty)
+            let! unsupportedBytes = unsupportedResponse.Content.ReadAsByteArrayAsync()
+            Assert.That(unsupportedBytes.Length, Is.LessThan(1024))
+        }
+
+    /// A reply that carries signed storage links stays uncompressed however large it is and whatever the caller asks
+    /// for. The path is spelled the way the CLI sends it, which differs from the route in case.
+    [<Test>]
+    member public _.RepliesWithSignedLinksAreNeverCompressed() =
+        task {
+            use client =
+                new HttpClient(new SocketsHttpHandler(AutomaticDecompression = DecompressionMethods.None), true, BaseAddress = Services.Client.BaseAddress)
+
+            client.DefaultRequestHeaders.Add("x-grace-user-id", Services.testUserId)
+
+            let parameters = Parameters.Storage.GetUploadMetadataForFilesParameters()
+            parameters.OwnerId <- Services.ownerId
+            parameters.OrganizationId <- Services.organizationId
+            parameters.RepositoryId <- Services.repositoryIds[0]
+            parameters.CorrelationId <- generateCorrelationId ()
+
+            parameters.FileVersions <-
+                [|
+                    for index in 1..10 ->
+                        FileVersion.CreateWithHashes
+                            (RelativePath $"compressed-replies/{index}.txt")
+                            (Sha256Hash(String('a', 64)))
+                            (Blake3Hash(index.ToString("x64")))
+                            String.Empty
+                            false
+                            1L
+                |]
+
+            use request = new HttpRequestMessage(HttpMethod.Post, "/storage/GetUploadMetadataForFiles", Content = createJsonContent parameters)
+            request.Headers.Add("Accept-Encoding", "gzip, deflate, br, zstd")
+            use! response = client.SendAsync(request)
+            let! body = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+            Assert.That(response.Content.Headers.ContentEncoding, Is.Empty)
+            Assert.That(body.Length, Is.GreaterThan(1024))
+            Assert.That(body, Does.Contain("sig="))
+        }
+
     /// Verifies the metrics requires authentication scenario.
     [<Test>]
     member public _.MetricsRequiresAuthentication() =
