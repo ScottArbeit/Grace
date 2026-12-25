@@ -362,7 +362,8 @@ function Invoke-FullSolutionTests([string]$Configuration) {
     if ($Part) {
         $testPart = & (Join-Path $PSScriptRoot "test-part.ps1") -Part $Part
         $target = $testPart.Target
-        if ($testPart.Filter) { $hangArguments += @("--filter", $testPart.Filter) }
+        # VSTest passes when a filter matches no test, so make that an error. What follows "--" has to come last.
+        if ($testPart.Filter) { $hangArguments += @("--filter", $testPart.Filter, "--", "RunConfiguration.TreatNoTestsAsError=true") }
     }
 
     Write-Host ("Running: dotnet test `"{0}`" -c {1} --no-build --no-restore {2}" -f $target, $Configuration, ($hangArguments -join " "))
