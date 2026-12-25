@@ -208,50 +208,7 @@ module ApprovalStore =
     /// Gets try get request async data needed by the server flow.
     let tryGetRequestAsync approvalRequestId fallbackScope correlationId = tryGetRequestFromActorAsync approvalRequestId fallbackScope correlationId
 
-    /// Implements register generated index request async for the server request pipeline.
-    let private registerGeneratedIndexRequestAsync (indexActor: IApprovalRequestIndexActor) (request: ApprovalRequestDto) correlationId =
-        indexActor.RegisterGeneratedRequest(
-            request.ApprovalRequestId,
-            request.ApprovalPolicyId,
-            request.ApprovalPolicyVersion,
-            request.Subject,
-            request.Scope.OwnerId,
-            request.Scope.OrganizationId,
-            request.Scope.RepositoryId,
-            request.Scope.TargetBranchId,
-            request.Scope.PromotionSetId,
-            request.Scope.StepsComputationAttempt,
-            request.RequiredResponder,
-            $"{request.CreatedBy}",
-            metadata correlationId "system"
-        )
-
-    /// Attempts to find generated request async and returns an option or result instead of throwing.
-    let private tryFindGeneratedRequestAsync (candidate: ApprovalRequestDto) correlationId =
-        task {
-            let indexActor = ActorProxy.ApprovalRequest.CreateIndexActorProxy candidate.Scope correlationId
-            let! requestIds = indexActor.List correlationId
-            let mutable index = 0
-            let mutable matchedRequest = None
-
-            while index < requestIds.Length && matchedRequest.IsNone do
-                let! indexedRequestJson = indexActor.GetRequestJson requestIds[index] correlationId
-
-                let! request =
-                    match requestFromJson indexedRequestJson with
-                    | Some request -> Task.FromResult(Some request)
-                    | None -> tryGetRequestAsync requestIds[index] candidate.Scope correlationId
-
-                match request with
-                | Some existing when generatedRequestMatches candidate existing -> matchedRequest <- Some existing
-                | _ -> ()
-
-                index <- index + 1
-
-            return matchedRequest
-        }
-
-    /// Coordinates seed generated request async processing for Grace Server.
+    /// Read the stable request id directly so a retry does not depend on query visibility.
     let seedGeneratedRequestAsync (request: ApprovalRequestDto) correlationId =
         task {
             let approvalRequestId =
@@ -262,9 +219,9 @@ module ApprovalStore =
 
             let requestToCreate = { request with ApprovalRequestId = approvalRequestId }
 
-            match! tryFindGeneratedRequestAsync requestToCreate correlationId with
-            | Some existingRequest -> return Ok existingRequest
-            | None ->
+            match! tryGetRequestAsync approvalRequestId request.Scope correlationId with
+            | Some existingRequest when generatedRequestMatches requestToCreate existingRequest -> return Ok existingRequest
+            | _ ->
                 let actor = ActorProxy.ApprovalRequest.CreateActorProxy requestToCreate.ApprovalRequestId requestToCreate.Scope.RepositoryId correlationId
 
                 match!
@@ -287,19 +244,13 @@ module ApprovalStore =
                     with
                 | Error error -> return Error error
                 | Ok result ->
-                    let indexActor = ActorProxy.ApprovalRequest.CreateIndexActorProxy requestToCreate.Scope correlationId
-
                     let storedRequest =
                         if requestIsComplete result.ReturnValue.Request then
                             result.ReturnValue.Request
                         else
                             requestToCreate
 
-                    let! indexResult = registerGeneratedIndexRequestAsync indexActor storedRequest correlationId
-
-                    match indexResult with
-                    | Error error -> return Error error
-                    | Ok _ -> return Ok storedRequest
+                    return Ok storedRequest
         }
 
     /// Coordinates handle request command async processing for Grace Server.
@@ -324,11 +275,17 @@ module ApprovalStore =
                 return result
         }
 
-    /// Lists list requests async data for the server response.
-    let listRequestsAsync scope includeTerminal correlationId =
+    /// Preserve oldest-first display, breaking ties by id independently of Cosmos page order.
+    let internal orderRequests (rows: ApprovalRequestDto array) =
+        rows
+        |> Array.sortWith (fun a b ->
+            let time = compare a.CreatedAt b.CreatedAt
+            if time <> 0 then time else compare a.ApprovalRequestId b.ApprovalRequestId)
+
+    /// Check current actor state and the complete scope for every id visible in the Branch query.
+    let listRequestsAsync (scope: ApprovalScope) includeTerminal correlationId =
         task {
-            let indexActor = ActorProxy.ApprovalRequest.CreateIndexActorProxy scope correlationId
-            let! requestIds = indexActor.List correlationId
+            let! requestIds = Grace.Actors.Services.getApprovalRequestIds scope.RepositoryId scope.TargetBranchId
             let requests = ResizeArray<ApprovalRequestDto>()
             let mutable index = 0
 
@@ -346,7 +303,7 @@ module ApprovalStore =
 
                 index <- index + 1
 
-            return requests.ToArray() :> IReadOnlyList<ApprovalRequestDto>
+            return orderRequests (requests.ToArray()) :> IReadOnlyList<ApprovalRequestDto>
         }
 
     /// Implements request history async for the server request pipeline.

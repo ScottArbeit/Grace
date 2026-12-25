@@ -448,28 +448,6 @@ module Webhooks =
     [<GenerateSerializer>]
     type ApprovalRequestDecisionResult = { Request: ApprovalRequest; Events: ApprovalRequestEvent list; WasIdempotentReplay: bool; Message: string }
 
-    /// Represents approval request index command.
-    [<KnownType("GetKnownTypes"); GenerateSerializer>]
-    type ApprovalRequestIndexCommand =
-        | AddRequest of approvalRequestId: ApprovalRequestId
-
-        /// Returns known nested union types for serializers.
-        static member GetKnownTypes() = GetKnownTypes<ApprovalRequestIndexCommand>()
-
-    /// Represents approval request index event type.
-    [<KnownType("GetKnownTypes"); GenerateSerializer>]
-    type ApprovalRequestIndexEventType =
-        | RequestAdded of approvalRequestId: ApprovalRequestId
-        | RequestIndexed of request: ApprovalRequest
-        | RequestIndexedJson of requestJson: string
-
-        /// Returns known nested union types for serializers.
-        static member GetKnownTypes() = GetKnownTypes<ApprovalRequestIndexEventType>()
-
-    /// Represents the approval request index event contract.
-    [<CLIMutable; GenerateSerializer>]
-    type ApprovalRequestIndexEvent = { Event: ApprovalRequestIndexEventType; Metadata: EventMetadata }
-
     /// Represents approval notification delivery.
     [<CLIMutable; GenerateSerializer>]
     type ApprovalNotificationDelivery =

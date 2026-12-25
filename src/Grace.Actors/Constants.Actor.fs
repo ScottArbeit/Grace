@@ -90,9 +90,6 @@ module Constants =
         let ApprovalRequest = "ApprovalRequestActor"
 
         [<Literal>]
-        let ApprovalRequestIndex = "ApprovalRequestIndexActor"
-
-        [<Literal>]
         let ContentBlockMetadata = "ContentBlockMetadataActor"
 
         [<Literal>]
@@ -186,9 +183,6 @@ module Constants =
 
         [<Literal>]
         let ApprovalRequest = "ApprovalRequest"
-
-        [<Literal>]
-        let ApprovalRequestIndex = "ApprovalRequestIndex"
 
         [<Literal>]
         let ContentBlockMetadata = "ContentBlockMetadata"

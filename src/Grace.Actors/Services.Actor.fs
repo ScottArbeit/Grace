@@ -5563,6 +5563,42 @@ module Services =
         | true, id when id <> Guid.Empty -> Some id
         | _ -> None
 
+    /// Creation fixes the Branch for the lifetime of a request. Later events determine its current status.
+    let internal approvalRequestIterator (container: Container) (repositoryId: RepositoryId) (branchId: BranchId) =
+        let query =
+            QueryDefinition(
+                """
+                SELECT c.PartitionKey3 AS id FROM c
+                WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey
+                    AND c.State[0].Event.created.Scope.TargetBranchId = @branchId
+                """
+            )
+                .WithParameter("@grainType", StateName.ApprovalRequest)
+                .WithParameter("@partitionKey", repositoryId)
+                .WithParameter("@branchId", branchId)
+
+        container.GetItemQueryIterator<ActorIdValue>(query, requestOptions = QueryRequestOptions(MaxItemCount = 100))
+
+    /// Exhaust continuations before returning any ids, including when Cosmos returns an empty page.
+    let getApprovalRequestIds repositoryId branchId =
+        task {
+            if actorStateStorageProvider <> AzureCosmosDb then
+                invalidOp "Approval request storage is unavailable."
+
+            use iterator = approvalRequestIterator cosmosContainer repositoryId branchId
+            let ids = HashSet<Guid>()
+
+            while iterator.HasMoreResults do
+                let! page = iterator.ReadNextAsync()
+
+                for row in page do
+                    match grainGuid row with
+                    | Some id -> ids.Add id |> ignore
+                    | None -> invalidOp "Invalid approval request grain id."
+
+            return ids |> Seq.toArray
+        }
+
     /// Deletion and updates are folded by the actor, so no SQL TOP can precede that fold.
     let internal validationSetQuery (repositoryId: RepositoryId) =
         QueryDefinition("SELECT c.PartitionKey3 AS id FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey")
