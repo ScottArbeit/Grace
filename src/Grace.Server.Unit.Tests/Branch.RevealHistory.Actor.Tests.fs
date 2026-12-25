@@ -48,6 +48,59 @@ type RecordingServiceBusSender(refusals: int) =
             accepted.Enqueue graceEvent
             Task.CompletedTask
 
+/// Replaces the Service Bus senders that Grace's actors publish through.
+module ServiceBusPublishers =
+
+    /// Points Grace's two publishers, one for Reference Created events and one for every other event, at `sender` and returns
+    /// a function that restores them. Each keeps its sender in a private Lazy that it fills on first use, so this fills both.
+    let redirect (sender: ServiceBusSender) =
+        let flags =
+            System.Reflection.BindingFlags.NonPublic
+            ||| System.Reflection.BindingFlags.Public
+            ||| System.Reflection.BindingFlags.Static
+            ||| System.Reflection.BindingFlags.Instance
+
+        let state = typeof<Lazy<ServiceBusSender>>.GetField ("_state", flags)
+        let value = typeof<Lazy<ServiceBusSender>>.GetField ("_value", flags)
+
+        let publishers =
+            [
+                typeof<Grace.Actors.Services.ReferenceEventValue>, "serviceBusSender"
+                typeof<Grace.Actors.Reference.ReferenceActor>, "referencePublicationSender"
+            ]
+            |> List.map (fun (memberOfModule, name) ->
+                let publisher =
+                    memberOfModule
+                        .DeclaringType
+                        .GetProperty(name, flags)
+                        .GetValue null
+
+                publisher, state.GetValue publisher, value.GetValue publisher)
+
+        let previousSettings = Grace.Actors.Context.pubSubSettings
+
+        let settings =
+            {
+                ConnectionString = String.Empty
+                FullyQualifiedNamespace = String.Empty
+                TopicName = "recorded"
+                SubscriptionName = "recorded"
+                UseManagedIdentity = false
+            }
+
+        Grace.Actors.Context.setPubSubSettings { System = GracePubSubSystem.AzureServiceBus; AzureServiceBus = Some settings }
+
+        for publisher, _, _ in publishers do
+            value.SetValue(publisher, sender)
+            state.SetValue(publisher, null)
+
+        fun () ->
+            for publisher, previousState, previousValue in publishers do
+                state.SetValue(publisher, previousState)
+                value.SetValue(publisher, previousValue)
+
+            Grace.Actors.Context.setPubSubSettings previousSettings
+
 /// Drives Branch Reveal from the Branch grain to the subscriber that publishes the Branch's earlier References (#1521).
 /// The Branch and its References are real grains over stored documents, and the subscriber lists the References through a
 /// recording Cosmos container that reads those same documents. Grace's own publishers send to a recording sender.
@@ -247,60 +300,10 @@ type BranchRevealHistoryTests() =
             | ex -> return ex.Message
         }
 
-    /// Points Grace's two publishers, one for Reference Created events and one for every other event, at `sender` and returns
-    /// a function that restores them. Each keeps its sender in a private Lazy that it fills on first use, so this fills both.
-    let redirectPublishers (sender: ServiceBusSender) =
-        let flags =
-            System.Reflection.BindingFlags.NonPublic
-            ||| System.Reflection.BindingFlags.Public
-            ||| System.Reflection.BindingFlags.Static
-            ||| System.Reflection.BindingFlags.Instance
-
-        let state = typeof<Lazy<ServiceBusSender>>.GetField ("_state", flags)
-        let value = typeof<Lazy<ServiceBusSender>>.GetField ("_value", flags)
-
-        let publishers =
-            [
-                typeof<Grace.Actors.Services.ReferenceEventValue>, "serviceBusSender"
-                typeof<Grace.Actors.Reference.ReferenceActor>, "referencePublicationSender"
-            ]
-            |> List.map (fun (memberOfModule, name) ->
-                let publisher =
-                    memberOfModule
-                        .DeclaringType
-                        .GetProperty(name, flags)
-                        .GetValue null
-
-                publisher, state.GetValue publisher, value.GetValue publisher)
-
-        let previousSettings = Grace.Actors.Context.pubSubSettings
-
-        let settings =
-            {
-                ConnectionString = String.Empty
-                FullyQualifiedNamespace = String.Empty
-                TopicName = "recorded"
-                SubscriptionName = "recorded"
-                UseManagedIdentity = false
-            }
-
-        Grace.Actors.Context.setPubSubSettings { System = GracePubSubSystem.AzureServiceBus; AzureServiceBus = Some settings }
-
-        for publisher, _, _ in publishers do
-            value.SetValue(publisher, sender)
-            state.SetValue(publisher, null)
-
-        fun () ->
-            for publisher, previousState, previousValue in publishers do
-                state.SetValue(publisher, previousState)
-                value.SetValue(publisher, previousValue)
-
-            Grace.Actors.Context.setPubSubSettings previousSettings
-
     /// Runs `body` with Grace's publishers sending to `sender`.
     let withSender sender (body: unit -> Task) =
         task {
-            let restore = redirectPublishers sender
+            let restore = ServiceBusPublishers.redirect sender
 
             try
                 do! body ()
