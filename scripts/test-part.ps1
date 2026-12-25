@@ -22,13 +22,20 @@ that Target names.
 
 .EXAMPLE
 ./scripts/test-part.ps1 -List
+
+.EXAMPLE
+./scripts/test-part.ps1 -List -ChangedPaths README.md, src/Grace.Types.Tests/Common.Types.Tests.fs
 #>
 [CmdletBinding(DefaultParameterSetName = "Part")]
 param(
     [Parameter(Mandatory, ParameterSetName = "Part")][string]$Part,
 
     # Returns the name of every part instead.
-    [Parameter(Mandatory, ParameterSetName = "List")][switch]$List
+    [Parameter(Mandatory, ParameterSetName = "List")][switch]$List,
+
+    # The files that a pull request changes, relative to the repository. When none of them can affect Grace.Server.Tests,
+    # the list has only the unit part. With no paths, the list has every part.
+    [Parameter(ParameterSetName = "List")][AllowEmptyCollection()][string[]]$ChangedPaths = @()
 )
 
 Set-StrictMode -Version Latest
@@ -67,7 +74,15 @@ $serverTests = [ordered]@{
 }
 
 $parts = @("unit") + @($serverTests.Keys) + $otherServerPart
-if ($List) { return $parts }
+
+# Files that no build of Grace.Server.Tests reads: Markdown, the generated SDK clients, and the project files and
+# *.Tests.fs files of the other test projects. Grace.Server.Tests compiles a few files from Grace.Server.Unit.Tests, and
+# none of those has a name that ends in .Tests.fs. Every other file runs every part.
+$withoutServerTests = '\.md$|^sdk/|^src/(?!Grace\.Server\.Tests/)[^/]+\.Tests/(.+\.Tests\.(fs|cs)|[^/]+\.(fs|cs)proj)$'
+if ($List) {
+    $needsServerTests = $ChangedPaths.Count -eq 0 -or @($ChangedPaths | Where-Object { $_ -cnotmatch $withoutServerTests }).Count -gt 0
+    return $(if ($needsServerTests) { $parts } else { "unit" })
+}
 if ($Part -cnotin $parts) { throw "There is no test part named '$Part'. The parts are: $($parts -join ', ')." }
 
 $source = Join-Path $PSScriptRoot "../src"

@@ -362,9 +362,10 @@ function Write-Outcome {
         }
     }
 
-    # Each part of Validate's full job saves its own file, and so does its windows-cli job.
+    # Each part of Validate's full job saves its own file, and so does its windows-cli job. Validate leaves out the
+    # hosted parts when none of the changed files can affect them.
     $durations = [ordered]@{}
-    foreach ($job in @(& (Join-Path $PSScriptRoot "test-part.ps1") -List) + "windows") {
+    foreach ($job in @(& (Join-Path $PSScriptRoot "test-part.ps1") -List -ChangedPaths @($files.Path)) + "windows") {
         $path = Join-Path $EvidenceDirectory "test-durations-$job.json"
         $durations[$job] = @(if (Test-Path -LiteralPath $path) { Get-Content -LiteralPath $path -Raw | ConvertFrom-Json })
     }
