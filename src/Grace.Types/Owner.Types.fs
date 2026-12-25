@@ -4,7 +4,6 @@ open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Types.Common
 open NodaTime
-open Orleans
 open System
 open System.Runtime.Serialization
 

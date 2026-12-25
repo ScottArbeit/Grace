@@ -10,7 +10,6 @@ open NodaTime
 open Orleans
 open System
 open System.Runtime.Serialization
-open System.Collections
 
 /// Contains branch helpers.
 module Branch =
