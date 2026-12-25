@@ -1,0 +1,287 @@
+namespace Grace.CLI.Tests
+
+open Grace.CLI
+open Grace.CLI.Command
+open Grace.Shared
+open Grace.Shared.Utilities
+open Grace.Types.Common
+open NUnit.Framework
+open Spectre.Console
+open System
+open System.Collections.Concurrent
+open System.Collections.Generic
+open System.CommandLine
+open System.IO
+open System.Linq
+open System.Text.Json
+open System.Threading.Tasks
+
+/// Compares what update-index does in each output mode. Local state, object storage, and Grace Server are all in memory.
+[<NonParallelizable>]
+module UpdateIndexCliTests =
+    /// Which request the in-memory server refuses.
+    type private Refusal =
+        | Nothing
+        | UploadUrls
+        | FileUploads
+        | DirectoryVersions
+
+    /// Builds a file whose hashes are derived from its path.
+    let private file (path: string) =
+        LocalFileVersion.CreateWithHashes
+            (RelativePath path)
+            (Sha256Hash $"sha-{path}")
+            (Blake3Hash $"blake-{path}")
+            false
+            10L
+            (getCurrentInstant ())
+            false
+            DateTime.UtcNow
+
+    /// Builds a DirectoryVersion that holds the given files and children.
+    let private directory (path: string) (children: DirectoryVersionId list) (files: LocalFileVersion list) =
+        LocalDirectoryVersion.CreateWithHashes
+            (Guid.NewGuid())
+            Guid.Empty
+            Guid.Empty
+            Guid.Empty
+            (RelativePath path)
+            (Sha256Hash $"sha-{path}")
+            (Blake3Hash $"blake-{path}")
+            (children.ToList())
+            (files.ToList())
+            (10L * int64 files.Length)
+            DateTime.UtcNow
+
+    /// Builds a status from its DirectoryVersions. The first one is the root.
+    let private status (directories: LocalDirectoryVersion list) =
+        let result = GraceStatus.Default
+
+        for directory in directories do
+            result.Index[ directory.DirectoryVersionId ] <- directory
+
+        { result with
+            RootDirectoryId = directories.Head.DirectoryVersionId
+            RootDirectorySha256Hash = directories.Head.Sha256Hash
+            RootDirectoryBlake3Hash = directories.Head.Blake3Hash
+        }
+
+    /// A repository where `old.txt` was saved earlier and `src/new.txt` is new.
+    type private Repository(provider: ObjectStorageProvider) =
+        let oldFile = file "old.txt"
+        let source = directory "src" [] [ file "src/new.txt" ]
+        let root = directory Constants.RootDirectoryPath [ source.DirectoryVersionId ] [ oldFile ]
+        let workingDirectory = status [ root; source ]
+        let mutable localStatus = status [ directory Constants.RootDirectoryPath [] [ oldFile ] ]
+        let cachedFiles = ConcurrentDictionary<string, bool>([ KeyValuePair("old.txt", true) ])
+        let cacheIndex = ConcurrentDictionary<DirectoryVersionId, bool>()
+        let uploadedFiles = ConcurrentDictionary<string, bool>([ KeyValuePair("old.txt", true) ])
+        let savedDirectoryVersions = ConcurrentDictionary<DirectoryVersionId, bool>()
+
+        /// The request that the server refuses from now on.
+        member val Refuse = Nothing with get, set
+
+        /// The local status id, cached files, object cache index, uploaded files, and DirectoryVersions on the server.
+        member _.State =
+            localStatus.RootDirectoryId,
+            (cachedFiles.Keys |> Seq.sort |> Seq.toList),
+            (cacheIndex.Keys |> Seq.sort |> Seq.toList),
+            (uploadedFiles.Keys |> Seq.sort |> Seq.toList),
+            (savedDirectoryVersions.Keys
+             |> Seq.sort
+             |> Seq.toList)
+
+        /// What `State` must be once everything has been cached and uploaded.
+        member _.Complete =
+            let files = [ "old.txt"; "src/new.txt" ]
+
+            let directories =
+                [
+                    root.DirectoryVersionId
+                    source.DirectoryVersionId
+                ]
+                |> List.sort
+
+            root.DirectoryVersionId, files, directories, files, directories
+
+        /// The operations that update-index calls.
+        member this.Operations: Maintenance.UpdateIndexOperations =
+            /// Answers a request, or refuses it.
+            let answer refusal value =
+                if this.Refuse = refusal then
+                    Error(GraceError.Create $"refused {refusal}" "update-index-test")
+                else
+                    Ok(GraceReturnValue.Create (value ()) "update-index-test")
+                |> Task.FromResult
+
+            {
+                ObjectStorageProvider = provider
+                ReadStatus = fun () -> Task.FromResult localStatus
+                ComputeStatus = fun _ -> Task.FromResult workingDirectory
+                WriteStatus =
+                    fun newStatus ->
+                        localStatus <- newStatus
+                        Task.FromResult()
+                CacheFile = fun fileVersion -> cachedFiles[string fileVersion.RelativePath] <- true
+                WriteObjectCacheIndex =
+                    fun directories ->
+                        for directory in directories do
+                            cacheIndex[directory.DirectoryVersionId] <- true
+
+                        Task.FromResult()
+                GetUploadMetadata =
+                    fun fileVersions ->
+                        answer UploadUrls (fun () ->
+                            fileVersions
+                                .Where(fun fileVersion -> not (uploadedFiles.ContainsKey(string fileVersion.RelativePath)))
+                                .Select(fun fileVersion ->
+                                    ({
+                                         RelativePath = fileVersion.RelativePath
+                                         BlobUriWithSasToken = Uri("https://storage.invalid/")
+                                         Sha256Hash = fileVersion.Sha256Hash
+                                         Blake3Hash = fileVersion.Blake3Hash
+                                         ContentReference = fileVersion.ContentReference
+                                     }: Grace.Shared.Parameters.Storage.UploadMetadata))
+                                .ToList())
+                UploadFile =
+                    fun fileVersion _ ->
+                        answer FileUploads (fun () ->
+                            uploadedFiles[string fileVersion.RelativePath] <- true
+                            "Uploaded.")
+                SaveDirectoryVersions =
+                    fun directoryVersions ->
+                        answer DirectoryVersions (fun () ->
+                            for directoryVersion in directoryVersions do
+                                savedDirectoryVersions[directoryVersion.DirectoryVersionId] <- true
+
+                            "Saved.")
+            }
+
+    /// Runs update-index's steps with the given output options, and returns the exit code and what was printed.
+    let private run (repository: Repository) (outputOptions: string) =
+        let rootCommand = RootCommand()
+        rootCommand.Options.Add(Common.Options.output)
+        rootCommand.Options.Add(Common.Options.select)
+        rootCommand.Options.Add(Common.Options.correlationId)
+        rootCommand.Subcommands.Add(Maintenance.Build)
+        let parseResult = rootCommand.Parse($"maintenance update-index --correlation-id update-index-test {outputOptions}")
+        Assert.That(parseResult.Errors, Is.Empty)
+
+        // The shared progress display keeps the first console it sees, so it has to exist before the console is replaced.
+        Common.progress |> ignore
+        let originalOut = Console.Out
+        let originalConsole = AnsiConsole.Console
+        use output = new StringWriter()
+
+        try
+            Console.SetOut(output)
+            AnsiConsole.Console <- AnsiConsole.Create(AnsiConsoleSettings(Out = AnsiConsoleOutput(output)))
+
+            let exitCode =
+                (Maintenance.runUpdateIndex repository.Operations parseResult)
+                    .GetAwaiter()
+                    .GetResult()
+
+            exitCode, output.ToString()
+        finally
+            Console.SetOut(originalOut)
+            AnsiConsole.Console <- originalConsole
+
+    /// A new file reaches the local status, the object cache, and the server in every mode, and quiet modes print only their result.
+    [<TestCase("--output Normal")>]
+    [<TestCase("--output Verbose")>]
+    [<TestCase("--output Minimal")>]
+    [<TestCase("--output Silent")>]
+    [<TestCase("--output Json")>]
+    [<TestCase("--select FileCount")>]
+    let ``update-index does the same work in every output mode`` (outputOptions: string) =
+        let repository = Repository(AzureBlobStorage)
+        let exitCode, output = run repository outputOptions
+
+        Assert.That(exitCode, Is.Zero, output)
+        Assert.That(repository.State, Is.EqualTo(repository.Complete))
+
+        match outputOptions with
+        | "--output Json" ->
+            // Parsing all of stdout fails if anything but the JSON document was printed.
+            use document = JsonDocument.Parse(output)
+            let returnValue = document.RootElement.GetProperty("ReturnValue")
+
+            Assert.That(
+                returnValue
+                    .GetProperty("DirectoryCount")
+                    .GetInt32(),
+                Is.EqualTo(2)
+            )
+
+            Assert.That(returnValue.GetProperty("FileCount").GetInt32(), Is.EqualTo(2))
+
+            Assert.That(
+                returnValue
+                    .GetProperty("TotalFileSize")
+                    .GetInt64(),
+                Is.EqualTo(20L)
+            )
+        | "--select FileCount" -> Assert.That(output.Trim(), Is.EqualTo("2"))
+        | "--output Minimal"
+        | "--output Silent" -> Assert.That(output, Is.Empty)
+        | _ -> Assert.That(output, Does.Contain("Number of files scanned: 2; total file size: 20."))
+
+    /// A refused upload makes every mode fail, and the next run uploads what was missing.
+    [<Test>]
+    let ``update-index fails when an upload is refused and can be run again``
+        ([<Values("--output Normal", "--output Verbose", "--output Minimal", "--output Silent", "--output Json", "--select FileCount")>] outputOptions: string)
+        ([<Values("UploadUrls", "FileUploads", "DirectoryVersions")>] refused: string)
+        =
+        let refusal, failure =
+            match refused with
+            | "UploadUrls" -> UploadUrls, "Files that failed to upload: 2."
+            | "FileUploads" -> FileUploads, "Files that failed to upload: 1."
+            | _ -> DirectoryVersions, "Directory version batches that failed to upload: 2."
+
+        let repository = Repository(AzureBlobStorage)
+        repository.Refuse <- refusal
+        let exitCode, output = run repository outputOptions
+
+        Assert.That(exitCode, Is.EqualTo(-1), output)
+        Assert.That(repository.State, Is.Not.EqualTo(repository.Complete))
+
+        let reported =
+            if outputOptions = "--output Json"
+               || outputOptions = "--select FileCount" then
+                use document = JsonDocument.Parse(output)
+
+                Assert.That(
+                    document.RootElement.TryGetProperty("ReturnValue")
+                    |> fst,
+                    Is.False
+                )
+
+                document
+                    .RootElement
+                    .GetProperty("Error")
+                    .GetString()
+            else
+                output
+
+        Assert.That(reported, Does.Contain(failure))
+        Assert.That(reported, Does.Contain($"refused {refused}"))
+
+        repository.Refuse <- Nothing
+        let secondExitCode, secondOutput = run repository outputOptions
+        Assert.That(secondExitCode, Is.Zero, secondOutput)
+        Assert.That(repository.State, Is.EqualTo(repository.Complete))
+
+    /// Without a storage provider no mode uploads files. Each mode keeps the exit code it had before the modes shared their steps.
+    [<TestCase("Normal", 0)>]
+    [<TestCase("Verbose", 0)>]
+    [<TestCase("Minimal", -1)>]
+    [<TestCase("Silent", -1)>]
+    [<TestCase("Json", 0)>]
+    let ``update-index keeps each mode's exit code when there is no storage provider`` (outputMode: string) (expected: int) =
+        let repository = Repository(ObjectStorageProvider.Unknown)
+        let exitCode, output = run repository $"--output {outputMode}"
+        Assert.That(exitCode, Is.EqualTo(expected), output)
+
+        let root, files, directories, _, _ = repository.Complete
+        Assert.That(repository.State, Is.EqualTo((root, files, directories, [ "old.txt" ], directories)))
