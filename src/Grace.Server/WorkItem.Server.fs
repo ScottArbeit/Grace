@@ -293,6 +293,13 @@ module WorkItem =
                     return! context |> result400BadRequest graceError
             with
             | ex ->
+                log.LogError(
+                    ex,
+                    "{CurrentInstant}: Exception in WorkItem.Server.processCommand. CorrelationId: {correlationId}.",
+                    getCurrentInstantExtended (),
+                    correlationId
+                )
+
                 let graceError =
                     (GraceError.CreateWithException ex String.Empty correlationId)
                         .enhance(parameterDictionary)
@@ -374,7 +381,7 @@ module WorkItem =
 
                 return!
                     context
-                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
+                    |> Grace.Server.Security.AuthorizationMiddleware.loggedServerErrorOrUnavailableVisibilityCheck ex graceError
         }
 
     /// Converts non-empty update parameters into the ordered work-item actor commands for a PATCH request.
@@ -2061,7 +2068,7 @@ module WorkItem =
                 | ex ->
                     return!
                         context
-                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                        |> Grace.Server.Security.AuthorizationMiddleware.loggedServerErrorOrUnavailableVisibilityCheck
                             ex
                             (GraceError.CreateWithException ex String.Empty correlationId
                              |> withContext)

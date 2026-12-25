@@ -130,7 +130,7 @@ module Diff =
             | ex ->
                 return!
                     context
-                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                    |> AuthorizationMiddleware.loggedServerErrorOrUnavailableVisibilityCheck
                         ex
                         (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context))
         }
@@ -190,7 +190,7 @@ module Diff =
                 | ex ->
                     return!
                         context
-                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                        |> AuthorizationMiddleware.loggedServerErrorOrUnavailableVisibilityCheck
                             ex
                             (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context))
             }
@@ -227,7 +227,7 @@ module Diff =
                 | ex ->
                     return!
                         context
-                        |> result500FromException ex (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context))
+                        |> loggedServerError ex (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context))
             }
 
     /// Implements diff hash error for the server request pipeline.
@@ -317,7 +317,7 @@ module Diff =
                 | ex ->
                     return!
                         context
-                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                        |> AuthorizationMiddleware.loggedServerErrorOrUnavailableVisibilityCheck
                             ex
                             (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
             }
@@ -403,7 +403,7 @@ module Diff =
                 | ex ->
                     return!
                         context
-                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                        |> AuthorizationMiddleware.loggedServerErrorOrUnavailableVisibilityCheck
                             ex
                             (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
             }

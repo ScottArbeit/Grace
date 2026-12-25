@@ -311,13 +311,8 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
 
                     do! next.Invoke(context)
 
-            //logToConsole
-            //    $"********After call to next.Invoke(context) in ValidateIds.Middleware.fs. CorrelationId: {correlationId}. Path: {context.Request.Path}; RepositoryId: {graceIds.RepositoryId}."
-
-            // -----------------------------------------------------------------------------------------------------
-            // On the way out...
-
 #if DEBUG
+                    // On the way out...
                     let middlewareTraceOutHeader = context.Request.Headers["X-MiddlewareTraceOut"]
 
                     context.Request.Headers[ "X-MiddlewareTraceOut" ] <- $"{middlewareTraceOutHeader}{nameof ValidateIdsMiddleware} --> "
@@ -335,7 +330,7 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
             with
             | ex ->
                 // This also catches what the rest of the pipeline lets escape, so nothing here names this middleware.
-                logRequestFailure context ex
+                logEscapedException context ex
 
                 if context.Response.HasStarted then
                     // The status is already sent. Aborting tells the caller that the body is incomplete.

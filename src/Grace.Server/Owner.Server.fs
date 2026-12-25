@@ -170,13 +170,20 @@ module Owner =
                     return! context |> result400BadRequest graceError
             with
             | ex ->
+                log.LogError(
+                    ex,
+                    "{CurrentInstant}: Exception in Owner.Server.processCommand. CorrelationId: {correlationId}.",
+                    getCurrentInstantExtended (),
+                    (getCorrelationId context)
+                )
+
                 let graceError =
                     (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context))
                         .enhance(parameterDictionary)
                         .enhance(nameof OwnerId, graceIds.OwnerId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> result500FromException ex graceError
+                return! context |> result500ServerError graceError
         }
 
     /// Coordinates process command processing for Grace Server.
@@ -228,7 +235,7 @@ module Owner =
                         .enhance(nameof OwnerId, graceIds.OwnerId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> result500FromException ex graceError
+                return! context |> loggedServerError ex graceError
         }
 
     /// Generic processor for Owner queries that answer with the query's result wrapped in a GraceReturnValue.
@@ -410,7 +417,7 @@ module Owner =
                 | ex ->
                     return!
                         context
-                        |> result500FromException ex (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
+                        |> loggedServerError ex (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
             }
 
     /// Delete an owner.

@@ -158,25 +158,77 @@ module Services =
     /// Adds common attributes to the current OpenTelemetry activity, and returns the result with a 500 Internal server error status.
     let result500ServerError<'T> = returnResult<'T> StatusCodes.Status500InternalServerError
 
-    /// Logs the exception that made a request fail, as the request's one Error entry, with its path and correlation ID.
-    /// The query string and body are left out. The fixed text comes last because the hosted tests' `ApplyFailure` looks
-    /// for it at the end of the message.
-    let logRequestFailure (context: HttpContext) (ex: exn) =
-        // Resolved per call, so the entry goes to the logger factory in use when the request failed.
-        let failureLog = ApplicationContext.loggerFactory.CreateLogger("RequestFailure.Server")
+    /// Names the kind of failure from a fixed list. The exception's own text and type name are never returned.
+    let internal failureCategory (ex: exn) =
+        /// Separates the storage answers an operator handles differently.
+        let storage status =
+            match status with
+            | StatusCodes.Status408RequestTimeout
+            | StatusCodes.Status504GatewayTimeout -> "Timeout"
+            | StatusCodes.Status429TooManyRequests -> "StorageThrottled"
+            | _ -> "Storage"
 
-        failureLog.LogError(
-            ex,
-            "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Path: {path}; The request failed with an exception.",
-            getCurrentInstantExtended (),
-            getMachineName,
-            getCorrelationId context,
-            context.Request.Path.ToString()
-        )
+        match ex with
+        | :? TimeoutException -> "Timeout"
+        | :? OperationCanceledException -> "Canceled"
+        | :? Microsoft.Azure.Cosmos.CosmosException as ex -> storage (int ex.StatusCode)
+        | :? Azure.RequestFailedException as ex -> storage ex.Status
+        | :? JsonException -> "InvalidJson"
+        | :? ArgumentException -> "InvalidArgument"
+        | :? InvalidOperationException -> "InvalidOperation"
+        | _ -> "Unexpected"
 
-    /// Logs the exception that made a request fail, then answers 500 with `graceError`. Callers don't log it themselves.
-    let result500FromException (ex: exn) (graceError: GraceError) (context: HttpContext) =
-        logRequestFailure context ex
+    /// The matched route's pattern, which comes from Grace's source. The request path can hold what a caller typed.
+    let private failureRoute (context: HttpContext) =
+        match context.GetEndpoint() with
+        | :? Microsoft.AspNetCore.Routing.RouteEndpoint as endpoint when not (String.IsNullOrEmpty endpoint.RoutePattern.RawText) ->
+            endpoint.RoutePattern.RawText
+        | _ -> "unmatched"
+
+    /// The correlation ID, or `omitted`. A caller can send any header text, so only a short identifier is logged.
+    let private failureCorrelationId (context: HttpContext) =
+        let correlationId = getCorrelationId context
+
+        /// The characters Grace's own correlation IDs and common trace IDs use.
+        let allowed character =
+            Char.IsAsciiLetterOrDigit character
+            || "-_.~".Contains character
+
+        if not (String.IsNullOrEmpty correlationId)
+           && correlationId.Length <= 64
+           && Seq.forall allowed correlationId then
+            correlationId
+        else
+            "omitted"
+
+    /// The logger for failed requests. Resolved per call, so entries go to the logger factory in use at the time.
+    let private failureLogger () = ApplicationContext.loggerFactory.CreateLogger("RequestFailure.Server")
+
+    /// Logs that a request failed: the category, route and correlation ID, each bounded, and nothing from the exception.
+    /// For catches that don't log the exception themselves.
+    let logFailureSummary (context: HttpContext) (ex: exn) =
+        failureLogger()
+            .LogError(
+                "Request failed. Category: {Category}; Route: {Route}; CorrelationId: {CorrelationId}.",
+                failureCategory ex,
+                failureRoute context,
+                failureCorrelationId context
+            )
+
+    /// Logs an exception that escaped a handler, with its route and correlation ID. The hosted tests' `ApplyFailure`
+    /// looks for the fixed text at the end of the message.
+    let logEscapedException (context: HttpContext) (ex: exn) =
+        failureLogger()
+            .LogError(
+                ex,
+                "Route: {Route}; CorrelationId: {CorrelationId}; An unhandled exception escaped the request handler.",
+                failureRoute context,
+                failureCorrelationId context
+            )
+
+    /// Answers 500 with `graceError` after logging the failure's summary. For catches that don't log it themselves.
+    let loggedServerError (ex: exn) (graceError: GraceError) (context: HttpContext) =
+        logFailureSummary context ex
         result500ServerError graceError context
 
     /// Returns the first of the paths that the repository's current Library catalog owns. A save or reference checks

@@ -656,7 +656,8 @@ type PermissionUnavailableTests() =
         )
 
 /// Covers what the server's log says about a request that fails with an exception (Issue #1767). Every failure is
-/// synthetic: the grain factory throws before any actor, store or network is reached.
+/// synthetic: the grain factory throws before any actor, store or network is reached. `syntheticDetail` stands in for
+/// private text wherever a real failure could carry some.
 [<NonParallelizable>]
 type RequestFailureLogTests() =
     let ownerId = Guid.Parse("6a1d0b0e-36c5-4a54-9f33-1a2b3c4d5e11")
@@ -664,10 +665,10 @@ type RequestFailureLogTests() =
     let repositoryId = Guid.Parse("6a1d0b0e-36c5-4a54-9f33-1a2b3c4d5e13")
     let branchId = Guid.Parse("6a1d0b0e-36c5-4a54-9f33-1a2b3c4d5e14")
     let correlationId = "request-failure-log-test"
-    let syntheticDetail = "synthetic failure detail"
+    let syntheticDetail = "synthetic-private-detail"
 
-    /// Records each entry's category, level, exception and text.
-    let recordingFactory (entries: Collections.Concurrent.ConcurrentQueue<string * LogLevel * exn * string>) =
+    /// Records each entry's category, level, exception, text and structured values.
+    let recordingFactory (entries: Collections.Concurrent.ConcurrentQueue<string * LogLevel * exn * string * (string * string) list>) =
         { new ILoggerFactory with
             member _.AddProvider _ = ()
             member _.Dispose() = ()
@@ -676,7 +677,18 @@ type RequestFailureLogTests() =
                 { new ILogger with
                     member _.IsEnabled _ = true
                     member _.BeginScope _ = null
-                    member _.Log(level, _, state, ex, formatter) = entries.Enqueue(category, level, ex, formatter.Invoke(state, ex))
+
+                    member _.Log(level, _, state, ex, formatter) =
+                        let values =
+                            match box state with
+                            | :? Collections.Generic.IReadOnlyList<Collections.Generic.KeyValuePair<string, obj>> as pairs ->
+                                [
+                                    for pair in pairs do
+                                        if pair.Key <> "{OriginalFormat}" then pair.Key, $"{pair.Value}"
+                                ]
+                            | _ -> []
+
+                        entries.Enqueue(category, level, ex, formatter.Invoke(state, ex), values)
                 }
         }
 
@@ -685,10 +697,21 @@ type RequestFailureLogTests() =
         let context = DefaultHttpContext()
         context.Response.Body <- new MemoryStream()
         context.Request.Method <- "POST"
-        context.Request.Path <- PathString path
+        context.Request.Path <- PathString $"{path}/{syntheticDetail}"
+        context.Request.QueryString <- QueryString $"?detail={syntheticDetail}"
         context.Request.ContentType <- "application/json"
-        context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes "{}")
+        context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes $"""{{"Unknown":"{syntheticDetail}"}}""")
         context.Items[ Constants.CorrelationId ] <- correlationId
+
+        context.SetEndpoint(
+            Microsoft.AspNetCore.Routing.RouteEndpoint(
+                (fun _ -> Task.CompletedTask),
+                Microsoft.AspNetCore.Routing.Patterns.RoutePatternFactory.Parse path,
+                0,
+                EndpointMetadataCollection.Empty,
+                path
+            )
+        )
 
         context.Items[ nameof Grace.Types.Common.GraceIds ] <-
             { Grace.Types.Common.GraceIds.Default with
@@ -720,7 +743,7 @@ type RequestFailureLogTests() =
     /// Runs `body` while every actor lookup throws `failure`, and returns the log entries it caused.
     let captureLog (failure: exn) (body: unit -> Task) =
         task {
-            let entries = Collections.Concurrent.ConcurrentQueue<string * LogLevel * exn * string>()
+            let entries = Collections.Concurrent.ConcurrentQueue<string * LogLevel * exn * string * (string * string) list>()
             let previous = ApplicationContext.loggerFactory
             ApplicationContext.loggerFactory <- recordingFactory entries
             use activity = new System.Diagnostics.Activity("request-failure-log-test")
@@ -734,18 +757,50 @@ type RequestFailureLogTests() =
             return entries.ToArray()
         }
 
-    /// Requires one Error entry that holds `failure`, the path and the correlation ID.
-    let assertLoggedOnce (path: string) (failure: exn) (entries: (string * LogLevel * exn * string) array) =
-        let errors =
-            entries
-            |> Array.filter (fun (_, level, _, _) -> level >= LogLevel.Error)
+    /// A failure with private text in its message, inner exception and data. It is thrown, so it has a stack trace.
+    let privateFailure () =
+        try
+            let failure = TimeoutException(syntheticDetail, InvalidOperationException syntheticDetail)
+            failure.Data[ syntheticDetail ] <- syntheticDetail
+            raise failure
+        with
+        | ex -> ex
 
-        Assert.That(errors.Length, Is.EqualTo 1, $"{path} must log one Error entry.")
-        let category, _, logged, message = errors[0]
+    /// The Error entries.
+    let errorsIn (entries: (string * LogLevel * exn * string * (string * string) list) array) =
+        entries
+        |> Array.filter (fun (_, level, _, _, _) -> level >= LogLevel.Error)
+
+    /// Requires exactly one Error entry, holding exactly the redacted summary and no exception.
+    let assertOnlySummary (category: string) (route: string) (loggedCorrelationId: string) entries =
+        let errors = errorsIn entries
+        Assert.That(errors.Length, Is.EqualTo 1, $"{route} must log one Error entry.")
+        let logger, _, logged, message, values = errors[0]
+        Assert.That(logger, Is.EqualTo "RequestFailure.Server")
+        Assert.That(isNull logged, Is.True, "The exception must not reach the logger.")
+        Assert.That(message, Is.EqualTo $"Request failed. Category: {category}; Route: {route}; CorrelationId: {loggedCorrelationId}.")
+
+        let expected =
+            [
+                "Category", category
+                "Route", route
+                "CorrelationId", loggedCorrelationId
+            ]
+
+        Assert.That((values = expected), Is.True, $"Unexpected structured values: {values}")
+
+        for _, _, _, message, values in entries do
+            Assert.That($"{message} {values}", Does.Not.Contain syntheticDetail)
+
+    /// Requires one Error entry for an escaped exception, naming the route but not ValidateIds.
+    let assertEscaped (route: string) (failure: exn) entries =
+        let errors = errorsIn entries
+        Assert.That(errors.Length, Is.EqualTo 1)
+        let logger, _, logged, message, _ = errors[0]
+        // ApplyFailure finds these entries by logger and by the text that ends the message.
+        Assert.That(logger, Is.EqualTo "RequestFailure.Server")
         Assert.That(logged, Is.SameAs failure)
-        Assert.That(message, Does.Contain path)
-        Assert.That(message, Does.Contain correlationId)
-        category, message
+        Assert.That(message, Is.EqualTo $"Route: {route}; CorrelationId: {correlationId}; An unhandled exception escaped the request handler.")
 
     /// Sends a request to one real handler or query runner. The Owner, Organization and Policy handlers validate through
     /// actors first, so their shared query runner is called without validations.
@@ -770,29 +825,114 @@ type RequestFailureLogTests() =
             Grace.Server.Repository.processQuery context parameters (fun _ -> [||]) 1 (fun _ _ actor -> actor.Get correlationId)
         | other -> invalidArg (nameof path) other
 
-    /// A query that fails with an exception answers 500 and leaves one Error entry an operator can find.
+    /// A query whose catch logged nothing answers 500 and leaves one redacted Error entry.
     [<TestCase("/branch/getReferences")>]
-    [<TestCase("/branch/get")>]
     [<TestCase("/branch/replayReferenceEvents")>]
     [<TestCase("/organization/get")>]
     [<TestCase("/owner/get")>]
     [<TestCase("/policy/current")>]
-    [<TestCase("/repository/get")>]
     [<Category(Grace.Server.Tests.ActorTestHarness.InProcessGrains); Explicit(Grace.Server.Tests.ActorTestHarness.InProcessGrainsOnly)>]
-    member _.``a failed query answers 500 and logs its exception once``(path: string) =
+    member _.``a failed query answers 500 and logs one redacted summary``(path: string) =
         task {
-            let failure = TimeoutException syntheticDetail
             let context = createContext path
 
             let! entries =
-                captureLog failure (fun () ->
+                captureLog (privateFailure ()) (fun () ->
                     task {
                         let! _ = send path context
                         ()
                     })
 
             Assert.That(context.Response.StatusCode, Is.EqualTo 500)
-            assertLoggedOnce path failure entries |> ignore
+            assertOnlySummary "Timeout" path correlationId entries
+        }
+
+    /// A catch that already logs its exception doesn't log the summary too. Its own logger is fixed when its module
+    /// loads, so in the shared grain process that entry can go to an earlier test's logger.
+    [<TestCase("/branch/get")>]
+    [<TestCase("/repository/get")>]
+    [<Category(Grace.Server.Tests.ActorTestHarness.InProcessGrains); Explicit(Grace.Server.Tests.ActorTestHarness.InProcessGrainsOnly)>]
+    member _.``a catch that already logs doesn't log a summary too``(path: string) =
+        task {
+            let context = createContext path
+
+            let! entries =
+                captureLog (privateFailure ()) (fun () ->
+                    task {
+                        let! _ = send path context
+                        ()
+                    })
+
+            Assert.That(context.Response.StatusCode, Is.EqualTo 500)
+            let errors = errorsIn entries
+            Assert.That(errors.Length, Is.LessThanOrEqualTo 1)
+
+            Assert.That(
+                errors
+                |> Array.exists (fun (logger, _, _, _, _) -> logger = "RequestFailure.Server"),
+                Is.False
+            )
+        }
+
+    /// Categories come from a fixed list, and nothing in the exception or its type name changes that.
+    [<Test; Category(Grace.Server.Tests.ActorTestHarness.InProcessGrains); Explicit(Grace.Server.Tests.ActorTestHarness.InProcessGrainsOnly)>]
+    member _.``each failure is named from the fixed category list``() =
+        task {
+            let cosmos status = Microsoft.Azure.Cosmos.CosmosException(syntheticDetail, status, 0, syntheticDetail, 0.0) :> exn
+
+            let cases: (exn * string) list =
+                [
+                    TimeoutException syntheticDetail, "Timeout"
+                    TaskCanceledException syntheticDetail, "Canceled"
+                    cosmos Net.HttpStatusCode.RequestTimeout, "Timeout"
+                    cosmos Net.HttpStatusCode.TooManyRequests, "StorageThrottled"
+                    cosmos Net.HttpStatusCode.Forbidden, "Storage"
+                    Azure.RequestFailedException(503, syntheticDetail), "Storage"
+                    JsonException syntheticDetail, "InvalidJson"
+                    ArgumentException(syntheticDetail, syntheticDetail), "InvalidArgument"
+                    InvalidOperationException syntheticDetail, "InvalidOperation"
+                    Exception syntheticDetail, "Unexpected"
+                ]
+
+            for failure, category in cases do
+                let context = createContext "/synthetic/category"
+
+                let! entries =
+                    captureLog failure (fun () ->
+                        Services.logFailureSummary context failure
+                        Task.CompletedTask)
+
+                assertOnlySummary category "/synthetic/category" correlationId entries
+        }
+
+    /// A caller chooses the correlation ID header, so only a short identifier is logged. A request that matched no
+    /// route is logged as unmatched, because its path is the caller's text.
+    [<Test; Category(Grace.Server.Tests.ActorTestHarness.InProcessGrains); Explicit(Grace.Server.Tests.ActorTestHarness.InProcessGrainsOnly)>]
+    member _.``caller text can't enter the summary``() =
+        task {
+            let generated = Utilities.generateCorrelationId ()
+
+            for sent, logged in
+                [
+                    generated, generated
+                    String('a', 64), String('a', 64)
+                    String('a', 65), "omitted"
+                    "synthetic@example.test", "omitted"
+                    "synthetic\nsecond line", "omitted"
+                    "", "omitted"
+                    null, "omitted"
+                ] do
+                let context = createContext "/synthetic/caller"
+                context.SetEndpoint null
+                context.Items[ Constants.CorrelationId ] <- sent
+                let failure = privateFailure ()
+
+                let! entries =
+                    captureLog failure (fun () ->
+                        Services.logFailureSummary context failure
+                        Task.CompletedTask)
+
+                assertOnlySummary "Timeout" "unmatched" logged entries
         }
 
     /// A visibility check that could not run still answers 503, with no Error entry and no exception text.
@@ -810,7 +950,7 @@ type RequestFailureLogTests() =
                         with
                         | ex ->
                             let! _ =
-                                AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                                AuthorizationMiddleware.loggedServerErrorOrUnavailableVisibilityCheck
                                     ex
                                     (Grace.Types.Common.GraceError.CreateWithException ex String.Empty correlationId)
                                     context
@@ -821,14 +961,10 @@ type RequestFailureLogTests() =
             Assert.That(context.Response.StatusCode, Is.EqualTo 503)
             Assert.That(responseText context, Does.Not.Contain syntheticDetail)
 
-            Assert.That(
-                entries
-                |> Array.exists (fun (_, level, _, _) -> level >= LogLevel.Error),
-                Is.False
-            )
+            Assert.That((errorsIn entries).Length, Is.Zero)
         }
 
-    /// An exception that escapes a handler is logged once with its path and correlation ID. Neither the entry nor the
+    /// An exception that escapes a handler is logged once with its route and correlation ID. Neither the entry nor the
     /// response blames ValidateIds, and the response holds no exception text.
     [<Test; Category(Grace.Server.Tests.ActorTestHarness.InProcessGrains); Explicit(Grace.Server.Tests.ActorTestHarness.InProcessGrainsOnly)>]
     member _.``an escaped exception is logged and answered without blaming ValidateIds``() =
@@ -852,11 +988,7 @@ type RequestFailureLogTests() =
             Assert.That(responseText context, Does.Contain "An unhandled exception occurred")
             Assert.That(responseText context, Does.Not.Contain "ValidateIds")
             Assert.That(responseText context, Does.Not.Contain syntheticDetail)
-            let category, message = assertLoggedOnce path failure entries
-            // ApplyFailure finds these entries by category and by the text that ends the message.
-            Assert.That(category, Is.EqualTo "RequestFailure.Server")
-            Assert.That(message, Does.EndWith "The request failed with an exception.")
-            Assert.That(message, Does.Not.Contain "ValidateIds")
+            assertEscaped path failure entries
         }
 
     /// Once the response has started, its status and body can't change. The exception is logged, the connection is
@@ -902,7 +1034,7 @@ type RequestFailureLogTests() =
             Assert.That(context.Response.StatusCode, Is.EqualTo 200)
             Assert.That(body.Length, Is.Zero)
             Assert.That(aborted, Is.True)
-            assertLoggedOnce path failure entries |> ignore
+            assertEscaped path failure entries
         }
 
 #if DEBUG
@@ -933,7 +1065,7 @@ type RequestFailureLogTests() =
 
             let message =
                 entries
-                |> Array.pick (fun (_, level, _, message) ->
+                |> Array.pick (fun (_, level, _, message, _) ->
                     if level = LogLevel.Debug
                        && message.Contains "Status code:" then
                         Some message

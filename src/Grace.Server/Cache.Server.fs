@@ -356,7 +356,7 @@ module Cache =
                 | ex ->
                     return!
                         context
-                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                        |> AuthorizationMiddleware.loggedServerErrorOrUnavailableVisibilityCheck
                             ex
                             (GraceError.Create "Cache preparation failed." (getCorrelationId context))
             }

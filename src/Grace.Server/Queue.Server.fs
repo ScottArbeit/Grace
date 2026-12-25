@@ -264,6 +264,13 @@ module Queue =
                     return! context |> result400BadRequest graceError
             with
             | ex ->
+                log.LogError(
+                    ex,
+                    "{CurrentInstant}: Exception in Queue.Server.processCommand. CorrelationId: {correlationId}.",
+                    getCurrentInstantExtended (),
+                    correlationId
+                )
+
                 let graceError =
                     (GraceError.CreateWithException ex String.Empty correlationId)
                         .enhance(parameterDictionary)
@@ -354,6 +361,13 @@ module Queue =
                     return! context |> result400BadRequest graceError
             with
             | ex ->
+                log.LogError(
+                    ex,
+                    "{CurrentInstant}: Exception in Queue.Server.processCommandWithParameters. CorrelationId: {correlationId}.",
+                    getCurrentInstantExtended (),
+                    correlationId
+                )
+
                 let graceError =
                     (GraceError.CreateWithException ex String.Empty correlationId)
                         .enhance(parameterDictionary)
@@ -424,7 +438,7 @@ module Queue =
 
                 return!
                     context
-                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
+                    |> Grace.Server.Security.AuthorizationMiddleware.loggedServerErrorOrUnavailableVisibilityCheck ex graceError
         }
 
     /// Returns queue status for a target branch.

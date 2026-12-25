@@ -201,11 +201,18 @@ module AuthorizationMiddleware =
         | _ -> None
 
     /// Answers a request that failed unexpectedly with `handled`: the retryable 503 when that failure is a visibility check
-    /// that could not run, otherwise the 500 it always had. Either answer logs the exception, so callers don't.
+    /// that could not run, otherwise the 500 it always had.
     let serverErrorOrUnavailableVisibilityCheck (handled: exn) (graceError: GraceError) (context: HttpContext) =
         match tryTakeUnavailableVisibilityCheck context handled with
         | Some unavailable -> unavailable earlyReturn context
-        | None -> result500FromException handled graceError context
+        | None -> result500ServerError graceError context
+
+    /// Answers as `serverErrorOrUnavailableVisibilityCheck` does, and logs a redacted summary before the 500. For catches
+    /// that don't log the exception themselves. The 503 already logs its own entry.
+    let loggedServerErrorOrUnavailableVisibilityCheck (handled: exn) (graceError: GraceError) (context: HttpContext) =
+        match tryTakeUnavailableVisibilityCheck context handled with
+        | Some unavailable -> unavailable earlyReturn context
+        | None -> loggedServerError handled graceError context
 
     /// Runs the rest of the request pipeline, answering the retryable 503 when it fails because a visibility check could
     /// not run. Any other failure propagates unchanged.

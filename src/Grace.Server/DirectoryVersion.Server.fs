@@ -776,7 +776,7 @@ module DirectoryVersion =
 
                 return!
                     context
-                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
+                    |> AuthorizationMiddleware.loggedServerErrorOrUnavailableVisibilityCheck ex graceError
         }
 
     /// Coordinates process command processing for Grace Server.
@@ -875,7 +875,7 @@ module DirectoryVersion =
             | ex ->
                 return!
                     context
-                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                    |> AuthorizationMiddleware.loggedServerErrorOrUnavailableVisibilityCheck
                         ex
                         (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
         }
@@ -1185,7 +1185,7 @@ module DirectoryVersion =
                 | ex ->
                     return!
                         context
-                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                        |> AuthorizationMiddleware.loggedServerErrorOrUnavailableVisibilityCheck
                             ex
                             (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
             }
@@ -1274,7 +1274,7 @@ module DirectoryVersion =
                 | ex ->
                     return!
                         context
-                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                        |> AuthorizationMiddleware.loggedServerErrorOrUnavailableVisibilityCheck
                             ex
                             (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
             }

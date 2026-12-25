@@ -1635,7 +1635,7 @@ module Storage =
                     match AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context ex with
                     | Some unavailable -> return! unavailable earlyReturn context
                     | None ->
-                        logRequestFailure context ex
+                        logFailureSummary context ex
                         context.SetStatusCode StatusCodes.Status500InternalServerError
                         return! context.WriteTextAsync $"Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
             }
@@ -1678,8 +1678,8 @@ module Storage =
                                     return! context.WriteStringAsync uploadUri.AbsoluteUri
                 with
                 | ex ->
-                    logRequestFailure context ex
                     context.SetStatusCode StatusCodes.Status500InternalServerError
+                    logToConsole $"Exception in GetContentBlockUploadUri: {(ExceptionResponse.Create ex)}"
 
                     return! context.WriteTextAsync $"{getCurrentInstantExtended ()} Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
             }
@@ -1744,8 +1744,8 @@ module Storage =
                     match AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context ex with
                     | Some unavailable -> return! unavailable earlyReturn context
                     | None ->
-                        logRequestFailure context ex
                         context.SetStatusCode StatusCodes.Status500InternalServerError
+                        logToConsole $"Exception in GetContentBlockDownloadUri: {(ExceptionResponse.Create ex)}"
 
                         return! context.WriteTextAsync $"{getCurrentInstantExtended ()} Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
             }
@@ -1803,6 +1803,8 @@ module Storage =
                                     |> result200Ok (GraceReturnValue.Create result correlationId)
                 with
                 | ex ->
+                    logToConsole $"Exception in DiscoverContentBlocks: {(ExceptionResponse.Create ex)}"
+
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
@@ -1861,6 +1863,7 @@ module Storage =
                 with
                 | ex ->
                     let exceptionResponse = ExceptionResponse.Create ex
+                    logToConsole $"Exception in StartManifestUploadSession: {exceptionResponse}"
 
                     return!
                         context
@@ -1931,10 +1934,9 @@ module Storage =
                 | ex ->
                     let exceptionResponse = ExceptionResponse.Create ex
                     let exceptionText = $"{exceptionResponse}"
+                    logToConsole $"Exception in IssueDedupeDiscovery: {exceptionResponse}"
 
                     if exceptionText.Contains("expected JSON object, found Null", StringComparison.OrdinalIgnoreCase) then
-                        logToConsole $"Exception in IssueDedupeDiscovery: {exceptionResponse}"
-
                         return!
                             context
                             |> result400BadRequest (GraceError.Create "IssueDedupeDiscovery Hints must not contain null entries." correlationId)
@@ -2028,10 +2030,9 @@ module Storage =
                 | ex ->
                     let exceptionResponse = ExceptionResponse.Create ex
                     let exceptionText = $"{exceptionResponse}"
+                    logToConsole $"Exception in ClaimReuseRanges: {exceptionResponse}"
 
                     if exceptionText.Contains("expected JSON object, found Null", StringComparison.OrdinalIgnoreCase) then
-                        logToConsole $"Exception in ClaimReuseRanges: {exceptionResponse}"
-
                         return!
                             context
                             |> result400BadRequest (GraceError.Create "ClaimReuseRanges Hints must not contain null entries." correlationId)
@@ -2069,6 +2070,7 @@ module Storage =
                 with
                 | ex ->
                     let exceptionResponse = ExceptionResponse.Create ex
+                    logToConsole $"Exception in RegisterContentBlockUpload: {exceptionResponse}"
 
                     return!
                         context
@@ -2176,6 +2178,7 @@ module Storage =
                 with
                 | ex ->
                     let exceptionResponse = ExceptionResponse.Create ex
+                    logToConsole $"Exception in ConfirmContentBlockUpload: {exceptionResponse}"
 
                     return!
                         context
@@ -2260,6 +2263,7 @@ module Storage =
                 with
                 | ex ->
                     let exceptionResponse = ExceptionResponse.Create ex
+                    logToConsole $"Exception in FinalizeManifestUpload: {exceptionResponse}"
 
                     return!
                         context
@@ -2304,8 +2308,8 @@ module Storage =
                     return! context.WriteJsonAsync uris
                 with
                 | ex ->
-                    logRequestFailure context ex
                     context.SetStatusCode StatusCodes.Status500InternalServerError
+                    logToConsole $"Exception in GetUploadUri: {(ExceptionResponse.Create ex)}"
 
                     return! context.WriteTextAsync $"{getCurrentInstantExtended ()} Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
             }
@@ -2394,6 +2398,8 @@ module Storage =
                             |> result400BadRequest (GraceError.Create (getErrorMessage StorageError.FilesMustNotBeEmpty) correlationId)
                 with
                 | ex ->
+                    logToConsole $"Exception in GetUploadMetadataForFiles: {(ExceptionResponse.Create ex)}"
+
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck

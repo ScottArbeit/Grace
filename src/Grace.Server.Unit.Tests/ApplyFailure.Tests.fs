@@ -32,10 +32,7 @@ type ApplyFailureTests() =
         let logger = Grace.Server.Program.FileLogger("RequestFailure.Server", LogLevel.Error, writer, (fun () -> scopes)) :> ILogger
         use scope = scopes.Push($"SpanId:1234567890abcdef, TraceId:{trace}, ParentId:0123456789abcdef => {detail}")
 
-        logger.LogError(
-            error,
-            "2026-12-12T12:36:29Z: Node: synthetic; CorrelationId: synthetic; Path: /promotion-set/apply; The request failed with an exception."
-        )
+        logger.LogError(error, "Route: /synthetic/apply; CorrelationId: synthetic; An unhandled exception escaped the request handler.")
 
     /// Write a request failure with private scope data.
     let log = logWithScope "private-scope"
