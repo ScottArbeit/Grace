@@ -16,6 +16,7 @@ open NUnit.Framework
 open System
 open System.Collections.Generic
 open System.Data.Common
+open System.ComponentModel
 open System.Diagnostics
 open System.IO
 open System.Net
@@ -23,6 +24,7 @@ open System.Net.Sockets
 open System.Net.Http
 open System.Net.Security
 open System.Runtime.ExceptionServices
+open System.Runtime.InteropServices
 open System.Security.Cryptography.X509Certificates
 open System.Text
 open System.Text.Json
@@ -424,7 +426,9 @@ module AspireTestHost =
     /// Formats a failed process result with its bounded diagnostics.
     let private formatProcessFailure (label: string) (result: ProcessResult) =
         if result.TimedOut then
-            $"{label} timed out."
+            match result.Error with
+            | Some detail -> $"{label} timed out. {detail}"
+            | None -> $"{label} timed out."
         else
             let exitCode =
                 result.ExitCode
@@ -463,8 +467,78 @@ module AspireTestHost =
                     raise (AggregateException("The isolated Aspire measurement host did not clean up completely.", failures))
             }
 
+    /// The Windows calls that let one command own every process it starts.
+    module private JobObjects =
+
+        /// Creates a job object. Its handle isn't inherited, so only this process can use it.
+        [<DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)>]
+        extern nativeint CreateJobObjectW(nativeint attributes, string name)
+
+        /// Puts a process in a job. Every process it starts from then on is in the job too.
+        [<DllImport("kernel32.dll", SetLastError = true)>]
+        extern bool AssignProcessToJobObject(nativeint job, nativeint proc)
+
+        /// Stops every process in a job, and no other.
+        [<DllImport("kernel32.dll", SetLastError = true)>]
+        extern bool TerminateJobObject(nativeint job, uint32 exitCode)
+
+        /// Closes a job's handle.
+        [<DllImport("kernel32.dll", SetLastError = true)>]
+        extern bool CloseHandle(nativeint handle)
+
+    /// Starts one command and stops the processes that belong to it. On Windows the command joins a job of its own before
+    /// it runs, so the job holds everything it starts, even after the parent in between has exited. Nothing is looked up by
+    /// name or process id. Linux can't start a process suspended and has no job, and a child whose parent has exited can only
+    /// be named by an id that may belong to someone else by then. There only the processes .NET can still reach from the
+    /// command are stopped.
+    type private OwnedCommand(proc: Process) =
+        let job =
+            if OperatingSystem.IsWindows() then
+                JobObjects.CreateJobObjectW(0n, null)
+            else
+                0n
+
+        do
+            if OperatingSystem.IsWindows() && job = 0n then
+                raise (Win32Exception(Marshal.GetLastWin32Error()))
+
+        /// Starts the command, and reports whether it started. A command that can't join its job never runs.
+        member _.Start() =
+            if OperatingSystem.IsWindows() then proc.StartInfo.StartSuspended <- true
+            let started = proc.Start()
+
+            if started && OperatingSystem.IsWindows() then
+                try
+                    if not (JobObjects.AssignProcessToJobObject(job, proc.Handle)) then
+                        raise (Win32Exception(Marshal.GetLastWin32Error()))
+
+                    proc.SafeHandle.Resume()
+                with
+                | _ ->
+                    proc.Kill()
+                    reraise ()
+
+            started
+
+        /// Asks the system to stop the command and the processes that belong to it.
+        member _.Stop() =
+            if OperatingSystem.IsWindows() then
+                JobObjects.TerminateJobObject(job, 1u) |> ignore
+            else
+                try
+                    proc.Kill(true)
+                with
+                | _ -> ()
+
+        interface IDisposable with
+            /// Stops whatever is still in the job, then closes it.
+            member this.Dispose() =
+                if OperatingSystem.IsWindows() then
+                    this.Stop()
+                    JobObjects.CloseHandle job |> ignore
+
     /// Runs a process and captures everything it writes. If it hasn't exited and closed both of its streams within
-    /// `timeout`, stops it and the processes it started.
+    /// `timeout`, stops it and the processes that belong to it, and says so if something still holds a stream open.
     let internal runProcessAsync (fileName: string) (arguments: string) (timeout: TimeSpan) =
         task {
             try
@@ -476,8 +550,9 @@ module AspireTestHost =
 
                 use proc = new Process()
                 proc.StartInfo <- startInfo
+                use command = new OwnedCommand(proc)
 
-                if not (proc.Start()) then
+                if not (command.Start()) then
                     return { ExitCode = None; StdOut = ""; StdErr = ""; TimedOut = false; Error = Some "Failed to start process." }
                 else
                     // Read while the process runs. One that fills a pipe nobody reads waits forever.
@@ -487,12 +562,18 @@ module AspireTestHost =
                     let! completed = Task.WhenAny(finished, Task.Delay(timeout))
 
                     if completed <> finished then
-                        try
-                            proc.Kill(true)
-                        with
-                        | _ -> ()
+                        command.Stop()
 
-                        return { ExitCode = None; StdOut = ""; StdErr = ""; TimedOut = true; Error = None }
+                        // The streams close once every process that holds them has gone.
+                        let! closed = Task.WhenAny(finished, Task.Delay(TimeSpan.FromSeconds(5.0)))
+
+                        let leftover =
+                            if closed = finished then
+                                None
+                            else
+                                Some "A process it started still has its output open."
+
+                        return { ExitCode = None; StdOut = ""; StdErr = ""; TimedOut = true; Error = leftover }
                     else
                         do! finished
                         let! stdOut = stdOut

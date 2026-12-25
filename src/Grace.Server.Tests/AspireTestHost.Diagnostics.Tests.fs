@@ -720,6 +720,7 @@ type UnfinishedStartReportTests() =
 /// - a container that wrote only to stderr is reported as empty, or its stderr skips the redaction;
 /// - another run's container logs are collected;
 /// - a command that hangs outlives its time limit, or leaves its child process running;
+/// - a command exits but leaves a child that holds its output open, and that child is neither stopped nor reported;
 /// - a server log that is still open for writing, or can't be read at all, is reported as if there were none;
 /// - the log tail isn't limited to its last 50 lines;
 /// - the readiness timeout is reported twice, or replaces the last answer from Grace.Server.
@@ -777,6 +778,21 @@ type StartupFailureLogTests() =
     let openServerLog share =
         let path = Path.Combine(root, "grace-server.log")
         new StreamWriter(new FileStream(path, FileMode.CreateNew, FileAccess.Write, share))
+
+    /// Reports whether the child that a test started has gone. On Windows it kept `held` open. Elsewhere `held` names it.
+    let childStopped (held: string) =
+        if OperatingSystem.IsWindows() then
+            try
+                use _ = new FileStream(held, FileMode.Open, FileAccess.Read, FileShare.None)
+                true
+            with
+            | :? IOException -> false
+        else
+            try
+                use child = Diagnostics.Process.GetProcessById(int (File.ReadAllText held))
+                child.HasExited
+            with
+            | :? ArgumentException -> true
 
     /// Creates this test's folder.
     [<SetUp>]
@@ -837,22 +853,32 @@ type StartupFailureLogTests() =
             Assert.That(timer.Elapsed, Is.LessThan(TimeSpan.FromSeconds 20.0))
             Assert.That(File.Exists held, Is.True, "The child never started.")
 
-            /// Reports whether the child has gone.
-            let childStopped () =
-                if OperatingSystem.IsWindows() then
-                    try
-                        use _ = new FileStream(held, FileMode.Open, FileAccess.Read, FileShare.None)
-                        true
-                    with
-                    | :? IOException -> false
-                else
-                    try
-                        use child = Diagnostics.Process.GetProcessById(int (File.ReadAllText held))
-                        child.HasExited
-                    with
-                    | :? ArgumentException -> true
+            Assert.That(Func<bool>(fun () -> childStopped held), Is.True.After(5000, 100), "The child is still running.")
+        }
 
-            Assert.That(Func<bool>(childStopped), Is.True.After(5000, 100), "The child is still running.")
+    /// Verifies what happens to a child whose parent has already exited, so nothing can find it through its parent. Windows
+    /// stops it with the command. Elsewhere it can't be stopped safely, so the report says it is there and it ends by itself.
+    [<Test>]
+    member _.AChildThatOutlivesItsParentIsStoppedOrReported() =
+        task {
+            let held = Path.Combine(root, "held.txt")
+            let timer = Diagnostics.Stopwatch.StartNew()
+
+            // On Windows .NET still finds the direct child of a process that exited, so a second shell comes between them.
+            let runDockerAsync (_: string) (_: TimeSpan) =
+                runShellAsync $"cmd /d /c start /b ping -n 31 127.0.0.1 > \"{held}\"" $"sleep 12 & echo $! > '{held}'" (TimeSpan.FromSeconds 2.0)
+
+            let! report = AspireTestHost.describeDockerContainersAsync runDockerAsync (Some runId)
+
+            Assert.That(timer.Elapsed, Is.LessThan(TimeSpan.FromSeconds 11.0), "The child held up the report.")
+            Assert.That(File.Exists held, Is.True, "The child never started.")
+
+            if OperatingSystem.IsWindows() then
+                Assert.That(report, Is.EqualTo "Docker ps timed out.")
+                Assert.That(Func<bool>(fun () -> childStopped held), Is.True.After(2000, 100), "The child is still running.")
+            else
+                Assert.That(report, Is.EqualTo "Docker ps timed out. A process it started still has its output open.")
+                Assert.That(Func<bool>(fun () -> childStopped held), Is.True.After(15000, 100), "The child did not end by itself.")
         }
 
     /// Verifies that the end of a server log is read while the server still has it open, and that only its last 50 lines are.
