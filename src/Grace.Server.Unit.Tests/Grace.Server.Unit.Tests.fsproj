@@ -81,6 +81,7 @@
     <Compile Include="DedupeIndexLocalRequestUnits.Tests.fs" />
     <Compile Include="ReminderDelivery.Server.Tests.fs" />
     <Compile Include="DirectoryVersion.CacheCleanup.Actor.Tests.fs" />
+    <Compile Include="DiffContainer.Startup.Tests.fs" />
     <Compile Include="UploadSession.Progress.Actor.Tests.fs" />
     <Compile Include="Library.Actor.Tests.fs" />
     <Compile Include="UploadSession.CleanupReminder.Actor.Tests.fs" />

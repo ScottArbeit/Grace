@@ -7,7 +7,6 @@ open Asp.Versioning.ApiExplorer
 open Azure.Core
 open Azure.Identity
 open Azure.Monitor.OpenTelemetry.Exporter
-open Azure.Storage.Blobs.Models
 open Giraffe
 open Giraffe.EndpointRouting
 open Grace.Actors
@@ -2538,12 +2537,6 @@ module Application =
 
         /// Builds the ASP.NET Core middleware and endpoint pipeline for Grace Server.
         member _.Configure(app: IApplicationBuilder, env: IWebHostEnvironment) =
-            let diffContainerName = Environment.GetEnvironmentVariable Constants.EnvironmentVariables.DiffContainerName
-            let container = Context.blobServiceClient.GetBlobContainerClient(diffContainerName)
-
-            if not (isNull (container.CreateIfNotExists(PublicAccessType.None))) then
-                logToConsole $"Created blob container: {diffContainerName}."
-
             if env.IsDevelopment() then app.UseDeveloperExceptionPage() |> ignore
 
             app
