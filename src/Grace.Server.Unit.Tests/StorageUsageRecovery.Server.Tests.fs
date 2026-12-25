@@ -163,10 +163,22 @@ type StorageUsageRecoveryTests() =
                 else
                     Task.CompletedTask
 
-            let found = [ page [ repositoryA; repositoryB; repositoryC ] ]
+            let found =
+                [
+                    page [ repositoryA
+                           repositoryB
+                           repositoryC ]
+                ]
+
             let! result = StorageUsageRecovery.runPass (pages found None) recover CancellationToken.None
 
-            Assert.That(attempted, Is.EqualTo [ repositoryA; repositoryB; repositoryC ])
+            Assert.That(
+                attempted,
+                Is.EqualTo [ repositoryA
+                             repositoryB
+                             repositoryC ]
+            )
+
             Assert.That(result.Failures |> List.map fst, Is.EqualTo [ repositoryA; repositoryB ])
             Assert.That(result.Recovered, Is.EqualTo 1)
         }
@@ -220,7 +232,15 @@ type StorageUsageRecoveryTests() =
     [<Test>]
     member _.``a pass runs after startup and then once per UTC day``() =
         task {
-            let! starts = passStarts (Instant.FromUtc(2026, 12, 30, 10, 0)) id [ Duration.Zero; Duration.Zero; Duration.Zero ]
+            let! starts =
+                passStarts
+                    (Instant.FromUtc(2026, 12, 30, 10, 0))
+                    id
+                    [
+                        Duration.Zero
+                        Duration.Zero
+                        Duration.Zero
+                    ]
 
             Assert.That(
                 starts,
@@ -254,7 +274,15 @@ type StorageUsageRecoveryTests() =
                 else
                     requested
 
-            let! starts = passStarts (Instant.FromUtc(2026, 12, 30, 10, 0)) slept [ Duration.Zero; Duration.Zero; Duration.Zero ]
+            let! starts =
+                passStarts
+                    (Instant.FromUtc(2026, 12, 30, 10, 0))
+                    slept
+                    [
+                        Duration.Zero
+                        Duration.Zero
+                        Duration.Zero
+                    ]
 
             Assert.That(
                 starts,
@@ -337,7 +365,13 @@ type StorageUsageRecoveryTests() =
 
             /// Finds the Repository only while one of its counters holds a pending change.
             let readPages (onPage: Meter.PendingRepositoryPage -> unit) (_: CancellationToken) : Task =
-                onPage (page (pendingTargets () |> List.map (fun _ -> repositoryA)))
+                onPage (
+                    page (
+                        pendingTargets ()
+                        |> List.map (fun _ -> repositoryA)
+                    )
+                )
+
                 Task.CompletedTask
 
             /// Drains the Repository from its stored meter, as the grain does after a restart, with no hints.

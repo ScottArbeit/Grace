@@ -67,7 +67,9 @@ module StorageUsageRecovery =
             return
                 {
                     Pages = pages.Count
-                    RequestCharge = pages |> Seq.sumBy (fun page -> page.RequestCharge)
+                    RequestCharge =
+                        pages
+                        |> Seq.sumBy (fun page -> page.RequestCharge)
                     Recovered = repositoryIds.Length - failures.Count
                     Failures = List.ofSeq failures
                     QueryFailure = queryFailure
@@ -80,8 +82,7 @@ module StorageUsageRecovery =
         let midnight =
             startedAt
                 .InUtc()
-                .Date
-                .AtMidnight()
+                .Date.AtMidnight()
                 .InUtc()
                 .ToInstant()
 
