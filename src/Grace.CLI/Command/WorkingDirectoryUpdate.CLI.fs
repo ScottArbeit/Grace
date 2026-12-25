@@ -666,6 +666,7 @@ module internal WorkingDirectoryUpdate =
             )
 
         /// Atomically publishes verified prepared bytes at one destination.
+        /// The temporary file stays in the object directory, because one left in the working tree by a killed process would block the next run.
         let private publishPreparedFile preparedContent relativePath (destination: string) =
             task {
                 match WorkingDirectoryUpdateContracts.PreparedContent.openRead preparedContent relativePath with
@@ -676,7 +677,7 @@ module internal WorkingDirectoryUpdate =
                     Directory.CreateDirectory(Path.GetDirectoryName(destination))
                     |> ignore
 
-                    let temporary = destination + $".wdu-{Guid.NewGuid():N}.tmp"
+                    let temporary = Path.Combine(Current().ObjectDirectory, $"wdu-{Guid.NewGuid():N}.tmp")
 
                     try
                         do!
