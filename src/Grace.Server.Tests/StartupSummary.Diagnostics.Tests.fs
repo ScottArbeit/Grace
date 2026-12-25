@@ -965,6 +965,28 @@ module ContainedGraceServer =
                         $"{name} line {index + 1}: connection-string key"
         ]
 
+    /// Lines a dependency could log that show a secret in the ways the failure messages have to handle: a key on its own,
+    /// a key inside a sentence, a SQL password, and a setting that Grace.Server's environment doesn't hold.
+    let leakyLines =
+        [
+            $"{marker}KEY"
+            $"Signature check failed for '{marker}STORAGEKEY000' (attempt 3)."
+            $"Login failed. Server=127.0.0.1;User ID=sa;Password={marker}SQL;Encrypt=False"
+            $"SQL Server rejected {marker}SQL"
+            $"retrying with SharedAccessKey = {marker}UNKNOWN"
+            $"Login failed. Server=127.0.0.1;Password=\"first; {marker}QUOTED\";Encrypt=False"
+            $"SQL Server rejected first; {marker}QUOTED"
+            $"retrying with Password='second; {marker}UNKNOWN'"
+        ]
+
+    /// Adds the settings the synthetic run leaves out: a plain and a quoted SQL password that leakyLines shows, and an
+    /// empty one.
+    let withSqlSecrets (env: Map<string, string>) =
+        env
+        |> Map.add Constants.EnvironmentVariables.OperationsSqlConnectionString $"Server=127.0.0.1;User ID=sa;Password={marker}SQL;Encrypt=False"
+        |> Map.add "grace__quoted__password" $"Server=127.0.0.1;Password=\"first; {marker}QUOTED\";Encrypt=False"
+        |> Map.add "grace__empty__password" "Server=127.0.0.1;Password=;Encrypt=False"
+
     /// Lists every captured stream and owned file of a run as named texts.
     let allCaptures (run: Run) =
         [
@@ -1134,9 +1156,16 @@ type StartupSummaryDiagnosticsTests() =
             ContainedGraceServer.toLines run.Outcome.StdOut
             @ ContainedGraceServer.toLines run.Outcome.StdErr
 
-        let failure = AspireTestHost.FixtureDiagnostics.formatStartupFailure "State=Exited; Health=Unhealthy" run.GraceEnvironment outputLines
+        let failure =
+            AspireTestHost.FixtureDiagnostics.formatStartupFailure
+                "State=Exited; Health=Unhealthy"
+                (ContainedGraceServer.withSqlSecrets run.GraceEnvironment)
+                (ContainedGraceServer.leakyLines
+                 @ outputLines[outputLines.Length - 5 ..])
 
         Assert.That(ContainedGraceServer.secretHits [ "startup failure", failure ], Is.Empty)
+        Assert.That(failure, Does.Contain("Signature check failed for '***' (attempt 3)."))
+        Assert.That(failure, Does.Contain("Server=127.0.0.1;User ID=sa;Password=***;Encrypt=False"))
         Assert.That(failure, Does.Contain("Last grace-server logs:"))
         Assert.That(failure, Does.Contain(List.last outputLines))
         Assert.That(failure, Does.Contain($"Latest Grace.Server log: {run.LogDirectory}"))
@@ -1157,9 +1186,23 @@ type StartupSummaryDiagnosticsTests() =
             {
                 DescribeState =
                     fun () -> $"Contained child capture, not Aspire ingestion: Grace.Server exited with code {ContainedGraceServer.exitCodeText run.Outcome}."
-                GetGraceServerLogsAsync = fun () -> Task.FromResult(outputLines)
-                GetResourceLogSnapshotAsync = fun () -> Task.FromResult("Aspire resource log snapshot: not collected; this test runs no Aspire app.")
-                GetDockerDiagnosticsAsync = fun () -> Task.FromResult("Docker diagnostics: not collected; this test runs no containers.")
+                GetGraceServerLogsAsync = fun () -> Task.FromResult(ContainedGraceServer.leakyLines @ outputLines)
+                GetResourceLogSnapshotAsync =
+                    fun () ->
+                        let lines =
+                            "Aspire resource log snapshot: not collected; this test runs no Aspire app."
+                            :: ContainedGraceServer.leakyLines
+
+                        Task.FromResult(String.Join(Environment.NewLine, lines))
+                GetDockerDiagnosticsAsync =
+                    fun () ->
+                        let lines =
+                            ContainedGraceServer.leakyLines
+                            @ [
+                                "Docker diagnostics: not collected; this test runs no containers."
+                            ]
+
+                        Task.FromResult(String.Join(Environment.NewLine, lines))
             }
 
         let handler = new UnavailableHealthHandler()
@@ -1167,7 +1210,8 @@ type StartupSummaryDiagnosticsTests() =
         // Half a second off the wait's one-second retry beat, so the deadline always lands inside a retry delay.
         use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2.5))
 
-        let describeFailure = AspireTestHost.FixtureDiagnostics.describeHttpReadinessFailureAsync sources run.GraceEnvironment
+        let describeFailure =
+            AspireTestHost.FixtureDiagnostics.describeHttpReadinessFailureAsync sources (ContainedGraceServer.withSqlSecrets run.GraceEnvironment)
 
         let failure =
             try

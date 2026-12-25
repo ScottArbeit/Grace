@@ -829,6 +829,11 @@ module Interfaces =
         /// of Get, so a cached name for an erased repository can't answer for a new one that reuses its ID (#1155).
         abstract member GetIfCreatedAs: repositoryName: string -> correlationId: CorrelationId -> Task<RepositoryDto>
 
+        /// Returns the time this repository's committed deletions hold a Save's or Checkpoint's expiry until, when it came
+        /// due at `due`, or None when no deletion holds it (#1219). It takes a bool because a ReferenceType loses its value
+        /// between servers.
+        abstract member GetExpiryHold: isCheckpoint: bool -> due: Instant -> correlationId: CorrelationId -> Task<Instant option>
+
         /// Returns the object storage provider for this repository.
         abstract member GetObjectStorageProvider: correlationId: CorrelationId -> Task<ObjectStorageProvider>
 

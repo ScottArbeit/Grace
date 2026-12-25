@@ -6,6 +6,9 @@ param(
     [switch]$SkipBuild,
     [switch]$SkipTests,
     [switch]$ReportHostedTestNames,
+
+    # Full only: runs one part of the suite, as Validate does on each of its machines. test-part.ps1 lists the parts.
+    [string]$Part,
     [string]$Configuration = "Release"
 )
 
@@ -355,10 +358,18 @@ function Invoke-FullSolutionTests([string]$Configuration) {
     $hangArguments = Get-FullTestHangArguments $resultsDirectory
     if ($ReportHostedTestNames) { $hangArguments += @("--logger", "trx") }
 
-    Write-Host ("Running: dotnet test `"src/Grace.slnx`" -c {0} --no-build --no-restore {1}" -f $Configuration, ($hangArguments -join " "))
+    $target = "src/Grace.slnx"
+    if ($Part) {
+        $testPart = & (Join-Path $PSScriptRoot "test-part.ps1") -Part $Part
+        $target = $testPart.Target
+        # VSTest passes when a filter matches no test, so make that an error. What follows "--" has to come last.
+        if ($testPart.Filter) { $hangArguments += @("--filter", $testPart.Filter, "--", "RunConfiguration.TreatNoTestsAsError=true") }
+    }
+
+    Write-Host ("Running: dotnet test `"{0}`" -c {1} --no-build --no-restore {2}" -f $target, $Configuration, ($hangArguments -join " "))
     # The exit code is read here, never through an exception, whatever the caller's preference.
     $PSNativeCommandUseErrorActionPreference = $false
-    dotnet test "src/Grace.slnx" -c $Configuration --no-build --no-restore @hangArguments
+    dotnet test $target -c $Configuration --no-build --no-restore @hangArguments
     $testExitCode = $LASTEXITCODE
     if ($ReportHostedTestNames) {
         try {
@@ -386,12 +397,11 @@ function Invoke-FullSolutionTests([string]$Configuration) {
 function Invoke-SolutionTests([string]$Configuration, [bool]$UseFastFilter) {
     $testFilter = if ($UseFastFilter) { Get-FastTestFilter } else { $null }
 
-    Write-Host "Test target: src/Grace.slnx"
+    if ($Part) { Write-Host "Test part: $Part" } else { Write-Host "Test target: src/Grace.slnx" }
     if ($UseFastFilter) {
         Write-Host ("Test filter: {0}" -f $testFilter)
-    } else {
+    } elseif (-not $Part) {
         Write-Host "Test filter: none (-Full runs every test project in src/Grace.slnx)."
-        Write-Host "Progress note: the Aspire-backed test assembly generally runs for 3-4 minutes after the faster assemblies finish."
         Write-Host "Progress note: VSTest may buffer test-host progress output; wait for the Grace.Server.Tests summary before treating quiet output as a hang."
         Write-Host "Hang timeout: a test host that goes 10 minutes without a test starting or finishing is stopped (no dump), and any unfinished test is named."
     }
@@ -431,6 +441,10 @@ try {
 
     if ($Fast -and $Full) {
         throw "Choose either -Fast or -Full, not both."
+    }
+
+    if ($Part -and -not $Full) {
+        throw "-Part needs -Full."
     }
 
     if ($formatDisabled) {

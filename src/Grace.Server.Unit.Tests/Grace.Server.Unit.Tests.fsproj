@@ -100,6 +100,7 @@
     <Compile Include="ManifestContributionAccounting.Server.Tests.fs" />
     <Compile Include="ManifestContributionDiagnosis.Server.Tests.fs" />
     <Compile Include="ManifestContributionRepair.Server.Tests.fs" />
+    <Compile Include="ManifestHolderComparison.Server.Tests.fs" />
     <Compile Include="RepositoryCounterRecentResult.Server.Tests.fs" />
     <Compile Include="Reference.Actor.Tests.fs" />
     <Compile Include="SaveBoundary.Actor.Tests.fs" />
@@ -120,7 +121,9 @@
     <Compile Include="Queue.Server.Tests.fs" />
     <Compile Include="OrleansFilters.Server.Tests.fs" />
     <Compile Include="Branch.Server.Tests.fs" />
+    <Compile Include="Reference.ExpiryInterruption.Tests.fs" />
     <Compile Include="Branch.RevealHistory.Actor.Tests.fs" />
+    <Compile Include="DirectoryVersion.Notification.Actor.Tests.fs" />
     <Compile Include="Branch.HiddenCommand.Routes.Tests.fs" />
     <Compile Include="SavePermission.Actor.Tests.fs" />
     <Compile Include="Branch.MarkForRecompute.Silo.Tests.fs" />
@@ -133,6 +136,8 @@
     <Compile Include="WorkItem.Attachments.Tests.fs" />
     <Compile Include="WorkItem.SummaryRetry.Silo.Tests.fs" />
     <Compile Include="Artifact.DeletionRetry.Silo.Tests.fs" />
+    <Compile Include="WorkItem.Comments.Silo.Tests.fs" />
+    <Compile Include="PersonalAccessToken.LastUsed.Silo.Tests.fs" />
     <Compile Include="ApprovalRequest.Actor.Tests.fs" />
     <Compile Include="Validations.Server.Tests.fs" />
     <Compile Include="ProjectBoundary.Unit.Tests.fs" />

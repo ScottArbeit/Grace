@@ -688,6 +688,10 @@ module Errors =
         | FailedWhileApplyingEvent
         | WorkItemAlreadyExists
         | WorkItemDoesNotExist
+        | InvalidCommentId
+        | CommentCreatorUserIdRequired
+        | CommentIdAlreadyUsed
+        | CorrectedCommentDoesNotExist
         | InvalidWorkItemId
         | InvalidWorkItemNumber
         | InvalidReferenceId
@@ -705,6 +709,10 @@ module Errors =
             | FailedWhileApplyingEvent -> "An error occurred while processing the work item event."
             | WorkItemAlreadyExists -> "A work item with this ID already exists."
             | WorkItemDoesNotExist -> "The specified work item does not exist."
+            | InvalidCommentId -> "The comment ID is invalid."
+            | CommentCreatorUserIdRequired -> "Adding a comment requires an authenticated Grace user ID."
+            | CommentIdAlreadyUsed -> "This comment ID is already used on the work item. Only its creator can retry it, with the same content."
+            | CorrectedCommentDoesNotExist -> "The comment to correct does not exist on this work item."
             | InvalidWorkItemId -> "The work item ID is invalid."
             | InvalidWorkItemNumber -> "The work item number is invalid. Use a positive integer."
             | InvalidReferenceId -> "The reference ID is invalid."

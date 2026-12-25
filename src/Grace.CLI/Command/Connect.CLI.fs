@@ -511,6 +511,30 @@ module Connect =
         tryGetExplicitNonEmptyString parseResult Options.serverAddress
         |> Option.iter (fun serverAddress -> (Current()).ServerUri <- serverAddress)
 
+    /// Waits until no other Connect is using this directory, then checks the saved configuration again before this one changes anything.
+    /// Another Connect can save a filtered configuration after this command's startup check. The caller holds the lease until it finishes.
+    let private acquireDirectory cancellationToken =
+        task {
+            let! lease = WorkingDirectoryUpdateCoordination.Lease.acquireConnect (Current().RootDirectory) cancellationToken
+
+            try
+                match tryInspectCurrentDirectoryConfiguration () with
+                | Error (ConfigurationFileNotFound _) -> return Ok lease
+                | Error (ConfigurationFileMalformed (_, message)) ->
+                    WorkingDirectoryUpdateCoordination.Lease.dispose lease
+                    return Error message
+                | Ok saved ->
+                    match! WorkingDirectoryUpdate.Connect.describeFilteredRefusal saved.Configuration with
+                    | None -> return Ok lease
+                    | Some reason ->
+                        WorkingDirectoryUpdateCoordination.Lease.dispose lease
+                        return Error reason
+            with
+            | ex ->
+                WorkingDirectoryUpdateCoordination.Lease.dispose lease
+                return raise ex
+        }
+
     /// Validates required ids from parsed options and returns a correlated GraceError when input is invalid.
     let private validateRequiredIds (parseResult: ParseResult) (graceIds: GraceIds) =
         let correlationId = getCorrelationId parseResult
@@ -792,12 +816,17 @@ module Connect =
             GraceError.Create (WorkingDirectoryUpdateContracts.Failure.reason failure) correlationId
             |> renderConfiguredUpdateFailure parseResult configuration "FinalizationIncomplete"
 
-    /// A rejected filtered update has not saved the selected configuration.
+    /// A rejected filtered update has not saved the selected configuration. An incomplete one cannot be resumed in this directory.
     let internal renderFilteredWorkingDirectoryOutcome parseResult configuration correlationId outcome =
         match outcome with
         | WorkingDirectoryUpdateContracts.Outcome.Rejected failure ->
             GraceError.Create (WorkingDirectoryUpdateContracts.Failure.reason failure) correlationId
             |> renderUpdateFailure parseResult configuration "Rejected"
+        | WorkingDirectoryUpdateContracts.Outcome.UpdateIncomplete failure ->
+            GraceError.Create
+                $"{WorkingDirectoryUpdateContracts.Failure.reason failure} {WorkingDirectoryUpdate.Connect.incompleteMessage (Current().RootDirectory)}"
+                correlationId
+            |> renderConfiguredUpdateFailure parseResult configuration "UpdateIncomplete"
         | _ -> renderWorkingDirectoryOutcome parseResult configuration correlationId outcome
 
     /// Identifies the one selected ZIP stream source before shared staging and WDU execution.
@@ -1030,45 +1059,50 @@ module Connect =
                         | None -> return reject reason
                     | Ok content ->
                         try
-                            match! Branch.GetConnect(connectParameters parseResult graceIds repo) with
-                            | Error error -> return fail error
-                            | Ok current when serialize current.ReturnValue <> serialize read ->
-                                return reject "Access or the selected Reference changed. Retry Connect."
-                            | Ok _ ->
-                                match
-                                    WorkingDirectoryUpdateContracts.Target.create
-                                        boundary.RepositoryId
-                                        boundary.BranchId
-                                        boundary.DirectoryId
-                                        boundary.Sha256Hash
-                                        boundary.Blake3Hash
-                                    with
-                                | Error error -> return reject error
-                                | Ok target ->
-                                    ct.ThrowIfCancellationRequested()
-                                    ensureConfigurationFileExists ()
-                                    let! previous = readGraceStatusFile ()
+                            match! acquireDirectory ct with
+                            | Error reason -> return reject reason
+                            | Ok lease ->
+                                use _ = lease
 
-                                    let status =
-                                        { status with
-                                            LastSuccessfulDirectoryVersionUpload = previous.LastSuccessfulDirectoryVersionUpload
-                                            LastSuccessfulFileUpload = previous.LastSuccessfulFileUpload
-                                        }
+                                match! Branch.GetConnect(connectParameters parseResult graceIds repo) with
+                                | Error error -> return fail error
+                                | Ok current when serialize current.ReturnValue <> serialize read ->
+                                    return reject "Access or the selected Reference changed. Retry Connect."
+                                | Ok _ ->
+                                    match
+                                        WorkingDirectoryUpdateContracts.Target.create
+                                            boundary.RepositoryId
+                                            boundary.BranchId
+                                            boundary.DirectoryId
+                                            boundary.Sha256Hash
+                                            boundary.Blake3Hash
+                                        with
+                                    | Error error -> return reject error
+                                    | Ok target ->
+                                        ct.ThrowIfCancellationRequested()
+                                        ensureConfigurationFileExists ()
+                                        let! previous = readGraceStatusFile ()
 
-                                    // WDU saves the filtered configuration only once it can apply the plan.
-                                    let! outcome =
-                                        WorkingDirectoryUpdate.Connect.run
-                                            target
-                                            previous
-                                            status
-                                            content
-                                            boundary.EventCursor
-                                            (parseResult.GetValue Options.force)
-                                            correlationId
-                                            ct
-                                            WorkingDirectoryUpdate.Connect.none
+                                        let status =
+                                            { status with
+                                                LastSuccessfulDirectoryVersionUpload = previous.LastSuccessfulDirectoryVersionUpload
+                                                LastSuccessfulFileUpload = previous.LastSuccessfulFileUpload
+                                            }
 
-                                    return renderFilteredWorkingDirectoryOutcome parseResult configurationOutput correlationId outcome
+                                        // WDU saves the filtered configuration only once it can apply the plan.
+                                        let! outcome =
+                                            WorkingDirectoryUpdate.Connect.run
+                                                target
+                                                previous
+                                                status
+                                                content
+                                                boundary.EventCursor
+                                                (parseResult.GetValue Options.force)
+                                                correlationId
+                                                ct
+                                                WorkingDirectoryUpdate.Connect.none
+
+                                        return renderFilteredWorkingDirectoryOutcome parseResult configurationOutput correlationId outcome
                         finally
                             WorkingDirectoryUpdateContracts.PreparedContent.dispose content
         }
@@ -1334,34 +1368,39 @@ module Connect =
                                         |> Option.map (fun read -> read.ReferenceId)
                                         |> Option.defaultValue Guid.Empty
 
-                                    if filtered.IsNone then
-                                        cancellationToken.ThrowIfCancellationRequested()
-                                        ensureConfigurationFileExists ()
-                                        updateConfigurationForCommand config
-                                        reloadConfiguration ()
-
                                     let output = toConnectDto owner org repo branch false
 
-                                    match selected with
+                                    match filtered with
+                                    | Some read -> return! retrieveFiltered parseResult graceIds repo read output cancellationToken
                                     | None ->
-                                        return
-                                            GraceReturnValue.Create output graceIds.CorrelationId
-                                            |> Ok
-                                            |> renderOutput parseResult
-                                    | Some read when read.Filtered -> return! retrieveFiltered parseResult graceIds repo read output cancellationToken
-                                    | Some read ->
-                                        return!
-                                            retrieveAfterConfiguration parseResult output graceIds.CorrelationId (fun () ->
-                                                retrieveDefaultBranchAndWrite
-                                                    parseResult
-                                                    retrieval
-                                                    graceIds
-                                                    owner
-                                                    org
-                                                    repo
-                                                    read.Boundary
-                                                    output
-                                                    cancellationToken)
+                                        match! acquireDirectory cancellationToken with
+                                        | Error reason -> return renderOutput parseResult (Error(GraceError.Create reason graceIds.CorrelationId))
+                                        | Ok lease ->
+                                            use _ = lease
+                                            cancellationToken.ThrowIfCancellationRequested()
+                                            ensureConfigurationFileExists ()
+                                            updateConfigurationForCommand config
+                                            reloadConfiguration ()
+
+                                            match selected with
+                                            | None ->
+                                                return
+                                                    GraceReturnValue.Create output graceIds.CorrelationId
+                                                    |> Ok
+                                                    |> renderOutput parseResult
+                                            | Some read ->
+                                                return!
+                                                    retrieveAfterConfiguration parseResult output graceIds.CorrelationId (fun () ->
+                                                        retrieveDefaultBranchAndWrite
+                                                            parseResult
+                                                            retrieval
+                                                            graceIds
+                                                            owner
+                                                            org
+                                                            repo
+                                                            read.Boundary
+                                                            output
+                                                            cancellationToken)
         }
 
     /// Rejects invalid Cache selection before Connect creates or changes repository-local configuration.

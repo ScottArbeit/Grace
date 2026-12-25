@@ -9,14 +9,21 @@ Validate tests a PR on the base branch as it was when the PR was pushed, and nev
 When the PR touches a project the CLI is built from, the script also saves the help of every CLI command before and
 after the PR, and writes the difference to cli-help.diff.
 
-The results go to build.json and cli-help.diff in the output directory. The script exits 0 when the PR doesn't merge or
-build, because that's a result. It moves the current checkout to other commits, so run it in a disposable worktree.
+These are three separate checks, and each run does one of them, so that the PR outcome workflow can run all three at
+once. A check doesn't know what the other two found. For example, the build with other PRs also fails when the PR doesn't
+build alone, and it's the report that says so.
+
+The results go to build-<check>.json and cli-help.diff in the output directory, and the workflow joins the three JSON
+files. The script exits 0 when the PR doesn't merge or build, because that's a result. It moves the current checkout to
+other commits, so run it in a disposable worktree.
 
 .EXAMPLE
-./scripts/build-pr-evidence.ps1 -Base origin/main -Head 8a019618 -OthersJson '[{"number":1472,"head":"<sha>"}]' -OutputDirectory ../evidence
+./scripts/build-pr-evidence.ps1 -Check others -Base origin/main -Head 8a019618 -OthersJson '[{"number":1472,"head":"<sha>"}]' -OutputDirectory ../evidence
 #>
 [CmdletBinding()]
 param(
+    # base builds the PR on its base branch, others builds it with the other ready PRs, and help compares the CLI's help.
+    [Parameter(Mandatory)][ValidateSet("base", "others", "help")][string]$Check,
     [Parameter(Mandatory)][string]$Base,
     [Parameter(Mandatory)][string]$Head,
 
@@ -90,54 +97,23 @@ function Save-CliHelp([string]$Directory) {
     }
 }
 
-$result = [ordered]@{
-    base              = $null
-    mergesWithBase    = $false
-    built             = $false
-    errorsWithBase    = @()
-    others            = @()
-    errorsWithOthers  = @()
-    othersBuildAlone  = $null
-    commandsWithHelp  = 0
-}
-
 Invoke-Git checkout --quiet --detach $Base
-$result.base = Invoke-Git rev-parse HEAD
+$baseCommit = Invoke-Git rev-parse HEAD
 $paths = @(Invoke-Git diff --no-renames --name-only "$Base...$Head")
 $touchesBuild = @($paths -match '^(src/|global\.json$)').Count -gt 0
 $touchesCli = @($paths -match '^src/Grace\.(CLI|SDK|Shared|Types)/').Count -gt 0
-$before = Join-Path ([System.IO.Path]::GetTempPath()) "cli-help-$([guid]::NewGuid().ToString('N'))"
-$after = "$before-after"
 
-if ($touchesCli) {
-    $baseErrors = @(Get-BuildError "src/Grace.CLI")
-    if ($baseErrors.Count -gt 0) { throw "The base branch doesn't build: $($baseErrors[0])" }
-    Save-CliHelp $before
-}
-
-$result.mergesWithBase = Merge-Commit $Head
-if ($result.mergesWithBase -and $touchesBuild) {
-    $result.errorsWithBase = @(Get-BuildError "src/Grace.slnx")
-    $result.built = $true
-}
-
-if ($result.mergesWithBase -and $result.errorsWithBase.Count -eq 0) {
-    if ($touchesCli) {
-        Save-CliHelp $after
-        $result.commandsWithHelp = @(Get-ChildItem -LiteralPath $after -File).Count
-
-        # Paths in the difference start at the command's name, such as "grace branch create.txt".
-        Push-Location (Split-Path $before)
-        try {
-            $difference = @(git diff --no-index --no-prefix --unified=1 -- (Split-Path $before -Leaf) (Split-Path $after -Leaf))
-        } finally {
-            Pop-Location
-        }
-        # An empty file says that the help is the same. Set-Content writes no file when it gets no lines.
-        [System.IO.File]::WriteAllLines((Join-Path $OutputDirectory "cli-help.diff"), [string[]]@($difference -replace "cli-help-[0-9a-f]{32}(-after)?/", ""))
+if ($Check -eq "base") {
+    $result = [ordered]@{ base = $baseCommit; mergesWithBase = (Merge-Commit $Head); built = $false; errorsWithBase = @() }
+    if ($result.mergesWithBase -and $touchesBuild) {
+        $result.errorsWithBase = @(Get-BuildError "src/Grace.slnx")
+        $result.built = $true
     }
+}
 
-    if ($touchesBuild -and $others.Count -gt 0) {
+if ($Check -eq "others") {
+    $result = [ordered]@{ others = @(); errorsWithOthers = @(); othersBuildAlone = $null }
+    if ($touchesBuild -and $others.Count -gt 0 -and (Merge-Commit $Head)) {
         $result.others = @(foreach ($other in $others) {
             [ordered]@{ number = $other.number; merged = (Merge-Commit $other.head) }
         })
@@ -153,9 +129,38 @@ if ($result.mergesWithBase -and $result.errorsWithBase.Count -eq 0) {
     }
 }
 
-# This is the last step, so a run that failed earlier has no build.json and can't be mistaken for a conflict.
-ConvertTo-Json -InputObject $result -Depth 5 | Set-Content -LiteralPath (Join-Path $OutputDirectory "build.json")
-Get-Content -LiteralPath (Join-Path $OutputDirectory "build.json") | Write-Host
+if ($Check -eq "help") {
+    $result = [ordered]@{ commandsWithHelp = 0 }
+    $before = Join-Path ([System.IO.Path]::GetTempPath()) "cli-help-$([guid]::NewGuid().ToString('N'))"
+    $after = "$before-after"
+
+    if ($touchesCli) {
+        $baseErrors = @(Get-BuildError "src/Grace.CLI")
+        if ($baseErrors.Count -gt 0) { throw "The base branch doesn't build: $($baseErrors[0])" }
+        Save-CliHelp $before
+    }
+
+    # The base check reports a PR that doesn't merge or build.
+    if ($touchesCli -and (Merge-Commit $Head) -and @(Get-BuildError "src/Grace.CLI").Count -eq 0) {
+        Save-CliHelp $after
+        $result.commandsWithHelp = @(Get-ChildItem -LiteralPath $after -File).Count
+
+        # Paths in the difference start at the command's name, such as "grace branch create.txt".
+        Push-Location (Split-Path $before)
+        try {
+            $difference = @(git diff --no-index --no-prefix --unified=1 -- (Split-Path $before -Leaf) (Split-Path $after -Leaf))
+        } finally {
+            Pop-Location
+        }
+        # An empty file says that the help is the same. Set-Content writes no file when it gets no lines.
+        [System.IO.File]::WriteAllLines((Join-Path $OutputDirectory "cli-help.diff"), [string[]]@($difference -replace "cli-help-[0-9a-f]{32}(-after)?/", ""))
+    }
+}
+
+# This is the last step, so a check that failed earlier has no JSON file and can't be mistaken for a conflict.
+$resultPath = Join-Path $OutputDirectory "build-$Check.json"
+ConvertTo-Json -InputObject $result -Depth 5 | Set-Content -LiteralPath $resultPath
+Get-Content -LiteralPath $resultPath | Write-Host
 
 # A failed build or merge leaves its exit code behind, and a GitHub step would fail because of it.
 exit 0

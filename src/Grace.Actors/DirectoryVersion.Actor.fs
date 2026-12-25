@@ -229,11 +229,16 @@ module DirectoryVersion =
                 | FileContentReferenceType.FileManifest, Some manifest -> $"{contentReference.ReferenceType}:{manifest.ManifestAddress}"
                 | referenceType, _ -> $"{referenceType}"
 
-            /// Builds the identity tuple used to compare file paths and content references.
+            /// Builds the identity tuple used to compare files. IsBinary decides whether readers decompress the stored bytes.
             let fileIdentity (fileVersion: FileVersion) =
-                (fileVersion.RelativePath, fileVersion.Sha256Hash, fileVersion.Blake3Hash, fileVersion.Size, contentReferenceIdentity fileVersion)
+                (fileVersion.RelativePath,
+                 fileVersion.Sha256Hash,
+                 fileVersion.Blake3Hash,
+                 fileVersion.IsBinary,
+                 fileVersion.Size,
+                 contentReferenceIdentity fileVersion)
 
-            let previousFilesLookup = HashSet<RelativePath * Sha256Hash * Blake3Hash * int64 * string>()
+            let previousFilesLookup = HashSet<RelativePath * Sha256Hash * Blake3Hash * bool * int64 * string>()
 
             previouslyValidatedFiles
             |> Seq.iter (fun previousFile ->
@@ -1479,8 +1484,8 @@ module DirectoryVersion =
                         directoryVersionDto
                         |> DirectoryVersionDto.UpdateDto directoryVersionEvent
 
-                    // Publish the event to the rest of the world.
-                    let graceEvent = GraceEvent.DirectoryVersionEvent directoryVersionEvent
+                    // Publish the event to the rest of the world. A Created message carries IDs instead of the complete DirectoryVersion.
+                    let graceEvent = GraceEvent.DirectoryVersionEvent(DirectoryVersionNotification.FromEvent directoryVersionEvent)
                     do! publishGraceEvent graceEvent directoryVersionEvent.Metadata
 
                     let returnValue = GraceReturnValue.Create "Directory version command succeeded." directoryVersionEvent.Metadata.CorrelationId
@@ -2134,7 +2139,7 @@ module DirectoryVersion =
                             | Ok PhysicalDeleted ->
                                 let directoryVersion = directoryVersionDto.DirectoryVersion
                                 let directoryVersionEvent: DirectoryVersionEvent = { Event = PhysicalDeleted; Metadata = metadata }
-                                do! publishGraceEvent (GraceEvent.DirectoryVersionEvent directoryVersionEvent) metadata
+                                do! publishGraceEvent (GraceEvent.DirectoryVersionEvent(DirectoryVersionNotification.FromEvent directoryVersionEvent)) metadata
 
                                 if stateWrite <> StateWriteOutcome.Known then
                                     invalidOp "DirectoryVersion state is still being confirmed after a failed write; retry."

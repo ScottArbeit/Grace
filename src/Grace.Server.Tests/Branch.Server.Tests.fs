@@ -33,6 +33,10 @@ open System.Threading.Tasks
 module BranchServerTestHelpers =
     /// Runs one public Grace CLI command while capturing its machine-readable stdout contract.
     let runGraceCommandWithCapturedStdout args =
+        // The CLI creates its progress display once and keeps the console it finds then. Create it before the console is
+        // replaced, or every later command in this process would write its progress to this method's closed writer.
+        GC.KeepAlive Grace.CLI.Common.progress
+
         use writer = new StringWriter()
         let originalOut = Console.Out
         let originalConsole = AnsiConsole.Console
@@ -4123,8 +4127,9 @@ type BranchServer() =
             let shaPrefix = root.Sha256Hash.Substring(0, 16)
             let blake3Prefix = root.Blake3Hash.Substring(0, 16)
 
-            /// Fills the scope and locator fields that every branch hash lookup request carries.
-            let fill (parameters: #Parameters.Branch.BranchHashQueryParameters) (branchIdValue: string) (sha256Hash: string) (blake3Hash: string) =
+            /// Fills the scope and locator fields that every branch hash lookup request carries. It takes the base type because a
+            /// Debug build can't statically compile a task that defines a constrained generic helper (FS3511).
+            let fill (parameters: Parameters.Branch.BranchHashQueryParameters) (branchIdValue: string) (sha256Hash: string) (blake3Hash: string) =
                 parameters.OwnerId <- ownerId
                 parameters.OrganizationId <- organizationId
                 parameters.RepositoryId <- repositoryId

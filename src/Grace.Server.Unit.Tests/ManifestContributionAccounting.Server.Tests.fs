@@ -691,9 +691,20 @@ type ManifestContributionAccountingServerTests() =
             )
 
     /// Asserts no follow-up was lost: every manifest edge's last removal is followed by its confirmation, every child
-    /// link's by its hand-off, and every child, its link written or not, is handed its reclaim.
+    /// link's by its hand-off, and every child, its link written or not, is handed its reclaim. The interruption tests
+    /// call this hundreds of times over hundreds of edges, so it indexes the log once and formats an edge, which is slow,
+    /// only for a failure.
     let assertEveryFollowUpAfterItsRemoval (reclaim: BatchedReclaim) (edges: ResizeArray<ExactRelationship>) =
-        let lastIndex name edge = reclaim.Log.FindLastIndex(fun (entry, relationship) -> entry = name && relationship = edge)
+        let lastIndexes = Dictionary<struct (string * ExactRelationship), int>()
+
+        for index in 0 .. reclaim.Log.Count - 1 do
+            let name, relationship = reclaim.Log[index]
+            lastIndexes[struct (name, relationship)] <- index
+
+        let lastIndex name edge =
+            match lastIndexes.TryGetValue(struct (name, edge)) with
+            | true, index -> index
+            | _ -> -1
 
         for edge in edges do
             let followUp =
@@ -702,8 +713,10 @@ type ManifestContributionAccountingServerTests() =
                 | _ -> "schedule-child"
 
             let last = lastIndex followUp edge
-            Assert.That(last, Is.GreaterThanOrEqualTo 0, $"{edge} gets its {followUp}.")
-            Assert.That(last, Is.GreaterThan(lastIndex "edge-delete" edge), $"{edge}'s {followUp} follows its last removal.")
+            if last < 0 then Assert.Fail($"{edge} gets its {followUp}.")
+
+            if last <= lastIndex "edge-delete" edge then
+                Assert.Fail($"{edge}'s {followUp} follows its last removal.")
 
     /// An in-memory exact relationship store that answers each partition from its edges, as the Cosmos store does.
     let inMemoryExactStore (present: HashSet<ExactRelationship>) =
@@ -3233,6 +3246,13 @@ type ManifestContributionAccountingServerTests() =
             let directoryVersion =
                 ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo _ -> failwith $"Unexpected DirectoryVersion call {methodInfo.Name}.")
 
+            // The Repository was never deleted, so it holds no expiry.
+            let repository =
+                ActorTestHarness.dispatchProxy<IRepositoryActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "GetExpiryHold" -> box (Task.FromResult<Instant option> None)
+                    | name -> failwith $"Unexpected Repository call {name}.")
+
             let turns (grainType: string) (key: Guid) = SimulatedGrainTurns($"{grainType}/{key:N}", TimeSpan.FromSeconds 5.0)
             let grainId (grainType: string) (key: Guid) = GrainId.Create(GrainType.Create(grainType), GrainIdKeyExtensions.CreateGuidKey(key))
 
@@ -3242,6 +3262,8 @@ type ManifestContributionAccountingServerTests() =
 
                     if grainInterface = typeof<IReminderActor> then
                         box (ActorTestHarness.turnGated<IGatedReminderActor> (turns "reminder" key) (grainId "reminder" key) (reminderFor key))
+                    elif grainInterface = typeof<IRepositoryActor> then
+                        box repository
                     elif grainInterface = typeof<IBranchActor> then
                         box (ActorTestHarness.turnGated<IGatedBranchActor> (turns "branch" key) (grainId "branch" key) branch)
                     elif grainInterface = typeof<IDirectoryVersionActor> then

@@ -1431,6 +1431,10 @@ module Doctor =
             cancellationToken.ThrowIfCancellationRequested()
             let current = Current()
 
+            match! WorkingDirectoryUpdate.Connect.describeUnfinishedFiltered (Current()) with
+            | Some reason -> invalidOp reason
+            | None -> ()
+
             if current.FilteredReferenceId <> Guid.Empty then
                 invalidOp "This filtered working directory is read-only. Doctor cannot repair local state."
 
