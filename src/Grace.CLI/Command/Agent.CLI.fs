@@ -100,13 +100,22 @@ module AgentCommand =
                 Arity = ArgumentArity.ExactlyOne
             )
 
-        let source =
+        let bootstrapSource =
             new Option<string>(
                 OptionName.Source,
                 Required = false,
                 Description = "The source identifier for this agent session. [default: cli]",
                 Arity = ArgumentArity.ExactlyOne,
                 DefaultValueFactory = (fun _ -> "cli")
+            )
+
+        // This option has no parser default, so work start can tell that --source was omitted and use the saved source.
+        let startSource =
+            new Option<string>(
+                OptionName.Source,
+                Required = false,
+                Description = "The source identifier for this agent session. [default: the source saved by bootstrap, or cli]",
+                Arity = ArgumentArity.ExactlyOne
             )
 
         let promotionSetId =
@@ -646,7 +655,7 @@ module AgentCommand =
                 |> Option.defaultValue String.Empty
 
             let source =
-                tryGetOptionString parseResult Options.source
+                tryGetOptionString parseResult Options.bootstrapSource
                 |> Option.defaultValue "cli"
 
             match tryParseGuid agentIdRaw "Agent ID must be a valid non-empty Guid." parseResult with
@@ -705,6 +714,11 @@ module AgentCommand =
                         return Ok(GraceReturnValue.Create operationResult correlationId)
         }
 
+    /// Selects the source for a new work session: an explicit --source, then the source saved by bootstrap, then "cli".
+    let internal selectWorkStartSource (savedSource: string) (parseResult: ParseResult) =
+        tryGetOptionString parseResult Options.startSource
+        |> Option.defaultValue (if String.IsNullOrWhiteSpace(savedSource) then "cli" else savedSource)
+
     /// Runs the work start flow with an injected service function so tests can exercise the command without the real SDK call.
     let internal workStartWith (startSession: StartAgentSessionParameters -> Task<GraceResult<AgentSessionOperationResult>>) (parseResult: ParseResult) =
         task {
@@ -761,11 +775,7 @@ module AgentCommand =
                                         let operationId =
                                             normalizeOperationId (tryGetOptionString parseResult Options.operationId) "start" graceIds.CorrelationId
 
-                                        let sourceFromState = if String.IsNullOrWhiteSpace(state.Source) then "cli" else state.Source
-
-                                        let source =
-                                            tryGetOptionString parseResult Options.source
-                                            |> Option.defaultValue sourceFromState
+                                        let source = selectWorkStartSource state.Source parseResult
 
                                         let startParameters =
                                             StartAgentSessionParameters(
@@ -1170,7 +1180,7 @@ module AgentCommand =
             new Command("bootstrap", Description = "Bootstrap local agent identity for deterministic session workflows.")
             |> addOption Options.agentId
             |> addOption Options.displayName
-            |> addOption Options.source
+            |> addOption Options.bootstrapSource
 
         bootstrapCommand.Action <- new Bootstrap()
 
@@ -1180,7 +1190,7 @@ module AgentCommand =
             new Command("start", Description = "Start work on a work item.")
             |> addOption Options.startWorkItemId
             |> addOption Options.promotionSetId
-            |> addOption Options.source
+            |> addOption Options.startSource
             |> addOption Options.operationId
             |> addCommonOptions
 
