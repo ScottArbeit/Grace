@@ -132,6 +132,7 @@
     <Compile Include="PromotionSet.ColdRepository.Silo.Tests.fs" />
     <Compile Include="ApprovalRequest.Silo.Tests.fs" />
     <Compile Include="RepositoryPublication.Actor.Tests.fs" />
+    <Compile Include="Repository.CreateRetry.Tests.fs" />
     <Compile Include="NotificationHub.EntryPoint.Tests.fs" />
     <Compile Include="TextContent.Server.Tests.fs" />
     <Compile Include="WorkItem.Server.Tests.fs" />
