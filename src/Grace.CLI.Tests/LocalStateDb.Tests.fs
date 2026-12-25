@@ -70,7 +70,6 @@ module LocalStateDbTests =
             let root = Path.Combine(Path.GetTempPath(), $"grace-tests-{Guid.NewGuid()}")
             Directory.CreateDirectory(root) |> ignore
             let previousDirectory = Environment.CurrentDirectory
-            let previousConfiguration = if configurationFileExists () then Some(Current()) else None
 
             try
                 Environment.CurrentDirectory <- root
@@ -81,9 +80,7 @@ module LocalStateDbTests =
             finally
                 Environment.CurrentDirectory <- previousDirectory
 
-                match previousConfiguration with
-                | Some configuration -> updateConfiguration configuration
-                | None -> resetConfiguration ()
+                resetConfiguration ()
 
                 if Directory.Exists(root) then
                     try

@@ -594,7 +594,6 @@ module MissingDirectoryVersionRecoveryTests =
     let internal withTemporaryConfiguration (action: unit -> 'T) =
         let root = Path.Combine(Path.GetTempPath(), $"grace-missing-directory-versions-{Guid.NewGuid():N}")
         let previousDirectory = Environment.CurrentDirectory
-        let previousConfiguration = if configurationFileExists () then Some(Current()) else None
 
         try
             Directory.CreateDirectory(root) |> ignore
@@ -621,9 +620,7 @@ module MissingDirectoryVersionRecoveryTests =
         finally
             Environment.CurrentDirectory <- previousDirectory
 
-            match previousConfiguration with
-            | Some configuration -> updateConfiguration configuration
-            | None -> resetConfiguration ()
+            resetConfiguration ()
 
             if Directory.Exists(root) then Directory.Delete(root, true)
 

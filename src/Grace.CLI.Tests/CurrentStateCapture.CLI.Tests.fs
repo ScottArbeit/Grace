@@ -230,7 +230,6 @@ module CurrentStateCaptureCliTests =
     let private withTempRepo (action: string -> GraceConfiguration -> unit) =
         let root = Path.Combine(Path.GetTempPath(), $"grace-current-state-{Guid.NewGuid():N}")
         let previousDirectory = Environment.CurrentDirectory
-        let previousConfiguration = if configurationFileExists () then Some(Current()) else None
         let previousParseResult = parseResult
 
         try
@@ -243,9 +242,7 @@ module CurrentStateCaptureCliTests =
             parseResult <- previousParseResult
             Environment.CurrentDirectory <- previousDirectory
 
-            match previousConfiguration with
-            | Some configuration -> updateConfiguration configuration
-            | None -> resetConfiguration ()
+            resetConfiguration ()
 
             if Directory.Exists(root) then
                 SqliteConnection.ClearAllPools()
