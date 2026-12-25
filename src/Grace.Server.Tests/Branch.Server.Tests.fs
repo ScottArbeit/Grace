@@ -4940,6 +4940,16 @@ type BranchServer() =
             let parentBranchId = repositoryDefaultBranchIds[0]
             let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId parentBranchId
             let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"DoctorRepair{Guid.NewGuid():N}"
+
+            // #1559: the root lookup and route reads below cover a Repository with at least this many Branches. Other tests share this
+            // Repository, and how many Branches they leave depends on which tests run in the same part, so this test adds the rest.
+            let minimumBranchCount = 125
+            let! existingBranches = BranchServerTestHelpers.getRepositoryBranchesWithLimitAsync Client repositoryId 1000
+
+            for _ in existingBranches.Length .. minimumBranchCount - 1 do
+                let! _ = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"DoctorScale{Guid.NewGuid():N}"
+                ()
+
             let nestedParentPath = RelativePath $"nested-{Guid.NewGuid():N}"
             let nestedDirectoryPath = RelativePath $"{nestedParentPath}/deeper"
             let nestedRelativePath = RelativePath $"{nestedDirectoryPath}/baseline.txt"
@@ -5028,27 +5038,32 @@ type BranchServer() =
 
                         let! lookupResult = Grace.SDK.DirectoryVersion.GetBySha256Hash lookup
 
-                        // #1246: reads this Repository's Branches, about 125 in hosted runs, then the References of each one returned. NUnit
-                        // records a failed status assertion even though it is caught here, so the test still fails; any other exception
-                        // is only logged, by type name.
-                        try
-                            let! repositoryBranches = BranchServerTestHelpers.getRepositoryBranchesWithLimitAsync Client repositoryId 1000
+                        // #1246: reads this Repository's Branches, then the References of each one returned. Any failure fails the test.
+                        let! repositoryBranches = BranchServerTestHelpers.getRepositoryBranchesWithLimitAsync Client repositoryId 1000
 
-                            for repositoryBranch in repositoryBranches do
-                                let referencesParameters = Parameters.Branch.GetReferencesParameters()
-                                referencesParameters.OwnerId <- ownerId
-                                referencesParameters.OrganizationId <- organizationId
-                                referencesParameters.RepositoryId <- repositoryId
-                                referencesParameters.BranchId <- $"{repositoryBranch.BranchId}"
-                                referencesParameters.MaxCount <- 100000
-                                referencesParameters.CorrelationId <- generateCorrelationId ()
+                        let distinctBranchCount =
+                            repositoryBranches
+                            |> Array.distinctBy (fun repositoryBranch -> repositoryBranch.BranchId)
+                            |> Array.length
 
-                                let! referencesResponse = Client.PostAsync("/branch/getReferences", createJsonContent referencesParameters)
-                                do! BranchServerTestHelpers.assertOk referencesResponse
-                                let! _ = deserializeContent<GraceReturnValue<Reference.ReferenceDto array>> referencesResponse
-                                ()
-                        with
-                        | ex -> logToTestConsole $"Grace.Server.Tests progress: #1246 route probe failed: {ex.GetType().Name}"
+                        Assert.That(distinctBranchCount, Is.GreaterThanOrEqualTo(minimumBranchCount), "The route reads must cover this many Branches.")
+
+                        for repositoryBranch in repositoryBranches do
+                            let referencesParameters = Parameters.Branch.GetReferencesParameters()
+                            referencesParameters.OwnerId <- ownerId
+                            referencesParameters.OrganizationId <- organizationId
+                            referencesParameters.RepositoryId <- repositoryId
+                            referencesParameters.BranchId <- $"{repositoryBranch.BranchId}"
+                            referencesParameters.MaxCount <- 100000
+                            referencesParameters.CorrelationId <- generateCorrelationId ()
+
+                            let! referencesResponse = Client.PostAsync("/branch/getReferences", createJsonContent referencesParameters)
+                            do! BranchServerTestHelpers.assertOk referencesResponse
+                            let! _ = deserializeContent<GraceReturnValue<Reference.ReferenceDto array>> referencesResponse
+                            ()
+
+                        logToTestConsole
+                            $"Grace.Server.Tests progress: #1246 route reads passed: Branches before={existingBranches.Length}; Branches read={distinctBranchCount}"
 
                         match lookupResult with
                         | Ok value ->
