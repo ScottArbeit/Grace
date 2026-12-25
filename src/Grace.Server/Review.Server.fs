@@ -758,6 +758,7 @@ module Review =
                 ]
                 reviewDiagnostics
 
+        // These describe a lookup Grace doesn't have, so nobody can act on them and they never become blockers.
         let workItemDiagnostics =
             [
                 "Work item reverse lookup is not available for candidate projections."
@@ -789,8 +790,7 @@ module Review =
 
         let diagnosticBlockers =
             (queueDiagnostics
-             @ validationDiagnostics
-               @ reviewDiagnostics @ workItemDiagnostics)
+             @ validationDiagnostics @ reviewDiagnostics)
             |> List.distinct
             |> List.sort
             |> List.map (fun diagnostic ->

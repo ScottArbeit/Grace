@@ -263,7 +263,7 @@ module ReviewCommand =
             CorrelationId = graceIds.CorrelationId
         )
 
-    /// Normalizes Grace ids for review report for output by keeping explicit scope values and clearing implicit child scopes.
+    /// Puts report sections, entries, source states, and diagnostics in a repeatable order. Entry values keep the server's ranking.
     let internal normalizeReviewReportForOutput (report: ReviewReportResult) =
         let normalized = ReviewReportResult()
         normalized.ReviewReportSchemaVersion <- report.ReviewReportSchemaVersion
@@ -292,7 +292,7 @@ module ReviewCommand =
                     |> List.map (fun entry ->
                         let normalizedEntry = ReviewReportEntry()
                         normalizedEntry.Key <- entry.Key
-                        normalizedEntry.Values <- entry.Values |> List.sort
+                        normalizedEntry.Values <- entry.Values
                         normalizedEntry)
 
                 normalizedSection.Diagnostics <- section.Diagnostics |> List.sort

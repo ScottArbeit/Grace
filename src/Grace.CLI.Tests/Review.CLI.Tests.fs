@@ -420,3 +420,62 @@ module ReviewCommandTests =
         let first = ReviewCommand.renderReviewReportMarkdown report
         let second = ReviewCommand.renderReviewReportMarkdown report
         first |> should equal second
+
+    /// Verifies that both export formats keep the server's ranking, using values whose alphabetical order differs from it.
+    [<Test>]
+    let ``review report output keeps server value order`` () =
+        let blockers =
+            [
+                "Medium|queue-and-required-actions|Target branch queue is paused."
+                "Low|validation-and-gate-outcomes|Validation summary is unavailable for this candidate."
+                "Low|blocking-reasons-and-next-actions|Review notes are not available for this candidate."
+            ]
+
+        let nextActions =
+            [
+                "grace queue resume --branch b"
+                "grace promotion-set conflicts show --promotion-set p"
+            ]
+
+        let requiredActions =
+            [
+                "ResumeQueue"
+                "ConfirmValidationSummary"
+            ]
+
+        let report = ReviewReportResult()
+
+        report.Sections <-
+            [
+                createReportSection
+                    ReviewReportSections.QueueAndRequiredActions
+                    "Queue state and required actions"
+                    "Authoritative"
+                    [ "RequiredActions", requiredActions ]
+                createReportSection
+                    ReviewReportSections.BlockingReasonsAndNextActions
+                    "Blocking reasons and next actions"
+                    "Inferred"
+                    [
+                        "Blockers", blockers
+                        "NextActions", nextActions
+                    ]
+            ]
+
+        let expected = requiredActions @ blockers @ nextActions
+
+        let markdownValues =
+            (ReviewCommand.renderReviewReportMarkdown report)
+                .Split('\n')
+            |> Array.filter (fun line -> line.StartsWith("  - ", StringComparison.Ordinal))
+            |> Array.map (fun line -> line.Substring(4).TrimEnd())
+            |> Array.toList
+
+        markdownValues |> should equal expected
+
+        let exported = Utilities.deserialize<ReviewReportResult> (ReviewCommand.serializeReviewReportJson report)
+
+        exported.Sections
+        |> List.collect (fun section -> section.Entries)
+        |> List.collect (fun entry -> entry.Values)
+        |> should equal expected
