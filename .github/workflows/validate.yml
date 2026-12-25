@@ -75,6 +75,12 @@ jobs:
           fi
         env:
           GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      # If this fails, run src/OpenAPI/generate-openapi-projections.ps1 and then
+      # sdk/scripts/generate-sdk-clients.ps1 -Mode Generate, and commit what they change.
+      - name: Check that the OpenAPI bundle and projection match their source files
+        run: |
+          pwsh -NoProfile -File ./src/OpenAPI/prove-openapi.ps1 -Check Freshness
+          pwsh -NoProfile -File ./src/OpenAPI/prove-openapi.ps1 -Check Projections
       - name: Check OpenAPI generated SDK metadata proof
         run: pwsh -NoProfile -File ./src/OpenAPI/prove-openapi.ps1 -Check GeneratedSdkMetadata
       # The SDK checks below run on the pull request head commit rather than the merge commit; other events keep the
