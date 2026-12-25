@@ -1386,7 +1386,8 @@ module internal LibrarySynchronization =
 
     /// Captures saves an incoming change could replace, move or delete: at its current and new paths and everything
     /// inside them, whichever kind of entry is there and whatever case its name has. The folders above both paths are
-    /// included so a reparse point there still stops the change. Saves elsewhere stay on disk for the run's last capture.
+    /// included so a reparse point there still stops the change. Saves elsewhere stay on disk for a later capture. A change
+    /// that completes one of this copy's own operations may need every path instead (applyChangeWithCancellation).
     let private captureSavedAt (paths: string list) configuration =
         let atOrInside (outer: string) (inner: string) =
             pathsEqual outer inner
@@ -1851,7 +1852,28 @@ module internal LibrarySynchronization =
                 |> Option.defaultValue targetRelative
 
             let priorTarget = fullPath configuration priorPath
-            captureSavedAt [ targetRelative; priorPath ] configuration
+
+            // A change that completes one of this copy's own saves, creates or renames ends the operation a later save chains
+            // on. When that save could sit at a path this change doesn't touch, every Library path is checked first:
+            // otherwise the last capture would no longer find the chain, and would send the save as an edit of whatever
+            // item is live there now. That's so for a conflict copy, whose original name belongs to another item, and for
+            // an operation captured at another path, because its item or a folder above it moved since, or because it chains
+            // on a conflict copy.
+            let completesOperationElsewhere =
+                tryReadOperation configuration.GraceStatusFile configuration.RepositoryId change.OperationId
+                |> Option.exists (fun pending ->
+                    pending.Direction = "local"
+                    && not pending.Terminal
+                    && (change.Conflict.IsSome
+                        || not (
+                            pathsEqual pending.SourcePath targetRelative
+                            || pathsEqual pending.SourcePath priorPath
+                        )))
+
+            if completesOperationElsewhere then
+                captureSaved configuration |> ignore
+            else
+                captureSavedAt [ targetRelative; priorPath ] configuration
 
             // Changes are pulled only after the copy has switched to the server's catalog, so a change whose Library root
             // isn't selected belongs to a Library removed since. Stop before anything durable or on disk changes: applying

@@ -1241,9 +1241,19 @@ module LibraryBaselineTests =
             for path, text in saves do
                 File.WriteAllText(onDisk path, text)
 
+            // Counts requests for the file's bytes, which only an apply that got past its own check and preparation makes.
+            let contentReads = ref 0
+
             do!
-                withCatalogServer
-                    (fun () -> fixture.Catalog.Value)
+                withLibraryServer
+                    (fun line ->
+                        if line.StartsWith("POST /libraries/catalog/get ", StringComparison.Ordinal) then
+                            Some(serialize (GraceReturnValue.Create fixture.Catalog.Value "library-apply-test"))
+                        else
+                            if line.StartsWith("POST /libraries/content/read ", StringComparison.Ordinal) then
+                                contentReads.Value <- contentReads.Value + 1
+
+                            None)
                     (fun () ->
                         task {
                             let mutable stopped = false
@@ -1252,9 +1262,11 @@ module LibraryBaselineTests =
                                 for incoming in changes do
                                     do! LibrarySynchronization.applyChangeWith ignore configuration "incoming" (state fixture) incoming
                             with
-                            | _ when not applies -> stopped <- true
+                            // Only the refused content read may stop the change; any earlier failure fails the test.
+                            | :? InvalidOperationException when not applies && contentReads.Value = 1 -> stopped <- true
 
                             Assert.That(stopped, Is.EqualTo(not applies))
+                            Assert.That(contentReads.Value, Is.EqualTo(if applies then 0 else 1))
                         })
 
             let captured =
@@ -1280,6 +1292,187 @@ module LibraryBaselineTests =
 
                     for path, text in kept do
                         Assert.That(File.ReadAllText(onDisk path), Is.EqualTo(text), path))
+            )
+        }
+
+    /// This copy's first save is accepted, and before the change that completes it arrives, another copy's change applies
+    /// and the user saves again at the original path. That second save chains on the first, so it edits what the first
+    /// became: its conflict copy, or the item another copy renamed. The completing change touches only that other path, so
+    /// a check of its paths alone misses the second save. The last capture then finds no pending save to chain on, and
+    /// sends it as an edit of the other copy's version, or as a new file.
+    [<TestCase("conflict copy")>]
+    [<TestCase("renamed by another copy")>]
+    let ``a second save at the original path chains on the first before the first completes elsewhere`` (scenario: string) =
+        task {
+            let! fixture = fixture ()
+            let configuration = fixture.Configuration
+            do! LibraryBaseline.startWith ignore fixture.Remote configuration
+            do! resume ignore fixture
+            finishOnboarding configuration.GraceStatusFile (state fixture)
+
+            let original = "Library/one/two/selected.bin"
+            let file = fixture.Pages[0].Items[0]
+            let hash (text: string) = (LibraryFilesystem.content (Encoding.UTF8.GetBytes text)).Sha256Hash
+
+            /// Gives an item the content another accepted change made at `cursor`.
+            let holding cursor (text: string) (item: LibraryItemDto) =
+                let content = LibraryFilesystem.content (Encoding.UTF8.GetBytes text)
+
+                { item with
+                    LastChangeCursor = cursor
+                    ContentRevision = Some cursor
+                    Content =
+                        Some
+                            {
+                                ContentVersionId = Guid.NewGuid()
+                                Blake3Hash = content.Blake3Hash
+                                Sha256Hash = content.Sha256Hash
+                                Size = content.Size
+                                CreatedAt = getCurrentInstant ()
+                            }
+                }
+
+            let named name (item: LibraryItemDto) =
+                { item with Namespace = Some { item.Namespace.Value with Name = name; NamespaceVersion = Guid.NewGuid() } }
+
+            let change operationId kind conflict item =
+                {
+                    OperationId = operationId
+                    ChangeKind = kind
+                    AcceptedAt = getCurrentInstant ()
+                    AcceptedBy = "test"
+                    LibraryCatalogVersion = fixture.Catalog.Value.Version
+                    Item = item
+                    Conflict = conflict
+                }
+
+            // The bytes the server holds for the change being applied. Each apply reads only its own item's content.
+            let served = ref (file, "")
+
+            let respond (line: string) =
+                if line.StartsWith("POST /libraries/catalog/get ", StringComparison.Ordinal) then
+                    Some(serialize (GraceReturnValue.Create fixture.Catalog.Value "library-apply-test"))
+                elif line.StartsWith("POST /libraries/content/read ", StringComparison.Ordinal) then
+                    let grant: LibraryContentReadDto =
+                        {
+                            DownloadPath = "/libraries/content/token"
+                            Content = (fst served.Value).Content.Value
+                            ExpiresAt = getCurrentInstant ()
+                        }
+
+                    Some(serialize (GraceReturnValue.Create grant "library-apply-test"))
+                elif line.StartsWith("GET /libraries/content/token ", StringComparison.Ordinal) then
+                    Some(snd served.Value)
+                else
+                    None
+
+            let apply text (incoming: LibraryChangeDto) =
+                task {
+                    served.Value <- incoming.Item, text
+                    do! LibrarySynchronization.applyChangeWith ignore configuration "second-save" (state fixture) incoming
+                }
+
+            let accepted = ref file
+            let first = ref Guid.Empty
+
+            do!
+                withLibraryServer respond (fun () ->
+                    task {
+                        let start = holding "start" "original" file
+                        do! apply "original" (change (Guid.NewGuid()) ChangeKind.UpdateContent None start)
+
+                        File.WriteAllText(target fixture, "first save")
+                        Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+
+                        let captured =
+                            operations fixture
+                            |> Array.find (fun operation ->
+                                operation.Direction = "local"
+                                && not operation.Terminal)
+
+                        first.Value <- captured.OperationId
+
+                        // What another copy did first, and what the server then made of this copy's save.
+                        let other, otherText, completing =
+                            match scenario with
+                            | "conflict copy" ->
+                                let copy =
+                                    { start with ItemId = Guid.NewGuid() }
+                                    |> named (Grace.Shared.Validation.Library.conflictName "Library/one/two" "selected.bin" first.Value 0)
+                                    |> holding "first-save" "first save"
+
+                                change (Guid.NewGuid()) ChangeKind.UpdateContent None (holding "other" "edited elsewhere" start),
+                                "edited elsewhere",
+                                change
+                                    first.Value
+                                    ChangeKind.UpdateContent
+                                    (Some
+                                        {
+                                            OriginalItemId = start.ItemId
+                                            BaseContentVersionId = Some start.Content.Value.ContentVersionId
+                                            BaseContentRevision = start.ContentRevision
+                                        })
+                                    copy
+                            | _ ->
+                                let renamed = { named "renamed.bin" start with LastChangeCursor = "other" }
+
+                                change (Guid.NewGuid()) ChangeKind.Rename None renamed,
+                                "original",
+                                change first.Value ChangeKind.UpdateContent None (holding "first-save" "first save" renamed)
+
+                        accepted.Value <- completing.Item
+
+                        let submitted =
+                            captured
+                            |> Grace.CLI.LibraryOperation.freezeRequest "frozen request"
+                            |> Grace.CLI.LibraryOperation.uploaded
+                            |> Grace.CLI.LibraryOperation.receive
+                                {
+                                    OperationId = first.Value
+                                    RequestHash = "hash"
+                                    Outcome = (if completing.Conflict.IsSome then OutcomeKind.ConflictCopy else OutcomeKind.Accepted)
+                                    Change = Some completing
+                                    ReasonCode = None
+                                    CurrentLibraryCatalog = None
+                                }
+
+                        updateOperation configuration.GraceStatusFile configuration.RepositoryId captured submitted
+
+                        do! apply otherText other
+                        File.WriteAllText(target fixture, "second save")
+                        do! apply "first save" completing
+
+                        // The run's last capture, which must have nothing left to find.
+                        Assert.That(LibrarySynchronization.captureSaved configuration, Is.False, "The second save was captured before the first completed.")
+                    })
+
+            let all = operations fixture
+
+            let pending =
+                all
+                |> Array.filter (fun operation ->
+                    operation.Direction = "local"
+                    && not operation.Terminal)
+
+            Assert.That(pending, Has.Length.EqualTo(1), "Only the second save is pending.")
+
+            let editedItem =
+                match LibrarySynchronization.editBase all pending[0] with
+                | Ok (Some item) -> Some item.ItemId
+                | _ -> None
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(pending[0].SourcePath, Is.EqualTo(original))
+                    Assert.That(pending[0].SourceObject.Value.Content.Sha256Hash, Is.EqualTo(hash "second save"))
+                    Assert.That(pending[0].PredecessorId, Is.EqualTo(Some first.Value), "The second save chains on the first.")
+                    Assert.That(editedItem, Is.EqualTo(Some accepted.Value.ItemId), "It edits what the first save became.")
+                    Assert.That(File.ReadAllText(target fixture), Is.EqualTo("second save"))
+
+                    Assert.That(
+                        File.ReadAllText(Path.Combine(Path.GetDirectoryName(target fixture), accepted.Value.Namespace.Value.Name)),
+                        Is.EqualTo("first save")
+                    ))
             )
         }
 
