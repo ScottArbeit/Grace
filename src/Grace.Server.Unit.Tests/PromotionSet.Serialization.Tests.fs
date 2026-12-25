@@ -1223,7 +1223,7 @@ type PromotionSetQueueRecoveryTests() =
                 Assert.That(before.PromotionSetIds, Is.EqualTo([ a; b; c ]))
 
                 if status = "Succeeded" then
-                    let! repeat = actor.Handle (PromotionSetCommand.Apply []) (metadata "repeat")
+                    let! repeat = actor.Handle (PromotionSetCommand.Apply([], Option.None)) (metadata "repeat")
 
                     match repeat with
                     | Error error -> Assert.That(error.Error, Is.EqualTo("PromotionSet has already been applied successfully."))

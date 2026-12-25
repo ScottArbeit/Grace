@@ -136,8 +136,8 @@ type ApprovalRequestSerializationTests() =
 type ApprovalRequestSiloTests() =
     let ownerId, organizationId = Guid.NewGuid(), Guid.NewGuid()
 
-    /// Calls one handler as `caller` and returns the status and body.
-    let post (services: IServiceProvider) repositoryId branchId (caller: string) (handler: HttpHandler) parameters =
+    /// Calls one handler as `caller` and returns the status and body. A personal access token carries no `callerName`.
+    let post (services: IServiceProvider) repositoryId branchId (caller: string) (callerName: string option) (handler: HttpHandler) parameters =
         task {
             let context = DefaultHttpContext(RequestServices = services)
 
@@ -146,7 +146,10 @@ type ApprovalRequestSiloTests() =
                     ClaimsIdentity(
                         [
                             Claim("grace_user_id", caller)
-                            Claim(ClaimTypes.Name, caller)
+                            yield!
+                                callerName
+                                |> Option.map (fun name -> Claim(ClaimTypes.Name, name))
+                                |> Option.toList
                         ],
                         "test"
                     )
@@ -183,8 +186,9 @@ type ApprovalRequestSiloTests() =
         AuthorizationMiddleware.requiresPermissionResolved ApprovalRequest.resolveStoredRequestForRespond<Approval.ApproveApprovalRequestParameters>
         >=> ApprovalRequest.Approve
 
-    /// Applies, approves and applies again with the PromotionSet on `home` and the ApprovalRequest on `destination`.
-    let applyWithApproval (silos: InProcessSilo array) (home: InProcessSilo) (destination: InProcessSilo) =
+    /// `applier` applies, Alice approves and `applier` applies again, with the PromotionSet on `home` and the
+    /// ApprovalRequest on `destination`.
+    let applyWithApproval (silos: InProcessSilo array) (home: InProcessSilo) (destination: InProcessSilo) (applier: string) (applierName: string option) =
         task {
             let repositoryId, branchId, promotionSetId, rootId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
             let grains, storage = home.GrainFactory, home.Storage
@@ -304,7 +308,7 @@ type ApprovalRequestSiloTests() =
                     Scope.Organization(ownerId, organizationId), []
                     repositoryScope,
                     [
-                        grant "reviewer" "RepositoryAdmin" repositoryScope
+                        grant applier "RepositoryAdmin" repositoryScope
                     ]
                     branchScope,
                     [
@@ -428,15 +432,22 @@ type ApprovalRequestSiloTests() =
                     .AddSingleton<Grace.Actors.IApprovalPolicySnapshotResolver>(PromotionSet.ApprovalPolicySnapshotResolver())
                     .BuildServiceProvider()
 
-            let post caller handler parameters = post services repositoryId branchId caller handler parameters
-            let apply () = post "reviewer" PromotionSet.Apply (PromotionSet.ApplyPromotionSetParameters(PromotionSetId = string promotionSetId))
+            let post caller callerName handler parameters = post services repositoryId branchId caller callerName handler parameters
 
-            let setEvents () =
+            let apply () = post applier applierName PromotionSet.Apply (PromotionSet.ApplyPromotionSetParameters(PromotionSetId = string promotionSetId))
+
+            // Only CreatedBy names the Grace user. Events keep the name the server records for every other request.
+            let eventPrincipal = applierName |> Option.defaultValue "http"
+
+            let storedSetEvents () =
                 storage
                     .Stored<List<StoredPromotionSetEvent>>(
                         promotionSet.GetGrainId()
                     )
                     .Value
+
+            let setEvents () =
+                storedSetEvents ()
                 |> Seq.map (fun stored -> stored.Event)
                 |> Seq.toArray
 
@@ -515,7 +526,7 @@ type ApprovalRequestSiloTests() =
                                             ApprovalPolicyVersion = Some policy.Version
                                         }
                                     RequiredResponder = policy.RequiredResponder
-                                    CreatedBy = UserId "reviewer"
+                                    CreatedBy = UserId applier
                                 }
 
                             let expected = { expected with ApprovalRequestId = ApprovalStore.buildGeneratedApprovalRequestId expected }
@@ -543,6 +554,8 @@ type ApprovalRequestSiloTests() =
                                 )
                             | other -> Assert.Fail $"Expected Created, but found {other}."
 
+                            Assert.That(created.Metadata.Principal, Is.EqualTo eventPrincipal)
+
                             Assert.That(firstBody, Does.Contain(string expected.ApprovalRequestId), "Apply must name the saved ApprovalRequest.")
                             Assert.That(setEvents().Length, Is.EqualTo 2, "Apply must not start before approval.")
                             Assert.That((storedReference terminalId).IsNone, Is.True)
@@ -550,6 +563,7 @@ type ApprovalRequestSiloTests() =
                             let approve caller =
                                 post
                                     caller
+                                    Option.None
                                     approveRoute
                                     (Approval.ApproveApprovalRequestParameters(ApprovalRequestId = string expected.ApprovalRequestId, Reason = "looks good"))
 
@@ -571,6 +585,7 @@ type ApprovalRequestSiloTests() =
                             let! secondStatus, secondBody = apply ()
                             Assert.That(secondStatus, Is.EqualTo 200, secondBody)
                             Assert.That(Array.last (setEvents ()), Is.EqualTo(PromotionSetEventType.Applied terminalId))
+                            Assert.That((Seq.last (storedSetEvents ())).Metadata.Principal, Is.EqualTo eventPrincipal)
                             Assert.That((storedReference terminalId).IsSome, Is.True)
                             Assert.That(requestEvents().Length, Is.EqualTo 2, "The second Apply must reuse the approved request.")
                             Assert.That(creates.Count, Is.EqualTo 1)
@@ -591,9 +606,13 @@ type ApprovalRequestSiloTests() =
                 ApplicationContext.loggerFactory <- previousLogger
         }
 
-    /// Within one silo the ApprovalRequest is copied. Between silos it is serialized.
-    [<TestCase(false); TestCase(true); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.ApplySavesTheApprovalRequestAndSucceedsOnceItsResponderApproves(acrossSilos: bool) =
+    /// Within one silo the ApprovalRequest is copied. Between silos it is serialized. Two users apply. One has no name, as
+    /// with a personal access token, and the other has a name that isn't their Grace user ID.
+    [<TestCase(false, "reviewer", null);
+      TestCase(true, "second-reviewer", "Second Reviewer");
+      Category(ActorTestHarness.InProcessGrains);
+      Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ApplySavesTheApprovalRequestAndSucceedsOnceItsResponderApproves(acrossSilos: bool, applier: string, applierName: string) =
         task {
             let! ports =
                 task {
@@ -611,7 +630,7 @@ type ApprovalRequestSiloTests() =
 
                         do! Task.Delay 50
 
-                    do! applyWithApproval silos first (if acrossSilos then second else first)
+                    do! applyWithApproval silos first (if acrossSilos then second else first) applier (Option.ofObj applierName)
 
                     return
                         addresses
