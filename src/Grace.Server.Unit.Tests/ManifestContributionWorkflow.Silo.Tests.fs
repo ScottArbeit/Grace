@@ -245,6 +245,7 @@ type ManifestContributionWorkflowSiloTests() =
     /// neighbors stay finished, and a retry after the cause is gone counts every block exactly once.
     [<TestCase("Refused")>]
     [<TestCase("Unavailable")>]
+    [<TestCase("UnavailableThenProgressToo")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.OneFailedBlockIsRetriedWithoutCountingItsNeighborsAgain(failure: string) =
         withSilo (fun silo ->
@@ -253,6 +254,8 @@ type ManifestContributionWorkflowSiloTests() =
                 let first, second = blocks[5], blocks[9]
                 let failing = [ first; second ]
                 let refused = (failure = "Refused")
+                let progressFailsToo = (failure = "UnavailableThenProgressToo")
+                let blockFailed = ref false
 
                 for address in blocks do
                     if not (refused && List.contains address failing) then seedBlock silo address
@@ -263,7 +266,15 @@ type ManifestContributionWorkflowSiloTests() =
                 silo.Storage.BeforeWrite <-
                     fun grainId ->
                         match failingIds |> List.tryFindIndex ((=) grainId) with
-                        | Some index -> failwith $"Block write {index} is unavailable."
+                        | Some index ->
+                            blockFailed.Value <- true
+                            failwith $"Block write {index} is unavailable."
+                        | Option.None when
+                            progressFailsToo
+                            && blockFailed.Value
+                            && grainId = workflowId
+                            ->
+                            failwith "The progress write is unavailable."
                         | Option.None -> ()
 
                 let expectedError =
@@ -274,8 +285,16 @@ type ManifestContributionWorkflowSiloTests() =
 
                 for attempt in 1..2 do
                     let because = $"{failure}, attempt {attempt}"
+                    blockFailed.Value <- false
                     let! error = send ManifestContributionDirection.Increment 1L
-                    Assert.That(Option.defaultValue "accepted" error, Does.Contain expectedError, because)
+                    let error = Option.defaultValue "accepted" error
+
+                    // A refusal is returned. An exception reaches the caller as an exception, even when saving progress then fails.
+                    if refused then
+                        Assert.That(error, Is.EqualTo expectedError, because)
+                    else
+                        Assert.That(error, Does.StartWith("threw:").And.Contain expectedError, because)
+
                     let workflow = (savedWorkflow silo workflowId).Value
                     Assert.That((workflow.LifecycleState = ManifestContributionWorkflowLifecycleState.InProgress), Is.True, because)
 
@@ -283,18 +302,22 @@ type ManifestContributionWorkflowSiloTests() =
                         workflow.CompletedRanges
                         |> Array.map (fun completed -> completed.Range.ContentBlockAddress)
 
-                    Assert.That(finished, Is.SupersetOf blocks[0..4], because)
+                    // Blocks whose progress could not be saved are counted again on the retry.
+                    if progressFailsToo then
+                        Assert.That(finished, Is.Empty, because)
+                    else
+                        Assert.That(finished, Is.EquivalentTo blocks[0..4], because)
+
                     Assert.That(finished, Has.No.Member first, because)
                     Assert.That(finished, Has.No.Member second, because)
                     assertFinishedBlocksAreCounted silo workflowId 1L (othersCount + 1) because
 
-                    if refused then
-                        // Only the first failure is recorded, whichever other blocks fail with it.
-                        let recorded =
-                            workflow.FailedRanges
-                            |> Array.map (fun failed -> failed.Range, failed.Message)
+                    // A refusal is recorded, and only the first one. An exception is not.
+                    let recorded =
+                        workflow.FailedRanges
+                        |> Array.map (fun failed -> failed.Range, failed.Message)
 
-                        Assert.That(recorded, Is.EqualTo [| rangeOf first, expectedError |], because)
+                    Assert.That(recorded, Is.EqualTo(if refused then [| rangeOf first, expectedError |] else [||]), because)
 
                 // The release can't overtake the unfinished add.
                 let! release = send ManifestContributionDirection.Decrement 2L

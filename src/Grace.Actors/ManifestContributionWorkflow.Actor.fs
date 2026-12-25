@@ -507,7 +507,20 @@ module ManifestContributionWorkflow =
                     if unwritten = RangesPerProgressWrite
                        || unwritten > 0
                           && (failure.IsSome || rangeIndex = ranges.Length - 1) then
-                        do! this.ApplySnapshot progress
+                        try
+                            do! this.ApplySnapshot progress
+                        with
+                        | ex when failure.IsSome ->
+                            // Report the range's own failure. The ranges left unwritten repeat safely on the retry.
+                            log.LogWarning(
+                                ex,
+                                "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Could not write ManifestContributionWorkflow progress after range {RangeIndex} failed. Actor {ActorId}.",
+                                getCurrentInstantExtended (),
+                                getMachineName,
+                                metadata.CorrelationId,
+                                rangeIndex,
+                                this.IdentityString
+                            )
 
                     if failure.IsNone then rangeIndex <- rangeIndex + 1
 
