@@ -366,12 +366,9 @@ jobs:
       - name: Test every non-hosted project
         shell: pwsh
         run: |
-          [xml]$solution = Get-Content src/Grace.slnx -Raw
-          foreach ($project in $solution.SelectNodes("//Project[contains(@Path, '.Tests/')]")) {
-            if ($project.Path -eq 'Grace.Server.Tests/Grace.Server.Tests.fsproj') { continue }
-            dotnet test (Join-Path src $project.Path) -c Release --no-build --no-restore
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+          # The same projects as the unit part of a pull request.
+          dotnet test (./scripts/test-part.ps1 -Part unit).Target -c Release --no-build --no-restore
+          exit $LASTEXITCODE
 
   # Main pushes only: each push waits here for five minutes, creating no Azure resources, so a push followed by another
   # within that time is found superseded at its tip check and skips hosted tests. This doesn't make a burst of merges
@@ -492,20 +489,31 @@ jobs:
   # merged since the last green hosted run; bisect across those commits.
   hosted-validated:
     name: Hosted validation report
-    needs: hosted
+    needs: [hosted-candidate, hosted]
     if: >-
       ${{ !cancelled() && (needs.hosted.result == 'failure' ||
       (needs.hosted.result == 'success' && needs.hosted.outputs.stale != 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read
     steps:
+      # GitHub can call the hosted job a success after it cancelled a part that never got a runner. So this looks for a
+      # passing test step in each part.
       - name: Report hosted validation of this commit
+        shell: pwsh
         env:
-          HOSTED_RESULT: ${{ needs.hosted.result }}
+          GH_TOKEN: ${{ github.token }}
+          PARTS: ${{ needs.hosted-candidate.outputs.parts }}
         run: |
-          if [ "${HOSTED_RESULT}" = "success" ]; then
-            echo "Hosted validation passed for ${GITHUB_SHA}." | tee -a "${GITHUB_STEP_SUMMARY}"
-            exit 0
-          fi
-          echo "::error::Hosted validation did not pass for ${GITHUB_SHA}; see the hosted job."
-          exit 1
+          $response = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100"
+          if ($LASTEXITCODE -ne 0) { throw "Could not read this run's jobs." }
+          $passed = @(($response | ConvertFrom-Json).jobs | Where-Object {
+              @($_.steps | Where-Object { $_.name -ceq "Test this part through the shared Full profile" -and $_.conclusion -ceq "success" }).Count -gt 0
+            } | ForEach-Object name)
+          $missing = @($env:PARTS | ConvertFrom-Json | Where-Object { "Hosted slot ($_)" -cnotin $passed })
+          if ($missing.Count -gt 0) {
+            Write-Host "::error::Hosted validation did not pass for $env:GITHUB_SHA. These parts have no passing tests: $($missing -join ', ')."
+            exit 1
+          }
+          "Hosted validation passed for $env:GITHUB_SHA." | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append

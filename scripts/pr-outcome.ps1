@@ -16,7 +16,7 @@ last line of the comment holds the same result as JSON, for comparing the rules 
 The evidence comes from jobs that ran the PR's code, so this script treats all of it as text.
 
 .EXAMPLE
-./scripts/pr-outcome.ps1 -Step Report -PullRequest 1522 -Base origin/main -Head 8a019618 -EvidenceDirectory evidence -DryRun
+./scripts/pr-outcome.ps1 -Step Report -PullRequest 1522 -Base origin/main -Head 8a019618 -EvidenceDirectory evidence -ValidateRunId 51680410152 -DryRun
 
 Prints the result without writing to GitHub.
 #>
@@ -33,7 +33,7 @@ param(
     # for each part of the full job.
     [string]$EvidenceDirectory = "evidence",
 
-    # Report only: the Validate run that passed, for its duration.
+    # Report only: the Validate run that passed, for its test jobs and their duration.
     [long]$ValidateRunId,
     [string]$RunUrl = "https://github.com/ScottArbeit/Grace/actions",
     [string]$Repository = "ScottArbeit/Grace",
@@ -194,7 +194,7 @@ function Get-Question([object[]]$Files, [object[]]$Tests) {
     New-Question "server-setting" "Do we need this new setting?" @([regex]::Matches($added -join "`n", $setting) | ForEach-Object Value | Where-Object { $_ -notin $oldSettings } | Select-Object -Unique)
 
     New-Question "rules" "Do you want this change to CI or to our working rules?" @(
-        $paths | Where-Object { $_ -match '^(\.github/|\.codex/|\.claude/|AGENTS\.md$|CONTRIBUTING\.md$|scripts/(validate|main-hosted|pr-outcome|build-pr-evidence|write-test-durations))' })
+        $paths | Where-Object { $_ -match '^(\.github/|\.codex/|\.claude/|AGENTS\.md$|CONTRIBUTING\.md$|scripts/(validate|main-hosted|pr-outcome|build-pr-evidence|test-part|write-test-durations))' })
 
     $size = $added.Count + $removed.Count
     if ($size -gt $largeChangeLines) {
@@ -282,14 +282,27 @@ function Get-NewTestResult([object[]]$Tests, [object[]]$Results) {
         }
     }
 }
+# Reads the jobs of a Validate run that ran the Full suite: one for each part, or a single one for a commit from before
+# the suite had parts.
+function Get-FullJob([long]$Id) {
+    (Invoke-GitHub "repos/$Repository/actions/runs/$Id/jobs?per_page=100").jobs | Where-Object name -cmatch '^full($| \([a-z-]+\)$)'
+}
+
+# Names the test-durations files that this Validate run should have saved. The run itself says which parts it had, so a
+# part that was cancelled or saved nothing is still expected.
+function Get-ExpectedTestTime {
+    $parts = @(Get-FullJob $ValidateRunId | ForEach-Object { $_.name -creplace '^full \((.+)\)$', '$1' })
+    if ($parts.Count -gt 0) { $parts } else { "full" }
+    "windows"
+}
+
 # Compares the time of this run's full job with recent PR runs. The job runs in parts on several machines, so its time is
 # from the first part's start to the last part's end. Returns nothing when GitHub can't say.
 function Get-FullJobTime {
-    if (-not $ValidateRunId) { return }
     try {
         $getMinutes = {
             param($Id)
-            $jobs = @((Invoke-GitHub "repos/$Repository/actions/runs/$Id/jobs").jobs | Where-Object name -match '^full($| \()')
+            $jobs = @(Get-FullJob $Id)
             if ($jobs.Count -eq 0 -or @($jobs | Where-Object status -NE "completed").Count -gt 0) { return }
             (($jobs.completed_at | Measure-Object -Maximum).Maximum - ($jobs.started_at | Measure-Object -Minimum).Minimum).TotalMinutes
         }
@@ -362,10 +375,9 @@ function Write-Outcome {
         }
     }
 
-    # Each part of Validate's full job saves its own file, and so does its windows-cli job. Validate leaves out the
-    # hosted parts when none of the changed files can affect them.
+    # Each part of Validate's full job saves its own file, and so does its windows-cli job.
     $durations = [ordered]@{}
-    foreach ($job in @(& (Join-Path $PSScriptRoot "test-part.ps1") -List -ChangedPaths @($files.Path)) + "windows") {
+    foreach ($job in Get-ExpectedTestTime) {
         $path = Join-Path $EvidenceDirectory "test-durations-$job.json"
         $durations[$job] = @(if (Test-Path -LiteralPath $path) { Get-Content -LiteralPath $path -Raw | ConvertFrom-Json })
     }
