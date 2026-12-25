@@ -1711,6 +1711,153 @@ module AspireTestHost =
             }
             env
 
+    /// Finds a complete terminal control sequence: one that carries text, such as a window title or link, one that starts
+    /// with a bracket, such as a color, or a short one.
+    let private terminalSequence =
+        Regex(
+            @"(?:\x1B[\]PX^_]|[\x90\x98\x9D-\x9F])[^\x07\x1B\x9C\r\n]*(?:\x07|\x1B\\|\x9C)|(?:\x1B\[|\x9B)[0-?]*[ -/]*[@-~]|\x1B[ -/]*[0-~]",
+            RegexOptions.CultureInvariant
+        )
+
+    /// Removes terminal control sequences and every other control character except tabs and line endings. A lone carriage
+    /// return, which would let a line overwrite itself, becomes a line ending.
+    let private removeTerminalControls (text: string) =
+        let plain =
+            terminalSequence
+                .Replace(text, String.Empty)
+                .Replace("\r\n", "\n")
+                .Replace('\r', '\n')
+
+        Regex
+            .Replace(plain, @"[\p{Cc}-[\t\n]]", String.Empty)
+            .Replace("\n", Environment.NewLine)
+
+    /// Describes a resource's state while Aspire is still starting it. A health check's description and exception can hold
+    /// anything, including a secret this process can't recognize, so only its name and status are included.
+    let private describeStartingResource (notificationService: ResourceNotificationService) (resourceName: string) =
+        let mutable resourceEvent = Unchecked.defaultof<ResourceEvent>
+
+        if notificationService.TryGetCurrentState(resourceName, &resourceEvent) then
+            let snapshot = resourceEvent.Snapshot
+
+            let healthChecks =
+                snapshot.HealthReports
+                |> Seq.map (fun report ->
+                    let status = if report.Status.HasValue then string report.Status.Value else "Unknown"
+                    $"{report.Name}={status}")
+                |> String.concat "; "
+
+            $"State={snapshot.State}; Health={snapshot.HealthStatus}; ExitCode={snapshot.ExitCode}; HealthChecks=[{healthChecks}]"
+        else
+            "State unavailable."
+
+    /// Describes the logs of every resource and the status of this run's containers while Aspire is still starting them.
+    /// Grace.Server's settings can't be read yet, so the secrets to hide come from the topic's connection string and
+    /// Aspire's secret parameters, such as the generated SQL Server password.
+    let private describeUnfinishedStartAsync
+        (operations: RunOperations)
+        (readLogsAsync: DistributedApplication -> string -> Task<string list>)
+        (run: TestRun)
+        serviceBusConnection
+        (app: DistributedApplication)
+        =
+        task {
+            let model = app.Services.GetRequiredService<DistributedApplicationModel>()
+            let mutable secrets = Map.ofList [ "service-bus", serviceBusConnection ]
+
+            for parameter in
+                model.Resources
+                |> Seq.choose (function
+                    | :? ParameterResource as parameter -> Some parameter
+                    | _ -> None) do
+                if parameter.Secret then
+                    let! value = parameter.GetValueAsync(CancellationToken.None)
+                    let setting = DbConnectionStringBuilder()
+                    setting["Password"] <- value
+                    secrets <- Map.add parameter.Name setting.ConnectionString secrets
+
+            let! containers = operations.RunDockerAsync "ps -a --format \"{{.Names}} {{.Status}}\""
+
+            let containerStatus =
+                // Docker lists every run's containers, so a failed command's output isn't shown.
+                match containers.ExitCode with
+                | _ when containers.TimedOut -> "Docker ps timed out."
+                | None -> "Docker ps could not be run."
+                | Some exitCode when exitCode <> 0 -> $"Docker ps exited with {exitCode}."
+                | Some _ ->
+                    containers.StdOut.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+                    |> Array.filter (fun line -> TestRunResources.tryRunIdOfContainer (line.Split(' ')[0]) = Some run.Id)
+                    |> String.concat Environment.NewLine
+
+            let! logs =
+                model.Resources
+                |> Seq.map (fun resource ->
+                    task {
+                        try
+                            let! lines = readLogsAsync app resource.Name
+                            return formatLogTail $"[{resource.Name}] log" lines 50
+                        with
+                        | ex -> return $"[{resource.Name}] log: could not be read ({ex.GetType().Name})."
+                    })
+                |> Task.WhenAll
+
+            let logs = String.Join(Environment.NewLine, logs)
+
+            // Controls go first, because one inside a secret would keep it from being recognized.
+            return
+                $"This run's containers:{Environment.NewLine}{containerStatus}{Environment.NewLine}{logs}"
+                |> removeTerminalControls
+                |> FixtureDiagnostics.redactSecrets secrets
+        }
+
+    /// Starts the Aspire application. A start waits without a limit, for example for SQL Server to become healthy before
+    /// Grace.Server launches, so one that is still running after `reportAfter` is described once. It isn't stopped: a slow
+    /// start can still succeed, and the hang limit in validate.ps1 ends a run that never does.
+    let internal startApplicationAsync
+        operations
+        (readLogsAsync: DistributedApplication -> string -> Task<string list>)
+        run
+        serviceBusConnection
+        (reportAfter: TimeSpan)
+        (report: string -> unit)
+        (app: DistributedApplication)
+        : Task
+        =
+        task {
+            // On another thread, so a start that blocks its caller is reported too.
+            let start = Task.Run(fun () -> app.StartAsync())
+            use finished = new CancellationTokenSource()
+            let! first = Task.WhenAny(start, Task.Delay(reportAfter, finished.Token))
+            finished.Cancel()
+
+            if not (obj.ReferenceEquals(first, start)) then
+                try
+                    let model = app.Services.GetRequiredService<DistributedApplicationModel>()
+                    let notifications = app.Services.GetRequiredService<ResourceNotificationService>()
+
+                    let states =
+                        model.Resources
+                        |> Seq.map (fun resource -> $"[{resource.Name}] {describeStartingResource notifications resource.Name}")
+                        |> String.concat Environment.NewLine
+
+                    // The states name what the start is waiting for, so they are written before anything that can fail.
+                    $"Aspire AppHost still starting after {reportAfter.TotalSeconds:n0}s. Resource states:{Environment.NewLine}{states}"
+                    |> removeTerminalControls
+                    |> FixtureDiagnostics.redactSecrets (Map.ofList [ "service-bus", serviceBusConnection ])
+                    |> report
+
+                    let! details =
+                        Task
+                            .Run<string>(fun () -> describeUnfinishedStartAsync operations readLogsAsync run serviceBusConnection app)
+                            .WaitAsync(TimeSpan.FromMinutes 1.0)
+
+                    report details
+                with
+                | ex -> report $"The unfinished start could not be described completely ({ex.GetType().Name})."
+
+            do! start
+        }
+
     /// Wait for the peer using its own Aspire state and logs, including on restart.
     let internal readyPeerAsync (state: TestHostState) ct =
         task {
@@ -1810,7 +1957,7 @@ module AspireTestHost =
             let! app = builder.BuildAsync()
             appToCleanup <- Some app
             logProgress "starting Aspire AppHost resources."
-            do! app.StartAsync()
+            do! startApplicationAsync operations getResourceLogsAsync run serviceBusConnectionString defaultWaitTimeout logProgress app
             logProgress "Aspire AppHost started; waiting for resources."
 
             let notificationService = app.Services.GetRequiredService<ResourceNotificationService>()
