@@ -426,7 +426,7 @@ module MaintenanceCliTests =
     /// Gives `action` a repository with three files, and a function that runs the real CLI there against a loopback stand-in for
     /// Grace Server and its object storage and returns the exit code, stdout, and stderr.
     /// `refuse` receives each request path and returns the HTTP status and error text to answer with, or None to succeed.
-    /// Status 0 closes the connection without an answer.
+    /// Status 0 loses the connection partway through the answer.
     let private withLoopbackServer (refuse: string -> (int * string) option) (action: string -> (string list -> int * string * string) -> unit) =
         withTempRepo (fun root ->
             File.WriteAllText(Path.Combine(root, "second.txt"), "second content")
@@ -547,6 +547,10 @@ module MaintenanceCliTests =
                                 | None -> serialize (GraceReturnValue.Create "Saved." "loopback")
 
                             if isNull body then
+                                // Aborting before anything is sent makes HttpListener on Linux send an empty 200 answer instead.
+                                response.ContentLength64 <- 2L
+                                do! response.OutputStream.WriteAsync(Array.zeroCreate<byte> 1, 0, 1)
+                                do! response.OutputStream.FlushAsync()
                                 response.Abort()
                             else
                                 response.ContentType <- "application/json"
@@ -775,7 +779,7 @@ module MaintenanceCliTests =
             Assert.That(sent "/branch/save", Is.EqualTo(succeeds))
             Assert.That(error, Is.Empty)
 
-            let cause = "An error occurred while sending the request."
+            let cause = "Error while copying content to a stream."
 
             match outputMode with
             | "Json" ->
