@@ -337,14 +337,14 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
             | ex ->
                 log.LogError(
                     ex,
-                    "{CurrentInstant}: An unhandled exception occurred in the {middlewareName} middleware.",
-                    getCurrentInstantExtended (),
-                    nameof ValidateIdsMiddleware
+                    // Everything after this middleware can throw here, so the text names no one component.
+                    "{CurrentInstant}: An unhandled exception occurred while handling the request.",
+                    getCurrentInstantExtended ()
                 )
 
                 context.Response.StatusCode <- 500
 
-                do! context.Response.WriteAsync($"{getCurrentInstantExtended ()}: An unhandled exception occurred in the ValidateIdsMiddleware middleware.")
+                do! context.Response.WriteAsync($"{getCurrentInstantExtended ()}: An unhandled exception occurred while handling the request.")
 
         }
         :> Task
