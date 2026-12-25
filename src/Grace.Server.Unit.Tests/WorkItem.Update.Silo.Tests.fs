@@ -290,3 +290,97 @@ type WorkItemUpdateSiloTests() =
                     )
                 )
             })
+
+    /// A save that loses to another writer succeeds only when storage holds exactly this batch under its CorrelationId, in
+    /// the same order, which is also what makes a later copy of the request a retry. Any other batch belongs to a different
+    /// request, so the grain refuses it and publishes nothing.
+    [<TestCase("Exact")>]
+    [<TestCase("Superset")>]
+    [<TestCase("Subset")>]
+    [<TestCase("Reordered")>]
+    [<TestCase("Repeated")>]
+    [<TestCase("OtherValue")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.LostSaveSucceedsOnlyWhenTheExactBatchWasSaved(winner: string) =
+        withWorkItem (fun silo actor saved ->
+            task {
+                let title = WorkItemEventType.TitleSet "new title"
+                let status = WorkItemEventType.StatusSet WorkItemStatus.Active
+
+                /// What the other writer saved under the same CorrelationId.
+                let winning =
+                    match winner with
+                    | "Exact" -> [ title; status ]
+                    | "Superset" ->
+                        [
+                            title
+                            status
+                            WorkItemEventType.NotesSet "other notes"
+                        ]
+                    | "Subset" -> [ title ]
+                    | "Reordered" -> [ status; title ]
+                    | "Repeated" -> [ title; status; title ]
+                    | _ ->
+                        [
+                            title
+                            WorkItemEventType.StatusSet WorkItemStatus.Done
+                        ]
+
+                let grainId = GrainExtensions.GetGrainId actor
+                let mutable writes = 0
+
+                // The other writer's save lands first, so this grain's conditional write fails and it reloads.
+                silo.Storage.BeforeWrite <-
+                    fun _ ->
+                        writes <- writes + 1
+
+                        let events =
+                            silo
+                                .Storage
+                                .Stored<List<WorkItemEvent>>(
+                                    grainId
+                                )
+                                .Value
+
+                        for workItemEventType in winning do
+                            events.Add { Event = workItemEventType; Metadata = EventMetadata.New "shared" "other" }
+
+                        silo.Storage.Seed(grainId, events)
+                        failwith "Simulated version conflict"
+
+                let sender = RecordingServiceBusSender 0
+                let restorePublishers = ServiceBusPublishers.redirect sender
+
+                use _ =
+                    { new IDisposable with
+                        member _.Dispose() = restorePublishers ()
+                    }
+
+                let send () =
+                    actor.Handle
+                        (WorkItemCommand.UpdateFields [ WorkItemCommand.SetTitle "new title"
+                                                        WorkItemCommand.SetStatus WorkItemStatus.Active ])
+                        (EventMetadata.New "shared" "tester")
+
+                let isExact = (winner = "Exact")
+                let! lost = send ()
+                let! again = send ()
+                Assert.That((Result.isOk lost, Result.isOk again), Is.EqualTo((isExact, isExact)), "The lost save and its retry must agree.")
+
+                match again with
+                | Error error -> Assert.That(error.Error, Is.EqualTo(WorkItemError.getErrorMessage WorkItemError.DuplicateCorrelationId))
+                | Ok _ -> ()
+
+                Assert.That(writes, Is.EqualTo 1, "Neither request may write again.")
+                Assert.That(saved (), Is.EqualTo winning, "The other writer's batch must stay as it was.")
+
+                let published =
+                    sender.Accepted
+                    |> Seq.choose (fun graceEvent ->
+                        match graceEvent with
+                        | GraceEvent.WorkItemEvent workItemEvent -> Some workItemEvent.Event
+                        | _ -> None)
+                    |> Seq.toList
+
+                Assert.That(published, Is.EqualTo(if isExact then winning else []), "Published events")
+            })

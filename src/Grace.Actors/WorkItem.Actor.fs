@@ -69,22 +69,28 @@ module WorkItem =
         | SetMigrationNotes notes -> Some(MigrationNotesSet notes)
         | _ -> None
 
-    /// Checks whether this request repeats a saved update: the events saved under its CorrelationId are exactly the ones
-    /// it would save, in the same order.
-    let internal isUpdateRetry (events: seq<WorkItemEvent>) (commands: WorkItemCommand list) (correlationId: CorrelationId) =
+    /// Checks whether the events saved under a CorrelationId are exactly this batch, in the same order. A batch that only
+    /// overlaps the saved events belongs to a different request.
+    let internal isSavedBatch (events: seq<WorkItemEvent>) (batch: WorkItemEventType list) (correlationId: CorrelationId) =
         let saved =
             events
             |> Seq.filter (fun workItemEvent -> workItemEvent.Metadata.CorrelationId = correlationId)
-            |> Seq.map (fun workItemEvent -> Some workItemEvent.Event)
+            |> Seq.map (fun workItemEvent -> workItemEvent.Event)
             |> Seq.toList
 
-        not saved.IsEmpty
-        && saved = (commands |> List.map tryGetFieldEvent)
+        not batch.IsEmpty && saved = batch
 
-    /// Describes whether a WorkItem event candidate became durable before the actor can update its projection or publish it.
+    /// Checks whether this request repeats a saved update. A batch with a command that doesn't change a field is never one.
+    let internal isUpdateRetry (events: seq<WorkItemEvent>) (commands: WorkItemCommand list) (correlationId: CorrelationId) =
+        let batch = commands |> List.choose tryGetFieldEvent
+
+        batch.Length = commands.Length
+        && isSavedBatch events batch correlationId
+
+    /// Describes whether a command's WorkItem events became durable before the actor can update its projection or publish them.
     type internal WorkItemEventPersistenceOutcome =
         | Persisted
-        | FailedRecovered of candidateIsDurable: bool * writeError: exn
+        | FailedRecovered of batchIsDurable: bool * writeError: exn
         | FailedUnrecoverable of writeError: exn * reloadError: exn
 
     /// Rebuilds the actor projection from the full durable WorkItem event stream after activation or uncertain persistence.
@@ -92,15 +98,9 @@ module WorkItem =
         events
         |> Seq.fold (fun currentState workItemEvent -> WorkItemState.UpdateState workItemEvent currentState) WorkItemState.Default
 
-    /// Confirms a reloaded durable stream contains this exact correlation and domain event candidate.
-    let internal containsDurableWorkItemEventCandidate (candidate: WorkItemEvent) (events: seq<WorkItemEvent>) =
-        events
-        |> Seq.exists (fun persisted ->
-            persisted.Metadata.CorrelationId = candidate.Metadata.CorrelationId
-            && persisted.Event = candidate.Event)
-
-    /// Persists all the given events in one write. It writes a copied event stream so failed writes cannot leave an
-    /// activation-only WorkItem event for later commands to publish.
+    /// Persists one command's events, which share its CorrelationId, in one write. It writes a copied event stream so failed
+    /// writes cannot leave an activation-only WorkItem event for later commands to publish. After a failed write, only the
+    /// exact batch in the reloaded stream counts as saved.
     let internal persistWorkItemEventsWithDurableRecovery (state: IPersistentState<List<WorkItemEvent>>) (workItemEvents: WorkItemEvent list) =
         task {
             let originalEvents = state.State
@@ -116,11 +116,11 @@ module WorkItem =
                 try
                     do! state.ReadStateAsync()
 
-                    let candidatesAreDurable =
+                    let batch =
                         workItemEvents
-                        |> List.forall (fun workItemEvent -> containsDurableWorkItemEventCandidate workItemEvent state.State)
+                        |> List.map (fun workItemEvent -> workItemEvent.Event)
 
-                    return FailedRecovered(candidatesAreDurable, writeError)
+                    return FailedRecovered(isSavedBatch state.State batch workItemEvents.Head.Metadata.CorrelationId, writeError)
                 with
                 | reloadError ->
                     state.State <- originalEvents
@@ -219,8 +219,8 @@ module WorkItem =
                     | Persisted ->
                         let! returnValue = this.CompletePersistedEvents workItemEvents
                         return Ok returnValue
-                    | FailedRecovered (candidateIsDurable, writeError) ->
-                        if candidateIsDurable then
+                    | FailedRecovered (batchIsDurable, writeError) ->
+                        if batchIsDurable then
                             let! returnValue = this.CompletePersistedEvents workItemEvents
                             return Ok returnValue
                         else
