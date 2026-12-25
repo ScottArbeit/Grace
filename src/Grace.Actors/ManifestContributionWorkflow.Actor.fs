@@ -406,11 +406,22 @@ module ManifestContributionWorkflow =
 
             Task.CompletedTask
 
-        /// Overwrites the bounded current workflow snapshot after one progress transition.
+        /// Requests deactivation without exposing the inherited protected call to a closure.
+        member private this.RetireActivation() = this.DeactivateOnIdle()
+
+        /// Overwrites the bounded current workflow snapshot after one progress transition. A failed or ambiguous write
+        /// retires the activation, so the next call decides from the snapshot storage holds, with its current ETag.
         member private this.ApplySnapshot(snapshot: ManifestContributionWorkflowDto) =
             task {
                 state.State <- snapshot
-                do! state.WriteStateAsync()
+
+                try
+                    do! state.WriteStateAsync()
+                with
+                | ex ->
+                    this.RetireActivation()
+                    raise ex
+
                 workflow <- snapshot
             }
 
