@@ -525,7 +525,8 @@ module HistoryStorage =
     /// is rewritten at most once a day instead of whenever one more entry expires.
     ///
     /// Only the first entry's age is checked, so the first entry must be the oldest. A command that started before every
-    /// recorded one but finished after them breaks that order, and rewriting the file sorts it again.
+    /// recorded one but finished after them breaks that order, and rewriting the file sorts it again. This
+    /// also happens while retention is off, because it can be turned on later.
     let private needsPruning (historyConfig: UserConfiguration.HistoryConfiguration) (added: HistoryEntry) =
         let historyPath = getHistoryFilePath ()
 
@@ -534,11 +535,12 @@ module HistoryStorage =
              && FileInfo(historyPath).Length > historyConfig.MaxFileBytes)
             || (historyConfig.MaxEntries > 0
                 && countHistoryLines historyPath > historyConfig.MaxEntries)
-            || (match tryGetRetentionCutoff historyConfig, tryReadFirstTimestamp historyPath with
-                | Some cutoff, Some first ->
-                    first < cutoff.Minus(Duration.FromDays(1.0))
-                    || added.timestampUtc < first
-                | _ -> false)
+            || (match tryReadFirstTimestamp historyPath with
+                | Some first ->
+                    added.timestampUtc < first
+                    || tryGetRetentionCutoff historyConfig
+                       |> Option.exists (fun cutoff -> first < cutoff.Minus(Duration.FromDays(1.0)))
+                | None -> false)
         with
         // Another program has the file open. The next command checks again.
         | :? IOException -> false

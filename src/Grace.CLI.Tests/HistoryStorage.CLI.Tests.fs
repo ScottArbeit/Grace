@@ -318,10 +318,13 @@ module HistoryStorageTests =
             |> List.map (fun entry -> entry.commandLine)
             |> should equal [ "branch recent"; "branch new" ])
 
-    /// Verifies that a command which started long ago but finished recently, so its entry follows newer ones, still expires.
-    [<Test>]
-    let ``an expired entry behind a newer first entry is removed`` () =
-        withHistoryLimits 1000 (1024L * 1024L) 365 (fun _ ->
+    /// Verifies that a command which started long ago but finished recently, so its entry follows newer ones, still expires,
+    /// even when retention was off while it was recorded. Zero also turns retention off, but saving the configuration leaves
+    /// zeros out, so it would be read back as the default.
+    [<TestCase(365)>]
+    [<TestCase(-1)>]
+    let ``an expired entry behind a newer first entry is removed`` (earlierRetentionDays: int) =
+        withHistoryLimits 1000 (1024L * 1024L) earlierRetentionDays (fun _ ->
             let now = getCurrentInstant ()
             recordCommand [| "branch"; "recent" |] (now.Minus(Duration.FromDays(3.0)))
             recordCommand [| "watch" |] (now.Minus(Duration.FromDays(30.0)))
@@ -391,13 +394,31 @@ module HistoryStorageTests =
         let maxFileBytes = 8192L
 
         withHistoryLimits 1000 maxFileBytes 365 (fun historyPath ->
-            let start = getCurrentInstant ()
-            recordCommand [| "branch"; "command" |] start
+            // Whole seconds, so that both entries' start times take the same number of bytes.
+            let start = Instant.FromUnixTimeSeconds(getCurrentInstant().ToUnixTimeSeconds())
+            let byteOrderMark = 3L
 
-            while FileInfo(historyPath).Length < maxFileBytes * 95L / 100L do
-                recordCommand [| "branch"; "command" |] start
+            recordCommandFrom (Some "s") [| "branch"; "command" |] start
+
+            // Pad a second entry's source so that it fills the file to exactly 95% of the limit.
+            let nearLimit = maxFileBytes * 95L / 100L
+            let firstLength = FileInfo(historyPath).Length
+
+            let sourceLength =
+                int (
+                    nearLimit
+                    - firstLength
+                    - (firstLength - byteOrderMark)
+                    + 1L
+                )
+
+            recordCommandFrom (Some(String('s', sourceLength))) [| "branch"; "command" |] start
+
+            FileInfo(historyPath).Length
+            |> should equal nearLimit
 
             let before = recordedCommandLines ()
+            before.Length |> should equal 2
             recordCommand [| "branch"; String('x', 10000) |] (start.Plus(Duration.FromMinutes(1.0)))
 
             recordedCommandLines () |> should equal before)
