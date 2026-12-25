@@ -451,6 +451,99 @@ module CurrentStateCaptureCliTests =
                 )
             ))
 
+    /// Scans with the scan that `useSaveScan` chooses: the one a save uses, or the read-only one Watch and Doctor use.
+    let private scanWith useSaveScan configuration status =
+        if useSaveScan then
+            (scanForDifferences status)
+                .GetAwaiter()
+                .GetResult()
+            |> Seq.map (fun difference -> difference.DifferenceType, difference.RelativePath)
+            |> Seq.toArray
+        else
+            scanReadOnly configuration status
+
+    /// An edit that puts the file's old write time back is still found when it changes the file's size.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``scan after a save finds an edit with the same write time and another size`` (useSaveScan: bool) =
+        withTempRepo (fun root configuration ->
+            let status = saveEditAndReadStatus root ignore
+            let path = Path.Combine(root, "src", "edited.txt")
+            let lastWriteTimeUtc = File.GetLastWriteTimeUtc path
+            File.WriteAllText(path, "second, and longer")
+            File.SetLastWriteTimeUtc(path, lastWriteTimeUtc)
+
+            Assert.That(
+                scanWith useSaveScan configuration status,
+                Is.EqualTo<_ array>(
+                    [|
+                        DifferenceType.Change, RelativePath "src/edited.txt"
+                    |]
+                )
+            ))
+
+    /// Editing the file a link points to changes neither the link's own write time nor its size, so a scan must read it. A link whose file is
+    /// gone can't be read, and must not make the scan fail.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``scan finds an edit made through a file link`` (useSaveScan: bool) =
+        withTempRepo (fun root configuration ->
+            let content = Path.Combine(configuration.GraceDirectory, "content.txt")
+            File.WriteAllText(content, "first")
+
+            try
+                File.CreateSymbolicLink(Path.Combine(root, "link.txt"), content)
+                |> ignore
+            with
+            | :? IOException as ex when
+                OperatingSystem.IsWindows()
+                && ex.HResult = 0x80070522
+                ->
+                Assert.Ignore("Windows requires permission to create file symlinks.")
+
+            let status =
+                (createNewGraceStatusFile GraceStatus.Default parseResult)
+                    .GetAwaiter()
+                    .GetResult()
+
+            Assert.That(scanWith useSaveScan configuration status, Is.Empty)
+
+            File.WriteAllText(content, "other")
+
+            Assert.That(
+                scanWith useSaveScan configuration status,
+                Is.EqualTo<_ array>(
+                    [|
+                        DifferenceType.Change, RelativePath "link.txt"
+                    |]
+                )
+            )
+
+            File.Delete content
+            Assert.That(scanWith useSaveScan configuration status, Is.Empty))
+
+    /// The recorded write time is the one read before the file is opened. A time read later can belong to a file that replaced the hashed one,
+    /// and the next scan would then skip the new file.
+    [<Test>]
+    let ``recorded write time is read before the file is opened`` () =
+        withTempRepo (fun root _ ->
+            let path = Path.Combine(root, "replaced.txt")
+            let before = DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc)
+            File.WriteAllText(path, "content")
+            File.SetLastWriteTimeUtc(path, before)
+
+            // Reading Exists makes FileInfo read the write time, as every scan does before it opens a file.
+            let fileInfo = FileInfo path
+            Assert.That(fileInfo.Exists, Is.True)
+            File.SetLastWriteTimeUtc(path, before.AddMinutes(1.0))
+
+            match (createLocalFileVersion fileInfo)
+                .GetAwaiter()
+                .GetResult()
+                with
+            | Some file -> Assert.That(file.LastWriteTimeUtc, Is.EqualTo(before))
+            | None -> Assert.Fail("The file could not be read."))
+
     /// Checks that Save records the size of the content it hashes, including when a file link has zero length on Windows.
     [<TestCase(false)>]
     [<TestCase(true)>]
