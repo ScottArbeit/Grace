@@ -58,6 +58,29 @@ module WorkItem =
         && (tryFindWorkItemEventByCorrelationId events correlationId
             |> Option.forall (fun workItemEvent -> workItemEvent.Event = CommentAdded comment))
 
+    /// Finds the event a field command saves, or None for a command that UpdateFields can't carry.
+    let internal tryGetFieldEvent (command: WorkItemCommand) =
+        match command with
+        | SetTitle title -> Some(TitleSet title)
+        | SetStatus status -> Some(StatusSet status)
+        | SetConstraints constraints -> Some(ConstraintsSet constraints)
+        | SetNotes notes -> Some(NotesSet notes)
+        | SetArchitecturalNotes notes -> Some(ArchitecturalNotesSet notes)
+        | SetMigrationNotes notes -> Some(MigrationNotesSet notes)
+        | _ -> None
+
+    /// Checks whether this request repeats a saved update: the events saved under its CorrelationId are exactly the ones
+    /// it would save, in the same order.
+    let internal isUpdateRetry (events: seq<WorkItemEvent>) (commands: WorkItemCommand list) (correlationId: CorrelationId) =
+        let saved =
+            events
+            |> Seq.filter (fun workItemEvent -> workItemEvent.Metadata.CorrelationId = correlationId)
+            |> Seq.map (fun workItemEvent -> Some workItemEvent.Event)
+            |> Seq.toList
+
+        not saved.IsEmpty
+        && saved = (commands |> List.map tryGetFieldEvent)
+
     /// Describes whether a WorkItem event candidate became durable before the actor can update its projection or publish it.
     type internal WorkItemEventPersistenceOutcome =
         | Persisted
@@ -76,12 +99,13 @@ module WorkItem =
             persisted.Metadata.CorrelationId = candidate.Metadata.CorrelationId
             && persisted.Event = candidate.Event)
 
-    /// Persists a copied event stream so failed writes cannot leave an activation-only WorkItem event for later commands to publish.
-    let internal persistWorkItemEventWithDurableRecovery (state: IPersistentState<List<WorkItemEvent>>) workItemEvent =
+    /// Persists all the given events in one write. It writes a copied event stream so failed writes cannot leave an
+    /// activation-only WorkItem event for later commands to publish.
+    let internal persistWorkItemEventsWithDurableRecovery (state: IPersistentState<List<WorkItemEvent>>) (workItemEvents: WorkItemEvent list) =
         task {
             let originalEvents = state.State
             let candidateEvents = List<WorkItemEvent>(originalEvents)
-            candidateEvents.Add(workItemEvent)
+            candidateEvents.AddRange(workItemEvents)
             state.State <- candidateEvents
 
             try
@@ -91,7 +115,12 @@ module WorkItem =
             | writeError ->
                 try
                     do! state.ReadStateAsync()
-                    return FailedRecovered(containsDurableWorkItemEventCandidate workItemEvent state.State, writeError)
+
+                    let candidatesAreDurable =
+                        workItemEvents
+                        |> List.forall (fun workItemEvent -> containsDurableWorkItemEventCandidate workItemEvent state.State)
+
+                    return FailedRecovered(candidatesAreDurable, writeError)
                 with
                 | reloadError ->
                     state.State <- originalEvents
@@ -115,18 +144,19 @@ module WorkItem =
         /// Rebuilds the installed projection from the full durable stream after activation or recovered persistence.
         member _.Rebuild(events: seq<WorkItemEvent>) = currentState <- rebuildWorkItemState events
 
-        /// Applies an event after a confirmed ordinary persistence write.
-        member _.ApplyPersisted(workItemEvent: WorkItemEvent) =
-            currentState <-
-                currentState
-                |> WorkItemState.UpdateState workItemEvent
+        /// Applies events in order after a confirmed ordinary persistence write.
+        member _.ApplyPersisted(workItemEvents: WorkItemEvent list) =
+            for workItemEvent in workItemEvents do
+                currentState <-
+                    currentState
+                    |> WorkItemState.UpdateState workItemEvent
 
         /// Drives the actor's persistence transition and installs the reloaded durable projection before returning a recovered result.
-        member this.PersistAndApply(state: IPersistentState<List<WorkItemEvent>>, workItemEvent: WorkItemEvent) =
+        member this.PersistAndApply(state: IPersistentState<List<WorkItemEvent>>, workItemEvents: WorkItemEvent list) =
             task {
-                match! persistWorkItemEventWithDurableRecovery state workItemEvent with
+                match! persistWorkItemEventsWithDurableRecovery state workItemEvents with
                 | Persisted as outcome ->
-                    this.ApplyPersisted workItemEvent
+                    this.ApplyPersisted workItemEvents
                     return outcome
                 | FailedRecovered _ as outcome ->
                     this.Rebuild state.State
@@ -169,26 +199,29 @@ module WorkItem =
                 .enhance (nameof WorkItemEventType, getDiscriminatedUnionFullName eventType)
 
         /// Completes the success path only after this activation has a projection derived from the durable event stream.
-        member private this.CompletePersistedEvent(workItemEvent: WorkItemEvent) =
+        /// Each event is published separately, in saved order. The result names the last one.
+        member private this.CompletePersistedEvents(workItemEvents: WorkItemEvent list) =
             task {
-                let graceEvent = GraceEvent.WorkItemEvent workItemEvent
-                do! publishGraceEvent graceEvent workItemEvent.Metadata
-                return this.CreateSuccess workItemEvent.Event workItemEvent.Metadata.CorrelationId
+                for workItemEvent in workItemEvents do
+                    do! publishGraceEvent (GraceEvent.WorkItemEvent workItemEvent) workItemEvent.Metadata
+
+                let lastEvent = List.last workItemEvents
+                return this.CreateSuccess lastEvent.Event lastEvent.Metadata.CorrelationId
             }
 
-        /// Applies one persisted WorkItem event to this activation's in-memory state.
-        member private this.ApplyEvent(workItemEvent: WorkItemEvent) =
+        /// Saves one command's events in a single write and applies them to this activation's in-memory state.
+        member private this.ApplyEvents(workItemEvents: WorkItemEvent list) =
             task {
-                let correlationId = workItemEvent.Metadata.CorrelationId
+                let correlationId = workItemEvents.Head.Metadata.CorrelationId
 
                 try
-                    match! workItemProjection.PersistAndApply(state, workItemEvent) with
+                    match! workItemProjection.PersistAndApply(state, workItemEvents) with
                     | Persisted ->
-                        let! returnValue = this.CompletePersistedEvent workItemEvent
+                        let! returnValue = this.CompletePersistedEvents workItemEvents
                         return Ok returnValue
                     | FailedRecovered (candidateIsDurable, writeError) ->
                         if candidateIsDurable then
-                            let! returnValue = this.CompletePersistedEvent workItemEvent
+                            let! returnValue = this.CompletePersistedEvents workItemEvents
                             return Ok returnValue
                         else
                             return raise writeError
@@ -205,7 +238,11 @@ module WorkItem =
                         getCurrentInstantExtended (),
                         getMachineName,
                         correlationId,
-                        getDiscriminatedUnionCaseName workItemEvent.Event,
+                        String.Join(
+                            ", ",
+                            workItemEvents
+                            |> List.map (fun workItemEvent -> getDiscriminatedUnionCaseName workItemEvent.Event)
+                        ),
                         workItemProjection.Current.WorkItem.WorkItemId
                     )
 
@@ -300,50 +337,59 @@ module WorkItem =
                                                     (WorkItemError.getErrorMessage WorkItemError.CorrectedCommentDoesNotExist)
                                                     metadata.CorrelationId
                                             )
+                                    | UpdateFields commands when
+                                        commands.IsEmpty
+                                        || commands
+                                           |> List.exists (fun command -> (tryGetFieldEvent command).IsNone)
+                                        ->
+                                        return Error(GraceError.Create "UpdateFields accepts only commands that change a field." metadata.CorrelationId)
                                     | _ -> return Ok command
                     }
 
                 /// Runs WorkItem command decisions, applies emitted events, and persists the result.
                 let processCommand (command: WorkItemCommand) (metadata: EventMetadata) =
                     task {
-                        let! workItemEventType =
-                            task {
+                        let workItemEventTypes =
+                            [
                                 match command with
                                 | Create (workItemId, workItemNumber, ownerId, organizationId, repositoryId, title, description) ->
-                                    return Created(workItemId, workItemNumber, ownerId, organizationId, repositoryId, title, description)
-                                | SetTitle title -> return TitleSet title
-                                | SetDescription description -> return DescriptionSet description
-                                | ClearDescription description -> return DescriptionCleared description
-                                | SetStatus status -> return StatusSet status
-                                | AddParticipant userId -> return ParticipantAdded userId
-                                | RemoveParticipant userId -> return ParticipantRemoved userId
-                                | AddTag tag -> return TagAdded tag
-                                | RemoveTag tag -> return TagRemoved tag
-                                | SetConstraints constraints -> return ConstraintsSet constraints
-                                | SetNotes notes -> return NotesSet notes
-                                | SetArchitecturalNotes notes -> return ArchitecturalNotesSet notes
-                                | SetMigrationNotes notes -> return MigrationNotesSet notes
-                                | AddExternalRef reference -> return ExternalRefAdded reference
-                                | RemoveExternalRef reference -> return ExternalRefRemoved reference
-                                | LinkBranch branchId -> return BranchLinked branchId
-                                | UnlinkBranch branchId -> return BranchUnlinked branchId
-                                | LinkReference referenceId -> return ReferenceLinked referenceId
-                                | UnlinkReference referenceId -> return ReferenceUnlinked referenceId
-                                | LinkArtifact artifactId -> return ArtifactLinked artifactId
-                                | UnlinkArtifact artifactId -> return ArtifactUnlinked artifactId
-                                | LinkPromotionSet promotionSetId -> return PromotionSetLinked promotionSetId
-                                | UnlinkPromotionSet promotionSetId -> return PromotionSetUnlinked promotionSetId
-                                | LinkReviewNotes reviewNotesId -> return ReviewNotesLinked reviewNotesId
-                                | UnlinkReviewNotes reviewNotesId -> return ReviewNotesUnlinked reviewNotesId
-                                | LinkReviewCheckpoint reviewCheckpointId -> return ReviewCheckpointLinked reviewCheckpointId
-                                | UnlinkReviewCheckpoint reviewCheckpointId -> return ReviewCheckpointUnlinked reviewCheckpointId
-                                | LinkValidationResult validationResultId -> return ValidationResultLinked validationResultId
-                                | UnlinkValidationResult validationResultId -> return ValidationResultUnlinked validationResultId
-                                | AddComment comment -> return CommentAdded comment
-                            }
+                                    Created(workItemId, workItemNumber, ownerId, organizationId, repositoryId, title, description)
+                                | SetTitle title -> TitleSet title
+                                | SetDescription description -> DescriptionSet description
+                                | ClearDescription description -> DescriptionCleared description
+                                | SetStatus status -> StatusSet status
+                                | AddParticipant userId -> ParticipantAdded userId
+                                | RemoveParticipant userId -> ParticipantRemoved userId
+                                | AddTag tag -> TagAdded tag
+                                | RemoveTag tag -> TagRemoved tag
+                                | SetConstraints constraints -> ConstraintsSet constraints
+                                | SetNotes notes -> NotesSet notes
+                                | SetArchitecturalNotes notes -> ArchitecturalNotesSet notes
+                                | SetMigrationNotes notes -> MigrationNotesSet notes
+                                | AddExternalRef reference -> ExternalRefAdded reference
+                                | RemoveExternalRef reference -> ExternalRefRemoved reference
+                                | LinkBranch branchId -> BranchLinked branchId
+                                | UnlinkBranch branchId -> BranchUnlinked branchId
+                                | LinkReference referenceId -> ReferenceLinked referenceId
+                                | UnlinkReference referenceId -> ReferenceUnlinked referenceId
+                                | LinkArtifact artifactId -> ArtifactLinked artifactId
+                                | UnlinkArtifact artifactId -> ArtifactUnlinked artifactId
+                                | LinkPromotionSet promotionSetId -> PromotionSetLinked promotionSetId
+                                | UnlinkPromotionSet promotionSetId -> PromotionSetUnlinked promotionSetId
+                                | LinkReviewNotes reviewNotesId -> ReviewNotesLinked reviewNotesId
+                                | UnlinkReviewNotes reviewNotesId -> ReviewNotesUnlinked reviewNotesId
+                                | LinkReviewCheckpoint reviewCheckpointId -> ReviewCheckpointLinked reviewCheckpointId
+                                | UnlinkReviewCheckpoint reviewCheckpointId -> ReviewCheckpointUnlinked reviewCheckpointId
+                                | LinkValidationResult validationResultId -> ValidationResultLinked validationResultId
+                                | UnlinkValidationResult validationResultId -> ValidationResultUnlinked validationResultId
+                                | AddComment comment -> CommentAdded comment
+                                | UpdateFields commands -> yield! commands |> List.choose tryGetFieldEvent
+                            ]
 
-                        let workItemEvent = { Event = workItemEventType; Metadata = metadata }
-                        return! this.ApplyEvent workItemEvent
+                        return!
+                            workItemEventTypes
+                            |> List.map (fun workItemEventType -> { Event = workItemEventType; Metadata = metadata })
+                            |> this.ApplyEvents
                     }
 
                 task {
@@ -355,6 +401,16 @@ module WorkItem =
                     | AddComment comment when isCommentRetry state.State comment metadata.CorrelationId ->
                         // This is a retry. The saved comment keeps its ID, position, creator, and time.
                         return Ok(this.CreateSuccess (CommentAdded comment) metadata.CorrelationId)
+                    | UpdateFields commands when isUpdateRetry state.State commands metadata.CorrelationId ->
+                        // This is a retry. The saved update stands, and a later edit isn't undone.
+                        return
+                            Ok(
+                                this.CreateSuccess
+                                    (commands
+                                     |> List.choose tryGetFieldEvent
+                                     |> List.last)
+                                    metadata.CorrelationId
+                            )
                     | _ ->
                         match! isValid command metadata with
                         | Ok command -> return! processCommand command metadata
