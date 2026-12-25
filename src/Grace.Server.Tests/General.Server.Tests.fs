@@ -413,6 +413,70 @@ type General() =
             Assert.That(content, Does.Contain("Grace"))
         }
 
+    /// A caller that lists compressed encodings gets a large JSON reply compressed, and every other caller gets the
+    /// same JSON with its length. A small reply is never compressed.
+    [<Test>]
+    member public _.LargeJsonRepliesAreCompressedOnlyForCallersThatAsk() =
+        task {
+            use client =
+                new HttpClient(new SocketsHttpHandler(AutomaticDecompression = DecompressionMethods.None), true, BaseAddress = Services.Client.BaseAddress)
+
+            client.DefaultRequestHeaders.Add("x-grace-user-id", Services.testUserId)
+
+            /// Reads a route and returns the reply with its body bytes exactly as they arrived.
+            let get (path: string) (acceptEncoding: string) =
+                task {
+                    use request = new HttpRequestMessage(HttpMethod.Get, path)
+                    request.Headers.Add(Constants.CorrelationIdHeaderKey, "compressed-replies")
+
+                    if not (String.IsNullOrEmpty acceptEncoding) then
+                        request.Headers.Add("Accept-Encoding", acceptEncoding)
+
+                    let! response = client.SendAsync(request)
+                    response.EnsureSuccessStatusCode() |> ignore
+                    let! bytes = response.Content.ReadAsByteArrayAsync()
+                    return response, bytes
+                }
+
+            /// The roles in a reply body. The body also holds the time of the reply, which differs between requests.
+            let roles (bytes: byte array) =
+                use document = JsonDocument.Parse(ReadOnlyMemory bytes)
+
+                document
+                    .RootElement
+                    .GetProperty("ReturnValue")
+                    .GetRawText()
+
+            let! plainResponse, plainBytes = get "/authorize/list-roles" ""
+            Assert.That(plainResponse.Content.Headers.ContentEncoding, Is.Empty)
+            Assert.That(plainResponse.Content.Headers.ContentLength, Is.EqualTo(Nullable(int64 plainBytes.Length)))
+
+            for acceptEncoding, expected in
+                [
+                    "gzip, deflate, br, zstd", "zstd"
+                    "gzip", "gzip"
+                ] do
+                let! response, bytes = get "/authorize/list-roles" acceptEncoding
+                Assert.That(response.Content.Headers.ContentEncoding, Is.EqualTo([ expected ]), acceptEncoding)
+                Assert.That(bytes.Length, Is.LessThan(plainBytes.Length / 2), acceptEncoding)
+
+                use body = new IO.MemoryStream(bytes)
+
+                use decoder: IO.Stream =
+                    if expected = "zstd" then
+                        new IO.Compression.ZstandardStream(body, IO.Compression.CompressionMode.Decompress)
+                    else
+                        new IO.Compression.GZipStream(body, IO.Compression.CompressionMode.Decompress)
+
+                use decoded = new IO.MemoryStream()
+                do! decoder.CopyToAsync(decoded)
+                Assert.That(roles (decoded.ToArray()), Is.EqualTo(roles plainBytes), acceptEncoding)
+
+            let! smallResponse, smallBytes = get "/authenticate/me" "gzip, deflate, br, zstd"
+            Assert.That(smallResponse.Content.Headers.ContentEncoding, Is.Empty)
+            Assert.That(smallResponse.Content.Headers.ContentLength, Is.EqualTo(Nullable(int64 smallBytes.Length)))
+        }
+
     /// Verifies the metrics requires authentication scenario.
     [<Test>]
     member public _.MetricsRequiresAuthentication() =

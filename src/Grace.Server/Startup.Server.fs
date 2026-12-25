@@ -35,12 +35,14 @@ open Microsoft.AspNetCore.Hosting
 open Microsoft.AspNetCore.Http
 open Microsoft.AspNetCore.HttpLogging
 open Microsoft.AspNetCore.Mvc
+open Microsoft.AspNetCore.ResponseCompression
 open Microsoft.Azure.Cosmos
 open Microsoft.Extensions.Configuration
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Hosting
 open Microsoft.Extensions.Hosting.Internal
 open Microsoft.Extensions.Logging
+open Microsoft.Extensions.Options
 open Microsoft.OpenApi
 open NodaTime
 open OpenTelemetry
@@ -61,6 +63,7 @@ open System.Collections.Generic
 open System.Collections.Concurrent
 open System.Diagnostics
 open System.IO
+open System.IO.Compression
 open System.Text
 open System.Threading
 open System.Threading.Tasks
@@ -145,6 +148,19 @@ module Application =
                 configuration["Grace:ApplicationInsightsConnectionString"]
             else
                 connectionString
+
+    /// Chooses which replies to compress. The framework would compress every JSON reply, even one so small that
+    /// compressing it costs more time than it saves. Grace's JSON replies always carry their length, so this leaves a
+    /// reply under 1 KB as it is.
+    type JsonReplyCompression(services: IServiceProvider, options: IOptions<ResponseCompressionOptions>) =
+        inherit ResponseCompressionProvider(services, options)
+
+        /// Decides, when a reply writes its first byte, whether to compress it.
+        override _.ShouldCompressResponse(context: HttpContext) =
+            let length = context.Response.ContentLength
+
+            (not length.HasValue || length.Value >= 1024L)
+            && base.ShouldCompressResponse context
 
     /// Represents cosmos warmup used by Grace Server APIs and background services.
     type CosmosWarmup(cosmosClient: CosmosClient, configuration: IConfiguration, log: ILogger<CosmosWarmup>) =
@@ -2326,6 +2342,22 @@ module Application =
             )
             |> ignore
 
+            // Only JSON is compressed. Server-sent events must arrive as they are written, and Library content is served
+            // as stored. Compressing a reply that holds a secret is safe only while callers authenticate with a header.
+            // A browser adds a cookie to a request that another site makes, and that site could then learn the secret
+            // from the sizes of many replies (the BREACH attack). Turn this off for such replies before adding cookies.
+            services
+                .AddSingleton<IResponseCompressionProvider, JsonReplyCompression>()
+                .AddResponseCompression(fun options ->
+                    options.EnableForHttps <- true
+                    options.MimeTypes <- [ "application/json" ]
+                    // Grace's own client accepts Zstandard. Gzip is for clients that don't.
+                    options.Providers.Add<ZstandardCompressionProvider>()
+                    options.Providers.Add<GzipCompressionProvider>())
+                .Configure<ZstandardCompressionProviderOptions>(fun (options: ZstandardCompressionProviderOptions) ->
+                    options.CompressionOptions <- ZstandardCompressionOptions(Quality = 1))
+            |> ignore
+
             services.AddW3CLogging (fun options ->
                 options.FileName <- "Grace.Server.log-"
 
@@ -2548,6 +2580,7 @@ module Application =
                 .UseW3CLogging()
                 .UseMiddleware<CorrelationIdMiddleware>()
                 .UseMiddleware<LogRequestHeadersMiddleware>()
+                .UseResponseCompression()
                 .UseStaticFiles()
                 .UseMiddleware<ApiVersionAliasMiddleware>()
                 .UseMiddleware<SdkLifecycleMiddleware>()
