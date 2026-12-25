@@ -1108,7 +1108,8 @@ type ManifestUploadSdkTests() =
 
     /// A file the server already stores must send nothing, however many blocks it has. Discovery accepts a bounded number of
     /// chunk addresses per request, the session keeps only its latest discovery, and a claim that repeats a claimed range is
-    /// rejected whole, so the SDK has to ask, issue and claim in batches. The synthetic server copies those three rules.
+    /// rejected whole, so the SDK has to ask, issue and claim in batches. The server also refuses to issue a discovery whose
+    /// chunk addresses don't match its hints. The synthetic server copies the first three rules, and the test checks the fourth.
     [<Test>]
     member _.ManifestUploadReusesBlocksAcrossTheWholeFileInBoundedRequests() =
         task {
@@ -1119,6 +1120,7 @@ type ManifestUploadSdkTests() =
             let tempPath = Path.Combine(Path.GetTempPath(), $"grace-manifest-upload-whole-file-reuse-{Guid.NewGuid():N}.bin")
             let correlationId = "corr-sdk-manifest-upload-whole-file-reuse"
             let requestSizes = ResizeArray<int>()
+            let mutable discoveredKeyChunks: ChunkAddress array = Array.empty
             let claimedAddresses = HashSet<ContentBlockAddress>()
             let mutable latestDiscovery: IssueDedupeDiscoveryParameters option = None
             let mutable rejectedClaims = 0
@@ -1153,6 +1155,7 @@ type ManifestUploadSdkTests() =
                         DiscoverContentBlocks =
                             fun parameters ->
                                 requestSizes.Add parameters.KeyChunkAddresses.Length
+                                discoveredKeyChunks <- parameters.KeyChunkAddresses
                                 let requested = HashSet<ChunkAddress>(parameters.KeyChunkAddresses)
 
                                 // Like the server, return every stored block that contains any requested chunk.
@@ -1188,7 +1191,12 @@ type ManifestUploadSdkTests() =
                                 Task.FromResult(Ok(GraceReturnValue.Create discovery correlationId))
                         IssueDedupeDiscovery =
                             fun parameters ->
-                                Assert.That(parameters.KeyChunkAddresses.Length, Is.LessThanOrEqualTo(MaxDiscoveryKeyChunkAddresses))
+                                Assert.That(
+                                    parameters.KeyChunkAddresses,
+                                    Is.EqualTo(discoveredKeyChunks),
+                                    "The issued discovery must carry the chunk addresses that were just looked up."
+                                )
+
                                 latestDiscovery <- Some parameters
                                 ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
                         ClaimReuseRanges =
@@ -1239,6 +1247,7 @@ type ManifestUploadSdkTests() =
                 match result with
                 | Error error -> Assert.Fail(error.Error)
                 | Ok returnValue ->
+                    Assert.That(returnValue.ReturnValue.UsedManifestUpload, Is.True)
                     Assert.That(returnValue.ReturnValue.UploadedBlockCount, Is.Zero)
                     Assert.That(rejectedClaims, Is.Zero)
                     Assert.That(requestSizes, Is.All.LessThanOrEqualTo(MaxDiscoveryKeyChunkAddresses))
@@ -1264,7 +1273,7 @@ type ManifestUploadSdkTests() =
         }
 
     /// One block fails while others are being sent. The blocks in flight finish, no new block starts, the first failure is the
-    /// one reported even if a later block also fails, and the manifest is not finalized.
+    /// one reported even if later blocks throw or return an error, and the manifest is not finalized.
     [<Test>]
     member _.ManifestUploadStopsAtTheFirstFailedBlock() =
         task {
@@ -1325,7 +1334,9 @@ type ManifestUploadSdkTests() =
                                         do! releaseOthers.Task
 
                                         if order = 3 then
-                                            return Error(GraceError.Create "second failure" correlationId)
+                                            return failwith "later exception"
+                                        elif order = 4 then
+                                            return Error(GraceError.Create "later error" correlationId)
                                         else
                                             return
                                                 Ok(GraceReturnValue.Create (ManifestUploadSdkTests.Placement parameters.ContentBlockAddress None) correlationId)
@@ -1344,7 +1355,7 @@ type ManifestUploadSdkTests() =
                 | Error error -> Assert.That(error.Error, Is.EqualTo("first failure"))
 
                 Assert.That(started, Has.Count.EqualTo(4), "No block may start after the first failure.")
-                Assert.That(confirmed, Is.EquivalentTo([| started[0]; started[3] |]), "Blocks already in flight must finish.")
+                Assert.That(confirmed, Is.EquivalentTo([| started[0] |]), "A block already in flight must finish.")
             finally
                 if File.Exists(tempPath) then File.Delete(tempPath)
         }

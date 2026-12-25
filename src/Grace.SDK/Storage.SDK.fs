@@ -25,6 +25,7 @@ open System.Linq
 open System.Net
 open System.Net.Http
 open System.Net.Http.Json
+open System.Threading
 open System.Threading.Tasks
 open System.Text
 open Grace.Shared.Parameters.Storage
@@ -473,9 +474,16 @@ module Storage =
     /// request waits behind their bytes: three blocks of 700 KB take 17 seconds at 1 Mbps.
     let private timeToShareLink = TimeSpan.FromSeconds 60.0
 
+    /// Extra time that all attempts to upload one ContentBlock share. The Azure client tries up to six times. Every attempt may
+    /// take as long as the block's size allows, but together they get that time once, plus this allowance. A link that carries
+    /// the block has time to send it again after a dropped connection, and dead storage is reported in minutes.
+    let private contentBlockRetryAllowance = TimeSpan.FromSeconds 60.0
+
     /// Uploads an encoded ContentBlock payload directly to object storage and returns its placement metadata.
     let SaveContentBlockToObjectStorage (contentBlockAddress: ContentBlockAddress) (payload: byte array) (blobUriWithSasToken: Uri) correlationId =
         task {
+            use deadline = new CancellationTokenSource()
+
             try
                 match Current().ObjectStorageProvider with
                 | ObjectStorageProvider.Unknown -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
@@ -498,7 +506,8 @@ module Storage =
 
                     let blockBlobClient = BlockBlobClient(blobUriWithSasToken, blobClientOptions)
                     use payloadStream = new MemoryStream(payload, writable = false)
-                    let! response = blockBlobClient.UploadAsync(payloadStream)
+                    deadline.CancelAfter(httpClient.Timeout + contentBlockRetryAllowance)
+                    let! response = blockBlobClient.UploadAsync(payloadStream, cancellationToken = deadline.Token)
 
                     return Ok(GraceReturnValue.Create (contentBlockPlacementFromUri blobUriWithSasToken (Some(response.Value.ETag.ToString()))) correlationId)
                 | ObjectStorageProvider.AWSS3 -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
@@ -506,6 +515,14 @@ module Storage =
             with
             | :? RequestFailedException as ex when isExistingContentBlockUploadConflict ex ->
                 return Ok(GraceReturnValue.Create (contentBlockPlacementFromUri blobUriWithSasToken None) correlationId)
+            // The Azure client wraps a cancelled retry in an exception about its retry settings, so check the deadline instead of the type.
+            | _ when deadline.IsCancellationRequested ->
+                return
+                    Error(
+                        GraceError.Create
+                            $"Object storage did not answer in time. ContentBlock {contentBlockAddress} ({payload.Length / 1024} KB) was not uploaded."
+                            correlationId
+                    )
             | ex ->
                 let exceptionResponse = ExceptionResponse.Create ex
                 return Error(GraceError.Create (exceptionResponse.ToString()) correlationId)

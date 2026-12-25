@@ -345,13 +345,16 @@ module ManifestUpload =
         }
 
     /// Runs `send` for each item, up to `MaximumConcurrentBlocks` at once. After the first failure no further item starts.
-    /// Items already started are awaited, because the server may be recording them, and the first failure is returned.
+    /// Items already started are awaited, because the server may be recording them. The first failure is then returned, or
+    /// thrown again if it was an exception.
     let private sendConcurrently (items: 'T array) (send: 'T -> Task<GraceError option>) =
         task {
-            let failures = ConcurrentQueue<GraceError>()
+            let failures = ConcurrentQueue<Choice<GraceError, ExceptionDispatchInfo>>()
             let nextIndex = ref -1
 
-            let stop () =
+            let stopAfter failure =
+                failures.Enqueue failure
+
                 Interlocked.Exchange(nextIndex, items.Length)
                 |> ignore
 
@@ -363,19 +366,21 @@ module ManifestUpload =
                         try
                             match! send items[index] with
                             | None -> ()
-                            | Some error ->
-                                failures.Enqueue error
-                                stop ()
+                            | Some error -> stopAfter (Choice1Of2 error)
                         with
-                        | ex ->
-                            stop ()
-                            ExceptionDispatchInfo.Throw ex
+                        | ex -> stopAfter (Choice2Of2(ExceptionDispatchInfo.Capture ex))
 
                         index <- Interlocked.Increment nextIndex
                 }
 
             let! _ = Task.WhenAll(Array.init (min MaximumConcurrentBlocks items.Length) sendUntilDone)
-            return failures |> Seq.tryHead
+
+            match Seq.tryHead failures with
+            | None -> return None
+            | Some (Choice1Of2 error) -> return Some error
+            | Some (Choice2Of2 thrown) ->
+                thrown.Throw()
+                return None
         }
 
     /// Uploads a local file through injected storage callbacks, reusing claimed blocks and uploading only missing payloads.
