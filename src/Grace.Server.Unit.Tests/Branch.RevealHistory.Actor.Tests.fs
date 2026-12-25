@@ -336,10 +336,9 @@ type BranchRevealHistoryTests() =
 
             /// Answers any DirectoryVersion as a live root with the hashes the test's References carry.
             let directoryVersion (key: Guid) =
-                ActorTestHarness.dispatchProxy<IGatedDirectoryVersionActor> (fun methodInfo _ ->
-                    match methodInfo.Name with
-                    | "Get" ->
-                        let root =
+                let root =
+                    { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with
+                        DirectoryVersion =
                             Grace.Types.Common.DirectoryVersion.CreateWithHashes
                                 key
                                 ownerId
@@ -351,8 +350,12 @@ type BranchRevealHistoryTests() =
                                 (List<DirectoryVersionId>())
                                 (List<FileVersion>())
                                 0L
+                    }
 
-                        box (Task.FromResult { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = root })
+                ActorTestHarness.dispatchProxy<IGatedDirectoryVersionActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "Get" -> box (Task.FromResult root)
+                    | "GetRecursiveDirectoryVersions" -> box (Task.FromResult(Orleans.Concurrency.Immutable [| root |]))
                     | name -> failwith $"Unexpected DirectoryVersion call {name}.")
 
             let grainId name (key: Guid) = GrainId.Create(GrainType.Create name, GrainIdKeyExtensions.CreateGuidKey key)
@@ -700,6 +703,18 @@ type BranchRevealHistoryTests() =
     /// Sends one Reveal through the server's own checks, as `requestAs` does.
     let revealAs sender branch references signedIn roles rolesReadable revealAllReferences correlationId =
         requestAs (Grace.Server.Branch.revealBranch "operation" revealAllReferences) sender branch references signedIn roles rolesReadable correlationId
+
+    /// Sends one Reference Reveal to the real handler, as `requestAs` does, for a caller with one role.
+    let revealReferenceAs sender branch references role (referenceId: ReferenceId) correlationId =
+        let handler: HttpHandler =
+            fun next context ->
+                let parameters =
+                    Grace.Shared.Parameters.Branch.RevealReferenceParameters(ReferenceId = referenceId, OperationId = "reveal-operation", Reason = "accepted")
+
+                context.Request.Body <- new MemoryStream(System.Text.Encoding.UTF8.GetBytes(Grace.Shared.Utilities.serialize parameters))
+                Grace.Server.Branch.RevealReference next context
+
+        requestAs handler sender branch references true [ role ] true correlationId
 
     /// Forgets the new References and the Repository of the test before.
     [<SetUp>]
@@ -2174,5 +2189,95 @@ type BranchRevealHistoryTests() =
                     Assert.That(answer.Status, Is.EqualTo 200, answer.Body)
                     Assert.That(answer.Body, Does.Contain "revealAllReferences")
                     Assert.That(answer.Body, Does.Not.Contain $"{fst references.Head}"))
+            )
+        }
+
+    /// Issue #638, decision 7: a Reference Reveal requires a Public Repository. The same Private Reference on the same Public
+    /// Branch is revealed in a Public Repository. In a Private one the Reveal is refused, and nothing is stored or sent.
+    [<TestCase(true); TestCase(false); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AReferenceRevealRequiresAPublicRepository(publicRepository: bool) =
+        task {
+            readRepositoryType <- fun () -> if publicRepository then RepositoryType.Public else RepositoryType.Private
+            let branch = branchDocumentWith ResourceVisibility.Public []
+            let sender = RecordingServiceBusSender 0
+            let reference = stored [ created ResourceVisibility.Private ReferenceType.Promotion [] beforeReveal ]
+            let references = keyed [ reference ]
+            let! answer = revealReferenceAs sender branch references (repositoryScope, "RepositoryAdmin") (fst references.Head) "reveal"
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(answer.Status, Is.EqualTo(if publicRepository then 200 else 400), answer.Body)
+                    Assert.That(answer.Body.Contains "Reference reveal requires a Public Repository.", Is.EqualTo(not publicRepository), answer.Body)
+                    Assert.That((visibilityOf reference = ResourceVisibility.Public), Is.EqualTo publicRepository)
+                    Assert.That(reveals reference, Is.EqualTo(if publicRepository then 1 else 0))
+                    Assert.That(sender.Accepted, Has.Length.EqualTo(if publicRepository then 1 else 0)))
+            )
+        }
+
+    /// The Repository is checked last. In a Private Repository, a Reference the caller can't see still answers exactly as a
+    /// missing one, and a Reveal that was already refused for its private base keeps that answer.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.APrivateRepositoryDoesNotChangeEarlierReferenceRevealRefusals() =
+        task {
+            readRepositoryType <- fun () -> RepositoryType.Private
+            let branch = branchDocumentWith ResourceVisibility.Public []
+            let sender = RecordingServiceBusSender 0
+            let basedOn = stored [ created ResourceVisibility.Private ReferenceType.Promotion [] beforeReveal ]
+            let basedOnId = (project (eventsOf basedOn)).ReferenceId
+            let reference = stored [ created ResourceVisibility.Private ReferenceType.Promotion [ ReferenceLinkType.BasedOn basedOnId ] beforeReveal ]
+            let references = keyed [ reference; basedOn ]
+            let referenceId = fst references.Head
+            let missingId = Guid.NewGuid()
+
+            let! hidden = revealReferenceAs sender branch references (repositoryScope, "RepositoryContributor") referenceId "hidden"
+            let! missing = revealReferenceAs sender branch references (repositoryScope, "RepositoryContributor") missingId "hidden"
+            let! privateBase = revealReferenceAs sender branch references (repositoryScope, "RepositoryAdmin") referenceId "private-base"
+
+            /// An answer without the ReferenceId the caller sent and the time.
+            let comparable (answer: WrittenAnswer) (id: ReferenceId) =
+                let error = Grace.Shared.Utilities.deserialize<GraceError> answer.Body
+
+                answer.Status,
+                error.Error,
+                [
+                    for KeyValue (key, value) in error.Properties -> key, (string value).Replace(string id, "id")
+                ]
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(hidden.Status, Is.EqualTo 400, hidden.Body)
+                    Assert.That((comparable hidden referenceId = comparable missing missingId), Is.True, $"{hidden.Body} {missing.Body}")
+                    Assert.That(privateBase.Status, Is.EqualTo 400, privateBase.Body)
+                    Assert.That(privateBase.Body, Does.Contain "Reference reveal cannot disclose a private BasedOn reference.")
+                    Assert.That(reveals reference + reveals basedOn, Is.Zero)
+                    Assert.That(sender.Accepted, Is.Empty))
+            )
+        }
+
+    /// A repeat of a finished Reveal is refused while the Repository is Private, as a Branch Reveal's is. Once the Repository
+    /// is Public again, the repeat succeeds without revealing the Reference twice.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ARepeatedReferenceRevealWaitsForThePublicRepository() =
+        task {
+            let branch = branchDocumentWith ResourceVisibility.Public []
+            let sender = RecordingServiceBusSender 0
+            let reference = stored [ created ResourceVisibility.Private ReferenceType.Promotion [] beforeReveal ]
+            let references = keyed [ reference ]
+            let request correlationId = revealReferenceAs sender branch references (repositoryScope, "RepositoryAdmin") (fst references.Head) correlationId
+
+            readRepositoryType <- fun () -> RepositoryType.Public
+            let! revealed = request "reveal"
+            readRepositoryType <- fun () -> RepositoryType.Private
+            let! refused = request "repeat-private"
+            readRepositoryType <- fun () -> RepositoryType.Public
+            let! repeated = request "repeat-public"
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(revealed.Status, Is.EqualTo 200, revealed.Body)
+                    Assert.That(refused.Status, Is.EqualTo 400, refused.Body)
+                    Assert.That(refused.Body, Does.Contain "Reference reveal requires a Public Repository.")
+                    Assert.That(repeated.Status, Is.EqualTo 200, repeated.Body)
+                    Assert.That(reveals reference, Is.EqualTo 1))
             )
         }
