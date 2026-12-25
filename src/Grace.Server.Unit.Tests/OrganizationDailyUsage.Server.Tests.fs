@@ -182,11 +182,7 @@ type OrganizationDailyUsageTests() =
     [<Test>]
     member _.``verified zero stays distinct from unknown``() =
         task {
-            let zero =
-                [
-                    repositoryA, 0I
-                    repositoryB, 0I
-                ]
+            let zero = [ repositoryA, 0I; repositoryB, 0I ]
 
             let! outcome, _, _ = read "OrganizationAdmin" "success" (Some ownerId) bothRepositories zero
             Assert.That(outcome, Is.EqualTo(OrganizationDailyUsage.Total(OrganizationDailyUsage.Known 0I)))

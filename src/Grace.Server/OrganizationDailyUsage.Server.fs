@@ -39,7 +39,8 @@ module internal OrganizationDailyUsage =
             if repositories.Contains repositoryId then
                 byRepository.Add(repositoryId, byteNanoseconds)
 
-        if repositories |> Set.forall byRepository.ContainsKey then
+        if repositories
+           |> Set.forall byRepository.ContainsKey then
             repositories
             |> Seq.sumBy (fun repositoryId -> byRepository[repositoryId])
             |> Known
