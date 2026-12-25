@@ -1999,7 +1999,8 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 File.ReadAllBytes(Path.Combine(root, path))
                 |> should equal bytes)
 
-    /// Proves that one failed cache write among many stops the update after every started write has ended: no working file changes, and no wrong or temporary object stays in the cache.
+    /// Checks that one failed cache write among many rejects the update, writes no working file, and leaves only right objects in the cache when it is listed afterwards.
+    /// It does not prove that every started write had ended when the update returned.
     [<Test>]
     let ``failed cache write stops a switch and leaves only right objects`` () =
         withRepo (fun root configuration ->

@@ -1126,7 +1126,9 @@ module internal WorkingDirectoryUpdate =
 
         /// Makes sure every required object is in the cache with the right bytes before any mutable local admission fact can authorize application.
         /// Two objects never share a path, because an object's path contains its file's path and the prepared manifest refuses duplicate paths.
-        /// After a failure no new object starts. Every started one ends before this returns, because the caller then clears the prepared bytes.
+        /// Workers skip an object once they see a recorded failure. One that checked just before the failure was recorded can still be published.
+        /// Every started worker ends before this returns, because the caller then clears the prepared bytes.
+        /// Returns the recorded failure with the lowest file number. A skipped earlier file might have failed too.
         let private publishObjects
             (preparedContent: WorkingDirectoryUpdateContracts.PreparedContent)
             (objectMetadata: LocalDirectoryVersion array)
