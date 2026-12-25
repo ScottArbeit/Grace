@@ -999,7 +999,10 @@ module Repository =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose
+                       && not (parseResult |> json) then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
                     let validateIncomingParameters =
@@ -1020,7 +1023,8 @@ module Repository =
                             )
 
                         let! result =
-                            if parseResult |> hasOutput then
+                            if parseResult |> hasOutput
+                               && not (parseResult |> json) then
                                 progress
                                     .Columns(progressColumns)
                                     .StartAsync(fun progressContext ->
@@ -1035,9 +1039,13 @@ module Repository =
 
                         match result with
                         | Ok graceReturnValue ->
-                            let jsonText = JsonText(serialize graceReturnValue.ReturnValue)
-                            AnsiConsole.Write(jsonText)
-                            AnsiConsole.WriteLine()
+                            // renderOutput writes the JSON document, and Silent writes nothing.
+                            if not (parseResult |> json)
+                               && not (parseResult |> silent) then
+                                let jsonText = JsonText(serialize graceReturnValue.ReturnValue)
+                                AnsiConsole.Write(jsonText)
+                                AnsiConsole.WriteLine()
+
                             return Ok graceReturnValue |> renderOutput parseResult
                         | Error graceError -> return Error graceError |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
