@@ -504,10 +504,29 @@ module HistoryStorage =
         else
             None
 
-    /// Checks whether the history file is over one of its limits, without parsing every entry, because this runs at the
-    /// end of every recorded command. Entries can stay up to one day past the retention period, so a history that spans
-    /// the whole period is rewritten at most once a day instead of whenever one more entry expires.
-    let private needsPruning (historyConfig: UserConfiguration.HistoryConfiguration) (newest: HistoryEntry) =
+    /// Counts the bytes one line takes in the history file, including its line ending.
+    let private lineSize (line: string) =
+        int64 (
+            Encoding.UTF8.GetByteCount(line)
+            + Environment.NewLine.Length
+        )
+
+    /// The size of the byte order mark that starts the history file.
+    let private byteOrderMarkSize = int64 Encoding.UTF8.Preamble.Length
+
+    /// Checks whether a history file holding only this line would be within the size limit.
+    let private fitsSizeLimit (historyConfig: UserConfiguration.HistoryConfiguration) (line: string) =
+        historyConfig.MaxFileBytes <= 0L
+        || byteOrderMarkSize + lineSize line
+           <= historyConfig.MaxFileBytes
+
+    /// Checks whether the history file needs rewriting, without parsing every entry, because this runs at the end of every
+    /// recorded command. Entries can stay up to one day past the retention period, so a history that spans the whole period
+    /// is rewritten at most once a day instead of whenever one more entry expires.
+    ///
+    /// Only the first entry's age is checked, so the first entry must be the oldest. A command that started before every
+    /// recorded one but finished after them breaks that order, and rewriting the file sorts it again.
+    let private needsPruning (historyConfig: UserConfiguration.HistoryConfiguration) (added: HistoryEntry) =
         let historyPath = getHistoryFilePath ()
 
         try
@@ -515,100 +534,88 @@ module HistoryStorage =
              && FileInfo(historyPath).Length > historyConfig.MaxFileBytes)
             || (historyConfig.MaxEntries > 0
                 && countHistoryLines historyPath > historyConfig.MaxEntries)
-            || (match tryGetRetentionCutoff historyConfig with
-                | Some cutoff ->
-                    let pruneBefore = cutoff.Minus(Duration.FromDays(1.0))
-
-                    newest.timestampUtc < pruneBefore
-                    || tryReadFirstTimestamp historyPath
-                       |> Option.exists (fun timestamp -> timestamp < pruneBefore)
-                | None -> false)
+            || (match tryGetRetentionCutoff historyConfig, tryReadFirstTimestamp historyPath with
+                | Some cutoff, Some first ->
+                    first < cutoff.Minus(Duration.FromDays(1.0))
+                    || added.timestampUtc < first
+                | _ -> false)
         with
         // Another program has the file open. The next command checks again.
         | :? IOException -> false
 
-    /// Rewrites the history file with the newest entries that fit its limits. When the file is over its entry or size limit,
-    /// this keeps 90% of that limit, so the following commands don't each have to rewrite the file again.
+    /// Rewrites the history file, oldest entry first, with the newest entries that fit its limits. When the entries are over
+    /// the entry or size limit, this keeps 90% of that limit, so the following commands don't each have to rewrite the file
+    /// again. The newest entry can use the whole size limit.
     let private pruneHistory (historyConfig: UserConfiguration.HistoryConfiguration) =
-        let fileLength = FileInfo(getHistoryFilePath ()).Length
         let entries = (readHistoryEntries ()).Entries
+        let cutoff = tryGetRetentionCutoff historyConfig
 
-        let retained =
-            match tryGetRetentionCutoff historyConfig with
-            | Some cutoff ->
-                entries
-                |> List.filter (fun entry -> entry.timestampUtc >= cutoff)
-            | None -> entries
+        let lines =
+            entries
+            |> List.filter (fun entry ->
+                cutoff
+                |> Option.forall (fun cutoff -> entry.timestampUtc >= cutoff))
             |> List.sortBy (fun entry -> entry.timestampUtc)
+            |> List.map (fun entry -> JsonSerializer.Serialize(entry, jsonlOptions))
+            |> List.filter (fitsSizeLimit historyConfig)
             |> List.toArray
 
         let entriesToKeep =
             if historyConfig.MaxEntries > 0
-               && retained.Length > historyConfig.MaxEntries then
+               && lines.Length > historyConfig.MaxEntries then
                 historyConfig.MaxEntries
                 - historyConfig.MaxEntries / 10
             else
-                retained.Length
+                lines.Length
 
         let bytesToKeep =
-            if historyConfig.MaxFileBytes <= 0L then
-                Int64.MaxValue
-            elif fileLength > historyConfig.MaxFileBytes then
+            if historyConfig.MaxFileBytes > 0L
+               && byteOrderMarkSize + Array.sumBy lineSize lines > historyConfig.MaxFileBytes then
                 historyConfig.MaxFileBytes
                 - historyConfig.MaxFileBytes / 10L
             else
-                historyConfig.MaxFileBytes
+                Int64.MaxValue
 
-        // Walk back from the newest entry. The stack then yields the kept lines oldest first. An entry that is larger than the
-        // whole limit is skipped, so it doesn't push out every other entry.
-        let lines = Stack<string>()
-        let mutable bytes = int64 Encoding.UTF8.Preamble.Length
-        let mutable index = retained.Length - 1
+        let newest = lines.Length - 1
+        let mutable first = lines.Length
+        let mutable bytes = byteOrderMarkSize
 
-        while index >= 0 && lines.Count < entriesToKeep do
-            let line = JsonSerializer.Serialize(retained[index], jsonlOptions)
-
-            let lineBytes =
-                int64 (
-                    Encoding.UTF8.GetByteCount(line)
-                    + Environment.NewLine.Length
-                )
-
-            if bytes + lineBytes <= bytesToKeep then
-                lines.Push(line)
-                bytes <- bytes + lineBytes
-                index <- index - 1
-            elif lineBytes > bytesToKeep then
-                index <- index - 1
-            else
-                index <- -1
+        while first > 0
+              && lines.Length - first < entriesToKeep
+              && (first > newest
+                  || bytes + lineSize lines[first - 1] <= bytesToKeep) do
+            first <- first - 1
+            bytes <- bytes + lineSize lines[first]
 
         // The caller has just added an entry, so reading none means the file couldn't be read. Leave it alone.
-        if not entries.IsEmpty then writeHistoryLines lines
+        if not entries.IsEmpty then writeHistoryLines lines[first..]
 
-    /// Adds one entry to the end of the history file, then prunes the file if it is over a limit.
+    /// Adds one entry to the end of the history file, then prunes the file if it is over a limit. An entry too large for the
+    /// size limit is not recorded.
     let private appendHistoryEntry (entry: HistoryEntry) (historyConfig: UserConfiguration.HistoryConfiguration) =
-        ensureHistoryDirectory ()
-        let historyPath = getHistoryFilePath ()
         let json = JsonSerializer.Serialize(entry, jsonlOptions)
 
-        do
-            use stream = new FileStream(historyPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read)
+        if fitsSizeLimit historyConfig json then
+            ensureHistoryDirectory ()
+            let historyPath = getHistoryFilePath ()
 
-            // A command that was killed while writing leaves a partial last line. End it, so only that entry is lost.
-            let endsMidLine =
-                stream.Length > 0L
-                && (stream.Seek(-1L, SeekOrigin.End) |> ignore
-                    stream.ReadByte() <> int '\n')
+            do
+                use stream = new FileStream(historyPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read)
 
-            stream.Seek(0L, SeekOrigin.End) |> ignore
-            use writer = new StreamWriter(stream, Encoding.UTF8)
-            if endsMidLine then writer.WriteLine()
-            writer.WriteLine(json)
-            writer.Flush()
-            stream.Flush(true)
+                // A command that was killed while writing leaves a partial last line. End it, so only that entry is lost.
+                let endsMidLine =
+                    stream.Length > 0L
+                    && (stream.Seek(-1L, SeekOrigin.End) |> ignore
+                        stream.ReadByte() <> int '\n')
 
-        if needsPruning historyConfig entry then pruneHistory historyConfig
+                stream.Seek(0L, SeekOrigin.End) |> ignore
+                use writer = new StreamWriter(stream, Encoding.UTF8)
+                if endsMidLine then writer.WriteLine()
+                writer.WriteLine(json)
+                writer.Flush()
+                stream.Flush(true)
+
+            if needsPruning historyConfig entry then pruneHistory historyConfig
 
     /// Tries to map get top level command and returns a GraceError instead of throwing on unsupported input.
     let private tryGetTopLevelCommand (tokens: string array) =
