@@ -1131,6 +1131,158 @@ module LibraryBaselineTests =
             )
         }
 
+    /// The user saves while changes arrive, and nothing has captured those saves yet. Each incoming change must capture the
+    /// saves at the paths it touches before it acts: at the item's current path, at its new path, anywhere inside its
+    /// folder, and whatever case the name on disk has. Nothing captures first here, so the change's own check has to.
+    [<TestCase("folder delete")>]
+    [<TestCase("folder rename")>]
+    [<TestCase("file delete, other case on disk")>]
+    [<TestCase("file rename onto a new local file")>]
+    let ``an incoming change captures unsynced saves at the paths it touches before it acts`` (scenario: string) =
+        task {
+            let! fixture = fixture ()
+            let configuration = fixture.Configuration
+            do! LibraryBaseline.startWith ignore fixture.Remote configuration
+            do! resume ignore fixture
+            finishOnboarding configuration.GraceStatusFile (state fixture)
+
+            let file = fixture.Pages[0].Items[0]
+            let inner = fixture.Pages[1].Items[0]
+            let outer = fixture.Pages[2].Items[0]
+
+            let onDisk (relative: string) = Path.Combine(configuration.RootDirectory, relative.Replace('/', Path.DirectorySeparatorChar))
+
+            /// Builds another copy's accepted change of an item at `cursor`.
+            let change kind cursor (item: LibraryItemDto) =
+                {
+                    OperationId = Guid.NewGuid()
+                    ChangeKind = kind
+                    AcceptedAt = getCurrentInstant ()
+                    AcceptedBy = "another copy"
+                    LibraryCatalogVersion = fixture.Catalog.Value.Version
+                    Item = { item with LastChangeCursor = cursor }
+                    Conflict = None
+                }
+
+            /// Builds the change another copy's delete of an item journals.
+            let deleted cursor (item: LibraryItemDto) =
+                change
+                    ChangeKind.Delete
+                    cursor
+                    { item with
+                        Namespace = None
+                        Content = None
+                        ContentRevision = None
+                        Tombstone =
+                            Some
+                                {
+                                    DeletedAt = getCurrentInstant ()
+                                    DeletedBy = "another copy"
+                                    DeleteCursor = cursor
+                                    LastNamespace = item.Namespace.Value
+                                    LastContentVersionId =
+                                        item.Content
+                                        |> Option.map (fun content -> content.ContentVersionId)
+                                }
+                    }
+
+            /// Builds the change another copy's rename of an item journals.
+            let renamed cursor name (item: LibraryItemDto) =
+                change ChangeKind.Rename cursor { item with Namespace = Some { item.Namespace.Value with Name = name; NamespaceVersion = Guid.NewGuid() } }
+
+            // Each save's path and text, the changes that arrive, whether they all apply, and where the saves end up.
+            let saves, changes, applies, kept =
+                match scenario with
+                | "folder delete" ->
+                    let saves =
+                        [
+                            "Library/one/two/selected.bin", "edited"
+                            "Library/one/two/new.txt", "new"
+                        ]
+
+                    saves,
+                    [
+                        deleted "file-delete" file
+                        deleted "inner-delete" inner
+                    ],
+                    true,
+                    saves
+                | "folder rename" ->
+                    [
+                        "Library/one/two/selected.bin", "edited"
+                        "Library/one/two/new.txt", "new"
+                    ],
+                    [ renamed "outer-rename" "moved" outer ],
+                    true,
+                    [
+                        "Library/moved/two/selected.bin", "edited"
+                        "Library/moved/two/new.txt", "new"
+                    ]
+                | "file delete, other case on disk" ->
+                    File.Delete(target fixture)
+
+                    let saves =
+                        [
+                            "Library/one/two/SELECTED.bin", "edited"
+                        ]
+
+                    saves, [ deleted "file-delete" file ], true, saves
+                | _ ->
+                    // The rename then needs the file's bytes, which this server doesn't have, so it stops after its check.
+                    let saves = [ "Library/one/two/taken.txt", "new" ]
+
+                    saves,
+                    [
+                        renamed "file-rename" "taken.txt" file
+                    ],
+                    false,
+                    saves
+
+            for path, text in saves do
+                File.WriteAllText(onDisk path, text)
+
+            do!
+                withCatalogServer
+                    (fun () -> fixture.Catalog.Value)
+                    (fun () ->
+                        task {
+                            let mutable stopped = false
+
+                            try
+                                for incoming in changes do
+                                    do! LibrarySynchronization.applyChangeWith ignore configuration "incoming" (state fixture) incoming
+                            with
+                            | _ when not applies -> stopped <- true
+
+                            Assert.That(stopped, Is.EqualTo(not applies))
+                        })
+
+            let captured =
+                operations fixture
+                |> Array.filter (fun operation ->
+                    operation.Direction = "local"
+                    && not operation.Terminal)
+                |> Array.map (fun operation -> operation.SourcePath, operation.SourceObject.Value.Content.Sha256Hash)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        captured,
+                        Is.EquivalentTo(
+                            saves
+                            |> List.map (fun (path, text) ->
+                                path,
+                                (LibraryFilesystem.content (Encoding.UTF8.GetBytes text))
+                                    .Sha256Hash)
+                        ),
+                        "Every save is captured once, at the path and in the case it had on disk."
+                    )
+
+                    for path, text in kept do
+                        Assert.That(File.ReadAllText(onDisk path), Is.EqualTo(text), path))
+            )
+        }
+
     /// When the baseline's download window expires after a Library was added, the restart takes the larger catalog and
     /// creates the new folder. Nothing is installed before a restart, so nothing is lost.
     [<Test>]

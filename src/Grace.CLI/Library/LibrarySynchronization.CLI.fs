@@ -228,23 +228,20 @@ module internal LibrarySynchronization =
             |> Option.map (fun path -> path + "/" + tombstone.LastNamespace.Name))
 
     /// Captures the exact materialized item and parent chain used to choose an effect.
-    let private ancestry (items: LibraryItemDto array) (item: LibraryItemDto) =
+    let private ancestryWith (tryFind: Guid -> LibraryItemDto option) (item: LibraryItemDto) =
         /// Retains every materialized parent whose namespace determines the target path.
         let rec parents (parent: LibraryParentDto) =
             match parent.ItemId with
             | None -> []
             | Some id ->
                 let previous =
-                    items
-                    |> Array.find (fun value -> value.ItemId = id)
+                    tryFind id
+                    |> Option.defaultWith (fun () -> invalidOp "Materialized Library parent is missing.")
 
                 previous
                 :: parents previous.Namespace.Value.Parent
 
-        let prior =
-            items
-            |> Array.tryFind (fun value -> value.ItemId = item.ItemId)
-            |> Option.toList
+        let prior = tryFind item.ItemId |> Option.toList
 
         let ns =
             item.Namespace
@@ -258,6 +255,21 @@ module internal LibrarySynchronization =
              |> Option.map (fun value -> parents value.Parent)
              |> Option.defaultValue [])
         |> List.toArray
+
+    /// Captures the chain from the materialized snapshot.
+    let private ancestry (items: LibraryItemDto array) =
+        ancestryWith (fun id ->
+            items
+            |> Array.tryFind (fun item -> item.ItemId = id))
+
+    /// Captures the chain as it's saved now, reading only its own rows, on every call.
+    let private savedAncestry (configuration: GraceConfiguration) item =
+        use connection = openConnection configuration.GraceStatusFile
+
+        item
+        |> ancestryWith (fun id ->
+            tryReadItemWith connection configuration.RepositoryId id
+            |> Option.filter (fun saved -> saved.ItemId = id))
 
     /// Builds a complete-byte comparison key from an accepted content descriptor.
     let private contentFingerprint (content: LibraryContentVersionDto) = $"{content.Blake3Hash}:{content.Sha256Hash}:{content.Size}"
@@ -1004,8 +1016,9 @@ module internal LibrarySynchronization =
     /// and protected; already-captured positive sources and exact submitted requests are retained. A save of a deleted
     /// file stays on disk and is captured as an edit that brings the item back (#1143), and is never captured again as an
     /// edit of another file arriving at its path (#1164). `compose` gives decomposed names
-    /// their composed spelling first (#1133); tests pass one that changes the folder after it runs.
-    let internal captureSavedAfter compose afterInsert (configuration: GraceConfiguration) =
+    /// their composed spelling first (#1133); tests pass one that changes the folder after it runs. `includes` chooses the
+    /// entries to check by repository-relative path, so an incoming change reads only the files it can affect.
+    let private captureSavedWhere (includes: string -> bool) compose afterInsert (configuration: GraceConfiguration) =
         compose configuration
         let current = state configuration
         let items = readItems configuration.GraceStatusFile configuration.RepositoryId
@@ -1156,8 +1169,14 @@ module internal LibrarySynchronization =
             if not (Directory.Exists(root)) then
                 invalidOp "A participating Library root is missing."
 
+            let relativePath (path: string) =
+                Path
+                    .GetRelativePath(configuration.RootDirectory, path)
+                    .Replace('\\', '/')
+
             let paths =
                 Directory.GetFileSystemEntries(root, "*", SearchOption.AllDirectories)
+                |> Array.filter (relativePath >> includes)
                 |> Array.sortBy (fun path -> path.Length, path)
 
             for path in paths do
@@ -1166,15 +1185,8 @@ module internal LibrarySynchronization =
                        .HasFlag(FileAttributes.ReparsePoint) then
                     invalidOp "Library synchronization does not follow reparse points."
 
-                let relative =
-                    Path
-                        .GetRelativePath(configuration.RootDirectory, path)
-                        .Replace('\\', '/')
-
-                let parentRelative =
-                    Path
-                        .GetRelativePath(configuration.RootDirectory, Path.GetDirectoryName(path))
-                        .Replace('\\', '/')
+                let relative = relativePath path
+                let parentRelative = relativePath (Path.GetDirectoryName(path))
 
                 let parent =
                     // A name that turned decomposed after composing ran waits for the next capture to compose it, so no
@@ -1368,6 +1380,26 @@ module internal LibrarySynchronization =
                     | LibraryFilesystem.CaptureSourceLocked -> lockedPaths <- relative :: lockedPaths
 
         { Captured = captured; LeftForNextCapture = leftForNextCapture || not lockedPaths.IsEmpty; LockedPaths = List.rev lockedPaths }
+
+    /// Captures saved changes anywhere in the participating Libraries (captureSavedWhere).
+    let internal captureSavedAfter compose afterInsert configuration = captureSavedWhere (fun _ -> true) compose afterInsert configuration
+
+    /// Captures saves an incoming change could replace, move or delete: at its current and new paths and everything
+    /// inside them, whichever kind of entry is there and whatever case its name has. The folders above both paths are
+    /// included so a reparse point there still stops the change. Saves elsewhere stay on disk for the run's last capture.
+    let private captureSavedAt (paths: string list) configuration =
+        let atOrInside (outer: string) (inner: string) =
+            pathsEqual outer inner
+            || inner.StartsWith(outer + "/", StringComparison.OrdinalIgnoreCase)
+
+        let affected relative =
+            paths
+            |> List.exists (fun path ->
+                atOrInside path relative
+                || atOrInside relative path)
+
+        captureSavedWhere affected (composeNamesWith ignore) ignore configuration
+        |> ignore
 
     /// Captures saved changes after giving decomposed names their composed spelling (#1133), and says whether it left
     /// anything for the next capture.
@@ -1799,7 +1831,6 @@ module internal LibrarySynchronization =
         task {
             cancellationToken.ThrowIfCancellationRequested()
             do! checkCatalog configuration correlationId expected
-            captureSaved configuration |> ignore
             let items = readItems configuration.GraceStatusFile configuration.RepositoryId
 
             let previous =
@@ -1820,6 +1851,7 @@ module internal LibrarySynchronization =
                 |> Option.defaultValue targetRelative
 
             let priorTarget = fullPath configuration priorPath
+            captureSavedAt [ targetRelative; priorPath ] configuration
 
             // Changes are pulled only after the copy has switched to the server's catalog, so a change whose Library root
             // isn't selected belongs to a Library removed since. Stop before anything durable or on disk changes: applying
@@ -2046,15 +2078,16 @@ module internal LibrarySynchronization =
                        || expected.AppliedCursor <> operation.ExpectedCursor then
                         invalidOp "Library catalog or predecessor changed before filesystem effects."
 
-                    if ancestry (readItems configuration.GraceStatusFile configuration.RepositoryId) change.Item
+                    if savedAncestry configuration change.Item
                        <> operation.ExpectedAncestry then
                         invalidOp "Library materialized ancestry changed before filesystem effects."
 
-                    let persisted =
-                        readOperations configuration.GraceStatusFile configuration.RepositoryId
-                        |> Array.find (fun value -> value.OperationId = operation.OperationId)
+                    let persisted = tryReadOperation configuration.GraceStatusFile configuration.RepositoryId operation.OperationId
 
-                    if serialize persisted <> serialize operation then
+                    if
+                        persisted |> Option.map serialize
+                        <> Some(serialize operation)
+                    then
                         invalidOp "Library exact operation changed before filesystem effects."
 
                     requireTargetUnobstructed ()
