@@ -1571,8 +1571,9 @@ module Branch =
             | Error error -> return Error error
         }
 
-    /// Saves the working directory's changes and creates one Reference from them. Every output mode runs these same steps;
-    /// the mode decides only whether progress is shown.
+    /// Saves the working directory's changes and creates one Reference from them. Every output mode runs these same steps.
+    /// Normal and Verbose print progress and errors about single files as they happen. The other modes print only their
+    /// result, so there an error about a single file stops the save before it creates a Reference.
     let private createReferenceHandler (parseResult: ParseResult) (message: string) (command: CreateReferenceCommand) (commandType: string) =
         task {
             try
@@ -1597,6 +1598,15 @@ module Branch =
                             (getCorrelationId parseResult)
 
                     use _libraryPolicy = beginLibraryPolicy libraries
+
+                    let fileErrors = ConcurrentQueue<string>()
+                    use _fileErrors = if parseResult |> hasOutput then null else collectFileErrors fileErrors
+
+                    /// Stops the save if a step gathered errors about single files.
+                    let stopOnFileErrors () =
+                        if not fileErrors.IsEmpty then
+                            let details = String.Join(Environment.NewLine, fileErrors |> Seq.distinct)
+                            raise (SaveStopped(GraceError.Create $"No {commandType} was created. {details}" (getCorrelationId parseResult)))
 
                     //let sha256Bytes = SHA256.HashData(Encoding.ASCII.GetBytes(rnd.NextInt64().ToString("x8")))
                     //let sha256Hash = Seq.fold (fun (sb: StringBuilder) currentByte ->
@@ -1648,13 +1658,16 @@ module Branch =
                                         let! differences = scanForDifferences previousGraceStatus
                                         localDifferences <- differences
                                         //logToAnsiConsole Colors.Verbose $"differences: {serialize differences}"
+                                        stopOnFileErrors ()
                                         let! newFileVersions = copyUpdatedFilesToObjectCache t1 differences
+                                        stopOnFileErrors ()
                                         //logToAnsiConsole Colors.Verbose $"newFileVersions: {serialize newFileVersions}"
                                         t1.Value <- 100.0
 
                                         t2.StartTask() // Create new directory versions.
 
                                         let! (updatedGraceStatus, newDirectoryVersions) = getNewGraceStatusAndDirectoryVersions previousGraceStatus differences
+                                        stopOnFileErrors ()
 
                                         newGraceStatus <- updatedGraceStatus
 
@@ -1692,7 +1705,9 @@ module Branch =
 
                                             match! uploadFilesToObjectStorage getUploadMetadataForFilesParameters with
                                             | Ok returnValue -> uploadedFileVersions <- returnValue.ReturnValue
-                                            | Error error -> raise (InvalidOperationException($"Error uploading files to object storage: {error.Error}"))
+                                            | Error error ->
+                                                stopOnFileErrors ()
+                                                raise (InvalidOperationException($"Error uploading files to object storage: {error.Error}"))
 
                                             lastFileUploadInstant <- getCurrentInstant ()
 
