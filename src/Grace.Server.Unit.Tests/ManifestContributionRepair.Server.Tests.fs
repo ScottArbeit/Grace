@@ -1092,6 +1092,63 @@ type ManifestContributionRepairServerTests() =
             Assert.That(repaired.Message, Does.Contain "Refused to lower")
         }
 
+    /// Issue #1159: a repair that refused to lower a count never reports VerifiedComplete, even when the count matches its
+    /// relationships by the final diagnosis. Here a Save had counted the manifest without writing its relationship. It then
+    /// finished, and its DirectoryVersion was deleted, before the final diagnosis. The refused repair verified nothing.
+    [<Test>]
+    member _.RefusedRepairStaysIncompleteWhenTheFinalDiagnosisIsClean() =
+        task {
+            let source = directoryVersionDto rootDirectoryVersionId Array.empty true
+
+            let relationships =
+                HashSet<ExactRelationship>(
+                    [
+                        manifestRelationship rootDirectoryVersionId
+                    ]
+                )
+
+            let mutable counter = logicalCounter 2L 7L
+
+            let diagnosisDeps = diagnosisDependencies ReferenceDto.Default (Map.ofList [ rootDirectoryVersionId, source ]) relationships (fun () -> counter)
+
+            let selector = DiagnosisSelector.DirectoryVersionId(rootDirectoryVersionId, None)
+            let! signed = diagnose diagnosisDeps selector
+            let outcomes = ResizeArray<DiagnosisOutcome>()
+
+            let dependencies =
+                {
+                    DiagnoseCurrent =
+                        fun _ _ _ ->
+                            task {
+                                // The first diagnosis checks the signed evidence. The second is the final one.
+                                if outcomes.Count = 1 then counter <- logicalCounter 1L 9L
+
+                                let! current = diagnose diagnosisDeps selector
+                                outcomes.Add current.Outcome
+                                return current
+                            }
+                    ApplyAction = fun _ _ action _ -> invalidOp $"The refused repair ran {action.Action.Kind}."
+                }
+
+            let! repaired = repairWith dependencies "2026-12-25T12:02:00Z" "corr-refused-clean" CancellationToken.None (readBound 20) signed true
+
+            Assert.That(
+                outcomes.ToArray(),
+                Is.EqualTo(
+                    [|
+                        DiagnosisOutcome.IncompleteRetain
+                        DiagnosisOutcome.VerifiedComplete
+                    |]
+                    :> obj
+                ),
+                "The final diagnosis must be clean."
+            )
+
+            Assert.That(repaired.Outcome, Is.EqualTo RepairOutcome.IncompleteRetain, repaired.Message)
+            Assert.That(repaired.AppliedActions, Is.Empty)
+            Assert.That(repaired.Message, Does.Contain "Refused to lower")
+        }
+
     /// Verifies duplicate actions, oversized plans, and rebuilt-zero counter repair are rejected before execution.
     [<Test>]
     member _.PlanValidationRejectsDuplicatesOversizeAndRebuiltZero() =
