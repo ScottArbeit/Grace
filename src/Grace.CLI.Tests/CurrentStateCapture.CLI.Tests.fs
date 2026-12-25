@@ -340,6 +340,117 @@ module CurrentStateCaptureCliTests =
 
         updatedStatus, uploadedDirectoryVersions
 
+    /// Saves an edit to `src/edited.txt` with the steps of a branch save, and returns local status as the next command reads it.
+    /// `duringUpload` runs after the save hashed its files and before it finished.
+    let private saveEditAndReadStatus root (duringUpload: unit -> unit) =
+        let write name (contents: string) (lastWriteTimeUtc: DateTime) =
+            let path = Path.Combine(root, "src", name)
+            File.WriteAllText(path, contents)
+            File.SetLastWriteTimeUtc(path, lastWriteTimeUtc)
+
+        Directory.CreateDirectory(Path.Combine(root, "src"))
+        |> ignore
+
+        let firstWrite = DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc)
+        write "edited.txt" "first" firstWrite
+        write "unchanged.txt" "unchanged" (firstWrite.AddMinutes(1.0))
+
+        let previousStatus =
+            (createNewGraceStatusFile GraceStatus.Default parseResult)
+                .GetAwaiter()
+                .GetResult()
+
+        write "edited.txt" "second" (firstWrite.AddMinutes(2.0))
+
+        let differences =
+            (scanForDifferences previousStatus)
+                .GetAwaiter()
+                .GetResult()
+
+        let updatedStatus, newDirectoryVersions =
+            (getNewGraceStatusAndDirectoryVersions previousStatus differences)
+                .GetAwaiter()
+                .GetResult()
+
+        duringUpload ()
+
+        applyUploadedFileVersionsToDirectoryVersions Array.empty<FileVersion> newDirectoryVersions
+        |> ignore
+
+        (writeGraceStatusFile (syncGraceStatusRootDirectoryHash updatedStatus))
+            .GetAwaiter()
+            .GetResult()
+        |> ignore
+
+        (readGraceStatusFile ()).GetAwaiter().GetResult()
+
+    /// Scans the working tree of a temporary repository. The scan answers with an error when it has to read a file it can't open.
+    let private scanReadOnly (configuration: GraceConfiguration) status =
+        let scanInput: WorkingTreeScanInput =
+            {
+                RootDirectory = configuration.RootDirectory
+                GraceDirectory = configuration.GraceDirectory
+                GraceStatusFile = configuration.GraceStatusFile
+                DirectoryIgnoreEntries = Array.empty
+                FileIgnoreEntries = Array.empty
+                Libraries = Array.empty
+            }
+
+        match (scanWorkingTreeForDifferencesReadOnly scanInput status)
+            .GetAwaiter()
+            .GetResult()
+            with
+        | Ok differences ->
+            differences
+            |> Seq.map (fun difference -> difference.DifferenceType, difference.RelativePath)
+            |> Seq.toArray
+        | Error error -> failwith $"The scan read a file: {error}"
+
+    /// After a save, a scan opens no unchanged file, and still finds an edit made later.
+    [<Test>]
+    let ``scan after a save reads no unchanged file and finds a later edit`` () =
+        withTempRepo (fun root configuration ->
+            let status = saveEditAndReadStatus root ignore
+            let edited = Path.Combine(root, "src", "edited.txt")
+            let unchanged = Path.Combine(root, "src", "unchanged.txt")
+
+            let whileLocked =
+                use _edited = new FileStream(edited, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                use _unchanged = new FileStream(unchanged, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                scanReadOnly configuration status
+
+            Assert.That(whileLocked, Is.Empty)
+
+            File.WriteAllText(unchanged, "edited later")
+
+            Assert.That(
+                scanReadOnly configuration status,
+                Is.EqualTo<_ array>(
+                    [|
+                        DifferenceType.Change, RelativePath "src/unchanged.txt"
+                    |]
+                )
+            ))
+
+    /// Edits made while a save uploads aren't in that save, so the next scan must find them.
+    [<Test>]
+    let ``scan after a save finds edits made during the upload`` () =
+        withTempRepo (fun root configuration ->
+            let status =
+                saveEditAndReadStatus root (fun () ->
+                    File.WriteAllText(Path.Combine(root, "src", "edited.txt"), "third")
+                    File.WriteAllText(Path.Combine(root, "src", "unchanged.txt"), "edited during the upload"))
+
+            Assert.That(
+                scanReadOnly configuration status,
+                Is.EquivalentTo(
+                    [|
+                        DifferenceType.Change, RelativePath "src/edited.txt"
+                        DifferenceType.Change, RelativePath "src/unchanged.txt"
+                    |]
+                )
+            ))
+
     /// Checks that Save records the size of the content it hashes, including when a file link has zero length on Windows.
     [<TestCase(false)>]
     [<TestCase(true)>]

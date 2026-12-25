@@ -2475,10 +2475,17 @@ module Services =
                 let lastWriteTimeUtc = localDirectoryVersion.LastWriteTimeUtc
                 let uploadedLocalDirectoryVersion = uploadedDirectoryVersion.ToLocalDirectoryVersion lastWriteTimeUtc
 
+                // Keep each file's write time as read before its content was hashed, so the next scan opens only files written since.
+                // The uploaded files were built from these local files, in the same order.
+                let filesWithRecordedWriteTimes =
+                    Seq.zip uploadedLocalDirectoryVersion.Files localDirectoryVersion.Files
+                    |> Seq.map (fun (uploadedFile, recordedFile) -> { uploadedFile with LastWriteTimeUtc = recordedFile.LastWriteTimeUtc })
+                    |> List<LocalFileVersion>
+
                 localDirectoryVersion.Sha256Hash <- uploadedLocalDirectoryVersion.Sha256Hash
                 localDirectoryVersion.Blake3Hash <- uploadedLocalDirectoryVersion.Blake3Hash
                 localDirectoryVersion.Directories <- uploadedLocalDirectoryVersion.Directories
-                localDirectoryVersion.Files <- uploadedLocalDirectoryVersion.Files
+                localDirectoryVersion.Files <- filesWithRecordedWriteTimes
                 localDirectoryVersion.Size <- uploadedLocalDirectoryVersion.Size
 
         List<DirectoryVersion>(uploadedDirectoryVersions)
