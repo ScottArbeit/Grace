@@ -136,6 +136,7 @@
     <Compile Include="WorkItem.Server.Tests.fs" />
     <Compile Include="WorkItem.Attachments.Tests.fs" />
     <Compile Include="WorkItem.SummaryRetry.Silo.Tests.fs" />
+    <Compile Include="WorkItem.CreateRace.Silo.Tests.fs" />
     <Compile Include="Artifact.DeletionRetry.Silo.Tests.fs" />
     <Compile Include="WorkItem.Comments.Silo.Tests.fs" />
     <Compile Include="PersonalAccessToken.LastUsed.Silo.Tests.fs" />
