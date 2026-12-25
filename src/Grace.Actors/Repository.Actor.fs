@@ -324,14 +324,25 @@ module Repository =
                             repositoryDto
                             |> RepositoryDto.UpdateDto repositoryEvent
 
-                    /// Adds the Repository creation step that failed to the original error, and keeps the original exception.
+                    /// Adds the Repository creation step that failed to the original error message. The exception goes only to the
+                    /// server's log, because callers receive this error as JSON and an exception can carry private values.
                     let processGraceError (repositoryError: RepositoryError) repositoryEvent previousGraceError =
-                        let graceError =
+                        log.LogError(
+                            "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Creation of repository {RepositoryId} stopped: {RepositoryError}. {Error} Exception details: {Exception}",
+                            getCurrentInstantExtended (),
+                            getMachineName,
+                            repositoryEvent.Metadata.CorrelationId,
+                            repositoryDto.RepositoryId,
+                            getDiscriminatedUnionCaseName repositoryError,
+                            previousGraceError.Error,
+                            serialize previousGraceError.Exception
+                        )
+
+                        Error(
                             GraceError.Create
                                 $"{getErrorMessage repositoryError}{Environment.NewLine}{previousGraceError.Error}"
                                 repositoryEvent.Metadata.CorrelationId
-
-                        Error { graceError with Exception = previousGraceError.Exception }
+                        )
 
                     // If we're creating a repository, we need to create the default branch, the initial promotion, and the initial directory.
                     //   Otherwise, just pass the event through.

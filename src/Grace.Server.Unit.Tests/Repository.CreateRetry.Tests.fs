@@ -8,6 +8,7 @@ open Grace.Types.DirectoryVersion
 open Grace.Types.Events
 open Grace.Types.Reference
 open Grace.Types.Repository
+open Microsoft.Extensions.Logging
 open NUnit.Framework
 open Orleans
 open Orleans.Runtime
@@ -22,6 +23,9 @@ open System.Threading.Tasks
 /// The Library catalog and the Service Bus sender are test doubles.
 [<NonParallelizable>]
 type RepositoryCreateRetryTests() =
+
+    /// Made-up text in the storage exception. It stands for private values that a real exception message could carry.
+    let privateDetail = "AccountKey=synthetic-1777"
 
     /// An empty event document. Each activation reads a new copy of the last committed events.
     let document () =
@@ -41,14 +45,31 @@ type RepositoryCreateRetryTests() =
 
         let failOnce _ =
             if Interlocked.Decrement(&failures.contents) = 0 then
-                raise (TimeoutException "The test's storage failed this write.")
+                raise (TimeoutException $"The test's storage failed this write. {privateDetail}")
 
         if replyLost then
             store.AfterCommit <- failOnce
         else
             store.BeforeCommit <- failOnce
 
-    /// The first create reports the save that failed and stops there. The same create, sent again to new activations with
+    /// Keeps every error the actors log.
+    let recordingLoggers (errors: ConcurrentQueue<string>) =
+        let logger =
+            { new ILogger with
+                member _.BeginScope _ = null
+                member _.IsEnabled _ = true
+
+                member _.Log(level, _, state, ex, format) = if level = LogLevel.Error then errors.Enqueue(format.Invoke(state, ex))
+            }
+
+        { new ILoggerFactory with
+            member _.CreateLogger _ = logger
+            member _.AddProvider _ = ()
+            member _.Dispose() = ()
+        }
+
+    /// The first create reports the save that failed and stops there. The caller gets the typed error, and only the server's
+    /// log gets the exception. The same create, sent again to new activations with
     /// the same or a new CorrelationId, completes the Repository with one Branch, one DirectoryVersion and one Promotion.
     [<TestCase("DirectoryVersion", false, "create")>]
     [<TestCase("DirectoryVersion", false, "create-again")>]
@@ -74,6 +95,7 @@ type RepositoryCreateRetryTests() =
 
             // Every Branch and DirectoryVersion command that Repository creation sent, and each one's answer.
             let commands = ConcurrentQueue<string * GraceResult<string>>()
+            let loggedErrors = ConcurrentQueue<string>()
             let grainId name (key: Guid) = GrainId.Create(GrainType.Create name, GrainIdKeyExtensions.CreateGuidKey key)
 
             let exactRelationships =
@@ -154,7 +176,7 @@ type RepositoryCreateRetryTests() =
                     let answer = ref (Error GraceError.Default: GraceResult<string>)
 
                     do!
-                        ActorTestHarness.withActorContext factory.Value (fun () ->
+                        ActorTestHarness.withActorContextLogging factory.Value (recordingLoggers loggedErrors) (fun () ->
                             task {
                                 let previousProvider = Grace.Actors.Context.actorStateStorageProvider
                                 let restoreSender = ServiceBusPublishers.redirect (RecordingServiceBusSender 0)
@@ -204,9 +226,24 @@ type RepositoryCreateRetryTests() =
 
             match first, snd (Array.last sent) with
             | Error reported, Error cause ->
-                Assert.That(cause.Exception.Message, Does.Contain "The test's storage failed this write.")
+                Assert.That(cause.Exception.Message, Does.Contain privateDetail)
                 Assert.That(reported.Error, Is.EqualTo $"{getErrorMessage failedStep}{Environment.NewLine}{cause.Error}")
-                Assert.That(reported.Exception, Is.EqualTo cause.Exception)
+
+                // The route writes this error as JSON with the same options.
+                let response = Grace.Shared.Utilities.serialize reported
+                Assert.That(response.Contains privateDetail, Is.False, "The response contains the exception message.")
+                Assert.That(reported.Exception, Is.EqualTo ExceptionObject.Default)
+
+                let diagnosis =
+                    loggedErrors
+                    |> Seq.filter (fun logged ->
+                        logged.Contains(string repositoryId)
+                        && logged.Contains(string failedStep))
+                    |> Seq.toList
+
+                Assert.That(diagnosis.Length, Is.EqualTo 1, "The server logs the failed creation step once.")
+                Assert.That(diagnosis.Head, Does.Contain privateDetail)
+                Assert.That(diagnosis.Head, Does.Contain "StackTrace")
                 Assert.That(reported.CorrelationId, Is.EqualTo "create")
             | reported, cause -> Assert.Fail $"Expected the failed save's error, got %A{reported} from %A{cause}."
 
