@@ -146,8 +146,8 @@ module Diff =
                 | _ -> return None
             }
 
-        /// Gets a Stream from object storage for a specific FileVersion, using a generated Uri.
-        member private this.getUncompressedStream (repositoryDto: RepositoryDto) (fileVersion: FileVersion) (url: UriWithSharedAccessSignature) correlationId =
+        /// Gets a decompressed Stream from object storage for a text file, using a generated Uri.
+        member private this.getUncompressedStream (repositoryDto: RepositoryDto) (url: UriWithSharedAccessSignature) correlationId =
             task {
                 this.correlationId <- correlationId
                 let objectStorageProvider = repositoryDto.ObjectStorageProvider
@@ -158,14 +158,7 @@ module Diff =
                     let blobClient = BlockBlobClient(url)
                     let! fileStream = blobClient.OpenReadAsync(position = 0, bufferSize = (64 * 1024))
 
-                    let uncompressedStream =
-                        if fileVersion.IsBinary then
-                            fileStream
-                        else
-                            let gzStream = new GZipStream(stream = fileStream, mode = CompressionMode.Decompress, leaveOpen = false)
-                            gzStream :> Stream
-
-                    return uncompressedStream
+                    return new GZipStream(stream = fileStream, mode = CompressionMode.Decompress, leaveOpen = false) :> Stream
                 | GoogleCloudStorage -> return new MemoryStream() :> Stream
                 | ObjectStorageProvider.Unknown -> return new MemoryStream() :> Stream
             }
@@ -267,17 +260,17 @@ module Diff =
                                                 return! scanForDifferences graceIndex2 graceIndex1
                                         }
 
-                                    /// Gets a Stream for a given RelativePath.
-                                    let getFileStream (graceIndex: ServerGraceIndex) (relativePath: RelativePath) (repositoryDto: RepositoryDto) =
-                                        task {
-                                            let relativeDirectoryPath = getRelativeDirectory relativePath Constants.RootDirectoryPath
-                                            //logToConsole $"In DiffActor.getFileStream(); relativePath: {relativePath}; relativeDirectoryPath: {relativeDirectoryPath}; graceIndex.Count: {graceIndex.Count}."
-                                            let directory = graceIndex[relativeDirectoryPath]
-                                            let fileVersion = directory.Files.First(fun f -> f.RelativePath = relativePath)
+                                    /// Gets the FileVersion for a given RelativePath.
+                                    let getFileVersion (graceIndex: ServerGraceIndex) (relativePath: RelativePath) =
+                                        let relativeDirectoryPath = getRelativeDirectory relativePath Constants.RootDirectoryPath
+                                        let directory = graceIndex[relativeDirectoryPath]
+                                        directory.Files.First(fun f -> f.RelativePath = relativePath)
 
+                                    /// Gets a Stream of the text in a given FileVersion.
+                                    let getFileStream (fileVersion: FileVersion) =
+                                        task {
                                             let! uri = getUriWithReadSharedAccessSignatureForFileVersion repositoryDto fileVersion correlationId
-                                            let! uncompressedStream = this.getUncompressedStream repositoryDto fileVersion uri correlationId
-                                            return Ok(uncompressedStream, fileVersion)
+                                            return! this.getUncompressedStream repositoryDto uri correlationId
                                         }
 
                                     // Process each difference.
@@ -296,54 +289,55 @@ module Diff =
                                                             match difference.FileSystemEntryType with
                                                             | Directory -> () // Might have to revisit this.
                                                             | File ->
-                                                                // Get streams for both file versions.
-                                                                let! result1 = getFileStream graceIndex1 difference.RelativePath repositoryDto
+                                                                let fileVersion1 = getFileVersion graceIndex1 difference.RelativePath
+                                                                let fileVersion2 = getFileVersion graceIndex2 difference.RelativePath
+                                                                let isBinary = fileVersion1.IsBinary || fileVersion2.IsBinary
 
-                                                                let! result2 = getFileStream graceIndex2 difference.RelativePath repositoryDto
+                                                                let! inlineDiff, sideBySideOld, sideBySideNew =
+                                                                    task {
+                                                                        if isBinary then
+                                                                            // A line diff of a binary file is slow, huge, and never shown. Large ones have no whole-file blob to read.
+                                                                            return List<DiffPiece []>(), List<DiffPiece []>(), List<DiffPiece []>()
+                                                                        else
+                                                                            use! fileStream1 = getFileStream fileVersion1
+                                                                            use! fileStream2 = getFileStream fileVersion2
 
-                                                                match (result1, result2) with
-                                                                | (Ok (fileStream1, fileVersion1), Ok (fileStream2, fileVersion2)) ->
-                                                                    try
-                                                                        // Compare the streams using DiffPlex, and get the Inline and Side-by-Side diffs.
-                                                                        let! diffResults =
-                                                                            task {
+                                                                            // Compare the streams using DiffPlex, and get the Inline and Side-by-Side diffs.
+                                                                            let! diffResults =
                                                                                 if createdAt1.CompareTo(createdAt2) < 0 then
-                                                                                    return! diffTwoFiles fileStream1 fileStream2
+                                                                                    diffTwoFiles fileStream1 fileStream2
                                                                                 else
-                                                                                    return! diffTwoFiles fileStream2 fileStream1
-                                                                            }
+                                                                                    diffTwoFiles fileStream2 fileStream1
 
-                                                                        // Create a FileDiff with the DiffPlex results and corresponding Sha256Hash values.
-                                                                        let fileDiff =
-                                                                            if createdAt1.CompareTo(createdAt2) < 0 then
-                                                                                FileDiff.Create
-                                                                                    fileVersion1.RelativePath
-                                                                                    fileVersion1.Sha256Hash
-                                                                                    fileVersion1.CreatedAt
-                                                                                    fileVersion2.Sha256Hash
-                                                                                    fileVersion2.CreatedAt
-                                                                                    (fileVersion1.IsBinary || fileVersion2.IsBinary)
-                                                                                    diffResults.InlineDiff
-                                                                                    diffResults.SideBySideOld
-                                                                                    diffResults.SideBySideNew
-                                                                            else
-                                                                                FileDiff.Create
-                                                                                    fileVersion1.RelativePath
-                                                                                    fileVersion2.Sha256Hash
-                                                                                    fileVersion1.CreatedAt
-                                                                                    fileVersion1.Sha256Hash
-                                                                                    fileVersion2.CreatedAt
-                                                                                    (fileVersion1.IsBinary || fileVersion2.IsBinary)
-                                                                                    diffResults.InlineDiff
-                                                                                    diffResults.SideBySideOld
-                                                                                    diffResults.SideBySideNew
+                                                                            return diffResults.InlineDiff, diffResults.SideBySideOld, diffResults.SideBySideNew
+                                                                    }
 
-                                                                        fileDiffs.Add(fileDiff)
-                                                                    finally
-                                                                        if not <| isNull fileStream1 then fileStream1.Dispose()
-                                                                        if not <| isNull fileStream2 then fileStream2.Dispose()
-                                                                | (Error ex, _) -> raise ex
-                                                                | (_, Error ex) -> raise ex
+                                                                // Create a FileDiff with the DiffPlex results and corresponding Sha256Hash values.
+                                                                let fileDiff =
+                                                                    if createdAt1.CompareTo(createdAt2) < 0 then
+                                                                        FileDiff.Create
+                                                                            fileVersion1.RelativePath
+                                                                            fileVersion1.Sha256Hash
+                                                                            fileVersion1.CreatedAt
+                                                                            fileVersion2.Sha256Hash
+                                                                            fileVersion2.CreatedAt
+                                                                            isBinary
+                                                                            inlineDiff
+                                                                            sideBySideOld
+                                                                            sideBySideNew
+                                                                    else
+                                                                        FileDiff.Create
+                                                                            fileVersion1.RelativePath
+                                                                            fileVersion2.Sha256Hash
+                                                                            fileVersion1.CreatedAt
+                                                                            fileVersion1.Sha256Hash
+                                                                            fileVersion2.CreatedAt
+                                                                            isBinary
+                                                                            inlineDiff
+                                                                            sideBySideOld
+                                                                            sideBySideNew
+
+                                                                fileDiffs.Add(fileDiff)
                                                         | Add -> ()
                                                         | Delete -> ()
                                                     }

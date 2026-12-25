@@ -3,6 +3,7 @@ namespace Grace.CLI.Command
 open System
 open System.Collections.Generic
 open System.IO
+open System.Text.RegularExpressions
 open System.Threading
 open System.Threading.Tasks
 open Grace.CLI
@@ -12,6 +13,26 @@ open Grace.Types.Common
 
 /// Owns the verified local working-directory update transaction after its private contracts and storage seams exist.
 module internal WorkingDirectoryUpdate =
+    /// Names the temporary files written beside their destinations in the working tree. A killed process can leave one behind, and the next update removes it.
+    module private TemporaryFile =
+        /// Ends every temporary file name. Scans and Watch already ignore this extension.
+        let private extension = ".gracetmp"
+
+        /// Matches only names made by `create`, so a person's own file is never mistaken for one.
+        let private namePattern = Regex(@"\A.+\.wdu-[0-9a-f]{32}\.gracetmp\z", RegexOptions.CultureInvariant)
+
+        /// Creates a new temporary path in the folder of its destination, which keeps that folder's permissions and volume.
+        let create destination = $"{destination}.wdu-{Guid.NewGuid():N}{extension}"
+
+        /// Returns whether a file name has the exact form made by `create`.
+        let isMatch (fileName: string) = namePattern.IsMatch fileName
+
+        /// Lists the leftover temporary files directly inside one folder.
+        let list directoryPath =
+            DirectoryInfo(directoryPath)
+                .EnumerateFiles("*" + extension)
+            |> Seq.filter (fun file -> isMatch file.Name)
+
     /// Classifies one immutable topology result before a later transaction can mutate the working tree.
     module Topology =
         /// Identifies why a local path cannot safely participate in a tracked-only topology plan.
@@ -30,6 +51,7 @@ module internal WorkingDirectoryUpdate =
             | RemoveTrackedDirectory of RelativePath
             | RemoveTargetFileConflict of RelativePath
             | RemoveTargetDirectoryConflict of RelativePath
+            | RemoveLeftoverTemporaryFile of RelativePath
             | EnsureDirectory of RelativePath
             | CopyVerifiedFile of RelativePath
 
@@ -264,8 +286,50 @@ module internal WorkingDirectoryUpdate =
                 | _ -> Error { Path = relativePath; Classification = Untracked }
             | _ -> Error { Path = relativePath; Classification = Ignored }
 
+        /// Finds leftover temporary files directly inside tracked and target directories. The plan accepts only these and removes all of them.
+        /// It skips a directory reached through a link, because the update lease does not cover files outside this working tree.
+        let private removableLeftovers
+            localRoot
+            (trackedFiles: Dictionary<string, LocalFileVersion>)
+            (trackedDirectories: Dictionary<string, LocalDirectoryVersion>)
+            (targetFiles: Dictionary<string, Sha256Hash * Blake3Hash * RelativePath>)
+            (targetDirectories: Dictionary<string, RelativePath>)
+            =
+            let isReachedThroughLink directoryPath =
+                directoryPath :: parentDirectories directoryPath
+                |> List.exists (fun path ->
+                    string path <> Constants.RootDirectoryPath
+                    && match fullPathUnderRoot localRoot path with
+                       | Ok fullPath -> not (isNull (DirectoryInfo(fullPath).LinkTarget))
+                       | Error _ -> true)
+
+            let leftovers = Dictionary<string, RelativePath>(StringComparer.Ordinal)
+
+            for directoryPath in
+                Seq.append
+                    targetDirectories.Values
+                    (trackedDirectories.Values
+                     |> Seq.map (fun directory -> directory.RelativePath)) do
+                match fullPathUnderRoot localRoot directoryPath with
+                | Ok fullPath when Directory.Exists(fullPath) ->
+                    for file in TemporaryFile.list fullPath do
+                        let path =
+                            Path.GetRelativePath(localRoot, file.FullName)
+                            |> Grace.Shared.Utilities.normalizeFilePath
+                            |> RelativePath
+
+                        if
+                            not (trackedFiles.ContainsKey(pathKey path))
+                            && not (targetFiles.ContainsKey(pathKey path))
+                            && not (isReachedThroughLink directoryPath)
+                        then
+                            leftovers[pathKey path] <- path
+                | _ -> ()
+
+            leftovers
+
         /// Finds the first ignored or untracked descendant that would make a tracked directory unsafe to remove.
-        let private firstUnsafeDescendant classifierInput files directories localRoot rootDirectory relativePath =
+        let private firstUnsafeDescendant classifierInput files directories (leftovers: Dictionary<string, RelativePath>) localRoot rootDirectory relativePath =
             let rec visit fullPath currentRelative =
                 let children =
                     DirectoryInfo(fullPath).GetFileSystemInfos()
@@ -285,6 +349,7 @@ module internal WorkingDirectoryUpdate =
                     let childKind = if child :? DirectoryInfo then Directory else File
 
                     match localClassification classifierInput files directories child.FullName childRelative childKind with
+                    | Error _ when leftovers.ContainsKey(pathKey childRelative) -> ()
                     | Error rejection -> conflict <- Some rejection
                     | Ok "tracked-directory" -> conflict <- visit child.FullName childRelative
                     | Ok _ -> ()
@@ -300,6 +365,7 @@ module internal WorkingDirectoryUpdate =
             classifierInput
             (targetFiles: Dictionary<string, Sha256Hash * Blake3Hash * RelativePath>)
             (targetDirectories: Dictionary<string, RelativePath>)
+            (leftovers: Dictionary<string, RelativePath>)
             localRoot
             rootDirectory
             =
@@ -326,7 +392,7 @@ module internal WorkingDirectoryUpdate =
                         | Services.RepositoryPathClassification.Eligible when targetDirectories.ContainsKey key -> conflict <- visit child.FullName
                         | Services.RepositoryPathClassification.Eligible -> conflict <- Some { Path = childRelative; Classification = Untracked }
                         | _ -> conflict <- Some { Path = childRelative; Classification = Ignored }
-                    else
+                    elif not (leftovers.ContainsKey key) then
                         match Services.classifyRepositoryPath classifierInput Services.RepositoryPathKind.FilePath child.FullName with
                         | Services.RepositoryPathClassification.Eligible ->
                             match targetFiles.TryGetValue key with
@@ -351,6 +417,7 @@ module internal WorkingDirectoryUpdate =
             | Some rejection, _
             | _, Some rejection -> Rejected rejection
             | None, None ->
+                let leftovers = removableLeftovers scanInput.RootDirectory trackedFiles trackedDirectories targetFiles targetDirectories
                 let mutable rejection = None
                 let removals = Dictionary<string, Action>(StringComparer.Ordinal)
                 let creates = Dictionary<string, Action>(StringComparer.Ordinal)
@@ -393,12 +460,22 @@ module internal WorkingDirectoryUpdate =
                                     allowExactAdoption
                                     && value.Classification = Untracked
                                     ->
-                                    match firstUnsafeExactTargetDescendant classifier targetFiles targetDirectories scanInput.RootDirectory fullPath with
+                                    match firstUnsafeExactTargetDescendant classifier targetFiles targetDirectories leftovers scanInput.RootDirectory fullPath
+                                        with
                                     | Some descendant -> rejection <- Some descendant
                                     | None -> ()
                                 | Error value -> rejection <- Some value
                                 | Ok "tracked-directory" ->
-                                    match firstUnsafeDescendant classifier trackedFiles trackedDirectories scanInput.RootDirectory fullPath targetDirectory with
+                                    match
+                                        firstUnsafeDescendant
+                                            classifier
+                                            trackedFiles
+                                            trackedDirectories
+                                            leftovers
+                                            scanInput.RootDirectory
+                                            fullPath
+                                            targetDirectory
+                                        with
                                     | Some value -> rejection <- Some value
                                     | None -> ()
                                 | Ok _ -> rejection <- Some { Path = targetDirectory; Classification = Untracked }
@@ -450,14 +527,16 @@ module internal WorkingDirectoryUpdate =
                                     allowTargetReplacement
                                     && value.Classification = Untracked
                                     ->
-                                    match firstUnsafeDescendant classifier trackedFiles trackedDirectories scanInput.RootDirectory fullPath targetPath with
+                                    match firstUnsafeDescendant classifier trackedFiles trackedDirectories leftovers scanInput.RootDirectory fullPath targetPath
+                                        with
                                     | Some value -> rejection <- Some value
                                     | None ->
                                         addRemoval targetPath (RemoveTargetDirectoryConflict targetPath)
                                         addCopy targetPath
                                 | Error value -> rejection <- Some value
                                 | Ok "tracked-directory" ->
-                                    match firstUnsafeDescendant classifier trackedFiles trackedDirectories scanInput.RootDirectory fullPath targetPath with
+                                    match firstUnsafeDescendant classifier trackedFiles trackedDirectories leftovers scanInput.RootDirectory fullPath targetPath
+                                        with
                                     | Some value -> rejection <- Some value
                                     | None ->
                                         for directoryVersion in orderedTrackedDirectories trackedDirectories.Values do
@@ -518,7 +597,16 @@ module internal WorkingDirectoryUpdate =
                                 match localClassification classifier trackedFiles trackedDirectories fullPath directoryPath Directory with
                                 | Error value -> rejection <- Some value
                                 | Ok "tracked-directory" ->
-                                    match firstUnsafeDescendant classifier trackedFiles trackedDirectories scanInput.RootDirectory fullPath directoryPath with
+                                    match
+                                        firstUnsafeDescendant
+                                            classifier
+                                            trackedFiles
+                                            trackedDirectories
+                                            leftovers
+                                            scanInput.RootDirectory
+                                            fullPath
+                                            directoryPath
+                                        with
                                     | Some value -> rejection <- Some value
                                     | None -> addRemoval directoryPath (RemoveTrackedDirectory directoryPath)
                                 | Ok _ -> rejection <- Some { Path = directoryPath; Classification = Untracked }
@@ -530,6 +618,9 @@ module internal WorkingDirectoryUpdate =
                 match rejection with
                 | Some value -> Rejected value
                 | None ->
+                    for path in leftovers.Values do
+                        addRemoval path (RemoveLeftoverTemporaryFile path)
+
                     let orderedRemovals =
                         removals.Values
                         |> Seq.sortWith (fun left right ->
@@ -538,7 +629,8 @@ module internal WorkingDirectoryUpdate =
                                 | RemoveTrackedFile path
                                 | RemoveTrackedDirectory path
                                 | RemoveTargetFileConflict path
-                                | RemoveTargetDirectoryConflict path -> path
+                                | RemoveTargetDirectoryConflict path
+                                | RemoveLeftoverTemporaryFile path -> path
                                 | _ -> RelativePath Constants.RootDirectoryPath
 
                             let rightPath =
@@ -546,7 +638,8 @@ module internal WorkingDirectoryUpdate =
                                 | RemoveTrackedFile path
                                 | RemoveTrackedDirectory path
                                 | RemoveTargetFileConflict path
-                                | RemoveTargetDirectoryConflict path -> path
+                                | RemoveTargetDirectoryConflict path
+                                | RemoveLeftoverTemporaryFile path -> path
                                 | _ -> RelativePath Constants.RootDirectoryPath
 
                             let byDepth = compare (depth rightPath) (depth leftPath)
@@ -665,8 +758,8 @@ module internal WorkingDirectoryUpdate =
                     .Replace('/', Path.DirectorySeparatorChar)
             )
 
-        /// Atomically publishes verified prepared bytes at one destination.
-        let private publishPreparedFile preparedContent relativePath (destination: string) =
+        /// Atomically publishes verified prepared bytes at one destination, through a temporary path in the same folder.
+        let private publishPreparedFile preparedContent relativePath (temporary: string) (destination: string) =
             task {
                 match WorkingDirectoryUpdateContracts.PreparedContent.openRead preparedContent relativePath with
                 | Error error -> return invalidOp error
@@ -675,8 +768,6 @@ module internal WorkingDirectoryUpdate =
 
                     Directory.CreateDirectory(Path.GetDirectoryName(destination))
                     |> ignore
-
-                    let temporary = destination + $".wdu-{Guid.NewGuid():N}.tmp"
 
                     try
                         do!
@@ -719,10 +810,35 @@ module internal WorkingDirectoryUpdate =
                 return error
             }
 
-        /// Verifies the complete relevant topology expected at one prefix of the ordered action sequence.
-        let private verifyPlanPrefix root manifest (acceptedStatus: GraceStatus) plan completedCount =
+        /// Checks the working tree against one ordered plan. The lookups are built once because one check runs before every action.
+        type private PlanChecks(root, manifest, acceptedStatus: GraceStatus, plan, allowTargetReplacement) =
             let actions = Topology.Plan.actions plan |> List.toArray
-            let mutable error = None
+            let targetFiles = Dictionary<string, Blake3Hash>(StringComparer.OrdinalIgnoreCase)
+            let acceptedFiles = Dictionary<string, Blake3Hash>(StringComparer.OrdinalIgnoreCase)
+            let lastActionByPath = Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+
+            let pathOf =
+                function
+                | Topology.RemoveTrackedFile path
+                | Topology.RemoveTrackedDirectory path
+                | Topology.RemoveTargetFileConflict path
+                | Topology.RemoveTargetDirectoryConflict path
+                | Topology.RemoveLeftoverTemporaryFile path
+                | Topology.EnsureDirectory path
+                | Topology.CopyVerifiedFile path -> path
+
+            do
+                for directory in acceptedStatus.Index.Values do
+                    for file in directory.Files do
+                        acceptedFiles[string file.RelativePath] <- file.Blake3Hash
+
+                for entry in WorkingDirectoryUpdateContracts.PreparedManifest.entries manifest do
+                    match entry with
+                    | WorkingDirectoryUpdateContracts.PreparedManifestEntry.File (path, _, blake3Hash) -> targetFiles[string path] <- blake3Hash
+                    | _ -> ()
+
+                actions
+                |> Array.iteri (fun index action -> lastActionByPath[string (pathOf action)] <- index)
 
             let verifyFile path blake3Hash =
                 let fullPath = workingPath root path
@@ -742,153 +858,141 @@ module internal WorkingDirectoryUpdate =
                     else
                         Some $"Expected verified file '{path}' changed during application."
 
-            let targetFiles = Dictionary<string, Blake3Hash>(StringComparer.OrdinalIgnoreCase)
-            let acceptedFiles = Dictionary<string, Blake3Hash>(StringComparer.OrdinalIgnoreCase)
-            let actionPaths = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            /// Checks the result of one action after every action has run. A later action may have replaced a removed path.
+            let verifyCompletedAction index =
+                let path = pathOf actions[index]
+                let fullPath = workingPath root path
 
-            for directory in acceptedStatus.Index.Values do
-                for file in directory.Files do
-                    acceptedFiles[string file.RelativePath] <- file.Blake3Hash
+                let reappeared () =
+                    lastActionByPath[string path] = index
+                    && (File.Exists(fullPath)
+                        || Directory.Exists(fullPath))
 
-            for entry in WorkingDirectoryUpdateContracts.PreparedManifest.entries manifest do
-                match entry with
-                | WorkingDirectoryUpdateContracts.PreparedManifestEntry.File (path, _, blake3Hash) -> targetFiles[string path] <- blake3Hash
-                | _ -> ()
+                match actions[index] with
+                | Topology.RemoveTrackedFile _
+                | Topology.RemoveTrackedDirectory _ -> if reappeared () then Some $"Removed predecessor '{path}' reappeared." else None
+                | Topology.RemoveTargetFileConflict _
+                | Topology.RemoveTargetDirectoryConflict _ ->
+                    if reappeared () then
+                        Some $"Removed target conflict '{path}' reappeared."
+                    else
+                        None
+                | Topology.RemoveLeftoverTemporaryFile _ -> None
+                | Topology.EnsureDirectory _ ->
+                    if
+                        not (Directory.Exists(fullPath))
+                        || File.Exists(fullPath)
+                    then
+                        Some $"Created directory '{path}' changed during application."
+                    else
+                        None
+                | Topology.CopyVerifiedFile _ -> verifyFile path targetFiles[string path]
 
-            actions
-            |> Array.iter (function
-                | Topology.RemoveTrackedFile path
-                | Topology.RemoveTrackedDirectory path
-                | Topology.RemoveTargetFileConflict path
-                | Topology.RemoveTargetDirectoryConflict path
-                | Topology.EnsureDirectory path
-                | Topology.CopyVerifiedFile path -> actionPaths.Add(string path) |> ignore)
+            /// Checks everything one action is about to remove or overwrite, so that it never destroys a concurrent edit.
+            member _.VerifyPendingAction index =
+                let path = pathOf actions[index]
+                let fullPath = workingPath root path
 
-            for index = 0 to actions.Length - 1 do
-                if Option.isNone error then
-                    let completed = index < completedCount
+                match actions[index] with
+                | Topology.RemoveTrackedFile _ ->
+                    if
+                        not (File.Exists(fullPath))
+                        || Directory.Exists(fullPath)
+                    then
+                        Some $"Tracked file '{path}' changed before removal."
+                    else
+                        verifyFile path acceptedFiles[string path]
+                | Topology.RemoveTrackedDirectory _ ->
+                    if
+                        not (Directory.Exists(fullPath))
+                        || File.Exists(fullPath)
+                    then
+                        Some $"Tracked directory '{path}' changed before removal."
+                    else
+                        None
+                | Topology.RemoveTargetFileConflict _ ->
+                    if
+                        not (File.Exists(fullPath))
+                        || Directory.Exists(fullPath)
+                    then
+                        Some $"Target file conflict '{path}' changed before replacement."
+                    else
+                        None
+                | Topology.RemoveTargetDirectoryConflict _ ->
+                    if not (Directory.Exists(fullPath))
+                       || File.Exists(fullPath)
+                       || (Directory.EnumerateFileSystemEntries(fullPath)
+                           |> Seq.isEmpty
+                           |> not) then
+                        Some $"Target directory conflict '{path}' changed before replacement."
+                    else
+                        None
+                | Topology.RemoveLeftoverTemporaryFile _ -> None
+                | Topology.EnsureDirectory _ ->
+                    if File.Exists(fullPath) then
+                        Some $"Directory target '{path}' became a file before creation."
+                    else
+                        None
+                | Topology.CopyVerifiedFile _ ->
+                    if Directory.Exists(fullPath) then
+                        Some $"File target '{path}' became a directory before copy."
+                    elif not (File.Exists(fullPath)) then
+                        None
+                    else
+                        match acceptedFiles.TryGetValue(string path) with
+                        | true, blake3Hash -> verifyFile path blake3Hash
+                        // Only Connect force plans to replace an untracked file. Otherwise somebody created this one after planning.
+                        | false, _ when allowTargetReplacement -> None
+                        | false, _ -> Some $"File '{path}' was created before copy."
 
-                    let pathOf =
-                        function
-                        | Topology.RemoveTrackedFile path
-                        | Topology.RemoveTrackedDirectory path
-                        | Topology.RemoveTargetFileConflict path
-                        | Topology.RemoveTargetDirectoryConflict path
-                        | Topology.EnsureDirectory path
-                        | Topology.CopyVerifiedFile path -> path
+            /// Checks every planned and retained path, either before the first action or after the last one.
+            /// This reads and hashes the whole tree, so it must never run once per action.
+            member checks.VerifyWholeTree applied =
+                let verifyAction = if applied then verifyCompletedAction else checks.VerifyPendingAction
 
-                    let supersededByCompletedAction path =
-                        actions
-                        |> Array.mapi (fun candidateIndex candidate -> candidateIndex, candidate)
-                        |> Array.exists (fun (candidateIndex, candidate) ->
-                            candidateIndex > index
-                            && candidateIndex < completedCount
-                            && String.Equals(string (pathOf candidate), string path, StringComparison.OrdinalIgnoreCase))
-
-                    match actions[index] with
-                    | Topology.RemoveTrackedFile path ->
-                        let fullPath = workingPath root path
-
-                        if completed
-                           && not (supersededByCompletedAction path)
-                           && (File.Exists(fullPath)
-                               || Directory.Exists(fullPath)) then
-                            error <- Some $"Removed predecessor '{path}' reappeared."
-                        elif not completed
-                             && (not (File.Exists(fullPath))
-                                 || Directory.Exists(fullPath)) then
-                            error <- Some $"Tracked file '{path}' changed before removal."
-                        elif not completed then
-                            error <- verifyFile path acceptedFiles[string path]
-                    | Topology.RemoveTrackedDirectory path ->
-                        let fullPath = workingPath root path
-
-                        if completed
-                           && not (supersededByCompletedAction path)
-                           && (File.Exists(fullPath)
-                               || Directory.Exists(fullPath)) then
-                            error <- Some $"Removed predecessor '{path}' reappeared."
-                        elif not completed
-                             && (not (Directory.Exists(fullPath))
-                                 || File.Exists(fullPath)) then
-                            error <- Some $"Tracked directory '{path}' changed before removal."
-                    | Topology.RemoveTargetFileConflict path ->
-                        let fullPath = workingPath root path
-
-                        if completed
-                           && not (supersededByCompletedAction path)
-                           && (File.Exists(fullPath)
-                               || Directory.Exists(fullPath)) then
-                            error <- Some $"Removed target conflict '{path}' reappeared."
-                        elif not completed
-                             && (not (File.Exists(fullPath))
-                                 || Directory.Exists(fullPath)) then
-                            error <- Some $"Target file conflict '{path}' changed before replacement."
-                    | Topology.RemoveTargetDirectoryConflict path ->
-                        let fullPath = workingPath root path
-
-                        if completed
-                           && not (supersededByCompletedAction path)
-                           && (File.Exists(fullPath)
-                               || Directory.Exists(fullPath)) then
-                            error <- Some $"Removed target conflict '{path}' reappeared."
-                        elif not completed
-                             && (not (Directory.Exists(fullPath))
-                                 || File.Exists(fullPath)
-                                 || (Directory.EnumerateFileSystemEntries(fullPath)
-                                     |> Seq.isEmpty
-                                     |> not)) then
-                            error <- Some $"Target directory conflict '{path}' changed before replacement."
-                    | Topology.EnsureDirectory path ->
-                        let fullPath = workingPath root path
-
-                        if completed
-                           && (not (Directory.Exists(fullPath))
-                               || File.Exists(fullPath)) then
-                            error <- Some $"Created directory '{path}' changed during application."
-                        elif not completed && File.Exists(fullPath) then
-                            error <- Some $"Directory target '{path}' became a file before creation."
-                    | Topology.CopyVerifiedFile path ->
-                        let fullPath = workingPath root path
-
-                        if completed then
-                            error <- verifyFile path targetFiles[string path]
-                        elif Directory.Exists(fullPath) then
-                            error <- Some $"File target '{path}' became a directory before copy."
-                        elif
-                            File.Exists(fullPath)
-                            && acceptedFiles.ContainsKey(string path)
-                        then
-                            error <- verifyFile path acceptedFiles[string path]
-
-            for entry in WorkingDirectoryUpdateContracts.PreparedManifest.entries manifest do
-                if Option.isNone error then
+                let verifyRetained entry =
                     match entry with
-                    | WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory path when not (actionPaths.Contains(string path)) ->
+                    | WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory path when not (lastActionByPath.ContainsKey(string path)) ->
                         let fullPath = workingPath root path
 
                         if
                             not (Directory.Exists(fullPath))
                             || File.Exists(fullPath)
                         then
-                            error <- Some $"Retained target directory '{path}' changed during application."
-                    | WorkingDirectoryUpdateContracts.PreparedManifestEntry.File (path, _, blake3Hash) when not (actionPaths.Contains(string path)) ->
-                        error <- verifyFile path blake3Hash
-                    | _ -> ()
+                            Some $"Retained target directory '{path}' changed during application."
+                        else
+                            None
+                    | WorkingDirectoryUpdateContracts.PreparedManifestEntry.File (path, _, blake3Hash) when not (lastActionByPath.ContainsKey(string path)) ->
+                        verifyFile path blake3Hash
+                    | _ -> None
 
-            error
+                seq { 0 .. actions.Length - 1 }
+                |> Seq.tryPick verifyAction
+                |> Option.orElseWith (fun () ->
+                    WorkingDirectoryUpdateContracts.PreparedManifest.entries manifest
+                    |> Seq.tryPick verifyRetained)
 
-        /// Applies one already ordered topology plan while checking the expected path kind before each effect.
-        let private applyPlan root preparedContent acceptedStatus failureInjection beginMutation plan =
+        /// Applies one ordered plan. It checks the whole tree before the first action and after the last one, and before each
+        /// action it checks only what that action removes or overwrites. An edit elsewhere survives and fails the last check.
+        let private applyPlan root preparedContent acceptedStatus allowTargetReplacement failureInjection beginMutation plan =
             task {
+                let checks =
+                    PlanChecks(root, WorkingDirectoryUpdateContracts.PreparedContent.manifest preparedContent, acceptedStatus, plan, allowTargetReplacement)
+
+                let requireUnchanged =
+                    function
+                    | Some error -> invalidOp error
+                    | None -> ()
+
                 let mutable actionIndex = 0
 
                 for action in Topology.Plan.actions plan do
                     failureInjection.BeforeAction actionIndex
 
-                    match verifyPlanPrefix root (WorkingDirectoryUpdateContracts.PreparedContent.manifest preparedContent) acceptedStatus plan actionIndex with
-                    | Some error -> invalidOp error
-                    | None -> ()
+                    if actionIndex = 0 then checks.VerifyWholeTree false |> requireUnchanged
+
+                    checks.VerifyPendingAction actionIndex
+                    |> requireUnchanged
 
                     beginMutation ()
 
@@ -934,6 +1038,7 @@ module internal WorkingDirectoryUpdate =
                             invalidOp $"Expected empty target directory conflict '{path}' changed before replacement."
 
                         Directory.Delete(fullPath, false)
+                    | Topology.RemoveLeftoverTemporaryFile path -> File.Delete(workingPath root path)
                     | Topology.EnsureDirectory path ->
                         let fullPath = workingPath root path
 
@@ -947,14 +1052,12 @@ module internal WorkingDirectoryUpdate =
                         if Directory.Exists(fullPath) then
                             invalidOp $"Expected file path '{path}' became a directory before copy."
 
-                        do! publishPreparedFile preparedContent path fullPath
+                        do! publishPreparedFile preparedContent path (TemporaryFile.create fullPath) fullPath
 
                     actionIndex <- actionIndex + 1
                     failureInjection.ThrowAt DuringApplication
 
-                match verifyPlanPrefix root (WorkingDirectoryUpdateContracts.PreparedContent.manifest preparedContent) acceptedStatus plan actionIndex with
-                | Some error -> invalidOp error
-                | None -> ()
+                checks.VerifyWholeTree true |> requireUnchanged
             }
 
         /// Carries the terminal SQLite inputs after the working tree has been fully verified under the held lease.
@@ -1018,7 +1121,8 @@ module internal WorkingDirectoryUpdate =
                             )
 
                         try
-                            do! publishPreparedFile preparedContent file.RelativePath objectPath
+                            // Object names are already long, so the temporary name must stay short.
+                            do! publishPreparedFile preparedContent file.RelativePath $"{objectPath}.wdu-{Guid.NewGuid():N}.tmp" objectPath
                             failureInjection.ThrowAt AfterObjectPublication
 
                             match verifyPublishedObject objectPath file.Blake3Hash with
@@ -1169,7 +1273,7 @@ module internal WorkingDirectoryUpdate =
                                         persistFilteredConnect operation
                                         mutationStarted <- true
 
-                                do! applyPlan root preparedContent freshStatus failureInjection beginMutation plan
+                                do! applyPlan root preparedContent freshStatus allowTargetReplacement failureInjection beginMutation plan
 
                                 failureInjection.ThrowAt BeforeTargetVerification
 
