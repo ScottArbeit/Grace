@@ -1264,3 +1264,16 @@ module Common =
         |]
 
     let progress = AnsiConsole.Progress(AutoRefresh = true, AutoClear = false, HideCompleted = false)
+
+    /// Returns the progress display for a command's output mode. Json, Minimal, and Silent get one that writes nowhere, so
+    /// a command runs the same steps in every mode and only the printing differs.
+    let progressForOutput parseResult =
+        if parseResult |> hasOutput then
+            progress
+        else
+            let settings = AnsiConsoleSettings()
+            settings.Out <- AnsiConsoleOutput(IO.TextWriter.Null)
+
+            AnsiConsole
+                .Create(settings)
+                .Progress(AutoRefresh = false, AutoClear = true, HideCompleted = true)

@@ -4927,8 +4927,7 @@ type BranchServer() =
                             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, previousGraceToken)
                     })
 
-            // Normal output is the issue's reproduction. Quiet output (Json, Minimal, Silent) takes a separate save path that
-            // never copies new files into the local object cache or records local status, a defect apart from #1142.
+            // Normal output is the issue's reproduction.
             do! runFirstSave "Normal"
         }
 
