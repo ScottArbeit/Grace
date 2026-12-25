@@ -227,8 +227,9 @@ module DirectoryVersionServerTestHelpers =
     let getZipFileResponseAsync (client: HttpClient) repositoryId directoryVersionId =
         client.PostAsync("/directory/getZipFile", createJsonContent (getZipFileParameters repositoryId directoryVersionId))
 
-    /// Builds a deterministic same SHA256 prefix directory pair for integration setup fixture for the server integration directory Version assertions.
-    let createSameSha256PrefixDirectoryPair repositoryId pathPrefix =
+    /// Builds two DirectoryVersions that share a two-character SHA-256 prefix, from the first such group whose first
+    /// DirectoryVersion and prefix `isUsable` accepts.
+    let private createSameSha256PrefixDirectoryPairWhere isUsable repositoryId (pathPrefix: string) =
         let candidates =
             [|
                 for index in 0..512 -> createDirectoryVersion (Guid.NewGuid()) repositoryId (RelativePath $"/{pathPrefix}/{index}/") []
@@ -238,10 +239,38 @@ module DirectoryVersionServerTestHelpers =
         |> Array.groupBy (fun directoryVersion ->
             (string directoryVersion.Sha256Hash)
                 .Substring(0, 2))
-        |> Array.tryPick (fun (sharedPrefix, matches) -> if matches.Length >= 2 then Some(matches[0], matches[1], sharedPrefix) else None)
+        |> Array.tryPick (fun (sharedPrefix, matches) ->
+            if matches.Length >= 2
+               && isUsable matches[0] sharedPrefix then
+                Some(matches[0], matches[1], sharedPrefix)
+            else
+                None)
         |> function
             | Some pair -> pair
             | None -> failwith "Could not generate same-prefix SHA-256 directory versions for directory route tests."
+
+    /// Builds two DirectoryVersions that share a two-character SHA-256 prefix.
+    let createSameSha256PrefixDirectoryPair repositoryId pathPrefix = createSameSha256PrefixDirectoryPairWhere (fun _ _ -> true) repositoryId pathPrefix
+
+    /// Builds a visible and a hidden DirectoryVersion that share a two-character SHA-256 prefix, and the root that makes
+    /// the visible one observable. Skips a prefix that this root also has, or that the empty root has, which every new
+    /// Repository stores. Either would be a second visible match and make the lookup ambiguous by chance.
+    let createVisibleAndHiddenSha256PrefixDirectories repositoryId pathPrefix =
+        let emptyRootSha256Hash =
+            string (computeSha256ForDirectoryEntries (RelativePath Constants.RootDirectoryPath) Array.empty<DirectoryVersionPreimageEntry>)
+
+        /// Builds the root that a visible Reference points to.
+        let createReferenceRoot visible = createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ visible ]
+
+        let isUsable visible (sharedPrefix: string) =
+            [
+                emptyRootSha256Hash
+                string (createReferenceRoot visible).Sha256Hash
+            ]
+            |> List.forall (fun otherVisibleHash -> not (otherVisibleHash.StartsWith(sharedPrefix, StringComparison.OrdinalIgnoreCase)))
+
+        let visible, hidden, sharedPrefix = createSameSha256PrefixDirectoryPairWhere isUsable repositoryId pathPrefix
+        visible, hidden, createReferenceRoot visible, sharedPrefix
 
     /// Asserts ok for integration responses.
     let assertOk (response: HttpResponseMessage) =
@@ -1275,6 +1304,40 @@ type DirectoryVersionServer() =
                     deletedBlakeResponse
         }
 
+    /// Verifies the prefix a visible and a hidden DirectoryVersion share never also matches another DirectoryVersion the
+    /// observer can see. With each fixed path prefix, the first shared prefix is one the helper must skip: the empty root's
+    /// `69`, then the visible Reference root's.
+    [<TestCase("visible-prefix/271", true)>]
+    [<TestCase("visible-prefix/257", false)>]
+    member _.VisibleAndHiddenSha256PrefixSkipsOtherVisibleRoots(pathPrefix: string, collidesWithEmptyRoot: bool) =
+        let repositoryId = $"{Guid.NewGuid()}"
+
+        let emptyRootSha256Hash =
+            string (computeSha256ForDirectoryEntries (RelativePath Constants.RootDirectoryPath) Array.empty<DirectoryVersionPreimageEntry>)
+
+        /// Builds the root that a visible Reference points to.
+        let referenceRootOver visible = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ visible ]
+
+        let firstVisible, _, firstPrefix = DirectoryVersionServerTestHelpers.createSameSha256PrefixDirectoryPair repositoryId pathPrefix
+
+        let firstCollision =
+            if collidesWithEmptyRoot then
+                emptyRootSha256Hash
+            else
+                string (referenceRootOver firstVisible).Sha256Hash
+
+        Assert.That(firstCollision, Does.StartWith(firstPrefix), "The fixed path prefix still reaches a colliding prefix first.")
+
+        let visible, hidden, referenceRoot, sharedPrefix =
+            DirectoryVersionServerTestHelpers.createVisibleAndHiddenSha256PrefixDirectories repositoryId pathPrefix
+
+        Assert.That(sharedPrefix.Length, Is.EqualTo(2))
+        Assert.That(string visible.Sha256Hash, Does.StartWith(sharedPrefix))
+        Assert.That(string hidden.Sha256Hash, Does.StartWith(sharedPrefix))
+        Assert.That(referenceRoot.Sha256Hash, Is.EqualTo((referenceRootOver visible).Sha256Hash))
+        Assert.That(string referenceRoot.Sha256Hash, Does.Not.StartWith(sharedPrefix))
+        Assert.That(emptyRootSha256Hash, Does.Not.StartWith(sharedPrefix))
+
     /// Verifies hidden directory hashes are no-match-equivalent and hidden same-prefix roots do not create ambiguity.
     [<Test>]
     member _.DirectoryHashResolutionUsesVisibleCandidateSubsetOnly() =
@@ -1321,10 +1384,8 @@ type DirectoryVersionServer() =
             let! hiddenBranchReturnValue = deserializeContent<GraceReturnValue<Branch.BranchDto>> hiddenBranchResponse
             let hiddenBranch = hiddenBranchReturnValue.ReturnValue
 
-            let visibleRoot, hiddenRoot, sharedShaPrefix =
-                DirectoryVersionServerTestHelpers.createSameSha256PrefixDirectoryPair repositoryId $"visible-hidden-sha/{Guid.NewGuid():N}"
-
-            let visibleReferenceRoot = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ visibleRoot ]
+            let visibleRoot, hiddenRoot, visibleReferenceRoot, sharedShaPrefix =
+                DirectoryVersionServerTestHelpers.createVisibleAndHiddenSha256PrefixDirectories repositoryId $"visible-hidden-sha/{Guid.NewGuid():N}"
 
             let hiddenReferenceRoot = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ hiddenRoot ]
 

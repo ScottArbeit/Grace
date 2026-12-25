@@ -10,7 +10,10 @@ open Grace.Types.Common
 open Grace.Types.Library
 open Microsoft.Data.Sqlite
 open Microsoft.AspNetCore.Hosting
+open Microsoft.AspNetCore.Hosting.Server
+open Microsoft.AspNetCore.Hosting.Server.Features
 open Microsoft.AspNetCore.Builder
+open Microsoft.Extensions.DependencyInjection
 open System.Linq
 open NUnit.Framework
 open System
@@ -19,7 +22,6 @@ open System.Diagnostics
 open System.IO
 open System.Net
 open System.Net.Http
-open System.Net.Sockets
 open System.Threading
 open System.Threading.Tasks
 
@@ -52,14 +54,12 @@ module LibrarySynchronizationWindowsServerTests =
         let mutable lastChangesStatus = 0
         let requestedCursors = ConcurrentQueue<string>()
 
-        let port =
-            use probe = new TcpListener(IPAddress.Loopback, 0)
-            probe.Start()
-            (probe.LocalEndpoint :?> IPEndPoint).Port
-
-        let prefix = $"http://127.0.0.1:{port}"
         let builder = Microsoft.AspNetCore.Builder.WebApplication.CreateBuilder()
-        do builder.WebHost.UseUrls(prefix) |> ignore
+        // Kestrel binds loopback port 0 itself, so no other process can take the port between choosing and binding it.
+        do
+            builder.WebHost.UseUrls("http://127.0.0.1:0")
+            |> ignore
+
         let app = builder.Build()
 
         /// Keeps signed read paths unchanged while replacing only test authentication and selected responses.
@@ -255,11 +255,21 @@ module LibrarySynchronizationWindowsServerTests =
             app.Run(Microsoft.AspNetCore.Http.RequestDelegate(fun context -> forwardAsync context :> Task))
             app.StartAsync().GetAwaiter().GetResult()
 
+        /// The address Kestrel actually bound, read once it has started.
+        let boundAddress =
+            app
+                .Services
+                .GetRequiredService<IServer>()
+                .Features
+                .Get<IServerAddressesFeature>()
+                .Addresses
+            |> Seq.exactlyOne
+
         /// Observe Prepare and Submit after the server replies. Return true to withhold that response from the CLI.
         member _.ObserveRecovery(observer) = recoveryObserver <- Some observer
 
         /// Supplies the isolated CLI process endpoint.
-        member _.BaseAddress = prefix
+        member _.BaseAddress = boundAddress
 
         /// Drops one real accepted response without changing the server operation.
         member _.DropNextAcceptedSubmitResponse() =
