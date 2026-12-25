@@ -127,6 +127,7 @@
     <Compile Include="PromotionQueue.RepeatedEnqueue.Tests.fs" />
     <Compile Include="DirectoryVersion.Notification.Actor.Tests.fs" />
     <Compile Include="Branch.HiddenCommand.Routes.Tests.fs" />
+    <Compile Include="Branch.PromotionMode.Routes.Tests.fs" />
     <Compile Include="SavePermission.Actor.Tests.fs" />
     <Compile Include="Branch.MarkForRecompute.Silo.Tests.fs" />
     <Compile Include="PromotionSet.ColdRepository.Silo.Tests.fs" />

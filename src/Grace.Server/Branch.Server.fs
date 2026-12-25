@@ -2814,18 +2814,19 @@ module Branch =
         fun (next: HttpFunc) (context: HttpContext) ->
             task {
                 /// Implements validations for the server request pipeline.
-                let validations (parameters: SetPromotionModeParameters) = [||]
+                let validations (parameters: SetPromotionModeParameters) =
+                    [|
+                        Grace.Shared.Validation.Branch.toPromotionMode parameters.PromotionMode
+                        |> Result.map ignore
+                        |> returnValueTask
+                    |]
 
                 /// Implements command for the server request pipeline.
                 let command (parameters: SetPromotionModeParameters) =
-                    let promotionMode =
-                        match parameters.PromotionMode.ToLowerInvariant() with
-                        | "individualonly" -> BranchPromotionMode.IndividualOnly
-                        | "grouponly" -> BranchPromotionMode.GroupOnly
-                        | "hybrid" -> BranchPromotionMode.Hybrid
-                        | _ -> BranchPromotionMode.IndividualOnly
-
-                    SetPromotionMode(promotionMode) |> returnValueTask
+                    match Grace.Shared.Validation.Branch.toPromotionMode parameters.PromotionMode with
+                    | Ok promotionMode -> SetPromotionMode(promotionMode) |> returnValueTask
+                    // The validation above already refused these, so this can't run. It must never fall back to a mode.
+                    | Error error -> invalidOp (BranchError.getErrorMessage error)
 
                 context.Items.Add("Command", nameof SetPromotionMode)
                 return! processCommand context validations command
