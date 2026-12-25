@@ -29,7 +29,8 @@ param(
     # Report only: the commit of the base branch that the PR was built on.
     [string]$Base,
 
-    # Report only: the folder that holds build.json, cli-help.diff, test-durations-full.json and test-durations-windows.json.
+    # Report only: the folder that holds build.json, cli-help.diff, test-durations-windows.json, and a test-durations file
+    # for each part of the full job.
     [string]$EvidenceDirectory = "evidence",
 
     # Report only: the Validate run that passed, for its duration.
@@ -281,14 +282,16 @@ function Get-NewTestResult([object[]]$Tests, [object[]]$Results) {
         }
     }
 }
-# Compares the time of this run's full job with recent PR runs. Returns nothing when GitHub can't say.
+# Compares the time of this run's full job with recent PR runs. The job runs in parts on several machines, so its time is
+# from the first part's start to the last part's end. Returns nothing when GitHub can't say.
 function Get-FullJobTime {
     if (-not $ValidateRunId) { return }
     try {
         $getMinutes = {
             param($Id)
-            $job = (Invoke-GitHub "repos/$Repository/actions/runs/$Id/jobs").jobs | Where-Object name -eq "full"
-            if ($job -and $job.status -eq "completed") { ($job.completed_at - $job.started_at).TotalMinutes }
+            $jobs = @((Invoke-GitHub "repos/$Repository/actions/runs/$Id/jobs").jobs | Where-Object name -match '^full($| \()')
+            if ($jobs.Count -eq 0 -or @($jobs | Where-Object status -NE "completed").Count -gt 0) { return }
+            (($jobs.completed_at | Measure-Object -Maximum).Maximum - ($jobs.started_at | Measure-Object -Minimum).Minimum).TotalMinutes
         }
         $recent = (Invoke-GitHub "repos/$Repository/actions/workflows/validate.yml/runs?event=pull_request&status=success&per_page=11").workflow_runs.id
         $minutes = @($recent | Where-Object { $_ -ne $ValidateRunId } | Select-Object -First 10 | ForEach-Object { & $getMinutes $_ } | Sort-Object)
@@ -359,9 +362,9 @@ function Write-Outcome {
         }
     }
 
-    # Each of Validate's two test jobs saves its own file.
+    # Each part of Validate's full job saves its own file, and so does its windows-cli job.
     $durations = [ordered]@{}
-    foreach ($job in "full", "windows") {
+    foreach ($job in @(& (Join-Path $PSScriptRoot "test-part.ps1") -List) + "windows") {
         $path = Join-Path $EvidenceDirectory "test-durations-$job.json"
         $durations[$job] = @(if (Test-Path -LiteralPath $path) { Get-Content -LiteralPath $path -Raw | ConvertFrom-Json })
     }
@@ -369,7 +372,7 @@ function Write-Outcome {
     if ($missing.Count -gt 0) {
         Add-Problem "no-test-times" "``Validate`` saved no test times for this commit from: $($missing -join ', '). Merge the base branch and push."
     } else {
-        $newTests = @(Get-NewTestResult $tests @($durations.full + $durations.windows))
+        $newTests = @(Get-NewTestResult $tests @($durations.Values | ForEach-Object { $_ }))
         foreach ($slow in $newTests | Where-Object Seconds -GT $slowTestSeconds) {
             Add-Problem "slow-test" "The new test ``$($slow.Name)`` takes $([math]::Round($slow.Seconds)) seconds. The limit is $slowTestSeconds."
         }
