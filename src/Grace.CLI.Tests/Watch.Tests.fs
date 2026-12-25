@@ -451,22 +451,22 @@ module WatchTests =
         if File.Exists(ipcFileName) then File.Delete(ipcFileName)
 
     /// Runs the supplied action with temp repo applied.
-    /// Creates an empty Grace config file in a new temporary repository root and returns that root and config path.
+    /// Creates an empty Grace config file in a new temporary repository root and returns that root, config path, and a new RepositoryId.
     let private createWatchTempRepo () =
         let tempDir = Path.Combine(Path.GetTempPath(), $"grace-watch-tests-{Guid.NewGuid():N}")
         let graceDir = Path.Combine(tempDir, Constants.GraceConfigDirectory)
         let configPath = Path.Combine(graceDir, Constants.GraceConfigFileName)
         Directory.CreateDirectory(graceDir) |> ignore
         File.WriteAllText(configPath, "{}")
-        tempDir, configPath
+        tempDir, configPath, Guid.NewGuid()
 
     /// Points process-global configuration at the temporary repository and clears Watch caches and pending work.
-    let private enterWatchTempRepo (tempDir: string) (configPath: string) =
+    let private enterWatchTempRepo (tempDir: string) (configPath: string) (repositoryId: RepositoryId) =
         Environment.CurrentDirectory <- tempDir
         Services.parseResult <- GraceCommand.fullRootCommand.Value.Parse(Array.empty<string>)
         resetConfiguration ()
         let configuration = Current()
-        configuration.RepositoryId <- Guid.NewGuid()
+        configuration.RepositoryId <- repositoryId
         configuration.RepositoryName <- "watch-test-repository"
         configuration.BranchId <- Guid.NewGuid()
         configuration.BranchName <- "watch-test-branch"
@@ -480,8 +480,8 @@ module WatchTests =
         Watch.clearPendingWatchWorkForTests ()
         Watch.setLocalObservationCandidateSchedulingForWatchTests false
 
-    /// Clears Watch state, restores the process directory and parse result, and deletes the temporary repository.
-    let private exitWatchTempRepo (tempDir: string) (originalDir: string) originalParseResult =
+    /// Clears Watch state, restores the process directory and parse result, and deletes the temporary repository and its marker directory.
+    let private exitWatchTempRepo (tempDir: string) (repositoryId: RepositoryId) (originalDir: string) originalParseResult =
         Watch.clearPendingWatchWorkForTests ()
         Watch.resetWatchIgnoreSnapshotForWatchTests ()
         Services.clearShouldIgnoreCache ()
@@ -492,36 +492,43 @@ module WatchTests =
         Services.parseResult <- originalParseResult
         Environment.CurrentDirectory <- originalDir
 
-        if Directory.Exists(tempDir) then
-            try
-                Directory.Delete(tempDir, true)
-            with
-            | _ -> ()
+        // Idle pooled connections keep grace-local.db open, and Windows then refuses to delete it.
+        SqliteConnection.ClearAllPools()
+
+        // Looking up the update marker path creates this directory. The new RepositoryId in its name means only this test uses it.
+        let markerDirectory = Path.Combine(Path.GetTempPath(), "Grace", "repositories", $"{repositoryId:N}")
+
+        for directory in [| tempDir; markerDirectory |] do
+            if Directory.Exists(directory) then
+                try
+                    Directory.Delete(directory, true)
+                with
+                | ex -> TestContext.Out.WriteLine($"Could not delete temporary directory '{directory}': {ex.Message}")
 
     /// Runs a synchronous Watch test against a temporary repository and always restores process-global state.
     let private withTempRepo (action: string -> unit) =
-        let tempDir, configPath = createWatchTempRepo ()
+        let tempDir, configPath, repositoryId = createWatchTempRepo ()
         let originalDir = Environment.CurrentDirectory
         let originalParseResult = Services.parseResult
 
         try
-            enterWatchTempRepo tempDir configPath
+            enterWatchTempRepo tempDir configPath repositoryId
             action tempDir
         finally
-            exitWatchTempRepo tempDir originalDir originalParseResult
+            exitWatchTempRepo tempDir repositoryId originalDir originalParseResult
 
     /// Awaits an asynchronous Watch test against a temporary repository and restores process-global state only after it completes.
     let private withTempRepoAsync (action: string -> Task) =
         task {
-            let tempDir, configPath = createWatchTempRepo ()
+            let tempDir, configPath, repositoryId = createWatchTempRepo ()
             let originalDir = Environment.CurrentDirectory
             let originalParseResult = Services.parseResult
 
             try
-                enterWatchTempRepo tempDir configPath
+                enterWatchTempRepo tempDir configPath repositoryId
                 do! action tempDir
             finally
-                exitWatchTempRepo tempDir originalDir originalParseResult
+                exitWatchTempRepo tempDir repositoryId originalDir originalParseResult
         }
 
     /// Resets process-global Watch test state while a real repository configuration is active.
