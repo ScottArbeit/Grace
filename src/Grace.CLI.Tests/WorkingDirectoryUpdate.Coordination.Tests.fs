@@ -2,18 +2,14 @@ namespace Grace.CLI.Tests
 
 open FsUnit
 open Grace.CLI.Command
-open Grace.Shared
 open Grace.Types.Common
 open NUnit.Framework
 open System
 open System.Diagnostics
 open System.Globalization
 open System.IO
-open System.Security.Cryptography
-open System.Text
 open System.Text.Json
 open System.Threading
-open System.Threading.Tasks
 
 module WorkingDirectoryUpdate = WorkingDirectoryUpdateContracts
 
