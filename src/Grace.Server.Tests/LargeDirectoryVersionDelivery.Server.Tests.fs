@@ -14,6 +14,7 @@ open NUnit.Framework
 open System
 open System.Collections.Generic
 open System.Diagnostics
+open System.Net.Http
 open System.Text.Json
 open System.Text.Json.Nodes
 open System.Threading.Tasks
@@ -163,7 +164,9 @@ type LargeDirectoryVersionDeliveryTests() =
 
             let! _ = AspireTestHost.drainServiceBusAsync state
             let save = DirectoryVersionServerTestHelpers.saveParameters (string branch.BranchId) repositoryId [ expected ]
-            use! saveResponse = Client.PostAsync("/directory/saveDirectoryVersions", createJsonContent save)
+            use request = new HttpRequestMessage(HttpMethod.Post, "/directory/saveDirectoryVersions", Content = createJsonContent save)
+            request.Headers.Add(Constants.CorrelationIdHeaderKey, save.CorrelationId)
+            use! saveResponse = Client.SendAsync request
             do! DirectoryVersionServerTestHelpers.assertOk saveResponse
 
             // The broker accepted the message and delivered this copy of it. The save succeeds even when the send fails.
