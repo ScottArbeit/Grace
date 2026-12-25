@@ -18,6 +18,7 @@ open System.Threading.Tasks
 module WorkingDirectoryUpdate = WorkingDirectoryUpdateContracts
 
 /// Proves local-root lease and owned-marker behavior without invoking a caller workflow.
+[<NonParallelizable; OwnTempDirectory>]
 module WorkingDirectoryUpdateCoordinationTests =
     /// Extracts a successful private-contract construction or reports its rejection reason.
     let private required =
@@ -25,15 +26,11 @@ module WorkingDirectoryUpdateCoordinationTests =
         | Ok value -> value
         | Error error -> failwith error
 
-    /// Creates and removes a unique temporary root around one coordination scenario.
+    /// Creates a unique temporary root for one coordination scenario. OwnTempDirectory deletes it with the lease and marker files.
     let private withTempRoot action =
         let root = Path.Combine(Path.GetTempPath(), "Grace", "tests", Guid.NewGuid().ToString("N"))
         Directory.CreateDirectory(root) |> ignore
-
-        try
-            action root
-        finally
-            if Directory.Exists(root) then Directory.Delete(root, true)
+        action root
 
     /// Builds the complete selected target needed by marker scenarios.
     let private targetWith repositoryId branchId rootDirectoryVersionId (sha256Hash: string) (blake3Hash: string) =
