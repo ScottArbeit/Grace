@@ -37,7 +37,7 @@ module private EventingIntegrationHelpers =
                 ServiceBusConnectionString = serviceBusConnectionString
                 ServiceBusTopic = serviceBusTopic
                 ServiceBusServerSubscription = serviceBusServerSubscription
-                RunId = Microsoft.FSharp.Core.Option.None
+                Run = Microsoft.FSharp.Core.Option.None
                 ServiceBusTestSubscription = serviceBusTestSubscription
             }
         | Microsoft.FSharp.Core.Option.None -> failwith "Aspire test host has not started."

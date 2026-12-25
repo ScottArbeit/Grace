@@ -50,6 +50,7 @@
     <Compile Include="MissingDirectoryVersionRecovery.Server.Tests.fs" />
     <Compile Include="Cache.Server.Tests.fs" />
     <Compile Include="CacheConnect.Diagnostics.Tests.fs" />
+    <Compile Include="StorageUsageAccess.Diagnostics.Tests.fs" />
     <Compile Include="Diff.Server.Tests.fs" />
     <Compile Include="Visibility.Server.Tests.fs" />
     <Compile Include="Reminder.Server.Tests.fs" />
@@ -59,6 +60,7 @@
     <Compile Include="AgentSession.Server.Tests.fs" />
     <Compile Include="WorkItem.Integration.Server.Tests.fs" />
     <Compile Include="RestartDurability.Server.Tests.fs" />
+    <Compile Include="LargeDirectoryVersionDelivery.Server.Tests.fs" />
     <Compile Include="ManifestContributionAccounting.Server.Tests.fs" />
     <Compile Include="StorageUsage.Server.Tests.fs" />
     <Compile Include="RepositoryScope.Server.Tests.fs" />

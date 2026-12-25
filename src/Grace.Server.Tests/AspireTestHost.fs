@@ -33,6 +33,10 @@ open Grace.Types
 open Grace.Types.ManifestContributionAccounting
 open Grace.Shared.Utilities
 
+/// A test run this process started: its id, and whether its cleanup may remove leftover containers by name. The choice is
+/// read once, when the run starts.
+type TestRun = { Id: string; RemoveContainersByName: bool }
+
 /// Captures test host state values used by the test suite.
 type TestHostState =
     {
@@ -46,7 +50,8 @@ type TestHostState =
         ServiceBusTopic: string
         ServiceBusServerSubscription: string
         ServiceBusTestSubscription: string
-        RunId: string option
+        /// The run whose containers and folder stopping this host cleans up, or None for a borrowed host.
+        Run: TestRun option
     }
 
 /// Captures the command result and fresh Aspire resource snapshot for one pinned Redis restart.
@@ -82,7 +87,7 @@ module AspireTestHost =
     let private sqlServerResourceName = "operations-sql"
 
     /// Raised when Grace.Server can't start because the SQL Server container exited.
-    type private SqlServerExitedException(message: string, innerException: exn) =
+    type internal SqlServerExitedException(message: string, innerException: exn) =
         inherit Exception(message, innerException)
 
     let private descriptionClearPreAppendTestGatePortEnvironmentVariable = "GRACE_TEST_DESCRIPTION_CLEAR_PRE_APPEND_PORT"
@@ -496,21 +501,6 @@ module AspireTestHost =
         | value when String.IsNullOrWhiteSpace value -> None
         | value -> Some value
 
-    /// Determines whether truthy environment value for test-host decisions.
-    let private isTruthyEnvironmentValue (value: string) =
-        value.Equals("1", StringComparison.OrdinalIgnoreCase)
-        || value.Equals("true", StringComparison.OrdinalIgnoreCase)
-        || value.Equals("yes", StringComparison.OrdinalIgnoreCase)
-
-    /// Defines should cleanup docker behavior for the surrounding tests used by the server integration aspire Test Host scenario.
-    let private shouldCleanupDocker () =
-        match tryGetEnvironmentValue "GRACE_TEST_DOCKER_CLEANUP" with
-        | Some value -> isTruthyEnvironmentValue value
-        | None ->
-            match tryGetEnvironmentValue "GRACE_TEST_CLEANUP" with
-            | Some value -> isTruthyEnvironmentValue value
-            | None -> false
-
     /// Names what one test host owns, so its cleanup never removes another live run's containers or state.
     module internal TestRunResources =
 
@@ -610,10 +600,32 @@ module AspireTestHost =
         /// Names this test host as a run's owner.
         let currentOwner () = { ProcessScope = localProcessScope.Value; ProcessId = Environment.ProcessId }
 
+        /// Starts a run owned by this process and records its container removal choice. Removal matches names only, so a
+        /// caller sharing a Docker engine can opt out with GRACE_TEST_DOCKER_CLEANUP=0. Any other value keeps it on.
+        let startRun () : TestRun =
+            {
+                Id = newRunId (currentOwner ()) DateTimeOffset.UtcNow (Guid.NewGuid())
+                RemoveContainersByName =
+                    Environment.GetEnvironmentVariable "GRACE_TEST_DOCKER_CLEANUP"
+                    <> "0"
+            }
+
+    /// The Docker cleanup and Azure topic calls a run makes, so offline tests can record them instead of making them.
+    type internal RunOperations =
+        {
+            /// Creates a Service Bus topic and its subscriptions, given its connection string, name and server subscription,
+            /// and reports the topic as acquired once it exists.
+            CreateTopicAsync: string -> string -> string -> (unit -> unit) -> Task<unit>
+            /// Runs one Docker CLI command, given its arguments.
+            RunDockerAsync: string -> Task<ProcessResult>
+            /// Deletes a Service Bus topic, given its connection string and name.
+            DeleteTopicAsync: string -> string -> Task<unit>
+        }
+
     /// Lists the name of every container Docker knows on this machine.
-    let private listDockerContainerNamesAsync () =
+    let private listDockerContainerNamesAsync (operations: RunOperations) =
         task {
-            let! listResult = runProcessAsync "docker" "ps -a --format \"{{.Names}}\"" (TimeSpan.FromSeconds(20.0))
+            let! listResult = operations.RunDockerAsync "ps -a --format \"{{.Names}}\""
             FixtureLifecycle.requireProcessSuccess "Docker cleanup list" listResult
 
             return
@@ -622,12 +634,12 @@ module AspireTestHost =
         }
 
     /// Removes the named containers and reports every one that could not be removed.
-    let private removeDockerContainersAsync (names: string list) =
+    let private removeDockerContainersAsync (operations: RunOperations) (names: string list) =
         task {
             let failures = ResizeArray<Exception>()
 
             for name in names do
-                let! result = runProcessAsync "docker" $"rm -f {name}" (TimeSpan.FromSeconds(20.0))
+                let! result = operations.RunDockerAsync $"rm -f {name}"
 
                 try
                     FixtureLifecycle.requireProcessSuccess $"Docker cleanup ({name})" result
@@ -651,13 +663,15 @@ module AspireTestHost =
             with
             | ex -> Console.WriteLine($"Test run cleanup: could not remove {folder}: {ex.Message}")
 
-    /// Capture ownership at launch. A later host can change the process environment.
-    let private cleanupCurrentTestRunAsync (runId: string) =
+    /// Removes this run's leftover containers by name when asked, then deletes its folder even if Docker failed.
+    let private cleanupTestRunAsync (operations: RunOperations) (run: TestRun) (removeContainers: bool) =
         task {
-            if shouldCleanupDocker () then
-                let! names = listDockerContainerNamesAsync ()
-                do! removeDockerContainersAsync (TestRunResources.ownedBy runId names)
-                removeRunFolders [ Program.GetTestRunStateRoot runId ]
+            try
+                if removeContainers then
+                    let! names = listDockerContainerNamesAsync operations
+                    do! removeDockerContainersAsync operations (TestRunResources.ownedBy run.Id names)
+            finally
+                removeRunFolders [ Program.GetTestRunStateRoot run.Id ]
         }
 
     /// Formats log tail for diagnostics.
@@ -1321,6 +1335,77 @@ module AspireTestHost =
             | :? global.Azure.RequestFailedException as ex when ex.Status = 404 -> ()
         }
 
+    /// Creates a run's topic in the Azure Service Bus test namespace.
+    let private createLiveTopicAsync (connection: string) topic subscription acquired =
+        createTestServiceBusTopicAsync (ServiceBusAdministrationClient connection) topic subscription acquired
+
+    /// Runs one Docker CLI command for a run's cleanup.
+    let private runDockerCleanupCommandAsync (arguments: string) = runProcessAsync "docker" arguments (TimeSpan.FromSeconds(20.0))
+
+    /// Uses the Docker CLI and the Azure Service Bus test namespace.
+    let private liveOperations =
+        { CreateTopicAsync = createLiveTopicAsync; RunDockerAsync = runDockerCleanupCommandAsync; DeleteTopicAsync = deleteTestServiceBusTopicAsync }
+
+    /// Disposes the Aspire host, cleans up its run, then deletes its topic. A failed step never skips a later one. A run
+    /// that never got an application started no containers, so only its folder is deleted. An opted-out run whose disposal
+    /// fails keeps its folder, because a container that may still be running mounts the Azurite data in it.
+    let private cleanupHostAndTopicAsync
+        (operations: RunOperations)
+        (app: DistributedApplication option)
+        (run: TestRun option)
+        (topic: (string * string) option)
+        =
+        let mutable mayHaveContainers = app.IsSome
+
+        let disposeApp () =
+            task {
+                match app with
+                | None -> ()
+                | Some app ->
+                    do! app.DisposeAsync().AsTask()
+                    mayHaveContainers <- false
+            }
+
+        let cleanupRun () =
+            task {
+                match run with
+                | None -> ()
+                | Some run when
+                    mayHaveContainers
+                    && not run.RemoveContainersByName
+                    ->
+                    Console.WriteLine($"Test run cleanup: kept {Program.GetTestRunStateRoot run.Id} because Aspire disposal failed.")
+                | Some run -> do! cleanupTestRunAsync operations run (app.IsSome && run.RemoveContainersByName)
+            }
+
+        let cleanupHost () = FixtureLifecycle.cleanupAsync disposeApp cleanupRun
+
+        let cleanupTopic () =
+            task {
+                match topic with
+                | None -> ()
+                | Some (connection, name) -> do! operations.DeleteTopicAsync connection name
+            }
+
+        FixtureLifecycle.cleanupAsync cleanupHost cleanupTopic
+
+    /// Cleans up what a failed startup acquired, then raises the startup failure with any cleanup failure beside it.
+    let internal failStartupAsync operations run (app: DistributedApplication option) topic (startupFailure: exn) : Task<TestHostState> =
+        task {
+            try
+                do! cleanupHostAndTopicAsync operations app (Some run) topic
+            with
+            | cleanupFailure ->
+                raise (
+                    AggregateException(
+                        "Grace test-host startup failed and its isolated resources did not clean up completely.",
+                        [| startupFailure; cleanupFailure |]
+                    )
+                )
+
+            return raise startupFailure
+        }
+
     /// Verifies the test subscription is reachable over AMQP before setup publishes its owner event.
     let private waitForServiceBusReadyAsync (state: TestHostState) =
         task {
@@ -1626,6 +1711,153 @@ module AspireTestHost =
             }
             env
 
+    /// Finds a complete terminal control sequence: one that carries text, such as a window title or link, one that starts
+    /// with a bracket, such as a color, or a short one.
+    let private terminalSequence =
+        Regex(
+            @"(?:\x1B[\]PX^_]|[\x90\x98\x9D-\x9F])[^\x07\x1B\x9C\r\n]*(?:\x07|\x1B\\|\x9C)|(?:\x1B\[|\x9B)[0-?]*[ -/]*[@-~]|\x1B[ -/]*[0-~]",
+            RegexOptions.CultureInvariant
+        )
+
+    /// Removes terminal control sequences and every other control character except tabs and line endings. A lone carriage
+    /// return, which would let a line overwrite itself, becomes a line ending.
+    let private removeTerminalControls (text: string) =
+        let plain =
+            terminalSequence
+                .Replace(text, String.Empty)
+                .Replace("\r\n", "\n")
+                .Replace('\r', '\n')
+
+        Regex
+            .Replace(plain, @"[\p{Cc}-[\t\n]]", String.Empty)
+            .Replace("\n", Environment.NewLine)
+
+    /// Describes a resource's state while Aspire is still starting it. A health check's description and exception can hold
+    /// anything, including a secret this process can't recognize, so only its name and status are included.
+    let private describeStartingResource (notificationService: ResourceNotificationService) (resourceName: string) =
+        let mutable resourceEvent = Unchecked.defaultof<ResourceEvent>
+
+        if notificationService.TryGetCurrentState(resourceName, &resourceEvent) then
+            let snapshot = resourceEvent.Snapshot
+
+            let healthChecks =
+                snapshot.HealthReports
+                |> Seq.map (fun report ->
+                    let status = if report.Status.HasValue then string report.Status.Value else "Unknown"
+                    $"{report.Name}={status}")
+                |> String.concat "; "
+
+            $"State={snapshot.State}; Health={snapshot.HealthStatus}; ExitCode={snapshot.ExitCode}; HealthChecks=[{healthChecks}]"
+        else
+            "State unavailable."
+
+    /// Describes the logs of every resource and the status of this run's containers while Aspire is still starting them.
+    /// Grace.Server's settings can't be read yet, so the secrets to hide come from the topic's connection string and
+    /// Aspire's secret parameters, such as the generated SQL Server password.
+    let private describeUnfinishedStartAsync
+        (operations: RunOperations)
+        (readLogsAsync: DistributedApplication -> string -> Task<string list>)
+        (run: TestRun)
+        serviceBusConnection
+        (app: DistributedApplication)
+        =
+        task {
+            let model = app.Services.GetRequiredService<DistributedApplicationModel>()
+            let mutable secrets = Map.ofList [ "service-bus", serviceBusConnection ]
+
+            for parameter in
+                model.Resources
+                |> Seq.choose (function
+                    | :? ParameterResource as parameter -> Some parameter
+                    | _ -> None) do
+                if parameter.Secret then
+                    let! value = parameter.GetValueAsync(CancellationToken.None)
+                    let setting = DbConnectionStringBuilder()
+                    setting["Password"] <- value
+                    secrets <- Map.add parameter.Name setting.ConnectionString secrets
+
+            let! containers = operations.RunDockerAsync "ps -a --format \"{{.Names}} {{.Status}}\""
+
+            let containerStatus =
+                // Docker lists every run's containers, so a failed command's output isn't shown.
+                match containers.ExitCode with
+                | _ when containers.TimedOut -> "Docker ps timed out."
+                | None -> "Docker ps could not be run."
+                | Some exitCode when exitCode <> 0 -> $"Docker ps exited with {exitCode}."
+                | Some _ ->
+                    containers.StdOut.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+                    |> Array.filter (fun line -> TestRunResources.tryRunIdOfContainer (line.Split(' ')[0]) = Some run.Id)
+                    |> String.concat Environment.NewLine
+
+            let! logs =
+                model.Resources
+                |> Seq.map (fun resource ->
+                    task {
+                        try
+                            let! lines = readLogsAsync app resource.Name
+                            return formatLogTail $"[{resource.Name}] log" lines 50
+                        with
+                        | ex -> return $"[{resource.Name}] log: could not be read ({ex.GetType().Name})."
+                    })
+                |> Task.WhenAll
+
+            let logs = String.Join(Environment.NewLine, logs)
+
+            // Controls go first, because one inside a secret would keep it from being recognized.
+            return
+                $"This run's containers:{Environment.NewLine}{containerStatus}{Environment.NewLine}{logs}"
+                |> removeTerminalControls
+                |> FixtureDiagnostics.redactSecrets secrets
+        }
+
+    /// Starts the Aspire application. A start waits without a limit, for example for SQL Server to become healthy before
+    /// Grace.Server launches, so one that is still running after `reportAfter` is described once. It isn't stopped: a slow
+    /// start can still succeed, and the hang limit in validate.ps1 ends a run that never does.
+    let internal startApplicationAsync
+        operations
+        (readLogsAsync: DistributedApplication -> string -> Task<string list>)
+        run
+        serviceBusConnection
+        (reportAfter: TimeSpan)
+        (report: string -> unit)
+        (app: DistributedApplication)
+        : Task
+        =
+        task {
+            // On another thread, so a start that blocks its caller is reported too.
+            let start = Task.Run(fun () -> app.StartAsync())
+            use finished = new CancellationTokenSource()
+            let! first = Task.WhenAny(start, Task.Delay(reportAfter, finished.Token))
+            finished.Cancel()
+
+            if not (obj.ReferenceEquals(first, start)) then
+                try
+                    let model = app.Services.GetRequiredService<DistributedApplicationModel>()
+                    let notifications = app.Services.GetRequiredService<ResourceNotificationService>()
+
+                    let states =
+                        model.Resources
+                        |> Seq.map (fun resource -> $"[{resource.Name}] {describeStartingResource notifications resource.Name}")
+                        |> String.concat Environment.NewLine
+
+                    // The states name what the start is waiting for, so they are written before anything that can fail.
+                    $"Aspire AppHost still starting after {reportAfter.TotalSeconds:n0}s. Resource states:{Environment.NewLine}{states}"
+                    |> removeTerminalControls
+                    |> FixtureDiagnostics.redactSecrets (Map.ofList [ "service-bus", serviceBusConnection ])
+                    |> report
+
+                    let! details =
+                        Task
+                            .Run<string>(fun () -> describeUnfinishedStartAsync operations readLogsAsync run serviceBusConnection app)
+                            .WaitAsync(TimeSpan.FromMinutes 1.0)
+
+                    report details
+                with
+                | ex -> report $"The unfinished start could not be described completely ({ex.GetType().Name})."
+
+            do! start
+        }
+
     /// Wait for the peer using its own Aspire state and logs, including on restart.
     let internal readyPeerAsync (state: TestHostState) ct =
         task {
@@ -1643,9 +1875,11 @@ module AspireTestHost =
                     })
         }
 
-    /// Starts one new test host, and cleans up everything it created if it fails to start.
-    let private startHostOnceAsync withPeer (bootstrapUserId: string) =
-        let runId = TestRunResources.newRunId (TestRunResources.currentOwner ()) DateTimeOffset.UtcNow (Guid.NewGuid())
+    /// Starts one new test host, and cleans up everything it created if it fails to start. Each call owns a new run, with
+    /// its own cleanup choice, application and topic.
+    let private startHostOnceAsync (operations: RunOperations) withPeer (bootstrapUserId: string) =
+        let run = TestRunResources.startRun ()
+        let runId = run.Id
         let mutable appToCleanup: DistributedApplication option = None
         let mutable topicToCleanup: (string * string) option = None
 
@@ -1654,7 +1888,6 @@ module AspireTestHost =
             logProgress "Aspire setup starting."
 
             Environment.SetEnvironmentVariable("GRACE_TESTING", "1")
-            Environment.SetEnvironmentVariable("GRACE_TEST_DOCKER_CLEANUP", "1")
 
             if String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("GRACE_TEST_SERVER_CLEANUP")) then
                 Environment.SetEnvironmentVariable("GRACE_TEST_SERVER_CLEANUP", "1")
@@ -1674,10 +1907,9 @@ module AspireTestHost =
             let serviceBusConnectionString = requireTestServiceBusConnectionString ()
             let serviceBusTopic = $"grace-test-{Guid.NewGuid():N}"
             let serviceBusSubscription = "grace-server"
-            let admin = ServiceBusAdministrationClient(serviceBusConnectionString)
 
             do!
-                createTestServiceBusTopicAsync admin serviceBusTopic serviceBusSubscription (fun () ->
+                operations.CreateTopicAsync serviceBusConnectionString serviceBusTopic serviceBusSubscription (fun () ->
                     topicToCleanup <- Some(serviceBusConnectionString, serviceBusTopic))
 
             // Never sweep other runs at startup. The coordinator expires finished results separately.
@@ -1725,7 +1957,7 @@ module AspireTestHost =
             let! app = builder.BuildAsync()
             appToCleanup <- Some app
             logProgress "starting Aspire AppHost resources."
-            do! app.StartAsync()
+            do! startApplicationAsync operations getResourceLogsAsync run serviceBusConnectionString defaultWaitTimeout logProgress app
             logProgress "Aspire AppHost started; waiting for resources."
 
             let notificationService = app.Services.GetRequiredService<ResourceNotificationService>()
@@ -1898,7 +2130,7 @@ module AspireTestHost =
                     ServiceBusConnectionString = serviceBusConnectionString
                     ServiceBusTopic = serviceBusTopic
                     ServiceBusServerSubscription = serviceBusSubscription
-                    RunId = Some runId
+                    Run = Some run
                     ServiceBusTestSubscription = $"{serviceBusSubscription}-tests"
                 }
 
@@ -1916,49 +2148,28 @@ module AspireTestHost =
                 | startupFailure ->
                     resetDescriptionClearPreAppendTestGate ()
 
-                    let cleanupHost () =
-                        task {
-                            match appToCleanup with
-                            | None -> ()
-                            | Some app ->
-                                do!
-                                    FixtureLifecycle.cleanupAsync
-                                        (fun () -> task { do! app.DisposeAsync().AsTask() })
-                                        (fun () -> cleanupCurrentTestRunAsync runId)
-                        }
-
-                    let cleanupTopic () =
-                        task {
-                            match topicToCleanup with
-                            | None -> ()
-                            | Some (connection, topic) -> do! deleteTestServiceBusTopicAsync connection topic
-                        }
-
-                    try
-                        do! FixtureLifecycle.cleanupAsync cleanupHost cleanupTopic
-                    with
-                    | cleanupFailure ->
-                        raise (
-                            AggregateException(
-                                "Grace test-host startup failed and its isolated resources did not clean up completely.",
-                                [| startupFailure; cleanupFailure |]
-                            )
-                        )
-
-                    return raise startupFailure
+                    return! failStartupAsync operations run appToCleanup topicToCleanup startupFailure
             }
 
-    /// Starts a new test host. SQL Server 2025 sometimes crashes while its container starts on a busy machine
-    /// (https://github.com/microsoft/mssql-docker/issues/977), so when it has exited, this starts a new host once more.
-    let private startNewHostAsync withPeer (bootstrapUserId: string) =
+    /// Starts a host, and once more when SQL Server exited during startup. SQL Server 2025 sometimes crashes while its
+    /// container starts on a busy machine (https://github.com/microsoft/mssql-docker/issues/977). A failed cleanup wraps
+    /// that failure in an AggregateException, so a second host never starts beside what the first one left behind.
+    let internal retryOnceAfterSqlServerExitAsync (startOnceAsync: unit -> Task<TestHostState>) =
         task {
             try
-                return! startHostOnceAsync withPeer bootstrapUserId
+                return! startOnceAsync ()
             with
             | :? SqlServerExitedException ->
                 logProgress "SQL Server exited while it was starting. Starting a new test host once more."
-                return! startHostOnceAsync withPeer bootstrapUserId
+                return! startOnceAsync ()
         }
+
+    /// Starts a new test host with the given Docker and Azure operations.
+    let internal startNewHostWithOperationsAsync operations withPeer bootstrapUserId =
+        retryOnceAfterSqlServerExitAsync (fun () -> startHostOnceAsync operations withPeer bootstrapUserId)
+
+    /// Starts a new host with the Docker CLI and the Azure Service Bus test namespace.
+    let private startNewHostAsync withPeer bootstrapUserId = startNewHostWithOperationsAsync liveOperations withPeer bootstrapUserId
 
     /// Defines start behavior for the surrounding tests used by the server integration aspire Test Host scenario.
     let startAsync (bootstrapUserId: string) =
@@ -2014,23 +2225,18 @@ module AspireTestHost =
     /// Only the explicit peer fixture owns this pair.
     let internal startPairAsync bootstrapUserId = startDedicatedAsync true bootstrapUserId
 
-    /// Stops and disposes the test host before removing its cloud topic.
-    let stopIsolatedAsync (state: TestHostState) =
+    /// Stops and disposes the test host before removing its cloud topic, with the given Docker and Azure operations.
+    let internal stopWithOperationsAsync operations (state: TestHostState) =
         task {
             try
-                let cleanupHost () =
-                    FixtureLifecycle.cleanupAsync
-                        (fun () -> task { do! state.App.DisposeAsync().AsTask() })
-                        (fun () ->
-                            match state.RunId with
-                            | Some id -> cleanupCurrentTestRunAsync id
-                            | None -> task { return () })
-
                 logProgress "stopping Aspire before deleting the Azure Service Bus topic."
-                do! FixtureLifecycle.cleanupAsync cleanupHost (fun () -> deleteTestServiceBusTopicAsync state.ServiceBusConnectionString state.ServiceBusTopic)
+                do! cleanupHostAndTopicAsync operations (Some state.App) state.Run (Some(state.ServiceBusConnectionString, state.ServiceBusTopic))
             finally
                 resetDescriptionClearPreAppendTestGate ()
         }
+
+    /// Stops and disposes the test host before removing its cloud topic.
+    let stopIsolatedAsync (state: TestHostState) = stopWithOperationsAsync liveOperations state
 
     /// Disposes the shared host and its resources before the test process exits.
     let stopAsync (state: TestHostState option) =

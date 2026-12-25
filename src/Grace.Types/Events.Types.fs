@@ -19,12 +19,65 @@ open Grace.Types.Library
 /// Contains events helpers.
 module Events =
 
+    /// Identifies a new DirectoryVersion in its Service Bus message. The complete DirectoryVersion can exceed the message
+    /// size limit, so it stays in actor storage.
+    [<RequireQualifiedAccess>]
+    type DirectoryVersionCreatedNotification =
+        {
+            DirectoryVersionId: DirectoryVersionId
+            OwnerId: OwnerId
+            OrganizationId: OrganizationId
+            RepositoryId: RepositoryId
+        }
+
+    /// The DirectoryVersion event types as Service Bus messages carry them. Only Created differs from
+    /// DirectoryVersion.DirectoryVersionEventType, which is what actor storage holds.
+    [<KnownType("GetKnownTypes"); RequireQualifiedAccess>]
+    type DirectoryVersionNotificationType =
+        | Created of directoryVersion: DirectoryVersionCreatedNotification
+        | RecursiveSizeSet of recursiveSize: int64
+        | LogicalDeleted of DeleteReason: DeleteReason
+        | PhysicalDeleted
+        | Undeleted
+
+        /// Returns known nested union types for serializers.
+        static member GetKnownTypes() = GetKnownTypes<DirectoryVersionNotificationType>()
+
+    /// A DirectoryVersion event as a Service Bus message carries it.
+    [<RequireQualifiedAccess>]
+    type DirectoryVersionNotification =
+        {
+            /// The DirectoryVersionNotificationType case that describes the event.
+            Event: DirectoryVersionNotificationType
+            /// The metadata of the stored event, unchanged.
+            Metadata: EventMetadata
+        }
+
+        /// Builds the message content for a DirectoryVersion event.
+        static member FromEvent(directoryVersionEvent: DirectoryVersion.DirectoryVersionEvent) =
+            let notificationType =
+                match directoryVersionEvent.Event with
+                | DirectoryVersion.DirectoryVersionEventType.Created directoryVersion ->
+                    DirectoryVersionNotificationType.Created
+                        {
+                            DirectoryVersionId = directoryVersion.DirectoryVersionId
+                            OwnerId = directoryVersion.OwnerId
+                            OrganizationId = directoryVersion.OrganizationId
+                            RepositoryId = directoryVersion.RepositoryId
+                        }
+                | DirectoryVersion.DirectoryVersionEventType.RecursiveSizeSet recursiveSize -> DirectoryVersionNotificationType.RecursiveSizeSet recursiveSize
+                | DirectoryVersion.DirectoryVersionEventType.LogicalDeleted deleteReason -> DirectoryVersionNotificationType.LogicalDeleted deleteReason
+                | DirectoryVersion.DirectoryVersionEventType.PhysicalDeleted -> DirectoryVersionNotificationType.PhysicalDeleted
+                | DirectoryVersion.DirectoryVersionEventType.Undeleted -> DirectoryVersionNotificationType.Undeleted
+
+            { DirectoryVersionNotification.Event = notificationType; Metadata = directoryVersionEvent.Metadata }
+
     /// A discriminated union that holds all of the possible events for Grace. Used for publishing events to graceEventStream.
     [<KnownType("GetKnownTypes"); GenerateSerializer>]
     type GraceEvent =
         | OwnerEvent of Owner.OwnerEvent
         | BranchEvent of Branch.BranchEvent
-        | DirectoryVersionEvent of DirectoryVersion.DirectoryVersionEvent
+        | DirectoryVersionEvent of DirectoryVersionNotification
         | OrganizationEvent of Organization.OrganizationEvent
         | ReferenceEvent of Reference.ReferenceEvent
         | RepositoryEvent of Repository.RepositoryEvent

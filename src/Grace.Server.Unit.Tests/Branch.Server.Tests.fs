@@ -3721,7 +3721,8 @@ type ReferenceLibraryAnchorProofTests() =
                 ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDirectoryVersionActor> (fun methodInfo _ ->
                     match methodInfo.Name with
                     | "Get" -> box (Task.FromResult { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = root })
-                    | "GetRecursiveDirectoryVersions" -> box (Task.FromResult(Array.empty<Grace.Types.DirectoryVersion.DirectoryVersionDto>))
+                    | "GetRecursiveDirectoryVersions" ->
+                        box (Task.FromResult(Orleans.Concurrency.Immutable Array.empty<Grace.Types.DirectoryVersion.DirectoryVersionDto>))
                     | name -> failwith $"Unexpected DirectoryVersion call {name}.")
 
             let sentCommands = List<BranchCommand>()
