@@ -7755,7 +7755,9 @@ type BranchDeleteReferenceCascadeTests() =
                     )
 
                     Assert.That(late.Answers, Is.EqualTo([| answeredOk; answeredOk; answeredOk |]))
-                    Assert.That(lateWrites, Is.Zero, "The late undelete restores nothing while the second delete is current.")
+                    // The first delete's Reference reminder rewrites the same events once before it is dismissed (#1401,
+                    // 1401R1). The history above shows that the late undelete stored nothing.
+                    Assert.That(lateWrites, Is.EqualTo 1, "Only the first delete's Reference reminder writes the Reference.")
                     Assert.That(lateClears, Is.Zero, "The first delete's reminders erase nothing.")
 
                     // The second delete's reminders aren't kept: each goes on to erase, and reaches an erase dependency
