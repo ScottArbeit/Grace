@@ -168,7 +168,76 @@ module GroupedMeasurement =
 
         results.ToArray()
 
-    /// Completes the canonical outcome ledger from observed execution without dropping failures or dependent skips.
+    /// Converts leaf summaries, and attempted scenarios that left no summary, into the results observed by the grouped run.
+    let observeResults
+        (attemptedScenarioIds: IReadOnlySet<string>)
+        (scenarioFailures: IReadOnlyDictionary<string, string>)
+        (repositories: IDictionary<string, string>)
+        (summaries: ScenarioSummary array)
+        =
+        let repositoryIdFor scenarioId =
+            match repositories.TryGetValue scenarioId with
+            | true, value -> value
+            | _ -> String.Empty
+
+        let observed scenarioId outcome assertionIds sideEffectsStarted failureReason =
+            let repositoryId = repositoryIdFor scenarioId
+
+            {
+                ScenarioId = scenarioId
+                Outcome = outcome
+                AssertionIds = assertionIds
+                RepositoryId = repositoryId
+                IdentityIds =
+                    if String.IsNullOrWhiteSpace repositoryId then
+                        Array.empty
+                    else
+                        [| repositoryId |]
+                CleanupSucceeded = (outcome = "Passed")
+                SideEffectsStarted = sideEffectsStarted
+                FailureReason = failureReason
+            }
+
+        let fromSummaries =
+            summaries
+            |> Array.map (fun summary ->
+                let failureReason =
+                    if summary.Outcome = "Failed" then
+                        let failedAssertions = String.Join(",", summary.FailedAssertionIds)
+                        let runtimeFailures = String.Join("; ", summary.RuntimeFailures)
+                        $"scenario={summary.ScenarioId}; failedAssertions={failedAssertions}; runtimeFailures={runtimeFailures}"
+                    else
+                        String.Empty
+
+                observed summary.ScenarioId summary.Outcome summary.RequiredAssertionIds (summary.Outcome <> "Skipped") failureReason)
+
+        let withoutSummaries =
+            scenarioPlan
+            |> Array.filter (fun scenario ->
+                attemptedScenarioIds.Contains scenario.ScenarioId
+                && (summaries
+                    |> Array.exists (fun summary -> summary.ScenarioId = scenario.ScenarioId)
+                    |> not))
+            |> Array.map (fun scenario ->
+                let failureReason =
+                    match scenarioFailures.TryGetValue scenario.ScenarioId with
+                    | true, value -> value
+                    | _ -> $"scenario={scenario.ScenarioId}; terminal summary was not emitted"
+
+                // Scenarios can share one leaf test. If the prerequisite failed in that test, this scenario ran only if it registered a repository.
+                let prerequisiteFailed =
+                    scenario.DependsOn
+                    |> Array.exists scenarioFailures.ContainsKey
+
+                let started =
+                    not prerequisiteFailed
+                    || repositories.ContainsKey scenario.ScenarioId
+
+                observed scenario.ScenarioId "Failed" Array.empty started failureReason)
+
+        Array.append fromSummaries withoutSummaries
+
+    /// Completes the canonical outcome ledger, skipping a scenario after a failed prerequisite only when it was not observed to start.
     let materializeResults (observedResults: GroupedScenarioResult array) =
         let observedByScenario = Dictionary<string, ResizeArray<GroupedScenarioResult>>(StringComparer.Ordinal)
 
@@ -181,12 +250,18 @@ module GroupedMeasurement =
                 values.Add result
                 observedByScenario[result.ScenarioId] <- values)
 
+        let started =
+            observedResults
+            |> Array.filter (fun result -> result.SideEffectsStarted)
+            |> Array.map (fun result -> result.ScenarioId)
+            |> Set.ofArray
+
         let results = ResizeArray<GroupedScenarioResult>()
 
         scenarioPlan
         |> Array.iter (fun scenario ->
             match decideScenario (results.ToArray()) scenario with
-            | Skip reason ->
+            | Skip reason when not (started.Contains scenario.ScenarioId) ->
                 results.Add(
                     {
                         ScenarioId = scenario.ScenarioId
@@ -199,7 +274,7 @@ module GroupedMeasurement =
                         FailureReason = reason
                     }
                 )
-            | Execute ->
+            | _ ->
                 match observedByScenario.TryGetValue scenario.ScenarioId with
                 | true, values when values.Count = 1 -> results.Add values[0]
                 | true, values ->
