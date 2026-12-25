@@ -2341,6 +2341,45 @@ module DirectoryVersion =
 
                 /// Ensure all child archives exist before composing the parent.
                 let createDirectoryVersionZipFile (repositoryDto: RepositoryDto) (target: BlockBlobClient) =
+                    let openChild child =
+                        task {
+                            let! client = getAzureBlobClient repositoryDto (getZipFileBlobName child) correlationId
+                            return! client.OpenReadAsync()
+                        }
+
+                    let openWholeFile file =
+                        task {
+                            let! client = getReadableAzureBlobClientForFileVersion repositoryDto file correlationId
+                            let! exists = client.ExistsAsync()
+
+                            if exists.Value then
+                                let! stream = client.OpenReadAsync()
+                                return Some stream
+                            else
+                                return None
+                        }
+
+                    // A manifest file needs several times its size in memory while it is rebuilt, so it waits for its turn.
+                    let readAhead source cancellationToken =
+                        task {
+                            match source with
+                            | Choice1Of2 child ->
+                                let! client = getAzureBlobClient repositoryDto (getZipFileBlobName child) correlationId
+                                return! tryReadAhead client 0L cancellationToken
+                            | Choice2Of2 file when NormalFileMaterialization.isWholeFile file ->
+                                let! client = getReadableAzureBlobClientForFileVersion repositoryDto file correlationId
+                                return! tryReadAhead client file.Size cancellationToken
+                            | Choice2Of2 _ -> return None
+                        }
+
+                    let publish (stream: Stream) (options: BlobUploadOptions) =
+                        task {
+                            let! _ = target.UploadAsync(stream, options)
+                            ()
+                        }
+
+                    let openFile = NormalFileMaterialization.openZipSource repositoryDto openWholeFile correlationId
+
                     task {
                         do!
                             Parallel.ForEachAsync(
@@ -2355,45 +2394,6 @@ module DirectoryVersion =
                                         }
                                     )
                             )
-
-                        let openChild child =
-                            task {
-                                let! client = getAzureBlobClient repositoryDto (getZipFileBlobName child) correlationId
-                                return! client.OpenReadAsync()
-                            }
-
-                        let openWholeFile file =
-                            task {
-                                let! client = getReadableAzureBlobClientForFileVersion repositoryDto file correlationId
-                                let! exists = client.ExistsAsync()
-
-                                if exists.Value then
-                                    let! stream = client.OpenReadAsync()
-                                    return Some stream
-                                else
-                                    return None
-                            }
-
-                        // A manifest file needs several times its size in memory while it is rebuilt, so it waits for its turn.
-                        let readAhead source cancellationToken =
-                            task {
-                                match source with
-                                | Choice1Of2 child ->
-                                    let! client = getAzureBlobClient repositoryDto (getZipFileBlobName child) correlationId
-                                    return! tryReadAhead client 0L cancellationToken
-                                | Choice2Of2 file when NormalFileMaterialization.isWholeFile file ->
-                                    let! client = getReadableAzureBlobClientForFileVersion repositoryDto file correlationId
-                                    return! tryReadAhead client file.Size cancellationToken
-                                | Choice2Of2 _ -> return None
-                            }
-
-                        let publish (stream: Stream) (options: BlobUploadOptions) =
-                            task {
-                                let! _ = target.UploadAsync(stream, options)
-                                ()
-                            }
-
-                        let openFile = NormalFileMaterialization.openZipSource repositoryDto openWholeFile correlationId
 
                         do!
                             buildZip
