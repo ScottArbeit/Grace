@@ -15,6 +15,7 @@ open Microsoft.Extensions.Logging
 open NUnit.Framework
 open System
 open System.Collections.Generic
+open System.Data.Common
 open System.Diagnostics
 open System.IO
 open System.Net
@@ -78,6 +79,12 @@ module AspireTestHost =
     let private graceServerResourceName = "grace-server"
     let private azuriteResourceName = "azurite"
     let private redisResourceName = "redis"
+    let private sqlServerResourceName = "operations-sql"
+
+    /// Raised when Grace.Server can't start because the SQL Server container exited.
+    type private SqlServerExitedException(message: string, innerException: exn) =
+        inherit Exception(message, innerException)
+
     let private descriptionClearPreAppendTestGatePortEnvironmentVariable = "GRACE_TEST_DESCRIPTION_CLEAR_PRE_APPEND_PORT"
 
     /// The one repository whose Library wakes the hosted server makes fail, so a test can prove a broker failure never
@@ -347,13 +354,30 @@ module AspireTestHost =
         else
             "State unavailable."
 
-    /// Gets resource logs from the running test server.
+    /// Checks whether a resource's process or container has exited.
+    let private hasExited (notificationService: ResourceNotificationService) (resourceName: string) =
+        let mutable resourceEvent = Unchecked.defaultof<ResourceEvent>
+
+        notificationService.TryGetCurrentState(resourceName, &resourceEvent)
+        && not (isNull resourceEvent.Snapshot.State)
+        && resourceEvent.Snapshot.State.Text = KnownResourceStates.Exited
+
+    /// Gets resource logs from the running test server. Aspire files the logs of a process or container under a generated
+    /// instance name, so this looks them up by the resource instead of by its name.
     let private getResourceLogsAsync (app: DistributedApplication) (resourceName: string) =
         task {
             let loggerService = app.Services.GetRequiredService<ResourceLoggerService>()
             let lines = ResizeArray<string>()
             use cts = new CancellationTokenSource(TimeSpan.FromSeconds(10.0))
-            let logs = loggerService.GetAllAsync(resourceName)
+
+            let logs =
+                app
+                    .Services
+                    .GetRequiredService<DistributedApplicationModel>()
+                    .Resources
+                |> Seq.find (fun resource -> resource.Name = resourceName)
+                |> loggerService.GetAllAsync
+
             let enumerator = logs.GetAsyncEnumerator(cts.Token)
 
             try
@@ -650,10 +674,11 @@ module AspireTestHost =
         else
             $"{label}:{Environment.NewLine}{tail}"
 
-    /// Gets resource log snapshot from the running test server.
+    /// Describes the state and the last log lines of every resource in the running test host.
     let private getResourceLogSnapshotAsync (app: DistributedApplication) =
         task {
             let model = app.Services.GetRequiredService<DistributedApplicationModel>()
+            let notificationService = app.Services.GetRequiredService<ResourceNotificationService>()
 
             let tasks =
                 model.Resources
@@ -663,7 +688,7 @@ module AspireTestHost =
 
                         try
                             let! logLines = getResourceLogsAsync app name
-                            return formatLogTail $"[{name}]" logLines 50
+                            return formatLogTail $"[{name}] {describeResourceState notificationService name}" logLines 50
                         with
                         | ex -> return $"[{name}]: failed to capture logs ({ex.Message})"
                     })
@@ -774,6 +799,51 @@ module AspireTestHost =
                     | Some prefix -> $"{prefix}***"
                     | None -> part)
                 |> String.concat ";"
+
+        /// The connection-string settings that hold a secret.
+        let private secretNames =
+            [
+                "SharedAccessKeyName"
+                "SharedAccessKey"
+                "SharedAccessSignature"
+                "AccountKey"
+                "Password"
+                "Pwd"
+            ]
+
+        /// Finds one of those settings in some text, with its plain or quoted value.
+        let private secretSetting =
+            let names = String.Join("|", secretNames)
+            Regex($@"\b({names})\s*=\s*(""[^""]*""|'[^']*'|[^;\s'""]+)", RegexOptions.IgnoreCase)
+
+        /// Reads the secrets from one of Grace.Server's settings. A setting that isn't a connection string has none.
+        let private connectionSecrets (setting: string) =
+            try
+                let parsed = DbConnectionStringBuilder(ConnectionString = setting)
+
+                secretNames
+                |> List.choose (fun name ->
+                    match parsed.TryGetValue name with
+                    | true, value when not (String.IsNullOrWhiteSpace(string value)) -> Some(string value)
+                    | _ -> None)
+            with
+            | :? ArgumentException -> []
+
+        /// Hides secrets in logs before they reach the test output, which is public in CI. It hides every key and password
+        /// in Grace.Server's settings wherever the text repeats it, then the value of any other setting of that kind.
+        let redactSecrets (env: Map<string, string>) (text: string) =
+            let known =
+                env
+                |> Map.toList
+                |> List.collect (fun (_, value) -> connectionSecrets value)
+                |> List.distinct
+                |> List.sortByDescending String.length
+
+            let withoutKnown =
+                known
+                |> List.fold (fun (current: string) secret -> current.Replace(secret, "***")) text
+
+            secretSetting.Replace(withoutKnown, "$1=***")
 
         /// Describes only the broker endpoint. SAS fields never enter the diagnostics.
         let describeServiceBusEndpoint (connectionString: string) =
@@ -922,7 +992,9 @@ module AspireTestHost =
                 else
                     $"Last grace-server logs:{Environment.NewLine}{lastLines}"
 
-            $"Grace-server failed to start. {details}{Environment.NewLine}Env: {envDetails}{Environment.NewLine}{logDetails}{Environment.NewLine}{graceLogDetails}"
+            redactSecrets
+                env
+                $"Grace-server failed to start. {details}{Environment.NewLine}Env: {envDetails}{Environment.NewLine}{logDetails}{Environment.NewLine}{graceLogDetails}"
 
         /// Where an HTTP readiness failure reads Grace.Server's state and logs. A hosted run reads them from Aspire's
         /// resource notifications and logs and from Docker.
@@ -959,7 +1031,9 @@ module AspireTestHost =
 
                 return
                     Exception(
-                        $"Grace-server HTTP readiness failed. {details}{Environment.NewLine}Error: {ex.Message}{Environment.NewLine}Env: {envDetails}{Environment.NewLine}{graceResourceLogDetails}{Environment.NewLine}{graceFileLog}{Environment.NewLine}{aspireLogSnapshot}{Environment.NewLine}{dockerDiagnostics}",
+                        redactSecrets
+                            env
+                            $"Grace-server HTTP readiness failed. {details}{Environment.NewLine}Error: {ex.Message}{Environment.NewLine}Env: {envDetails}{Environment.NewLine}{graceResourceLogDetails}{Environment.NewLine}{graceFileLog}{Environment.NewLine}{aspireLogSnapshot}{Environment.NewLine}{dockerDiagnostics}",
                         ex
                     )
             }
@@ -1260,6 +1334,7 @@ module AspireTestHost =
 
     let private waitForCosmosReadyAsync
         (app: DistributedApplication)
+        (env: Map<string, string>)
         (cosmosResourceName: string option)
         (connectionString: string)
         (databaseName: string)
@@ -1336,7 +1411,7 @@ module AspireTestHost =
                         let diagnostics =
                             $"Timed out waiting for Cosmos emulator. Attempts={attempt}. Elapsed={sw.Elapsed.TotalSeconds:n1}s. LastError={lastError}. Database={databaseName}. Container={containerName}. ConnectionString={redactedConnectionString}{Environment.NewLine}{resourceDetails}{Environment.NewLine}{dockerDetails}"
 
-                        raise (TimeoutException(diagnostics))
+                        raise (TimeoutException(FixtureDiagnostics.redactSecrets env diagnostics))
 
                     attempt <- attempt + 1
 
@@ -1568,8 +1643,8 @@ module AspireTestHost =
                     })
         }
 
-    /// Defines start new host behavior for the surrounding tests used by the server integration aspire Test Host scenario.
-    let private startNewHostAsync withPeer (bootstrapUserId: string) =
+    /// Starts one new test host, and cleans up everything it created if it fails to start.
+    let private startHostOnceAsync withPeer (bootstrapUserId: string) =
         let runId = TestRunResources.newRunId (TestRunResources.currentOwner ()) DateTimeOffset.UtcNow (Guid.NewGuid())
         let mutable appToCleanup: DistributedApplication option = None
         let mutable topicToCleanup: (string * string) option = None
@@ -1720,7 +1795,7 @@ module AspireTestHost =
                 |> Map.tryFind Constants.EnvironmentVariables.AzureCosmosDBContainerName
                 |> Option.defaultValue String.Empty
 
-            do! waitForCosmosReadyAsync app cosmosResourceName cosmosConnectionString cosmosDatabaseName cosmosContainerName
+            do! waitForCosmosReadyAsync app env cosmosResourceName cosmosConnectionString cosmosDatabaseName cosmosContainerName
 
             try
                 do! waitForResourceHealthyAsync notificationService graceServerResourceName cts.Token
@@ -1728,7 +1803,21 @@ module AspireTestHost =
             | ex ->
                 let details = describeResourceState notificationService graceServerResourceName
                 let! logLines = getResourceLogsAsync app graceServerResourceName
-                raise (Exception(FixtureDiagnostics.formatStartupFailure details env logLines, ex))
+                // Grace.Server also fails to start when a resource it waits for fails, so this shows every resource.
+                let! resourceDetails = getResourceLogSnapshotAsync app
+                let! dockerDetails = tryGetDockerDiagnosticsAsync ()
+
+                // Every test repeats the exception below, so the longer details are written once, here.
+                $"grace-server failed to start.{Environment.NewLine}{resourceDetails}{Environment.NewLine}{dockerDetails}"
+                |> FixtureDiagnostics.redactSecrets env
+                |> logProgress
+
+                let message = FixtureDiagnostics.formatStartupFailure details env logLines
+
+                if hasExited notificationService sqlServerResourceName then
+                    raise (SqlServerExitedException(message, ex))
+                else
+                    raise (Exception(message, ex))
 
             let describeHttpReadinessFailureAsync = describeStartupFailure app notificationService graceServerResourceName env
 
@@ -1858,6 +1947,18 @@ module AspireTestHost =
 
                     return raise startupFailure
             }
+
+    /// Starts a new test host. SQL Server 2025 sometimes crashes while its container starts on a busy machine
+    /// (https://github.com/microsoft/mssql-docker/issues/977), so when it has exited, this starts a new host once more.
+    let private startNewHostAsync withPeer (bootstrapUserId: string) =
+        task {
+            try
+                return! startHostOnceAsync withPeer bootstrapUserId
+            with
+            | :? SqlServerExitedException ->
+                logProgress "SQL Server exited while it was starting. Starting a new test host once more."
+                return! startHostOnceAsync withPeer bootstrapUserId
+        }
 
     /// Defines start behavior for the surrounding tests used by the server integration aspire Test Host scenario.
     let startAsync (bootstrapUserId: string) =

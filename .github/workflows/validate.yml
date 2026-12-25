@@ -120,26 +120,62 @@ jobs:
         working-directory: sdk-check/sdk/rust/grace-sdk
         run: cargo test --locked
 
-  full:
-    # Pull requests and manual runs on other branches. On main, fast and hosted below split this job's work and reuse
-    # the steps marked with an anchor (&). A manual run on another branch runs hosted tests, so its full job joins the
-    # main-hosted group and follows the same queue rules as main's candidates (see the hosted job's comment). A pull
-    # request's full job gets a group of its own, so it never waits on main-hosted; it still waits for a runner like any
-    # job, and a newer push to the same pull request still cancels its run through the workflow-level group.
+  # Lists the parts that the full job runs, from scripts/test-part.ps1, so the workflow and the script can't disagree.
+  # A fork pull request has no Service Bus credential, so it gets only the unit part. A manual run gets one job that runs
+  # every test, because it holds the main-hosted slot.
+  parts:
     if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      parts: ${{ steps.parts.outputs.parts }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: scripts
+      - name: List the test parts
+        id: parts
+        shell: pwsh
+        env:
+          FROM_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          $parts = if ($env:GITHUB_EVENT_NAME -ne "pull_request") { "all" } elseif ($env:FROM_FORK -eq "true") { "unit" } else { ./scripts/test-part.ps1 -List }
+          "parts=$(ConvertTo-Json -InputObject @($parts) -Compress)" | Tee-Object -FilePath $env:GITHUB_OUTPUT -Append
+
+  full:
+    # Pull requests and manual runs on other branches. Each part of the suite gets its own machine, and every part but
+    # unit starts its own Aspire resources and Service Bus topic, so the parts share nothing. On main, fast and hosted
+    # below split this job's work and reuse the steps marked with an anchor (&). A manual run on another branch runs
+    # hosted tests, so its full job joins the main-hosted group and follows the same queue rules as main's candidates
+    # (see the hosted job's comment). A pull request's jobs each get a group of their own, so they never wait on
+    # main-hosted; they still wait for a runner like any job, and a newer push to the same pull request still cancels
+    # its run through the workflow-level group.
+    needs: parts
+    runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      # One part's failure must not hide what the others found.
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.parts.outputs.parts) }}
     concurrency:
-      group: ${{ github.event_name == 'pull_request' && format('validate-full-{0}', github.run_id) || 'main-hosted' }}
+      group: ${{ github.event_name == 'pull_request' && format('validate-full-{0}-{1}', github.run_id, matrix.part) || 'main-hosted' }}
       cancel-in-progress: false
       queue: max
     env:
       GraceBuildKind: ci
       GraceBuildNumber: ${{ github.run_number }}
       GraceSourceRevisionId: ${{ github.sha }}
-      RUN_HOSTED_TESTS: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+      RUN_HOSTED_TESTS: ${{ matrix.part != 'unit' }}
+      # Empty for a manual run, which runs every test.
+      TEST_PART: ${{ matrix.part != 'all' && matrix.part || '' }}
     steps:
       - uses: actions/checkout@v6
+      - name: Choose what this part builds
+        if: env.TEST_PART != ''
+        shell: pwsh
+        run: |
+          "BUILD_TARGET=$((./scripts/test-part.ps1 -Part $env:TEST_PART).Target)" >> $env:GITHUB_ENV
       - &setup-dotnet
         name: Setup .NET
         uses: actions/setup-dotnet@v5
@@ -149,14 +185,14 @@ jobs:
         name: Restore NuGet packages
         env:
           NuGetPackageSourceCredentials_github: Username=${{ github.actor }};Password=${{ secrets.GITHUB_TOKEN }}
-        run: dotnet restore "src/Grace.slnx"
+        run: dotnet restore "${BUILD_TARGET:-src/Grace.slnx}"
       - &build
         name: Pre-pull Aspire images and build the solution
         shell: bash
         run: |
           set -uo pipefail
 
-          dotnet build "src/Grace.slnx" \
+          dotnet build "${BUILD_TARGET:-src/Grace.slnx}" \
             --configuration Release \
             --no-restore \
             -p:GraceBuildKind="${GraceBuildKind}" \
@@ -226,41 +262,29 @@ jobs:
           fi
 
           exit "${pull_failed}"
-      - name: Test every solution project through the shared Full profile
-        if: env.RUN_HOSTED_TESTS == 'true'
+      - name: Run the tests through the shared Full profile
         env:
           GRACE_TEST_SERVER_CLEANUP: "0"
           GRACE_TEST_OPERATIONS_SQL_CONTAINER: "1"
           GRACE_TEST_SERVICEBUS_CONNECTION_STRING: ${{ secrets.GRACE_TEST_SERVICEBUS_CONNECTION_STRING }}
           GRACE_TEST_RESULTS_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: pwsh ./scripts/validate.ps1 -Full -SkipFormat -SkipBuild -Configuration Release -ReportHostedTestNames
+        run: pwsh ./scripts/validate.ps1 -Full -Part "${TEST_PART}" -SkipFormat -SkipBuild -Configuration Release -ReportHostedTestNames
 
       # The PR outcome workflow reads these times to see which of a PR's new tests ran and how long they took. That
       # workflow reports missing times itself, so a problem here doesn't fail Validate.
       - name: Save the test times
-        if: github.event_name == 'pull_request' && env.RUN_HOSTED_TESTS == 'true'
+        if: github.event_name == 'pull_request'
         continue-on-error: true
         shell: pwsh
-        run: ./scripts/write-test-durations.ps1 -ResultsDirectory TestResults/validate-full -OutputPath (Join-Path $env:RUNNER_TEMP "test-durations-full.json")
+        run: ./scripts/write-test-durations.ps1 -ResultsDirectory TestResults/validate-full -OutputPath (Join-Path $env:RUNNER_TEMP "test-durations-$env:TEST_PART.json")
       - name: Upload the test times
-        if: github.event_name == 'pull_request' && env.RUN_HOSTED_TESTS == 'true'
+        if: github.event_name == 'pull_request'
         continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
-          name: test-durations-full
-          path: ${{ runner.temp }}/test-durations-full.json
+          name: test-durations-${{ matrix.part }}
+          path: ${{ runner.temp }}/test-durations-${{ matrix.part }}.json
           retention-days: 7
-
-      - name: Test every non-hosted project on fork pull requests
-        if: env.RUN_HOSTED_TESTS != 'true'
-        shell: pwsh
-        run: |
-          [xml]$solution = Get-Content src/Grace.slnx -Raw
-          foreach ($project in $solution.SelectNodes("//Project[contains(@Path, '.Tests/')]")) {
-            if ($project.Path -eq 'Grace.Server.Tests/Grace.Server.Tests.fsproj') { continue }
-            dotnet test (Join-Path src $project.Path) -c Release --no-build --no-restore
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
 
   # The full job runs on Linux, where every Windows filesystem test skips. This job runs Grace.CLI.Tests on Windows
   # and fails if any test is skipped. Tests in the NonWindows category assert Linux and macOS behavior, so they are
