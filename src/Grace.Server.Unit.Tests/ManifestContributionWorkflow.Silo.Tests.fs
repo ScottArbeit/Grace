@@ -8,6 +8,7 @@ open Grace.Types.ContentBlockMetadata
 open NodaTime
 open NUnit.Framework
 open Orleans
+open Orleans.Core.Internal
 open Orleans.Runtime
 open System
 open System.Collections.Generic
@@ -81,12 +82,19 @@ type ManifestContributionWorkflowSiloTests() =
             dto.Metadata.Value.Ranges
             |> Array.map (fun range -> range.ActiveManifestCount)
 
-    /// Ends every activation, so the next call reads saved documents as a restarted server does.
-    let restart (silo: InProcessSilo) =
-        silo
-            .GrainFactory
-            .GetGrain<IManagementGrain>(0L)
-            .ForceActivationCollection(TimeSpan.Zero)
+    /// Ends the activations of a workflow and its blocks, so the next call reads saved documents as a restarted server does.
+    /// Collecting idle activations instead would skip one that has replied but not yet finished its call.
+    let restart (silo: InProcessSilo) workflowId (blocks: ContentBlockAddress array) : Task =
+        Task.WhenAll(
+            [|
+                for grainId in Array.append [| workflowId |] (blocks |> Array.map (blockGrainId silo)) do
+                    silo
+                        .GrainFactory
+                        .GetGrain<IGrainManagementExtension>(grainId)
+                        .DeactivateOnIdle()
+                        .AsTask()
+            |]
+        )
 
     /// One manifest's workflow in one repository, and the add and release its callers send and resend.
     let manifestOf (silo: InProcessSilo) (blocks: ContentBlockAddress array) =
@@ -219,7 +227,7 @@ type ManifestContributionWorkflowSiloTests() =
                             Assert.That(interrupted.IsSome, Is.True, because)
 
                         assertFinishedBlocksAreCounted silo workflowId revision expected because
-                        do! restart silo
+                        do! restart silo workflowId blocks
 
                         let reads = ref 0
                         silo.Storage.BeforeRead <- fun grainId -> if grainId = workflowId then reads.Value <- reads.Value + 1
@@ -325,7 +333,7 @@ type ManifestContributionWorkflowSiloTests() =
 
                 silo.Storage.BeforeWrite <- ignore
                 if refused then failing |> List.iter (seedBlock silo)
-                do! restart silo
+                do! restart silo workflowId blocks
 
                 let! retried = send ManifestContributionDirection.Increment 1L
                 Assert.That(retried, Is.EqualTo(Option<string>.None))
