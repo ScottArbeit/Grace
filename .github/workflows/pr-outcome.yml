@@ -61,12 +61,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: ./scripts/pr-outcome.ps1 -Step Start -PullRequest $env:PR_NUMBER -Head $env:PR_HEAD -RunUrl $env:RUN_URL
 
-  # This job runs the PR's code, so its token can only read what Validate's token can.
+  # This job runs the PR's code, so its token can only read what Validate's token can. Its three checks don't need each
+  # other's results, so each runs on its own machine.
   build:
     needs: start
     if: needs.start.outputs.ready == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [base, others, help]
     permissions:
       contents: read
       packages: read
@@ -80,7 +85,7 @@ jobs:
         uses: actions/setup-dotnet@v5
         with:
           global-json-file: global.json
-      - name: Build the PR with its base branch and with the other ready PRs
+      - name: Build the PR with its base branch, with the other ready PRs, or for its CLI help
         shell: pwsh
         env:
           BASE: ${{ needs.start.outputs.base }}
@@ -89,10 +94,10 @@ jobs:
         run: |
           # The script moves this checkout to other commits, so run a copy of it from outside.
           $script = Copy-Item ./scripts/build-pr-evidence.ps1 $env:RUNNER_TEMP -PassThru
-          & $script -Base $env:BASE -Head $env:PR_HEAD -OthersJson $env:OTHERS -OutputDirectory (Join-Path $env:RUNNER_TEMP "pr-build")
+          & $script -Check ${{ matrix.check }} -Base $env:BASE -Head $env:PR_HEAD -OthersJson $env:OTHERS -OutputDirectory (Join-Path $env:RUNNER_TEMP "pr-build")
       - uses: actions/upload-artifact@v7
         with:
-          name: pr-build
+          name: pr-build-${{ matrix.check }}
           path: ${{ runner.temp }}/pr-build
           retention-days: 7
 
@@ -121,12 +126,25 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       # The report names whichever of these two is missing, so a failed download doesn't stop it.
-      - name: Download the build result
+      - name: Download the build results
         continue-on-error: true
         uses: actions/download-artifact@v8
         with:
-          name: pr-build
+          pattern: pr-build-*
+          merge-multiple: true
           path: ${{ runner.temp }}/evidence
+      # Without all three results there's no build.json, and the report says that the build check didn't finish.
+      - name: Join the build results
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $evidence = Join-Path $env:RUNNER_TEMP "evidence"
+          $build = [ordered]@{}
+          foreach ($check in "base", "others", "help") {
+            $result = Get-Content -LiteralPath (Join-Path $evidence "build-$check.json") -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable
+            foreach ($key in $result.Keys) { $build[$key] = $result[$key] }
+          }
+          ConvertTo-Json -InputObject $build -Depth 5 | Set-Content -LiteralPath (Join-Path $evidence "build.json")
       - name: Download the test times from Validate
         continue-on-error: true
         uses: actions/download-artifact@v8
