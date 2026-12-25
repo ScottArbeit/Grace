@@ -501,6 +501,30 @@ type PubSubStartupTests() =
                     )
                 ))
 
+    /// Verifies the pub-sub startup step returns and logs UnknownPubSubProvider, without Service Bus settings, when no
+    /// provider is set.
+    [<Test>]
+    member _.StartupUsesUnknownPubSubProviderWhenTheProviderIsUnset() =
+        withServiceBusSettings [] (fun () ->
+            let output, settings = captureStartupStepOutput ()
+
+            Assert.That(settings, Is.EqualTo(GracePubSubSettings.Empty))
+            Assert.That(output, Does.Contain("Grace pub-sub: provider UnknownPubSubProvider.")))
+
+    /// Verifies a provider name Grace doesn't recognize has the same result as an unset provider.
+    [<TestCase("")>]
+    [<TestCase("SyntheticProvider")>]
+    member _.StartupUsesUnknownPubSubProviderWhenTheProviderIsNotRecognized(provider: string) =
+        withServiceBusSettings
+            [
+                Constants.EnvironmentVariables.GracePubSubSystem, provider
+            ]
+            (fun () ->
+                let output, settings = captureStartupStepOutput ()
+
+                Assert.That(settings, Is.EqualTo(GracePubSubSettings.Empty))
+                Assert.That(output, Does.Contain("Grace pub-sub: provider UnknownPubSubProvider.")))
+
     /// Verifies Grace Server accepts Service Bus with only the Grace event topic and subscription configured.
     [<Test>]
     member _.StartupValidationAcceptsServiceBusWithOnlyGraceEventSettings() =
