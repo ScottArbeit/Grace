@@ -121,7 +121,8 @@ jobs:
         run: cargo test --locked
 
   # Lists the parts that the full job runs, from scripts/test-part.ps1, so the workflow and the script can't disagree.
-  # A fork pull request has no Service Bus credential, so it gets only the unit part.
+  # A fork pull request has no Service Bus credential, so it gets only the unit part. So does a pull request whose files
+  # can't affect the hosted tests. Main still runs every hosted test after the merge.
   parts:
     if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -129,16 +130,29 @@ jobs:
     outputs:
       parts: ${{ steps.parts.outputs.parts }}
     steps:
+      # A pull request's checkout is its merge commit. The second commit of history is the base branch it merges into.
       - uses: actions/checkout@v6
         with:
-          sparse-checkout: scripts
+          fetch-depth: 2
+          sparse-checkout: |
+            scripts
+            src/Grace.Server.Tests
       - name: List the test parts
         id: parts
         shell: pwsh
         env:
           FROM_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
-          $parts = if ($env:FROM_FORK -eq "true") { "unit" } else { ./scripts/test-part.ps1 -List }
+          $parts = if ($env:FROM_FORK -eq "true") {
+            "unit"
+          } elseif ($env:GITHUB_EVENT_NAME -eq "pull_request") {
+            # Without rename detection, a moved file counts as both of its paths.
+            $changed = @(git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD)
+            if ($LASTEXITCODE -ne 0) { throw "Could not list the files this pull request changes." }
+            ./scripts/test-part.ps1 -List -ChangedPaths $changed
+          } else {
+            ./scripts/test-part.ps1 -List
+          }
           "parts=$(ConvertTo-Json -InputObject @($parts) -Compress)" | Tee-Object -FilePath $env:GITHUB_OUTPUT -Append
 
   full:
