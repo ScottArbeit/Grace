@@ -3113,6 +3113,56 @@ module LocalStateDbTests =
                 backupsAfter |> should equal backupsBefore
             })
 
+    /// Verifies that the Watch journal path filter ignores case beyond A to Z, and that the limit counts only matching rows.
+    /// The database path is explicit, so this test never finds or saves a Grace configuration file.
+    [<TestCase("ÉCOLE", 10, "2,1")>]
+    [<TestCase("ÉCOLE", 1, "2")>]
+    [<TestCase("ÉCOLE.TXT", 1, "1")>]
+    [<TestCase("DOCS\\ÉCOLE.TXT", 1, "1")>]
+    [<TestCase("привет", 1, "3")>]
+    [<TestCase("SRC\\README", 1, "4")>]
+    [<TestCase("ecole", 10, "5")>]
+    [<TestCase("missing", 10, "")>]
+    let ``watch journal path filter ignores non-English case before applying the limit`` (pathFilter: string, limit: int, expectedSequences: string) =
+        task {
+            let root = Path.Combine(Path.GetTempPath(), $"grace-tests-{Guid.NewGuid()}")
+            let dbPath = Path.Combine(root, Constants.GraceLocalStateDbFileName)
+            Directory.CreateDirectory(root) |> ignore
+
+            try
+                do! LocalStateDb.ensureDbInitialized dbPath
+
+                do
+                    use connection = openRawConnection dbPath
+
+                    [|
+                        "docs/école.txt"
+                        "docs/École-notes.txt"
+                        "docs/ПРИВЕТ.txt"
+                        "src/ReadMe.md"
+                        "docs/ecole.md"
+                    |]
+                    |> Array.iteri (fun index relativePath ->
+                        executeNonQuery
+                            connection
+                            $"INSERT INTO watch_journal (sequence, created_at_unix_ticks, difference_type, entry_type, relative_path) VALUES ({index + 1}, {index + 1}, 'Change', 'File', '{relativePath}');")
+
+                SqliteConnection.ClearAllPools()
+                let dbBefore = snapshotFile dbPath
+
+                let! snapshot = LocalStateDb.readWatchJournalSnapshot dbPath "all" (Some pathFilter) limit
+
+                snapshot.Rows
+                |> Array.map (fun row -> string row.Sequence)
+                |> String.concat ","
+                |> should equal expectedSequences
+
+                snapshotFile dbPath |> should equal dbBefore
+            finally
+                SqliteConnection.ClearAllPools()
+                Directory.Delete(root, true)
+        }
+
     /// Verifies that read only inspection reports foreign key inconsistency without repair.
     [<Test>]
     let ``read-only inspection reports foreign-key inconsistency without repair`` () =
