@@ -6,6 +6,9 @@ param(
     [switch]$SkipBuild,
     [switch]$SkipTests,
     [switch]$ReportHostedTestNames,
+    # With -Full, runs only one part of the tests. Validate gives each part of a pull request's tests its own runner.
+    [ValidateSet("", "unit", "branch", "restart", "storage", "rest")]
+    [string]$Shard = "",
     [string]$Configuration = "Release"
 )
 
@@ -349,17 +352,55 @@ function Remove-EmptyTestResultsDirectory([string]$ResultsDirectory) {
     }
 }
 
+# The Grace.Server.Tests classes that have a shard of their own, chosen so that the shards take about as long as each
+# other. The rest shard runs every hosted class not named here, so a new or renamed class always runs in exactly one.
+$hostedShards = [ordered]@{
+    branch  = "BranchServer", "PhysicalDeletionAspireTests"
+    restart = "SharedGraceServerRestartScenarios", "ContributorOwnedWorkGateServer", "DirectoryVersionServer"
+    storage = "StorageUsageAspireTests", "CacheServerIntegrationTests", "ServiceBusEventingIntegrationTests", "ManifestCounterCapacityAspireTests", "VisibilityServer"
+}
+
+# Returns the arguments of each `dotnet test` command that a shard runs. With no shard, one command runs the solution.
+# Only Grace.Server.Tests gets a filter. A filter would drop explicit tests from the other projects' results, and the
+# PR outcome report reads those to find the grain tests that run in their own process.
+function Get-FullTestCommand([string]$Shard) {
+    $hostedProject = "src/Grace.Server.Tests/Grace.Server.Tests.fsproj"
+    switch ($Shard) {
+        "" { return , @("src/Grace.slnx") }
+        "unit" {
+            [xml]$solution = Get-Content -LiteralPath "src/Grace.slnx" -Raw
+            foreach ($project in $solution.SelectNodes("//Project[contains(@Path, '.Tests/')]")) {
+                if ("src/$($project.Path)" -ne $hostedProject) { , @("src/$($project.Path)") }
+            }
+        }
+        "rest" {
+            $classes = $hostedShards.Values | ForEach-Object { $_ }
+            , @($hostedProject, "--filter", (($classes | ForEach-Object { "FullyQualifiedName!~Grace.Server.Tests.$_" }) -join "&"))
+        }
+        default {
+            , @($hostedProject, "--filter", (($hostedShards[$Shard] | ForEach-Object { "FullyQualifiedName~Grace.Server.Tests.$_" }) -join "|"))
+        }
+    }
+}
+
 function Invoke-FullSolutionTests([string]$Configuration) {
     $runName = "{0:yyyyMMdd-HHmmss}-{1}" -f (Get-Date), [guid]::NewGuid().ToString("N").Substring(0, 8)
     $resultsDirectory = Join-Path (Get-Location).Path (Join-Path "TestResults/validate-full" $runName)
     $hangArguments = Get-FullTestHangArguments $resultsDirectory
     if ($ReportHostedTestNames) { $hangArguments += @("--logger", "trx") }
 
-    Write-Host ("Running: dotnet test `"src/Grace.slnx`" -c {0} --no-build --no-restore {1}" -f $Configuration, ($hangArguments -join " "))
-    # The exit code is read here, never through an exception, whatever the caller's preference.
+    # The exit code is read here, never through an exception, whatever the caller's preference. A failing project doesn't
+    # stop the ones after it, and the first failure's code is kept.
     $PSNativeCommandUseErrorActionPreference = $false
-    dotnet test "src/Grace.slnx" -c $Configuration --no-build --no-restore @hangArguments
-    $testExitCode = $LASTEXITCODE
+    $testExitCode = 0
+    foreach ($command in @(Get-FullTestCommand $Shard)) {
+        $project, $filterArguments = $command
+        $filterArguments = @($filterArguments | Where-Object { $_ })
+        Write-Host ("Running: dotnet test `"{0}`" -c {1} --no-build --no-restore {2}" -f $project, $Configuration, (($hangArguments + $filterArguments) -join " "))
+        dotnet test $project -c $Configuration --no-build --no-restore @hangArguments @filterArguments
+        if ($testExitCode -eq 0) { $testExitCode = $LASTEXITCODE }
+    }
+
     if ($ReportHostedTestNames) {
         try {
             & (Join-Path $PSScriptRoot "write-hosted-test-results.ps1") -ResultsDirectory $resultsDirectory -Checkout $env:GraceSourceRevisionId -PullRequestHead $env:GRACE_TEST_RESULTS_HEAD_SHA
@@ -390,8 +431,8 @@ function Invoke-SolutionTests([string]$Configuration, [bool]$UseFastFilter) {
     if ($UseFastFilter) {
         Write-Host ("Test filter: {0}" -f $testFilter)
     } else {
-        Write-Host "Test filter: none (-Full runs every test project in src/Grace.slnx)."
-        Write-Host "Progress note: the Aspire-backed test assembly generally runs for 3-4 minutes after the faster assemblies finish."
+        Write-Host ($Shard ? "Test shard: $Shard." : "Test filter: none (-Full runs every test project in src/Grace.slnx).")
+        Write-Host "Progress note: without -Shard, the Aspire-backed test assembly generally runs for 20-25 minutes after the faster assemblies finish."
         Write-Host "Progress note: VSTest may buffer test-host progress output; wait for the Grace.Server.Tests summary before treating quiet output as a hang."
         Write-Host "Hang timeout: a test host that goes 10 minutes without a test starting or finishing is stopped (no dump), and any unfinished test is named."
     }
@@ -431,6 +472,10 @@ try {
 
     if ($Fast -and $Full) {
         throw "Choose either -Fast or -Full, not both."
+    }
+
+    if ($Shard -and -not $Full) {
+        throw "-Shard needs -Full."
     }
 
     if ($formatDisabled) {

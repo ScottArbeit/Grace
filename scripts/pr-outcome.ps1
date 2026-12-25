@@ -281,22 +281,25 @@ function Get-NewTestResult([object[]]$Tests, [object[]]$Results) {
         }
     }
 }
-# Compares the time of this run's full job with recent PR runs. Returns nothing when GitHub can't say.
+# Compares the time of this run's full tests with recent PR runs. Returns nothing when GitHub can't say. The time runs from
+# the first shard's start to the end of the full job, which waits for them all. Runs from before the split have only the
+# full job.
 function Get-FullJobTime {
     if (-not $ValidateRunId) { return }
     try {
         $getMinutes = {
             param($Id)
-            $job = (Invoke-GitHub "repos/$Repository/actions/runs/$Id/jobs").jobs | Where-Object name -eq "full"
-            if ($job -and $job.status -eq "completed") { ($job.completed_at - $job.started_at).TotalMinutes }
+            $jobs = @((Invoke-GitHub "repos/$Repository/actions/runs/$Id/jobs").jobs | Where-Object name -match '^full( \(|$)')
+            $full = $jobs | Where-Object name -eq "full"
+            if ($full -and $full.status -eq "completed") { ($full.completed_at - ($jobs.started_at | Measure-Object -Minimum).Minimum).TotalMinutes }
         }
         $recent = (Invoke-GitHub "repos/$Repository/actions/workflows/validate.yml/runs?event=pull_request&status=success&per_page=11").workflow_runs.id
         $minutes = @($recent | Where-Object { $_ -ne $ValidateRunId } | Select-Object -First 10 | ForEach-Object { & $getMinutes $_ } | Sort-Object)
         $current = & $getMinutes $ValidateRunId
         if ($null -eq $current) { return }
-        "The ``full`` job took {0:0} minutes. The median of the {1} PR runs before it was {2:0}." -f $current, $minutes.Count, $minutes[[int][math]::Floor($minutes.Count / 2)]
+        "The ``full`` tests took {0:0} minutes. The median of the {1} PR runs before it was {2:0}." -f $current, $minutes.Count, $minutes[[int][math]::Floor($minutes.Count / 2)]
     } catch {
-        Write-Host "The full job's time couldn't be read: $_"
+        Write-Host "The full tests' time couldn't be read: $_"
     }
 }
 

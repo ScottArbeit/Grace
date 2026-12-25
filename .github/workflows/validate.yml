@@ -120,24 +120,39 @@ jobs:
         working-directory: sdk-check/sdk/rust/grace-sdk
         run: cargo test --locked
 
-  full:
+  full-tests:
     # Pull requests and manual runs on other branches. On main, fast and hosted below split this job's work and reuse
-    # the steps marked with an anchor (&). A manual run on another branch runs hosted tests, so its full job joins the
-    # main-hosted group and follows the same queue rules as main's candidates (see the hosted job's comment). A pull
-    # request's full job gets a group of its own, so it never waits on main-hosted; it still waits for a runner like any
-    # job, and a newer push to the same pull request still cancels its run through the workflow-level group.
+    # the steps marked with an anchor (&).
+    #
+    # A pull request's tests are split into shards, each on its own runner with its own Aspire host, because one runner
+    # takes about 25 minutes to run the hosted tests one after another. validate.ps1 says which tests each shard runs. A
+    # fork can't read the Service Bus secret, so it runs only the unit shard, which has every non-hosted project. The full
+    # job below reports all the shards as one result.
+    #
+    # A manual run on another branch runs every test in one job, so it takes one place in the main-hosted group and
+    # follows the same queue rules as main's candidates (see the hosted job's comment). A pull request's shards get groups
+    # of their own, so they never wait on main-hosted; they still wait for a runner like any job, and a newer push to the
+    # same pull request still cancels its run through the workflow-level group.
+    name: full (${{ matrix.shard }})
     if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: >-
+          ${{ fromJSON(github.event_name != 'pull_request' && '["all"]'
+          || github.event.pull_request.head.repo.full_name == github.repository && '["unit", "branch", "restart", "storage", "rest"]'
+          || '["unit"]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     concurrency:
-      group: ${{ github.event_name == 'pull_request' && format('validate-full-{0}', github.run_id) || 'main-hosted' }}
+      group: ${{ github.event_name == 'pull_request' && format('validate-full-{0}-{1}', github.run_id, matrix.shard) || 'main-hosted' }}
       cancel-in-progress: false
       queue: max
     env:
       GraceBuildKind: ci
       GraceBuildNumber: ${{ github.run_number }}
       GraceSourceRevisionId: ${{ github.sha }}
-      RUN_HOSTED_TESTS: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+      RUN_HOSTED_TESTS: ${{ matrix.shard != 'unit' }}
     steps:
       - uses: actions/checkout@v6
       - &setup-dotnet
@@ -226,24 +241,68 @@ jobs:
           fi
 
           exit "${pull_failed}"
-      - name: Test every solution project through the shared Full profile
-        if: env.RUN_HOSTED_TESTS == 'true'
+      - name: Test this shard through the shared Full profile
+        shell: pwsh
         env:
           GRACE_TEST_SERVER_CLEANUP: "0"
-          GRACE_TEST_OPERATIONS_SQL_CONTAINER: "1"
-          GRACE_TEST_SERVICEBUS_CONNECTION_STRING: ${{ secrets.GRACE_TEST_SERVICEBUS_CONNECTION_STRING }}
+          GRACE_TEST_OPERATIONS_SQL_CONTAINER: ${{ matrix.shard != 'unit' && '1' || '' }}
+          GRACE_TEST_SERVICEBUS_CONNECTION_STRING: ${{ matrix.shard != 'unit' && secrets.GRACE_TEST_SERVICEBUS_CONNECTION_STRING || '' }}
           GRACE_TEST_RESULTS_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: pwsh ./scripts/validate.ps1 -Full -SkipFormat -SkipBuild -Configuration Release -ReportHostedTestNames
+          SHARD: ${{ matrix.shard != 'all' && matrix.shard || '' }}
+        run: ./scripts/validate.ps1 -Full -Shard $env:SHARD -SkipFormat -SkipBuild -Configuration Release -ReportHostedTestNames
 
-      # The PR outcome workflow reads these times to see which of a PR's new tests ran and how long they took. That
-      # workflow reports missing times itself, so a problem here doesn't fail Validate.
+      # The full job joins these times into the one file that the PR outcome workflow reads.
       - name: Save the test times
-        if: github.event_name == 'pull_request' && env.RUN_HOSTED_TESTS == 'true'
+        if: github.event_name == 'pull_request'
         continue-on-error: true
         shell: pwsh
-        run: ./scripts/write-test-durations.ps1 -ResultsDirectory TestResults/validate-full -OutputPath (Join-Path $env:RUNNER_TEMP "test-durations-full.json")
+        run: ./scripts/write-test-durations.ps1 -ResultsDirectory TestResults/validate-full -OutputPath (Join-Path $env:RUNNER_TEMP "${{ matrix.shard }}.json")
       - name: Upload the test times
-        if: github.event_name == 'pull_request' && env.RUN_HOSTED_TESTS == 'true'
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: shard-test-times-${{ matrix.shard }}
+          path: ${{ runner.temp }}/${{ matrix.shard }}.json
+          retention-days: 7
+
+  # One result for all the shards above. It fails unless every shard passed.
+  full:
+    needs: full-tests
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.ref != 'refs/heads/main') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check that every shard passed
+        env:
+          SHARDS_RESULT: ${{ needs.full-tests.result }}
+        run: |
+          echo "Test shards: ${SHARDS_RESULT}"
+          [ "${SHARDS_RESULT}" = "success" ]
+      # The PR outcome workflow reads these times to see which of a PR's new tests ran and how long they took. It reports
+      # missing times itself, so a problem here doesn't fail Validate. A missing shard leaves no file rather than part of one.
+      - name: Download the shards' test times
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: shard-test-times-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/shards
+      - name: Join the test times
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.repo.full_name == github.repository && 5 || 1 }}
+        run: |
+          $files = @(Get-ChildItem (Join-Path $env:RUNNER_TEMP "shards") -Filter *.json)
+          if ($files.Count -ne $env:EXPECTED) { throw "Found test times from $($files.Count) of $env:EXPECTED shards." }
+          $tests = @($files | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json })
+          ConvertTo-Json -InputObject $tests -Compress | Set-Content (Join-Path $env:RUNNER_TEMP "test-durations-full.json")
+          Write-Host "Joined $($tests.Count) test methods from $($files.Count) shards."
+      - name: Upload the test times
+        if: github.event_name == 'pull_request'
         continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
@@ -251,18 +310,7 @@ jobs:
           path: ${{ runner.temp }}/test-durations-full.json
           retention-days: 7
 
-      - name: Test every non-hosted project on fork pull requests
-        if: env.RUN_HOSTED_TESTS != 'true'
-        shell: pwsh
-        run: |
-          [xml]$solution = Get-Content src/Grace.slnx -Raw
-          foreach ($project in $solution.SelectNodes("//Project[contains(@Path, '.Tests/')]")) {
-            if ($project.Path -eq 'Grace.Server.Tests/Grace.Server.Tests.fsproj') { continue }
-            dotnet test (Join-Path src $project.Path) -c Release --no-build --no-restore
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-
-  # The full job runs on Linux, where every Windows filesystem test skips. This job runs Grace.CLI.Tests on Windows
+  # The full tests run on Linux, where every Windows filesystem test skips. This job runs Grace.CLI.Tests on Windows
   # and fails if any test is skipped. Tests in the NonWindows category assert Linux and macOS behavior, so they are
   # left out here rather than skipped. The job also runs four mocked storage diagnostic suites.
   windows-cli:
@@ -297,7 +345,7 @@ jobs:
             pwsh -NoProfile -File "./scripts/tests/diagnose-$kind-size.Tests.ps1"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-      # See the same steps in the full job.
+      # See the same steps in the full-tests job.
       - name: Save the test times
         if: github.event_name == 'pull_request'
         continue-on-error: true
