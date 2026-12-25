@@ -338,6 +338,11 @@ module Maintenance =
         if failedFiles > 0 then
             AnsiConsole.MarkupLine($"[{Colors.Error}]Files that failed to upload: {failedFiles}.[/]")
 
+    /// Follows every upload failure. Local status is saved before uploading, so scan can't show that the server is missing content.
+    [<Literal>]
+    let private UploadRetryGuidance =
+        "Local status is already saved, so 'grace maintenance scan' may show no changes. Run 'grace maintenance update-index' again to upload what is missing."
+
     /// The reads, writes, and uploads that update-index makes outside its own memory. Tests replace them with in-memory ones.
     type internal UpdateIndexOperations =
         {
@@ -449,7 +454,8 @@ module Maintenance =
                             let! graceStatus = operations.ComputeStatus previousGraceStatus
                             t1.Value <- 100.0
 
-                            // Write the new Grace status file to disk.
+                            // Write the new Grace status file to disk before uploading anything. If an upload fails or the run is
+                            //   interrupted, the next run checks every file and directory version again and uploads what is missing.
                             t2.StartTask()
                             do! operations.WriteStatus graceStatus
                             t2.Value <- 100.0
@@ -652,6 +658,8 @@ module Maintenance =
                             if not directoryVersionErrors.IsEmpty then
                                 let firstError = directoryVersionErrors |> Seq.head
                                 $"Directory version batches that failed to upload: {directoryVersionErrors.Count}. First error: {firstError.Error}"
+
+                            UploadRetryGuidance
                         ]
                         |> String.concat Environment.NewLine
 
@@ -677,6 +685,8 @@ module Maintenance =
                 // A refused batch may have saved some of its directory versions, so only batches can be counted.
                 if not directoryVersionErrors.IsEmpty then
                     AnsiConsole.MarkupLine($"[{Colors.Error}]Directory version batches that failed to upload: {directoryVersionErrors.Count}.[/]")
+
+                if not succeeded then AnsiConsole.MarkupLine($"[{Colors.Error}]{UploadRetryGuidance}[/]")
 
                 // Minimal and Silent have always failed when the repository has no storage provider. Normal and Verbose haven't.
                 let missingProviderFails =

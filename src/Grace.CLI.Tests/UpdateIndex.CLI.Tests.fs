@@ -14,6 +14,7 @@ open System.CommandLine
 open System.IO
 open System.Linq
 open System.Text.Json
+open System.Text.RegularExpressions
 open System.Threading.Tasks
 
 /// Compares what update-index does in each output mode. Local state, object storage, and Grace Server are all in memory.
@@ -81,6 +82,15 @@ module UpdateIndexCliTests =
         /// The request that the server refuses from now on.
         member val Refuse = Nothing with get, set
 
+        /// The request that ends the run with an exception, as if the process had stopped there.
+        member val Interrupt = Nothing with get, set
+
+        /// Whether any request reached storage or the server before the new local status was saved.
+        member val RequestedBeforeSave = false with get, set
+
+        /// Whether local status matches the working directory.
+        member _.LocalStatusSaved = localStatus.RootDirectoryId = root.DirectoryVersionId
+
         /// The local status id, cached files, object cache index, uploaded files, and DirectoryVersions on the server.
         member _.State =
             localStatus.RootDirectoryId,
@@ -106,9 +116,13 @@ module UpdateIndexCliTests =
 
         /// The operations that update-index calls.
         member this.Operations: Maintenance.UpdateIndexOperations =
-            /// Answers a request, or refuses it.
+            /// Answers a request, refuses it, or interrupts the run.
             let answer refusal value =
-                if this.Refuse = refusal then
+                if not this.LocalStatusSaved then this.RequestedBeforeSave <- true
+
+                if this.Interrupt = refusal then
+                    raise (InvalidOperationException $"interrupted {refusal}")
+                elif this.Refuse = refusal then
                     Error(GraceError.Create $"refused {refusal}" "update-index-test")
                 else
                     Ok(GraceReturnValue.Create (value ()) "update-index-test")
@@ -200,6 +214,7 @@ module UpdateIndexCliTests =
 
         Assert.That(exitCode, Is.Zero, output)
         Assert.That(repository.State, Is.EqualTo(repository.Complete))
+        Assert.That(repository.RequestedBeforeSave, Is.False)
 
         match outputOptions with
         | "--output Json" ->
@@ -245,6 +260,8 @@ module UpdateIndexCliTests =
 
         Assert.That(exitCode, Is.EqualTo(-1), output)
         Assert.That(repository.State, Is.Not.EqualTo(repository.Complete))
+        Assert.That(repository.LocalStatusSaved, Is.True)
+        Assert.That(repository.RequestedBeforeSave, Is.False)
 
         let reported =
             if outputOptions = "--output Json"
@@ -267,9 +284,40 @@ module UpdateIndexCliTests =
         Assert.That(reported, Does.Contain(failure))
         Assert.That(reported, Does.Contain($"refused {refused}"))
 
+        // The console wraps long lines, so compare words without line breaks.
+        let words = Regex.Replace(reported, @"\s+", " ")
+        Assert.That(words, Does.Contain("'grace maintenance scan' may show no changes"))
+        Assert.That(words, Does.Contain("Run 'grace maintenance update-index' again to upload what is missing."))
+
         repository.Refuse <- Nothing
         let secondExitCode, secondOutput = run repository outputOptions
         Assert.That(secondExitCode, Is.Zero, secondOutput)
+        Assert.That(repository.State, Is.EqualTo(repository.Complete))
+
+    /// A run that stops partway through uploading has already saved local status, and the next run uploads what was missing.
+    [<Test>]
+    let ``update-index can be run again after an interrupted upload``
+        ([<Values("--output Normal", "--output Json")>] outputOptions: string)
+        ([<Values("UploadUrls", "FileUploads", "DirectoryVersions")>] interrupted: string)
+        =
+        let repository = Repository(AzureBlobStorage)
+
+        repository.Interrupt <-
+            match interrupted with
+            | "UploadUrls" -> UploadUrls
+            | "FileUploads" -> FileUploads
+            | _ -> DirectoryVersions
+
+        Assert.Throws<InvalidOperationException>(Action(fun () -> run repository outputOptions |> ignore))
+        |> ignore
+
+        Assert.That(repository.LocalStatusSaved, Is.True)
+        Assert.That(repository.RequestedBeforeSave, Is.False)
+        Assert.That(repository.State, Is.Not.EqualTo(repository.Complete))
+
+        repository.Interrupt <- Nothing
+        let exitCode, output = run repository outputOptions
+        Assert.That(exitCode, Is.Zero, output)
         Assert.That(repository.State, Is.EqualTo(repository.Complete))
 
     /// Without a storage provider no mode uploads files. Each mode keeps the exit code it had before the modes shared their steps.
