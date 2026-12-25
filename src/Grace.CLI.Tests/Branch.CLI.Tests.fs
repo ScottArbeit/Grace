@@ -338,7 +338,7 @@ module BranchCommandTests =
         (currentBranch: BranchDto)
         (selectedBranch: BranchDto)
         (selectedReference: ReferenceDto)
-        (selectedDirectory: LocalDirectoryVersion)
+        (selectedDirectories: LocalDirectoryVersion array)
         (editedBytes: byte array)
         (targetBytes: byte array)
         (beforeTargetBlobRead: unit -> unit)
@@ -516,11 +516,21 @@ module BranchCommandTests =
                             elif line.Contains("/branch/GetReference ") then
                                 200, "application/json", envelope selectedReference
                             elif line.Contains("/branch/GetVersion ") then
-                                200, "application/json", envelope [| selectedDirectory.DirectoryVersionId |]
+                                200,
+                                "application/json",
+                                envelope (
+                                    selectedDirectories
+                                    |> Array.map (fun directory -> directory.DirectoryVersionId)
+                                )
                             elif line.Contains("/directory/GetByDirectoryIds ") then
                                 200,
                                 "application/json",
-                                envelope [| { DirectoryVersionDto.Default with DirectoryVersion = selectedDirectory.ToDirectoryVersion } |]
+                                envelope (
+                                    selectedDirectories
+                                    |> Array.map (fun directory -> { DirectoryVersionDto.Default with DirectoryVersion = directory.ToDirectoryVersion })
+                                )
+                            elif line.Contains("/branch/GetReferences ") then
+                                200, "application/json", envelope Array.empty<ReferenceDto>
                             elif line.Contains("/storage/getDownloadUri ") then
                                 200, "text/plain", Encoding.UTF8.GetBytes($"{baseUri}/fixture-container/target-object?sig=fake")
                             else
@@ -1121,7 +1131,7 @@ module BranchCommandTests =
                     }
                     selectedBranch
                     selectedReference
-                    selectedRoot
+                    [| selectedRoot |]
                     editedBytes
                     targetBytes
                     (fun () -> ())
@@ -1213,6 +1223,184 @@ module BranchCommandTests =
             finally
                 Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalServerUri))
 
+    /// Creates one directory version for a hash switch whose hashes match its files and children.
+    let private hashSwitchDirectory
+        (configuration: GraceConfiguration)
+        (path: string)
+        (children: LocalDirectoryVersion list)
+        (files: (string * byte array) list)
+        =
+        let localFiles =
+            files
+            |> List.map (fun (relativePath, bytes) ->
+                let sha256, blake3 = switchFixtureHashes bytes
+
+                LocalFileVersion.CreateWithHashes
+                    (RelativePath relativePath)
+                    sha256
+                    blake3
+                    true
+                    (int64 bytes.Length)
+                    (getCurrentInstant ())
+                    true
+                    DateTime.UtcNow)
+
+        let entries =
+            [|
+                for child in children do
+                    Services.DirectoryVersionPreimageEntry.Directory child.RelativePath child.Size child.Blake3Hash child.Sha256Hash
+
+                for file in localFiles do
+                    Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash
+            |]
+
+        LocalDirectoryVersion.CreateWithHashes
+            (DirectoryVersionId.NewGuid())
+            configuration.OwnerId
+            configuration.OrganizationId
+            configuration.RepositoryId
+            (RelativePath path)
+            (Services.computeSha256ForDirectoryEntries (RelativePath path) entries)
+            (Services.computeBlake3ForDirectory (RelativePath path) entries)
+            (List<DirectoryVersionId>(
+                children
+                |> List.map (fun child -> child.DirectoryVersionId)
+            ))
+            (List<LocalFileVersion>(localFiles))
+            (localFiles |> List.sumBy (fun file -> file.Size))
+            DateTime.UtcNow
+
+    /// Proves a hash switch replaces changed directories, keeps unchanged ones, adds new ones, and removes the rest,
+    /// and that normal output does not list each directory it processed.
+    [<Test>]
+    let ``Hash switch command applies changed added and removed directories without verbose lines`` () =
+        withTempBranchSwitchRepo (fun () ->
+            let configuration = Current()
+            let originalServerUri = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
+            let oldBytes = [| 1uy; 2uy; 3uy |]
+            let targetBytes = [| 7uy; 8uy; 9uy |]
+            let directory = hashSwitchDirectory configuration
+
+            let kept = directory "kept" [] [ "kept/file.bin", oldBytes ]
+            let changed = directory "changed" [] [ "changed/file.bin", oldBytes ]
+            let removed = directory "removed" [] [ "removed/file.bin", oldBytes ]
+            let initialRoot = directory Constants.RootDirectoryPath [ changed; kept; removed ] []
+
+            let changedTarget = directory "changed" [] [ "changed/file.bin", targetBytes ]
+            let addedChild = directory "added/child" [] [ "added/child/file.bin", targetBytes ]
+            let added = directory "added" [ addedChild ] []
+            let targetRoot = directory Constants.RootDirectoryPath [ added; changedTarget; kept ] []
+
+            let initialDirectories = [ initialRoot; kept; changed; removed ]
+
+            let targetDirectories =
+                [|
+                    targetRoot
+                    kept
+                    changedTarget
+                    added
+                    addedChild
+                |]
+
+            let initialIndex = GraceIndex()
+
+            for directory in initialDirectories do
+                initialIndex[directory.DirectoryVersionId] <- directory
+
+            let initialStatus =
+                { GraceStatus.Default with
+                    Index = initialIndex
+                    RootDirectoryId = initialRoot.DirectoryVersionId
+                    RootDirectorySha256Hash = initialRoot.Sha256Hash
+                    RootDirectoryBlake3Hash = initialRoot.Blake3Hash
+                }
+
+            let onDisk relativePath = Path.Combine(configuration.RootDirectory, relativePath)
+
+            try
+                for file in
+                    initialDirectories
+                    |> Seq.collect (fun directory -> directory.Files) do
+                    let cachePath = Services.getLocalObjectCachePathForFileVersion file.ToFileVersion
+
+                    for path in [ onDisk file.RelativePath; cachePath ] do
+                        Directory.CreateDirectory(Path.GetDirectoryName(path))
+                        |> ignore
+
+                        File.WriteAllBytes(path, oldBytes)
+
+                LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile initialStatus
+                |> fun task -> task.GetAwaiter().GetResult() |> ignore
+
+                configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+
+                let currentBranch =
+                    { BranchDto.Default with
+                        BranchId = configuration.BranchId
+                        BranchName = BranchName configuration.BranchName
+                        RepositoryId = configuration.RepositoryId
+                    }
+
+                withSaveSwitchLoopback
+                    currentBranch
+                    currentBranch
+                    ReferenceDto.Default
+                    targetDirectories
+                    Array.empty<byte>
+                    targetBytes
+                    (fun () -> ())
+                    (fun serverUri requests _ _ ->
+                        configuration.ServerUri <- serverUri
+                        Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, serverUri)
+
+                        let exitCode, output =
+                            captureOutput (fun () ->
+                                (new Branch.Switch())
+                                    .InvokeAsync(
+                                        parse [| "branch"
+                                                 "switch"
+                                                 "--blake3-hash"
+                                                 $"{targetRoot.Blake3Hash}" |],
+                                        CancellationToken.None
+                                    )
+                                    .GetAwaiter()
+                                    .GetResult())
+
+                        if exitCode <> 0 then
+                            Assert.Fail($"{output}{Environment.NewLine}{String.Join(Environment.NewLine, requests)}")
+
+                        File.ReadAllBytes(onDisk "kept/file.bin")
+                        |> should equal oldBytes
+
+                        File.ReadAllBytes(onDisk "changed/file.bin")
+                        |> should equal targetBytes
+
+                        File.ReadAllBytes(onDisk "added/child/file.bin")
+                        |> should equal targetBytes
+
+                        Directory.Exists(onDisk "removed")
+                        |> should equal false
+
+                        let committedStatus =
+                            LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
+                            |> fun task -> task.GetAwaiter().GetResult()
+
+                        committedStatus.RootDirectoryId
+                        |> should equal targetRoot.DirectoryVersionId
+
+                        committedStatus.Index.Keys
+                        |> Set.ofSeq
+                        |> should
+                            equal
+                            (targetDirectories
+                             |> Seq.map (fun directory -> directory.DirectoryVersionId)
+                             |> Set.ofSeq)
+
+                        output
+                        |> should not' (contain "Processing new DirectoryVersion"))
+            finally
+                Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalServerUri))
+
     /// Proves a post-Save local-status drift aborts the public Reference command before it mutates the selected target.
     [<Test>]
     let ``Save Reference switch command rejects drift before target mutation`` () =
@@ -1294,7 +1482,7 @@ module BranchCommandTests =
                     }
                     selectedBranch
                     selectedReference
-                    selectedRoot
+                    [| selectedRoot |]
                     editedBytes
                     targetBytes
                     (fun () ->
