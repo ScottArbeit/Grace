@@ -185,9 +185,16 @@ type internal OwnedTemporaryDirectories(parent: string) =
             Directory.EnumerateFiles(path, "*.db", withoutLinks)
             |> Seq.iter closePool
 
-            // Deleting a link here removes the link and leaves what it points to.
+            // Deleting a link here removes the link and leaves what it points to. On Linux, DirectoryInfo.Delete can't
+            // remove a link once its destination is gone, which happens when this loop deletes the destination first.
+            // File.Delete removes any link there. Windows needs the directory delete for a junction.
             for entry in DirectoryInfo(path).GetFileSystemInfos() do
                 match entry with
+                | link when
+                    link.Attributes.HasFlag FileAttributes.ReparsePoint
+                    && not (OperatingSystem.IsWindows())
+                    ->
+                    File.Delete link.FullName
                 | :? DirectoryInfo as directory -> directory.Delete true
                 | file when file.FullName = markerPath path -> ()
                 | file -> file.Delete()
@@ -411,6 +418,26 @@ module OwnedTemporaryDirectoriesTests =
             Assert.That(Directory.Exists mine, Is.False)
 
         Assert.That(File.Exists(Path.Combine(outside, "keep.txt")), Is.True)
+
+    /// Cleanup can delete a directory before the links that point to it. Windows lists names in order, so "z" comes after
+    /// the directory. Linux lists them in any order, so many links make it all but certain that some come after it.
+    [<Test>]
+    let ``delete removes links whose destination was deleted first`` () =
+        let parent = Path.GetTempPath()
+        let outside = Path.Combine(parent, "outside")
+        existing outside
+        let directories = OwnedTemporaryDirectories parent
+        let mine = directories.Create()
+        let destination = Path.Combine(mine, "m")
+        existing destination
+        linkTo (Path.Combine(mine, "outside-link")) outside
+
+        for name in (if OperatingSystem.IsWindows() then [ "a"; "z" ] else List.init 30 string) do
+            linkTo (Path.Combine(mine, name)) destination
+
+        directories.Delete mine
+        Assert.That(Directory.Exists directories.Root, Is.False)
+        kept outside
 
     /// An open file makes the delete fail visibly. The directory stays recorded, so a later delete works.
     [<Test>]
