@@ -59,6 +59,7 @@
     <Compile Include="AgentSession.Server.Tests.fs" />
     <Compile Include="WorkItem.Integration.Server.Tests.fs" />
     <Compile Include="RestartDurability.Server.Tests.fs" />
+    <Compile Include="LargeDirectoryVersionDelivery.Server.Tests.fs" />
     <Compile Include="ManifestContributionAccounting.Server.Tests.fs" />
     <Compile Include="StorageUsage.Server.Tests.fs" />
     <Compile Include="RepositoryScope.Server.Tests.fs" />

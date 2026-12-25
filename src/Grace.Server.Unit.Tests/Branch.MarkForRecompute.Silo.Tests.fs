@@ -423,7 +423,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     /// Sends Apply as the HTTP route does.
     member _.Apply() =
         let appliedSet = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy appliedSetId repositoryId applyCorrelation
-        appliedSet.Handle (PromotionSetCommand.Apply []) (EventMetadata.New applyCorrelation "apply-reviewer")
+        appliedSet.Handle (PromotionSetCommand.Apply([], Option.None)) (EventMetadata.New applyCorrelation "apply-reviewer")
 
     /// Completes when the Branch grain asks the applied set for its outcome.
     member _.WhenBranchAsksAppliedSet() = branchAskedAppliedSet.Task
@@ -1866,7 +1866,7 @@ type BranchMarkForRecomputeSiloTests() =
                     )
                 )
 
-                let! repeat = first.Handle (PromotionSetCommand.Apply []) (EventMetadata.New "repeat" "apply-reviewer")
+                let! repeat = first.Handle (PromotionSetCommand.Apply([], Option.None)) (EventMetadata.New "repeat" "apply-reviewer")
 
                 match repeat with
                 | Error error -> Assert.That(error.Error, Is.EqualTo("PromotionSet has already been applied successfully."))
@@ -1926,7 +1926,7 @@ type BranchMarkForRecomputeSiloTests() =
                             if dto.Status = PromotionSetStatus.Ready
                                && dto.DeletedAt.IsNone
                                && dto.StepsComputationStatus = StepsComputationStatus.Computed then
-                                let! result = actor.Handle (PromotionSetCommand.Apply []) (EventMetadata.New id identity)
+                                let! result = actor.Handle (PromotionSetCommand.Apply([], Option.None)) (EventMetadata.New id identity)
                                 Assert.That(Result.isOk result, Is.True, string result)
                             else
                                 Assert.That(dto.Status, Is.EqualTo(PromotionSetStatus.Running))

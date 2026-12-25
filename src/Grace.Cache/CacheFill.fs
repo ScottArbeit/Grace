@@ -175,8 +175,7 @@ type CacheFillCoordinator(store: CacheArtifactStore, processKey: CacheProcessKey
             let permitIdentity =
                 permit
                 |> Encoding.UTF8.GetBytes
-                |> SHA256.HashData
-                |> Base64Url.encode
+                |> ContentAddress.computeBlake3Hex
 
             let key = $"{repositoryId}/{directoryVersionId}/{permitIdentity}"
 

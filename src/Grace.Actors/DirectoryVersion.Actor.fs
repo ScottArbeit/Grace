@@ -1485,8 +1485,8 @@ module DirectoryVersion =
                         directoryVersionDto
                         |> DirectoryVersionDto.UpdateDto directoryVersionEvent
 
-                    // Publish the event to the rest of the world.
-                    let graceEvent = GraceEvent.DirectoryVersionEvent directoryVersionEvent
+                    // Publish the event to the rest of the world. A Created message carries IDs instead of the complete DirectoryVersion.
+                    let graceEvent = GraceEvent.DirectoryVersionEvent(DirectoryVersionNotification.FromEvent directoryVersionEvent)
                     do! publishGraceEvent graceEvent directoryVersionEvent.Metadata
 
                     let returnValue = GraceReturnValue.Create "Directory version command succeeded." directoryVersionEvent.Metadata.CorrelationId
@@ -2147,7 +2147,7 @@ module DirectoryVersion =
                             | Ok PhysicalDeleted ->
                                 let directoryVersion = directoryVersionDto.DirectoryVersion
                                 let directoryVersionEvent: DirectoryVersionEvent = { Event = PhysicalDeleted; Metadata = metadata }
-                                do! publishGraceEvent (GraceEvent.DirectoryVersionEvent directoryVersionEvent) metadata
+                                do! publishGraceEvent (GraceEvent.DirectoryVersionEvent(DirectoryVersionNotification.FromEvent directoryVersionEvent)) metadata
 
                                 if stateWrite <> StateWriteOutcome.Known then
                                     invalidOp "DirectoryVersion state is still being confirmed after a failed write; retry."
