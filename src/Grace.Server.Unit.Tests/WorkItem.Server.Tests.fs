@@ -409,6 +409,24 @@ type WorkItemServerUnitTests() =
         Assert.That(scopedMetadata.Properties["Unrelated"], Is.EqualTo("kept"))
         Assert.That(originalMetadata.Properties.ContainsKey(nameof PromotionSetId), Is.False)
 
+    /// One AddSummary request without a PromotionSet shares its properties between events, so recording the summary's length
+    /// must not make the prompt's events carry it too.
+    [<Test>]
+    member _.ObservedSummaryLengthStaysOffThePromptEvents() =
+        let request = metadata (Instant.FromUtc(2026, 7, 9, 10, 20))
+        request.Properties[ "Unrelated" ] <- "kept"
+        let summaryLink = WorkItem.addSummaryProjectionMetadata request "corr" "summary-link" None
+        let promptLink = WorkItem.addSummaryProjectionMetadata request "corr" "prompt-link" None
+        let observedAt = Instant.FromUtc(2026, 7, 9, 10, 21) + Duration.FromNanoseconds 1L
+
+        let linked = WorkItem.withObservedArtifactLength (0L, observedAt) summaryLink
+
+        Assert.That(linked.CorrelationId, Is.EqualTo summaryLink.CorrelationId)
+        Assert.That(linked.Properties["Unrelated"], Is.EqualTo "kept")
+        Assert.That(linked.Properties["ObservedArtifactLength"], Is.EqualTo "0")
+        Assert.That(linked.Properties["ObservedArtifactAt"], Is.EqualTo "2026-07-09T10:21:00.000000001Z")
+        Assert.That(promptLink.Properties.Keys, Is.EqualTo([ "Unrelated" ]))
+
     /// Verifies that add-summary artifact creation, artifact link, and PromotionSet link metadata share projection scope.
     [<Test>]
     member _.AddSummaryProjectionMetadataCarriesPromotionSetScopeForAllFanoutSegments() =
@@ -1696,7 +1714,9 @@ type WorkItemSummaryPayloadActorTests() =
                     do! refuse submitted "rejected GET"
 
                     rejectRead <- false
+                    let beforeObservation = Grace.Shared.Utilities.getCurrentInstant ()
                     let! completed = addSummary ()
+                    let afterLink = Grace.Shared.Utilities.getCurrentInstant ()
                     Assert.That(completed.Status, Is.EqualTo 200, completed.Body)
 
                     // The WorkItem gains this one link and nothing else.
@@ -1721,8 +1741,25 @@ type WorkItemSummaryPayloadActorTests() =
 
                     Assert.That(workItem.ArtifactIds, Is.EqualTo([ artifactId ]))
 
-                    // Completing the upload adds nothing to the Artifact. Its Created event still holds the only recorded length.
+                    // The link records the length read back from storage on this attempt, not the time of the first failed one.
+                    let link = (Seq.last (workItems.Activate().State)).Metadata
+                    Assert.That(link.Properties["ObservedArtifactLength"], Is.EqualTo "6")
+
+                    let observedAt =
+                        (NodaTime.Text.InstantPattern.ExtendedIso.Parse(link.Properties["ObservedArtifactAt"]))
+                            .Value
+
+                    Assert.That(observedAt, Is.GreaterThanOrEqualTo beforeObservation)
+                    Assert.That(observedAt, Is.LessThanOrEqualTo afterLink)
+
+                    // Completing the upload adds nothing to the Artifact. Its Created event holds only the submitted length.
                     Assert.That(artifacts.Document, Is.EqualTo recorded)
+
+                    // Repeating the request reads the bytes again but keeps the first saved observation.
+                    let linked = workItems.Document
+                    let! repeated = addSummary ()
+                    Assert.That(repeated.Status, Is.EqualTo 200, repeated.Body)
+                    Assert.That(workItems.Document, Is.EqualTo linked)
                 finally
                     Grace.Shared.Utilities.memoryCache.Remove cacheKey
                     ApplicationContext.loggerFactory <- previousLoggerFactory

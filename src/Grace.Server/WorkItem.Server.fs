@@ -716,6 +716,7 @@ module WorkItem =
             gate.Client.Dispose()
 
     /// Create the payload once. A caller or the SDK can retry after the first write lost its acknowledgement.
+    /// Returns the stored length this call confirmed and the time it finished confirming it.
     let private uploadArtifactContent repositoryDto (blobPath: string) (contentBytes: byte array) (correlationId: CorrelationId) =
         task {
             try
@@ -731,7 +732,7 @@ module WorkItem =
 
                     try
                         let! _ = blobClient.UploadAsync(stream, overwrite = false)
-                        return Ok()
+                        return Ok(contentBytes.LongLength, getCurrentInstant ())
                     with
                     | :? Azure.RequestFailedException as ex when
                         ex.ErrorCode = "BlobAlreadyExists"
@@ -742,7 +743,7 @@ module WorkItem =
                         let storedBytes = existing.Value.Content.ToMemory()
 
                         if storedBytes.Span.SequenceEqual(contentBytes) then
-                            return Ok()
+                            return Ok(int64 storedBytes.Length, getCurrentInstant ())
                         else
                             return Error(GraceError.Create "Stored Artifact content differs from the submitted bytes. Use a new correlation ID." correlationId)
             with
@@ -760,6 +761,22 @@ module WorkItem =
             properties[nameof PromotionSetId] <- $"{promotionSetId}"
             { metadata with Properties = properties }
         | None -> metadata
+
+    /// The stored Artifact length, in bytes, that Grace confirmed before linking the Artifact.
+    [<Literal>]
+    let internal ObservedArtifactLengthProperty = "ObservedArtifactLength"
+
+    /// When Grace finished confirming that length. The upload may have happened earlier.
+    [<Literal>]
+    let internal ObservedArtifactAtProperty = "ObservedArtifactAt"
+
+    /// Adds a confirmed Artifact length and its observation time to a copy of the link event's metadata. The copy matters
+    /// because one AddSummary request shares its properties between the summary and prompt events.
+    let internal withObservedArtifactLength (length: int64, observedAt: Instant) (metadata: EventMetadata) =
+        let properties = Dictionary<string, string>(metadata.Properties, metadata.Properties.Comparer)
+        properties[ObservedArtifactLengthProperty] <- $"{length}"
+        properties[ObservedArtifactAtProperty] <- NodaTime.Text.InstantPattern.ExtendedIso.Format observedAt
+        { metadata with Properties = properties }
 
     /// Coordinates add summary correlation id processing for Grace Server.
     let private addSummaryCorrelationId (baseCorrelationId: CorrelationId) (segment: string) = $"{baseCorrelationId}:add-summary:{segment}"
@@ -924,6 +941,7 @@ module WorkItem =
         }
 
     /// Reject conflicting summary or prompt bytes before uploading to a recovered Artifact or returning its ID for linking.
+    /// Returns the confirmed length and observation time with the ID, so the link event can record them.
     let private createArtifactFromContent
         repositoryDto
         (graceIds: GraceIds)
@@ -999,7 +1017,7 @@ module WorkItem =
                 else
                     match! uploadArtifactContent repositoryDto blobPath contentBytes metadata.CorrelationId with
                     | Error graceError -> return Error graceError
-                    | Ok _ -> return Ok artifactId
+                    | Ok observation -> return Ok(artifactId, observation)
         }
 
     /// Adds summary content (and optional prompt content) to a work item using the canonical add-summary request mode.
@@ -1075,7 +1093,9 @@ module WorkItem =
                             return!
                                 context
                                 |> result400BadRequest (graceError |> withContext)
-                        | Ok summaryArtifactId ->
+                        | Ok (summaryArtifactId, summaryObservation) ->
+                            let summaryLinkMetadata = withObservedArtifactLength summaryObservation summaryLinkMetadata
+
                             let! summaryLinkResult =
                                 handleWorkItemCommandAllowReplay workItemActorProxy (WorkItemCommand.LinkArtifact summaryArtifactId) summaryLinkMetadata
 
@@ -1110,7 +1130,9 @@ module WorkItem =
 
                                             match createdPromptArtifactResult with
                                             | Error graceError -> return Error graceError
-                                            | Ok promptArtifactId ->
+                                            | Ok (promptArtifactId, promptObservation) ->
+                                                let promptLinkMetadata = withObservedArtifactLength promptObservation promptLinkMetadata
+
                                                 let! promptLinkResult =
                                                     handleWorkItemCommandAllowReplay
                                                         workItemActorProxy
