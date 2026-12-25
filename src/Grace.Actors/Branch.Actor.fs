@@ -1,5 +1,6 @@
 namespace Grace.Actors
 
+open Blake3
 open Grace.Actors.Constants
 open Grace.Actors.Context
 open Grace.Actors.Extensions.ActorProxy
@@ -28,7 +29,6 @@ open System.Diagnostics
 open System.Globalization
 open System.Linq
 open System.Runtime.Serialization
-open System.Security.Cryptography
 open System.Text
 open System.Threading.Tasks
 open System.Text.Json
@@ -231,11 +231,12 @@ module Branch =
             | BranchEventType.Revealed (operationId, revealAllReferences, _) -> Some(branchEvent, operationId, revealAllReferences)
             | _ -> None)
 
-    /// Derives the ReferenceId of the Public copy a Branch Reveal creates (#1521), so the request, its retries and the
-    /// subscriber all create the same Reference.
+    /// Derives the ReferenceId of the Public copy a Branch Reveal creates (#1521) with BLAKE3, so the request, its retries
+    /// and the subscriber all create the same Reference.
     let internal revealCopyReferenceId (repositoryId: RepositoryId) (branchId: BranchId) (sourceReferenceId: ReferenceId) (operationId: string) =
         let seed = $"grace.branch-reveal-copy.v1|{repositoryId:N}|{branchId:N}|{sourceReferenceId:N}|{operationId}"
-        let guidBytes = (SHA256.HashData(Encoding.UTF8.GetBytes seed))[0..15]
+        let mutable hash = Hasher.Hash(Encoding.UTF8.GetBytes seed)
+        let guidBytes = hash.AsSpan().Slice(0, 16).ToArray()
         guidBytes[7] <- (guidBytes[7] &&& 0x0Fuy) ||| 0x50uy
         guidBytes[8] <- (guidBytes[8] &&& 0x3Fuy) ||| 0x80uy
         ReferenceId(guidBytes)

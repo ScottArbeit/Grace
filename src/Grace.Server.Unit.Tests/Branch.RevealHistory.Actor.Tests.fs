@@ -1965,6 +1965,8 @@ type BranchRevealHistoryTests() =
     /// write fails, its write commits but the reply is lost, or Service Bus refuses the copy's Created event. The caller
     /// isn't told it succeeded. New Private work is saved. Then the caller repeats the Reveal, or only Service Bus delivers
     /// the event the first request sent. Either one finishes the same copy of the original Reference, whatever comes after.
+    /// The copy's ReferenceId is derived with BLAKE3. The expected value was computed outside Grace, with a separate BLAKE3
+    /// implementation, from this test's RepositoryId, BranchId, source ReferenceId and operationId.
     [<TestCase("branch event refused", "retry");
       TestCase("copy write failed", "retry");
       TestCase("copy write failed", "delivery");
@@ -1977,7 +1979,9 @@ type BranchRevealHistoryTests() =
     member _.AnInterruptedDefaultRevealFinishesTheOriginalCopy(interruption: string, finishedBy: string) =
         task {
             let branch = branchDocument ()
-            let source = stored [ privateSave beforeReveal ]
+            let sourceId = Guid.Parse("15210000-0000-4000-8000-000000000006")
+            let expectedCopyId = Guid.Parse("dd8fc51b-22c8-583f-9b00-c63f8dcd8fe5")
+            let source = stored [ createdAs sourceId ResourceVisibility.Private ReferenceType.Save [] beforeReveal ]
             let sourceDto = project (eventsOf source)
             let laterSave = stored [ privateSave (revealedAt.Plus(Duration.FromHours 1)) ]
             let laterId = (project (eventsOf laterSave)).ReferenceId
@@ -2071,6 +2075,7 @@ type BranchRevealHistoryTests() =
 
                     let copyDto = project (eventsOf copy)
                     Assert.That(savedNewReferences (), Has.Length.EqualTo 1, "Every path creates the same Reference.")
+                    Assert.That(copyDto.ReferenceId, Is.EqualTo expectedCopyId, "The ID is derived with BLAKE3.")
                     Assert.That(eventsOf copy |> Grace.Shared.Utilities.serialize, Is.EqualTo afterFinish)
                     Assert.That((copyDto.DirectoryId, copyDto.Visibility), Is.EqualTo((sourceDto.DirectoryId, ResourceVisibility.Public)))
                     Assert.That(copyDto.CreatedAt, Is.EqualTo revealedAt)
