@@ -46,6 +46,7 @@ module Errors =
         | InvalidOrganizationName
         | InvalidOwnerId
         | InvalidOwnerName
+        | InvalidPromotionMode
         | InvalidReferenceId
         | InvalidReferenceType
         | InvalidRepositoryId
@@ -113,6 +114,9 @@ module Errors =
             | InvalidOrganizationName -> getLocalizedString StringResourceName.InvalidOrganizationName
             | InvalidOwnerId -> getLocalizedString StringResourceName.InvalidOwnerId
             | InvalidOwnerName -> getLocalizedString StringResourceName.InvalidOwnerName
+            | InvalidPromotionMode ->
+                let allowedModes = String.Join(", ", Grace.Types.Common.BranchPromotionMode.Names)
+                $"The promotion mode is not valid. Allowed values: {allowedModes}."
             | InvalidReferenceId -> getLocalizedString StringResourceName.InvalidReferenceId
             | InvalidReferenceType -> getLocalizedString StringResourceName.InvalidReferenceType
             | InvalidRepositoryId -> getLocalizedString StringResourceName.InvalidRepositoryId

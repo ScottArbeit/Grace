@@ -3,6 +3,7 @@ namespace Grace.Types.Tests
 open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Shared.Parameters.Branch
+open Grace.Shared.Validation.Errors
 open Grace.Types.Branch
 open Grace.Types.Common
 open Grace.Types.Reference
@@ -409,3 +410,87 @@ type BranchDtoHashTests() =
                     "Rebased with a recompute pending"
                 ))
         )
+
+/// Covers how a requested promotion mode name becomes the BranchPromotionMode a Branch stores (Issue #1705).
+[<Parallelizable(ParallelScope.All)>]
+type BranchPromotionModeParsingTests() =
+
+    /// Every accepted spelling is one of the three case names, in any letter case.
+    static member AcceptedNames: obj array list =
+        [
+            [|
+                "IndividualOnly"
+                BranchPromotionMode.IndividualOnly
+            |]
+            [|
+                "individualonly"
+                BranchPromotionMode.IndividualOnly
+            |]
+            [|
+                "INDIVIDUALONLY"
+                BranchPromotionMode.IndividualOnly
+            |]
+            [|
+                "GroupOnly"
+                BranchPromotionMode.GroupOnly
+            |]
+            [|
+                "grouponly"
+                BranchPromotionMode.GroupOnly
+            |]
+            [|
+                "gROUPoNLY"
+                BranchPromotionMode.GroupOnly
+            |]
+            [|
+                "Hybrid"
+                BranchPromotionMode.Hybrid
+            |]
+            [|
+                "hybrid"
+                BranchPromotionMode.Hybrid
+            |]
+            [|
+                "HYBRID"
+                BranchPromotionMode.Hybrid
+            |]
+        ]
+
+    /// Verifies the three mode names keep working in any letter case.
+    [<TestCaseSource(nameof BranchPromotionModeParsingTests.AcceptedNames)>]
+    member _.``a mode name in any letter case gives that mode`` (name: string) (expected: BranchPromotionMode) =
+        let expected: Result<BranchPromotionMode, BranchError> = Ok expected
+        Assert.That(Validation.Branch.toPromotionMode name, Is.EqualTo(expected))
+
+    /// Verifies the server's culture doesn't change which names are accepted. Turkish pairs "i" with a dotted capital.
+    [<Test; SetCulture("tr-TR")>]
+    member _.``mode names are accepted under a Turkish culture``() =
+        let expected: Result<BranchPromotionMode, BranchError> = Ok BranchPromotionMode.IndividualOnly
+        Assert.That(Validation.Branch.toPromotionMode "individualonly", Is.EqualTo(expected))
+
+    /// Verifies anything other than a mode name is refused, so it can't become IndividualOnly.
+    [<TestCase(null)>]
+    [<TestCase("")>]
+    [<TestCase(" ")>]
+    [<TestCase("Group")>]
+    [<TestCase("GroupOnly ")>]
+    [<TestCase("Group\u200DOnly")>]
+    [<TestCase("GroupOnly,Hybrid")>]
+    [<TestCase("BranchPromotionMode.GroupOnly")>]
+    [<TestCase("1")>]
+    member _.``an unrecognized, empty or null mode is refused``(name: string) =
+        let expected: Result<BranchPromotionMode, BranchError> = Error BranchError.InvalidPromotionMode
+        Assert.That(Validation.Branch.toPromotionMode name, Is.EqualTo(expected))
+
+    /// Verifies the refusal tells the caller which modes they can send.
+    [<Test>]
+    member _.``the refusal names all three allowed modes``() =
+        let message = BranchError.getErrorMessage BranchError.InvalidPromotionMode
+
+        for name in
+            [
+                "IndividualOnly"
+                "GroupOnly"
+                "Hybrid"
+            ] do
+            Assert.That(message, Does.Contain(name))
