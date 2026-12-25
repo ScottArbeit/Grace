@@ -548,6 +548,8 @@ module WatchTests =
         let callbacks = ConcurrentQueue<RealFilesystemWatchCallback>()
         let callbackFailures = ConcurrentQueue<Exception>()
         let callbackSignal = new SemaphoreSlim(0)
+        let rootCallbackLock = obj ()
+        let mutable rootCallbacksStopped = false
         let markerFileName = Services.updateInProgressFileName ()
         let rootWatcher = Watch.createFileSystemWatcher rootDirectory
         let markerWatcher = Watch.createFileSystemWatcher (Path.GetDirectoryName(markerFileName))
@@ -562,6 +564,10 @@ module WatchTests =
             callbacks.Enqueue({ Source = source; FullPath = fullPath })
             callbackSignal.Release() |> ignore
 
+        /// Runs a root callback while holding the lock that StopRootCallbacks takes, and drops callbacks that arrive after the stop.
+        let recordRootCallback source fullPath handler =
+            lock rootCallbackLock (fun () -> if not rootCallbacksStopped then recordCallback source fullPath handler)
+
         /// Fails the current wait as soon as a production Watch callback has thrown.
         let raiseCallbackFailureIfPresent description =
             let mutable callbackFailure = Unchecked.defaultof<Exception>
@@ -573,11 +579,11 @@ module WatchTests =
         let isCurrentMarker fullPath = String.Equals(fullPath, markerFileName, StringComparison.OrdinalIgnoreCase)
 
         do
-            rootWatcher.Created.Add(fun args -> recordCallback "root-created" args.FullPath (fun () -> Watch.OnCreated(args)))
-            rootWatcher.Changed.Add(fun args -> recordCallback "root-changed" args.FullPath (fun () -> Watch.OnChanged(args)))
-            rootWatcher.Deleted.Add(fun args -> recordCallback "root-deleted" args.FullPath (fun () -> Watch.OnDeleted(args)))
+            rootWatcher.Created.Add(fun args -> recordRootCallback "root-created" args.FullPath (fun () -> Watch.OnCreated(args)))
+            rootWatcher.Changed.Add(fun args -> recordRootCallback "root-changed" args.FullPath (fun () -> Watch.OnChanged(args)))
+            rootWatcher.Deleted.Add(fun args -> recordRootCallback "root-deleted" args.FullPath (fun () -> Watch.OnDeleted(args)))
 
-            rootWatcher.Renamed.Add(fun args -> recordCallback "root-renamed" args.FullPath (fun () -> Watch.OnRenamed(args)))
+            rootWatcher.Renamed.Add(fun args -> recordRootCallback "root-renamed" args.FullPath (fun () -> Watch.OnRenamed(args)))
 
             markerWatcher.Created.Add (fun args ->
                 if isCurrentMarker args.FullPath then
@@ -720,6 +726,13 @@ module WatchTests =
                         callback.Source = source
                         && callback.FullPath = markerFileName)
             )
+
+        /// Stops root callbacks and waits for one that is already running, so no later notification can change the scheduled candidates.
+        /// Disabling the watcher alone is not enough, because Windows can still deliver a notification it had already read.
+        member _.StopRootCallbacks() =
+            lock rootCallbackLock (fun () -> rootCallbacksStopped <- true)
+            rootWatcher.EnableRaisingEvents <- false
+            raiseCallbackFailureIfPresent "root callbacks to stop"
 
         interface IDisposable with
             /// Stops both watchers before the temporary repository or marker directory is removed.
@@ -8667,6 +8680,9 @@ module WatchTests =
             File.WriteAllText(filePath, "candidate admitted under old root")
             harness.WaitForCandidates([| filePath |])
 
+            // One write can raise several notifications. A later one would replace this candidate with one that belongs to the replacement root.
+            harness.StopRootCallbacks()
+
             let admittedCandidate =
                 Watch.localObservationCandidateSnapshotForWatchTests ()
                 |> Array.exactlyOne
@@ -8674,6 +8690,9 @@ module WatchTests =
             admittedCandidate.Scope
             |> Option.map (fun scope -> scope.RootDirectoryId)
             |> should equal (Some acceptedStatus.RootDirectoryId)
+
+            replacementStatus.RootDirectoryId
+            |> should not' (equal acceptedStatus.RootDirectoryId)
 
             Watch.setGraceStatusForWatchTests replacementStatus
             Watch.setReadGraceStatusFileForWatchTests (fun () -> Task.FromResult(replacementStatus))
@@ -8684,7 +8703,17 @@ module WatchTests =
                 .RootDirectoryId
             |> should equal replacementStatus.RootDirectoryId
 
+            // Whole-candidate equality includes the generation and the old root's scope.
+            Watch.localObservationCandidateSnapshotForWatchTests ()
+            |> should equal [| admittedCandidate |]
+
             drainRealFilesystemWatchCandidates ()
+
+            Watch.localObservationCandidateSnapshotForWatchTests ()
+            |> should equal Array.empty<Watch.WatchObservationCandidate>
+
+            Watch.pendingWatchWorkReasonNamesForWatchTests ()
+            |> should contain "local observation confidence is lost"
 
             let pending = Watch.pendingWatchWorkSnapshotWithoutCandidateDrainForTests ()
 
