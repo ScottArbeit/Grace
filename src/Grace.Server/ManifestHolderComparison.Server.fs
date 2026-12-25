@@ -1,11 +1,14 @@
 namespace Grace.Server
 
 open Grace.Actors
+open Grace.Server.ApplicationContext
+open Grace.Server.Services
 open Grace.Shared
 open Grace.Types.Common
 open Grace.Types.Library
 open Grace.Types.ManifestContributionAccounting
 open Grace.Types.RepositoryContentCounter
+open Microsoft.AspNetCore.Http
 open Microsoft.Azure.Cosmos
 open System
 open System.Collections.Generic
@@ -334,3 +337,22 @@ module ManifestHolderComparison =
                     )
             ReadLibraryControl = LibraryQueries.readDiagnosticControl services repositoryId
         }
+
+    /// The production reads for one Repository. A recheck asks the counter grain through the diagnosis route's own `Get`,
+    /// under this Repository's key, so it sees the grain's current state and can't reach another Repository's counter.
+    let internal productionDependencies (context: HttpContext) (repositoryId: RepositoryId) =
+        let diagnosis = ManifestContributionDiagnosis.productionDependencies context
+        let correlationId = getCorrelationId context
+
+        cosmosDependencies
+            cosmosContainer
+            context.RequestServices
+            (fun storagePoolId manifestAddress ->
+                diagnosis.GetCounter { RepositoryId = repositoryId; StoragePoolId = storagePoolId; ManifestAddress = manifestAddress } correlationId)
+            repositoryId
+
+    /// Compares one Repository for the current request and stops when the caller cancels it. This doesn't check the
+    /// caller's permission. The report names manifests and holder counts, so call it only behind the SystemAdmin guard
+    /// that protects the diagnosis route.
+    let internal compareRepository (context: HttpContext) (limits: ComparisonLimits) (repositoryId: RepositoryId) =
+        compareWith (productionDependencies context repositoryId) limits context.RequestAborted
