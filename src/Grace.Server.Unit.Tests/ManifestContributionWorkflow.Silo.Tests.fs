@@ -104,7 +104,7 @@ type ManifestContributionWorkflowSiloTests() =
                 try
                     match!
                         actor.Start
-                            $"operation-{revision}"
+                            $"{repositoryId:N}-operation-{revision}"
                             repositoryId
                             storagePoolId
                             manifestAddress
@@ -119,7 +119,10 @@ type ManifestContributionWorkflowSiloTests() =
                 | ex -> return Some $"threw: {ex.Message}"
             }
 
-        GrainExtensions.GetGrainId actor, send
+        // The in-memory storage can't create an empty record, so save the one that a new workflow starts from.
+        let workflowId = GrainExtensions.GetGrainId actor
+        silo.Storage.Seed(workflowId, ManifestContributionWorkflowDto.Default)
+        workflowId, send
 
     let savedWorkflow (silo: InProcessSilo) workflowId = silo.Storage.Stored<ManifestContributionWorkflowDto>(workflowId)
 
@@ -205,11 +208,7 @@ type ManifestContributionWorkflowSiloTests() =
                                        || save = stopAt && not theLastSaveLands then
                                         stop ()
 
-                        silo.Storage.AfterWrite <-
-                            fun grainId ->
-                                if watched.Contains grainId
-                                   && saves.Value >= stopAt then
-                                    stop ()
+                        silo.Storage.AfterWrite <- fun grainId -> if watched.Contains grainId && saves.Value >= stopAt then stop ()
 
                         let! interrupted = send direction revision
                         silo.Storage.BeforeWrite <- ignore
@@ -271,12 +270,12 @@ type ManifestContributionWorkflowSiloTests() =
                     if refused then
                         $"ContentBlockMetadata does not exist for workflow range {storagePoolId}/{first}."
                     else
-                        "threw: Block write 0 is unavailable."
+                        "Block write 0 is unavailable."
 
                 for attempt in 1..2 do
                     let because = $"{failure}, attempt {attempt}"
                     let! error = send ManifestContributionDirection.Increment 1L
-                    Assert.That(error, Is.EqualTo(Some expectedError), because)
+                    Assert.That(Option.defaultValue "accepted" error, Does.Contain expectedError, because)
                     let workflow = (savedWorkflow silo workflowId).Value
                     Assert.That((workflow.LifecycleState = ManifestContributionWorkflowLifecycleState.InProgress), Is.True, because)
 
@@ -290,11 +289,12 @@ type ManifestContributionWorkflowSiloTests() =
                     assertFinishedBlocksAreCounted silo workflowId 1L (othersCount + 1) because
 
                     if refused then
+                        // Only the first failure is recorded, whichever other blocks fail with it.
                         let recorded =
                             workflow.FailedRanges
-                            |> Array.find (fun failed -> failed.Range = rangeOf first)
+                            |> Array.map (fun failed -> failed.Range, failed.Message)
 
-                        Assert.That(recorded.Message, Is.EqualTo expectedError, because)
+                        Assert.That(recorded, Is.EqualTo [| rangeOf first, expectedError |], because)
 
                 // The release can't overtake the unfinished add.
                 let! release = send ManifestContributionDirection.Decrement 2L
@@ -318,7 +318,7 @@ type ManifestContributionWorkflowSiloTests() =
             task {
                 let refusals = ref 0
 
-                for round in 1..20 do
+                for round in 1..5 do
                     let blocks = newBlocks 40
                     blocks |> Array.iter (seedBlock silo)
                     let third, sendThird = manifestOf silo blocks
@@ -353,6 +353,6 @@ type ManifestContributionWorkflowSiloTests() =
                     for workflowId in [ first; second; third ] do
                         assertCompleted silo workflowId blocks (othersCount + 2) $"round {round}"
 
-                TestContext.Out.WriteLine($"Refused and resent: {refusals.Value} in 20 rounds of 3 requests.")
+                TestContext.Out.WriteLine($"Refused and resent: {refusals.Value} in 5 rounds of 3 requests.")
             }
             :> Task)

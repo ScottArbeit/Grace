@@ -13,6 +13,7 @@ open Orleans
 open Orleans.Runtime
 open System
 open System.Collections.Generic
+open System.Runtime.ExceptionServices
 open System.Threading.Tasks
 
 /// Groups Orleans actor helpers for manifest contribution workflow keys, proxies, state, or workflow transitions.
@@ -25,6 +26,10 @@ module ManifestContributionWorkflow =
     /// Builds the deterministic downstream ContentBlock operation id for one workflow range.
     let contentBlockOperationId (startOperationId: ManifestContributionWorkflowOperationId) (counterRevision: int64) (rangeIndex: int) =
         $"{startOperationId}:revision:{counterRevision}:range:{rangeIndex}:active-count"
+
+    /// How many completed ranges one progress write covers, and so how many a stopped server can repeat.
+    [<Literal>]
+    let private RangesPerProgressWrite = 16
 
     /// Maps a ManifestContributionWorkflow command case to the operation name used in idempotency and diagnostics.
     let commandName command =
@@ -405,7 +410,7 @@ module ManifestContributionWorkflow =
 
             Task.CompletedTask
 
-        /// Overwrites the bounded current workflow snapshot after one progress transition.
+        /// Overwrites the bounded current workflow snapshot after one or more progress transitions.
         member private this.ApplySnapshot(snapshot: ManifestContributionWorkflowDto) =
             task {
                 state.State <- snapshot
@@ -413,7 +418,8 @@ module ManifestContributionWorkflow =
                 workflow <- snapshot
             }
 
-        /// Executes one deterministic ContentBlock delta and records bounded workflow progress.
+        /// Executes one deterministic ContentBlock delta. A repeated delta changes nothing, because the ContentBlock already
+        /// has its operation id. The caller records the progress.
         member private this.ApplyRange
             (
                 startOperationId: ManifestContributionWorkflowOperationId,
@@ -451,63 +457,80 @@ module ManifestContributionWorkflow =
 
                     match! contentBlockActor.AdjustActiveManifestCount adjust metadata with
                     | Error error -> return Error error
-                    | Ok _ ->
-                        match! (this :> IManifestContributionWorkflowActor)
-                                   .Handle
-                                   (ManifestContributionWorkflowCommand.RecordRangeSucceeded(
-                                       $"{startOperationId}:revision:{workflow.CounterRevision}:range:{rangeIndex}:completed",
-                                       workflow.RepositoryId,
-                                       workflow.StoragePoolId,
-                                       workflow.ManifestAddress,
-                                       range
-                                   ))
-                                   metadata
-                            with
-                        | Error error -> return Error error
-                        | Ok _ -> return Ok()
+                    | Ok _ -> return Ok()
             }
 
-        /// Resumes every pending range from the bounded workflow snapshot.
+        /// Resumes every pending range from the bounded workflow snapshot, in order. Progress is written once per
+        /// `RangesPerProgressWrite` ranges, so a stop repeats at most that many. A failure ends the pass, after the ranges
+        /// that already succeeded are written.
         member private this.ApplyPendingRanges(startOperationId: ManifestContributionWorkflowOperationId, metadata: EventMetadata) =
             task {
                 let ranges = workflow.Ranges
-                let mutable rangeIndex = 0
-                let mutable error: GraceError option = None
 
-                while rangeIndex < ranges.Length && error.IsNone do
+                let alreadyCompleted =
+                    HashSet<ManifestContributionWorkflowRange>(
+                        workflow.CompletedRanges
+                        |> Seq.map (fun completed -> completed.Range)
+                    )
+
+                let mutable progress = workflow
+                let mutable rangeIndex = 0
+                let mutable failure: Choice<GraceError, ExceptionDispatchInfo> option = None
+
+                while rangeIndex < ranges.Length && failure.IsNone do
                     let range = ranges[rangeIndex]
 
-                    if workflow.CompletedRanges
-                       |> Array.exists (fun completed -> completed.Range = range)
-                       |> not then
-                        match! this.ApplyRange(startOperationId, rangeIndex, range, metadata) with
-                        | Ok _ -> ()
-                        | Error rangeError ->
-                            let failureOperationId = $"{startOperationId}:range:{rangeIndex}:failed"
-
-                            let! failureResult =
-                                (this :> IManifestContributionWorkflowActor)
-                                    .Handle
-                                    (ManifestContributionWorkflowCommand.RecordRangeFailed(
-                                        failureOperationId,
+                    if not (alreadyCompleted.Contains range) then
+                        try
+                            match! this.ApplyRange(startOperationId, rangeIndex, range, metadata) with
+                            | Error rangeError -> failure <- Some(Choice1Of2 rangeError)
+                            | Ok () ->
+                                let completed =
+                                    ManifestContributionWorkflowCommand.RecordRangeSucceeded(
+                                        $"{startOperationId}:revision:{workflow.CounterRevision}:range:{rangeIndex}:completed",
                                         workflow.RepositoryId,
                                         workflow.StoragePoolId,
                                         workflow.ManifestAddress,
-                                        range,
-                                        rangeError.Error
-                                    ))
-                                    metadata
+                                        range
+                                    )
 
-                            match failureResult with
-                            | Ok _ -> error <- Some rangeError
-                            | Error failureError -> error <- Some failureError
+                                match decideCommandForKey (Some(this.GetPrimaryKeyString())) Seq.empty progress completed metadata with
+                                | Ok decision -> progress <- decision.Workflow
+                                | Error rangeError -> failure <- Some(Choice1Of2 rangeError)
+                        with
+                        | ex -> failure <- Some(Choice2Of2(ExceptionDispatchInfo.Capture ex))
 
-                    rangeIndex <- rangeIndex + 1
+                    let unwritten =
+                        progress.CompletedRanges.Length
+                        - workflow.CompletedRanges.Length
 
-                return
-                    match error with
-                    | Some rangeError -> Error rangeError
-                    | None -> Ok()
+                    if unwritten = RangesPerProgressWrite
+                       || unwritten > 0
+                          && (failure.IsSome || rangeIndex = ranges.Length - 1) then
+                        do! this.ApplySnapshot progress
+
+                    if failure.IsNone then rangeIndex <- rangeIndex + 1
+
+                match failure with
+                | None -> return Ok()
+                | Some (Choice2Of2 rangeException) ->
+                    rangeException.Throw()
+                    return Ok()
+                | Some (Choice1Of2 rangeError) ->
+                    match! (this :> IManifestContributionWorkflowActor)
+                               .Handle
+                               (ManifestContributionWorkflowCommand.RecordRangeFailed(
+                                   $"{startOperationId}:range:{rangeIndex}:failed",
+                                   workflow.RepositoryId,
+                                   workflow.StoragePoolId,
+                                   workflow.ManifestAddress,
+                                   ranges[rangeIndex],
+                                   rangeError.Error
+                               ))
+                               metadata
+                        with
+                    | Ok _ -> return Error rangeError
+                    | Error failureError -> return Error failureError
             }
 
         interface IHasRepositoryId with
