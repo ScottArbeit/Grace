@@ -83,9 +83,14 @@ if ($List) {
     # *.Tests.fs files of the other test projects, except the files that Grace.Server.Tests links to from its own project
     # file. Every other file runs every part.
     $withoutServerTests = '\.md$|^sdk/|^src/(?!Grace\.Server\.Tests/)[^/]+\.Tests/(.+\.Tests\.(fs|cs)|[^/]+\.(fs|cs)proj)$'
-    [xml]$project = Get-Content -LiteralPath (Join-Path $source $serverProject) -Raw
-    $linked = @($project.SelectNodes("//@Include").Value -replace '\\', '/' -match '^\.\./' -replace '^\.\.', 'src')
-    $needsServerTests = @($ChangedPaths | Where-Object { $_ -cnotmatch $withoutServerTests -or $_ -in $linked }).Count -gt 0
+    $projectPath = Join-Path $source $serverProject
+    [xml]$project = Get-Content -LiteralPath $projectPath -Raw
+    # Full paths, so each link matches however the project file writes it.
+    $projectFolder = Split-Path $projectPath
+    $linked = @($project.SelectNodes("//@Include").Value -replace '\\', '/' | ForEach-Object { [IO.Path]::GetFullPath($_, $projectFolder) })
+    $needsServerTests = @($ChangedPaths | Where-Object {
+            $_ -cnotmatch $withoutServerTests -or [IO.Path]::GetFullPath("../$_", $source) -in $linked
+        }).Count -gt 0
     return $(if ($needsServerTests) { $parts } else { "unit" })
 }
 if ($Part -cnotin $parts) { throw "There is no test part named '$Part'. The parts are: $($parts -join ', ')." }
