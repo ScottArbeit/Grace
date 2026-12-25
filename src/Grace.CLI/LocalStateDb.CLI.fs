@@ -1517,6 +1517,9 @@ module LocalStateDb =
             | "quarantined" -> normalized
             | _ -> invalidArg (nameof stateFilter) "Watch journal state must be one of: all, applied, pending, quarantined."
 
+    /// Determines whether a journal path contains the path filter, ignoring case with .NET's ordinal rules.
+    let private watchJournalPathMatches (pathFilter: string) (relativePath: string) = relativePath.Contains(pathFilter, StringComparison.OrdinalIgnoreCase)
+
     /// Determines whether a diagnostic journal row should be returned for the requested filters.
     let private watchJournalRowMatches stateFilter pathFilter (row: WatchJournalRow) =
         let stateMatches =
@@ -1530,7 +1533,7 @@ module LocalStateDb =
         let pathMatches =
             match pathFilter, row.RelativePath with
             | None, _ -> true
-            | Some filter, Some relativePath -> relativePath.Contains((filter: string), StringComparison.OrdinalIgnoreCase)
+            | Some filter, Some relativePath -> watchJournalPathMatches filter relativePath
             | Some _, None -> false
 
         stateMatches && pathMatches
@@ -1920,10 +1923,9 @@ module LocalStateDb =
 
             match normalizedPathFilter with
             | Some filter ->
-                whereClauses.Add("instr(lower(relative_path), lower($path_filter)) > 0")
-
-                command.Parameters.AddWithValue("$path_filter", filter)
-                |> ignore
+                // SQLite's lower() changes only A to Z, so SQL calls the .NET comparison. It stays in the WHERE clause so LIMIT counts only matching rows.
+                connection.CreateFunction("grace_path_matches", Func<string, bool>(watchJournalPathMatches filter), true)
+                whereClauses.Add("grace_path_matches(relative_path)")
             | None -> ()
 
             let whereSql =
