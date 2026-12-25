@@ -33,12 +33,11 @@
 		<OtherFlags>--test:ParallelOptimization</OtherFlags>
 		<OtherFlags>--test:ParallelIlxGen</OtherFlags>
 	</PropertyGroup>
-	<PropertyGroup Condition="'$(Configuration)'=='Debug'">
-		<PublishReadyToRun>false</PublishReadyToRun>
+	<PropertyGroup>
+		<!-- The same in Debug and Release. Restore reads this setting, so a value that depends on the configuration makes each
+		     switch between them, and Aspire's build of a server restored without -c Release, compile the project again. -->
+		<PublishReadyToRun>true</PublishReadyToRun>
 	</PropertyGroup>
-    <PropertyGroup Condition="'$(Configuration)'=='Release'">
-        <PublishReadyToRun>true</PublishReadyToRun>
-    </PropertyGroup>
     <ItemGroup>
       <Content Remove="web.config" />
     </ItemGroup>
