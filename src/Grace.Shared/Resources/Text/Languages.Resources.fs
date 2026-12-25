@@ -202,7 +202,7 @@ module Text =
             elif totalDays < 365.25 then $"{Math.Floor(totalDays / 30.0):F0} 个月前"
             elif totalDays < 730.5 then $"1 年前"
             else $"{Math.Floor(totalDays / 365.25):F0} 年前"
-        | "jp" -> (* Japanese *)
+        | "ja" -> (* Japanese *)
             if totalSeconds < 2.0 then $"1 秒前"
             elif totalSeconds < 60.0 then $"{Math.Floor(totalSeconds):F0} 秒前"
             elif totalMinutes < 2.0 then $"1 分前"
@@ -245,7 +245,7 @@ module Text =
             if totalSeconds < 2.0 then $"1 másodperce"
             elif totalSeconds < 60.0 then $"{Math.Floor(totalSeconds):F0} másodperce"
             elif totalMinutes < 2.0 then $"1 perce"
-            elif totalMinutes < 60.0 then $"${Math.Floor(totalMinutes):F0} perce"
+            elif totalMinutes < 60.0 then $"{Math.Floor(totalMinutes):F0} perce"
             elif totalHours < 2.0 then $"1 órája"
             elif totalHours < 24.0 then $"{Math.Floor(totalHours):F0} órája"
             elif totalDays < 2.0 then $"1 napja"
@@ -253,7 +253,7 @@ module Text =
             elif totalDays < 60.0 then $"1 hónapja"
             elif totalDays < 365.25 then $"{Math.Floor(totalDays / 30.0):F0} hónapja"
             elif totalDays < 730.5 then $"1 éve"
-            else $"${Math.Floor(totalDays / 365.25):F0} éve"
+            else $"{Math.Floor(totalDays / 365.25):F0} éve"
         | "pt" -> (* Portuguese *)
             if totalSeconds < 2.0 then $"1 segundo atrás"
             elif totalSeconds < 60.0 then $"{Math.Floor(totalSeconds):F0} segundos atrás"
@@ -630,6 +630,7 @@ module Text =
         FSharpType.GetUnionCases typeof<'T>
         |> Array.map (fun c -> c.Name)
 
-    let listCasesAsString<'T> () =
-        let cases = listCases<'T> () |> String.concat ", "
-        if cases.Length > 2 then cases[..^2] else String.Empty
+    /// Lists the case names of a discriminated union as text, separated by commas.
+    ///
+    /// Example: "NoConflicts, ConflictsAllowed".
+    let listCasesAsString<'T> () = listCases<'T> () |> String.concat ", "
