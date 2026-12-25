@@ -1606,16 +1606,20 @@ module DirectoryVersion =
                         // Check if the subdirectory versions have already been generated and cached.
                         let cachedSubdirectoryVersions =
                             task {
-                                if not forceRegenerate
-                                   && directoryVersionBlobClient.Exists() then
-                                    use! blobStream = directoryVersionBlobClient.OpenReadAsync()
-
-                                    let! directoryVersions =
-                                        MessagePackSerializer.DeserializeAsync<DirectoryVersionDto array>(blobStream, messagePackSerializerOptions)
-
-                                    return Some directoryVersions
-                                else
+                                if forceRegenerate then
                                     return None
+                                else
+                                    let! exists = directoryVersionBlobClient.ExistsAsync()
+
+                                    if exists.Value then
+                                        use! blobStream = directoryVersionBlobClient.OpenReadAsync()
+
+                                        let! directoryVersions =
+                                            MessagePackSerializer.DeserializeAsync<DirectoryVersionDto array>(blobStream, messagePackSerializerOptions)
+
+                                        return Some directoryVersions
+                                    else
+                                        return None
                             }
 
                         // If they have already been generated, return them.
