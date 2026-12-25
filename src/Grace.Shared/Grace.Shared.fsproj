@@ -10,9 +10,6 @@
         <NoWarn>67;1057,3391</NoWarn>
         <WarningsAsErrors>FS0025</WarningsAsErrors>
         <Platforms>AnyCPU;x64</Platforms>
-        <OtherFlags>--test:GraphBasedChecking</OtherFlags>
-        <OtherFlags>--test:ParallelOptimization</OtherFlags>
-        <OtherFlags>--test:ParallelIlxGen</OtherFlags>
     </PropertyGroup>
     <ItemGroup>
         <Compile Include="Extensions.Shared.fs" />
