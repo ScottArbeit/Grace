@@ -34,6 +34,28 @@ type ManifestUploadSdkTests() =
 
         bytes
 
+    /// Builds a file of `chunkCount` different chunks a little over the 8 KiB minimum, so a small file has many ContentBlocks.
+    /// Rabin cuts depend only on the last 64 bytes, so ending each chunk with the bytes that ended a natural chunk cuts there.
+    static member private SmallChunkBytes chunkCount =
+        let sample = ManifestUploadSdkTests.PseudoRandomBytes(RabinChunking.MaximumChunkSize * 4)
+
+        let natural =
+            RabinChunking.chunkBytes sample
+            |> Array.find (fun chunk -> chunk.Length < RabinChunking.MaximumChunkSize)
+
+        let naturalEnd = int natural.Offset + natural.Length
+        let ending = sample[naturalEnd - RabinChunking.WindowSize .. naturalEnd - 1]
+        let body = ManifestUploadSdkTests.PseudoRandomBytes(RabinChunking.MinimumChunkSize)
+
+        Array.init chunkCount (fun index ->
+            let chunk = Array.append body ending
+
+            BitConverter.TryWriteBytes(Span<byte>(chunk), index)
+            |> ignore
+
+            chunk)
+        |> Array.concat
+
     static member private TextLikePseudoRandomBytes length =
         ManifestUploadSdkTests.PseudoRandomBytes length
         |> Array.map (fun value -> if value = 0uy then 1uy else value)
@@ -259,7 +281,7 @@ type ManifestUploadSdkTests() =
     [<Test>]
     member _.ManifestUploadFlowStartsUploadsConfirmsAndFinalizesNewBlocksOnly() =
         task {
-            let payload = ManifestUploadSdkTests.PseudoRandomBytes 220000
+            let payload = ManifestUploadSdkTests.PseudoRandomBytes 1500000
             payload[0] <- 0uy
 
             let tempPath = Path.Combine(Path.GetTempPath(), $"grace-manifest-upload-{Guid.NewGuid():N}.bin")
@@ -562,7 +584,7 @@ type ManifestUploadSdkTests() =
     [<Test>]
     member _.ManifestUploadClaimsValidDiscoveryCandidateAndSkipsUploadingClaimedBlock() =
         task {
-            let payload = ManifestUploadSdkTests.PseudoRandomBytes 220000
+            let payload = ManifestUploadSdkTests.PseudoRandomBytes 1500000
             payload[0] <- 1uy
 
             let tempPath = Path.Combine(Path.GetTempPath(), $"grace-manifest-upload-reuse-{Guid.NewGuid():N}.bin")
@@ -685,8 +707,9 @@ type ManifestUploadSdkTests() =
     [<Test>]
     member _.ManifestUploadClaimsWholeOneChunkCandidateWhenDiscoveryPolicyAllowsIt() =
         task {
-            let payload = ManifestUploadSdkTests.PseudoRandomBytes 220000
-            payload[0] <- 9uy
+            // Twelve zero-filled chunks fill the first block, so the short last chunk is a block of its own.
+            let payload = Array.zeroCreate<byte> (RabinChunking.MaximumChunkSize * 12 + 4096)
+            payload[payload.Length - 1] <- 9uy
 
             let tempPath = Path.Combine(Path.GetTempPath(), $"grace-manifest-upload-one-chunk-reuse-{Guid.NewGuid():N}.bin")
 
@@ -710,13 +733,13 @@ type ManifestUploadSdkTests() =
 
                 let request = ManifestUploadSdkTests.CreateRequest tempPath fileVersion correlationId
                 let plan = LocalPlanner.analyzeFile request.PlannerOptions tempPath
-                let claimedBlock = plan.Blocks[0]
+                let claimedBlock = plan.Blocks[1]
                 let storagePoolId = StoragePoolId $"{request.RepositoryId}"
 
                 Assert.That(
                     claimedBlock.ChunkAddresses,
                     Has.Length.EqualTo(1),
-                    "The SDK currently plans one chunk per manifest ContentBlock; this is the whole-block one-chunk reuse case."
+                    "The last block must have one chunk; this is the whole-block one-chunk reuse case."
                 )
 
                 let protectedKeyChunkAddress = ManifestUploadSdkTests.ProtectedChunkAddress storagePoolId claimedBlock.KeyChunkAddress
@@ -809,7 +832,7 @@ type ManifestUploadSdkTests() =
     [<Test>]
     member _.ManifestUploadUploadsBlockWhenReuseClaimCoversOnlyPartialWindow() =
         task {
-            let payload = ManifestUploadSdkTests.PseudoRandomBytes 220000
+            let payload = ManifestUploadSdkTests.PseudoRandomBytes 1500000
             payload[0] <- 6uy
 
             let tempPath = Path.Combine(Path.GetTempPath(), $"grace-manifest-upload-partial-reuse-{Guid.NewGuid():N}.bin")
@@ -922,7 +945,7 @@ type ManifestUploadSdkTests() =
     [<Test>]
     member _.ManifestUploadTreatsDiscoveryFailureAsNonAuthoritativeAndUploadsBlocks() =
         task {
-            let payload = ManifestUploadSdkTests.PseudoRandomBytes 220000
+            let payload = ManifestUploadSdkTests.PseudoRandomBytes 1500000
             payload[0] <- 3uy
 
             let tempPath = Path.Combine(Path.GetTempPath(), $"grace-manifest-upload-discovery-failure-{Guid.NewGuid():N}.bin")
@@ -989,7 +1012,7 @@ type ManifestUploadSdkTests() =
     [<Test>]
     member _.ManifestUploadDuplicatesDiscoveryCandidatesBelowMinimumReuseRunLength() =
         task {
-            let payload = ManifestUploadSdkTests.PseudoRandomBytes 220000
+            let payload = ManifestUploadSdkTests.PseudoRandomBytes 1500000
             payload[0] <- 4uy
 
             let tempPath = Path.Combine(Path.GetTempPath(), $"grace-manifest-upload-short-reuse-{Guid.NewGuid():N}.bin")
@@ -1083,33 +1106,30 @@ type ManifestUploadSdkTests() =
                 if File.Exists(tempPath) then File.Delete(tempPath)
         }
 
-    /// Verifies that manifest upload issues discovery proof with bounded key chunks.
+    /// A file the server already stores must send nothing, however many blocks it has. Discovery accepts a bounded number of
+    /// chunk addresses per request, the session keeps only its latest discovery, and a claim that repeats a claimed range is
+    /// rejected whole, so the SDK has to ask, issue and claim in batches. The synthetic server copies those three rules.
     [<Test>]
-    member _.ManifestUploadIssuesDiscoveryProofWithBoundedKeyChunks() =
+    member _.ManifestUploadReusesBlocksAcrossTheWholeFileInBoundedRequests() =
         task {
-            let payload =
-                ManifestUploadSdkTests.PseudoRandomBytes(
-                    (MaxDiscoveryKeyChunkAddresses + 4)
-                    * RabinChunking.MaximumChunkSize
-                )
+            let payload = ManifestUploadSdkTests.SmallChunkBytes 2400
 
-            payload[0] <- 8uy
-
-            let tempPath = Path.Combine(Path.GetTempPath(), $"grace-manifest-upload-bounded-proof-{Guid.NewGuid():N}.bin")
-            let correlationId = "corr-sdk-manifest-upload-bounded-proof"
-            /// Tracks discovered Key Chunk Count changes so this scenario can assert the resulting side effect explicitly.
-            let mutable discoveredKeyChunkCount = 0
-            /// Tracks issued Key Chunk Count changes so this scenario can assert the resulting side effect explicitly.
-            let mutable issuedKeyChunkCount = 0
-            /// Tracks claimed Reuse changes so this scenario can assert the resulting side effect explicitly.
-            let mutable claimedReuse = false
+            // The file ends with a copy of its first quarter, so the same blocks belong to an early and a late request.
+            let payload = Array.append payload payload[.. payload.Length / 4]
+            let tempPath = Path.Combine(Path.GetTempPath(), $"grace-manifest-upload-whole-file-reuse-{Guid.NewGuid():N}.bin")
+            let correlationId = "corr-sdk-manifest-upload-whole-file-reuse"
+            let requestSizes = ResizeArray<int>()
+            let claimedAddresses = HashSet<ContentBlockAddress>()
+            let mutable latestDiscovery: IssueDedupeDiscoveryParameters option = None
+            let mutable rejectedClaims = 0
+            let mutable finalized: FileManifest option = None
 
             try
                 File.WriteAllBytes(tempPath, payload)
 
                 let fileVersion =
                     FileVersion.CreateWithHashes
-                        "bounded-proof-large.bin"
+                        "whole-file-reuse.bin"
                         (ManifestUploadSdkTests.ComputeSha256Hash payload)
                         (Blake3Hash(ContentAddress.computeBlake3Hex payload))
                         String.Empty
@@ -1118,60 +1138,100 @@ type ManifestUploadSdkTests() =
 
                 let request = ManifestUploadSdkTests.CreateRequest tempPath fileVersion correlationId
                 let plan = LocalPlanner.analyzeFile request.PlannerOptions tempPath
-                let candidateBlock = plan.Blocks[0]
                 let storagePoolId = StoragePoolId $"{request.RepositoryId}"
 
-                Assert.That(plan.KeyChunks.Length, Is.GreaterThan(MaxDiscoveryKeyChunkAddresses))
+                let storedBlocks =
+                    plan.Blocks
+                    |> Array.distinctBy (fun block -> block.Address)
+
+                Assert.That(storedBlocks.Length, Is.GreaterThan(MaxDiscoveryKeyChunkAddresses), "The file must need more than one discovery request.")
+                Assert.That(plan.Blocks.Length, Is.GreaterThan(storedBlocks.Length), "The file must repeat some blocks.")
 
                 let client: ManifestUpload.ManifestUploadClient =
                     {
                         StartSession = fun parameters -> ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
                         DiscoverContentBlocks =
                             fun parameters ->
-                                discoveredKeyChunkCount <- parameters.KeyChunkAddresses.Length
+                                requestSizes.Add parameters.KeyChunkAddresses.Length
+                                let requested = HashSet<ChunkAddress>(parameters.KeyChunkAddresses)
 
-                                let candidate =
-                                    {
-                                        StoragePoolId = storagePoolId
-                                        ManifestAddress = ManifestAddress "manifest-bounded-proof-candidate"
-                                        ContentBlockAddress = candidateBlock.Address
-                                        OrdinalStart = 0
-                                        OrdinalCount = 8
-                                        MetadataVersion = 11L
-                                        MatchingKeyChunkCount = 1
-                                        ProtectedChunkAddresses =
-                                            [|
-                                                ManifestUploadSdkTests.ProtectedChunkAddress storagePoolId candidateBlock.KeyChunkAddress
-                                            |]
-                                    }
+                                // Like the server, return every stored block that contains any requested chunk.
+                                let candidates =
+                                    storedBlocks
+                                    |> Array.filter (fun block ->
+                                        block.ChunkAddresses
+                                        |> Array.exists requested.Contains)
+                                    |> Array.map (fun block ->
+                                        {
+                                            StoragePoolId = storagePoolId
+                                            ManifestAddress = ManifestAddress "manifest-whole-file-reuse"
+                                            ContentBlockAddress = block.Address
+                                            OrdinalStart = 0
+                                            OrdinalCount = block.ChunkAddresses.Length
+                                            MetadataVersion = 11L
+                                            MatchingKeyChunkCount = 1
+                                            ProtectedChunkAddresses =
+                                                block.ChunkAddresses
+                                                |> Array.map (ManifestUploadSdkTests.ProtectedChunkAddress storagePoolId)
+                                        })
 
                                 let discovery =
                                     {
-                                        RequestedKeyChunkCount = plan.KeyChunks.Length
+                                        RequestedKeyChunkCount = parameters.KeyChunkAddresses.Length
                                         AcceptedKeyChunkCount = parameters.KeyChunkAddresses.Length
-                                        Policy = ManifestUploadSdkTests.DiscoveryPolicy 8
-                                        CandidateContentBlocks = [| candidate |]
-                                        IsPartial = true
-                                        Message = "bounded candidate"
+                                        Policy = ManifestUploadSdkTests.DiscoveryPolicy 1
+                                        CandidateContentBlocks = candidates
+                                        IsPartial = false
+                                        Message = "candidates"
                                     }
 
                                 Task.FromResult(Ok(GraceReturnValue.Create discovery correlationId))
                         IssueDedupeDiscovery =
                             fun parameters ->
-                                issuedKeyChunkCount <- parameters.KeyChunkAddresses.Length
-                                Assert.That(parameters.KeyChunkAddresses, Does.Contain(candidateBlock.KeyChunkAddress))
+                                Assert.That(parameters.KeyChunkAddresses.Length, Is.LessThanOrEqualTo(MaxDiscoveryKeyChunkAddresses))
+                                latestDiscovery <- Some parameters
                                 ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
                         ClaimReuseRanges =
                             fun parameters ->
-                                claimedReuse <- true
+                                let addresses =
+                                    parameters.Hints
+                                    |> Array.map (fun hint -> hint.ContentBlockAddress)
+
+                                if latestDiscovery.Value.OperationId
+                                   <> parameters.DiscoveryOperationId
+                                   || addresses
+                                      |> Array.exists claimedAddresses.Contains then
+                                    rejectedClaims <- rejectedClaims + 1
+                                    Task.FromResult(Error(GraceError.Create "reuse claim rejected" correlationId))
+                                else
+                                    claimedAddresses.UnionWith addresses
+
+                                    let claimedRanges =
+                                        parameters.Hints
+                                        |> Array.map (fun hint ->
+                                            let block =
+                                                storedBlocks
+                                                |> Array.find (fun block -> block.Address = hint.ContentBlockAddress)
+
+                                            {
+                                                StoragePoolId = hint.StoragePoolId
+                                                ContentBlockAddress = hint.ContentBlockAddress
+                                                OrdinalStart = hint.OrdinalStart
+                                                OrdinalCount = hint.OrdinalCount
+                                                PhysicalOffset = 0L
+                                                PhysicalLength = block.Size
+                                                MetadataVersion = hint.MetadataVersion
+                                                ClaimedAt = getCurrentInstant ()
+                                            })
+
+                                    ManifestUploadSdkTests.ClaimDecision correlationId parameters.UploadSessionId parameters.OperationId claimedRanges
+                        RegisterBlockUpload = fun parameters -> failwith $"Stored block {parameters.ContentBlockAddress} must not be registered."
+                        UploadContentBlock = fun parameters _ -> failwith $"Stored block {parameters.ContentBlockAddress} must not be sent."
+                        ConfirmBlockUploaded = fun parameters -> failwith $"Stored block {parameters.ContentBlockAddress} must not be confirmed."
+                        FinalizeManifest =
+                            fun parameters ->
+                                finalized <- Some parameters.Manifest
                                 ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
-                        RegisterBlockUpload = fun parameters -> ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
-                        UploadContentBlock =
-                            fun parameters _payload ->
-                                let placement = ManifestUploadSdkTests.Placement parameters.ContentBlockAddress (Some "etag-bounded-proof")
-                                Task.FromResult(Ok(GraceReturnValue.Create placement correlationId))
-                        ConfirmBlockUploaded = fun parameters -> ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
-                        FinalizeManifest = fun parameters -> ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
                     }
 
                 let! result = ManifestUpload.uploadFileWithClient client request
@@ -1179,10 +1239,112 @@ type ManifestUploadSdkTests() =
                 match result with
                 | Error error -> Assert.Fail(error.Error)
                 | Ok returnValue ->
-                    Assert.That(returnValue.ReturnValue.UsedManifestUpload, Is.True)
-                    Assert.That(discoveredKeyChunkCount, Is.EqualTo(MaxDiscoveryKeyChunkAddresses))
-                    Assert.That(issuedKeyChunkCount, Is.EqualTo(discoveredKeyChunkCount))
-                    Assert.That(claimedReuse, Is.True)
+                    Assert.That(returnValue.ReturnValue.UploadedBlockCount, Is.Zero)
+                    Assert.That(rejectedClaims, Is.Zero)
+                    Assert.That(requestSizes, Is.All.LessThanOrEqualTo(MaxDiscoveryKeyChunkAddresses))
+
+                    Assert.That(
+                        claimedAddresses,
+                        Is.EquivalentTo(
+                            storedBlocks
+                            |> Array.map (fun block -> block.Address)
+                        )
+                    )
+
+                    Assert.That(
+                        finalized.Value.Blocks
+                        |> Seq.map (fun block -> block.Address, block.Offset),
+                        Is.EqualTo(
+                            plan.Blocks
+                            |> Array.map (fun block -> block.Address, block.Offset)
+                        )
+                    )
+            finally
+                if File.Exists(tempPath) then File.Delete(tempPath)
+        }
+
+    /// One block fails while others are being sent. The blocks in flight finish, no new block starts, the first failure is the
+    /// one reported even if a later block also fails, and the manifest is not finalized.
+    [<Test>]
+    member _.ManifestUploadStopsAtTheFirstFailedBlock() =
+        task {
+            let payload = ManifestUploadSdkTests.SmallChunkBytes 160
+            let tempPath = Path.Combine(Path.GetTempPath(), $"grace-manifest-upload-first-failure-{Guid.NewGuid():N}.bin")
+            let correlationId = "corr-sdk-manifest-upload-first-failure"
+            let gate = obj ()
+            let started = ResizeArray<ContentBlockAddress>()
+            let confirmed = ResizeArray<ContentBlockAddress>()
+            /// Completes once the SDK has the most blocks in flight that it will start.
+            let allInFlight = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            /// Completes after the first failure has been returned to the SDK.
+            let releaseOthers = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            try
+                File.WriteAllBytes(tempPath, payload)
+
+                let fileVersion =
+                    FileVersion.CreateWithHashes
+                        "first-failure.bin"
+                        (ManifestUploadSdkTests.ComputeSha256Hash payload)
+                        (Blake3Hash(ContentAddress.computeBlake3Hex payload))
+                        String.Empty
+                        true
+                        (int64 payload.Length)
+
+                let request = ManifestUploadSdkTests.CreateRequest tempPath fileVersion correlationId
+                let plan = LocalPlanner.analyzeFile request.PlannerOptions tempPath
+                Assert.That(plan.ContentBlockUploads.Length, Is.GreaterThan(8), "Blocks must be left to start after the failure.")
+
+                let client: ManifestUpload.ManifestUploadClient =
+                    {
+                        StartSession = fun parameters -> ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
+                        DiscoverContentBlocks = fun parameters -> ManifestUploadSdkTests.EmptyDiscovery correlationId parameters.KeyChunkAddresses.Length
+                        IssueDedupeDiscovery = fun _ -> failwith "No candidates."
+                        ClaimReuseRanges = fun _ -> failwith "No candidates."
+                        RegisterBlockUpload = fun parameters -> ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
+                        UploadContentBlock =
+                            fun parameters _ ->
+                                task {
+                                    let order =
+                                        lock gate (fun () ->
+                                            started.Add parameters.ContentBlockAddress
+                                            if started.Count = 4 then allInFlight.TrySetResult() |> ignore
+                                            started.Count)
+
+                                    do! allInFlight.Task.WaitAsync(TimeSpan.FromSeconds 30.0)
+
+                                    if order = 2 then
+                                        // Let this failure reach the SDK before the other blocks finish.
+                                        Task
+                                            .Delay(200)
+                                            .ContinueWith(fun (_: Task) -> releaseOthers.TrySetResult())
+                                        |> ignore
+
+                                        return Error(GraceError.Create "first failure" correlationId)
+                                    else
+                                        do! releaseOthers.Task
+
+                                        if order = 3 then
+                                            return Error(GraceError.Create "second failure" correlationId)
+                                        else
+                                            return
+                                                Ok(GraceReturnValue.Create (ManifestUploadSdkTests.Placement parameters.ContentBlockAddress None) correlationId)
+                                }
+                        ConfirmBlockUploaded =
+                            fun parameters ->
+                                lock gate (fun () -> confirmed.Add parameters.ContentBlockAddress)
+                                ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
+                        FinalizeManifest = fun _ -> failwith "A failed upload must not finalize its manifest."
+                    }
+
+                let! result = ManifestUpload.uploadFileWithClient client request
+
+                match result with
+                | Ok _ -> Assert.Fail("An upload with a failed block must fail.")
+                | Error error -> Assert.That(error.Error, Is.EqualTo("first failure"))
+
+                Assert.That(started, Has.Count.EqualTo(4), "No block may start after the first failure.")
+                Assert.That(confirmed, Is.EquivalentTo([| started[0]; started[3] |]), "Blocks already in flight must finish.")
             finally
                 if File.Exists(tempPath) then File.Delete(tempPath)
         }
@@ -1191,7 +1353,7 @@ type ManifestUploadSdkTests() =
     [<Test>]
     member _.ManifestUploadFallsBackToUploadingBlocksWhenReuseClaimIsStale() =
         task {
-            let payload = ManifestUploadSdkTests.PseudoRandomBytes 220000
+            let payload = ManifestUploadSdkTests.PseudoRandomBytes 1500000
             payload[0] <- 5uy
 
             let tempPath = Path.Combine(Path.GetTempPath(), $"grace-manifest-upload-stale-reuse-{Guid.NewGuid():N}.bin")
@@ -1288,7 +1450,7 @@ type ManifestUploadSdkTests() =
     [<Test>]
     member _.ManifestUploadCanConfirmExistingContentBlockPlacementWithoutNewEtag() =
         task {
-            let payload = ManifestUploadSdkTests.PseudoRandomBytes 220000
+            let payload = ManifestUploadSdkTests.PseudoRandomBytes 1500000
             payload[0] <- 2uy
 
             let tempPath = Path.Combine(Path.GetTempPath(), $"grace-manifest-upload-existing-block-{Guid.NewGuid():N}.bin")
@@ -1363,7 +1525,7 @@ type ManifestUploadSdkTests() =
     [<TestCase(true, false)>]
     member _.ManifestUploadRetriesOnlyMissingPayloads(sameSession: bool, matchingLength: bool) =
         task {
-            let bytes = Array.zeroCreate<byte> (RabinChunking.MaximumChunkSize + 4096)
+            let bytes = Array.zeroCreate<byte> (RabinChunking.MaximumChunkSize * 12 + 4096)
             bytes[bytes.Length - 1] <- 1uy
             let path = Path.Combine(Path.GetTempPath(), $"grace-retry-{Guid.NewGuid():N}.bin")
             let correlationId = "retry"
@@ -1466,7 +1628,7 @@ type ManifestUploadSdkTests() =
     [<Test>]
     member _.ManifestUploadRegistersEveryDuplicateBlockOccurrenceButUploadsPayloadOnce() =
         task {
-            let payload = Array.zeroCreate<byte> (RabinChunking.MaximumChunkSize * 2)
+            let payload = Array.zeroCreate<byte> (RabinChunking.MaximumChunkSize * 24)
             let tempPath = Path.Combine(Path.GetTempPath(), $"grace-manifest-upload-duplicates-{Guid.NewGuid():N}.bin")
             let correlationId = "corr-sdk-manifest-upload-duplicates"
             let registeredRanges = ResizeArray<ContentBlockAddress * int64 * int64>()
@@ -1538,8 +1700,8 @@ type ManifestUploadSdkTests() =
                         |> Seq.map (fun (_, offset, length) -> offset, length),
                         Is.EquivalentTo(
                             [|
-                                0L, int64 RabinChunking.MaximumChunkSize
-                                int64 RabinChunking.MaximumChunkSize, int64 RabinChunking.MaximumChunkSize
+                                0L, int64 RabinChunking.MaximumChunkSize * 12L
+                                int64 RabinChunking.MaximumChunkSize * 12L, int64 RabinChunking.MaximumChunkSize * 12L
                             |]
                         )
                     )
@@ -1638,7 +1800,7 @@ type ManifestUploadSdkTests() =
     [<Test>]
     member _.GuardedManifestUploadWritesNoContentBlockAfterConfidenceIsLost() =
         task {
-            let payload = ManifestUploadSdkTests.PseudoRandomBytes 220000
+            let payload = ManifestUploadSdkTests.PseudoRandomBytes 1500000
             payload[0] <- 11uy
 
             let tempPath = Path.Combine(Path.GetTempPath(), $"grace-manifest-upload-confidence-{Guid.NewGuid():N}.bin")
@@ -1794,8 +1956,8 @@ type ManifestUploadSdkTests() =
     [<Test>]
     member _.LibraryRetryUploadsBlockClaimedByFailedAttempt() =
         task {
-            // The zero-filled first chunk reaches the maximum size, so the file has exactly two different ContentBlocks.
-            let bytes = Array.zeroCreate<byte> (RabinChunking.MaximumChunkSize + 4096)
+            // Twelve zero-filled chunks fill the first ContentBlock and the short last chunk is the second.
+            let bytes = Array.zeroCreate<byte> (RabinChunking.MaximumChunkSize * 12 + 4096)
             bytes[bytes.Length - 1] <- 1uy
             let configuration, operationId, prepared, initialSession = ManifestUploadSdkTests.PreparedLibraryUpload bytes
             let path = Path.GetTempFileName()

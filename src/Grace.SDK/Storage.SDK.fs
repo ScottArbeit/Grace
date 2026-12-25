@@ -464,6 +464,11 @@ module Storage =
     let SaveFileToObjectStorage (repositoryId: RepositoryId) (fileVersion: FileVersion) (blobUriWithSasToken: Uri) correlationId =
         SaveFileToObjectStorageWithMetadata repositoryId fileVersion blobUriWithSasToken (Dictionary<string, string>()) correlationId
 
+    /// The slowest rate, in bytes per second, at which one ContentBlock may still finish uploading before its request times
+    /// out. Four blocks share the link, so this allows about 0.25 Mbps in total.
+    [<Literal>]
+    let private SlowestContentBlockUploadRate = 8192.0
+
     /// Uploads an encoded ContentBlock payload directly to object storage and returns its placement metadata.
     let SaveContentBlockToObjectStorage (contentBlockAddress: ContentBlockAddress) (payload: byte array) (blobUriWithSasToken: Uri) correlationId =
         task {
@@ -472,7 +477,17 @@ module Storage =
                 | ObjectStorageProvider.Unknown -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
                 | ObjectStorageProvider.AzureBlobStorage ->
                     // This client talks directly to Azure Blob Storage, not the Grace API, so it intentionally omits Grace client identity headers.
-                    use transport = new HttpClientTransport(getHttpClient correlationId)
+                    let httpClient = getHttpClient correlationId
+
+                    // HttpClient's timeout covers sending the payload. Allow for its size, and still end a dead connection.
+                    httpClient.Timeout <-
+                        httpClient.Timeout
+                        + TimeSpan.FromSeconds(
+                            float payload.Length
+                            / SlowestContentBlockUploadRate
+                        )
+
+                    use transport = new HttpClientTransport(httpClient)
 
                     let blobClientOptions = BlobClientOptions(Transport = transport)
                     blobClientOptions.Retry.NetworkTimeout <- TimeSpan.FromMinutes(60.0)
@@ -667,9 +682,15 @@ module Storage =
             "storage/confirmContentBlockUpload"
         )
 
-    /// Finalizes a manifest upload session after all reused and uploaded blocks are accounted for.
+    /// Finalizes a manifest upload session after all reused and uploaded blocks are accounted for. The server reads back and
+    /// verifies every block of the file first, so the response may take an extra second per MiB.
     let FinalizeManifestUpload (parameters: FinalizeManifestUploadParameters) =
-        Common.postServer<FinalizeManifestUploadParameters, UploadSessionDecision> (
-            parameters |> Common.ensureCorrelationIdIsSet,
-            "storage/finalizeManifestUpload"
-        )
+        let extraTime =
+            if isNull (box parameters.Manifest) then
+                TimeSpan.Zero
+            else
+                TimeSpan.FromSeconds(float parameters.Manifest.Size / 1048576.0)
+
+        Common.postServerWithExtraTime<FinalizeManifestUploadParameters, UploadSessionDecision>
+            extraTime
+            (parameters |> Common.ensureCorrelationIdIsSet, "storage/finalizeManifestUpload")
