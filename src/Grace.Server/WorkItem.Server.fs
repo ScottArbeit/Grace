@@ -763,11 +763,9 @@ module WorkItem =
         | None -> metadata
 
     /// The stored Artifact length, in bytes, that Grace confirmed before linking the Artifact.
-    [<Literal>]
     let internal ObservedArtifactLengthProperty = "ObservedArtifactLength"
 
     /// When Grace finished confirming that length. The upload may have happened earlier.
-    [<Literal>]
     let internal ObservedArtifactAtProperty = "ObservedArtifactAt"
 
     /// Adds a confirmed Artifact length and its observation time to a copy of the link event's metadata. The copy matters

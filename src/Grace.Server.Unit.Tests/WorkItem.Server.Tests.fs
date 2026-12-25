@@ -417,7 +417,10 @@ type WorkItemServerUnitTests() =
         request.Properties[ "Unrelated" ] <- "kept"
         let summaryLink = WorkItem.addSummaryProjectionMetadata request "corr" "summary-link" None
         let promptLink = WorkItem.addSummaryProjectionMetadata request "corr" "prompt-link" None
-        let observedAt = Instant.FromUtc(2026, 7, 9, 10, 21) + Duration.FromNanoseconds 1L
+
+        let observedAt =
+            Instant.FromUtc(2026, 7, 9, 10, 21)
+            + Duration.FromNanoseconds 1L
 
         let linked = WorkItem.withObservedArtifactLength (0L, observedAt) summaryLink
 
