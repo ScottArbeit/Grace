@@ -1,6 +1,7 @@
 namespace Grace.CLI.Command
 
 open Grace.CLI
+open Grace.Shared.Client
 open Grace.Shared.Constants
 open System
 open System.Globalization
@@ -62,7 +63,7 @@ module internal WorkingDirectoryUpdateCoordination =
         }
 
     /// Carries the exact logical facts from one structurally valid marker without granting mutation ownership.
-    type internal MarkerEvidence = { AttemptToken: string; OperationId: string; Target: string }
+    type internal MarkerEvidence = { AttemptToken: string; CallerKind: string; OperationId: string; Target: string }
 
     /// Holds the derived completion evidence later consumers may use after marker cleanup.
     type private SidecarDocument = { SchemaVersion: int; OperationId: string; CompletedUtc: string }
@@ -74,7 +75,7 @@ module internal WorkingDirectoryUpdateCoordination =
     let private scopeValue (Scope (_, rootScope, _)) = rootScope
 
     /// Converts private caller-kind tags to the stable marker vocabulary.
-    let private callerKindText =
+    let internal callerKindText =
         function
         | WorkingDirectoryUpdate.CallerKind.Watch -> "watch"
         | WorkingDirectoryUpdate.CallerKind.Branch -> "branch"
@@ -279,10 +280,10 @@ module internal WorkingDirectoryUpdateCoordination =
 
     /// Supplies cancellable exclusive-handle acquisition for a coordination scope.
     module Lease =
-        /// Waits for one real exclusive lease handle while respecting cancellation between contention retries.
-        let acquire (scope: Scope) (cancellationToken: CancellationToken) =
+        /// Waits for one real exclusive handle on the named lease file while respecting cancellation between contention retries.
+        let private acquireFile (leasePath: string) (cancellationToken: CancellationToken) =
             task {
-                Directory.CreateDirectory(Scope.directory scope)
+                Directory.CreateDirectory(Path.GetDirectoryName leasePath)
                 |> ignore
 
                 let mutable lease = None
@@ -291,12 +292,37 @@ module internal WorkingDirectoryUpdateCoordination =
                     cancellationToken.ThrowIfCancellationRequested()
 
                     try
-                        lease <- Some(new FileStream(Scope.leasePath scope, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+                        lease <- Some(new FileStream(leasePath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
                     with
                     | :? IOException -> do! Task.Delay(retryDelay, cancellationToken)
 
                 return new Lease(Option.get lease)
             }
+
+        /// Waits for the lease that serializes working-directory updates for one repository and local root.
+        let acquire (scope: Scope) cancellationToken = acquireFile (Scope.leasePath scope) cancellationToken
+
+        /// Returns the path of the lease shared by every Connect in one local root. It is in the user's Grace directory because
+        /// processes can have different temporary directories, and a refused Connect must leave the working directory unchanged.
+        let connectPath localRoot =
+            match WorkingDirectoryUpdate.LocalRootScope.create localRoot with
+            | Error error -> invalidOp error
+            | Ok localRootScope ->
+                Path.Combine(UserConfiguration.getUserGraceDirectory (), "connect", $"{WorkingDirectoryUpdate.LocalRootScope.value localRootScope}.lease")
+
+        /// Waits for the lease that serializes every Connect in one local root, whichever repository each one selects.
+        /// Connect takes it before the update lease, and nothing takes them in the other order.
+        let acquireConnect localRoot cancellationToken = acquireFile (connectPath localRoot) cancellationToken
+
+        /// Reports whether a running process holds this scope's lease, without creating the lease file.
+        let isHeld (scope: Scope) =
+            try
+                use _ = new FileStream(Scope.leasePath scope, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                false
+            with
+            | :? FileNotFoundException
+            | :? DirectoryNotFoundException -> false
+            | :? IOException -> true
 
         /// Releases the held operating-system handle without deleting durable coordination evidence.
         let dispose (lease: Lease) = (lease :> IDisposable).Dispose()
@@ -313,7 +339,15 @@ module internal WorkingDirectoryUpdateCoordination =
                 else
                     try
                         match tryReadMarkerDocument scope (File.ReadAllText(path)) with
-                        | Ok marker -> return Some { AttemptToken = marker.AttemptToken; OperationId = marker.OperationId; Target = marker.Target }
+                        | Ok marker ->
+                            return
+                                Some
+                                    {
+                                        AttemptToken = marker.AttemptToken
+                                        CallerKind = marker.CallerKind
+                                        OperationId = marker.OperationId
+                                        Target = marker.Target
+                                    }
                         | Error _ -> return None
                     with
                     | :? IOException
@@ -468,8 +502,19 @@ module internal WorkingDirectoryUpdateCoordination =
                 | None -> return NoMarker
             }
 
-    /// Supplies derived sidecar creation without changing or deleting marker evidence.
+    /// Supplies derived sidecar access without changing or deleting marker evidence.
     module Sidecar =
+        /// Reports whether the sidecar records completion of this exact operation. Missing or unreadable evidence records nothing.
+        let records scope operationId =
+            try
+                use document = JsonDocument.Parse(File.ReadAllText(Scope.sidecarPath scope))
+                requiredString document.RootElement "operationId" = Some operationId
+            with
+            | :? JsonException
+            | :? InvalidOperationException
+            | :? IOException
+            | :? UnauthorizedAccessException -> false
+
         /// Writes the completed operation identity as derived local notification evidence for the held scope.
         let write (scope: Scope) operation =
             task {

@@ -1645,10 +1645,9 @@ module GraceCommand =
                             changesWorkingDirectory parseResult
                             && (Current()).FilteredReferenceId <> Guid.Empty
                             ->
-                            let error =
-                                GraceError.Create
-                                    "This filtered working directory is read-only. Use grace status or connect in a new directory."
-                                    (getCorrelationId parseResult)
+                            let! reason = WorkingDirectoryUpdate.Connect.describeFilteredRefusal (Current())
+
+                            let error = GraceError.Create (Option.get reason) (getCorrelationId parseResult)
 
                             if parseResult |> json then
                                 Common.writeJsonErrorStdout error
