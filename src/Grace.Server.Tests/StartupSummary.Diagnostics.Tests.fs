@@ -974,12 +974,17 @@ module ContainedGraceServer =
             $"Login failed. Server=127.0.0.1;User ID=sa;Password={marker}SQL;Encrypt=False"
             $"SQL Server rejected {marker}SQL"
             $"retrying with SharedAccessKey = {marker}UNKNOWN"
+            $"Login failed. Server=127.0.0.1;Password=\"first; {marker}QUOTED\";Encrypt=False"
+            $"SQL Server rejected first; {marker}QUOTED"
+            $"retrying with Password='second; {marker}UNKNOWN'"
         ]
 
-    /// Adds the settings the synthetic run leaves out: a SQL password that leakyLines shows, and an empty one.
+    /// Adds the settings the synthetic run leaves out: a plain and a quoted SQL password that leakyLines shows, and an
+    /// empty one.
     let withSqlSecrets (env: Map<string, string>) =
         env
         |> Map.add Constants.EnvironmentVariables.OperationsSqlConnectionString $"Server=127.0.0.1;User ID=sa;Password={marker}SQL;Encrypt=False"
+        |> Map.add "grace__quoted__password" $"Server=127.0.0.1;Password=\"first; {marker}QUOTED\";Encrypt=False"
         |> Map.add "grace__empty__password" "Server=127.0.0.1;Password=;Encrypt=False"
 
     /// Lists every captured stream and owned file of a run as named texts.
