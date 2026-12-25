@@ -604,7 +604,9 @@ type DirectoryVersionServer() =
             let store (bytes: byte array) =
                 task {
                     use compressed = new MemoryStream(BranchServerTestHelpers.gzipBytes bytes, writable = false)
-                    let! _ = blobClient.UploadAsync(compressed, Azure.Storage.Blobs.Models.BlobUploadOptions())
+                    let options = Azure.Storage.Blobs.Models.BlobUploadOptions()
+                    options.HttpHeaders <- Azure.Storage.Blobs.Models.BlobHttpHeaders(ContentEncoding = "gzip")
+                    let! _ = blobClient.UploadAsync(compressed, options)
                     return ()
                 }
 

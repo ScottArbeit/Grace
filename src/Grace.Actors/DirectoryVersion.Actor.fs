@@ -189,7 +189,7 @@ module DirectoryVersion =
                     )
         }
 
-    /// Validates both hashes and the decoded size using one storage request: the read itself reports missing content.
+    /// Validates both hashes and the decoded size using one storage request, whose answer also reports missing content.
     /// Note: Non-binary files are stored as GZip-compressed streams, so we need to decompress them first.
     let validateFileSha256 (repositoryDto: RepositoryDto) (fileVersion: FileVersion) (correlationId: CorrelationId) =
         task {
@@ -197,16 +197,29 @@ module DirectoryVersion =
 
             try
                 let! blobClient = getReadableAzureBlobClientForFileVersion repositoryDto fileVersion correlationId
-                let! download = blobClient.DownloadStreamingAsync(BlobDownloadOptions(), CancellationToken.None)
-                use blobStream = download.Value.Content
-                return! validateWholeFileStream fileVersion blobStream stopwatch
+
+                // Only the first answer can say the content is missing. A later failure, while reading, is a validation error.
+                let! download =
+                    task {
+                        try
+                            let! response = blobClient.DownloadStreamingAsync(BlobDownloadOptions(), CancellationToken.None)
+                            return Some response.Value
+                        with
+                        | :? RequestFailedException as ex when
+                            ex.ErrorCode = BlobErrorCode.BlobNotFound.ToString()
+                            || ex.ErrorCode = BlobErrorCode.ContainerNotFound.ToString()
+                            ->
+                            return None
+                    }
+
+                match download with
+                | None ->
+                    stopwatch.Stop()
+                    return MissingInStorage(fileVersion, stopwatch.Elapsed.TotalMilliseconds)
+                | Some download ->
+                    use blobStream = download.Content
+                    return! validateWholeFileStream fileVersion blobStream stopwatch
             with
-            | :? RequestFailedException as ex when
-                ex.ErrorCode = BlobErrorCode.BlobNotFound.ToString()
-                || ex.ErrorCode = BlobErrorCode.ContainerNotFound.ToString()
-                ->
-                stopwatch.Stop()
-                return MissingInStorage(fileVersion, stopwatch.Elapsed.TotalMilliseconds)
             | ex ->
                 stopwatch.Stop()
                 return ValidationError(fileVersion, ex.Message, stopwatch.Elapsed.TotalMilliseconds)
