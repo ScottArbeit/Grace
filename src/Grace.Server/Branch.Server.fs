@@ -3795,11 +3795,32 @@ module Branch =
     /// Reveals the Branch the request names (Issue #1521). Decision 1521G1 requires BranchAdmin on that Branch: a caller with
     /// only BranchWrite is refused before the Branch grain gets the command, so no event is saved and no notification is
     /// sent. That includes a repeat, which would send the saved event again. A Branch the caller can't observe answers as
-    /// missing. No route calls this yet, and it doesn't check the Repository's visibility.
+    /// missing. The Repository must also be Public (Issue #638, decision 7). That is checked last, so only a BranchAdmin learns
+    /// it, and it covers a repeat too: one refused because the Repository is now Private works once it's Public again. The
+    /// subscriber doesn't check it, because a Reveal that Service Bus accepted finishes even if the Repository becomes
+    /// Private. No route calls this yet.
     let internal revealBranch (operationId: string) (revealAllReferences: bool) : HttpHandler =
         let branchFromContext (context: HttpContext) =
             let graceIds = getGraceIds context
             Task.FromResult(Resource.Branch(graceIds.OwnerId, graceIds.OrganizationId, graceIds.RepositoryId, graceIds.BranchId))
+
+        /// Refuses a Reveal in a Repository that isn't Public.
+        let requirePublicRepository: HttpHandler =
+            fun next context ->
+                task {
+                    let correlationId = getCorrelationId context
+
+                    let! repositoryDto =
+                        (Grace.Actors.Extensions.ActorProxy.Repository.CreateActorProxy (getGraceIds context).RepositoryId correlationId)
+                            .Get correlationId
+
+                    if repositoryDto.RepositoryType = RepositoryType.Public then
+                        return! next context
+                    else
+                        return!
+                            context
+                            |> result400BadRequest (GraceError.Create "Branch reveal requires a Public Repository." correlationId)
+                }
 
         /// Sends the command once the checks have passed.
         let sendReveal: HttpHandler =
@@ -3815,6 +3836,7 @@ module Branch =
 
         HiddenBranchCommandAsMissing
         >=> AuthorizationMiddleware.requiresPermission Operation.BranchAdmin branchFromContext
+        >=> requirePublicRepository
         >=> sendReveal
 
     /// Reveals one private reference the caller can observe, after revalidating graph completeness and hidden-link safety.

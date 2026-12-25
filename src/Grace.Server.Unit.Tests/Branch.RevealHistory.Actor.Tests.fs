@@ -66,6 +66,10 @@ type BranchRevealHistoryTests() =
     /// Prepares each new Reference's document, so a test can make its writes fail.
     let mutable prepareNewReference: StoredGrainDocument<List<ReferenceEvent>> -> unit = ignore
 
+    /// What the Repository answers when it's read. A test starts with it Private, as after an administrator made it Private
+    /// once the Branch Reveal was saved.
+    let mutable readRepositoryType: unit -> RepositoryType = fun () -> RepositoryType.Private
+
     /// When the Branch Reveal event was saved. The fraction is finer than a millisecond, which a truncated comparison loses.
     let revealedAt =
         Instant
@@ -310,11 +314,11 @@ type BranchRevealHistoryTests() =
                 ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore> (fun methodInfo _ ->
                     failwith $"Unexpected exact relationship call {methodInfo.Name}.")
 
-            /// The Repository an administrator made Private after the Branch Reveal was saved.
+            /// The Repository, with the visibility the test gives it.
             let repository =
                 ActorTestHarness.dispatchProxy<IGatedRepositoryActor> (fun methodInfo _ ->
                     match methodInfo.Name with
-                    | "Get" -> box (Task.FromResult { RepositoryDto.Default with RepositoryId = repositoryId; RepositoryType = RepositoryType.Private })
+                    | "Get" -> box (Task.FromResult { RepositoryDto.Default with RepositoryId = repositoryId; RepositoryType = readRepositoryType () })
                     | name -> failwith $"Unexpected Repository call {name}.")
 
             /// Answers any DirectoryVersion as a live root with the hashes the test's References carry.
@@ -651,11 +655,12 @@ type BranchRevealHistoryTests() =
     let revealAs sender branch references signedIn roles rolesReadable revealAllReferences correlationId =
         requestAs (Grace.Server.Branch.revealBranch "operation" revealAllReferences) sender branch references signedIn roles rolesReadable correlationId
 
-    /// Forgets the new References of the test before.
+    /// Forgets the new References and the Repository of the test before.
     [<SetUp>]
     member _.ForgetNewReferences() =
         newReferences.Clear()
         prepareNewReference <- ignore
+        readRepositoryType <- fun () -> RepositoryType.Private
 
     /// The original Created time decides the cutoff, to the nanosecond, and equality is outside it. The links stored in the
     /// Created event decide the origin, so a PromotionSet's Reference stays Private even after its link is removed. The
@@ -1524,6 +1529,7 @@ type BranchRevealHistoryTests() =
       Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ABranchAdminRevealsAndAWriterCannotRepeatIt(role: string, revealAllReferences: bool) =
         task {
+            readRepositoryType <- fun () -> RepositoryType.Public
             let adminScope = if role = "RepositoryAdmin" then repositoryScope else branchScope
             let branch = branchDocument ()
             let sender = RecordingServiceBusSender 0
@@ -1562,6 +1568,107 @@ type BranchRevealHistoryTests() =
 
                     for copyId in createdReferencesIn sentByAdmin do
                         Assert.That(revealed.Body, Does.Contain $"{copyId}"))
+            )
+        }
+
+    /// Issue #638, decision 7: a Branch Reveal requires a Public Repository. A BranchAdmin's Reveal in a Private one is
+    /// refused before the Branch stores an event or sends a notification, in both modes. A caller without BranchAdmin gets
+    /// the 403 they get in a Public Repository, so the answer doesn't tell them the Repository's visibility. When the
+    /// Repository can't be read, the Reveal doesn't go ahead either.
+    [<TestCase("BranchAdmin", false);
+      TestCase("BranchAdmin", true);
+      TestCase("BranchWriter", false);
+      TestCase("unreadable repository", false);
+      Category(ActorTestHarness.InProcessGrains);
+      Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ARevealOutsideAPublicRepositoryStoresAndSendsNothing(scenario: string, revealAllReferences: bool) =
+        task {
+            let branch = branchDocument ()
+            let sender = RecordingServiceBusSender 0
+            let save = stored [ privateSave beforeReveal ]
+            let role = if scenario = "BranchWriter" then "BranchWriter" else "BranchAdmin"
+
+            let request () = revealAs sender branch (keyed [ save ]) true [ branchScope, role ] true revealAllReferences "reveal"
+
+            if scenario = "unreadable repository" then
+                readRepositoryType <- fun () -> raise (IOException "The Repository could not be read.")
+
+                let! failure =
+                    task {
+                        try
+                            let! answer = request ()
+                            return $"{answer.Status}"
+                        with
+                        | ex -> return ex.Message
+                    }
+
+                Assert.That(failure, Does.Contain "The Repository could not be read.")
+            else
+                let! answer = request ()
+                Assert.That(answer.Status, Is.EqualTo(if role = "BranchAdmin" then 400 else 403), answer.Body)
+                Assert.That(answer.Body.Contains "Public Repository", Is.EqualTo((role = "BranchAdmin")), answer.Body)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(branch.Writes, Is.Zero)
+                    Assert.That(branchVisibilityOf branch, Is.EqualTo ResourceVisibility.Private)
+                    Assert.That(savedNewReferences (), Is.Empty)
+                    Assert.That(save.Writes, Is.Zero)
+                    Assert.That(sender.Accepted, Is.Empty))
+            )
+        }
+
+    /// Service Bus refuses a default Reveal's event, and the Repository becomes Private before the caller repeats it. The
+    /// repeat is refused and sends nothing. Once the Repository is Public again, a repeat finishes the copy of the Reference
+    /// the Reveal named, not of the work saved since.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ARepeatWaitsForThePublicRepositoryAndKeepsItsReference() =
+        task {
+            let branch = branchDocument ()
+            let sender = RecordingServiceBusSender 1
+            let source = stored [ privateSave beforeReveal ]
+            // The Reveal is saved at the current time, so later work is dated after that.
+            let laterSave =
+                stored [ privateSave (
+                             Grace
+                                 .Shared
+                                 .Utilities
+                                 .getCurrentInstant()
+                                 .Plus(Duration.FromHours 1)
+                         ) ]
+
+            let request references correlationId = revealAs sender branch (keyed references) true [ branchScope, "BranchAdmin" ] true false correlationId
+
+            readRepositoryType <- fun () -> RepositoryType.Public
+            let! interrupted = request [ source ] "reveal"
+            let saved = savedReveals branch |> List.map asSent
+
+            readRepositoryType <- fun () -> RepositoryType.Private
+            let! refused = request [ source; laterSave ] "repeat-private"
+            let sentWhilePrivate = sender.Accepted
+            let copiesWhilePrivate = savedNewReferences ()
+
+            readRepositoryType <- fun () -> RepositoryType.Public
+            let! finished = request [ source; laterSave ] "repeat-public"
+            let copyDto = project (eventsOf (savedNewReferences () |> List.exactlyOne))
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(interrupted.Status, Is.EqualTo 400, interrupted.Body)
+                    Assert.That(saved, Has.Length.EqualTo 1)
+                    Assert.That(refused.Status, Is.EqualTo 400, refused.Body)
+                    Assert.That(refused.Body, Does.Contain "Public Repository")
+                    Assert.That(sentWhilePrivate, Is.Empty)
+                    Assert.That(copiesWhilePrivate, Is.Empty)
+                    Assert.That(finished.Status, Is.EqualTo 200, finished.Body)
+                    Assert.That(savedReveals branch |> List.map asSent, Is.EqualTo saved)
+                    Assert.That(copyDto.DirectoryId, Is.EqualTo (project (eventsOf source)).DirectoryId)
+                    Assert.That(copyDto.Visibility, Is.EqualTo ResourceVisibility.Public)
+                    Assert.That(createdReferencesIn sender.Accepted, Is.EqualTo [| copyDto.ReferenceId |])
+
+                    for document in [ source; laterSave ] do
+                        Assert.That(document.Writes, Is.Zero)
+                        Assert.That(visibilityOf document, Is.EqualTo ResourceVisibility.Private))
             )
         }
 
