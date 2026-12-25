@@ -1876,9 +1876,36 @@ module Branch =
         directoryVersion.RelativePath = Constants.RootDirectoryPath
         || directoryVersion.RelativePath = "/"
 
+    /// Loads the References that a hash lookup must consider. A root lookup reads only those whose root hashes match, after
+    /// the permission checks that could decide any Reference on the Branch. When those checks can't run it reads every
+    /// Reference instead: if all are public the lookup still answers, and if any is hidden it fails the same way whether or
+    /// not the hash exists. A nested DirectoryVersion's hashes aren't recorded on its Reference, so that lookup always reads
+    /// every Reference.
+    let private getReferencesForHashLookup (context: HttpContext) (branchDto: BranchDto) includeOnlyReferenceRoots sha256Hash blake3Hash =
+        task {
+            let correlationId = getCorrelationId context
+
+            let! canReadMatchesOnly =
+                task {
+                    if includeOnlyReferenceRoots then
+                        try
+                            do! BranchAudience.resolveBranchAudience context branchDto
+                            return true
+                        with
+                        // The visibility filter meets the same failed check again if it needs one. A canceled request stops here.
+                        | _ when not context.RequestAborted.IsCancellationRequested -> return false
+                    else
+                        return false
+                }
+
+            if canReadMatchesOnly then
+                return! getReferencesByRootHashPrefix branchDto.RepositoryId branchDto.BranchId sha256Hash blake3Hash correlationId
+            else
+                return! getReferences branchDto.RepositoryId branchDto.BranchId Int32.MaxValue correlationId
+        }
+
     /// Resolves caller-supplied hash evidence only across directories owned by observable references in the requested branch.
-    /// A root lookup reads only the References whose root hashes match. A nested DirectoryVersion's hashes aren't recorded on
-    /// its Reference, so the other lookup reads every Reference on the Branch and lists each root once.
+    /// Also returns, for each match, the observable roots that contain it.
     let private resolveObservableDirectoryVersionByHash
         (context: HttpContext)
         (branchDto: BranchDto)
@@ -1888,16 +1915,7 @@ module Branch =
         =
         task {
             let correlationId = getCorrelationId context
-
-            let! branchReferences =
-                task {
-                    if includeOnlyReferenceRoots then
-                        do! BranchAudience.resolveBranchAudience context branchDto
-                        return! getReferencesByRootHashPrefix branchDto.RepositoryId branchDto.BranchId sha256Hash blake3Hash correlationId
-                    else
-                        return! getReferences branchDto.RepositoryId branchDto.BranchId Int32.MaxValue correlationId
-                }
-
+            let! branchReferences = getReferencesForHashLookup context branchDto includeOnlyReferenceRoots sha256Hash blake3Hash
             let! visibleReferences = filterVisibleReferenceWindowForBranch context branchDto -1 branchReferences
 
             let rootDirectoryVersionIds =
@@ -1907,10 +1925,17 @@ module Branch =
 
             let matchesByDirectoryVersionId = Dictionary<DirectoryVersionId, Grace.Types.Common.DirectoryVersion>()
 
+            let owningRootIds = Dictionary<DirectoryVersionId, List<DirectoryVersionId>>()
+
             /// Multiple visible roots can contain the same DirectoryVersion.
-            let addMatch directoryVersion =
+            let addMatch rootDirectoryVersionId directoryVersion =
                 if directoryVersionMatchesHashQuery sha256Hash blake3Hash directoryVersion then
-                    matchesByDirectoryVersionId[directoryVersion.DirectoryVersionId] <- directoryVersion
+                    let directoryVersionId = directoryVersion.DirectoryVersionId
+
+                    if matchesByDirectoryVersionId.TryAdd(directoryVersionId, directoryVersion) then
+                        owningRootIds[directoryVersionId] <- List()
+
+                    owningRootIds[directoryVersionId].Add rootDirectoryVersionId
 
             for rootDirectoryVersionId in rootDirectoryVersionIds do
                 let directoryActorProxy = DirectoryVersion.CreateActorProxy rootDirectoryVersionId branchDto.RepositoryId correlationId
@@ -1920,23 +1945,45 @@ module Branch =
                     let! root = directoryActorProxy.Get correlationId
 
                     if isReferenceRootDirectoryVersion root.DirectoryVersion then
-                        addMatch root.DirectoryVersion
+                        addMatch rootDirectoryVersionId root.DirectoryVersion
                 else
                     let! directoryVersionDtos = directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
 
                     for dto in directoryVersionDtos.Value do
-                        addMatch dto.DirectoryVersion
+                        addMatch rootDirectoryVersionId dto.DirectoryVersion
 
             let matches = matchesByDirectoryVersionId.Values.ToArray()
 
-            match matches.Length with
-            | 0 -> return Services.NoMatches
-            | 1 -> return Services.UniqueMatch matches[0]
-            | _ -> return Services.AmbiguousMatches matches
+            let resolution =
+                match matches.Length with
+                | 0 -> Services.NoMatches
+                | 1 -> Services.UniqueMatch matches[0]
+                | _ -> Services.AmbiguousMatches matches
+
+            return resolution, owningRootIds
         }
 
-    /// Resolves hash-addressed directory data only when the requested branch has an observable owning reference. Every match
-    /// comes from a Reference the caller can observe on that Branch, so a unique one needs no second ownership check.
+    /// Checks whether the caller can still observe a Reference on the Branch to any of these roots. References are deleted
+    /// when they expire, which can happen while a lookup runs. Stops at the first root that still has one.
+    let private anyRootStillObservable (context: HttpContext) (branchDto: BranchDto) (rootDirectoryVersionIds: List<DirectoryVersionId>) =
+        task {
+            let mutable index = 0
+            let mutable isObservable = false
+
+            while not isObservable
+                  && index < rootDirectoryVersionIds.Count do
+                let! references =
+                    getReferencesByDirectoryVersionId branchDto.RepositoryId branchDto.BranchId rootDirectoryVersionIds[index] (getCorrelationId context)
+
+                let! visibleReferences = filterVisibleReferenceWindowForBranch context branchDto 1 references
+                isObservable <- visibleReferences.Length > 0
+                index <- index + 1
+
+            return isObservable
+        }
+
+    /// Resolves hash-addressed directory data only when the requested branch has an observable owning reference, and reads
+    /// that Reference again before answering.
     let private tryResolveObservableDirectoryVersionByHash
         (context: HttpContext)
         (actorProxy: IBranchActor)
@@ -1949,10 +1996,12 @@ module Branch =
         task {
             let correlationId = getCorrelationId context
             let! branchDto = actorProxy.Get correlationId
-            let! resolution = resolveObservableDirectoryVersionByHash context branchDto includeOnlyReferenceRoots sha256Hash blake3Hash
+            let! resolution, owningRootIds = resolveObservableDirectoryVersionByHash context branchDto includeOnlyReferenceRoots sha256Hash blake3Hash
 
             match! restrict resolution with
-            | Services.UniqueMatch directoryVersion -> return Some directoryVersion
+            | Services.UniqueMatch directoryVersion ->
+                let! isObservable = anyRootStillObservable context branchDto owningRootIds[directoryVersion.DirectoryVersionId]
+                return if isObservable then Some directoryVersion else None
             | Services.NoMatches -> return None
             | Services.AmbiguousMatches _ ->
                 setAmbiguousBranchHashLookupError context sha256Hash blake3Hash correlationId

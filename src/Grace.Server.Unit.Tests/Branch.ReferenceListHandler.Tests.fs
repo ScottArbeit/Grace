@@ -335,12 +335,22 @@ type BranchHashReadProxy() =
 
     member val Root = DirectoryVersion.DirectoryVersionDto.Default with get, set
     member val EmptyListing = false with get, set
+    /// A DirectoryVersion below the root that the recursive listing also returns.
+    member val Nested: DirectoryVersion.DirectoryVersionDto option = None with get, set
 
     override this.Invoke(methodInfo, _) =
         match methodInfo.Name with
         | "GetPathPermissions" -> box (Task.FromResult<PathPermission list> [])
         | "Get" -> box (Task.FromResult this.Root)
-        | "GetRecursiveDirectoryVersions" -> box (Task.FromResult(Orleans.Concurrency.Immutable(if this.EmptyListing then [||] else [| this.Root |])))
+        | "GetRecursiveSize" -> box (Task.FromResult 4096L)
+        | "GetRecursiveDirectoryVersions" ->
+            let listing =
+                if this.EmptyListing then
+                    [||]
+                else
+                    Array.append [| this.Root |] (Option.toArray this.Nested)
+
+            box (Task.FromResult(Orleans.Concurrency.Immutable listing))
         | other -> failwith $"Unexpected hash lookup call {other}."
 
 /// Supplies the fixed Branch and any roots configured for hash lookup.
@@ -481,6 +491,15 @@ module BranchReferenceListHandlerChild =
     let visibleSharedRoot = Guid.Parse("00000000-0000-4000-8000-00000000001c")
     let hiddenSharedRoot = Guid.Parse("00000000-0000-4000-8000-00000000002c")
 
+    /// A hash prefix that only a DirectoryVersion below two visible roots has.
+    [<Literal>]
+    let NestedPrefix = "eeeeeeeeeeee"
+
+    /// The nested DirectoryVersion, and the older and newer roots that contain it.
+    let nestedDirectoryVersionId = Guid.Parse("00000000-0000-4000-8000-00000000003c")
+    let olderOwningRoot = Guid.Parse("00000000-0000-4000-8000-00000000004c")
+    let newerOwningRoot = Guid.Parse("00000000-0000-4000-8000-00000000005c")
+
     /// The visible References the TOP page holds at one MaxCount: N, then W at MaxCount 2; W alone at MaxCount 1.
     let visibleTopRows (maxCount: int) = if maxCount = 1 then 1 else 2
 
@@ -538,6 +557,19 @@ module BranchReferenceListHandlerChild =
     [<Literal>]
     let UnavailableReferenceChecks = "unavailable-references"
 
+    /// Every permission check fails to run on a Branch whose References are all public, so no answer needs one.
+    [<Literal>]
+    let UnavailableChecksOnPublicBranch = "unavailable-public-branch"
+
+    /// Checks are decided, and every Reference is gone from storage after the first query, as when a Save expires.
+    [<Literal>]
+    let EveryReferenceExpires = "every-reference-expires"
+
+    /// Checks are decided, and only the older root that contains the nested DirectoryVersion loses its Reference after the
+    /// first query.
+    [<Literal>]
+    let OlderOwnerExpires = "older-owner-expires"
+
     /// The failure a permission check that could not run reports.
     let unavailableCheck = TimeoutException("branch-reference-list permission store detail")
 
@@ -564,8 +596,11 @@ module BranchReferenceListHandlerChild =
                         Interlocked.Increment(&checks.contents) |> ignore
 
                         match evaluation with
-                        | DecidedChecks -> Task.FromResult denied
+                        | DecidedChecks
+                        | EveryReferenceExpires
+                        | OlderOwnerExpires -> Task.FromResult denied
                         | UnavailableBranchChecks
+                        | UnavailableChecksOnPublicBranch
                         | UnavailableReferenceChecks -> Task.FromResult(CouldNotEvaluate unavailableCheck)
                         | other -> failwith $"Unknown evaluation {other}."
                 }
@@ -600,6 +635,7 @@ module BranchReferenceListHandlerChild =
             let request =
                 match route with
                 | "/branch/getVersion"
+                | "/branch/getRecursiveSize"
                 | "/branch/listContents" ->
                     box
                         {|
@@ -649,6 +685,7 @@ module BranchReferenceListHandlerChild =
                 | "/branch/getSaves" -> Grace.Server.Branch.GetSaves
                 | "/branch/getVersion" -> Grace.Server.Branch.GetVersion
                 | "/branch/listContents" -> Grace.Server.Branch.ListContents
+                | "/branch/getRecursiveSize" -> Grace.Server.Branch.GetRecursiveSize
                 | other -> failwith $"Unknown route {other}."
 
             let pipeline = ApplicationBuilder(services)
@@ -675,6 +712,7 @@ module BranchReferenceListHandlerChild =
             let answerQuery =
                 match route with
                 | "/branch/getVersion"
+                | "/branch/getRecursiveSize"
                 | "/branch/listContents" ->
                     Utilities.memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryId Constants.MemoryCache.Exists
                     Utilities.memoryCache.CreateBranchIdEntry branchId Constants.MemoryCache.Exists
@@ -690,35 +728,95 @@ module BranchReferenceListHandlerChild =
                         (factory :?> FixedBranchGrainFactory)
                             .Roots.Add(id, actor)
 
-                        hash, box (storedRootRow id hash properties referenceId timestamp)
+                        id, hash, box (storedRootRow id hash properties referenceId timestamp)
 
                     let visible prefix = rootWith (Dictionary()) prefix
                     let hidden prefix = rootWith (hiddenProperties ()) prefix
 
-                    let rows =
+                    let nested =
+                        let hash = NestedPrefix + String.replicate 52 "8"
+
+                        { DirectoryVersion.DirectoryVersionDto.Default with
+                            DirectoryVersion =
+                                DirectoryVersion.CreateWithHashes
+                                    nestedDirectoryVersionId
+                                    ownerId
+                                    organizationId
+                                    repositoryId
+                                    "src"
+                                    hash
+                                    hash
+                                    (List())
+                                    (List())
+                                    0L
+                        }
+
+                    let nestedActor = DispatchProxy.Create<IDirectoryVersionActor, BranchHashReadProxy>()
+                    (nestedActor :?> BranchHashReadProxy).Root <- nested
+
+                    (factory :?> FixedBranchGrainFactory)
+                        .Roots.Add(nestedDirectoryVersionId, nestedActor)
+
+                    /// A visible root that contains the nested DirectoryVersion.
+                    let owning id timestamp suffix =
+                        let row = visible "ffffffffffff" id (Guid.NewGuid()) timestamp suffix false
+
+                        ((factory :?> FixedBranchGrainFactory).Roots[id] :?> BranchHashReadProxy).Nested <- Some nested
+
+                        row
+
+                    let publicRows =
                         [|
                             visible AmbiguousPrefix tenth newer (boundarySecond.PlusNanoseconds 1L) "1" true
                             visible AmbiguousPrefix half whole boundarySecond "2" false
-                            hidden HiddenPrefix (Guid.NewGuid()) (Guid.NewGuid()) boundarySecond "3" false
                             visible VisibleAndHiddenPrefix visibleSharedRoot (Guid.NewGuid()) boundarySecond "4" false
+                            owning olderOwningRoot (boundarySecond.Minus(Duration.FromSeconds 2L)) "6"
+                            owning newerOwningRoot (boundarySecond.Minus(Duration.FromSeconds 1L)) "7"
+                        |]
+
+                    let hiddenRows =
+                        [|
+                            hidden HiddenPrefix (Guid.NewGuid()) (Guid.NewGuid()) boundarySecond "3" false
                             hidden VisibleAndHiddenPrefix hiddenSharedRoot (Guid.NewGuid()) boundarySecond "5" false
                         |]
 
-                    // Like Cosmos, answer a query that names the root hash prefix with the References that have it, and a
-                    // query that doesn't with every Reference on the Branch.
+                    let rows =
+                        if evaluation = UnavailableChecksOnPublicBranch then
+                            publicRows
+                        else
+                            Array.append publicRows hiddenRows
+
+                    let queriesAnswered = ref 0
+
+                    // Like Cosmos, answer a query that names a root hash prefix or a root DirectoryVersion with the References
+                    // that have it, and a query that names neither with every Reference on the Branch.
                     fun (queryDefinition: QueryDefinition) ->
-                        let hashPrefixes =
+                        let valuesOf parameterName =
                             queryDefinition.GetQueryParameters()
-                            |> Seq.choose (fun struct (name, value) -> if name = "@sha256Hash" then Some $"{value}" else None)
+                            |> Seq.choose (fun struct (name, value) -> if name = parameterName then Some $"{value}" else None)
                             |> Seq.toArray
 
-                        [
+                        let hashPrefixes = valuesOf "@sha256Hash"
+                        let rootIds = valuesOf "@directoryVersionId"
+
+                        let isStored id =
+                            match evaluation with
+                            | EveryReferenceExpires -> queriesAnswered.Value = 0
+                            | OlderOwnerExpires -> queriesAnswered.Value = 0 || id <> olderOwningRoot
+                            | _ -> true
+
+                        let answered =
                             rows
-                            |> Array.filter (fun (hash: string, _) ->
-                                hashPrefixes
-                                |> Array.forall (fun prefix -> hash.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
-                            |> Array.map snd
-                        ]
+                            |> Array.filter (fun (id: Guid, hash: string, _) ->
+                                isStored id
+                                && hashPrefixes
+                                   |> Array.forall (fun prefix -> hash.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                                && rootIds
+                                   |> Array.forall (fun rootId -> rootId = $"{id}"))
+                            |> Array.map (fun (_, _, row) -> row)
+
+                        queriesAnswered.Value <- queriesAnswered.Value + 1
+                        [ answered ]
                 | _ -> answer maxCount
 
             let container = RecordingReferenceContainer(fun queryDefinition _ -> answerQuery queryDefinition)
@@ -1150,3 +1248,38 @@ type BranchReferenceListHandlerTests() =
         Assert.That(status, Is.EqualTo 200, body)
         Assert.That(body, Does.Contain $"{BranchReferenceListHandlerChild.visibleSharedRoot}")
         Assert.That(body, Does.Not.Contain $"{BranchReferenceListHandlerChild.hiddenSharedRoot}")
+
+    /// While permission checks can't run, a caller still gets the answer that needs none: every Reference on the Branch is
+    /// public, so a visible root is found and a missing hash is missing.
+    [<TestCase("/branch/getVersion")>]
+    [<TestCase("/branch/listContents")>]
+    member _.PublicBranchHashAnswersWhilePermissionChecksCannotRun(route: string) =
+        let outage = BranchReferenceListHandlerChild.UnavailableChecksOnPublicBranch
+        let foundStatus, foundBody = hashLookup route outage BranchReferenceListHandlerChild.VisibleAndHiddenPrefix
+        let missingStatus, missingBody = hashLookup route outage BranchReferenceListHandlerChild.MissingPrefix
+
+        Assert.That(foundStatus, Is.EqualTo 200, foundBody)
+        Assert.That(foundBody, Does.Contain $"{BranchReferenceListHandlerChild.visibleSharedRoot}")
+        Assert.That(missingStatus, Is.EqualTo 200, missingBody)
+        Assert.That(missingBody, Does.Not.Contain $"{BranchReferenceListHandlerChild.visibleSharedRoot}")
+
+    /// A match whose only References expire while the lookup runs gets the same answer as a hash that no Reference has.
+    [<TestCase("/branch/getVersion", BranchReferenceListHandlerChild.VisibleAndHiddenPrefix)>]
+    [<TestCase("/branch/listContents", BranchReferenceListHandlerChild.VisibleAndHiddenPrefix)>]
+    [<TestCase("/branch/getRecursiveSize", BranchReferenceListHandlerChild.NestedPrefix)>]
+    member _.MatchThatExpiresDuringTheLookupAnswersAsMissing(route: string, prefix: string) =
+        let status, body = hashLookup route BranchReferenceListHandlerChild.EveryReferenceExpires prefix
+        let missingStatus, missingBody = hashLookup route BranchReferenceListHandlerChild.DecidedChecks BranchReferenceListHandlerChild.MissingPrefix
+
+        Assert.That(status, Is.EqualTo 200, body)
+        Assert.That(missingStatus, Is.EqualTo 200, missingBody)
+        Assert.That(body, Is.EqualTo missingBody)
+
+    /// A nested DirectoryVersion is still found when one root that contains it expires during the lookup and another remains.
+    [<Test>]
+    member _.NestedMatchIsFoundWhileAnyOwningRootRemains() =
+        let route = "/branch/getRecursiveSize"
+        let status, body = hashLookup route BranchReferenceListHandlerChild.OlderOwnerExpires BranchReferenceListHandlerChild.NestedPrefix
+
+        Assert.That(status, Is.EqualTo 200, body)
+        Assert.That(body, Does.Contain "4096")
