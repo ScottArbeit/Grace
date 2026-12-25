@@ -5,6 +5,7 @@ WORKDIR /src
 COPY ["nuget.config", "nuget.config"]
 COPY ["Directory.Build.props", "Directory.Build.props"]
 COPY ["Grace.Types/Grace.Types.fsproj", "Grace.Types/"]
+COPY ["Grace.Operations.Data/Grace.Operations.Data.fsproj", "Grace.Operations.Data/"]
 COPY ["Grace.Shared/Grace.Shared.fsproj", "Grace.Shared/"]
 COPY ["Grace.Actors/Grace.Actors.fsproj", "Grace.Actors/"]
 COPY ["Grace.Orleans.CodeGen/Grace.Orleans.CodeGen.csproj", "Grace.Orleans.CodeGen/"]
@@ -12,6 +13,7 @@ COPY ["Grace.Server/Grace.Server.fsproj", "Grace.Server/"]
 RUN dotnet restore "Grace.Server/Grace.Server.fsproj" --runtime linux-x64
 
 COPY Grace.Types/ Grace.Types/
+COPY Grace.Operations.Data/ Grace.Operations.Data/
 COPY Grace.Shared/ Grace.Shared/
 COPY Grace.Actors/ Grace.Actors/
 COPY Grace.Orleans.CodeGen/ Grace.Orleans.CodeGen/
