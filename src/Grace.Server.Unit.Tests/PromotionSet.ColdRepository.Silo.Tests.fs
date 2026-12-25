@@ -192,7 +192,7 @@ type PromotionSetColdRepositoryTests() =
                                     accept $"Create DirectoryVersion {created.DirectoryVersionId} in {created.RepositoryId}" (arguments[1] :?> EventMetadata) []
                                 | command -> failwith $"Unexpected DirectoryVersion command {command}."
                             | "Get" -> box (Task.FromResult(directoryVersion key))
-                            | "GetRecursiveDirectoryVersions" -> box (Task.FromResult [| directoryVersion key |])
+                            | "GetRecursiveDirectoryVersions" -> box (Task.FromResult(Orleans.Concurrency.Immutable [| directoryVersion key |]))
                             | name -> failwith $"Unexpected DirectoryVersion call {name}.")
                         |> ActorTestHarness.turnGated<IGatedDirectoryVersionActor> turns grainId
                         |> box

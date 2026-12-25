@@ -34,6 +34,7 @@ open System
 open System.Collections.Generic
 open System.Threading.Tasks
 open System.Reflection.Metadata
+open Orleans.Concurrency
 open Orleans.Runtime
 
 /// Groups Orleans actor helpers for interfaces keys, proxies, state, or workflow transitions.
@@ -223,8 +224,11 @@ module Interfaces =
         /// Returns the total size of files contained in this directory. This does not include files in subdirectories; for that, use GetSizeRecursive().
         abstract member GetSize: correlationId: CorrelationId -> Task<int64>
 
-        /// Returns a list of DirectoryVersion objects for all subdirectories.
-        abstract member GetRecursiveDirectoryVersions: forceRegenerate: bool -> correlationId: CorrelationId -> Task<DirectoryVersionDto array>
+        /// Returns this DirectoryVersion and all of its descendants.
+        ///
+        /// Orleans doesn't copy an Immutable result, so the array can hold the objects other DirectoryVersion actors use
+        /// as their state. Callers must not change the array, the DTOs, or any list inside them.
+        abstract member GetRecursiveDirectoryVersions: forceRegenerate: bool -> correlationId: CorrelationId -> Task<Immutable<DirectoryVersionDto array>>
 
         /// Returns the total size of files contained in this directory and all subdirectories.
         abstract member GetRecursiveSize: correlationId: CorrelationId -> Task<int64>
