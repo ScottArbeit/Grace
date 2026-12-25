@@ -712,6 +712,7 @@ module CommandOutputContract =
             "diff.sha"
             "diff.tag"
             "history.run"
+            "update"
         ]
 
     /// Names the condition under which `grace watch` emits its status envelope instead of a JSON error.

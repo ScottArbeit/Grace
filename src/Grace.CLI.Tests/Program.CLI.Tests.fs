@@ -296,6 +296,7 @@ open System.IO
 open System.Net
 open System.Net.Http
 open System.Text.Json
+open System.Text.RegularExpressions
 
 /// Groups help does not read config coverage for the CLI test project.
 [<NonParallelizable>]
@@ -1413,6 +1414,130 @@ module HelpDoesNotReadConfigTests =
 
             Directory.Exists(Path.Combine(root, ".grace"))
             |> should equal false)
+
+    /// Matches the start of the refusal from `grace update` in a developer or CI build. Tests run in either kind of build.
+    /// Console output wraps, so human-readable tests match only this part.
+    let private updateRefusalPattern = @"Grace can't update a (developer|CI) build\."
+
+    /// Verifies that `grace update` and `grace update --check` name the kind of build and fail outside a Repository, inside
+    /// one, and beside a malformed graceconfig.json.
+    [<TestCase("Normal", "none", false)>]
+    [<TestCase("Minimal", "none", false)>]
+    [<TestCase("Verbose", "none", false)>]
+    [<TestCase("Normal", "valid", false)>]
+    [<TestCase("Normal", "malformed", false)>]
+    [<TestCase("Normal", "none", true)>]
+    [<TestCase("Minimal", "none", true)>]
+    [<TestCase("Verbose", "none", true)>]
+    [<TestCase("Normal", "valid", true)>]
+    [<TestCase("Normal", "malformed", true)>]
+    let ``update reports that it is unavailable and fails`` (outputFormat: string, configuration: string, check: bool) =
+        withTempDir (fun root ->
+            match configuration with
+            | "valid" -> writeValidConfigWithDeterministicIds root
+            | "malformed" -> writeInvalidConfig root
+            | _ -> ()
+
+            let exitCode, standardOut, _ =
+                runWithCapturedStdoutAndStderr [| "update"
+                                                  if check then "--check"
+                                                  "--output"
+                                                  outputFormat |]
+
+            exitCode |> should equal -1
+
+            Regex.IsMatch(standardOut, updateRefusalPattern)
+            |> should equal true
+
+            Directory.Exists(Path.Combine(root, ".grace"))
+            |> should equal (configuration <> "none"))
+
+    /// Verifies that a failed `grace update` or `grace update --check` writes one JSON error to stdout and nothing to stderr.
+    [<TestCase("none", false)>]
+    [<TestCase("valid", false)>]
+    [<TestCase("malformed", false)>]
+    [<TestCase("none", true)>]
+    [<TestCase("valid", true)>]
+    [<TestCase("malformed", true)>]
+    let ``update json failure is one error document on stdout`` (configuration: string, check: bool) =
+        withTempDir (fun root ->
+            match configuration with
+            | "valid" -> writeValidConfigWithDeterministicIds root
+            | "malformed" -> writeInvalidConfig root
+            | _ -> ()
+
+            let exitCode, standardOut, standardError =
+                runWithCapturedStdoutAndStderr [| "--output"
+                                                  "Json"
+                                                  "update"
+                                                  if check then "--check" |]
+
+            exitCode |> should equal -1
+
+            let error = assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
+
+            Regex.IsMatch(error, "^" + updateRefusalPattern)
+            |> should equal true
+
+            error
+            |> should endWith "Grace didn't check for updates, and this installation was not changed.")
+
+    /// Verifies that the refusal names the kind of build recorded in the version, using sample versions of each kind.
+    [<TestCase("0.2.0-dev.local", "Grace can't update a developer build. This copy of Grace (0.2.0-dev.local) is not a release.")>]
+    [<TestCase("0.2.0-dev.local+abcdef1", "Grace can't update a developer build. This copy of Grace (0.2.0-dev.local+abcdef1) is not a release.")>]
+    [<TestCase("0.2.0-ci.1234+abcdef1", "Grace can't update a CI build. This copy of Grace (0.2.0-ci.1234+abcdef1) is not a release.")>]
+    [<TestCase("0.2.0", "Grace can't update itself in this release.")>]
+    [<TestCase("0.2.0+abcdef1", "Grace can't update itself in this release.")>]
+    [<TestCase("unknown", "Grace can't update itself in this release.")>]
+    let ``update refusal names the kind of build`` (informationalVersion: string, expectedStart: string) =
+        GraceCommand.describeUpdateUnavailable informationalVersion
+        |> should startWith expectedStart
+
+    /// Verifies that asking about `grace update` or `grace update --check` succeeds without running it.
+    [<TestCase("--help", false)>]
+    [<TestCase("--schema", false)>]
+    [<TestCase("--examples", false)>]
+    [<TestCase("--help", true)>]
+    [<TestCase("--schema", true)>]
+    [<TestCase("--examples", true)>]
+    let ``update help and introspection do not run the command`` (option: string, check: bool) =
+        withTempDir (fun _ ->
+            let exitCode, standardOut, _ =
+                runWithCapturedStdoutAndStderr [| "update"
+                                                  if check then "--check"
+                                                  option |]
+
+            exitCode |> should equal 0
+
+            Regex.IsMatch(standardOut, updateRefusalPattern)
+            |> should equal false)
+
+    /// Verifies that only the top-level `update` runs without repository configuration, not other commands named update.
+    [<Test>]
+    let ``webhook update still requires graceconfig`` () =
+        withTempDir (fun _ ->
+            let exitCode, standardOut, standardError =
+                runWithCapturedStdoutAndStderr [| "--output"
+                                                  "Json"
+                                                  "webhook"
+                                                  "update"
+                                                  "--webhook"
+                                                  "11111111-1111-1111-1111-111111111111"
+                                                  "--event"
+                                                  "promotion-set.applied"
+                                                  "--url"
+                                                  "https://example.test/webhook" |]
+
+            exitCode |> should equal -1
+            standardError |> should equal String.Empty
+
+            use document = parseJsonOutput standardOut
+
+            document
+                .RootElement
+                .GetProperty("Error")
+                .GetString()
+            |> should contain "graceconfig.json")
 
     /// Verifies that root output json is honored for nested commands before config errors.
     [<Test>]

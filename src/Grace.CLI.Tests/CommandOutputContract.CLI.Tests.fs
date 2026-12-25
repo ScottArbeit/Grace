@@ -196,6 +196,7 @@ module CommandOutputContractRegistryTests =
                 "diff.sha"
                 "diff.tag"
                 "history.run"
+                "update"
             ]
 
         for entry in

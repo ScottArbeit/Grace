@@ -517,6 +517,7 @@ module GraceCommand =
                         "history"
                         "maintenance"
                         "alias"
+                        "update"
                     ]
             }
         ]
@@ -834,6 +835,47 @@ module GraceCommand =
         Alias.Subcommands.Add(ListAliases)
         Alias
 
+    /// Explains why `grace update` and `grace update --check` can't run in the build with the given informational version.
+    ///
+    /// Directory.Build.props writes the build kind into the version: `0.2.0-dev.local` is a developer build,
+    /// `0.2.0-ci.1234+abcdef1` is a CI build, and a release build has no suffix before the `+`.
+    let internal describeUpdateUnavailable (informationalVersion: string) =
+        let buildKind =
+            match informationalVersion.Split('+')[0].Split('-', 2) with
+            | [| _; suffix |] -> suffix.Split('.')[0]
+            | _ -> String.Empty
+
+        let nothingHappened = "Grace didn't check for updates, and this installation was not changed."
+
+        match buildKind with
+        | "dev" -> $"Grace can't update a developer build. This copy of Grace ({informationalVersion}) is not a release. {nothingHappened}"
+        | "ci" -> $"Grace can't update a CI build. This copy of Grace ({informationalVersion}) is not a release. {nothingHappened}"
+        | _ -> $"Grace can't update itself in this release. {nothingHappened}"
+
+    /// Reports that Grace can't upgrade its own installation yet, and returns the failure exit code. It doesn't start a
+    /// package manager, look for a newer version, or change anything.
+    let private renderUpdateUnavailable (parseResult: ParseResult) =
+        // Read this assembly's version, because the entry assembly is the test runner when tests call Grace in-process.
+        let buildInfo = BuildInfo.fromAssembly (System.Reflection.Assembly.GetExecutingAssembly())
+        let error = GraceError.Create (describeUpdateUnavailable buildInfo.InformationalVersion) (getCorrelationId parseResult)
+        let result: GraceResult<string> = Error error
+        renderOutput parseResult result
+
+    /// Builds the `update` command, which always fails, with or without `--check`, until Grace can upgrade its own installation.
+    let private buildUpdateCommand () =
+        let updateCommand = Command("update", "Update the Grace CLI. Not available in this release.")
+
+        updateCommand.Options.Add(
+            new Option<bool>(
+                OptionName.Check,
+                Required = false,
+                Description = "Check for a newer Grace CLI without installing it. Not available in this release."
+            )
+        )
+
+        updateCommand.SetAction(fun parseResult -> renderUpdateUnavailable parseResult)
+        updateCommand
+
     /// Every top-level command's name and aliases, in help order, paired with the function that builds its subtree.
     ///
     /// Reading a command's `Build` value initializes that command's whole source file, so startup builds only the entry
@@ -871,6 +913,7 @@ module GraceCommand =
             [| "admin" |], (fun () -> Admin.Build)
             [| "authorize"; "authz" |], (fun () -> Access.Build)
             [| "alias" |], buildAliasCommand
+            [| "update" |], buildUpdateCommand
         |]
 
     /// Creates the root command with Grace's global options and the given top-level commands.
@@ -1115,7 +1158,10 @@ module GraceCommand =
 
         let isRecognizedCommand =
             match tryGetTopLevelCommandFromArgs args false with
-            | Some token when not (token.Equals("doctor", StringComparison.Ordinal)) ->
+            | Some token when
+                not (token.Equals("doctor", StringComparison.Ordinal))
+                && not (token.Equals("update", StringComparison.Ordinal))
+                ->
                 topLevelCommands
                 |> Array.exists (fun (names, _) ->
                     names
@@ -1257,6 +1303,12 @@ module GraceCommand =
            |> Seq.exists (fun option ->
                option :? VersionOption
                && obj.ReferenceEquals(option.Action, parseResult.Action))
+
+    /// Checks if the command is the top-level `grace update`, which runs without repository configuration. Other commands
+    /// named `update`, such as `grace webhook update`, don't match.
+    let isGraceUpdate (parseResult: ParseResult) =
+        (commandIdentityFromCommandResult parseResult.CommandResult)
+            .CommandId = "update"
 
     /// Checks if the command is a foreground `grace watch` command.
     let isGraceWatchForeground (parseResult: ParseResult) =
@@ -1612,7 +1664,8 @@ module GraceCommand =
                         Console.Write(finalHelpText)
                         returnValue <- invokeResult
                     else if parseResult |> isGraceDoctor
-                            || parseResult |> isVersionRequest then
+                            || parseResult |> isVersionRequest
+                            || parseResult |> isGraceUpdate then
                         let invokedReturnValue = parseResult.Invoke()
                         returnValue <- invokedReturnValue
                     else if configurationFileExists () then
