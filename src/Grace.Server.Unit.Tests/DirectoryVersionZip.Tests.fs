@@ -258,21 +258,23 @@ type DirectoryVersionZipTests() =
 
             let mutable failure = null
 
+            let build =
+                DirectoryVersion.buildZip
+                    (Guid.NewGuid())
+                    []
+                    [
+                        file "a"
+                        file "b"
+                        file "c"
+                        file "d"
+                    ]
+                    readAhead
+                    (fun _ -> failwith "unexpected child")
+                    (fun _ -> failwith "unexpected open")
+                    (fun _ _ -> failwith "unexpected publish")
+
             try
-                do!
-                    DirectoryVersion.buildZip
-                        (Guid.NewGuid())
-                        []
-                        [
-                            file "a"
-                            file "b"
-                            file "c"
-                            file "d"
-                        ]
-                        readAhead
-                        (fun _ -> failwith "unexpected child")
-                        (fun _ -> failwith "unexpected open")
-                        (fun _ _ -> failwith "unexpected publish")
+                do! build.WaitAsync(TimeSpan.FromSeconds 30.0)
             with
             | ex -> failure <- ex.Message
 
