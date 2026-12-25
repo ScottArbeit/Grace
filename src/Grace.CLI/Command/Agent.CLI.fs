@@ -114,7 +114,7 @@ module AgentCommand =
             new Option<string>(
                 OptionName.Source,
                 Required = false,
-                Description = "The source identifier for this agent session. [default: the source saved by bootstrap, or cli]",
+                Description = "The source identifier for this agent session. [default: the saved agent source, or cli]",
                 Arity = ArgumentArity.ExactlyOne
             )
 
@@ -714,7 +714,7 @@ module AgentCommand =
                         return Ok(GraceReturnValue.Create operationResult correlationId)
         }
 
-    /// Selects the source for a new work session: an explicit --source, then the source saved by bootstrap, then "cli".
+    /// Selects the source for a new work session: an explicit --source, then the saved agent source, then "cli".
     let internal selectWorkStartSource (savedSource: string) (parseResult: ParseResult) =
         tryGetOptionString parseResult Options.startSource
         |> Option.defaultValue (if String.IsNullOrWhiteSpace(savedSource) then "cli" else savedSource)
