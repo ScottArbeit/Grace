@@ -120,7 +120,7 @@ module Artifact =
                         (if String.IsNullOrWhiteSpace(parameters.WorkItemId) then
                              Ok() |> returnValueTask
                          else
-                             Guid.isValidAndNotEmptyGuid parameters.WorkItemId ArtifactError.InvalidArtifactId)
+                             Guid.isValidAndNotEmptyGuid parameters.WorkItemId ArtifactError.InvalidWorkItemId)
                         String.isNotEmpty parameters.MimeType ArtifactError.InvalidMimeType
                         if parameters.Size >= 0L then Ok() else Error ArtifactError.InvalidSize
                         |> returnValueTask
@@ -200,19 +200,19 @@ module Artifact =
                 use activity = activitySource.StartActivity("GetDownloadUri", ActivityKind.Server)
                 let correlationId = getCorrelationId context
 
-                match parseGuidQueryParameter context "ownerId" ArtifactError.InvalidArtifactId with
+                match parseGuidQueryParameter context "ownerId" ArtifactError.InvalidOwnerId with
                 | Error error ->
                     return!
                         context
                         |> result400BadRequest (GraceError.Create (ArtifactError.getErrorMessage error) correlationId)
                 | Ok ownerId ->
-                    match parseGuidQueryParameter context "organizationId" ArtifactError.InvalidArtifactId with
+                    match parseGuidQueryParameter context "organizationId" ArtifactError.InvalidOrganizationId with
                     | Error error ->
                         return!
                             context
                             |> result400BadRequest (GraceError.Create (ArtifactError.getErrorMessage error) correlationId)
                     | Ok organizationId ->
-                        match parseGuidQueryParameter context "repositoryId" ArtifactError.InvalidArtifactId with
+                        match parseGuidQueryParameter context "repositoryId" ArtifactError.InvalidRepositoryId with
                         | Error error ->
                             return!
                                 context

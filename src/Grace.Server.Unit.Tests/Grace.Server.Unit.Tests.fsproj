@@ -93,6 +93,7 @@
     <Compile Include="ManifestContributionWorkflow.Actor.Tests.fs" />
     <Compile Include="Reminder.Actor.Tests.fs" />
     <Compile Include="CosmosTestContainer.fs" />
+    <Compile Include="RefusedField.Server.Tests.fs" />
     <Compile Include="EventPublication.Continuation.Server.Tests.fs" />
     <Compile Include="EventPublication.NoSendRecovery.Tests.fs" />
     <Compile Include="AccessControlBranchRead.Tests.fs" />
