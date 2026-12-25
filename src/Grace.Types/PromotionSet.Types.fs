@@ -342,7 +342,9 @@ module PromotionSet =
         | UpdateInputPromotions of promotionPointers: PromotionPointer list
         | RecomputeStepsIfStale of reason: string option
         | ResolveConflicts of stepId: PromotionSetStepId * blockedCorrelationId: CorrelationId * resolutions: ConflictResolutionDecision list
-        | Apply of approvalPolicies: PromotionSetApprovalPolicySnapshot list
+        /// `callerUserId` is the authenticated Grace user, recorded as the creator of an ApprovalRequest that Apply saves.
+        /// Without one, that ApprovalRequest records the event metadata's Principal.
+        | Apply of approvalPolicies: PromotionSetApprovalPolicySnapshot list * callerUserId: UserId option
         | DeleteLogical of force: bool * deleteReason: DeleteReason
 
         /// Returns known nested union types for serializers.

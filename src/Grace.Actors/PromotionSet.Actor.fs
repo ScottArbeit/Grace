@@ -1087,7 +1087,8 @@ module PromotionSet =
 
                         return Error graceError
                     else
-                        let! recursiveDirectoryVersions = directoryVersionActorProxy.GetRecursiveDirectoryVersions false this.correlationId
+                        let! recursiveResult = directoryVersionActorProxy.GetRecursiveDirectoryVersions false this.correlationId
+                        let recursiveDirectoryVersions = recursiveResult.Value
                         let mutable directoryIndex = 0
 
                         while directoryIndex < recursiveDirectoryVersions.Length do
@@ -2502,8 +2503,14 @@ module PromotionSet =
                     | Ok _ -> return Ok request
             }
 
-        /// Validates approval allows apply before the operation continues.
-        member private this.EnsureApprovalAllowsApply(approvalPolicies: PromotionSetApprovalPolicySnapshot list, metadata: EventMetadata) =
+        /// Validates approval allows apply before the operation continues. An ApprovalRequest saved here records
+        /// `callerUserId` as its creator, or the metadata's Principal when there is no Grace user.
+        member private this.EnsureApprovalAllowsApply
+            (
+                approvalPolicies: PromotionSetApprovalPolicySnapshot list,
+                callerUserId: UserId option,
+                metadata: EventMetadata
+            ) =
             task {
                 let! currentApprovalPoliciesResult =
                     currentApprovalPoliciesForGate (this.GetApprovalPolicySnapshotResolver()) promotionSetDto approvalPolicies metadata.CorrelationId
@@ -2565,7 +2572,9 @@ module PromotionSet =
                                 Scope = scope
                                 RequiredResponder = policy.RequiredResponder
                                 Status = ApprovalRequestStatus.Pending
-                                CreatedBy = UserId metadata.Principal
+                                CreatedBy =
+                                    callerUserId
+                                    |> Option.defaultValue (UserId metadata.Principal)
                                 CreatedAt = metadata.Timestamp
                                 ExpiresAt =
                                     policy.TimeoutSeconds
@@ -2654,7 +2663,7 @@ module PromotionSet =
             }
 
         /// Applies promotion set changes to the PromotionSet actor state.
-        member private this.ApplyPromotionSet(approvalPolicies: PromotionSetApprovalPolicySnapshot list, metadata: EventMetadata) =
+        member private this.ApplyPromotionSet(approvalPolicies: PromotionSetApprovalPolicySnapshot list, callerUserId: UserId option, metadata: EventMetadata) =
             task {
                 if promotionSetDto.Status = PromotionSetStatus.Succeeded then
                     return this.BuildError("PromotionSet has already been applied successfully.", metadata.CorrelationId)
@@ -2695,7 +2704,7 @@ module PromotionSet =
                         | Error graceError -> preconditionError <- Option.Some graceError
 
                     if preconditionError.IsNone then
-                        match! this.EnsureApprovalAllowsApply(approvalPolicies, metadata) with
+                        match! this.EnsureApprovalAllowsApply(approvalPolicies, callerUserId, metadata) with
                         | Ok _ -> ()
                         | Error graceError -> preconditionError <- Option.Some graceError
 
@@ -3011,7 +3020,8 @@ module PromotionSet =
                         | PromotionSetCommand.RecomputeStepsIfStale reason -> return! this.RecomputeSteps(eventMetadata, reason, Option.None)
                         | PromotionSetCommand.ResolveConflicts (stepId, _, resolutions) ->
                             return! this.RecomputeSteps(eventMetadata, Option.Some "Manual conflict resolutions submitted.", Option.Some(stepId, resolutions))
-                        | PromotionSetCommand.Apply approvalPolicies -> return! this.ApplyPromotionSet(approvalPolicies, eventMetadata)
+                        | PromotionSetCommand.Apply (approvalPolicies, callerUserId) ->
+                            return! this.ApplyPromotionSet(approvalPolicies, callerUserId, eventMetadata)
                         | PromotionSetCommand.DeleteLogical (force, deleteReason) ->
                             return! this.ApplyEvent { Event = PromotionSetEventType.LogicalDeleted(force, deleteReason); Metadata = eventMetadata }
                     }

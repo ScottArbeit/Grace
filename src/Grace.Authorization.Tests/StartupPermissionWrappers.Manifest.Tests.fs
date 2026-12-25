@@ -271,6 +271,18 @@ type StartupPermissionWrapperManifestTests() =
 
         Assert.That(staleOutsideEntries, Is.Empty)
 
+    /// Verifies the holder comparison route runs the comparison behind the SystemAdmin check, and that the diagnosis route
+    /// still runs the diagnosis.
+    [<TestCase("/admin/manifest-contribution/compare", "ManifestHolderComparison.Compare")>]
+    [<TestCase("/admin/manifest-contribution/diagnose", "ManifestContributionDiagnosis.Diagnose")>]
+    member _.ManifestContributionRouteRunsItsOwnHandlerForASystemAdmin(path: string, handler: string) =
+        let registered =
+            StartupSource.parseStartupRouteRegistrations ()
+            |> List.filter (fun (_, startupPath, _, _) -> startupPath = path)
+            |> List.map (fun (method_, _, handler, _) -> method_, handler)
+
+        Assert.That(registered, Is.EqualTo [ "POST", $"(composeHandlers requireSystemAdmin {handler})" ])
+
     /// Verifies each permission wrapper's entry in startupWrapperSecurity names the operations and resource kinds its
     /// definition uses, including those in the function a wrapper calls to choose them at request time. An upload
     /// wrapper's own check is compared apart from the upload scope it delegates, because both can name the same operation

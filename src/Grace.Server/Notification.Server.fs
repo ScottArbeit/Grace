@@ -2080,6 +2080,33 @@ module Notification =
             }
             :> Task
 
+        /// Finishes the Public copy a default Branch Reveal promised when Service Bus delivers its event, so it exists even if
+        /// the request was interrupted and nobody repeats it (#1521). The event names the Reference to copy, so work saved
+        /// since is never copied. A delivery that can't finish fails, so Service Bus redelivers it. When the source was
+        /// deleted or has expired, a redelivery can't help, so the delivery finishes without a copy.
+        let private finishRevealCopy operationId sourceReferenceId (branchReveal: Grace.Types.Branch.BranchEvent) =
+            task {
+                let correlationId = branchReveal.Metadata.CorrelationId
+                let repositoryId = Guid.Parse(recordedOn branchReveal (nameof RepositoryId))
+                let branchId = Guid.Parse(recordedOn branchReveal (nameof BranchId))
+
+                match! Grace.Actors.Branch.ensureRevealCopy repositoryId branchId operationId sourceReferenceId branchReveal with
+                | Ok (Some _) ->
+                    // An active Branch may not know the copy yet, so its next read rebuilds its latest References.
+                    do!
+                        (Branch.CreateActorProxy branchId repositoryId correlationId)
+                            .MarkForRecompute correlationId
+                | Ok None ->
+                    log.LogWarning(
+                        "{CurrentInstant}: CorrelationId: {CorrelationId}; Branch {BranchId} was revealed without a Public Reference, because the Reference to copy was deleted or has expired.",
+                        getCurrentInstantExtended (),
+                        correlationId,
+                        branchId
+                    )
+                | Error error -> invalidOp $"The Public Reference of revealed branch {branchId} isn't finished; the event is redelivered. {error}"
+            }
+            :> Task
+
         let hubContext = lazy (serviceProvider.GetService<IHubContext<NotificationHub, IGraceClientConnection>>())
 
         //let private getHubContextOld () =
@@ -2122,7 +2149,9 @@ module Notification =
                     do! reconcileReferencesOfBranch branchEvent
 
                     match branchEvent.Event with
-                    | Grace.Types.Branch.BranchEventType.Revealed (operationId, true) -> do! revealReferences operationId branchEvent
+                    | Grace.Types.Branch.BranchEventType.Revealed (operationId, true, _) -> do! revealReferences operationId branchEvent
+                    | Grace.Types.Branch.BranchEventType.Revealed (operationId, false, Some sourceReferenceId) ->
+                        do! finishRevealCopy operationId sourceReferenceId branchEvent
                     | _ -> ()
                 | DirectoryVersionEvent directoryVersionEvent ->
                     let correlationId = directoryVersionEvent.Metadata.CorrelationId

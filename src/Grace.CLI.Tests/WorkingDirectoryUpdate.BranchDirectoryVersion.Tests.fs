@@ -27,10 +27,12 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
         | Error error -> invalidOp error
 
     /// Supplies one immutable in-memory prepared-content reader.
-    type private ByteReader(path: string, bytes: byte array) =
+    type private ByteReader(files: (string * byte array) array) =
+        let bytesByPath = dict files
+
         interface WorkingDirectoryUpdateContracts.IPreparedContentReader with
-            member _.FilePaths = [ path ]
-            member _.OpenReadAsync(_, _) = Task.FromResult(new MemoryStream(bytes, writable = false) :> Stream)
+            member _.FilePaths = bytesByPath.Keys
+            member _.OpenReadAsync(path, _) = Task.FromResult(new MemoryStream(bytesByPath[string path], writable = false) :> Stream)
             member _.Dispose() = ()
 
     /// Supplies prepared content for a target graph containing directories but no files.
@@ -54,25 +56,22 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
         LocalStateDb.readLocalStatusRevisionReadOnly configuration.GraceStatusFile
         |> fun task -> task.GetAwaiter().GetResult()
 
-    /// Creates one complete root status, optionally containing a single direct file.
-    let private status (configuration: GraceConfiguration) (rootId: DirectoryVersionId) (file: (string * byte array) option) =
+    /// Creates one complete root status containing the supplied direct files.
+    let private statusWithFiles (configuration: GraceConfiguration) (rootId: DirectoryVersionId) (contents: (string * byte array) array) =
         let files =
-            match file with
-            | Some (path, bytes) ->
+            contents
+            |> Array.map (fun (path, bytes) ->
                 let sha256, blake3 = hashes bytes
 
-                [|
-                    LocalFileVersion.CreateWithHashes
-                        (RelativePath path)
-                        sha256
-                        blake3
-                        false
-                        (int64 bytes.Length)
-                        (Grace.Shared.Utilities.getCurrentInstant ())
-                        true
-                        DateTime.UtcNow
-                |]
-            | None -> Array.empty
+                LocalFileVersion.CreateWithHashes
+                    (RelativePath path)
+                    sha256
+                    blake3
+                    false
+                    (int64 bytes.Length)
+                    (Grace.Shared.Utilities.getCurrentInstant ())
+                    true
+                    DateTime.UtcNow)
 
         let entries =
             files
@@ -102,6 +101,9 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             RootDirectoryBlake3Hash = root.Blake3Hash
         },
         root
+
+    /// Creates one complete root status, optionally containing a single direct file.
+    let private status configuration rootId (file: (string * byte array) option) = statusWithFiles configuration rootId (Option.toArray file)
 
     /// Creates a production-valid root graph containing one nested directory and file.
     let private nestedDirectoryStatus (configuration: GraceConfiguration) (directoryPath: string) (filePath: string) (bytes: byte array) =
@@ -248,20 +250,23 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
     /// Configures one disposable Product V1 repository and restores process-global configuration afterward.
     let private withRepo action = withRepoReleasedBy (fun () -> None) action
 
-    /// Creates a fully prepared request for the target status and one-file manifest.
-    let private request (configuration: GraceConfiguration) (targetStatus: GraceStatus) (targetRoot: LocalDirectoryVersion) (path: string) (bytes: byte array) =
-        let sha256, blake3 = hashes bytes
-
+    /// Creates a fully prepared request for the target status and a manifest of its direct files.
+    let private requestWithFiles
+        (configuration: GraceConfiguration)
+        (targetStatus: GraceStatus)
+        (targetRoot: LocalDirectoryVersion)
+        (contents: (string * byte array) array)
+        =
         let manifest =
-            WorkingDirectoryUpdateContracts.PreparedManifest.create [ WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(
-                                                                          RelativePath path,
-                                                                          sha256,
-                                                                          blake3
-                                                                      ) ]
+            contents
+            |> Array.map (fun (path, bytes) ->
+                let sha256, blake3 = hashes bytes
+                WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(RelativePath path, sha256, blake3))
+            |> WorkingDirectoryUpdateContracts.PreparedManifest.create
             |> required
 
         let prepared =
-            WorkingDirectoryUpdateContracts.PreparedContent.create manifest (new ByteReader(path, bytes)) CancellationToken.None
+            WorkingDirectoryUpdateContracts.PreparedContent.create manifest (new ByteReader(contents)) CancellationToken.None
             |> fun task -> task.GetAwaiter().GetResult()
             |> required
 
@@ -285,6 +290,9 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
         |> required,
         manifest,
         [| targetRoot |]
+
+    /// Creates a fully prepared request for the target status and one-file manifest.
+    let private request configuration targetStatus targetRoot path bytes = requestWithFiles configuration targetStatus targetRoot [| path, bytes |]
 
     /// Persists the existing Reference-pending facts used to test restart-only finalization without a working-tree update.
     let private seedPendingReferenceFinalization
@@ -354,7 +362,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             |> required
 
         let prepared =
-            WorkingDirectoryUpdateContracts.PreparedContent.create manifest (new ByteReader(filePath, bytes)) CancellationToken.None
+            WorkingDirectoryUpdateContracts.PreparedContent.create manifest (new ByteReader([| filePath, bytes |])) CancellationToken.None
             |> fun task -> task.GetAwaiter().GetResult()
             |> required
 
@@ -787,6 +795,85 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
 
             Current().BranchId |> should equal branchBefore)
 
+    /// A killed connect can leave a half-written temporary file. The next run removes only that exact name and refuses anything similar.
+    [<TestCase("file.txt.wdu-0123456789abcdef0123456789abcdef.gracetmp", true)>]
+    [<TestCase("file.txt.wdu-0123456789ABCDEF0123456789ABCDEF.gracetmp", false)>]
+    [<TestCase("file.txt.wdu-0123456789abcdef0123456789abcde.gracetmp", false)>]
+    [<TestCase("file.txt.wdu-0123456789abcdef0123456789abcdef.tmp", false)>]
+    [<TestCase("file.txt.wdu-0123456789abcdef0123456789abcdef.gracetmp.txt", false)>]
+    [<TestCase(".wdu-0123456789abcdef0123456789abcdef.gracetmp", false)>]
+    [<TestCase("notes.gracetmp", false)>]
+    let ``resumed connect removes its own leftover temporary file and refuses similar files`` (name: string) isLeftover =
+        withRepo (fun root configuration ->
+            let targetBytes = Encoding.UTF8.GetBytes("nested target bytes")
+            let extraBytes = Encoding.UTF8.GetBytes("nested tar")
+            let extraPath = Path.Combine(root, "nested", name)
+            let filePath = Path.Combine(root, "nested", "file.txt")
+            let currentStatus, _ = status configuration (Guid.NewGuid()) None
+            let targetStatus, targetRoot, targetChild = nestedDirectoryStatus configuration "nested" "nested/file.txt" targetBytes
+
+            LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile currentStatus
+            |> fun task -> task.GetAwaiter().GetResult() |> ignore
+
+            let connect injection =
+                let request, _, _ = directoryRequest configuration targetStatus [| targetRoot; targetChild |] "nested" "nested/file.txt" targetBytes
+
+                WorkingDirectoryUpdate.Connect.run
+                    (WorkingDirectoryUpdateContracts.Request.target request)
+                    currentStatus
+                    targetStatus
+                    (WorkingDirectoryUpdateContracts.Request.preparedContent request)
+                    "branch-event-v1:1"
+                    false
+                    "resume-connect"
+                    CancellationToken.None
+                    injection
+                |> fun task -> task.GetAwaiter().GetResult()
+
+            let interruptAfterFirstAction =
+                { WorkingDirectoryUpdate.Connect.none with
+                    ThrowAt =
+                        fun point ->
+                            if point = WorkingDirectoryUpdate.LocalApplication.DuringApplication then
+                                raise (IOException("interrupt after creating the nested directory"))
+                }
+
+            match connect interruptAfterFirstAction with
+            | WorkingDirectoryUpdateContracts.Outcome.UpdateIncomplete _ -> ()
+            | outcome -> Assert.Fail($"Expected interrupted UpdateIncomplete, got {outcome}.")
+
+            File.WriteAllBytes(extraPath, extraBytes)
+            let outcome = connect WorkingDirectoryUpdate.Connect.none
+
+            let persistedRootId =
+                LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
+                |> fun task -> task.GetAwaiter().GetResult().RootDirectoryId
+
+            if isLeftover then
+                match outcome with
+                | WorkingDirectoryUpdateContracts.Outcome.Updated _ -> ()
+                | outcome -> Assert.Fail($"Expected resumed Updated, got {outcome}.")
+
+                File.Exists(extraPath) |> should equal false
+
+                File.ReadAllBytes(filePath)
+                |> should equal targetBytes
+
+                persistedRootId
+                |> should equal targetStatus.RootDirectoryId
+            else
+                match outcome with
+                | WorkingDirectoryUpdateContracts.Outcome.Rejected _ -> ()
+                | outcome -> Assert.Fail($"Expected Rejected, got {outcome}.")
+
+                File.ReadAllBytes(extraPath)
+                |> should equal extraBytes
+
+                File.Exists(filePath) |> should equal false
+
+                persistedRootId
+                |> should equal currentStatus.RootDirectoryId)
+
     /// Proves contradictory valid marker evidence is rejected and retained without working-tree mutation.
     [<Test>]
     let ``DirectoryVersion Branch contradictory marker is rejected and retained`` () =
@@ -1085,6 +1172,87 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
 
             File.Exists(WorkingDirectoryUpdateCoordination.Scope.markerPath scope)
             |> should equal false)
+
+    /// Someone edits, or creates, one file while the update runs. The update removes gone1 and gone2 (actions 0 and 1),
+    /// replaces a and b (2 and 3), and creates new (4). Every such edit must survive and stop the update from completing.
+    [<TestCase("keep.txt", 0, TestName = "edit to an unchanged file before the first change")>]
+    [<TestCase("gone2.txt", 1, TestName = "edit to a file not yet removed")>]
+    [<TestCase("b.txt", 2, TestName = "edit to a file not yet replaced")>]
+    [<TestCase("a.txt", 3, TestName = "edit to a file already written")>]
+    [<TestCase("keep.txt", 3, TestName = "edit to an unchanged file")>]
+    [<TestCase("new.txt", 3, TestName = "file created where the update has not yet written one")>]
+    let ``edit during an update survives and prevents completion`` (editedPath: string) (actionIndex: int) =
+        withRepo (fun root configuration ->
+            let text (value: string) = Encoding.UTF8.GetBytes value
+            let keep = "keep.txt", text "unchanged"
+
+            let accepted =
+                [|
+                    "gone1.txt", text "gone one"
+                    "gone2.txt", text "gone two"
+                    "a.txt", text "old a"
+                    "b.txt", text "old b"
+                    keep
+                |]
+
+            let selected =
+                [|
+                    "a.txt", text "selected a"
+                    "b.txt", text "selected b"
+                    "new.txt", text "selected new"
+                    keep
+                |]
+
+            let edit = text "somebody's work"
+
+            for path, bytes in accepted do
+                File.WriteAllBytes(Path.Combine(root, path), bytes)
+
+            let currentStatus, _ = statusWithFiles configuration (Guid.NewGuid()) accepted
+            let targetStatus, targetRoot = statusWithFiles configuration (Guid.NewGuid()) selected
+
+            LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile currentStatus
+            |> fun task -> task.GetAwaiter().GetResult() |> ignore
+
+            let updateRequest, manifest, metadata = requestWithFiles configuration targetStatus targetRoot selected
+
+            let injection =
+                { WorkingDirectoryUpdate.BranchDirectoryVersion.none with
+                    BeforeAction =
+                        fun index ->
+                            if index = actionIndex then
+                                File.WriteAllBytes(Path.Combine(root, editedPath), edit)
+                }
+
+            WorkingDirectoryUpdate.BranchDirectoryVersion.run
+                updateRequest
+                currentStatus
+                targetStatus
+                metadata
+                manifest
+                root
+                configuration.GraceStatusFile
+                CancellationToken.None
+                injection
+            |> fun task -> task.GetAwaiter().GetResult()
+            |> function
+                | WorkingDirectoryUpdateContracts.Outcome.Rejected _ when actionIndex = 0 -> ()
+                | WorkingDirectoryUpdateContracts.Outcome.UpdateIncomplete _ when actionIndex > 0 -> ()
+                | outcome -> Assert.Fail($"The update reported {outcome} after somebody edited '{editedPath}'.")
+
+            File.ReadAllBytes(Path.Combine(root, editedPath))
+            |> should equal edit
+
+            if actionIndex = 0 then
+                for path, bytes in accepted do
+                    if path <> editedPath then
+                        File.ReadAllBytes(Path.Combine(root, path))
+                        |> should equal bytes
+
+            LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
+            |> fun task -> task.GetAwaiter().GetResult()
+            |> fun persisted -> persisted.RootDirectoryId
+            |> should equal currentStatus.RootDirectoryId)
 
     /// Proves a lost response after commit preserves terminal truth and exact replay changes neither completion nor marker evidence.
     [<Test>]

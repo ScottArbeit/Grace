@@ -5,6 +5,7 @@ open Grace.CLI
 open Grace.CLI.Command
 open Grace.Shared
 open Grace.Shared.Client.Configuration
+open Grace.Shared.Utilities
 open Grace.Types.Common
 open Microsoft.Data.Sqlite
 open NodaTime
@@ -12,8 +13,14 @@ open NUnit.Framework
 open Spectre.Console
 open System
 open System.Collections.Generic
+open System.Diagnostics
 open System.IO
+open System.Net
+open System.Net.Sockets
+open System.Text
 open System.Text.Json
+open System.Threading
+open System.Threading.Tasks
 
 /// Groups maintenance cli coverage for the CLI test project.
 [<NonParallelizable>]
@@ -414,6 +421,175 @@ module MaintenanceCliTests =
 
             rootElement.TryGetProperty("ReturnValue", &returnValue)
             |> should equal false)
+
+    /// Runs the real CLI's update-index against a loopback stand-in for Grace Server and its object storage, in a repository with three files.
+    /// `refuse` receives each request path and returns the HTTP status and error text to answer with, or None to succeed.
+    let private runUpdateIndexAgainstLoopback outputMode (refuse: string -> (int * string) option) =
+        let mutable result = -1, String.Empty
+
+        withTempRepo (fun root ->
+            File.WriteAllText(Path.Combine(root, "second.txt"), "second content")
+            File.WriteAllText(Path.Combine(root, "third.txt"), "third content")
+
+            let configuration = Current()
+            configuration.OwnerId <- Guid.NewGuid()
+            configuration.OrganizationId <- Guid.NewGuid()
+            configuration.RepositoryId <- Guid.NewGuid()
+            configuration.BranchId <- Guid.NewGuid()
+            configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+
+            use port = new TcpListener(IPAddress.Loopback, 0)
+            port.Start()
+            let uri = $"http://127.0.0.1:{(port.LocalEndpoint :?> IPEndPoint).Port}"
+            port.Stop()
+            configuration.ServerUri <- uri
+            saveConfigFile (Path.Combine(root, Constants.GraceConfigDirectory, Constants.GraceConfigFileName)) configuration
+            use listener = new HttpListener()
+            listener.Prefixes.Add(uri + "/")
+            listener.Start()
+            use stop = new CancellationTokenSource()
+
+            let server =
+                task {
+                    try
+                        while not stop.IsCancellationRequested do
+                            let! context = listener.GetContextAsync().WaitAsync(stop.Token)
+                            use response = context.Response
+                            response.KeepAlive <- false
+                            use content = new MemoryStream()
+                            do! context.Request.InputStream.CopyToAsync(content)
+                            let route = context.Request.Url.AbsolutePath
+
+                            let body =
+                                match refuse route with
+                                | Some (status, error) ->
+                                    response.StatusCode <- status
+                                    serialize (GraceError.Create error "loopback")
+                                | None when route.StartsWith("/blobs/", StringComparison.Ordinal) ->
+                                    response.StatusCode <- 201
+                                    response.Headers[ "ETag" ] <- "\"loopback\""
+                                    response.Headers[ "Last-Modified" ] <- "Tue, 01 Jan 2030 00:00:00 GMT"
+                                    String.Empty
+                                | None when route.EndsWith("/getUploadMetadataForFiles", StringComparison.OrdinalIgnoreCase) ->
+                                    let request =
+                                        deserialize<Grace.Shared.Parameters.Storage.GetUploadMetadataForFilesParameters> (
+                                            Encoding.UTF8.GetString(content.ToArray())
+                                        )
+
+                                    let uploads =
+                                        request.FileVersions
+                                        |> Seq.map (fun file ->
+                                            {
+                                                RelativePath = file.RelativePath
+                                                BlobUriWithSasToken = Uri($"{uri}/blobs/{file.RelativePath}")
+                                                Sha256Hash = file.Sha256Hash
+                                                Blake3Hash = file.Blake3Hash
+                                                ContentReference = file.ContentReference
+                                            }: Grace.Shared.Parameters.Storage.UploadMetadata)
+
+                                    serialize (GraceReturnValue.Create (List<Grace.Shared.Parameters.Storage.UploadMetadata>(uploads)) "loopback")
+                                | None -> serialize (GraceReturnValue.Create "Saved." "loopback")
+
+                            response.ContentType <- "application/json"
+                            let bytes = Encoding.UTF8.GetBytes(body)
+                            response.ContentLength64 <- int64 bytes.Length
+                            do! response.OutputStream.WriteAsync(bytes, 0, bytes.Length)
+                    with
+                    | :? OperationCanceledException when stop.IsCancellationRequested -> ()
+                }
+
+            // A separate process gets its own console; the CLI's shared progress display keeps the first console it sees.
+            let startInfo = ProcessStartInfo("dotnet", WorkingDirectory = root, RedirectStandardOutput = true, RedirectStandardError = true)
+
+            for argument in
+                [
+                    Path.Combine(AppContext.BaseDirectory, "grace.dll")
+                    "--output"
+                    outputMode
+                    "maintenance"
+                    "update-index"
+                ] do
+                startInfo.ArgumentList.Add(argument)
+
+            // A made-up token keeps real credentials out of the test.
+            startInfo.Environment[
+                Constants.EnvironmentVariables.GraceToken
+            ] <- Grace.Types.PersonalAccessToken.formatToken "update-index" (Guid.NewGuid()) (Array.zeroCreate 32)
+
+            startInfo.Environment[
+                Constants.EnvironmentVariables.GraceServerUri
+            ] <- uri
+
+            try
+                use cli = Process.Start(startInfo)
+                let standardOut = cli.StandardOutput.ReadToEndAsync()
+                let standardError = cli.StandardError.ReadToEndAsync()
+
+                if not (cli.WaitForExit(TimeSpan.FromSeconds(60.0))) then
+                    cli.Kill(true)
+                    Assert.Fail("maintenance update-index did not exit within 60 seconds.")
+
+                let output = $"{standardOut.GetAwaiter().GetResult()}{standardError.GetAwaiter().GetResult()}"
+                result <- cli.ExitCode, RegularExpressions.Regex.Replace(output, @"\x1b\[[0-9;?]*[A-Za-z]", String.Empty)
+            finally
+                stop.Cancel()
+                server.GetAwaiter().GetResult())
+
+        result
+
+    /// Any file that object storage refuses makes the command fail and report how many files failed.
+    [<TestCase("Normal", "", 3)>]
+    [<TestCase("Normal", "second.txt", 1)>]
+    [<TestCase("Silent", "", 3)>]
+    [<TestCase("Silent", "second.txt", 1)>]
+    let ``maintenance update-index fails and counts the files that storage refuses`` (outputMode: string) (refusedFile: string) (failed: int) =
+        let exitCode, output =
+            runUpdateIndexAgainstLoopback outputMode (fun route ->
+                if route.StartsWith($"/blobs/{refusedFile}", StringComparison.Ordinal) then
+                    Some(403, "refused")
+                else
+                    None)
+
+        Assert.That(exitCode, Is.Not.Zero, output)
+        Assert.That(output, Does.Contain($"Files that failed to upload: {failed}."))
+
+    /// Files whose upload URLs the server won't provide are never sent, so each one counts as a failed upload.
+    [<TestCase("Normal")>]
+    [<TestCase("Silent")>]
+    let ``maintenance update-index counts every file when the server refuses upload URLs`` (outputMode: string) =
+        let exitCode, output =
+            runUpdateIndexAgainstLoopback outputMode (fun route ->
+                if route.StartsWith("/storage/", StringComparison.OrdinalIgnoreCase) then
+                    Some(400, "refused [not markup]")
+                else
+                    None)
+
+        Assert.That(exitCode, Is.Not.Zero, output)
+        Assert.That(output, Does.Contain("Files that failed to upload: 3."))
+        Assert.That(output, Does.Contain("[not markup]"))
+
+    /// Directory versions are uploads too, so a refused batch makes the command fail even when every file uploaded.
+    [<Test>]
+    let ``maintenance update-index fails when the server refuses directory versions`` () =
+        let exitCode, output =
+            runUpdateIndexAgainstLoopback "Normal" (fun route ->
+                if route.StartsWith("/directory/", StringComparison.OrdinalIgnoreCase) then
+                    Some(400, "refused")
+                else
+                    None)
+
+        Assert.That(exitCode, Is.Not.Zero, output)
+        Assert.That(output, Does.Contain("Directory version batches that failed to upload: 1."))
+        Assert.That(output, Does.Not.Contain("Files that failed to upload"))
+
+    /// A run in which every upload succeeds still exits 0 and reports no failures.
+    [<TestCase("Normal")>]
+    [<TestCase("Silent")>]
+    let ``maintenance update-index succeeds when every upload succeeds`` (outputMode: string) =
+        let exitCode, output = runUpdateIndexAgainstLoopback outputMode (fun _ -> None)
+
+        Assert.That(exitCode, Is.Zero, output)
+        Assert.That(output, Does.Not.Contain("failed to upload"))
 
     /// Verifies that maintenance scan json emits scan envelope with clean stdout.
     [<Test>]

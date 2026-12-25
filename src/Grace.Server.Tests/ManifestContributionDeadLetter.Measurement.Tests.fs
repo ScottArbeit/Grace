@@ -8,7 +8,6 @@ open Grace.Shared.Utilities
 open Grace.Types
 open Grace.Types.Branch
 open Grace.Types.Common
-open Grace.Types.DirectoryVersion
 open Grace.Types.Events
 open Grace.Types.Organization
 open Grace.Types.Owner
@@ -151,7 +150,7 @@ module private DeadLetterRuntime =
             | _ -> false
         | GraceEvent.DirectoryVersionEvent directoryVersionEvent ->
             match directoryVersionEvent.Event with
-            | DirectoryVersionEventType.Created directoryVersion ->
+            | DirectoryVersionNotificationType.Created directoryVersion ->
                 directoryVersion.DirectoryVersionId = fixture.DirectoryVersionId
                 && directoryVersion.OwnerId = fixture.OwnerId
                 && directoryVersion.OrganizationId = fixture.OrganizationId

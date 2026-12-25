@@ -265,7 +265,7 @@ module Library =
 
                     occupied <-
                         directoryVersionOwnsRoot normalizedRoot rootDirectory.DirectoryVersion
-                        || descendants
+                        || descendants.Value
                            |> Array.exists (fun directory -> directoryVersionOwnsRoot normalizedRoot directory.DirectoryVersion)
 
             return not occupied

@@ -83,6 +83,13 @@ resource container 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/container
       id: containerName
       indexingPolicy: {
         automatic: true
+        // No query looks inside a DirectoryVersion's Files. Indexing them raised the cost of creating one with 100 files from 25 to 144 RU.
+        // Before adding a query that filters or sorts on Files, put this path back in the index.
+        excludedPaths: [
+          {
+            path: '/State/[]/Event/created/Files/*'
+          }
+        ]
         indexingMode: 'consistent'
         includedPaths: [
           {

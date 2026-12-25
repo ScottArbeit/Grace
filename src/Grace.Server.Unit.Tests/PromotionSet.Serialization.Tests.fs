@@ -609,11 +609,13 @@ type PromotionSetSerializationTests() =
                                         child.Files.Add(FileVersion(RelativePath = path, IsBinary = true, Sha256Hash = hash, Blake3Hash = hash, Size = 1L))
 
                                     box (
-                                        Task.FromResult [| dto
-                                                           { dto with DirectoryVersion = child } |]
+                                        Task.FromResult(
+                                            Orleans.Concurrency.Immutable [| dto
+                                                                             { dto with DirectoryVersion = child } |]
+                                        )
                                     )
                                 else
-                                    box (Task.FromResult [| dto |])
+                                    box (Task.FromResult(Orleans.Concurrency.Immutable [| dto |]))
                             | other -> failwith other)
                     )
                 elif kind = typeof<IArtifactActor> then
@@ -1223,7 +1225,7 @@ type PromotionSetQueueRecoveryTests() =
                 Assert.That(before.PromotionSetIds, Is.EqualTo([ a; b; c ]))
 
                 if status = "Succeeded" then
-                    let! repeat = actor.Handle (PromotionSetCommand.Apply []) (metadata "repeat")
+                    let! repeat = actor.Handle (PromotionSetCommand.Apply([], Option.None)) (metadata "repeat")
 
                     match repeat with
                     | Error error -> Assert.That(error.Error, Is.EqualTo("PromotionSet has already been applied successfully."))
