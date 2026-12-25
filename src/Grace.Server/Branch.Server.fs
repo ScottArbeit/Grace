@@ -3822,16 +3822,41 @@ module Branch =
                             |> result400BadRequest (GraceError.Create "Branch reveal requires a Public Repository." correlationId)
                 }
 
-        /// Sends the command once the checks have passed.
+        /// Sends the command once the checks have passed. When the Branch grain's answer never arrives, for example because
+        /// its silo stopped or the call timed out, the Reveal may or may not be saved. The caller gets a 500 that says how
+        /// to retry it. If this server process stops instead, the caller gets no response, only a connection error.
         let sendReveal: HttpHandler =
             fun _ context ->
                 task {
                     let graceIds = getGraceIds context
-                    let actorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId (getCorrelationId context)
+                    let correlationId = getCorrelationId context
 
-                    match! actorProxy.Handle (BranchCommand.Reveal(operationId, revealAllReferences)) (createMetadata context) with
-                    | Ok graceReturnValue -> return! context |> result200Ok graceReturnValue
-                    | Error graceError -> return! context |> result400BadRequest graceError
+                    try
+                        let actorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId correlationId
+
+                        match! actorProxy.Handle (BranchCommand.Reveal(operationId, revealAllReferences)) (createMetadata context) with
+                        | Ok graceReturnValue -> return! context |> result200Ok graceReturnValue
+                        | Error graceError -> return! context |> result400BadRequest graceError
+                    with
+                    | ex when not context.Response.HasStarted ->
+                        log.LogError(
+                            ex,
+                            "{CurrentInstant}: CorrelationId: {CorrelationId}; The Reveal of branch {BranchId} got no answer from the Branch grain.",
+                            getCurrentInstantExtended (),
+                            correlationId,
+                            graceIds.BranchId
+                        )
+
+                        return!
+                            context
+                            |> result500ServerError (
+                                Grace.Actors.Branch.revealRetryError
+                                    "Grace cannot tell whether the Reveal finished."
+                                    graceIds.RepositoryId
+                                    graceIds.BranchId
+                                    operationId
+                                    correlationId
+                            )
                 }
 
         HiddenBranchCommandAsMissing

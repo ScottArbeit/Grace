@@ -70,6 +70,10 @@ type BranchRevealHistoryTests() =
     /// once the Branch Reveal was saved.
     let mutable readRepositoryType: unit -> RepositoryType = fun () -> RepositoryType.Private
 
+    /// Whether the Branch grain's silo stops during the next Reveal, before or after the grain handles it. Either way, the
+    /// caller of the grain gets an exception and no answer.
+    let mutable siloStops: string option = None
+
     /// When the Branch Reveal event was saved. The fraction is finer than a millisecond, which a truncated comparison loses.
     let revealedAt =
         Instant
@@ -384,7 +388,25 @@ type BranchRevealHistoryTests() =
                         .GetResult()
 
                     let turns = SimulatedGrainTurns("branch", TimeSpan.FromSeconds 30.0)
-                    box (ActorTestHarness.turnGated<IGatedBranchActor> turns (grainId "branch" key) grain)
+                    let gated = ActorTestHarness.turnGated<IGatedBranchActor> turns (grainId "branch" key) grain
+
+                    box (
+                        ActorTestHarness.dispatchProxy<IGatedBranchActor> (fun methodInfo arguments ->
+                            match methodInfo.Name, siloStops with
+                            | "Handle", Some moment ->
+                                siloStops <- None
+
+                                box (
+                                    task {
+                                        if moment = "after" then
+                                            let! _ = methodInfo.Invoke(gated, arguments) :?> Task<GraceResult<string>>
+                                            ()
+
+                                        return raise (Orleans.Runtime.SiloUnavailableException "The silo stopped.")
+                                    }: Task<GraceResult<string>>
+                                )
+                            | _ -> methodInfo.Invoke(gated, arguments))
+                    )
                 elif grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryActor> then
                     box repository
                 elif grainInterface = typeof<Grace.Actors.Interfaces.IDirectoryVersionActor> then
@@ -526,6 +548,16 @@ type BranchRevealHistoryTests() =
             | _ -> false
         | Ok _ -> false
 
+    /// What a caller should do after a Reveal that Grace couldn't finish or confirm, exactly as they read it.
+    let retryGuidance =
+        "The Branch may already be Public. While the Repository is Public, a BranchAdmin should retry the same Reveal in the same mode, with the same choice for existing References. If the Branch is already Public, the retry keeps the original Reference and leaves out newer work."
+
+    /// The error text of an answer, or nothing for a success.
+    let errorText (answer: GraceResult<string>) =
+        match answer with
+        | Error error -> error.Error
+        | Ok _ -> String.Empty
+
     /// A Branch event as Service Bus would carry it, to compare every stored field.
     let asSent (branchEvent: BranchEvent) = Grace.Shared.Utilities.serialize (GraceEvent.BranchEvent branchEvent)
 
@@ -661,6 +693,7 @@ type BranchRevealHistoryTests() =
         newReferences.Clear()
         prepareNewReference <- ignore
         readRepositoryType <- fun () -> RepositoryType.Private
+        siloStops <- None
 
     /// The original Created time decides the cutoff, to the nanosecond, and equality is outside it. The links stored in the
     /// Created event decide the origin, so a PromotionSet's Reference stays Private even after its link is removed. The
@@ -1354,6 +1387,7 @@ type BranchRevealHistoryTests() =
             Assert.Multiple(
                 Action (fun () ->
                     Assert.That(isRetryable refused, Is.True, $"{refused}")
+                    Assert.That(errorText refused, Is.EqualTo $"The Reveal has not finished. {retryGuidance}")
                     Assert.That(acceptedAtFirst, Is.Empty)
                     Assert.That(Result.isOk repeated, Is.True, $"{repeated}")
                     Assert.That(Result.isOk repeatedAgain, Is.True, $"{repeatedAgain}")
@@ -1385,7 +1419,7 @@ type BranchRevealHistoryTests() =
         }
 
     /// The Branch's write fails before it commits, or commits and its reply is lost. Either way the caller gets an error
-    /// and nothing is sent. The repeat then saves one Reveal, or sends the one the lost reply hid with its original time.
+    /// that says what to do next, and nothing is sent. The repeat then saves one Reveal, or sends the one the lost reply hid with its original time.
     [<TestCase(false); TestCase(true); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.AFailedBranchWriteIsSafeToRepeat(committed: bool) =
         task {
@@ -1413,7 +1447,8 @@ type BranchRevealHistoryTests() =
 
             Assert.Multiple(
                 Action (fun () ->
-                    Assert.That(Result.isError failed, Is.True, $"{failed}")
+                    Assert.That(isRetryable failed, Is.True, $"{failed}")
+                    Assert.That(errorText failed, Is.EqualTo $"The Reveal has not finished. {retryGuidance}")
                     Assert.That(sentAfterFailure, Is.Empty)
                     Assert.That(visibilityAfterFailure, Is.EqualTo visibilityExpected)
                     Assert.That(Result.isOk repeated, Is.True, $"{repeated}")
@@ -1655,6 +1690,7 @@ type BranchRevealHistoryTests() =
             Assert.Multiple(
                 Action (fun () ->
                     Assert.That(interrupted.Status, Is.EqualTo 400, interrupted.Body)
+                    Assert.That(interrupted.Body, Does.Contain $"The Reveal has not finished. {retryGuidance}", "A client shows this body as is.")
                     Assert.That(saved, Has.Length.EqualTo 1)
                     Assert.That(refused.Status, Is.EqualTo 400, refused.Body)
                     Assert.That(refused.Body, Does.Contain "Public Repository")
@@ -1669,6 +1705,55 @@ type BranchRevealHistoryTests() =
                     for document in [ source; laterSave ] do
                         Assert.That(document.Writes, Is.Zero)
                         Assert.That(visibilityOf document, Is.EqualTo ResourceVisibility.Private))
+            )
+        }
+
+    /// The Branch grain's silo stops before it handles a default Reveal, or after it saved and finished it but before it
+    /// answered. The server can't tell which, so its 500 says the Branch may be Public and how to retry. A retry succeeds
+    /// either way. It keeps the original Reference if the Reveal was saved, and otherwise is the first Reveal, so it copies
+    /// the latest Reference.
+    [<TestCase("before"); TestCase("after"); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ALostRevealAnswerSaysHowToRetry(moment: string) =
+        task {
+            let branch = branchDocument ()
+            let sender = RecordingServiceBusSender 0
+            let source = stored [ privateSave beforeReveal ]
+            // The Reveal is saved at the current time, so later work is dated after that.
+            let later =
+                Grace
+                    .Shared
+                    .Utilities
+                    .getCurrentInstant()
+                    .Plus(Duration.FromHours 1)
+
+            let laterSave = stored [ privateSave later ]
+            let request references correlationId = revealAs sender branch (keyed references) true [ branchScope, "BranchAdmin" ] true false correlationId
+
+            readRepositoryType <- fun () -> RepositoryType.Public
+            siloStops <- Some moment
+            let! lost = request [ source ] "reveal"
+            let visibilityWhenLost = branchVisibilityOf branch
+            let! retried = request [ source; laterSave ] "retry"
+
+            let error = Grace.Shared.Utilities.deserialize<GraceError> lost.Body
+            let copyDto = project (eventsOf (savedNewReferences () |> List.exactlyOne))
+
+            let expectedVisibility, expectedSource =
+                if moment = "after" then
+                    ResourceVisibility.Public, (project (eventsOf source)).ReferenceId
+                else
+                    ResourceVisibility.Private, (project (eventsOf laterSave)).ReferenceId
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(lost.Status, Is.EqualTo 500, lost.Body)
+                    Assert.That(error.Error, Is.EqualTo $"Grace cannot tell whether the Reveal finished. {retryGuidance}")
+                    Assert.That(isRetryable (Error error), Is.True, lost.Body)
+                    Assert.That(error.CorrelationId, Is.EqualTo "reveal")
+                    Assert.That(visibilityWhenLost, Is.EqualTo expectedVisibility)
+                    Assert.That(retried.Status, Is.EqualTo 200, retried.Body)
+                    Assert.That((savedReveals branch |> List.exactlyOne).Event, Is.EqualTo(BranchEventType.Revealed("operation", false, Some expectedSource)))
+                    Assert.That(copyDto.Visibility, Is.EqualTo ResourceVisibility.Public))
             )
         }
 
@@ -1881,6 +1966,18 @@ type BranchRevealHistoryTests() =
             Assert.Multiple(
                 Action (fun () ->
                     Assert.That(isRetryable interrupted, Is.True, $"{interrupted}")
+
+                    // Only a Reveal that Service Bus accepted also finishes without the caller.
+                    Assert.That(
+                        errorText interrupted,
+                        Is.EqualTo(
+                            if interruption = "branch event refused" then
+                                $"The Reveal has not finished. {retryGuidance}"
+                            else
+                                "The Branch is Public, but its new Public Reference is not finished. Grace is also trying to finish it in the background. While the Repository is Public, a BranchAdmin can retry the same Reveal in the same mode to finish it now. The retry keeps the original Reference."
+                        )
+                    )
+
                     Assert.That(branchVisibilityOf branch, Is.EqualTo ResourceVisibility.Public)
                     Assert.That(saved.Event, Is.EqualTo(BranchEventType.Revealed("operation", false, Some sourceDto.ReferenceId)))
                     Assert.That(savedReveals branch |> List.map asSent, Is.EqualTo [ asSent saved ])

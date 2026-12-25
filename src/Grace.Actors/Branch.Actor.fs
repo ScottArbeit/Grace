@@ -340,6 +340,19 @@ module Branch =
             | ex -> return Error(GraceError.CreateWithException ex "The Branch Reveal's Public Reference couldn't be created." correlationId)
         }
 
+    /// Builds the retryable error for a Branch Reveal that stopped before Grace could answer success (#1521).
+    /// `whatHappened` says what the caller knows so far, and the rest says what to do next. The text says the Branch may be
+    /// Public, because a failed write or a lost reply can hide a saved Reveal. It has no quotes or apostrophes: a client
+    /// shows a 400's JSON body as is, and JSON escapes them.
+    let revealRetryError (whatHappened: string) (repositoryId: RepositoryId) (branchId: BranchId) (operationId: string) correlationId =
+        (GraceError.Create
+            $"{whatHappened} The Branch may already be Public. While the Repository is Public, a BranchAdmin should retry the same Reveal in the same mode, with the same choice for existing References. If the Branch is already Public, the retry keeps the original Reference and leaves out newer work."
+            correlationId)
+            .enhance(nameof RepositoryId, repositoryId)
+            .enhance(nameof BranchId, branchId)
+            .enhance("OperationId", operationId)
+            .enhance ("IsRetryable", "true")
+
     /// Extracts the durable Reference projection carried by one Branch Reference transition.
     let internal tryGetReferenceFromBranchEvent branchEventType =
         match branchEventType with
@@ -1084,11 +1097,7 @@ module Branch =
                     |> Error
 
                 match! tryPublishGraceEvent (GraceEvent.BranchEvent savedReveal) savedReveal.Metadata with
-                | false ->
-                    return
-                        unfinished
-                            "The Branch is Public, but Service Bus didn't accept its Reveal event, so the work that follows it hasn't started. Repeat the Reveal to send the event again."
-                            true
+                | false -> return Error(revealRetryError "The Reveal has not finished." branchDto.RepositoryId branchDto.BranchId operationId correlationId)
                 | true ->
                     match savedReveal.Event with
                     | BranchEventType.Revealed (_, _, Some sourceReferenceId) ->
@@ -1116,7 +1125,11 @@ module Branch =
                                 error
                             )
 
-                            return unfinished "The Branch is Public, but its new Public Reference isn't finished. Repeat the Reveal to finish it." true
+                            // Service Bus has the event, so the subscriber also tries to finish the copy.
+                            return
+                                unfinished
+                                    "The Branch is Public, but its new Public Reference is not finished. Grace is also trying to finish it in the background. While the Repository is Public, a BranchAdmin can retry the same Reveal in the same mode to finish it now. The retry keeps the original Reference."
+                                    true
                     | _ -> return Ok(answer ())
             }
 
@@ -1186,6 +1199,30 @@ module Branch =
 
                         return Ok(createBranchCommandReturnValue branchDto branchEvent)
                 with
+                | ex when branchEvent.Event.IsRevealed ->
+                    // The write failed, or it was saved and the reply was lost. Nothing was sent yet.
+                    log.LogError(
+                        ex,
+                        "{CurrentInstant}: CorrelationId: {CorrelationId}; The Reveal of branch {BranchId} stopped before its event was sent.",
+                        getCurrentInstantExtended (),
+                        branchEvent.Metadata.CorrelationId,
+                        branchDto.BranchId
+                    )
+
+                    let operationId =
+                        match branchEvent.Event with
+                        | BranchEventType.Revealed (operationId, _, _) -> operationId
+                        | _ -> String.Empty
+
+                    return
+                        Error(
+                            revealRetryError
+                                "The Reveal has not finished."
+                                branchDto.RepositoryId
+                                branchDto.BranchId
+                                operationId
+                                branchEvent.Metadata.CorrelationId
+                        )
                 | ex ->
                     let graceError = GraceError.CreateWithException ex (getErrorMessage BranchError.FailedWhileApplyingEvent) branchEvent.Metadata.CorrelationId
 
