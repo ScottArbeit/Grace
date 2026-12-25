@@ -3205,6 +3205,47 @@ module Services =
             return newest :> IReadOnlyDictionary<ReferenceType, ReferenceDto>
         }
 
+    /// Finds the newest qualifying Reference of each given type in a source that ends after its newest maxCount rows, and
+    /// returns the types those rows don't settle. Fewer rows than maxCount are every row there is, so they settle every
+    /// type, including one with no qualifying row. Otherwise a type is settled only by a Reference from a later second than
+    /// the oldest row: the limit may have cut that second short, and an older Reference of a type not found may exist.
+    let internal findNewestReferenceOfEachTypeWithinLimitAsync
+        (maxCount: int)
+        (qualifies: ReferenceDto -> bool)
+        (referenceTypes: ReferenceType array)
+        (source: ReferencePageSource)
+        =
+        task {
+            let! rows = readAllReferencePagesAsync source
+            let unread = ref (rows.Length > 0)
+
+            let rowsRead =
+                {
+                    HasMoreResults = fun () -> unread.Value
+                    ReadNextAsync =
+                        fun () ->
+                            unread.Value <- false
+                            Task.FromResult rows
+                }
+
+            let! newest = findNewestQualifyingReferenceOfEachTypeAsync qualifies referenceTypes rowsRead
+
+            if rows.Length < maxCount then
+                return newest, Array.empty
+            else
+                let oldestSecond = rows |> Array.map recordedSecond |> Array.min
+
+                let settled =
+                    newest
+                    |> Seq.filter (fun (KeyValue (_, referenceDto)) -> recordedSecond referenceDto > oldestSecond)
+                    |> Dictionary<ReferenceType, ReferenceDto>
+
+                return
+                    settled :> IReadOnlyDictionary<ReferenceType, ReferenceDto>,
+                    referenceTypes
+                    |> Array.filter (fun referenceType -> not (settled.ContainsKey referenceType))
+        }
+
     /// Gets a list of references that match a provided SHA-256 hash.
     let getReferencesBySha256Hash (repositoryId: RepositoryId) (branchId: BranchId) (sha256Hash: Sha256Hash) (maxCount: int) =
         task {
@@ -3747,10 +3788,13 @@ module Services =
                 return referenceDtos :> IReadOnlyDictionary<ReferenceType, ReferenceDto>
         }
 
-    /// Gets the newest live Reference of each given type in a branch through one query over all of them, newest first.
-    /// The query reads pages until each type's newest is settled, so a type with no live Reference reads every Reference
-    /// of the given types on the branch. An empty type list opens no query.
-    let getLatestReferenceOfEachTypeInOneQuery (referenceTypes: ReferenceType array) (repositoryId: RepositoryId) (branchId: BranchId) =
+    /// Gets the newest live Reference of each given type in a branch through one query over all of them, newest first, and
+    /// the types the query didn't settle. An empty type list opens no query.
+    ///
+    /// With a maxCount, the query reads at most that many References, and the caller must read the unsettled types another
+    /// way. Without one, it reads pages until each type's newest is settled and leaves none unsettled, so a type with no
+    /// live Reference reads every Reference of the given types on the branch.
+    let getLatestReferenceOfEachTypeInOneQuery (maxCount: int option) (referenceTypes: ReferenceType array) (repositoryId: RepositoryId) (branchId: BranchId) =
         task {
             match actorStateStorageProvider with
             | AzureCosmosDb when referenceTypes.Length > 0 ->
@@ -3777,10 +3821,12 @@ module Services =
                         |> Array.mapi (fun index _ -> $"STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType{index}, true)")
                         |> String.concat " OR "
 
+                    let limit = if maxCount.IsSome then "TOP @maxCount " else String.Empty
+
                     let scopedDefinition =
                         QueryDefinition(
                             $"""
-                            SELECT c.State
+                            SELECT {limit}c.State
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                 AND ({typeFilter})
@@ -3802,10 +3848,23 @@ module Services =
                             scopedDefinition
 
                     let! latestReferences =
-                        findNewestQualifyingReferenceOfEachTypeAsync
-                            isNotDeletedReference
-                            referenceTypes
-                            (openReferenceQuery repositoryId readPage queryDefinition)
+                        match maxCount with
+                        | Some maxCount ->
+                            findNewestReferenceOfEachTypeWithinLimitAsync
+                                maxCount
+                                isNotDeletedReference
+                                referenceTypes
+                                (openReferenceQuery repositoryId readPage (queryDefinition.WithParameter("@maxCount", maxCount)))
+                        | None ->
+                            task {
+                                let! newest =
+                                    findNewestQualifyingReferenceOfEachTypeAsync
+                                        isNotDeletedReference
+                                        referenceTypes
+                                        (openReferenceQuery repositoryId readPage queryDefinition)
+
+                                return newest, Array.empty
+                            }
 
                     if (indexMetrics.Length >= 2)
                        && (requestCharge.Length >= 2)
@@ -3820,7 +3879,7 @@ module Services =
                 finally
                     stringBuilderPool.Return(indexMetrics)
                     stringBuilderPool.Return(requestCharge)
-            | _ -> return Dictionary<ReferenceType, ReferenceDto>() :> IReadOnlyDictionary<ReferenceType, ReferenceDto>
+            | _ -> return (Dictionary<ReferenceType, ReferenceDto>() :> IReadOnlyDictionary<ReferenceType, ReferenceDto>), Array.empty
         }
 
     /// Gets the latest reference for a given ReferenceType in a branch.
