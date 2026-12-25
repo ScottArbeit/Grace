@@ -1330,7 +1330,9 @@ module Branch =
                             // The resend carries the original delete's time, so the References' retention counts from
                             // it (decision 13A). Only this recovery path adds the property; the stored event is unchanged.
                             let resendMetadata = { deletion.Metadata with Properties = Dictionary<string, string>(deletion.Metadata.Properties) }
-                            resendMetadata.Properties[ ReferenceCascade.RetentionStartsAt ] <- formatInstantExtended deletion.Metadata.Timestamp
+
+                            resendMetadata.Properties[ ReferenceCascade.RetentionStartsAt ] <-
+                                NodaTime.Text.InstantPattern.ExtendedIso.Format deletion.Metadata.Timestamp
 
                             let! accepted = tryPublishGraceEvent (GraceEvent.BranchEvent { deletion with Metadata = resendMetadata }) resendMetadata
                             let outcome = if accepted then "Service Bus accepted it" else "Service Bus did not accept it"
