@@ -316,14 +316,25 @@ type SaveBoundaryActorTests() =
             Assert.That(cache.TryGetValue(keyB) |> fst, Is.False)
         }
 
-    /// Issue #1364: after an accurate Create, the DirectoryVersion actor refuses the same stored content with a different
-    /// declared Size and stores no Created event for it.
-    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.CreateStoresNothingWhenOnlyTheDeclaredSizeIsWrong() =
+    /// Issue #1364: after an accurate Create, an unchanged Create succeeds without another read. The DirectoryVersion actor
+    /// then refuses the same stored content when only Size or IsBinary differs, and stores no Created event for it.
+    /// A wrong IsBinary makes readers decompress raw bytes, or skip decompressing gzip bytes.
+    [<TestCase(true, true, 101L, "size mismatch (declared 101 bytes, decoded 100 bytes)")>]
+    [<TestCase(true, false, 100L, "File integrity check failed")>]
+    [<TestCase(false, true, 100L, "hash mismatch")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.CreateStoresNothingWhenOnlySizeOrIsBinaryIsWrong(storedBinary: bool, declaredBinary: bool, declaredSize: int64, expectedError: string) =
         task {
             let bytes = Array.init 100 byte
             use original = new MemoryStream(bytes)
             let! sha, blake = Services.computeHashesForFile original "/stored.bin"
+            use stored = new MemoryStream()
+
+            if storedBinary then
+                stored.Write(bytes)
+            else
+                use gzip = new Compression.GZipStream(stored, Compression.CompressionMode.Compress, true)
+                gzip.Write(bytes)
 
             let repository =
                 { Grace.Types.Repository.RepositoryDto.Default with
@@ -345,15 +356,14 @@ type SaveBoundaryActorTests() =
                         Ok [| if latest.State.Length > 0 then box latest |]
                     ])
 
-            /// Sends Create for the stored content with `size` declared, and returns the answer and the events it stored.
-            let create size =
+            /// Declares the stored content with the given IsBinary and Size.
+            let declare binary size = FileVersion.CreateWithHashes "/stored.bin" sha blake String.Empty binary size
+
+            container.Blobs.Add(StorageKeys.wholeFileContentObjectKey (declare storedBinary 100L), stored.ToArray())
+
+            /// Sends Create for the declared file, and returns the answer and the events it stored.
+            let create file =
                 task {
-                    let file = FileVersion.CreateWithHashes "/stored.bin" sha blake String.Empty true size
-
-                    container.Blobs[
-                        StorageKeys.wholeFileContentObjectKey file
-                    ] <- bytes
-
                     let directoryVersion = hashedDirectory (Guid.NewGuid()) (RelativePath "/") [] [ file ]
 
                     let document =
@@ -378,7 +388,7 @@ type SaveBoundaryActorTests() =
                         (grain :> Grace.Actors.Interfaces.IDirectoryVersionActor)
                             .Handle
                             (Grace.Types.DirectoryVersion.DirectoryVersionCommand.Create(directoryVersion, repository))
-                            (metadata $"corr-size-{size}")
+                            (metadata $"corr-create-{directoryVersion.DirectoryVersionId}")
 
                     let stored =
                         document.Document
@@ -401,22 +411,29 @@ type SaveBoundaryActorTests() =
                             Microsoft.Extensions.Caching.Memory.CacheExtensions.Set(cache, key, container :> Azure.Storage.Blobs.BlobContainerClient)
                             |> ignore
 
-                            let! accurate, accurateEvents = create 100L
+                            let! accurate, accurateEvents = create (declare storedBinary 100L)
                             Assert.That(Result.isOk accurate, Is.True, $"The accurate Create answered {accurate}.")
 
                             match accurateEvents with
                             | [| { Event = Grace.Types.DirectoryVersion.DirectoryVersionEventType.Created stored } |] ->
                                 Assert.That(stored.Files[0].Size, Is.EqualTo 100L)
+                                Assert.That(stored.Files[0].IsBinary, Is.EqualTo storedBinary)
                             | other -> Assert.Fail($"Expected one stored Created event, got {other.Length} events.")
 
                             latest.State <- accurateEvents
 
-                            let! wrong, wrongEvents = create 101L
-                            Assert.That(wrongEvents, Is.Empty, "A Create that declares the wrong Size must store nothing.")
+                            let! unchanged, unchangedEvents = create (declare storedBinary 100L)
+                            Assert.That(Result.isOk unchanged, Is.True, $"The unchanged Create answered {unchanged}.")
+                            Assert.That(unchangedEvents, Has.Length.EqualTo 1)
+                            Assert.That(container.Reads, Has.Count.EqualTo 1, "Only the first Create reads the stored content.")
+
+                            let! wrong, wrongEvents = create (declare declaredBinary declaredSize)
+                            Assert.That(wrongEvents, Is.Empty, "A Create that declares the wrong Size or IsBinary must store nothing.")
+                            Assert.That(container.Reads, Has.Count.EqualTo 2, "The changed declaration must read the stored content.")
 
                             match wrong with
-                            | Ok _ -> Assert.Fail("A Create that declares the wrong Size must be refused.")
-                            | Error error -> Assert.That(error.Error, Does.Contain "size mismatch (declared 101 bytes, decoded 100 bytes)")
+                            | Ok _ -> Assert.Fail("A Create that declares the wrong Size or IsBinary must be refused.")
+                            | Error error -> Assert.That(error.Error, Does.Contain expectedError)
                         finally
                             cache.Remove key
                             Grace.Actors.Context.setActorStateStorageProvider previousProvider

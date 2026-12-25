@@ -226,17 +226,35 @@ module CacheArtifactStore =
 
         command.ExecuteScalar() <> null
 
-    /// Clears the one-operation staging area before a fresh classification or write advances.
+    /// Deletes one staging entry when the filesystem allows it.
+    /// A leftover entry has a unique name and is never published, so a failed delete waits for a later clearStaging.
+    let private tryDeleteStagingEntry entry =
+        try
+            if Directory.Exists(entry) then
+                Directory.Delete(entry, true)
+            else
+                File.Delete(entry)
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException -> ()
+
+    /// Deletes an operation's own staging directory, then gives up ownership.
+    /// The directory stays registered during the delete so clearStaging cannot delete it at the same time.
+    let private releaseStaging operationDirectory =
+        try
+            tryDeleteStagingEntry operationDirectory
+        finally
+            activeStagingDirectories.TryRemove(operationDirectory: string)
+            |> ignore
+
+    /// Clears unowned staging entries before a fresh classification or write advances.
     let private clearStaging store =
         let root = stagingRoot store
 
         if Directory.Exists root then
             for entry in Directory.EnumerateFileSystemEntries(root) do
                 if not (activeStagingDirectories.ContainsKey(entry)) then
-                    if Directory.Exists(entry) then
-                        Directory.Delete(entry, true)
-                    else
-                        File.Delete(entry)
+                    tryDeleteStagingEntry entry
         else
             Directory.CreateDirectory(root) |> ignore
 
@@ -598,22 +616,12 @@ module CacheArtifactStore =
                     Ok(CacheStagedArtifact(tuple, operationIdentity, stagedPath))
             with
             | _ ->
-                activeStagingDirectories.TryRemove(operationDirectory)
-                |> ignore
-
-                if Directory.Exists(operationDirectory) then
-                    Directory.Delete(operationDirectory, true)
-
+                releaseStaging operationDirectory
                 reraise ()
             |> function
                 | Ok staged -> Ok staged
                 | Error message ->
-                    activeStagingDirectories.TryRemove(operationDirectory)
-                    |> ignore
-
-                    if Directory.Exists(operationDirectory) then
-                        Directory.Delete(operationDirectory, true)
-
+                    releaseStaging operationDirectory
                     Error message
 
     /// Reclassifies and publishes independently verified staged bytes inside the short serialized section.
@@ -662,11 +670,7 @@ module CacheArtifactStore =
                     | Absent -> publish false (finalPath store tuple)
                     | outcome -> outcome))
         finally
-            activeStagingDirectories.TryRemove(operationDirectory)
-            |> ignore
-
-            if Directory.Exists(operationDirectory) then
-                Directory.Delete(operationDirectory, true)
+            releaseStaging operationDirectory
 
     /// Commits one immutable stream with one focused GC-CAL-00 failure injection for production proof.
     let internal commitWithFailure store tuple source failurePoint = commitInternal store tuple source (Some failurePoint)
