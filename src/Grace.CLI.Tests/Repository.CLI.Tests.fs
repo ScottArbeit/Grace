@@ -184,7 +184,10 @@ module RepositoryInitSelectionTests =
         | "RepositoryId" -> first.RepositoryId <- Guid.Empty
         | _ -> first.BranchId <- Guid.Empty
 
-        run [ firstDirectory, first ] []
+        run [ firstDirectory, first ] [
+            "--directory"
+            "."
+        ]
         |> shouldRefuse "isn't connected"
 
     /// A filtered directory holds only part of the tree. Program checks the starting directory, so init has to check the
@@ -203,7 +206,8 @@ module RepositoryInitSelectionTests =
         ]
         |> shouldRefuse "read-only"
 
-    /// Naming the configured Repository works by ID, by name, or both. The request always carries the configured IDs.
+    /// Naming the configured Repository works by ID, by name, or both, and the server ignores case in names. The request
+    /// always carries the configured IDs.
     [<Test>]
     let ``init accepts names and IDs that match the configuration`` () =
         let first = connected "First"
@@ -212,6 +216,12 @@ module RepositoryInitSelectionTests =
             [
                 "--repository-name"
                 "FirstRepository"
+            ]
+
+        let otherCase =
+            [
+                "--repository-name"
+                "firstREPOSITORY"
             ]
 
         let id =
@@ -228,7 +238,14 @@ module RepositoryInitSelectionTests =
                 $"{first.OrganizationId}"
             ]
 
-        for arguments in [ name; id; name @ id; parents @ name ] do
+        for arguments in
+            [
+                name
+                otherCase
+                id
+                name @ id
+                parents @ name
+            ] do
             run [ firstDirectory, first ] ([ "--directory"; "." ] @ arguments)
             |> shouldSelect first
 
@@ -256,7 +273,10 @@ module RepositoryInitSelectionTests =
                     $"{first.RepositoryId}"
                 ]
 
-        run [ firstDirectory, first ] (matching @ [ option; value ])
+        run
+            [ firstDirectory, first ]
+            ([ "--directory"; "." ]
+             @ matching @ [ option; value ])
         |> shouldRefuse option
 
     /// The starting directory's Repository isn't accepted for another directory, so the two can't be mixed.

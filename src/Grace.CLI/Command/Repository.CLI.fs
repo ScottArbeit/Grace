@@ -395,10 +395,13 @@ module Repository =
 
     /// Finds the first typed ID or name that differs from the selected configuration, and explains it.
     let private describeRepositoryMismatch (parseResult: ParseResult) (configuration: GraceConfiguration) =
-        /// Compares one option with its configured value. Options that weren't typed always match.
+        /// Compares one option with its configured value. Options that weren't typed always match, and case is ignored because
+        /// the server ignores it when it looks up names.
         let mismatch optionName (typedValue: 'T) (configuredValue: 'T) =
-            if isOptionResultImplicit parseResult optionName
-               || typedValue = configuredValue then
+            if
+                isOptionResultImplicit parseResult optionName
+                || String.Equals($"{typedValue}", $"{configuredValue}", StringComparison.OrdinalIgnoreCase)
+            then
                 None
             else
                 Some
