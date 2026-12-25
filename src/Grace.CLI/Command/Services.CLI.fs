@@ -2290,9 +2290,12 @@ module Services =
                         errors
                         |> Seq.fold (fun acc error -> $"{acc}\n{error.Error}") ""
 
-                    // Callers show only this error's text, so it has to include the causes.
+                    // Callers show only this error's text, so it includes the first cause. One is enough, because a lost
+                    // connection fails every file the same way. The Errors property has them all.
                     let graceError =
-                        GraceError.Create $"{getErrorMessage StorageError.FailedUploadingFilesToObjectStorage}{errorMessage}" parameters.CorrelationId
+                        GraceError.Create
+                            $"{getErrorMessage StorageError.FailedUploadingFilesToObjectStorage} Errors: {errors.Count}. The first one: {(Seq.head errors).Error}"
+                            parameters.CorrelationId
 
                     return Error graceError |> enhance "Errors" errorMessage
                 else
