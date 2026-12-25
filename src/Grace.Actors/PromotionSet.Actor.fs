@@ -1087,7 +1087,8 @@ module PromotionSet =
 
                         return Error graceError
                     else
-                        let! recursiveDirectoryVersions = directoryVersionActorProxy.GetRecursiveDirectoryVersions false this.correlationId
+                        let! recursiveResult = directoryVersionActorProxy.GetRecursiveDirectoryVersions false this.correlationId
+                        let recursiveDirectoryVersions = recursiveResult.Value
                         let mutable directoryIndex = 0
 
                         while directoryIndex < recursiveDirectoryVersions.Length do

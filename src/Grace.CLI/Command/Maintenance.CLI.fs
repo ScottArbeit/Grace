@@ -330,6 +330,19 @@ module Maintenance =
 
         -1
 
+    /// Prints upload errors followed by the number of files that failed, and returns that number.
+    /// `skippedFiles` counts files that were never sent because the server didn't provide their upload URLs.
+    let private reportFailedFileUploads (uploadErrors: ConcurrentQueue<GraceError>) (uploadUrlErrors: ConcurrentQueue<GraceError>) skippedFiles =
+        for error in Seq.append uploadUrlErrors uploadErrors do
+            AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
+
+        let failedFiles = uploadErrors.Count + skippedFiles
+
+        if failedFiles > 0 then
+            AnsiConsole.MarkupLine($"[{Colors.Error}]Files that failed to upload: {failedFiles}.[/]")
+
+        failedFiles
+
     /// Routes the update index command from parsed options through validation, the SDK call, and result rendering.
     let private updateIndexHandler (parseResult: ParseResult) =
         task {
@@ -344,6 +357,11 @@ module Maintenance =
                     do! upsertObjectCache graceStatus.Index.Values
                     return renderLocalJson parseResult (toStatsDto graceStatus)
                 elif parseResult |> hasOutput then
+                    let fileUploadErrors = ConcurrentQueue<GraceError>()
+                    let uploadUrlErrors = ConcurrentQueue<GraceError>()
+                    let skippedFiles = ref 0
+                    let directoryVersionErrors = ConcurrentQueue<GraceError>()
+
                     let! graceStatus =
                         progress
                             .Columns(progressColumns)
@@ -439,8 +457,6 @@ module Maintenance =
                                         // Breaking the uploads into chunks allows us to interleave checking to see if files are already uploaded with actually uploading them when they haven't been.
                                         let chunkSize = 32
                                         let fileVersionGroups = fileVersions.Chunk(chunkSize)
-                                        let succeeded = ConcurrentQueue<GraceReturnValue<string>>()
-                                        let errors = ConcurrentQueue<GraceError>()
 
                                         // Loop through the groups of file versions, and upload files that aren't already in object storage.
                                         do!
@@ -504,30 +520,25 @@ module Maintenance =
                                                                                     t5.Increment(incrementAmount)
 
                                                                                     match result with
-                                                                                    | Ok result -> succeeded.Enqueue(result)
-                                                                                    | Error error -> errors.Enqueue(error)
+                                                                                    | Ok _ -> ()
+                                                                                    | Error error -> fileUploadErrors.Enqueue(error)
                                                                                 }
                                                                             ))
                                                                     )
 
-                                                            | Error error -> AnsiConsole.Write((new Panel($"{error}")).BorderColor(Color.Red3))
+                                                            | Error error ->
+                                                                uploadUrlErrors.Enqueue(error)
+
+                                                                Interlocked.Add(skippedFiles, fileVersions.Length)
+                                                                |> ignore
                                                         }
                                                     ))
                                             )
 
-                                        if errors |> Seq.isEmpty then
-                                            if parseResult |> verbose then
-                                                logToAnsiConsole Colors.Verbose "All files uploaded successfully."
-
-                                            ()
-                                        else
-                                            AnsiConsole.MarkupLine($"{errors.Count} errors occurred while uploading files to object storage.")
-
-                                            let mutable error = GraceError.Create String.Empty String.Empty
-
-                                            while not <| errors.IsEmpty do
-                                                if errors.TryDequeue(&error) then
-                                                    AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
+                                        if parseResult |> verbose
+                                           && fileUploadErrors.IsEmpty
+                                           && uploadUrlErrors.IsEmpty then
+                                            logToAnsiConsole Colors.Verbose "All files uploaded successfully."
                                     | AWSS3 -> ()
                                     | GoogleCloudStorage -> ()
 
@@ -541,7 +552,6 @@ module Maintenance =
 
                                     let chunkSize = 16
                                     let succeeded = ConcurrentQueue<GraceReturnValue<string>>()
-                                    let errors = ConcurrentQueue<GraceError>()
                                     let incrementAmount = 100.0 / double graceStatus.Index.Count
 
                                     // We'll segment the uploads by the number of segments in the path,
@@ -575,7 +585,7 @@ module Maintenance =
 
                                                             match! DirectoryVersion.SaveDirectoryVersions saveDirectoryVersionsParameters with
                                                             | Ok result -> succeeded.Enqueue(result)
-                                                            | Error error -> errors.Enqueue(error)
+                                                            | Error error -> directoryVersionErrors.Enqueue(error)
 
                                                             t6.Increment(
                                                                 incrementAmount
@@ -587,13 +597,9 @@ module Maintenance =
 
                                     t6.Value <- 100.0
 
-                                    AnsiConsole.MarkupLine($"[{Colors.Important}]succeeded: {succeeded.Count}; errors: {errors.Count}.[/]")
+                                    AnsiConsole.MarkupLine($"[{Colors.Important}]succeeded: {succeeded.Count}; errors: {directoryVersionErrors.Count}.[/]")
 
-                                    let mutable error = GraceError.Create String.Empty String.Empty
-
-                                    while not <| errors.IsEmpty do
-                                        errors.TryDequeue(&error) |> ignore
-
+                                    for error in directoryVersionErrors do
                                         if error.Error.Contains("TRetval") then logToConsole $"********* {error.Error}"
 
                                         AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
@@ -615,7 +621,17 @@ module Maintenance =
                     AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Number of files scanned: {fileCount}; total file size: {totalFileSize:N0}.[/]")
 
                     writeRootHashSummary parseResult graceStatus
-                    return 0
+
+                    let failedFiles = reportFailedFileUploads fileUploadErrors uploadUrlErrors skippedFiles.Value
+
+                    // A refused batch may have saved some of its directory versions, so only batches can be counted.
+                    if not directoryVersionErrors.IsEmpty then
+                        AnsiConsole.MarkupLine($"[{Colors.Error}]Directory version batches that failed to upload: {directoryVersionErrors.Count}.[/]")
+
+                    if failedFiles = 0 && directoryVersionErrors.IsEmpty then
+                        return 0
+                    else
+                        return -1
                 else
                     let! previousGraceStatus = readGraceStatusFile ()
                     let! graceStatus = createNewGraceStatusFile previousGraceStatus parseResult
@@ -653,8 +669,9 @@ module Maintenance =
                     | AzureBlobStorage ->
                         let chunkSize = 32
                         let fileVersionGroups = fileVersions.Chunk(chunkSize)
-                        let succeeded = ConcurrentQueue<GraceReturnValue<string>>()
-                        let errors = ConcurrentQueue<GraceError>()
+                        let fileUploadErrors = ConcurrentQueue<GraceError>()
+                        let uploadUrlErrors = ConcurrentQueue<GraceError>()
+                        let skippedFiles = ref 0
 
                         do!
                             Parallel.ForEachAsync(
@@ -707,26 +724,23 @@ module Maintenance =
                                                                             (getCorrelationId parseResult)
 
                                                                     match result with
-                                                                    | Ok result -> succeeded.Enqueue(result)
-                                                                    | Error error -> errors.Enqueue(error)
+                                                                    | Ok _ -> ()
+                                                                    | Error error -> fileUploadErrors.Enqueue(error)
                                                                 }
                                                             ))
                                                     )
-                                            | Error error -> AnsiConsole.MarkupLine($"[{Colors.Error}]{error}[/]")
+                                            | Error error ->
+                                                uploadUrlErrors.Enqueue(error)
+
+                                                Interlocked.Add(skippedFiles, fileVersions.Length)
+                                                |> ignore
                                         }
                                     ))
                             )
 
-                        if errors |> Seq.isEmpty then
+                        if reportFailedFileUploads fileUploadErrors uploadUrlErrors skippedFiles.Value = 0 then
                             return 0
                         else
-                            AnsiConsole.MarkupLine($"{errors.Count} errors occurred.")
-                            let mutable error = GraceError.Create String.Empty String.Empty
-
-                            while not <| errors.IsEmpty do
-                                if errors.TryDequeue(&error) then
-                                    AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
-
                             return -1
 
                     | AWSS3 -> return 0

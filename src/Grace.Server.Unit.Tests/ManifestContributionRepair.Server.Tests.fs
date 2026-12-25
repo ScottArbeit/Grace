@@ -1214,8 +1214,9 @@ type ManifestContributionRepairServerTests() =
         }
 
     /// #1220: the repair guard's Repository read is on the repair route only. The Grace.Server files that ask whether a
-    /// Repository is deleted are the ones that did before the guard, plus the repair module, so ordinary Save and read
-    /// paths make no added Repository read.
+    /// Repository is deleted are the ones that did before the guard, plus the repair module and the operator comparison
+    /// (#1367), which makes ValidateIds's check after its permission check. Ordinary Save and read paths make no added
+    /// Repository read.
     [<Test>]
     member _.TheRepairGuardAddsNoRepositoryReadOutsideRepair() =
         let serverDirectory = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server"))
@@ -1235,6 +1236,7 @@ type ManifestContributionRepairServerTests() =
             Is.EqualTo(
                 [|
                     "ManifestContributionRepair.Server.fs"
+                    "ManifestHolderComparison.Server.fs"
                     "Middleware/ValidateIds.Decisions.fs"
                     "Middleware/ValidateIds.Middleware.fs"
                     "Repository.Server.fs"
