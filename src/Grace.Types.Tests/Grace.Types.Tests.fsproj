@@ -34,6 +34,7 @@
     <Compile Include="ManifestValidation.Shared.Tests.fs" />
     <Compile Include="ProtocolVectors.Tests.fs" />
     <Compile Include="RabinChunking.Shared.Tests.fs" />
+    <Compile Include="Configuration.Shared.Tests.fs" />
     <Compile Include="Queue.Types.Tests.fs" />
     <Compile Include="WorkItem.Types.Tests.fs" />
     <Compile Include="Usage.Types.Tests.fs" />
