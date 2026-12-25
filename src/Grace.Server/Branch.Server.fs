@@ -3881,7 +3881,8 @@ module Branch =
         >=> requirePublicRepository
         >=> sendReveal
 
-    /// Reveals one private reference the caller can observe, after revalidating graph completeness and hidden-link safety.
+    /// Reveals one private reference the caller can observe in a Public Repository, after revalidating graph completeness and
+    /// hidden-link safety.
     let RevealReference: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
             task {
@@ -3995,16 +3996,31 @@ module Branch =
                                         | Error error -> return! context |> result400BadRequest error
                                     }
 
+                                /// Reveals only in a Public Repository (Issue #638, decision 7), including a repeat of a finished
+                                /// Reveal. It runs after every other check, so those refusals keep their answers.
+                                let revealInPublicRepository () =
+                                    task {
+                                        let repositoryActorProxy = Grace.Actors.Extensions.ActorProxy.Repository.CreateActorProxy repositoryId correlationId
+                                        let! repositoryDto = repositoryActorProxy.Get correlationId
+
+                                        if repositoryDto.RepositoryType = RepositoryType.Public then
+                                            return! executeReveal ()
+                                        else
+                                            return!
+                                                context
+                                                |> result400BadRequest (badRequest "Reference reveal requires a Public Repository.")
+                                    }
+
                                 if referenceDto.Visibility = ResourceVisibility.Public
                                    && referenceDto.LastRevealOperationId = Some parameters.OperationId then
-                                    return! executeReveal ()
+                                    return! revealInPublicRepository ()
                                 else
                                     match! validateRevealGraph repositoryId referenceDto correlationId with
                                     | Error error -> return! context |> result400BadRequest error
                                     | Ok () ->
                                         match! validateRevealLinks context branchDto repositoryId parameters.ReferenceId referenceDto correlationId with
                                         | Error error -> return! context |> result400BadRequest error
-                                        | Ok () -> return! executeReveal ()
+                                        | Ok () -> return! revealInPublicRepository ()
                 with
                 | ex ->
                     let duration_ms = getDurationRightAligned_ms startTime
