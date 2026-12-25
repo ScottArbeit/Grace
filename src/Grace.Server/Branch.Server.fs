@@ -892,29 +892,27 @@ module Branch =
 
     /// Finds one path in the trees of many References and reads its content, for the length of one annotate request.
     ///
-    /// A DirectoryVersion never changes, so once its answer for the path is known it is reused, and a file's bytes are
-    /// reused by content. After one whole-tree listing, a later tree needs only the DirectoryVersions that differ from
-    /// those already seen, down the path. Whenever that can't give a certain answer, the tree's listing decides, as it
-    /// would without this reader. Failed reads and trees whose listing lacks the path are never remembered.
+    /// A DirectoryVersion never changes, so a file found through one is reused, and a file's bytes are reused by content.
+    /// After one whole-tree listing, a later tree needs only the DirectoryVersions that differ from those already seen, down
+    /// the path. The walk only ever answers that it found the file. When it doesn't, the tree's listing decides whether the
+    /// file is there, because a tree may hold a file somewhere other than under its RelativePath. Failed reads are never
+    /// remembered.
     type internal AnnotationPathReader(repositoryDto: RepositoryDto, path: RelativePath, correlationId: CorrelationId, cancellationToken) =
         /// The most DirectoryVersions read for one tree, its root included, before its listing is read instead.
         let maxDirectoryVersionReads = 8
 
         let normalizedPath = normalizeAnnotationPath path
 
-        let parentPath =
-            match normalizedPath.LastIndexOf '/' with
-            | -1 -> Constants.RootDirectoryPath
-            | index -> normalizedPath.Substring(0, index)
-
         /// The RelativePath of each DirectoryVersion in the last listing read, and of each one read since.
         let relativePaths = Dictionary<DirectoryVersionId, string>()
 
-        /// The file at the path, by each DirectoryVersion on the way to it.
-        let files = Dictionary<DirectoryVersionId, FileVersion option>()
+        /// The file at the path, by each DirectoryVersion that holds it or leads to it.
+        let files = Dictionary<DirectoryVersionId, FileVersion>()
 
         /// The bytes of each distinct content. Each array is also held by the history that is being built.
-        let contents = Dictionary<struct (Sha256Hash * Blake3Hash * int64 * bool * FileContentReferenceType * StoragePoolId * ManifestAddress), byte array>()
+        let contents =
+            Dictionary<struct (RelativePath * Sha256Hash * Blake3Hash * int64 * bool * FileContentReferenceType * StoragePoolId * ManifestAddress), byte array>
+                ()
 
         /// How many more DirectoryVersions the current tree may read.
         let mutable readsLeft = 0
@@ -928,42 +926,66 @@ module Branch =
         /// False once DirectoryVersion reads have failed or cost too much, so later trees go straight to their listings.
         let mutable readsDirectoryVersions = true
 
+        /// False after a listing without the file. The next tree probably lacks it too, so it goes straight to its listing.
+        let mutable lastListingHadFile = true
+
         /// Whether a FileVersion is the file at the path.
         let isAtPath (fileVersion: FileVersion) = String.Equals(normalizeAnnotationPath fileVersion.RelativePath, normalizedPath, StringComparison.Ordinal)
 
         /// Whether a DirectoryVersion's normalized RelativePath leads to the path.
-        let isOnPath relativePath =
-            relativePath = Constants.RootDirectoryPath
-            || normalizedPath.StartsWith($"{relativePath}/", StringComparison.Ordinal)
+        let isOnPath relativePath = normalizedPath.StartsWith($"{relativePath}/", StringComparison.Ordinal)
 
-        /// Everything that decides how a FileVersion at this path is checked and where its bytes are stored.
+        /// Everything that decides how a FileVersion is checked and where its bytes are stored. A FileVersion without a
+        /// ContentReference has no key, so its bytes are never reused.
         let contentKey (fileVersion: FileVersion) =
             let contentReference = fileVersion.ContentReference
 
-            let struct (referenceType, storagePoolId, manifestAddress) =
-                if isNull (box contentReference) then
-                    struct (FileContentReferenceType.WholeFileContent, String.Empty, String.Empty)
-                else
+            if isNull (box contentReference) then
+                ValueNone
+            else
+                let struct (storagePoolId, manifestAddress) =
                     match contentReference.Manifest with
-                    | Some manifest -> struct (contentReference.ReferenceType, manifest.StoragePoolId, manifest.ManifestAddress)
-                    | None -> struct (contentReference.ReferenceType, String.Empty, String.Empty)
+                    | Some manifest -> struct (manifest.StoragePoolId, manifest.ManifestAddress)
+                    | None -> struct (String.Empty, String.Empty)
 
-            struct (fileVersion.Sha256Hash, fileVersion.Blake3Hash, fileVersion.Size, fileVersion.IsBinary, referenceType, storagePoolId, manifestAddress)
+                ValueSome(
+                    struct (fileVersion.RelativePath,
+                            fileVersion.Sha256Hash,
+                            fileVersion.Blake3Hash,
+                            fileVersion.Size,
+                            fileVersion.IsBinary,
+                            contentReference.ReferenceType,
+                            storagePoolId,
+                            manifestAddress)
+                )
 
         /// Finds the path in a tree's whole listing, and remembers the listing's DirectoryVersions.
         let findInListing (referenceDto: Reference.ReferenceDto) =
             task {
                 let! listing = getReferenceContents repositoryDto.RepositoryId correlationId referenceDto
                 let file = tryFindFileVersion path listing
+                lastListingHadFile <- file.IsSome
                 relativePaths.Clear()
 
                 for directoryVersionDto in listing do
                     let directoryVersion = directoryVersionDto.DirectoryVersion
-                    let relativePath = normalizeAnnotationPath directoryVersion.RelativePath
-                    relativePaths[directoryVersion.DirectoryVersionId] <- relativePath
+                    relativePaths[directoryVersion.DirectoryVersionId] <- normalizeAnnotationPath directoryVersion.RelativePath
 
-                    if file.IsSome && isOnPath relativePath then
-                        files[directoryVersion.DirectoryVersionId] <- file
+                match file with
+                | None -> ()
+                | Some fileVersion ->
+                    // Remember the DirectoryVersion that holds the file, then its parent, and so on up to the root.
+                    let mutable holder =
+                        listing
+                        |> Array.tryFind (fun dto -> dto.DirectoryVersion.Files |> Seq.exists isAtPath)
+
+                    while holder.IsSome do
+                        let holderId = holder.Value.DirectoryVersion.DirectoryVersionId
+                        files[holderId] <- fileVersion
+
+                        holder <-
+                            listing
+                            |> Array.tryFind (fun dto -> dto.DirectoryVersion.Directories.Contains holderId)
 
                 return file
             }
@@ -985,12 +1007,12 @@ module Branch =
                         return ValueNone
             }
 
-        /// Follows the path down from one DirectoryVersion, which may already be in hand. ValueNone means the reads made
-        /// can't decide, and only a certain answer is remembered.
-        let rec findBelow directoryVersionId (inHand: DirectoryVersion voption) : Task<FileVersion option voption> =
+        /// Looks for the file in one DirectoryVersion, which may already be in hand, and then down the path. None means the
+        /// walk didn't find it, not that the tree lacks it.
+        let rec findBelow directoryVersionId (inHand: DirectoryVersion voption) : Task<FileVersion option> =
             task {
                 match files.TryGetValue directoryVersionId with
-                | true, file -> return ValueSome file
+                | true, file -> return Some file
                 | false, _ ->
                     let! directoryVersion =
                         if inHand.IsSome then
@@ -998,22 +1020,20 @@ module Branch =
                         else
                             readDirectoryVersion directoryVersionId
 
-                    let! found =
-                        match directoryVersion with
-                        | ValueNone -> Task.FromResult ValueNone
-                        | ValueSome directoryVersion when normalizeAnnotationPath directoryVersion.RelativePath = parentPath ->
-                            directoryVersion.Files
-                            |> Seq.tryFind isAtPath
-                            |> ValueSome
-                            |> Task.FromResult
-                        | ValueSome directoryVersion -> findInChildren directoryVersion
+                    match directoryVersion with
+                    | ValueNone -> return None
+                    | ValueSome directoryVersion ->
+                        let! found =
+                            match directoryVersion.Files |> Seq.tryFind isAtPath with
+                            | Some file -> Task.FromResult(Some file)
+                            | None -> findInChildren directoryVersion
 
-                    if found.IsSome then files[directoryVersionId] <- found.Value
-                    return found
+                        if found.IsSome then files[directoryVersionId] <- found.Value
+                        return found
             }
 
-        /// Picks the child on the way to the path, reading the children not seen yet only when no known child is it.
-        and findInChildren (directoryVersion: DirectoryVersion) : Task<FileVersion option voption> =
+        /// Follows the child on the way to the path, reading the children not seen yet only when no known child is it.
+        and findInChildren (directoryVersion: DirectoryVersion) : Task<FileVersion option> =
             task {
                 let knownChild =
                     directoryVersion.Directories
@@ -1030,24 +1050,22 @@ module Branch =
                         |> Seq.filter (relativePaths.ContainsKey >> not)
                         |> Seq.toArray
 
-                    let mutable certain = unseen.Length <= readsLeft
                     let mutable next: DirectoryVersion voption = ValueNone
-                    let mutable index = 0
+                    // More unseen children than reads left means the walk may read them all for nothing.
+                    let mutable index = if unseen.Length <= readsLeft then 0 else unseen.Length
 
-                    while certain && next.IsNone && index < unseen.Length do
+                    while next.IsNone && index < unseen.Length do
                         match! readDirectoryVersion unseen[index] with
-                        | ValueNone -> certain <- false
+                        | ValueNone -> index <- unseen.Length
                         | ValueSome child ->
                             let relativePath = normalizeAnnotationPath child.RelativePath
                             relativePaths[child.DirectoryVersionId] <- relativePath
                             if isOnPath relativePath then next <- ValueSome child
-
-                        index <- index + 1
+                            index <- index + 1
 
                     match next with
                     | ValueSome child -> return! findBelow child.DirectoryVersionId next
-                    | ValueNone when certain -> return ValueSome None
-                    | ValueNone -> return ValueNone
+                    | ValueNone -> return None
             }
 
         /// Finds the file at the path in the tree of the Reference being annotated. This reads the whole listing.
@@ -1059,7 +1077,7 @@ module Branch =
                 let! found =
                     task {
                         try
-                            if readsDirectoryVersions then
+                            if readsDirectoryVersions && lastListingHadFile then
                                 readsLeft <- maxDirectoryVersionReads
                                 let! found = findBelow referenceDto.DirectoryId ValueNone
 
@@ -1073,16 +1091,14 @@ module Branch =
                                 readsDirectoryVersions <- requestsSaved > -maxExtraRequests
                                 return found
                             else
-                                return ValueNone
+                                return None
                         with
                         | _ ->
                             readsDirectoryVersions <- false
-                            return ValueNone
+                            return None
                     }
 
-                match found with
-                | ValueSome file -> return file
-                | ValueNone -> return! findInListing referenceDto
+                if found.IsSome then return found else return! findInListing referenceDto
             }
 
         /// Reads the verified text bytes of a file at the path, once for each distinct content.
@@ -1090,12 +1106,12 @@ module Branch =
             task {
                 let key = contentKey fileVersion
 
-                match contents.TryGetValue key with
+                match (if key.IsSome then contents.TryGetValue key.Value else (false, null)) with
                 | true, bytes -> return Ok bytes
                 | false, _ ->
                     match! AnnotationMaterialization.materializeTargetText repositoryDto path fileVersion correlationId cancellationToken with
                     | Ok materialized ->
-                        contents[key] <- materialized.Bytes
+                        if key.IsSome then contents[key.Value] <- materialized.Bytes
                         return Ok materialized.Bytes
                     | Error error -> return Error error
             }
