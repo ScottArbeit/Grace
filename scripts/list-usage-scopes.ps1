@@ -185,7 +185,7 @@ function Invoke-UsageScopeListing {
 
     $deleted = @($repositories | Where-Object { $null -ne $_.DeletedAt }).Count
     Write-Host "Saved $($repositories.Count) Repositories, $deleted of them deleted, to '$destination'. None of them is compared."
-    if ($erased -gt 0) { Write-Host "$erased more records belonged to permanently deleted Repositories and no longer name them." }
+    if ($erased -gt 0) { Write-Host "Records left by permanently deleted Repositories, which no longer name them: $erased." }
     if ($repositories.Count -eq 0) { Write-Host 'The listing found no Repositories. Check the server and the Owner IDs.' }
     if ($missing.Count -gt 0) { Write-Host "These Owners have no Repositories, or don't exist: $($missing -join ', ')." }
 
