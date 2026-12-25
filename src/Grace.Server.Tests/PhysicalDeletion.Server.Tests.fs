@@ -1654,7 +1654,7 @@ type PhysicalDeletionAspireTests() =
                 $"deleted at {deletedAt:o}; days={logicalDeleteDays}; reminders (created, due)={String.Join(',', reminderTimes)}"
 
             let! resentStarts = peekRetentionStartsAsync state state.ServiceBusTestSubscription deleteCorrelationId
-            let deletedAtText = formatInstantExtended deletion.Metadata.Timestamp
+            let deletedAtText = NodaTime.Text.InstantPattern.ExtendedIso.Format deletion.Metadata.Timestamp
 
             named
                 "resends-carry-the-branch-delete-time"
