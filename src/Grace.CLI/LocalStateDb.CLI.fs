@@ -167,6 +167,14 @@ module LocalStateDb =
         cmd.CommandText <- sql
         cmd.ExecuteNonQuery() |> ignore
 
+    /// Rolls back after a failed write without replacing the error that the caller is about to raise.
+    /// SQLite can cancel the transaction itself, for example when the disk is full, and ROLLBACK then fails because no transaction is active.
+    let private rollbackAfterFailure (connection: SqliteConnection) =
+        try
+            executeNonQuery connection "ROLLBACK;"
+        with
+        | _ -> ()
+
     /// Executes a reusable command workflow.
     let private executePragma (connection: SqliteConnection) (sql: string) =
         use cmd = connection.CreateCommand()
@@ -3575,7 +3583,7 @@ module LocalStateDb =
                             return committedRevision
                         with
                         | ex ->
-                            executeNonQuery connection "ROLLBACK;"
+                            rollbackAfterFailure connection
                             return raise ex
                     finally
                         connection.Dispose()
@@ -3774,7 +3782,7 @@ module LocalStateDb =
                             return ()
                         with
                         | ex ->
-                            executeNonQuery connection "ROLLBACK;"
+                            rollbackAfterFailure connection
                             return raise ex
                     })
 
@@ -3871,7 +3879,7 @@ module LocalStateDb =
                             return ()
                         with
                         | ex ->
-                            executeNonQuery connection "ROLLBACK;"
+                            rollbackAfterFailure connection
                             return raise ex
                     })
 
@@ -4159,7 +4167,7 @@ module LocalStateDb =
                             | value -> invalidOp $"Invalid Working Directory Update completion state '{value}'."
                         with
                         | ex ->
-                            executeNonQuery connection "ROLLBACK;"
+                            rollbackAfterFailure connection
                             return raise ex
                     })
         }
@@ -4203,7 +4211,7 @@ module LocalStateDb =
                             executeNonQuery connection "COMMIT;"
                         with
                         | ex ->
-                            executeNonQuery connection "ROLLBACK;"
+                            rollbackAfterFailure connection
                             return raise ex
                     })
         }
@@ -4273,7 +4281,7 @@ module LocalStateDb =
                                 executeNonQuery connection "COMMIT;"
                             with
                             | ex ->
-                                executeNonQuery connection "ROLLBACK;"
+                                rollbackAfterFailure connection
                                 return raise ex
                         finally
                             connection.Dispose()
@@ -4440,7 +4448,7 @@ module LocalStateDb =
                                 return committedRevision
                             with
                             | ex ->
-                                executeNonQuery connection "ROLLBACK;"
+                                rollbackAfterFailure connection
                                 return raise ex
                         finally
                             connection.Dispose()

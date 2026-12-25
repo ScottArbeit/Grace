@@ -4540,6 +4540,144 @@ module LocalStateDbTests =
                 |> should equal revisionBeforeFailure
             })
 
+    /// Runs a test against a new temporary database without reading or replacing the current Grace configuration.
+    let private withStandaloneDatabase (action: GraceConfiguration -> Task<unit>) =
+        task {
+            let root = Path.Combine(Path.GetTempPath(), $"grace-tests-{Guid.NewGuid()}")
+            let configuration = GraceConfiguration()
+            configuration.OwnerId <- Guid.NewGuid()
+            configuration.OrganizationId <- Guid.NewGuid()
+            configuration.RepositoryId <- Guid.NewGuid()
+            configuration.BranchId <- Guid.NewGuid()
+            configuration.GraceStatusFile <- Path.Combine(root, Constants.GraceLocalStateDbFileName)
+
+            try
+                do! action configuration
+            finally
+                SqliteConnection.ClearAllPools()
+                if Directory.Exists(root) then Directory.Delete(root, true)
+        }
+
+    /// Reads every row of every table, so a comparison detects any change to the stored data.
+    let private readAllRows (dbPath: string) =
+        use connection = openRawConnection dbPath
+
+        let tables =
+            use command = connection.CreateCommand()
+            command.CommandText <- "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name;"
+            use reader = command.ExecuteReader()
+
+            [|
+                while reader.Read() do
+                    reader.GetString(0)
+            |]
+
+        [|
+            for table in tables do
+                use command = connection.CreateCommand()
+                command.CommandText <- $"SELECT * FROM \"{table}\" ORDER BY 1, 2;"
+                use reader = command.ExecuteReader()
+
+                while reader.Read() do
+                    let values = Array.init reader.FieldCount (fun index -> $"{reader.GetValue(index)}")
+                    let row = String.Join("|", values)
+                    $"{table}: {row}"
+        |]
+
+    /// Verifies that a write reports SQLite's own error, and changes nothing, when SQLite has already cancelled the transaction.
+    [<TestCase("replace status", "AFTER INSERT ON meta WHEN NEW.key = 'LocalStatusRevision'")>]
+    [<TestCase("update status", "AFTER INSERT ON meta WHEN NEW.key = 'LocalStatusRevision'")>]
+    [<TestCase("update object cache", "AFTER INSERT ON object_cache_directory_files")>]
+    [<TestCase("remove from object cache", "AFTER DELETE ON object_cache_directories")>]
+    [<TestCase("establish remote Reference boundary", "AFTER INSERT ON remote_reference_boundaries")>]
+    [<TestCase("advance remote Reference boundary", "AFTER UPDATE ON remote_reference_boundaries")>]
+    [<TestCase("finish working directory update", "AFTER UPDATE ON working_directory_update_completions")>]
+    let ``a write reports the original error when SQLite cancels the transaction`` (write: string) (triggerEvent: string) =
+        withStandaloneDatabase (fun configuration ->
+            task {
+                let dbPath = configuration.GraceStatusFile
+                let rootId = Guid.NewGuid()
+                let sha256Hash = Sha256Hash(String.replicate 64 "a")
+                let blake3Hash = Blake3Hash(String.replicate 64 "b")
+                let status, rootDirectory = completionStatus configuration rootId sha256Hash blake3Hash 123L
+                let target, operation, completionDetails = completionTargetAndOperation configuration rootId sha256Hash blake3Hash
+
+                let boundary =
+                    { Grace.Types.Reference.ReferenceMaterializationBoundaryDto.Default with
+                        RepositoryId = configuration.RepositoryId
+                        BranchId = configuration.BranchId
+                        DirectoryId = rootId
+                        Sha256Hash = sha256Hash
+                        Blake3Hash = blake3Hash
+                        EventCursor = "cursor-before"
+                    }
+
+                let! _ = LocalStateDb.replaceStatusSnapshotWithRemoteReferenceBoundary dbPath status boundary CancellationToken.None
+                let! _ = LocalStateDb.commitWorkingDirectoryUpdateCompletion dbPath status [ rootDirectory ] completionDetails target operation
+
+                let changedStatus = { status with LastSuccessfulFileUpload = Instant.FromUnixTimeTicks(999L) }
+                let lastWrite = DateTime(2024, 1, 2, 3, 4, 5, DateTimeKind.Utc)
+                let file = createFileVersion "src/file.txt" "file-hash" false 1L (Instant.FromUnixTimeTicks(999L)) lastWrite
+                let sourceDirectory = createDirectoryVersion configuration (Guid.NewGuid()) "src" "src-hash" [||] [| file |] file.Size lastWrite
+
+                let runWrite () : Task =
+                    match write with
+                    | "replace status" -> LocalStateDb.replaceStatusSnapshot dbPath changedStatus
+                    | "update status" -> LocalStateDb.applyStatusIncremental dbPath changedStatus Seq.empty Seq.empty
+                    | "update object cache" -> LocalStateDb.upsertObjectCache dbPath [ sourceDirectory ]
+                    | "remove from object cache" -> LocalStateDb.removeObjectCacheDirectory dbPath rootId
+                    | "establish remote Reference boundary" ->
+                        LocalStateDb.establishRemoteReferenceBoundaryIfAbsent dbPath status { boundary with BranchId = Guid.NewGuid() } CancellationToken.None
+                    | "advance remote Reference boundary" ->
+                        LocalStateDb.advanceRemoteReferenceBoundaryCursor dbPath boundary { boundary with EventCursor = "cursor-after" } CancellationToken.None
+                    | "finish working directory update" -> LocalStateDb.finalizeWorkingDirectoryUpdateCompletion dbPath target operation
+                    | unknown -> invalidArg (nameof write) $"Unknown write '{unknown}'."
+
+                do
+                    use connection = openRawConnection dbPath
+                    executeNonQuery connection $"CREATE TRIGGER cancel_transaction {triggerEvent} BEGIN SELECT RAISE(ROLLBACK, 'original failure'); END;"
+
+                let rowsBefore = readAllRows dbPath
+                let! failure = Assert.ThrowsAsync<SqliteException>(Func<Task>(runWrite))
+
+                Assert.That(failure.Message, Does.Contain("original failure"))
+                Assert.That(readAllRows dbPath, Is.EqualTo<string array>(rowsBefore))
+
+                // The same write must succeed once the cause is gone, which also shows the trigger caused the failure.
+                do
+                    use connection = openRawConnection dbPath
+                    executeNonQuery connection "DROP TRIGGER cancel_transaction;"
+
+                do! runWrite ()
+                Assert.That(readAllRows dbPath, Is.Not.EqualTo<string array>(rowsBefore))
+            })
+
+    /// Verifies that each verbose local database log line closes the parenthesis around its time and level.
+    [<Test>]
+    let ``verbose log lines put the time and level in matching parentheses`` () =
+        withStandaloneDatabase (fun configuration ->
+            task {
+                let originalOut = Console.Out
+                use output = new StringWriter()
+
+                try
+                    Console.SetOut(output)
+                    LocalStateDb.setVerbose true
+                    do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
+                finally
+                    LocalStateDb.setVerbose false
+                    configureVerboseLogging ()
+                    Console.SetOut(originalOut)
+
+                let lines =
+                    output
+                        .ToString()
+                        .Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries)
+
+                Assert.That(lines, Is.Not.Empty)
+                Assert.That(lines, Has.All.Matches(@"^\([^()]+ LogLevel\.Verbose\) \S"))
+            })
+
     /// Verifies that concurrent ensure db initialized calls do not deadlock or corrupt.
     [<Test>]
     let ``concurrent ensureDbInitialized calls do not deadlock or corrupt`` () =
