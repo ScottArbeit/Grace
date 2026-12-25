@@ -102,6 +102,42 @@ module CacheArtifactStoreTestSupport =
         | "terminal-success-publication", _ -> "Hit"
         | _ -> "Absent"
 
+/// Holds an open file inside the only staging directory so Windows refuses to delete that directory.
+type private StagingDeleteBlocker(managedRoot: string) =
+    let stagingRoot = Path.Combine(managedRoot, "staging")
+    let mutable held: FileStream option = None
+
+    /// Opens the blocking file once the operation has created its staging directory.
+    member _.Hold() =
+        if held.IsNone then
+            let operationDirectory =
+                Directory.GetDirectories(stagingRoot)
+                |> Array.exactlyOne
+
+            held <- Some(new FileStream(Path.Combine(operationDirectory, "held.tmp"), FileMode.CreateNew, FileAccess.Write, FileShare.None))
+
+    /// Closes the blocking file so a later cleanup can succeed.
+    member _.Release() =
+        held
+        |> Option.iter (fun stream -> stream.Dispose())
+
+        held <- None
+
+    interface IDisposable with
+        member this.Dispose() = this.Release()
+
+/// Runs one action at the first read, then supplies the payload or throws the action's exception.
+type private FirstReadStream(bytes: byte array, onFirstRead: unit -> unit) =
+    inherit MemoryStream(bytes, false)
+    let mutable started = false
+
+    override _.Read(buffer: byte array, offset: int, count: int) =
+        if not started then
+            started <- true
+            onFirstRead ()
+
+        ``base``.Read(buffer, offset, count)
+
 /// Distinguishes the three finite expected results for conflict-control inputs.
 type private ConflictControlExpectation =
     | ShouldConflict
@@ -175,6 +211,68 @@ type CacheArtifactStoreTests() =
             match CacheArtifactStore.publishStaged artifacts secondStaged with
             | Hit _ -> ()
             | outcome -> Assert.Fail($"Expected the duplicate publisher to converge on the exact hit, got {outcome}.")
+        finally
+            CacheArtifactStoreTestSupport.closeSession databasePath store
+
+    /// Confirms a staging directory that cannot be deleted yet changes no caller's result and is removed by a later operation.
+    [<Platform("Win")>]
+    [<TestCase("published")>]
+    [<TestCase("hash-mismatch")>]
+    [<TestCase("source-failure")>]
+    member _.``failed staging cleanup preserves results and is retried later``(caseName: string) =
+        let databasePath, managedRoot, store, artifacts = CacheArtifactStoreTestSupport.createSession ()
+        let tuple = CacheArtifactStoreTestSupport.createTuple $"cleanup-{caseName}" CacheArtifactStoreTestSupport.payload
+        let other = CacheArtifactStoreTestSupport.createTuple $"cleanup-{caseName}-other" CacheArtifactStoreTestSupport.payload
+
+        try
+            use blocker = new StagingDeleteBlocker(managedRoot)
+
+            match caseName with
+            | "published" ->
+                use input = CacheArtifactStoreTestSupport.source CacheArtifactStoreTestSupport.payload
+
+                let staged =
+                    CacheArtifactStore.stage artifacts tuple input
+                    |> CacheArtifactStoreTestSupport.requireStaged
+
+                blocker.Hold()
+
+                CacheArtifactStore.publishStaged artifacts staged
+                |> CacheArtifactStoreTestSupport.requireOutcome Filled
+            | "hash-mismatch" ->
+                use input = new FirstReadStream(Array.append CacheArtifactStoreTestSupport.payload [| 0uy |], blocker.Hold)
+
+                match CacheArtifactStore.stage artifacts tuple input with
+                | Error message -> Assert.That(message, Does.Contain("BLAKE3"))
+                | Ok _ -> Assert.Fail("Mismatched bytes were accepted.")
+            | _ ->
+                use input =
+                    new FirstReadStream(
+                        CacheArtifactStoreTestSupport.payload,
+                        fun () ->
+                            blocker.Hold()
+                            raise (InvalidDataException("source failed"))
+                    )
+
+                Assert.Throws<InvalidDataException>(
+                    Action (fun () ->
+                        CacheArtifactStore.stage artifacts tuple input
+                        |> ignore)
+                )
+                |> ignore
+
+            // The leftover directory must not fail an unrelated operation while it is still held open.
+            CacheArtifactStore.inspect artifacts other
+            |> CacheArtifactStoreTestSupport.requireOutcome Absent
+
+            Assert.That(Directory.GetFileSystemEntries(Path.Combine(managedRoot, "staging")), Is.Not.Empty)
+
+            blocker.Release()
+
+            CacheArtifactStore.inspect artifacts other
+            |> CacheArtifactStoreTestSupport.requireOutcome Absent
+
+            Assert.That(Directory.GetFileSystemEntries(Path.Combine(managedRoot, "staging")), Is.Empty)
         finally
             CacheArtifactStoreTestSupport.closeSession databasePath store
 
