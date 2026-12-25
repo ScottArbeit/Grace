@@ -756,20 +756,21 @@ type DependencyExitDuringStartTests() =
     let healthy = snapshot KnownResourceStates.Running Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Healthy
     let exited = snapshot KnownResourceStates.Exited Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Unhealthy
 
-    /// Announces that a resource is about to start while SQL Server and its database are in the given states. The resource
-    /// waits for both when `waits` is true. `act` gets the start, a way to publish a new state by resource name, and
-    /// whether the handler after the guard ran. Aspire's own wait is such a later handler.
+    /// Announces that a resource is about to start while SQL Server and its database are in the given states. When `waits` is
+    /// true, the resource calls WaitFor on the database only, as the AppHost does. Aspire then has to add the wait for SQL
+    /// Server, the database's parent, or an exit of SQL Server alone goes unnoticed. `act` gets the start, a way to publish
+    /// a new state by resource name, and whether the handler after the guard ran. Aspire's own wait is such a later handler.
     let duringStartAsync waits sqlState databaseState (act: Task -> (string -> CustomResourceSnapshot -> Task) -> (unit -> bool) -> Task<unit>) =
         task {
             let builder = DistributedApplication.CreateBuilder(DistributedApplicationOptions(DisableDashboard = true))
-            let sql = builder.AddContainer("operations-sql", "synthetic")
-            let database = builder.AddContainer("operations", "synthetic")
+            let sql = builder.AddSqlServer("operations-sql")
+            let operations = sql.AddDatabase("operations", "GraceOperations")
             let server = builder.AddContainer("grace-server", "synthetic")
 
             if waits then
-                for dependency in [ sql; database ] do
-                    server.WithAnnotation(WaitAnnotation(dependency.Resource, WaitType.WaitUntilHealthy))
-                    |> ignore
+                // F# can't pass a database's builder as the IResourceBuilder<IResource> that WaitFor takes.
+                server.WaitFor(builder.CreateResourceBuilder<IResource>(operations.Resource))
+                |> ignore
 
             AspireTestHost.failStartWhenDependencyExits builder
 
@@ -786,11 +787,8 @@ type DependencyExitDuringStartTests() =
                 Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService<ResourceNotificationService>(app.Services)
 
             let publish name state =
-                let resource =
-                    [ sql; database ]
-                    |> List.find (fun candidate -> candidate.Resource.Name = name)
-
-                notifications.PublishUpdateAsync(resource.Resource, Func<_, _>(fun _ -> state))
+                let resource: IResource = if name = sql.Resource.Name then sql.Resource else operations.Resource
+                notifications.PublishUpdateAsync(resource, Func<_, _>(fun _ -> state))
 
             do! publish "operations-sql" sqlState
             do! publish "operations" databaseState
