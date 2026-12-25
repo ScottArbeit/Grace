@@ -46,8 +46,6 @@ module WorkItem =
 
     let log = ApplicationContext.loggerFactory.CreateLogger("WorkItem.Server")
 
-    let activitySource = new ActivitySource("WorkItem")
-
     /// Loads a PromotionSet only when the current caller may observe its private workflow state.
     let private tryGetObservablePromotionSet (context: HttpContext) repositoryId correlationId promotionSetId =
         task {
@@ -199,7 +197,6 @@ module WorkItem =
             let parameterDictionary = Dictionary<string, obj>()
 
             try
-                use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
                 let! parameters = context |> parse<'T>
                 parameterDictionary.AddRange(getParametersAsDictionary parameters)
 
@@ -321,7 +318,6 @@ module WorkItem =
         (query: QueryResult<IWorkItemActor, 'U>)
         =
         task {
-            use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let parameterDictionary = getParametersAsDictionary parameters
@@ -1006,7 +1002,6 @@ module WorkItem =
     let AddSummary: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                use activity = activitySource.StartActivity("AddSummary", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
 
@@ -1179,7 +1174,6 @@ module WorkItem =
     let Create: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                use activity = activitySource.StartActivity("Create", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
                 let! parameters = context |> parse<CreateWorkItemParameters>
@@ -1918,7 +1912,6 @@ module WorkItem =
     let GetLinks: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                use activity = activitySource.StartActivity("GetLinks", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
                 let! parameters = context |> parse<GetWorkItemLinksParameters>
@@ -1988,7 +1981,6 @@ module WorkItem =
     let ListAttachments: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                use activity = activitySource.StartActivity("ListAttachments", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
 
@@ -2074,7 +2066,6 @@ module WorkItem =
     let ShowAttachment: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                use activity = activitySource.StartActivity("ShowAttachment", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
                 let! parameters = context |> parse<ShowWorkItemAttachmentParameters>
@@ -2169,7 +2160,6 @@ module WorkItem =
     let DownloadAttachment: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                use activity = activitySource.StartActivity("DownloadAttachment", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
 
@@ -2757,7 +2747,6 @@ module WorkItem =
     let RemoveArtifactTypeLinks: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                use activity = activitySource.StartActivity("RemoveArtifactTypeLinks", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
 

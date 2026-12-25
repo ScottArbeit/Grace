@@ -33,7 +33,6 @@ open Microsoft.Extensions.Logging
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
-open System.Diagnostics
 open System.Globalization
 open System.Linq
 open System.Text.Json
@@ -242,8 +241,6 @@ module Branch =
 
     /// Represents validations used by Grace Server APIs and background services.
     type Validations<'T when 'T :> BranchParameters> = 'T -> ValueTask<Result<unit, BranchError>> array
-
-    let activitySource = new ActivitySource("Branch")
 
     /// Implements branch logger for the server request pipeline.
     let private branchLogger () = ApplicationContext.loggerFactory.CreateLogger("Branch.Server")
@@ -1288,7 +1285,6 @@ module Branch =
 
             try
                 let commandName = context.Items["Command"] :?> string
-                use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
                 let! parameters = context |> parse<'T>
                 parameterDictionary.AddRange(getParametersAsDictionary parameters)
 
@@ -1657,7 +1653,6 @@ module Branch =
         (query: QueryResult<IBranchActor, 'U>)
         =
         task {
-            use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let parameterDictionary = getParametersAsDictionary parameters

@@ -17,7 +17,6 @@ open Microsoft.AspNetCore.Http
 open NodaTime
 open System
 open System.Collections.Generic
-open System.Diagnostics
 open System.Security.Cryptography
 open System.Text
 open System.Threading.Tasks
@@ -28,8 +27,6 @@ open Grace.Types.Usage
 
 /// Contains Grace Server artifact behavior and supporting helpers.
 module Artifact =
-    let activitySource = new ActivitySource("Artifact")
-
     /// Places uploaded artifact content under a time-partitioned blob key based on its creation timestamp.
     let internal buildBlobPath (createdAt: Instant) (artifactId: ArtifactId) =
         let utc = createdAt.ToDateTimeUtc()
@@ -102,7 +99,6 @@ module Artifact =
     let Create: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                use activity = activitySource.StartActivity("Create", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
                 let! parameters = context |> parse<CreateArtifactParameters>
@@ -197,7 +193,6 @@ module Artifact =
     let GetDownloadUri (artifactId: Guid) : HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                use activity = activitySource.StartActivity("GetDownloadUri", ActivityKind.Server)
                 let correlationId = getCorrelationId context
 
                 match parseGuidQueryParameter context "ownerId" ArtifactError.InvalidOwnerId with

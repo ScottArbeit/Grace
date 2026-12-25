@@ -31,7 +31,6 @@ open Microsoft.Extensions.Logging
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
-open System.Diagnostics
 open System.Text
 open System.Text.Json
 open System.Security.Claims
@@ -48,8 +47,6 @@ module DirectoryVersion =
     /// Represents validations used by Grace Server APIs and background services.
     type Validations<'T when 'T :> DirectoryVersionParameters> = 'T -> ValueTask<Result<unit, DirectoryVersionError>> array
     //type QueryResult<'T, 'U when 'T :> DirectoryParameters> = 'T -> int -> IDirectoryVersionActor ->Task<'U>
-
-    let activitySource = new ActivitySource("DirectoryVersion")
 
     /// Checks whether a version hash matches a caller-supplied prefix.
     let private hashMatchesPrefix (hashPrefix: string) (candidateHash: string) =
@@ -717,7 +714,6 @@ module DirectoryVersion =
         =
         task {
             try
-                use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
                 let! parameters = context |> parse<'T>
                 let validationsWithOrigins = validations parameters
                 let validationResults = validationsWithOrigins |> Array.map snd
@@ -836,7 +832,6 @@ module DirectoryVersion =
         (respond: HttpContext -> GraceReturnValue<'U> -> Task<HttpContext option>)
         =
         task {
-            use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
             let correlationId = getCorrelationId context
             let repositoryId = Guid.Parse(parameters.RepositoryId)
 

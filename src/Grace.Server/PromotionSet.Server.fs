@@ -22,15 +22,12 @@ open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
 open System
 open System.Collections.Generic
-open System.Diagnostics
 open System.Threading.Tasks
 
 /// Contains Grace Server promotion set behavior and supporting helpers.
 module PromotionSet =
     /// Represents validations used by Grace Server APIs and background services.
     type Validations<'T when 'T :> PromotionSetParameters> = 'T -> ValueTask<Result<unit, QueueError>> array
-
-    let activitySource = new ActivitySource("PromotionSet")
 
     /// Treats `new` as an empty promotion-set id and otherwise requires a valid GUID.
     let private parsePromotionSetIdOrNew (rawPromotionSetId: string) =
@@ -386,7 +383,6 @@ module PromotionSet =
         (command: PromotionSetCommand)
         =
         task {
-            use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let metadata = createMetadata context

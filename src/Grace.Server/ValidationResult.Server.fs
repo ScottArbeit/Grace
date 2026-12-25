@@ -15,13 +15,10 @@ open Grace.Types.Validation
 open Microsoft.AspNetCore.Http
 open System
 open System.Collections.Generic
-open System.Diagnostics
 open System.Threading.Tasks
 
 /// Contains Grace Server validation result behavior and supporting helpers.
 module ValidationResult =
-    let activitySource = new ActivitySource("ValidationResult")
-
     /// Implements has promotion set scope for the server request pipeline.
     let internal hasPromotionSetScope (promotionSetId: string) = not (String.IsNullOrWhiteSpace promotionSetId)
 
@@ -93,7 +90,6 @@ module ValidationResult =
     let Record: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                use activity = activitySource.StartActivity("Record", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
 

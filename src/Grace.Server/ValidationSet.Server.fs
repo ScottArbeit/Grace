@@ -16,15 +16,12 @@ open Microsoft.AspNetCore.Http
 open NodaTime
 open System
 open System.Collections.Generic
-open System.Diagnostics
 open System.Threading.Tasks
 
 /// Contains Grace Server validation set behavior and supporting helpers.
 module ValidationSet =
     /// Represents validations used by Grace Server APIs and background services.
     type Validations<'T when 'T :> ValidationParameters> = 'T -> ValueTask<Result<unit, ValidationSetError>> array
-
-    let activitySource = new ActivitySource("ValidationSet")
 
     /// Reads the authenticated principal name for validation-set audit metadata.
     let private getPrincipal (context: HttpContext) =
@@ -61,7 +58,6 @@ module ValidationSet =
         (command: ValidationSetCommand)
         =
         task {
-            use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let metadata = createMetadata context
