@@ -686,7 +686,8 @@ module Maintenance =
                 if not directoryVersionErrors.IsEmpty then
                     AnsiConsole.MarkupLine($"[{Colors.Error}]Directory version batches that failed to upload: {directoryVersionErrors.Count}.[/]")
 
-                if not succeeded then AnsiConsole.MarkupLine($"[{Colors.Error}]{UploadRetryGuidance}[/]")
+                if not succeeded then
+                    AnsiConsole.MarkupLine($"[{Colors.Error}]{UploadRetryGuidance}[/]")
 
                 // Minimal and Silent have always failed when the repository has no storage provider. Normal and Verbose haven't.
                 let missingProviderFails =
