@@ -411,6 +411,16 @@ module AspireTestHost =
     /// Captures process result values used by the test suite.
     type internal ProcessResult = { ExitCode: int option; StdOut: string; StdErr: string; TimedOut: bool; Error: string option }
 
+    /// Labels what a process wrote to each of its streams, and leaves out a stream it wrote nothing to.
+    let private formatProcessOutput (result: ProcessResult) =
+        [
+            if not (String.IsNullOrWhiteSpace result.StdOut) then
+                $"stdout:{Environment.NewLine}{result.StdOut.TrimEnd()}"
+            if not (String.IsNullOrWhiteSpace result.StdErr) then
+                $"stderr:{Environment.NewLine}{result.StdErr.TrimEnd()}"
+        ]
+        |> String.concat Environment.NewLine
+
     /// Formats a failed process result with its bounded diagnostics.
     let private formatProcessFailure (label: string) (result: ProcessResult) =
         if result.TimedOut then
@@ -421,14 +431,7 @@ module AspireTestHost =
                 |> Option.map string
                 |> Option.defaultValue "<unknown>"
 
-            let details =
-                [
-                    if not (String.IsNullOrWhiteSpace result.StdOut) then
-                        $"stdout:{Environment.NewLine}{result.StdOut.TrimEnd()}"
-                    if not (String.IsNullOrWhiteSpace result.StdErr) then
-                        $"stderr:{Environment.NewLine}{result.StdErr.TrimEnd()}"
-                ]
-                |> String.concat Environment.NewLine
+            let details = formatProcessOutput result
 
             match result.Error with
             | Some errorMessage -> $"{label} failed: {errorMessage}"
@@ -460,8 +463,9 @@ module AspireTestHost =
                     raise (AggregateException("The isolated Aspire measurement host did not clean up completely.", failures))
             }
 
-    /// Runs process with the configured test context.
-    let private runProcessAsync (fileName: string) (arguments: string) (timeout: TimeSpan) =
+    /// Runs a process and captures everything it writes. If it hasn't exited and closed both of its streams within
+    /// `timeout`, stops it and the processes it started.
+    let internal runProcessAsync (fileName: string) (arguments: string) (timeout: TimeSpan) =
         task {
             try
                 let startInfo = ProcessStartInfo(fileName, arguments)
@@ -476,10 +480,13 @@ module AspireTestHost =
                 if not (proc.Start()) then
                     return { ExitCode = None; StdOut = ""; StdErr = ""; TimedOut = false; Error = Some "Failed to start process." }
                 else
-                    let waitTask = proc.WaitForExitAsync()
-                    let! completed = Task.WhenAny(waitTask, Task.Delay(timeout))
+                    // Read while the process runs. One that fills a pipe nobody reads waits forever.
+                    let stdOut = proc.StandardOutput.ReadToEndAsync()
+                    let stdErr = proc.StandardError.ReadToEndAsync()
+                    let finished = Task.WhenAll(stdOut, stdErr, proc.WaitForExitAsync())
+                    let! completed = Task.WhenAny(finished, Task.Delay(timeout))
 
-                    if completed <> waitTask then
+                    if completed <> finished then
                         try
                             proc.Kill(true)
                         with
@@ -487,8 +494,9 @@ module AspireTestHost =
 
                         return { ExitCode = None; StdOut = ""; StdErr = ""; TimedOut = true; Error = None }
                     else
-                        let! stdOut = proc.StandardOutput.ReadToEndAsync()
-                        let! stdErr = proc.StandardError.ReadToEndAsync()
+                        do! finished
+                        let! stdOut = stdOut
+                        let! stdErr = stdErr
 
                         return { ExitCode = Some proc.ExitCode; StdOut = stdOut; StdErr = stdErr; TimedOut = false; Error = None }
             with
@@ -712,10 +720,11 @@ module AspireTestHost =
             return snapshots |> String.concat Environment.NewLine
         }
 
-    /// Tries to resolve get docker diagnostics without failing the caller.
-    let private tryGetDockerDiagnosticsAsync () =
+    /// Lists the containers Docker knows and the last 200 log lines of each container that `runId` owns. `runDockerAsync`
+    /// runs one Docker CLI command, given its arguments and its time limit.
+    let internal describeDockerContainersAsync (runDockerAsync: string -> TimeSpan -> Task<ProcessResult>) (runId: string option) =
         task {
-            let! psResult = runProcessAsync "docker" "ps -a --format \"{{.ID}} {{.Names}}\"" (TimeSpan.FromSeconds(10.0))
+            let! psResult = runDockerAsync "ps -a --format \"{{.ID}} {{.Names}}\"" (TimeSpan.FromSeconds(10.0))
 
             if psResult.TimedOut
                || psResult.ExitCode <> Some 0
@@ -743,7 +752,7 @@ module AspireTestHost =
 
                     // Attach only this run's container logs; other worktrees' runs may share the Docker host.
                     let ownContainers =
-                        match tryGetEnvironmentValue "GRACE_TEST_RUN_ID" with
+                        match runId with
                         | None -> [||]
                         | Some runId ->
                             let ownNames =
@@ -759,16 +768,17 @@ module AspireTestHost =
                         containers
                         |> Array.map (fun (id, name) ->
                             task {
-                                let! logResult = runProcessAsync "docker" $"logs --tail 200 {id}" (TimeSpan.FromSeconds(15.0))
+                                let! logResult = runDockerAsync $"logs --tail 200 {id}" (TimeSpan.FromSeconds(15.0))
 
                                 if logResult.TimedOut
                                    || logResult.ExitCode <> Some 0
                                    || logResult.Error.IsSome then
                                     return formatProcessFailure $"Docker logs ({name})" logResult
-                                else if String.IsNullOrWhiteSpace logResult.StdOut then
-                                    return $"Docker logs ({name}): <empty>"
                                 else
-                                    return $"Docker logs ({name}):{Environment.NewLine}{logResult.StdOut.TrimEnd()}"
+                                    // Docker writes what a container wrote to stderr to its own stderr.
+                                    match formatProcessOutput logResult with
+                                    | "" -> return $"Docker logs ({name}): <empty>"
+                                    | output -> return $"Docker logs ({name}):{Environment.NewLine}{output}"
                             })
 
                     let! logBlocks = Task.WhenAll(tasks)
@@ -776,6 +786,9 @@ module AspireTestHost =
                     let containersSummary = String.Join(Environment.NewLine, lines)
                     return $"Docker containers:{Environment.NewLine}{containersSummary}{Environment.NewLine}{String.Join(Environment.NewLine, logBlocks)}"
         }
+
+    /// Describes the containers on this machine, with the logs of the current run's containers.
+    let private tryGetDockerDiagnosticsAsync () = describeDockerContainersAsync (runProcessAsync "docker") (tryGetEnvironmentValue "GRACE_TEST_RUN_ID")
 
     let private waitForResourceHealthyWithProgressContextAsync
         (notificationService: ResourceNotificationService)
@@ -957,7 +970,12 @@ module AspireTestHost =
                 describe "AzureCosmosDBConnectionString" Constants.EnvironmentVariables.AzureCosmosDBConnectionString redactCosmosConnectionString
             ]
 
-        /// Reads the last 50 lines of the newest Grace.Server log file, or None when there is none to read.
+        /// Opens a log for reading that Grace.Server may still have open for writing.
+        let internal openLiveLog (path: string) =
+            new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite ||| FileShare.Delete))
+
+        /// Reads the last 50 lines of the newest Grace.Server log file, or None when there is no file. A file that can't be
+        /// read is reported by the kind of error alone.
         let tryGetLatestLogTail (logDirectory: string) =
             try
                 if Directory.Exists(logDirectory) then
@@ -969,7 +987,12 @@ module AspireTestHost =
                     match latest with
                     | None -> None
                     | Some path ->
-                        let lines = File.ReadAllLines(path)
+                        use reader = openLiveLog path
+
+                        let lines =
+                            Seq.initInfinite (fun _ -> reader.ReadLine())
+                            |> Seq.takeWhile (not << isNull)
+                            |> Seq.toArray
 
                         let tail =
                             lines
@@ -980,7 +1003,7 @@ module AspireTestHost =
                 else
                     None
             with
-            | _ -> None
+            | ex -> Some $"The latest Grace.Server log could not be read ({ex.GetType().Name})."
 
         /// Formats the failure raised when Grace.Server never reports healthy: its state, its environment, the last 20
         /// lines of its resource logs, and the tail of its newest log file.
@@ -1562,23 +1585,13 @@ module AspireTestHost =
                         do! Task.Delay(TimeSpan.FromSeconds(1.0))
         }
 
-    /// Waits for for grace server HTTP ready to become observable in the test host.
+    /// Waits until Grace.Server answers its health check. At the deadline, raises one timeout with the last answer or error.
     let internal waitForGraceServerHttpReadyAsync (client: HttpClient) (ct: CancellationToken) =
         task {
             let perRequestTimeout = getTimeout (TimeSpan.FromSeconds(10.0)) (TimeSpan.FromSeconds(20.0))
             let sw = Stopwatch.StartNew()
             let mutable attempt = 0
             let mutable lastError = String.Empty
-
-            /// Defines delay behavior for the surrounding tests used by the server integration aspire Test Host scenario.
-            let delayAsync () =
-                task {
-                    try
-                        do! Task.Delay(TimeSpan.FromSeconds(1.0), ct)
-                    with
-                    | :? OperationCanceledException when ct.IsCancellationRequested ->
-                        raise (TimeoutException($"Timed out waiting for Grace.Server HTTP readiness. Last error: {lastError}"))
-                }
 
             Console.WriteLine($"Waiting for Grace.Server HTTP readiness at {client.BaseAddress}...")
 
@@ -1601,13 +1614,16 @@ module AspireTestHost =
                         ready <- true
                     else
                         lastError <- $"Status {(int response.StatusCode)} {response.StatusCode}"
-                        do! delayAsync ()
                 with
-                | :? OperationCanceledException when ct.IsCancellationRequested ->
-                    raise (TimeoutException($"Timed out waiting for Grace.Server HTTP readiness. Last error: {lastError}"))
-                | ex ->
-                    lastError <- ex.Message
-                    do! delayAsync ()
+                | :? OperationCanceledException when ct.IsCancellationRequested -> ()
+                | ex -> lastError <- ex.Message
+
+                // The check at the top of the loop reports the deadline, whether it passes here or during the request.
+                if not ready then
+                    try
+                        do! Task.Delay(TimeSpan.FromSeconds(1.0), ct)
+                    with
+                    | :? OperationCanceledException when ct.IsCancellationRequested -> ()
         }
 
     /// Reports whether Aspire last saw Grace.Server in a state it doesn't leave on its own.
@@ -3118,8 +3134,7 @@ module AspireTestHost =
 
             match path with
             | Some path ->
-                use stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite ||| FileShare.Delete)
-                use reader = new StreamReader(stream)
+                use reader = FixtureDiagnostics.openLiveLog path
                 let! text = reader.ReadToEndAsync()
                 return text.Split('\n') |> Array.toList
             | None -> return []
