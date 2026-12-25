@@ -1349,7 +1349,7 @@ module Services =
         struct (file.LastWriteTimeUtc, size, file.Attributes.HasFlag FileAttributes.ReparsePoint)
 
     /// Says whether a scan must hash a file to know if it changed. An equal write time and size mean it is unchanged, except for a link: editing
-    /// the file it points to changes neither. A link whose file is gone has nothing to hash.
+    /// the file it points to changes neither. A link whose file is gone or can't be reached has nothing to hash.
     let private mustHashFile
         rootDirectory
         (relativePath: RelativePath)
@@ -1360,9 +1360,13 @@ module Services =
         if lastWriteTimeUtc <> knownLastWriteTimeUtc then
             true
         elif canBeLink then
-            match File.ResolveLinkTarget(Path.Combine(rootDirectory, relativePath), returnFinalTarget = true) with
-            | null -> size <> knownSize
-            | linkedFile -> linkedFile.Exists
+            try
+                match File.ResolveLinkTarget(Path.Combine(rootDirectory, relativePath), returnFinalTarget = true) with
+                | null -> size <> knownSize
+                | linkedFile -> linkedFile.Exists
+            with
+            | :? IOException
+            | :? UnauthorizedAccessException -> false
         else
             size <> knownSize
 
