@@ -628,6 +628,18 @@ type Repository() =
     /// Contributors can Save and Checkpoint, but only administrators can change retention, even after restoration.
     [<Test>]
     member this.RepositoryAdministrationRequiresAdmin() =
+        /// Send the same change as each caller with a fresh correlation ID. This generic helper stays outside the task because a Debug
+        /// build can't statically compile a task that defines one (FS3511).
+        let post (repo: string) (client: HttpClient) (expected: HttpStatusCode) route (request: #Parameters.Repository.RepositoryParameters) =
+            task {
+                request.OwnerId <- ownerId
+                request.OrganizationId <- organizationId
+                request.RepositoryId <- repo
+                request.CorrelationId <- generateCorrelationId ()
+                use! response = client.PostAsync("/repository/" + route, createJsonContent request)
+                Assert.That(response.StatusCode, Is.EqualTo(expected), route)
+            }
+
         task {
             let! repo = createRepositoryAsync ()
             do! grantRepositoryAdminAsync repo
@@ -637,34 +649,24 @@ type Repository() =
             let adminId = string (Guid.NewGuid())
             use admin = clientFor adminId
 
-            /// Send the same change as each caller with a fresh correlation ID.
-            let post (client: HttpClient) (expected: HttpStatusCode) route (request: #Parameters.Repository.RepositoryParameters) =
-                task {
-                    request.OwnerId <- ownerId
-                    request.OrganizationId <- organizationId
-                    request.RepositoryId <- repo
-                    request.CorrelationId <- generateCorrelationId ()
-                    use! response = client.PostAsync("/repository/" + route, createJsonContent request)
-                    Assert.That(response.StatusCode, Is.EqualTo(expected), route)
-                }
-
             /// Exercise each setting with a value different from the initial value.
             let changeSettings client expected =
                 task {
-                    do! post client expected "setAnonymousAccess" (Parameters.Repository.SetAnonymousAccessParameters(AnonymousAccess = true))
-                    do! post client expected "setLogicalDeleteDays" (Parameters.Repository.SetLogicalDeleteDaysParameters(LogicalDeleteDays = 17.0f))
-                    do! post client expected "setSaveDays" (Parameters.Repository.SetSaveDaysParameters(SaveDays = 12.0f))
-                    do! post client expected "setCheckpointDays" (Parameters.Repository.SetCheckpointDaysParameters(CheckpointDays = 42.0f))
-                    do! post client expected "setDiffCacheDays" (Parameters.Repository.SetDiffCacheDaysParameters(DiffCacheDays = 3.0f))
+                    do! post repo client expected "setAnonymousAccess" (Parameters.Repository.SetAnonymousAccessParameters(AnonymousAccess = true))
+                    do! post repo client expected "setLogicalDeleteDays" (Parameters.Repository.SetLogicalDeleteDaysParameters(LogicalDeleteDays = 17.0f))
+                    do! post repo client expected "setSaveDays" (Parameters.Repository.SetSaveDaysParameters(SaveDays = 12.0f))
+                    do! post repo client expected "setCheckpointDays" (Parameters.Repository.SetCheckpointDaysParameters(CheckpointDays = 42.0f))
+                    do! post repo client expected "setDiffCacheDays" (Parameters.Repository.SetDiffCacheDaysParameters(DiffCacheDays = 3.0f))
 
                     do!
                         post
+                            repo
                             client
                             expected
                             "setDirectoryVersionCacheDays"
                             (Parameters.Repository.SetDirectoryVersionCacheDaysParameters(DirectoryVersionCacheDays = 4.0f))
 
-                    do! post client expected "setStatus" (Parameters.Repository.SetRepositoryStatusParameters(Status = "Suspended"))
+                    do! post repo client expected "setStatus" (Parameters.Repository.SetRepositoryStatusParameters(Status = "Suspended"))
                 }
 
             let! before = getRepositoryAsync repo
@@ -714,10 +716,10 @@ type Repository() =
             Assert.That(systemResponse.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             do! deleteRepositoryAsync organizationId repo
-            do! post contributor HttpStatusCode.Forbidden "undelete" (Parameters.Repository.UndeleteRepositoryParameters())
+            do! post repo contributor HttpStatusCode.Forbidden "undelete" (Parameters.Repository.UndeleteRepositoryParameters())
             let! deleted = getRepositoryAsync repo
             Assert.That(deleted.DeletedAt.IsSome, Is.True)
-            do! post admin HttpStatusCode.OK "undelete" (Parameters.Repository.UndeleteRepositoryParameters())
+            do! post repo admin HttpStatusCode.OK "undelete" (Parameters.Repository.UndeleteRepositoryParameters())
             do! changeSettings admin HttpStatusCode.OK
             let! restored = getRepositoryAsync repo
             Assert.That(restored.DeletedAt.IsNone, Is.True)

@@ -4127,8 +4127,9 @@ type BranchServer() =
             let shaPrefix = root.Sha256Hash.Substring(0, 16)
             let blake3Prefix = root.Blake3Hash.Substring(0, 16)
 
-            /// Fills the scope and locator fields that every branch hash lookup request carries.
-            let fill (parameters: #Parameters.Branch.BranchHashQueryParameters) (branchIdValue: string) (sha256Hash: string) (blake3Hash: string) =
+            /// Fills the scope and locator fields that every branch hash lookup request carries. It takes the base type because a
+            /// Debug build can't statically compile a task that defines a constrained generic helper (FS3511).
+            let fill (parameters: Parameters.Branch.BranchHashQueryParameters) (branchIdValue: string) (sha256Hash: string) (blake3Hash: string) =
                 parameters.OwnerId <- ownerId
                 parameters.OrganizationId <- organizationId
                 parameters.RepositoryId <- repositoryId
