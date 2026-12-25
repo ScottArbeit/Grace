@@ -299,28 +299,47 @@ module BranchCommandTests =
         ),
         Blake3Hash(ContentAddress.computeBlake3Hex bytes)
 
-    /// Creates one complete root-only local status used before the Save switch updates its tracked file.
-    let private switchFixtureStatus (configuration: GraceConfiguration) (directoryId: DirectoryVersionId) (relativePath: string) (bytes: byte array) =
+    /// Creates one DirectoryVersion that holds the given children and one file, with both hashes covering all of them.
+    let private switchFixtureDirectoryVersion
+        (configuration: GraceConfiguration)
+        (directoryId: DirectoryVersionId)
+        (directoryPath: string)
+        (children: LocalDirectoryVersion array)
+        (relativePath: string)
+        (bytes: byte array)
+        =
         let sha256, blake3 = switchFixtureHashes bytes
 
         let file =
             LocalFileVersion.CreateWithHashes (RelativePath relativePath) sha256 blake3 true (int64 bytes.Length) (getCurrentInstant ()) true DateTime.UtcNow
 
-        let entry = Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash
+        let entries =
+            [|
+                for child in children do
+                    Services.DirectoryVersionPreimageEntry.Directory child.RelativePath child.Size child.Blake3Hash child.Sha256Hash
 
-        let root =
-            LocalDirectoryVersion.CreateWithHashes
-                directoryId
-                configuration.OwnerId
-                configuration.OrganizationId
-                configuration.RepositoryId
-                (RelativePath Constants.RootDirectoryPath)
-                (Services.computeSha256ForDirectoryEntries (RelativePath Constants.RootDirectoryPath) [| entry |])
-                (Services.computeBlake3ForDirectory (RelativePath Constants.RootDirectoryPath) [| entry |])
-                (List<DirectoryVersionId>())
-                (List<LocalFileVersion>([| file |]))
-                file.Size
-                DateTime.UtcNow
+                Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash
+            |]
+
+        LocalDirectoryVersion.CreateWithHashes
+            directoryId
+            configuration.OwnerId
+            configuration.OrganizationId
+            configuration.RepositoryId
+            (RelativePath directoryPath)
+            (Services.computeSha256ForDirectoryEntries (RelativePath directoryPath) entries)
+            (Services.computeBlake3ForDirectory (RelativePath directoryPath) entries)
+            (List<DirectoryVersionId>(
+                children
+                |> Seq.map (fun child -> child.DirectoryVersionId)
+            ))
+            (List<LocalFileVersion>([| file |]))
+            file.Size
+            DateTime.UtcNow
+
+    /// Creates one complete root-only local status used before the Save switch updates its tracked file.
+    let private switchFixtureStatus (configuration: GraceConfiguration) (directoryId: DirectoryVersionId) (relativePath: string) (bytes: byte array) =
+        let root = switchFixtureDirectoryVersion configuration directoryId Constants.RootDirectoryPath Array.empty relativePath bytes
 
         let index = GraceIndex()
         index[root.DirectoryVersionId] <- root
@@ -1250,7 +1269,16 @@ module BranchCommandTests =
             let branchIdBefore = configuration.BranchId
             let currentBytes = [| 1uy; 2uy; 3uy |]
             let currentStatus, _ = switchFixtureStatus configuration (DirectoryVersionId.NewGuid()) "tracked.bin" currentBytes
-            let _, selectedRoot = switchFixtureStatus configuration (DirectoryVersionId.NewGuid()) "selected.bin" [| 7uy; 8uy; 9uy |]
+            let selectedChild = switchFixtureDirectoryVersion configuration (DirectoryVersionId.NewGuid()) "child" Array.empty "child/nested.bin" [| 4uy; 5uy |]
+
+            let selectedRoot =
+                switchFixtureDirectoryVersion
+                    configuration
+                    (DirectoryVersionId.NewGuid())
+                    Constants.RootDirectoryPath
+                    [| selectedChild |]
+                    "selected.bin"
+                    [| 7uy; 8uy; 9uy |]
 
             let branch =
                 { BranchDto.Default with
@@ -1262,11 +1290,11 @@ module BranchCommandTests =
             let selectedReference =
                 { ReferenceDto.Default with ReferenceId = targetReferenceId; BranchId = branch.BranchId; DirectoryId = selectedRoot.DirectoryVersionId }
 
-            let unreadableId =
-                if rootIsUnreadable then
-                    selectedRoot.DirectoryVersionId
-                else
-                    DirectoryVersionId.NewGuid()
+            let unreadableIds =
+                [|
+                    if rootIsUnreadable then selectedRoot.DirectoryVersionId
+                    selectedChild.DirectoryVersionId
+                |]
 
             try
                 File.WriteAllBytes(Path.Combine(configuration.RootDirectory, "tracked.bin"), currentBytes)
@@ -1281,7 +1309,7 @@ module BranchCommandTests =
                     branch
                     selectedReference
                     selectedRoot
-                    [| unreadableId |]
+                    unreadableIds
                     Array.empty
                     [| 7uy; 8uy; 9uy |]
                     (fun () -> ())
@@ -1311,6 +1339,9 @@ module BranchCommandTests =
                         |> should equal currentBytes
 
                         File.Exists(Path.Combine(configuration.RootDirectory, "selected.bin"))
+                        |> should equal false
+
+                        Directory.Exists(Path.Combine(configuration.RootDirectory, "child"))
                         |> should equal false
 
                         let statusAfter =
