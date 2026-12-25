@@ -55,6 +55,7 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/admin/deleteAllFromCosmosDB" (Authorized(SystemAdmin, System))
             endpoint "POST" "/admin/deleteAllRemindersFromCosmosDB" (Authorized(SystemAdmin, System))
             endpoint "POST" "/admin/manifest-contribution/diagnose" (Authorized(SystemAdmin, System))
+            endpoint "POST" "/admin/manifest-contribution/compare" (Authorized(SystemAdmin, System))
             endpoint "POST" "/admin/directory-version-size/diagnose" (Authorized(SystemAdmin, System))
             endpoint "POST" "/admin/text-content-size/diagnose" (Authorized(SystemAdmin, System))
             endpoint "POST" "/admin/artifact-size/diagnose" (Authorized(SystemAdmin, System))

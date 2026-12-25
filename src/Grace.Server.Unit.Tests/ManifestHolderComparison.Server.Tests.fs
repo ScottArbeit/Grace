@@ -1,27 +1,35 @@
 namespace Grace.Server.Unit.Tests
 
 open Giraffe
+open Giraffe.EndpointRouting
 open Grace.Actors
+open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Interfaces
 open Grace.Server
 open Grace.Server.ManifestHolderComparison
+open Grace.Server.Middleware
 open Grace.Server.Security
 open Grace.Server.Tests
 open Grace.Shared
+open Grace.Shared.Validation.Errors
 open Grace.Types.Authorization
 open Grace.Types.Common
 open Grace.Types.Library
 open Grace.Types.ManifestContributionAccounting
 open Grace.Types.RepositoryContentCounter
+open Microsoft.AspNetCore.Builder
 open Microsoft.AspNetCore.Http
 open Microsoft.Azure.Cosmos
+open Microsoft.Extensions.Configuration
 open Microsoft.Extensions.DependencyInjection
+open Microsoft.Extensions.Logging
 open NodaTime
 open NUnit.Framework
 open Orleans.Storage
 open System
 open System.Collections.Generic
 open System.IO
+open System.Reflection
 open System.Security.Claims
 open System.Text.Json
 open System.Threading
@@ -49,6 +57,31 @@ open System.Threading.Tasks
 // 14. A recheck repeats the saved page's counter instead of asking the counter grain, or changes the grain.
 // 15. A canceled request keeps waiting for a slow counter grain, or loses the pages it finished.
 // 16. A failed or canceled counter read is retried, isn't counted, or becomes a mismatch.
+//
+// The operator route and `scripts/compare-manifest-contribution.ps1` add these, listed before they were written.
+//
+// 17. The route parses the body, or reads evidence, before it knows the caller is a SystemAdmin.
+// 18. The route starts reading with a missing Repository or an unusable limit.
+// 19. The route runs something other than the comparison, changes a limit, or compares another Repository.
+// 20. The report shows an unknown Library subtotal or an unread relationship count as zero, or hides a real zero.
+// 21. A run that ended early looks like a complete one, or its finished results never reach the operator.
+// 22. The operator can't tell "everything matches" from "some manifests need a diagnosis" by the exit code.
+// 23. A failed command replaces an earlier report, leaves a partial file, or prints nothing useful.
+// 24. A disconnected caller's run keeps reading.
+//
+// An independent review added these.
+//
+// 25. ValidateIds, which runs before every route's permission guard, looks up the Repository for a caller who isn't a
+//     SystemAdmin, or answers that caller differently for a deleted Repository.
+// 26. A SystemAdmin's comparison of a deleted Repository reads evidence.
+// 27. The fix for 25 changes what ValidateIds does for another route.
+// 28. A response that is missing a field the command needs, or contradicts itself, replaces an earlier report.
+// 29. The command's checks reject a report that the route really sends, so the operator loses the results.
+// 30. `MaximumReads` counts the deleted-Repository lookup, so a run ends one read sooner than the operator asked.
+//
+// Decision 1367F1 added this.
+//
+// 31. A run that found no counters looks like a full match, so a mistyped Repository ID passes unnoticed.
 
 /// Holds one Repository's records in memory. `OnRead` runs before every read, so a test can change a record or fail
 /// the read at an exact point.
@@ -198,7 +231,7 @@ type ManifestHolderComparisonServerTests() =
     let run (records: ComparisonRecords) = compareWith records.Dependencies limits CancellationToken.None
 
     /// Names each result by address and outcome case, page by page.
-    let outcomes report =
+    let outcomes (report: ComparisonReport) =
         report.Pages
         |> List.map (
             Array.map (fun result ->
@@ -644,6 +677,409 @@ type ManifestHolderComparisonServerTests() =
             )
         }
 
+    /// An operator runs `scripts/compare-manifest-contribution.ps1` as its own process against a loopback server that
+    /// answers with the route's own handler over in-memory reads. The operator must get the server's report unchanged and
+    /// an exit code that separates a full match (0), manifests to diagnose or nothing to compare (2), a run that ended early
+    /// (3) and a refused request (4). A run with nothing to compare must ask the operator to check the Repository ID. A
+    /// refused request must leave the earlier report alone.
+    [<TestCase("matching", 0)>]
+    [<TestCase("no counters", 2)>]
+    [<TestCase("mismatched", 2)>]
+    [<TestCase("unknown subtotal", 2)>]
+    [<TestCase("read limit", 3)>]
+    [<TestCase("failed read", 3)>]
+    [<TestCase("refused", 4)>]
+    member _.OperatorScriptSavesTheServersReportAndExitsByItsOutcome(scenario: string, expectedExit: int) =
+        task {
+            let token = "comparison-operator-token"
+            let earlierReport = "earlier report"
+            let requests = List<string>()
+            let compared = List<ComparisonLimits * RepositoryId>()
+            let mutable sent = Array.empty<byte>
+            let maximumReads = if scenario = "read limit" then 3 else 100
+
+            let records =
+                match scenario with
+                | "mismatched" -> records [| [| "A", 2L, 0L, 0; "B", 2L, 1L, 1 |] |]
+                | "no counters" -> records [| [||] |]
+                | _ ->
+                    records [| [| "A", 2L, 0L, 2 |]
+                               [| "B", 2L, 1L, 1 |] |]
+
+            match scenario with
+            | "unknown subtotal" -> records.Counters[ "B" ] <- { records.Counters["B"] with LibraryHolderCount = None }
+            | "failed read" -> records.OnRead <- fun read -> if read = "relationships B" then raise (TimeoutException "private detail")
+            | _ -> ()
+
+            let handler =
+                handleWith
+                    Utilities.getCurrentInstant
+                    (fun _ _ -> Task.FromResult false)
+                    (fun context limits requestedRepositoryId ->
+                        compared.Add((limits, requestedRepositoryId))
+                        compareWith records.Dependencies limits context.RequestAborted)
+
+            let respond (context: HttpContext) : Task =
+                task {
+                    requests.Add $"{context.Request.Method} {context.Request.Path} {context.Request.Headers.Authorization}"
+
+                    if scenario = "refused" then
+                        context.Response.StatusCode <- 403
+                    else
+                        // Keep the exact bytes that the handler sends.
+                        let network = context.Response.Body
+                        use buffer = new MemoryStream()
+                        context.Response.Body <- buffer
+                        let! _ = handler (Some >> Task.FromResult) context
+                        context.Response.Body <- network
+                        sent <- buffer.ToArray()
+                        do! network.WriteAsync(ReadOnlyMemory sent)
+                }
+
+            let builder = WebApplication.CreateSlimBuilder()
+            builder.Logging.ClearProviders() |> ignore
+
+            builder
+                .Services
+                .AddGiraffe()
+                .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+            |> ignore
+
+            use app = builder.Build()
+            app.Urls.Add "http://127.0.0.1:0"
+            app.Run(RequestDelegate respond)
+            do! app.StartAsync()
+
+            let root = Path.Combine(Path.GetTempPath(), $"grace-comparison-script-{Guid.NewGuid():N}")
+            Directory.CreateDirectory root |> ignore
+
+            try
+                let outputPath = Path.Combine(root, "report.json")
+                File.WriteAllText(outputPath, earlierReport)
+                let script = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "..", "scripts", "compare-manifest-contribution.ps1"))
+
+                let start =
+                    Diagnostics.ProcessStartInfo(
+                        "pwsh",
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    )
+
+                start.Environment[ "GRACE_SERVER_URI" ] <- Seq.head app.Urls
+                start.Environment[ "GRACE_TOKEN" ] <- token
+
+                [
+                    "-NoProfile"
+                    "-NonInteractive"
+                    "-File"
+                    script
+                    "-RepositoryId"
+                    $"{repositoryId:D}"
+                    "-CountersPerPage"
+                    "7"
+                    "-RelationshipsPerPage"
+                    "50"
+                    "-MaximumReads"
+                    $"{maximumReads}"
+                    "-OutputPath"
+                    outputPath
+                ]
+                |> List.iter start.ArgumentList.Add
+
+                use operator = Diagnostics.Process.Start start
+                let output = operator.StandardOutput.ReadToEndAsync()
+                let error = operator.StandardError.ReadToEndAsync()
+
+                try
+                    do!
+                        operator
+                            .WaitForExitAsync()
+                            .WaitAsync(TimeSpan.FromSeconds 60.0)
+                finally
+                    if not operator.HasExited then operator.Kill true
+
+                let! output = output
+                let! error = error
+                Assert.That(operator.ExitCode, Is.EqualTo expectedExit, $"{output}{error}")
+                Assert.That(requests, Is.EqualTo [ $"POST /admin/manifest-contribution/compare Bearer {token}" ])
+                Assert.That(Directory.GetFiles root, Is.EqualTo [| outputPath |], "Only the report may remain.")
+
+                if scenario = "refused" then
+                    Assert.That(File.ReadAllText outputPath, Is.EqualTo earlierReport)
+                    Assert.That(error, Does.Contain "403")
+                    Assert.That(compared, Is.Empty)
+                else
+                    Assert.That(File.ReadAllBytes outputPath, Is.EqualTo sent)
+
+                    Assert.That(
+                        compared,
+                        Is.EqualTo [ { CountersPerPage = 7; RelationshipsPerPage = readBound 50; MaximumReads = maximumReads }, repositoryId ]
+                    )
+
+                    use saved = JsonDocument.Parse(File.ReadAllText outputPath)
+                    let report = saved.RootElement
+
+                    /// Reads one manifest's field as JSON text, or "unknown" when the report has no value for it.
+                    let field (name: string) (manifest: JsonElement) =
+                        match manifest.TryGetProperty name with
+                        | true, value when value.ValueKind <> JsonValueKind.Null -> value.ToString()
+                        | _ -> "unknown"
+
+                    let manifests =
+                        report.GetProperty("Manifests").EnumerateArray()
+                        |> Seq.map (fun manifest ->
+                            [
+                                "ManifestAddress"
+                                "StoredCount"
+                                "LibraryHolders"
+                                "Relationships"
+                                "Outcome"
+                            ]
+                            |> List.map (fun name -> field name manifest)
+                            |> String.concat " ")
+                        |> Seq.toList
+
+                    let expected =
+                        match scenario with
+                        | "matching" -> [ "A 2 0 2 matches"; "B 2 1 1 matches" ]
+                        | "no counters" -> []
+                        | "mismatched" ->
+                            [
+                                "A 2 0 0 repeatableMismatch"
+                                "B 2 1 1 matches"
+                            ]
+                        | "unknown subtotal" ->
+                            [
+                                "A 2 0 2 matches"
+                                "B 2 unknown unknown incomplete"
+                            ]
+                        | _ ->
+                            [
+                                "A 2 0 2 matches"
+                                "B 2 1 unknown incomplete"
+                            ]
+
+                    Assert.That(manifests, Is.EqualTo<string list> expected)
+
+                    match scenario with
+                    | "read limit" -> Assert.That(error, Does.Contain "limit of 3 reads")
+                    | "failed read" ->
+                        Assert.That(error, Does.Contain "TimeoutException")
+                        Assert.That($"{output}{error}{File.ReadAllText outputPath}", Does.Not.Contain "private detail")
+                    | "mismatched"
+                    | "unknown subtotal" -> Assert.That(output, Does.Contain "diagnose-manifest-contribution.ps1")
+                    | "no counters" ->
+                        Assert.That(report.GetProperty("Outcome").GetString(), Is.EqualTo "allMatch")
+                        Assert.That(output, Does.Contain "inconclusive. Check the Repository ID")
+                        Assert.That(output, Does.Not.Contain "diagnose-manifest-contribution.ps1")
+                    | _ -> Assert.That(error, Is.Empty)
+            finally
+                Directory.Delete(root, true)
+
+            do! app.StopAsync()
+        }
+
+    /// The command's checks must accept every report the route can send. The route's handler compares manifests with every
+    /// kind of outcome, then does it again with each smaller read limit, with each read failing, and with the caller
+    /// canceling at each read. One PowerShell process runs the command on every response.
+    [<Test>]
+    member _.OperatorScriptAcceptsEveryReportTheRouteCanSend() =
+        task {
+            /// Two pages whose manifests reach every outcome, some only because of a change before the counter reread.
+            let everyOutcome () =
+                let records =
+                    records [| [|
+                                   "Match", 5L, 2L, 3
+                                   "Mismatch", 9L, 1L, 5
+                                   "UnknownSubtotal", 2L, 0L, 2
+                                   "PendingAdd", 3L, 0L, 3
+                                   "NewRevision", 3L, 0L, 2
+                               |]
+                               [|
+                                   "Replaced", 3L, 0L, 2
+                                   "Emptied", 3L, 0L, 0
+                                   "Landed", 3L, 0L, 2
+                                   "SubtotalLost", 3L, 0L, 2
+                               |]
+                               [||] |]
+
+                let edit address change = records.Counters[ address ] <- change records.Counters[address]
+                edit "UnknownSubtotal" (fun counter -> { counter with LibraryHolderCount = None })
+                edit "PendingAdd" (fun counter -> { counter with PendingTrackedAdd = Some(change RepositoryContentCounterChangeOperation.Added) })
+
+                records, edit
+
+            let services =
+                ServiceCollection()
+                    .AddLogging()
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                    .BuildServiceProvider()
+
+            /// Answers one request over fresh records. `now` gives the start and finish times, and `onRead` gets the number
+            /// of each read before it is answered.
+            let respondAt now maximumReads (onRead: int -> unit) (cancellationToken: CancellationToken) =
+                task {
+                    let records, edit = everyOutcome ()
+
+                    records.OnRead <-
+                        fun read ->
+                            match read with
+                            | "reread NewRevision" -> edit "NewRevision" (fun counter -> { counter with Count = 4L; Revision = 8L })
+                            | "reread Emptied" -> edit "Emptied" (fun counter -> { counter with Count = 0L; Revision = 8L })
+                            | "reread SubtotalLost" -> edit "SubtotalLost" (fun counter -> { counter with LibraryHolderCount = None })
+                            | "reread Replaced" -> records.Relationships[ "Replaced" ] <- [ Guid.NewGuid(); Guid.NewGuid() ]
+                            | "reread Landed" -> records.Relationships[ "Landed" ] <- Guid.NewGuid() :: records.Relationships["Landed"]
+                            | _ -> ()
+
+                            onRead records.Reads.Count
+
+                    let context = DefaultHttpContext()
+                    context.RequestServices <- services
+                    context.RequestAborted <- cancellationToken
+                    context.Request.ContentType <- "application/json"
+
+                    context.Request.Body <-
+                        new MemoryStream(
+                            Text.Encoding.UTF8.GetBytes
+                                $"""{{"RepositoryId":"{repositoryId}","CountersPerPage":5,"RelationshipsPerPage":2,"MaximumReads":{maximumReads}}}"""
+                        )
+
+                    use body = new MemoryStream()
+                    context.Response.Body <- body
+
+                    let handler =
+                        handleWith
+                            now
+                            (fun _ _ -> Task.FromResult false)
+                            (fun context limits _ -> compareWith records.Dependencies limits context.RequestAborted)
+
+                    let! _ = handler (Some >> Task.FromResult) context
+                    return records.Reads.Count, body.ToArray()
+                }
+
+            let respond = respondAt Utilities.getCurrentInstant
+            let! reads, complete = respond 1000 ignore CancellationToken.None
+            let report = JsonSerializer.Deserialize<ManifestHolderComparisonReport>(ReadOnlySpan complete, Constants.JsonSerializerOptions)
+            Assert.That(report.Stopped, Is.EqualTo None)
+
+            Assert.That(
+                report.Manifests
+                |> Array.map (fun manifest -> manifest.Outcome)
+                |> Array.distinct
+                |> Array.length,
+                Is.EqualTo 5,
+                "The manifests must reach every outcome."
+            )
+
+            // Each response has the exit code the command must give it and the read limit it was requested with.
+            let responses = List<int * int * byte array>()
+            responses.Add((2, 1000, complete))
+
+            for read in 1..reads do
+                let! _, exact = respond read ignore CancellationToken.None
+                responses.Add(((if read = reads then 2 else 3), read, exact))
+                let! _, failed = respond 1000 (fun number -> if number = read then raise (TimeoutException "private detail")) CancellationToken.None
+                responses.Add((3, 1000, failed))
+                use caller = new CancellationTokenSource()
+                let! _, canceled = respond 1000 (fun number -> if number = read then caller.Cancel()) caller.Token
+                // Canceling during the last read leaves nothing more to read, so that run still finishes.
+                responses.Add(((if read = reads then 2 else 3), 1000, canceled))
+
+            let! _, neverStarted = respond 1000 ignore (CancellationToken true)
+            responses.Add((3, 1000, neverStarted))
+
+            // A time on a whole second has no fraction, and it must still be a valid UTC time in either place.
+            let wholeSecond = Instant.FromUtc(2026, 12, 25, 6, 9, 30), "2026-12-25T06:09:30Z"
+            let earlierFraction = (fst wholeSecond).PlusTicks -4L, "2026-12-25T06:09:29.9999996Z"
+            let laterFraction = (fst wholeSecond).PlusTicks 1234567L, "2026-12-25T06:09:30.1234567Z"
+
+            for (started, startedText), (finished, finishedText) in
+                [
+                    earlierFraction, wholeSecond
+                    wholeSecond, laterFraction
+                    wholeSecond, wholeSecond
+                    earlierFraction, laterFraction
+                ] do
+                let times = Queue [ started; finished ]
+                let! _, timed = respondAt times.Dequeue 1000 ignore CancellationToken.None
+                let report = JsonSerializer.Deserialize<ManifestHolderComparisonReport>(ReadOnlySpan timed, Constants.JsonSerializerOptions)
+                Assert.That((report.StartedAt, report.FinishedAt), Is.EqualTo((startedText, finishedText)))
+                responses.Add((2, 1000, timed))
+
+            let root = Path.Combine(Path.GetTempPath(), $"grace-comparison-reports-{Guid.NewGuid():N}")
+            Directory.CreateDirectory root |> ignore
+
+            try
+                for index in 0 .. responses.Count - 1 do
+                    let expectedExit, maximumReads, body = responses[index]
+                    File.WriteAllBytes(Path.Combine(root, $"{index}-{maximumReads}-{expectedExit}.response"), body)
+
+                let runner = Path.Combine(root, "run.ps1")
+
+                File.WriteAllText(
+                    runner,
+                    """param([string] $ScriptPath, [string] $RepositoryId)
+$ErrorActionPreference = 'Stop'
+$env:GRACE_SERVER_URI = 'https://comparison.invalid'
+$env:GRACE_TOKEN = 'token'
+function global:Invoke-WebRequest { return [pscustomobject] @{ StatusCode = 200; Content = [IO.File]::ReadAllText($global:response) } }
+$checked = 0
+foreach ($file in Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.response') {
+    $index, $maximumReads, $expectedExit = $file.BaseName.Split('-')
+    $global:response = $file.FullName
+    $saved = "$($file.FullName).saved"
+    & $ScriptPath -RepositoryId $RepositoryId -CountersPerPage 5 -RelationshipsPerPage 2 -MaximumReads $maximumReads -OutputPath $saved 6> $null
+    if ($LASTEXITCODE -ne $expectedExit) { "WRONG $($file.Name) exited $LASTEXITCODE" }
+    elseif ([IO.File]::ReadAllText($saved) -cne [IO.File]::ReadAllText($file.FullName)) { "WRONG $($file.Name) was saved differently" }
+    $checked++
+}
+"CHECKED $checked"
+"""
+                )
+
+                let start =
+                    Diagnostics.ProcessStartInfo(
+                        "pwsh",
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    )
+
+                [
+                    "-NoProfile"
+                    "-NonInteractive"
+                    "-File"
+                    runner
+                    Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "..", "scripts", "compare-manifest-contribution.ps1"))
+                    $"{repositoryId}"
+                ]
+                |> List.iter start.ArgumentList.Add
+
+                use operator = Diagnostics.Process.Start start
+                let output = operator.StandardOutput.ReadToEndAsync()
+                let error = operator.StandardError.ReadToEndAsync()
+
+                try
+                    do!
+                        operator
+                            .WaitForExitAsync()
+                            .WaitAsync(TimeSpan.FromSeconds 60.0)
+                finally
+                    if not operator.HasExited then operator.Kill true
+
+                let! output = output
+                let! error = error
+                Assert.That(output.Trim(), Is.EqualTo $"CHECKED {responses.Count}", error)
+                Assert.That(error, Does.Not.Contain "private detail")
+                TestContext.Out.WriteLine $"The command accepted {responses.Count} reports from {reads} reads."
+            finally
+                Directory.Delete(root, true)
+        }
+
 /// One Repository's stored counters, relationships and Library control, served to the production reads. Counters load
 /// through the real counter grain. A Cosmos write, an unexpected grain and any counter call except `Get` throw.
 type ProductionComparisonRecords(repositoryId: RepositoryId, counterPages: ManifestAddress list list) =
@@ -696,6 +1132,11 @@ type ProductionComparisonRecords(repositoryId: RepositoryId, counterPages: Manif
     member val Reads = List<string>()
     /// Runs before each relationship page is answered.
     member val OnRelationships: ManifestAddress -> unit = ignore with get, set
+
+    /// Every call to a Repository grain, in order.
+    member val RepositoryCalls = List<string>()
+    /// Whether the Repository grain says that the Repository is deleted.
+    member val Deleted = false with get, set
 
     /// Answers a counter `Get`, given the manifest and the real grain's answer.
     member val OnGet: ManifestAddress -> (unit -> Task<RepositoryContentCounterDto>) -> Task<RepositoryContentCounterDto> =
@@ -753,26 +1194,38 @@ type ProductionComparisonRecords(repositoryId: RepositoryId, counterPages: Manif
     /// How many times the Library control was read.
     member _.LibraryControlReads = libraryStorage.ReadCount LibraryRecords.controlType
 
-    /// Resolves only this Repository's counter grains and exposes only their `Get`.
+    /// Resolves only this Repository's counter grains and exposes only their `Get`, and answers only `IsDeleted` for a
+    /// Repository grain.
     member private this.GrainFactory =
         ActorTestHarness.grainFactory (fun grainInterface grainKey ->
-            if grainInterface
-               <> typeof<IRepositoryContentCounterActor> then
-                failwith $"The comparison requested {grainInterface.Name}."
+            if grainInterface = typeof<IRepositoryActor> then
+                ActorTestHarness.dispatchProxy<IRepositoryActor> (fun methodInfo _ ->
+                    this.RepositoryCalls.Add $"{methodInfo.Name} {grainKey}"
 
-            let address =
-                Seq.concat counterPages
-                |> Seq.tryFind (fun address -> key repositoryId address = string grainKey)
-                |> Option.defaultWith (fun () -> failwith $"The comparison requested the counter {grainKey}.")
+                    if methodInfo.Name <> "IsDeleted" then
+                        failwith $"The request called {methodInfo.Name} on the Repository."
 
-            ActorTestHarness.dispatchProxy<IRepositoryContentCounterActor> (fun methodInfo arguments ->
-                this.Reads.Add $"{methodInfo.Name} {address}"
+                    box (Task.FromResult this.Deleted))
+                |> box
+            else
 
-                if methodInfo.Name <> "Get" then
-                    failwith $"The comparison called {methodInfo.Name}."
+                if grainInterface
+                   <> typeof<IRepositoryContentCounterActor> then
+                    failwith $"The comparison requested {grainInterface.Name}."
 
-                box (this.OnGet address (fun () -> this.Grain(address).Get(string arguments[0]))))
-            |> box)
+                let address =
+                    Seq.concat counterPages
+                    |> Seq.tryFind (fun address -> key repositoryId address = string grainKey)
+                    |> Option.defaultWith (fun () -> failwith $"The comparison requested the counter {grainKey}.")
+
+                ActorTestHarness.dispatchProxy<IRepositoryContentCounterActor> (fun methodInfo arguments ->
+                    this.Reads.Add $"{methodInfo.Name} {address}"
+
+                    if methodInfo.Name <> "Get" then
+                        failwith $"The comparison called {methodInfo.Name}."
+
+                    box (this.OnGet address (fun () -> this.Grain(address).Get(string arguments[0]))))
+                |> box)
 
     /// Serves counter pages from the stored documents and relationship pages from the current holders. The continuation
     /// token is the position of the next page. A canceled read answers as the Cosmos SDK does.
@@ -857,6 +1310,7 @@ type ProductionComparisonRecords(repositoryId: RepositoryId, counterPages: Manif
 
             let assignmentsAt scope =
                 match grant with
+                | Some ("unavailable", _) -> raise (TimeoutException "private detail")
                 | Some (roleId, grantedScope) when grantedScope = scope ->
                     [
                         {
@@ -872,6 +1326,9 @@ type ProductionComparisonRecords(repositoryId: RepositoryId, counterPages: Manif
 
             use services =
                 ServiceCollection()
+                    .AddLogging()
+                    .AddRouting()
+                    .AddSingleton<Diagnostics.DiagnosticListener>(new Diagnostics.DiagnosticListener "manifest-holder-comparison")
                     .AddGiraffe()
                     .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
                     .AddSingleton<IRepositoryCounterRecentResult>(recentResults)
@@ -932,8 +1389,11 @@ type ManifestHolderComparisonProductionTests() =
         | Ok bound -> { CountersPerPage = 10; RelationshipsPerPage = bound; MaximumReads = 1000 }
         | Error error -> invalidOp error
 
-    /// Stores pages of (address, saves, relationships).
+    /// Stores pages of (address, saves, relationships). The deleted-Repository answer is cached for two minutes, so it is
+    /// cleared here to keep an earlier test's answer from hiding a lookup.
     let store pages =
+        Utilities.memoryCache.RemoveDeletedRepositoryIdEntry repositoryId
+
         let records =
             ProductionComparisonRecords(
                 repositoryId,
@@ -963,7 +1423,7 @@ type ManifestHolderComparisonProductionTests() =
         }
 
     /// Names each result by address and outcome case, page by page.
-    let outcomes report =
+    let outcomes (report: ComparisonReport) =
         report.Pages
         |> List.map (fun page ->
             page
@@ -981,8 +1441,64 @@ type ManifestHolderComparisonProductionTests() =
         |> String.concat "|"
 
     /// Requires that the report counted exactly the reads that reached storage and the counter grain.
-    let assertCounted (records: ProductionComparisonRecords) report =
+    let assertCounted (records: ProductionComparisonRecords) (report: ComparisonReport) =
         Assert.That(report.Reads.Total, Is.EqualTo(records.Reads.Count + records.LibraryControlReads))
+
+    /// Sends one request through routing, the real ValidateIds middleware and the endpoints that Startup registers, in
+    /// Startup's order. Returns the status, and the response text. Startup's constructor reads the pub-sub provider from
+    /// the environment, which the grain test process doesn't set, so it is named here only while the constructor runs.
+    let sendTo (path: string) (records: ProductionComparisonRecords) grant requestAborted (body: string) =
+        task {
+            let mutable response = 0, String.Empty
+
+            do!
+                records.WithRequest grant requestAborted (fun context ->
+                    task {
+                        let endpoints =
+                            let pubSubSystem = Constants.EnvironmentVariables.GracePubSubSystem
+                            let previousPubSubSystem = Environment.GetEnvironmentVariable pubSubSystem
+                            let previousConfiguration = ApplicationContext.Configuration()
+
+                            try
+                                Environment.SetEnvironmentVariable(pubSubSystem, "none")
+                                let startup = Application.Startup(ConfigurationBuilder().Build())
+
+                                typeof<Application.Startup>
+                                    .GetField("endpoints", BindingFlags.Instance ||| BindingFlags.NonPublic)
+                                    .GetValue(startup)
+                                :?> Routers.Endpoint list
+                            finally
+                                Environment.SetEnvironmentVariable(pubSubSystem, previousPubSubSystem)
+                                ApplicationContext.setConfiguration previousConfiguration
+
+                        let pipeline =
+                            ApplicationBuilder(context.RequestServices)
+                                .UseRouting()
+                                .UseMiddleware<ValidateIdsMiddleware>()
+                                .UseEndpoints(fun builder -> builder.MapGiraffeEndpoints endpoints)
+                                .Build()
+
+                        context.Request.Method <- "POST"
+                        context.Request.Path <- PathString path
+                        context.Request.ContentType <- "application/json"
+                        context.Request.Body <- new MemoryStream(Text.Encoding.UTF8.GetBytes body)
+
+                        // The web host starts an activity for each request, and Grace's 400 answers add tags to it.
+                        use activity = new Diagnostics.Activity "request"
+                        activity.Start() |> ignore
+                        do! pipeline.Invoke context
+                        let sent = context.Response.Body :?> MemoryStream
+                        response <- context.Response.StatusCode, Text.Encoding.UTF8.GetString(sent.ToArray())
+                    })
+
+            return response
+        }
+
+    /// Sends one request to the comparison route.
+    let send = sendTo "/admin/manifest-contribution/compare"
+
+    /// A usable request for this Repository.
+    let requestBody = $"""{{"RepositoryId":"{repositoryId}","CountersPerPage":10,"RelationshipsPerPage":2,"MaximumReads":1000}}"""
 
     /// Puts the comparison behind the permission check the diagnosis route uses. Only a SystemAdmin may cause a read. A
     /// second Repository holds the same manifest with other numbers, and only the requested one may be read. The
@@ -1243,4 +1759,205 @@ type ManifestHolderComparisonProductionTests() =
             Assert.That(report.Stopped, Is.EqualTo(Some "The comparison was canceled."))
             Assert.That(records.Reads, Is.Empty)
             Assert.That(report.Reads.Total, Is.Zero)
+        }
+
+    /// The route answers with the comparison only for a SystemAdmin. Anyone else is refused before the body is parsed, so a
+    /// malformed body, a deleted Repository and a live one all get the same refusal. Nothing asks the Repository about
+    /// itself and no evidence is read. A permission check that can't run also stops there.
+    [<TestCase("SystemAdmin", "live", 200)>]
+    [<TestCase("SystemAdmin", "deleted", 400)>]
+    [<TestCase("SystemAdmin", "malformed", 400)>]
+    [<TestCase("SystemOperator", "live", 403)>]
+    [<TestCase("SystemOperator", "deleted", 403)>]
+    [<TestCase("SystemOperator", "malformed", 403)>]
+    [<TestCase("RepositoryAdmin", "live", 403)>]
+    [<TestCase("RepositoryAdmin", "deleted", 403)>]
+    [<TestCase("unavailable", "deleted", 503)>]
+    [<TestCase("", "live", 401)>]
+    [<TestCase("", "deleted", 401)>]
+    [<TestCase("", "malformed", 401)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.TheRouteComparesOnlyForASystemAdmin(role: string, request: string, expectedStatus: int) =
+        task {
+            let records = store [ [ "A", 3, 2; "B", 2, 2 ] ]
+            records.Deleted <- (request = "deleted")
+
+            let grant =
+                match role with
+                | "" -> None
+                | "RepositoryAdmin" -> Some(role, Scope.Repository(Guid.NewGuid(), Guid.NewGuid(), repositoryId))
+                | _ -> Some(role, Scope.System)
+
+            let! status, body = send records grant CancellationToken.None (if request = "malformed" then "{" else requestBody)
+            Assert.That(status, Is.EqualTo expectedStatus, body)
+            Assert.That(body, Does.Not.Contain "private detail")
+
+            if role = "SystemAdmin" && request <> "malformed" then
+                Assert.That(records.RepositoryCalls, Is.EqualTo<string list>([ $"IsDeleted {repositoryId}" ]))
+            else
+                Assert.That(records.RepositoryCalls, Is.Empty)
+
+            if role <> "SystemAdmin" then
+                Assert.That(body, Does.Not.Contain "deleted")
+                Assert.That(body, Does.Not.Contain $"{repositoryId}")
+            elif request = "deleted" then
+                Assert.That(body, Does.Contain(RepositoryError.getErrorMessage RepositoryError.RepositoryIsDeleted))
+
+            if expectedStatus = 200 then
+                let report = JsonSerializer.Deserialize<ManifestHolderComparisonReport>(body, Constants.JsonSerializerOptions)
+
+                Assert.That(
+                    report.Manifests
+                    |> Array.map (fun manifest -> manifest.ManifestAddress, manifest.Outcome),
+                    Is.EqualTo [| "A", ManifestOutcome.RepeatableMismatch
+                                  "B", ManifestOutcome.Matches |]
+                )
+
+                Assert.That(report.Outcome, Is.EqualTo ComparisonRunOutcome.NeedsFollowUp)
+
+                Assert.That(
+                    records.Reads,
+                    Is.EqualTo<string list>(
+                        [
+                            "counters 1"
+                            "relationships A"
+                            "relationships B"
+                            "Get A"
+                            "relationships A"
+                        ]
+                    )
+                )
+
+                Assert.That(report.Reads.Total, Is.EqualTo(records.Reads.Count + records.LibraryControlReads))
+            else
+                Assert.That(records.Reads, Is.Empty)
+                Assert.That(records.LibraryControlReads, Is.Zero)
+
+            Assert.That(records.Writes, Is.Zero)
+        }
+
+    /// Every spelling that routing accepts for the route gets the same order of checks.
+    [<TestCase("/admin/manifest-contribution/compare/")>]
+    [<TestCase("/ADMIN/Manifest-Contribution/Compare")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AnotherSpellingOfTheRouteAlsoChecksPermissionFirst(path: string) =
+        task {
+            let records = store [ [ "A", 3, 2 ] ]
+            records.Deleted <- true
+            let! status, _ = sendTo path records (Some("SystemOperator", Scope.System)) CancellationToken.None requestBody
+            Assert.That(status, Is.EqualTo 403)
+            Assert.That(records.RepositoryCalls, Is.Empty)
+            Assert.That(records.Reads, Is.Empty)
+        }
+
+    /// The deleted-Repository check asks the Repository once and then uses this server's cached answer, as ValidateIds does.
+    [<TestCase(false, 200)>]
+    [<TestCase(true, 400)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ARepeatedComparisonUsesTheCachedDeletedAnswer(deleted: bool, expectedStatus: int) =
+        task {
+            let records = store [ [ "A", 2, 2 ] ]
+            records.Deleted <- deleted
+
+            for _ in 1..2 do
+                let! status, _ = send records (Some("SystemAdmin", Scope.System)) CancellationToken.None requestBody
+                Assert.That(status, Is.EqualTo expectedStatus)
+
+            Assert.That(records.RepositoryCalls, Is.EqualTo<string list>([ $"IsDeleted {repositoryId}" ]))
+        }
+
+    /// `MaximumReads` limits only the comparison's reads. An uncached deleted-Repository lookup isn't counted, so a run that
+    /// needs exactly two reads finishes with a limit of two.
+    [<TestCase(1, 1)>]
+    [<TestCase(2, 2)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.MaximumReadsExcludesTheDeletedRepositoryLookup(maximumReads: int, expectedReads: int) =
+        task {
+            let records = store [ [ "A", 2, 2 ] ]
+            let body = requestBody.Replace("1000", $"{maximumReads}")
+            let! status, response = send records (Some("SystemAdmin", Scope.System)) CancellationToken.None body
+            Assert.That(status, Is.EqualTo 200)
+            Assert.That(records.RepositoryCalls, Is.EqualTo<string list>([ $"IsDeleted {repositoryId}" ]))
+            let report = JsonSerializer.Deserialize<ManifestHolderComparisonReport>(response, Constants.JsonSerializerOptions)
+            Assert.That(report.Reads.Total, Is.EqualTo expectedReads)
+            Assert.That(records.Reads.Count, Is.EqualTo expectedReads)
+
+            Assert.That(
+                report.Outcome,
+                Is.EqualTo(
+                    if maximumReads = 1 then
+                        ComparisonRunOutcome.StoppedEarly
+                    else
+                        ComparisonRunOutcome.AllMatch
+                )
+            )
+        }
+
+    /// ValidateIds still refuses a deleted Repository for the other admin routes that name one. This also shows that the
+    /// middleware runs in these tests. The diagnosis handler makes no Repository call of its own.
+    [<TestCase("/admin/manifest-contribution/diagnose")>]
+    [<TestCase("/admin/library-content-size/diagnose")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.OtherAdminRoutesKeepTheMiddlewaresDeletedRepositoryCheck(path: string) =
+        task {
+            let records = store [ [ "A", 3, 2 ] ]
+            records.Deleted <- true
+            let! status, body = sendTo path records (Some("SystemAdmin", Scope.System)) CancellationToken.None requestBody
+            Assert.That(status, Is.EqualTo 400)
+            Assert.That(body, Does.Contain(RepositoryError.getErrorMessage RepositoryError.RepositoryIsDeleted))
+            Assert.That(records.RepositoryCalls, Is.EqualTo<string list>([ $"IsDeleted {repositoryId}" ]))
+            Assert.That(records.Reads, Is.Empty)
+        }
+
+    /// A Repository that never existed looks the same as one without active counters. Both answers have no manifests.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ARepositoryWithoutCountersMatchesWithNoManifests() =
+        task {
+            let records = store [ [] ]
+            let! status, body = send records (Some("SystemAdmin", Scope.System)) CancellationToken.None requestBody
+            Assert.That(status, Is.EqualTo 200)
+            let report = JsonSerializer.Deserialize<ManifestHolderComparisonReport>(body, Constants.JsonSerializerOptions)
+            Assert.That(report.Outcome, Is.EqualTo ComparisonRunOutcome.AllMatch)
+            Assert.That(report.Manifests, Is.Empty)
+            Assert.That(records.Reads, Is.EqualTo<string list>([ "counters 1" ]))
+            Assert.That(records.RepositoryCalls, Is.EqualTo<string list>([ $"IsDeleted {repositoryId}" ]))
+        }
+
+    /// A SystemAdmin's unusable request is refused with a reason and reads nothing.
+    [<TestCase("null", "request body")>]
+    [<TestCase("""{"CountersPerPage":10,"RelationshipsPerPage":2,"MaximumReads":9}""", "RepositoryId")>]
+    [<TestCase("""{"RepositoryId":"00000000-0000-0000-0000-000000000000","CountersPerPage":10,"RelationshipsPerPage":2,"MaximumReads":9}""", "RepositoryId")>]
+    [<TestCase("""{"RepositoryId":"13670000-0000-4000-8000-000000000002","RelationshipsPerPage":2,"MaximumReads":9}""", "CountersPerPage")>]
+    [<TestCase("""{"RepositoryId":"13670000-0000-4000-8000-000000000002","CountersPerPage":5001,"RelationshipsPerPage":2,"MaximumReads":9}""", "CountersPerPage")>]
+    [<TestCase("""{"RepositoryId":"13670000-0000-4000-8000-000000000002","CountersPerPage":10,"RelationshipsPerPage":5001,"MaximumReads":9}""",
+               "RelationshipsPerPage")>]
+    [<TestCase("""{"RepositoryId":"13670000-0000-4000-8000-000000000002","CountersPerPage":10,"RelationshipsPerPage":2}""", "MaximumReads")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AnUnusableRequestIsRefusedWithoutReads(body: string, named: string) =
+        task {
+            let records = store [ [ "A", 3, 2 ] ]
+            let! status, response = send records (Some("SystemAdmin", Scope.System)) CancellationToken.None body
+            Assert.That(status, Is.EqualTo 400, response)
+            Assert.That(response, Does.Contain named)
+            Assert.That(records.Reads, Is.Empty)
+            Assert.That(records.RepositoryCalls, Is.Empty)
+            Assert.That(records.LibraryControlReads, Is.Zero)
+        }
+
+    /// A caller that disconnects ends the run at the read in progress.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ADisconnectedCallerEndsTheRoutesRun() =
+        task {
+            let records =
+                store [ [ "A", 3, 2; "B", 2, 2 ]
+                        [ "C", 1, 1 ] ]
+
+            use caller = new CancellationTokenSource()
+            records.OnRelationships <- fun _ -> caller.Cancel()
+            let! _, body = send records (Some("SystemAdmin", Scope.System)) caller.Token requestBody
+            Assert.That(records.Reads, Is.EqualTo<string list>([ "counters 1"; "relationships A" ]))
+            let report = JsonSerializer.Deserialize<ManifestHolderComparisonReport>(body, Constants.JsonSerializerOptions)
+            Assert.That(report.Outcome, Is.EqualTo ComparisonRunOutcome.StoppedEarly)
         }
