@@ -159,7 +159,10 @@ module QueueCommandTests =
 
         try
             Console.SetOut(writer)
-            let console = AnsiConsole.Create(AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput(writer)))
+            // Spectre.Console's default enrichers turn color back on when GITHUB_ACTIONS is set, even with AnsiSupport.No.
+            let settings = AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput(writer))
+            settings.Enrichment <- ProfileEnrichment(UseDefaultEnrichers = false)
+            let console = AnsiConsole.Create(settings)
             console.Profile.Width <- 500
             AnsiConsole.Console <- console
 
