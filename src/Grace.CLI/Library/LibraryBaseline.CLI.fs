@@ -360,6 +360,11 @@ module internal LibraryBaseline =
                         ExpectedAncestry = materializedParents configuration item
                     }
 
+                // Saving the preparation rewrites this row's routing columns, which would hide a row that was already damaged.
+                if tryReadOperation configuration.GraceStatusFile configuration.RepositoryId operation.OperationId
+                   <> Some operation then
+                    invalidOp "Baseline selected work changed before preparation."
+
                 let prepared = LibraryOperation.prepare preparation operation
 
                 updateOperation configuration.GraceStatusFile configuration.RepositoryId operation prepared

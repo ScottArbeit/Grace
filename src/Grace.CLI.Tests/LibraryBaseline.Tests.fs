@@ -415,11 +415,14 @@ module LibraryBaselineTests =
                 Assert.That(File.ReadAllBytes(target fixture), Is.EqualTo(box [| 98uy |]))
         }
 
-    /// Changes one saved Library row as another process would, after a file is downloaded and before it is published.
-    /// Damage to a row the file doesn't use may be noticed later, but always before the boundary is saved.
+    /// Changes one saved Library row as another process would, after a file is downloaded and before it is published. The
+    /// unprepared case damages the file's row earlier, while its parent folder is being installed, because preparing the
+    /// file rewrites that row. Damage to a row the file doesn't use may be noticed later, but always before the boundary
+    /// is saved.
     [<TestCase("missingParent", true)>]
     [<TestCase("missingOperation", true)>]
     [<TestCase("damagedOperation", true)>]
+    [<TestCase("unpreparedDamagedOperation", true)>]
     [<TestCase("otherDamagedOperation", false)>]
     let ``saved rows changed during installation stop the baseline before its boundary`` change beforePublication =
         task {
@@ -427,12 +430,12 @@ module LibraryBaselineTests =
             do! LibraryBaseline.startWith ignore fixture.Remote fixture.Configuration
             let mutable changed = 0
 
-            /// Changes the selected row once, when the file is the next item to publish.
+            /// Changes the selected row once, at the point its case describes.
             let observe point =
-                if
-                    changed = 0 && point = "beforePublish"
-                    && Directory.Exists(Path.GetDirectoryName(target fixture))
-                then
+                if changed = 0
+                   && point = "beforePublish"
+                   && (change = "unpreparedDamagedOperation"
+                       || Directory.Exists(Path.GetDirectoryName(target fixture))) then
                     let named name =
                         operations fixture
                         |> Array.find (fun operation ->
@@ -443,7 +446,8 @@ module LibraryBaselineTests =
                         match change with
                         | "missingParent" -> "DELETE FROM library_items WHERE item_id=$id;", (named "two").BaselineItem.Value.ItemId
                         | "missingOperation" -> "DELETE FROM library_operations WHERE operation_id=$id;", (named "selected.bin").OperationId
-                        | "damagedOperation" ->
+                        | "damagedOperation"
+                        | "unpreparedDamagedOperation" ->
                             "UPDATE library_operations SET created_at_ticks=created_at_ticks+1 WHERE operation_id=$id;", (named "selected.bin").OperationId
                         | _ -> "UPDATE library_operations SET created_at_ticks=created_at_ticks+1 WHERE operation_id=$id;", (named "one").OperationId
 
