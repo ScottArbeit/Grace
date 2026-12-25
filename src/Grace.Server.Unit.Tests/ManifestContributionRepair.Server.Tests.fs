@@ -784,6 +784,220 @@ type ManifestContributionRepairServerTests() =
             Assert.That(commands[0].RebuiltCount, Is.EqualTo(1L))
         }
 
+    /// Issue #1159: a Save counts its manifest, then loses the relationship write. Another Save uses the same manifest
+    /// before the retry, and Redis has no result, so the retry counts the manifest again. The operator repair brings the
+    /// count back to its relationships, and physically deleting both DirectoryVersions takes the storage reading to zero.
+    /// Without the repair, the same deletions leave the manifest's bytes counted.
+    [<TestCase(true, 0L)>]
+    [<TestCase(false, 4L)>]
+    member _.OperatorRepairLetsTheReadingFallAfterARetriedSaveCountsAManifestTwice(repair: bool, expectedReading: int64) =
+        task {
+            let retried = directoryVersionDto rootDirectoryVersionId Array.empty true
+            let other = directoryVersionDto childDirectoryVersionId Array.empty true
+            let relationships = HashSet<ExactRelationship>()
+            let metadata = EventMetadata.New "corr-double-count" "GraceSystem"
+            let mutable counter = RepositoryContentCounterDto.Default
+            let mutable meter = Usage.RepositoryStorageMeterDto.Default
+
+            let withoutRedis =
+                { new IRepositoryCounterRecentResult with
+                    member _.TryGetAsync(_, _, _, _, _) = Task.FromResult None
+                    member _.TrySetAsync(_, _, _, _, _) = Task.FromResult false
+                }
+
+            let persist snapshot =
+                counter <- snapshot
+                Task.CompletedTask
+
+            let accept (result: Result<RepositoryContentCounterDecision, GraceError>) =
+                match result with
+                | Ok decision -> decision
+                | Error error -> invalidOp error.Error
+
+            let verify relationship _ =
+                Task.FromResult(
+                    if relationships.Contains relationship then
+                        ExactRelationshipPresence.Present
+                    else
+                        ExactRelationshipPresence.Absent
+                )
+
+            /// Accounts for one DirectoryVersion's manifest the way a delivered Save does.
+            let save directoryVersionId writeRelationship =
+                let relationship =
+                    { RepositoryId = repositoryId; StoragePoolId = storagePoolId; ManifestAddress = manifestAddress; DirectoryVersionId = directoryVersionId }
+
+                let addReference () =
+                    task {
+                        let command =
+                            RepositoryContentCounterCommand.AddReference(
+                                Grace.Server.ManifestContributionAccounting.directoryVersionManifestOperationId relationship,
+                                repositoryId,
+                                storagePoolId,
+                                manifestAddress,
+                                finalizedManifest.Size
+                            )
+
+                        let! result =
+                            RepositoryContentCounterActor.handleWithRecentResult withoutRedis persist None counter command metadata CancellationToken.None
+
+                        accept result |> ignore
+                    }
+                    :> Task
+
+                Grace.Server.ManifestContributionAccounting.ensureDirectoryVersionManifestWith
+                    verify
+                    addReference
+                    writeRelationship
+                    (ExactRelationship.DirectoryVersionManifest relationship)
+                    CancellationToken.None
+                :> Task
+
+            let writeRelationship relationship _ =
+                relationships.Add relationship |> ignore
+                Task.FromResult ExactRelationshipWriteOutcome.Changed
+
+            let failRelationshipWrite _ _ = Task.FromException<ExactRelationshipWriteOutcome>(TimeoutException "relationship write failed")
+
+            /// Applies the counter's pending changes to the storage reading.
+            let readStorage () =
+                task {
+                    let dependencies: RepositoryStorageMeter.SweepDependencies =
+                        {
+                            Collect = fun _ -> Task.FromResult counter.PendingMeterChanges
+                            Release =
+                                fun _ revisions ->
+                                    counter <- RepositoryContentCounterActor.releaseMeterChanges revisions counter
+                                    Task.CompletedTask
+                            Record = fun _ _ -> Task.CompletedTask
+                            Persist =
+                                fun next ->
+                                    meter <- next
+                                    Task.CompletedTask
+                            ReportUnreached = fun _ ex -> raise ex
+                        }
+
+                    let! _ = RepositoryStorageMeter.sweepWith dependencies meter [ storagePoolId, manifestAddress ]
+                    return meter.RetainedManifestBytes
+                }
+
+            /// Physically deletes one DirectoryVersion, which releases its manifest.
+            let delete (source: DirectoryVersionDto) =
+                task {
+                    let dependencies: Grace.Actors.DirectoryVersion.PhysicalDeletionDependencies =
+                        {
+                            EnumerateIncoming = fun _ _ _ -> Task.FromResult Array.empty
+                            Verify = verify
+                            EnsureAbsent =
+                                fun relationship _ ->
+                                    relationships.Remove relationship |> ignore
+                                    Task.FromResult ExactRelationshipWriteOutcome.Changed
+                            ReleaseManifest =
+                                fun relationship _ metadata cancellationToken ->
+                                    task {
+                                        let command =
+                                            RepositoryContentCounterCommand.RemoveReference(
+                                                Grace.Actors.DirectoryVersion.manifestReleaseOperationId relationship,
+                                                repositoryId,
+                                                storagePoolId,
+                                                manifestAddress
+                                            )
+
+                                        let! result =
+                                            RepositoryContentCounterActor.handleWithRecentResult
+                                                withoutRedis
+                                                persist
+                                                None
+                                                counter
+                                                command
+                                                metadata
+                                                cancellationToken
+
+                                        accept result |> ignore
+                                        return Grace.Actors.DirectoryVersion.Released
+                                    }
+                            ConfirmManifestRelease =
+                                fun relationship metadata _ ->
+                                    task {
+                                        let! result =
+                                            RepositoryContentCounterActor.completeRelationshipChange
+                                                persist
+                                                None
+                                                counter
+                                                (Grace.Actors.DirectoryVersion.manifestReleaseOperationId relationship)
+                                                metadata
+
+                                        accept result |> ignore
+                                    }
+                                    :> Task
+                            BatchLimit = 100
+                        }
+
+                    let! disposition = Grace.Actors.DirectoryVersion.convergePhysicalDeletionWith dependencies source metadata CancellationToken.None
+
+                    Assert.That(disposition, Is.EqualTo Grace.Actors.DirectoryVersion.PhysicalDeletionDisposition.ReadyToClear)
+                }
+
+            let! _ = Assert.ThrowsAsync<TimeoutException>(fun () -> save rootDirectoryVersionId failRelationshipWrite)
+            do! save childDirectoryVersionId writeRelationship
+            do! save rootDirectoryVersionId writeRelationship
+            Assert.That(relationships, Has.Count.EqualTo 2)
+            Assert.That(counter.Count, Is.EqualTo 3L, "The retried Save must have counted the manifest twice.")
+
+            if repair then
+                // The first add started the physical contribution, so the completed workflow records its revision.
+                let diagnosisDeps =
+                    diagnosisDependenciesWithWorkflow
+                        ReferenceDto.Default
+                        (Map.ofList [ rootDirectoryVersionId, retried
+                                      childDirectoryVersionId, other ])
+                        relationships
+                        (fun () -> counter)
+                        (fun () -> completedWorkflow 1L)
+
+                let selector = DiagnosisSelector.DirectoryVersionId(rootDirectoryVersionId, None)
+                let! signed = diagnose diagnosisDeps selector
+
+                let reconciliation =
+                    {
+                        GetCounter = fun _ -> Task.FromResult counter
+                        GetWorkflow = fun _ -> Task.FromResult(completedWorkflow 1L)
+                        Reconcile =
+                            fun command ->
+                                task {
+                                    let! result = RepositoryContentCounterActor.handlePositiveCountRepair persist None counter command metadata
+                                    return accept result
+                                }
+                    }
+
+                let dependencies =
+                    {
+                        DiagnoseCurrent = fun _ _ _ -> diagnose diagnosisDeps selector
+                        ApplyAction =
+                            fun signedReport currentReport action _ ->
+                                match action.Target with
+                                | RepairMutationTarget.Counter (target, rebuiltCount) ->
+                                    reconcileCounterWith reconciliation signedReport currentReport (readBound 20) target rebuiltCount :> Task
+                                | _ -> invalidOp $"The repair planned {action.Action.Kind}."
+                    }
+
+                let! repaired = repairWith dependencies "2026-12-25T12:00:00Z" "corr-double-count" CancellationToken.None (readBound 20) signed true
+                Assert.That(repaired.Outcome, Is.EqualTo RepairOutcome.VerifiedComplete, repaired.Message)
+                Assert.That(counter.Count, Is.EqualTo 2L, "The repaired count must match the relationships.")
+
+            let! beforeDeletion = readStorage ()
+            Assert.That(beforeDeletion, Is.EqualTo finalizedManifest.Size)
+
+            do! delete retried
+            let! afterFirstDeletion = readStorage ()
+            Assert.That(afterFirstDeletion, Is.EqualTo finalizedManifest.Size, "The other DirectoryVersion still holds the manifest.")
+
+            do! delete other
+            let! afterLastDeletion = readStorage ()
+            Assert.That(relationships, Is.Empty)
+            Assert.That(afterLastDeletion, Is.EqualTo expectedReading)
+        }
+
     /// Verifies duplicate actions, oversized plans, and rebuilt-zero counter repair are rejected before execution.
     [<Test>]
     member _.PlanValidationRejectsDuplicatesOversizeAndRebuiltZero() =
