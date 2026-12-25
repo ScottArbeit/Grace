@@ -1477,6 +1477,13 @@ module ConnectTests =
                             [
                                 connect
                                 Array.append connect [| "--force" |]
+                                [|
+                                    "--output"
+                                    "Json"
+                                    "config"
+                                    "write"
+                                    "--overwrite"
+                                |]
                                 [| "--output"; "Json"; "status" |]
                                 [| "status" |]
                                 [|
@@ -1501,6 +1508,23 @@ module ConnectTests =
                             Assert.That(words, Does.Contain "interrupted", command)
                             Assert.That(words, Does.Contain "Connect in a new directory", command)
 
+                        // Naming the directory from outside it must give the same refusal as running inside it.
+                        let exitCode, output =
+                            runGrace
+                                parent
+                                temporary
+                                [|
+                                    "--output"
+                                    "Json"
+                                    "config"
+                                    "write"
+                                    "--overwrite"
+                                    "--directory"
+                                    interrupted
+                                |]
+
+                        Assert.That(exitCode, Is.Not.Zero, output)
+                        Assert.That(output, Does.Contain "Connect did not finish")
                         Assert.That(preserved (), Is.EqualTo before, "A command changed the interrupted directory.")
                         Assert.That(server.Requests.Count, Is.EqualTo requests, "A command contacted the server from the interrupted directory."))
 

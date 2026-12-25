@@ -1264,6 +1264,7 @@ module GraceCommand =
         && not (Command.Watch.isCheckRequested parseResult)
 
     /// Check the canonical command before loading configuration. Some Diff commands create a Save.
+    /// `grace config write` is not listed, because it checks the directory that --directory names instead of the current one.
     let private changesWorkingDirectory (parseResult: ParseResult) =
         let identity = commandIdentityFromCommandResult parseResult.CommandResult
 
@@ -1274,7 +1275,6 @@ module GraceCommand =
         | "repository.create"
         | "branch.create" -> not (getValueByName<bool> parseResult OptionName.DoNotSwitch)
         | "connect"
-        | "config.write"
         | "owner.set-name"
         | "repository.init"
         | "branch.switch"
@@ -1300,6 +1300,18 @@ module GraceCommand =
         | "library.sync.pause"
         | "library.sync.resume" -> true
         | _ -> false
+
+    /// Checks if this is `grace config write --overwrite` in a directory whose configuration can't be read.
+    /// The command refuses to overwrite that file and says why, so it must run without the configuration being loaded first.
+    let private isConfigOverwriteOfUnreadableConfiguration (parseResult: ParseResult) =
+        let identity = commandIdentityFromCommandResult parseResult.CommandResult
+
+        identity.CommandId = "config.write"
+        && parseResult.Errors.Count = 0
+        && getValueByName<bool> parseResult OptionName.Overwrite
+        && (match tryInspectCurrentDirectoryConfiguration () with
+            | Error (ConfigurationFileMalformed _) -> true
+            | _ -> false)
 
     /// Checks if the command is a `grace config` command.
     let isGraceConfig (parseResult: ParseResult) =
@@ -1615,7 +1627,8 @@ module GraceCommand =
                             || parseResult |> isVersionRequest then
                         let invokedReturnValue = parseResult.Invoke()
                         returnValue <- invokedReturnValue
-                    else if configurationFileExists () then
+                    else if configurationFileExists ()
+                            && not (parseResult |> isConfigOverwriteOfUnreadableConfiguration) then
                         match tryGetJsonConfigurationError parseResult with
                         | Some error ->
                             Common.writeJsonErrorStdout error
@@ -1699,7 +1712,7 @@ module GraceCommand =
 
                                     AnsiConsole.WriteLine()
                     else
-                        // We don't have a config file, so write an error message and exit.
+                        // No config file was loaded. Run the commands that work without one. For any other command, write an error message and exit.
                         let comparison =
                             if isCaseInsensitive then
                                 StringComparison.InvariantCultureIgnoreCase
