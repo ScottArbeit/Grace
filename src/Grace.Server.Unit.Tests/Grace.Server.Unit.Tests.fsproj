@@ -45,6 +45,7 @@
     <Compile Include="Eventing.Server.Tests.fs" />
     <Compile Include="PubSubStartup.Server.Tests.fs" />
     <Compile Include="ManifestContributionTelemetry.Server.Tests.fs" />
+    <Compile Include="TraceIdentity.Server.Tests.fs" />
     <Compile Include="ManifestContributionMeasurement.fs" />
     <Compile Include="ManifestContributionDeadLetterMeasurement.fs" />
     <Compile Include="ManifestContributionGroupedMeasurement.fs" />
