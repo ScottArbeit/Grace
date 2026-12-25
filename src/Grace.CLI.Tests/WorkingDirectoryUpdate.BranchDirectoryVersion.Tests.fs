@@ -1938,6 +1938,67 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             File.Exists(Path.Combine(root, "selected.txt"))
             |> should equal false)
 
+    /// Proves a damaged object already in the cache is replaced with the right bytes during a switch, next to an object that was already right.
+    [<TestCase("wrong bytes")>]
+    [<TestCase("truncated")>]
+    let ``damaged cached object is replaced during a switch`` damage =
+        withRepo (fun root configuration ->
+            let intact = "intact.txt", Encoding.UTF8.GetBytes("bytes already cached correctly")
+            let damaged = "damaged.txt", Encoding.UTF8.GetBytes("bytes the cache should hold")
+            let contents = [| intact; damaged |]
+            let acceptedStatus, _ = status configuration (Guid.NewGuid()) None
+            let targetStatus, targetRoot = statusWithFiles configuration (Guid.NewGuid()) contents
+
+            LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile acceptedStatus
+            |> fun task -> task.GetAwaiter().GetResult() |> ignore
+
+            let updateRequest, manifest, metadata = requestWithFiles configuration targetStatus targetRoot contents
+
+            /// Finds the cached object that holds one file's bytes.
+            let objectPath (path: string, bytes) =
+                let sha256, blake3 = hashes bytes
+                Path.Combine(configuration.ObjectDirectory, path, Services.getLocalObjectCacheFileName (RelativePath path) sha256 blake3)
+
+            /// Puts bytes in the cache under the name of one file's object.
+            let cache file (bytes: byte array) =
+                Directory.CreateDirectory(Path.GetDirectoryName(objectPath file))
+                |> ignore
+
+                File.WriteAllBytes(objectPath file, bytes)
+
+            cache intact (snd intact)
+
+            cache
+                damaged
+                (match damage with
+                 | "wrong bytes" ->
+                     snd damaged
+                     |> Array.map (fun value -> value ^^^ 1uy)
+                 | "truncated" -> Array.truncate 5 (snd damaged)
+                 | value -> invalidArg (nameof damage) $"Unsupported damage '{value}'.")
+
+            WorkingDirectoryUpdate.BranchDirectoryVersion.run
+                updateRequest
+                acceptedStatus
+                targetStatus
+                metadata
+                manifest
+                root
+                configuration.GraceStatusFile
+                CancellationToken.None
+                WorkingDirectoryUpdate.BranchDirectoryVersion.none
+            |> fun task -> task.GetAwaiter().GetResult()
+            |> function
+                | WorkingDirectoryUpdateContracts.Outcome.Updated _ -> ()
+                | outcome -> Assert.Fail($"Expected Updated with a damaged cached object, got {outcome}.")
+
+            for path, bytes in contents do
+                File.ReadAllBytes(objectPath (path, bytes))
+                |> should equal bytes
+
+                File.ReadAllBytes(Path.Combine(root, path))
+                |> should equal bytes)
+
     /// Proves a committed zero-action update retains the truthful Unchanged outcome when its response is lost.
     [<Test>]
     let ``zero-action committed lost response preserves Unchanged`` () =

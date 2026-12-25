@@ -260,75 +260,8 @@ type ManifestContributionGroupedMeasurementTests() =
                 ManifestContributionGroupedRuntime.registeredRepositories ()
                 |> dict
 
-            let observedResults = ResizeArray<GroupedScenarioResult>()
-
-            leafSummaries
-            |> Array.iter (fun summary ->
-                let repositoryId =
-                    match repositories.TryGetValue summary.ScenarioId with
-                    | true, value -> value
-                    | _ -> String.Empty
-
-                let failureReason =
-                    if summary.Outcome = "Failed" then
-                        let failedAssertions = String.Join(",", summary.FailedAssertionIds)
-                        let runtimeFailures = String.Join("; ", summary.RuntimeFailures)
-                        $"scenario={summary.ScenarioId}; failedAssertions={failedAssertions}; runtimeFailures={runtimeFailures}"
-                    else
-                        String.Empty
-
-                observedResults.Add(
-                    {
-                        ScenarioId = summary.ScenarioId
-                        Outcome = summary.Outcome
-                        AssertionIds = summary.RequiredAssertionIds
-                        RepositoryId = repositoryId
-                        IdentityIds =
-                            if String.IsNullOrWhiteSpace repositoryId then
-                                Array.empty
-                            else
-                                [| repositoryId |]
-                        CleanupSucceeded = summary.Outcome = "Passed"
-                        SideEffectsStarted = true
-                        FailureReason = failureReason
-                    }
-                ))
-
-            GroupedMeasurement.scenarioIds
-            |> Array.filter (fun scenarioId ->
-                attemptedScenarioIds.Contains scenarioId
-                && (leafSummaries
-                    |> Array.exists (fun summary -> summary.ScenarioId = scenarioId)
-                    |> not))
-            |> Array.iter (fun scenarioId ->
-                let failureReason =
-                    match scenarioFailures.TryGetValue scenarioId with
-                    | true, value -> value
-                    | _ -> $"scenario={scenarioId}; terminal summary was not emitted"
-
-                let repositoryId =
-                    match repositories.TryGetValue scenarioId with
-                    | true, value -> value
-                    | _ -> String.Empty
-
-                observedResults.Add(
-                    {
-                        ScenarioId = scenarioId
-                        Outcome = "Failed"
-                        AssertionIds = Array.empty
-                        RepositoryId = repositoryId
-                        IdentityIds =
-                            if String.IsNullOrWhiteSpace repositoryId then
-                                Array.empty
-                            else
-                                [| repositoryId |]
-                        CleanupSucceeded = false
-                        SideEffectsStarted = true
-                        FailureReason = failureReason
-                    }
-                ))
-
-            let scenarioResults = GroupedMeasurement.materializeResults (observedResults.ToArray())
+            let observedResults = GroupedMeasurement.observeResults attemptedScenarioIds scenarioFailures repositories leafSummaries
+            let scenarioResults = GroupedMeasurement.materializeResults observedResults
             let completedLeafSummaries = GroupedMeasurement.completeSummaries groupRunId scenarioResults leafSummaries
 
             let groupedFailures = ResizeArray<string>(failures)
