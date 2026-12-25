@@ -3,6 +3,7 @@ namespace Grace.CLI.Command
 open System
 open System.Collections.Generic
 open System.IO
+open System.Text.RegularExpressions
 open System.Threading
 open System.Threading.Tasks
 open Grace.CLI
@@ -12,6 +13,26 @@ open Grace.Types.Common
 
 /// Owns the verified local working-directory update transaction after its private contracts and storage seams exist.
 module internal WorkingDirectoryUpdate =
+    /// Names the temporary files written beside their destinations. A killed process can leave one behind, and the next update removes it.
+    module private TemporaryFile =
+        /// Ends every temporary file name. Scans and Watch already ignore this extension.
+        let private extension = ".gracetmp"
+
+        /// Matches only names made by `create`, so a person's own file is never mistaken for one.
+        let private namePattern = Regex(@"\A.+\.wdu-[0-9a-f]{32}\.gracetmp\z", RegexOptions.CultureInvariant)
+
+        /// Creates a new temporary path in the folder of its destination, which keeps that folder's permissions and volume.
+        let create destination = $"{destination}.wdu-{Guid.NewGuid():N}{extension}"
+
+        /// Returns whether a file name has the exact form made by `create`.
+        let isMatch (fileName: string) = namePattern.IsMatch fileName
+
+        /// Lists the leftover temporary files directly inside one folder.
+        let list directoryPath =
+            DirectoryInfo(directoryPath)
+                .EnumerateFiles("*" + extension)
+            |> Seq.filter (fun file -> isMatch file.Name)
+
     /// Classifies one immutable topology result before a later transaction can mutate the working tree.
     module Topology =
         /// Identifies why a local path cannot safely participate in a tracked-only topology plan.
@@ -30,6 +51,7 @@ module internal WorkingDirectoryUpdate =
             | RemoveTrackedDirectory of RelativePath
             | RemoveTargetFileConflict of RelativePath
             | RemoveTargetDirectoryConflict of RelativePath
+            | RemoveLeftoverTemporaryFile of RelativePath
             | EnsureDirectory of RelativePath
             | CopyVerifiedFile of RelativePath
 
@@ -285,6 +307,11 @@ module internal WorkingDirectoryUpdate =
                     let childKind = if child :? DirectoryInfo then Directory else File
 
                     match localClassification classifierInput files directories child.FullName childRelative childKind with
+                    | Error _ when
+                        childKind = File
+                        && TemporaryFile.isMatch child.Name
+                        ->
+                        ()
                     | Error rejection -> conflict <- Some rejection
                     | Ok "tracked-directory" -> conflict <- visit child.FullName childRelative
                     | Ok _ -> ()
@@ -326,7 +353,7 @@ module internal WorkingDirectoryUpdate =
                         | Services.RepositoryPathClassification.Eligible when targetDirectories.ContainsKey key -> conflict <- visit child.FullName
                         | Services.RepositoryPathClassification.Eligible -> conflict <- Some { Path = childRelative; Classification = Untracked }
                         | _ -> conflict <- Some { Path = childRelative; Classification = Ignored }
-                    else
+                    elif not (TemporaryFile.isMatch child.Name) then
                         match Services.classifyRepositoryPath classifierInput Services.RepositoryPathKind.FilePath child.FullName with
                         | Services.RepositoryPathClassification.Eligible ->
                             match targetFiles.TryGetValue key with
@@ -530,6 +557,27 @@ module internal WorkingDirectoryUpdate =
                 match rejection with
                 | Some value -> Rejected value
                 | None ->
+                    // No other update can be using these files, because every caller holds the update lease.
+                    for directoryPath in
+                        Seq.append
+                            targetDirectories.Values
+                            (trackedDirectories.Values
+                             |> Seq.map (fun directory -> directory.RelativePath)) do
+                        match fullPathUnderRoot scanInput.RootDirectory directoryPath with
+                        | Ok fullPath when Directory.Exists(fullPath) ->
+                            for file in TemporaryFile.list fullPath do
+                                let path =
+                                    Path.GetRelativePath(scanInput.RootDirectory, file.FullName)
+                                    |> Grace.Shared.Utilities.normalizeFilePath
+                                    |> RelativePath
+
+                                if
+                                    not (trackedFiles.ContainsKey(pathKey path))
+                                    && not (targetFiles.ContainsKey(pathKey path))
+                                then
+                                    addRemoval path (RemoveLeftoverTemporaryFile path)
+                        | _ -> ()
+
                     let orderedRemovals =
                         removals.Values
                         |> Seq.sortWith (fun left right ->
@@ -538,7 +586,8 @@ module internal WorkingDirectoryUpdate =
                                 | RemoveTrackedFile path
                                 | RemoveTrackedDirectory path
                                 | RemoveTargetFileConflict path
-                                | RemoveTargetDirectoryConflict path -> path
+                                | RemoveTargetDirectoryConflict path
+                                | RemoveLeftoverTemporaryFile path -> path
                                 | _ -> RelativePath Constants.RootDirectoryPath
 
                             let rightPath =
@@ -546,7 +595,8 @@ module internal WorkingDirectoryUpdate =
                                 | RemoveTrackedFile path
                                 | RemoveTrackedDirectory path
                                 | RemoveTargetFileConflict path
-                                | RemoveTargetDirectoryConflict path -> path
+                                | RemoveTargetDirectoryConflict path
+                                | RemoveLeftoverTemporaryFile path -> path
                                 | _ -> RelativePath Constants.RootDirectoryPath
 
                             let byDepth = compare (depth rightPath) (depth leftPath)
@@ -666,7 +716,6 @@ module internal WorkingDirectoryUpdate =
             )
 
         /// Atomically publishes verified prepared bytes at one destination.
-        /// The temporary file stays in the object directory, because one left in the working tree by a killed process would block the next run.
         let private publishPreparedFile preparedContent relativePath (destination: string) =
             task {
                 match WorkingDirectoryUpdateContracts.PreparedContent.openRead preparedContent relativePath with
@@ -677,7 +726,7 @@ module internal WorkingDirectoryUpdate =
                     Directory.CreateDirectory(Path.GetDirectoryName(destination))
                     |> ignore
 
-                    let temporary = Path.Combine(Current().ObjectDirectory, $"wdu-{Guid.NewGuid():N}.tmp")
+                    let temporary = TemporaryFile.create destination
 
                     try
                         do!
@@ -733,6 +782,7 @@ module internal WorkingDirectoryUpdate =
                 | Topology.RemoveTrackedDirectory path
                 | Topology.RemoveTargetFileConflict path
                 | Topology.RemoveTargetDirectoryConflict path
+                | Topology.RemoveLeftoverTemporaryFile path
                 | Topology.EnsureDirectory path
                 | Topology.CopyVerifiedFile path -> path
 
@@ -786,6 +836,7 @@ module internal WorkingDirectoryUpdate =
                         Some $"Removed target conflict '{path}' reappeared."
                     else
                         None
+                | Topology.RemoveLeftoverTemporaryFile _ -> None
                 | Topology.EnsureDirectory _ ->
                     if
                         not (Directory.Exists(fullPath))
@@ -835,6 +886,7 @@ module internal WorkingDirectoryUpdate =
                         Some $"Target directory conflict '{path}' changed before replacement."
                     else
                         None
+                | Topology.RemoveLeftoverTemporaryFile _ -> None
                 | Topology.EnsureDirectory _ ->
                     if File.Exists(fullPath) then
                         Some $"Directory target '{path}' became a file before creation."
@@ -945,6 +997,7 @@ module internal WorkingDirectoryUpdate =
                             invalidOp $"Expected empty target directory conflict '{path}' changed before replacement."
 
                         Directory.Delete(fullPath, false)
+                    | Topology.RemoveLeftoverTemporaryFile path -> File.Delete(workingPath root path)
                     | Topology.EnsureDirectory path ->
                         let fullPath = workingPath root path
 

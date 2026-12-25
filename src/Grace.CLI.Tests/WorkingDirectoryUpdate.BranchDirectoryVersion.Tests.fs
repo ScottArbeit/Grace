@@ -795,6 +795,85 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
 
             Current().BranchId |> should equal branchBefore)
 
+    /// A killed connect can leave a half-written temporary file. The next run removes only that exact name and refuses anything similar.
+    [<TestCase("file.txt.wdu-0123456789abcdef0123456789abcdef.gracetmp", true)>]
+    [<TestCase("file.txt.wdu-0123456789ABCDEF0123456789ABCDEF.gracetmp", false)>]
+    [<TestCase("file.txt.wdu-0123456789abcdef0123456789abcde.gracetmp", false)>]
+    [<TestCase("file.txt.wdu-0123456789abcdef0123456789abcdef.tmp", false)>]
+    [<TestCase("file.txt.wdu-0123456789abcdef0123456789abcdef.gracetmp.txt", false)>]
+    [<TestCase(".wdu-0123456789abcdef0123456789abcdef.gracetmp", false)>]
+    [<TestCase("notes.gracetmp", false)>]
+    let ``resumed connect removes its own leftover temporary file and refuses similar files`` (name: string) isLeftover =
+        withRepo (fun root configuration ->
+            let targetBytes = Encoding.UTF8.GetBytes("nested target bytes")
+            let extraBytes = Encoding.UTF8.GetBytes("nested tar")
+            let extraPath = Path.Combine(root, "nested", name)
+            let filePath = Path.Combine(root, "nested", "file.txt")
+            let currentStatus, _ = status configuration (Guid.NewGuid()) None
+            let targetStatus, targetRoot, targetChild = nestedDirectoryStatus configuration "nested" "nested/file.txt" targetBytes
+
+            LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile currentStatus
+            |> fun task -> task.GetAwaiter().GetResult() |> ignore
+
+            let connect injection =
+                let request, _, _ = directoryRequest configuration targetStatus [| targetRoot; targetChild |] "nested" "nested/file.txt" targetBytes
+
+                WorkingDirectoryUpdate.Connect.run
+                    (WorkingDirectoryUpdateContracts.Request.target request)
+                    currentStatus
+                    targetStatus
+                    (WorkingDirectoryUpdateContracts.Request.preparedContent request)
+                    "branch-event-v1:1"
+                    false
+                    "resume-connect"
+                    CancellationToken.None
+                    injection
+                |> fun task -> task.GetAwaiter().GetResult()
+
+            let interruptAfterFirstAction =
+                { WorkingDirectoryUpdate.Connect.none with
+                    ThrowAt =
+                        fun point ->
+                            if point = WorkingDirectoryUpdate.LocalApplication.DuringApplication then
+                                raise (IOException("interrupt after creating the nested directory"))
+                }
+
+            match connect interruptAfterFirstAction with
+            | WorkingDirectoryUpdateContracts.Outcome.UpdateIncomplete _ -> ()
+            | outcome -> Assert.Fail($"Expected interrupted UpdateIncomplete, got {outcome}.")
+
+            File.WriteAllBytes(extraPath, extraBytes)
+            let outcome = connect WorkingDirectoryUpdate.Connect.none
+
+            let persistedRootId =
+                LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
+                |> fun task -> task.GetAwaiter().GetResult().RootDirectoryId
+
+            if isLeftover then
+                match outcome with
+                | WorkingDirectoryUpdateContracts.Outcome.Updated _ -> ()
+                | outcome -> Assert.Fail($"Expected resumed Updated, got {outcome}.")
+
+                File.Exists(extraPath) |> should equal false
+
+                File.ReadAllBytes(filePath)
+                |> should equal targetBytes
+
+                persistedRootId
+                |> should equal targetStatus.RootDirectoryId
+            else
+                match outcome with
+                | WorkingDirectoryUpdateContracts.Outcome.Rejected _ -> ()
+                | outcome -> Assert.Fail($"Expected Rejected, got {outcome}.")
+
+                File.ReadAllBytes(extraPath)
+                |> should equal extraBytes
+
+                File.Exists(filePath) |> should equal false
+
+                persistedRootId
+                |> should equal currentStatus.RootDirectoryId)
+
     /// Proves contradictory valid marker evidence is rejected and retained without working-tree mutation.
     [<Test>]
     let ``DirectoryVersion Branch contradictory marker is rejected and retained`` () =
