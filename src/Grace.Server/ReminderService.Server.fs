@@ -128,7 +128,8 @@ module ReminderService =
         /// Retrieves reminders from storage.
         let retrieveReminders (cancellationToken: CancellationToken) =
             task {
-                let reminders = List<ReminderValue>(reminderBatchSize)
+                // Grows with the reminders found: the setting has no upper limit, so it can't size the list up front.
+                let reminders = List<ReminderValue>()
 
                 match actorStateStorageProvider with
                 | Unknown -> ()
