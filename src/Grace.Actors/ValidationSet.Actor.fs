@@ -25,14 +25,9 @@ module ValidationSet =
     type ValidationSetActor([<PersistentState(StateName.ValidationSet, Constants.GraceActorStorage)>] state: IPersistentState<List<ValidationSetEvent>>) =
         inherit Grain()
 
-        static let actorName = ActorName.ValidationSet
         let log = loggerFactory.CreateLogger("ValidationSet.Actor")
 
-        let mutable currentCommand = String.Empty
         let mutable validationSet = ValidationSetDto.Default
-
-        /// Stores the correlation id used by this actor while reporting timings and errors.
-        member val private correlationId: CorrelationId = String.Empty with get, set
 
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
@@ -93,21 +88,15 @@ module ValidationSet =
         interface IValidationSetActor with
             /// Reports whether this ValidationSet actor has persisted state.
             member this.Exists correlationId =
-                this.correlationId <- correlationId
-
                 not
                 <| validationSet.ValidationSetId.Equals(ValidationSetId.Empty)
                 |> returnTask
 
             /// Reports whether this ValidationSet actor state is marked logically deleted.
-            member this.IsDeleted correlationId =
-                this.correlationId <- correlationId
-                validationSet.DeletedAt.IsSome |> returnTask
+            member this.IsDeleted correlationId = validationSet.DeletedAt.IsSome |> returnTask
 
             /// Returns the current ValidationSet actor state snapshot.
             member this.Get correlationId =
-                this.correlationId <- correlationId
-
                 if validationSet.ValidationSetId = ValidationSetId.Empty then
                     Option.None
                 else
@@ -116,8 +105,6 @@ module ValidationSet =
 
             /// Returns the persisted ValidationSet event stream for replay or audit.
             member this.GetEvents correlationId =
-                this.correlationId <- correlationId
-
                 state.State :> IReadOnlyList<ValidationSetEvent>
                 |> returnTask
 
@@ -152,9 +139,6 @@ module ValidationSet =
                     }
 
                 task {
-                    currentCommand <- getDiscriminatedUnionCaseName command
-                    this.correlationId <- metadata.CorrelationId
-
                     match! isValid command metadata with
                     | Ok validCommand -> return! processCommand validCommand metadata
                     | Error validationError -> return Error validationError
