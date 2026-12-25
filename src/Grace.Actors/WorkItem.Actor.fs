@@ -20,6 +20,7 @@ open Orleans
 open Orleans.Runtime
 open System
 open System.Collections.Generic
+open System.Text.Json.Serialization
 open System.Threading.Tasks
 
 /// Groups Orleans actor helpers for work item keys, proxies, state, or workflow transitions.
@@ -34,6 +35,28 @@ module WorkItem =
     let internal tryFindWorkItemEventByCorrelationId (events: seq<WorkItemEvent>) (correlationId: CorrelationId) =
         events
         |> Seq.tryFind (fun workItemEvent -> workItemEvent.Metadata.CorrelationId = correlationId)
+
+    /// Finds the saved comment with this ID. Its place among the WorkItem's events is its position.
+    let internal tryFindSavedComment (events: seq<WorkItemEvent>) (commentId: CommentId) =
+        events
+        |> Seq.tryPick (fun workItemEvent ->
+            match workItemEvent.Event with
+            | CommentAdded comment when comment.CommentId = commentId -> Some comment
+            | _ -> None)
+
+    /// Reports whether a comment names the Grace user who created it. A missing or blank ID proves nothing.
+    let internal hasCommentCreator (comment: WorkItemComment) =
+        comment.CreatorUserId
+        |> Skippable.toOption
+        |> Option.exists (fun userId -> not (String.IsNullOrWhiteSpace userId))
+
+    /// Checks whether this request repeats a saved comment: same ID, content, correction, and provable creator. A
+    /// CorrelationId that belongs to a different event is not a retry.
+    let internal isCommentRetry (events: seq<WorkItemEvent>) (comment: WorkItemComment) (correlationId: CorrelationId) =
+        hasCommentCreator comment
+        && tryFindSavedComment events comment.CommentId = Some comment
+        && (tryFindWorkItemEventByCorrelationId events correlationId
+            |> Option.forall (fun workItemEvent -> workItemEvent.Event = CommentAdded comment))
 
     /// Describes whether a WorkItem event candidate became durable before the actor can update its projection or publish it.
     type internal WorkItemEventPersistenceOutcome =
@@ -138,18 +161,19 @@ module WorkItem =
 
             Task.CompletedTask
 
+        /// Builds the success result for an event that is already saved.
+        member private this.CreateSuccess (eventType: WorkItemEventType) correlationId =
+            (GraceReturnValue.Create "Work item command succeeded." correlationId)
+                .enhance(nameof RepositoryId, workItemProjection.Current.WorkItem.RepositoryId)
+                .enhance(nameof WorkItemId, workItemProjection.Current.WorkItem.WorkItemId)
+                .enhance (nameof WorkItemEventType, getDiscriminatedUnionFullName eventType)
+
         /// Completes the success path only after this activation has a projection derived from the durable event stream.
         member private this.CompletePersistedEvent(workItemEvent: WorkItemEvent) =
             task {
-                let correlationId = workItemEvent.Metadata.CorrelationId
                 let graceEvent = GraceEvent.WorkItemEvent workItemEvent
                 do! publishGraceEvent graceEvent workItemEvent.Metadata
-
-                return
-                    (GraceReturnValue.Create "Work item command succeeded." correlationId)
-                        .enhance(nameof RepositoryId, workItemProjection.Current.WorkItem.RepositoryId)
-                        .enhance(nameof WorkItemId, workItemProjection.Current.WorkItem.WorkItemId)
-                        .enhance (nameof WorkItemEventType, getDiscriminatedUnionFullName workItemEvent.Event)
+                return this.CreateSuccess workItemEvent.Event workItemEvent.Metadata.CorrelationId
             }
 
         /// Applies one persisted WorkItem event to this activation's in-memory state.
@@ -250,7 +274,33 @@ module WorkItem =
                                 if workItemProjection.Current.WorkItem.WorkItemId = WorkItemId.Empty then
                                     return Error(GraceError.Create (WorkItemError.getErrorMessage WorkItemError.WorkItemDoesNotExist) metadata.CorrelationId)
                                 else
-                                    return Ok command
+                                    match command with
+                                    | AddComment comment when comment.CommentId = CommentId.Empty ->
+                                        return Error(GraceError.Create (WorkItemError.getErrorMessage WorkItemError.InvalidCommentId) metadata.CorrelationId)
+                                    | AddComment comment when not (hasCommentCreator comment) ->
+                                        return
+                                            Error(
+                                                GraceError.Create
+                                                    (WorkItemError.getErrorMessage WorkItemError.CommentCreatorUserIdRequired)
+                                                    metadata.CorrelationId
+                                            )
+                                    | AddComment comment when
+                                        (tryFindSavedComment state.State comment.CommentId)
+                                            .IsSome
+                                        ->
+                                        return
+                                            Error(GraceError.Create (WorkItemError.getErrorMessage WorkItemError.CommentIdAlreadyUsed) metadata.CorrelationId)
+                                    | AddComment { CorrectsCommentId = Some correctedId } when
+                                        (tryFindSavedComment state.State correctedId)
+                                            .IsNone
+                                        ->
+                                        return
+                                            Error(
+                                                GraceError.Create
+                                                    (WorkItemError.getErrorMessage WorkItemError.CorrectedCommentDoesNotExist)
+                                                    metadata.CorrelationId
+                                            )
+                                    | _ -> return Ok command
                     }
 
                 /// Runs WorkItem command decisions, applies emitted events, and persists the result.
@@ -289,6 +339,7 @@ module WorkItem =
                                 | UnlinkReviewCheckpoint reviewCheckpointId -> return ReviewCheckpointUnlinked reviewCheckpointId
                                 | LinkValidationResult validationResultId -> return ValidationResultLinked validationResultId
                                 | UnlinkValidationResult validationResultId -> return ValidationResultUnlinked validationResultId
+                                | AddComment comment -> return CommentAdded comment
                             }
 
                         let workItemEvent = { Event = workItemEventType; Metadata = metadata }
@@ -300,7 +351,12 @@ module WorkItem =
                     this.correlationId <- metadata.CorrelationId
                     RequestContext.Set(Constants.CurrentCommandProperty, getDiscriminatedUnionCaseName command)
 
-                    match! isValid command metadata with
-                    | Ok command -> return! processCommand command metadata
-                    | Error error -> return Error error
+                    match command with
+                    | AddComment comment when isCommentRetry state.State comment metadata.CorrelationId ->
+                        // This is a retry. The saved comment keeps its ID, position, creator, and time.
+                        return Ok(this.CreateSuccess (CommentAdded comment) metadata.CorrelationId)
+                    | _ ->
+                        match! isValid command metadata with
+                        | Ok command -> return! processCommand command metadata
+                        | Error error -> return Error error
                 }
