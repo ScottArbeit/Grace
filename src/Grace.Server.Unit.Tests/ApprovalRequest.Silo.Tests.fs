@@ -359,7 +359,7 @@ type ApprovalRequestSiloTests() =
                 ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo _ ->
                     match methodInfo.Name with
                     | "Get" -> box (Task.FromResult dto)
-                    | "GetRecursiveDirectoryVersions" -> box (Task.FromResult [| dto |])
+                    | "GetRecursiveDirectoryVersions" -> box (Task.FromResult(Orleans.Concurrency.Immutable [| dto |]))
                     | name -> failwith $"Unexpected DirectoryVersion call {name}.")
 
             let repositoryGrain =

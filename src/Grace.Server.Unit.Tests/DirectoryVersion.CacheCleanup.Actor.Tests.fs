@@ -229,7 +229,7 @@ type DirectoryVersionCacheCleanupActorTests() =
                             false
                             "read"
 
-                    Assert.That(listed, Has.Length.EqualTo 1, "The recursive read answered with the live DirectoryVersion.")
+                    Assert.That(listed.Value, Has.Length.EqualTo 1, "The recursive read answered with the live DirectoryVersion.")
                     Assert.That(blobs.Blobs, Does.Contain cachePath, "The read wrote its cache.")
                     let reminderId = Seq.exactlyOne reminderDocuments.Keys
                     let document = reminderDocuments[reminderId]

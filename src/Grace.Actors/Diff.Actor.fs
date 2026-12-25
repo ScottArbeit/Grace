@@ -123,7 +123,8 @@ module Diff =
 
                 let directoryVersionActorProxy = ActorProxy.DirectoryVersion.CreateActorProxy directoryId repositoryId correlationId
 
-                let! directories = directoryVersionActorProxy.GetRecursiveDirectoryVersions false correlationId
+                let! recursiveResult = directoryVersionActorProxy.GetRecursiveDirectoryVersions false correlationId
+                let directories = recursiveResult.Value
                 let mutable createdAt = None
                 let mutable belongsToRepository = true
 

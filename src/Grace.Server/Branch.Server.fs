@@ -602,7 +602,8 @@ module Branch =
     let private getReferenceContents repositoryId correlationId (referenceDto: Reference.ReferenceDto) =
         task {
             let directoryActorProxy = DirectoryVersion.CreateActorProxy referenceDto.DirectoryId repositoryId correlationId
-            return! directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
+            let! contents = directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
+            return contents.Value
         }
 
     /// Why an annotation request failed: a request the caller must fix (400), or a branch-read check on a reference in
@@ -767,7 +768,7 @@ module Branch =
             return
                 Reference.validateRecursiveDirectoryVersionsComplete
                     referenceDto.DirectoryId
-                    (directoryVersionDtos
+                    (directoryVersionDtos.Value
                      |> Seq.map (fun directoryVersionDto -> directoryVersionDto.DirectoryVersion))
                     correlationId
                 |> Result.map (fun _ -> ())
@@ -1587,7 +1588,7 @@ module Branch =
                 let! descendants = directoryVersionActor.GetRecursiveDirectoryVersions false correlationId
 
                 // The traversal is already read for the Library check; checking it in memory adds no reads.
-                let missingDirectoryVersionIds = Grace.Actors.MissingDirectoryVersionChecks.inTraversal directoryVersion descendants
+                let missingDirectoryVersionIds = Grace.Actors.MissingDirectoryVersionChecks.inTraversal directoryVersion descendants.Value
 
                 let candidatePaths =
                     seq {
@@ -1598,7 +1599,7 @@ module Branch =
                             |> Seq.map (fun file -> string file.RelativePath)
 
                         yield!
-                            descendants
+                            descendants.Value
                             |> Seq.collect (fun descendant ->
                                 seq {
                                     yield string descendant.DirectoryVersion.RelativePath
@@ -1867,7 +1868,9 @@ module Branch =
                 let directoryActorProxy = DirectoryVersion.CreateActorProxy referenceDto.DirectoryId repositoryId correlationId
                 let! directoryVersionDtos = directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
 
-                return directoryVersionDtos.Any(fun directoryVersionDto -> directoryVersionDto.DirectoryVersion.DirectoryVersionId = targetDirectoryVersionId)
+                return
+                    directoryVersionDtos.Value.Any (fun directoryVersionDto ->
+                        directoryVersionDto.DirectoryVersion.DirectoryVersionId = targetDirectoryVersionId)
         }
 
     /// Checks whether a directory version satisfies the caller's optional SHA-256 and BLAKE3 prefix evidence.
@@ -1923,7 +1926,7 @@ module Branch =
                 else
                     let! directoryVersionDtos = directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
 
-                    for dto in directoryVersionDtos do
+                    for dto in directoryVersionDtos.Value do
                         addMatch dto.DirectoryVersion
 
             let matches = matchesByDirectoryVersionId.Values.ToArray()
@@ -4683,7 +4686,8 @@ module Branch =
 
                                     if allowed then
                                         let proxy = DirectoryVersion.CreateActorProxy directoryId repositoryId correlationId
-                                        return! proxy.GetRecursiveDirectoryVersions listContentsParameters.ForceRecompute correlationId
+                                        let! contents = proxy.GetRecursiveDirectoryVersions listContentsParameters.ForceRecompute correlationId
+                                        return contents.Value
                                     else
                                         return Array.Empty<DirectoryVersion.DirectoryVersionDto>()
                                 }
@@ -4731,7 +4735,7 @@ module Branch =
 
                                     let! contents = directoryActorProxy.GetRecursiveDirectoryVersions listContentsParameters.ForceRecompute correlationId
 
-                                    return contents
+                                    return contents.Value
                                 | None -> return Array.Empty<DirectoryVersion.DirectoryVersionDto>()
                         }
 
@@ -4836,6 +4840,7 @@ module Branch =
 
                 directoryIds.AddRange(
                     directoryVersionDtos
+                        .Value
                         .Select(fun dv -> dv.DirectoryVersion.DirectoryVersionId)
                         .Where(fun directoryVersionId -> directoryVersionId <> rootDirectoryId)
                 )
