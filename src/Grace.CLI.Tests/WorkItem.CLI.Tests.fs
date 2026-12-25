@@ -115,13 +115,50 @@ module WorkItemCommandTests =
 
         Encoding.UTF8.GetString(body.ToArray())
 
-    /// Runs one action against a response listener that owns its assigned loopback port for the listener lifetime.
-    let private observeDescriptionSetDispatch (action: string -> unit) =
+    /// Reads only the exception messages from a JSON CLI error. Other error text may quote a server response, so it is withheld.
+    let private describeSdkError (cliOutput: string) =
+        try
+            use document = JsonDocument.Parse(cliOutput)
+
+            let error =
+                document
+                    .RootElement
+                    .GetProperty("Error")
+                    .GetString()
+
+            if error.StartsWith("Exception: Message:", StringComparison.Ordinal) then
+                error.Split('\n')
+                |> Array.filter (fun line ->
+                    line.StartsWith("Exception: Message:", StringComparison.Ordinal)
+                    || line.StartsWith("Inner exception: Message:", StringComparison.Ordinal))
+                |> Array.map (fun line -> line.Trim())
+                |> String.concat " "
+            else
+                "not an exception; text withheld because it may quote a server response"
+        with
+        | _ -> "the CLI printed no readable error"
+
+    /// Formats a server address without user information, path, or query, any of which could hold a credential.
+    let private describeServerAddress (address: string) =
+        match Uri.TryCreate(address, UriKind.Absolute) with
+        | true, uri -> $"{uri.Scheme}://{uri.Host}:{uri.Port}"
+        | _ -> "not an absolute URI"
+
+    /// Formats a request line without its query, which could hold a credential.
+    let private describeRequestLine (requestLine: string) =
+        match requestLine.Split(' ') with
+        | [| method; path; _ |] when path.StartsWith('/') -> $"{method} {path.Split('?')[0]}"
+        | _ -> "not an HTTP request line"
+
+    /// Runs one action against a response listener that owns its assigned loopback port for the listener lifetime. The
+    /// action also gets a function that describes what the listener has received so far.
+    let private observeDescriptionSetDispatch (action: string -> (unit -> string) -> unit) =
         use listener = new TcpListener(IPAddress.Loopback, 0)
         use cancellation = new CancellationTokenSource()
         listener.Start()
 
         let mutable requestCount = 0
+        let firstRequestLine = ref "none"
         let port = (listener.LocalEndpoint :?> IPEndPoint).Port
 
         let requestTask =
@@ -158,6 +195,12 @@ module WorkItemCommandTests =
 
                             if headerEnd >= 0 then
                                 headerLength <- headerEnd + 4
+
+                                Volatile.Write(
+                                    &firstRequestLine.contents,
+                                    describeRequestLine (headerText.Substring(0, headerText.IndexOf("\r\n", StringComparison.Ordinal)))
+                                )
+
                                 isChunked <- headerText.Contains("Transfer-Encoding: chunked", StringComparison.OrdinalIgnoreCase)
 
                                 contentLength <-
@@ -213,8 +256,13 @@ module WorkItemCommandTests =
                 | :? OperationCanceledException
                 | :? InvalidOperationException -> None)
 
+        /// Describes the accepted connection, its request, and whether another connection is still waiting.
+        let describeListener () =
+            $"listener: http://127.0.0.1:{port}; connections accepted: {Interlocked.CompareExchange(&requestCount, 0, 0)}; "
+            + $"first request: {Volatile.Read(&firstRequestLine.contents)}; another connection waiting: {listener.Pending()}"
+
         try
-            action $"http://127.0.0.1:{port}"
+            action $"http://127.0.0.1:{port}" describeListener
         finally
             cancellation.Cancel()
             listener.Stop()
@@ -222,7 +270,7 @@ module WorkItemCommandTests =
         Interlocked.CompareExchange(&requestCount, 0, 0), requestTask.GetAwaiter().GetResult()
 
     /// Captures one SetDescription SDK request with a deterministic loopback response.
-    let private captureDescriptionSetRequest (action: string -> unit) =
+    let private captureDescriptionSetRequest (action: string -> (unit -> string) -> unit) =
         let requestCount, capturedRequest = observeDescriptionSetDispatch action
         requestCount |> should equal 1
 
@@ -232,7 +280,7 @@ module WorkItemCommandTests =
 
     /// Verifies that an action fails locally without sending any description-set SDK request.
     let private assertDescriptionSetDoesNotDispatch (action: string -> unit) =
-        let requestCount, capturedRequest = observeDescriptionSetDispatch action
+        let requestCount, capturedRequest = observeDescriptionSetDispatch (fun serverUri _ -> action serverUri)
         requestCount |> should equal 0
         capturedRequest |> should equal None
 
@@ -253,21 +301,34 @@ module WorkItemCommandTests =
                 parseResult.Invoke() |> should equal -1))
 
     /// Verifies that one successful source reaches the existing SetDescription SDK route with its exact text payload.
+    /// A failed command reports the SDK error, elapsed time, server address, and listener state (Issue #1635).
     let private assertDescriptionSetDispatch (sourceArgs: string array) (expectedText: string) =
         let method, path, requestBody =
-            captureDescriptionSetRequest (fun serverUri ->
+            captureDescriptionSetRequest (fun serverUri describeListener ->
                 withTemporaryGraceConfiguration serverUri (fun _ ->
                     let parseResult =
                         GraceCommand.fullRootCommand.Value.Parse(
-                            withIdsAndSilent [| "workitem"
-                                                "description"
-                                                "set"
-                                                "42"
-                                                yield! sourceArgs |]
+                            withIds [| "--output"
+                                       "Json"
+                                       "workitem"
+                                       "description"
+                                       "set"
+                                       "42"
+                                       yield! sourceArgs |]
                         )
 
                     parseResult.Errors.Count |> should equal 0
-                    parseResult.Invoke() |> should equal 0))
+
+                    let mutable exitCode = -99
+                    let elapsed = Diagnostics.Stopwatch.StartNew()
+                    let output = captureStandardOutput (fun () -> exitCode <- parseResult.Invoke())
+                    elapsed.Stop()
+
+                    let describeFailure () =
+                        $"SDK error: {describeSdkError output}\nelapsed: {elapsed.ElapsedMilliseconds} ms; "
+                        + $"server used: {describeServerAddress (Grace.SDK.Common.resolveGraceServerUri ())}\n{describeListener ()}"
+
+                    Assert.That(exitCode, Is.EqualTo(0), (if exitCode = 0 then String.Empty else describeFailure ()))))
 
         method |> should equal "POST"
         path |> should equal "/work/description/set"
