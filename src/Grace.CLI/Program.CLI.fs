@@ -841,7 +841,7 @@ module GraceCommand =
     /// `0.2.0-ci.1234+abcdef1` is a CI build, and a release build has no suffix before the `+`.
     let internal describeUpdateUnavailable (informationalVersion: string) =
         let buildKind =
-            match informationalVersion.Split('+')[0].Split('-', 2) with
+            match (informationalVersion.Split('+')[0]).Split('-', 2) with
             | [| _; suffix |] -> suffix.Split('.')[0]
             | _ -> String.Empty
 
