@@ -194,7 +194,7 @@ type SavePermissionActorTests() =
                 ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo _ ->
                     match methodInfo.Name with
                     | "Get" -> box (Task.FromResult(Seq.head (reachable key)))
-                    | "GetRecursiveDirectoryVersions" -> box (Task.FromResult(reachable key |> Seq.toArray))
+                    | "GetRecursiveDirectoryVersions" -> box (Task.FromResult(Orleans.Concurrency.Immutable(reachable key |> Seq.toArray)))
                     | name -> failwith $"Unexpected DirectoryVersion call {name}.")
 
             /// The Repository's Library catalog, which owns no path here.
