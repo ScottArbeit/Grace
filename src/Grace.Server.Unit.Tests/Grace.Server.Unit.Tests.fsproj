@@ -87,6 +87,7 @@
     <Compile Include="UploadSession.CleanupReminder.Actor.Tests.fs" />
     <Compile Include="RepositoryStorageMeter.Actor.Tests.fs" />
     <Compile Include="StorageUsage.Server.Tests.fs" />
+    <Compile Include="OrganizationDailyUsage.Server.Tests.fs" />
     <Compile Include="PermissionUnavailable.Server.Tests.fs" />
     <Compile Include="EntityNotFound.Server.Tests.fs" />
     <Compile Include="EntityNotFound.Wiring.Tests.fs" />
