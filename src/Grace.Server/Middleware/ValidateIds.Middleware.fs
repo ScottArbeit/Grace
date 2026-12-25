@@ -102,7 +102,7 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
                             propertyLookup.TryAdd(requestBodyType, entityProperties)
                             |> ignore
 
-                        // The gate's route decisions use the selected endpoint, not the raw request path (#1220).
+                        // Every route decision below uses the selected endpoint, not the raw request path, so a trailing slash can't change it (#1220, #1763).
                         let gatePath = ValidateIdsDecisions.endpointPath (context.GetEndpoint()) path
 
                         // A gate-only path resolves nothing; the deleted-repository gate below still reads its RepositoryId.
@@ -111,7 +111,7 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
 
                         // Check every Id and Name's format before resolving any of them, so a format error can't depend on
                         // whether an earlier entity exists.
-                        match! ValidateIdsDecisions.firstFormatError path entityProperties requestBody with
+                        match! ValidateIdsDecisions.firstFormatError gatePath entityProperties requestBody with
                         | Some error -> refusal <- Some(ValidateIdsDecisions.ValidateIdsRefusal.BadRequest(GraceError.Create error correlationId))
                         | None -> ()
 
@@ -121,7 +121,7 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
                             let ownerIdString = entityProperties.OwnerId.Value.GetValue(requestBody) :?> string
                             let ownerName = entityProperties.OwnerName.Value.GetValue(requestBody) :?> string
 
-                            let validationMode = ValidateIdsDecisions.validationModeForPath ValidateIdsDecisions.EntityKind.Owner path
+                            let validationMode = ValidateIdsDecisions.validationModeForPath ValidateIdsDecisions.EntityKind.Owner gatePath
 
                             if validationMode = ValidateIdsDecisions.EntityValidationMode.Create then
                                 // If we're creating a new Owner, we don't need to resolve the Id.
@@ -141,7 +141,7 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
                             let organizationIdString = entityProperties.OrganizationId.Value.GetValue(requestBody) :?> string
                             let organizationName = entityProperties.OrganizationName.Value.GetValue(requestBody) :?> string
 
-                            let validationMode = ValidateIdsDecisions.validationModeForPath ValidateIdsDecisions.EntityKind.Organization path
+                            let validationMode = ValidateIdsDecisions.validationModeForPath ValidateIdsDecisions.EntityKind.Organization gatePath
 
                             if validationMode = ValidateIdsDecisions.EntityValidationMode.Create then
                                 // If we're creating a new Organization, we don't need to resolve the Id.
@@ -166,7 +166,7 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
                             let repositoryIdString = entityProperties.RepositoryId.Value.GetValue(requestBody) :?> string
                             let repositoryName = entityProperties.RepositoryName.Value.GetValue(requestBody) :?> string
 
-                            let validationMode = ValidateIdsDecisions.validationModeForPath ValidateIdsDecisions.EntityKind.Repository path
+                            let validationMode = ValidateIdsDecisions.validationModeForPath ValidateIdsDecisions.EntityKind.Repository gatePath
 
                             if validationMode = ValidateIdsDecisions.EntityValidationMode.Create then
                                 // If we're creating a new Repository, we don't need to resolve the Id.
@@ -209,7 +209,7 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
                             let branchIdString = entityProperties.BranchId.Value.GetValue(requestBody) :?> string
                             let branchName = entityProperties.BranchName.Value.GetValue(requestBody) :?> string
 
-                            let validationMode = ValidateIdsDecisions.validationModeForPath ValidateIdsDecisions.EntityKind.Branch path
+                            let validationMode = ValidateIdsDecisions.validationModeForPath ValidateIdsDecisions.EntityKind.Branch gatePath
 
                             // If we're creating a new Branch, we don't need to resolve the Id.
                             if validationMode = ValidateIdsDecisions.EntityValidationMode.Create then
