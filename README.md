@@ -98,27 +98,28 @@ The first-time steps use local emulators for storage and test authentication for
 
 2. **Clone the Grace repo**: `git clone https://github.com/ScottArbeit/Grace.git` or `gh repo clone ScottArbeit/Grace`.
 3. **Build the solution**: `dotnet build ./src/Grace.slnx` to sanity-check your environment.
-4. **Create an alias to make your life easier**: Add an alias to your profile called `grace` that points to `./src/Grace.CLI/bin/Debug/net11.0/grace.exe`.
+4. **Publish the CLI**: `dotnet publish ./src/Grace.CLI -c Release`. The published `grace` is compiled ahead of time for your computer, so commands start faster than from the `dotnet build` output. Publish again after you pull or change the CLI.
+5. **Create an alias to make your life easier**: Add an alias to your profile called `grace` that points to the published CLI. The publish command prints its folder. These examples are for x64. On Windows on Arm, use `win-arm64` instead of `win-x64`.
 
    PowerShell:
 
    ```powershell
-   Set-Alias -Name grace -Value \<repo-path\>\src\Grace.CLI\bin\Debug\net11.0\grace.exe
+   Set-Alias -Name grace -Value \<repo-path\>\src\Grace.CLI\bin\Release\net11.0\win-x64\publish\grace.exe
    ```
 
    bash / zsh:
 
    ```bash
-   alias grace="\<repo-path\>/src/Grace.CLI/bin/Debug/net11.0/grace.exe"
+   alias grace="\<repo-path\>/src/Grace.CLI/bin/Release/net11.0/linux-x64/publish/grace"
    ```
 
-5. **Choose a test repository**: You can create an empty directory to start with a blank repo in, or you can copy or clone some code into a directory to start with that code.
+6. **Choose a test repository**: You can create an empty directory to start with a blank repo in, or you can copy or clone some code into a directory to start with that code.
 
-6. **Start Grace Server**: Run `pwsh ./scripts/dev-local.ps1` to start Grace Server using Aspire. This will automatically generate a personal access token that you'll use for authentication.
+7. **Start Grace Server**: Run `pwsh ./scripts/dev-local.ps1` to start Grace Server using Aspire. This will automatically generate a personal access token that you'll use for authentication.
 
     When `dev-local.ps1` finishes, it will output your new token, along with exact copy/paste commands to set `GRACE_SERVER_URI` and `GRACE_TOKEN`, the first environment variables you'll need.
 
-7. **Create Owner, Organization, and Repository**: Copy and paste (or modify if you want) the scripts below to set up your first Grace repo.
+8. **Create Owner, Organization, and Repository**: Copy and paste (or modify if you want) the scripts below to set up your first Grace repo.
 
     ```powershell
     # Create an owner, organization, and repo
