@@ -123,7 +123,10 @@ type DiffContainerStartupTests() =
                 ]
             )
 
-        let emptyBuilder = ConfigurationBuilder().SetFileProvider(InMemoryFileProvider(files))
+        let emptyBuilder =
+            ConfigurationBuilder()
+                .SetFileProvider(InMemoryFileProvider(files))
+
         let builder = Program.addConfigurationSources addUserSecrets addEnvironmentVariables environmentName emptyBuilder
         builder.Build()
 
