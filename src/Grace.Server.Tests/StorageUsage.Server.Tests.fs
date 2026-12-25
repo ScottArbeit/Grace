@@ -1847,6 +1847,17 @@ type StorageUsageAspireTests() =
                         fun _ directoryVersionId _ ->
                             count "directory-read"
                             getDirectoryVersion directoryVersionId
+                    AcceptsOutgoingEdges =
+                        fun repositoryId directoryVersionId _ ->
+                            task {
+                                count "directory-deletion-check"
+                                let! current = getDirectoryVersion directoryVersionId
+
+                                return
+                                    current.DirectoryVersion.DirectoryVersionId = directoryVersionId
+                                    && current.DirectoryVersion.RepositoryId = repositoryId
+                                    && current.DeletedAt.IsNone
+                            }
                     ExactRelationships = measuredStore
                     EnsureAutomaticPhysicalDeletionReminder =
                         fun _ _ _ _ ->

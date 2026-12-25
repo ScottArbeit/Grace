@@ -176,6 +176,8 @@ module ManifestContributionAccounting =
         {
             GetReference: RepositoryId -> ReferenceId -> CorrelationId -> Task<ReferenceDto>
             GetDirectoryVersion: RepositoryId -> DirectoryVersionId -> CorrelationId -> Task<DirectoryVersionDto>
+            /// Reads whether a DirectoryVersion still exists in the Repository without DeletedAt, without copying its contents.
+            AcceptsOutgoingEdges: RepositoryId -> DirectoryVersionId -> CorrelationId -> Task<bool>
             ExactRelationships: IExactRelationshipStore
             EnsureAutomaticPhysicalDeletionReminder: RepositoryId -> ReferenceId -> CorrelationId -> CancellationToken -> Task
             EnsureDirectoryVersionManifest: DirectoryVersionManifestRelationship -> FileManifest -> EventMetadata -> CancellationToken -> Task
@@ -356,12 +358,14 @@ module ManifestContributionAccounting =
                                 let! candidateState = dependencies.GetDirectoryVersion currentReference.RepositoryId directoryVersionId correlationId
 
                                 if isCurrentDirectoryVersion currentReference.RepositoryId directoryVersionId candidateState then
+                                    // A DirectoryVersion's contents never change under its id, so one read lists its
+                                    // manifests. Only its DeletedAt can change, and that is read again before each write.
                                     let manifestCandidates = directManifests correlationId candidateState
                                     let mutable manifestIndex = 0
 
                                     while manifestIndex < manifestCandidates.Length do
                                         cancellationToken.ThrowIfCancellationRequested()
-                                        let candidate = manifestCandidates[manifestIndex]
+                                        let manifest = manifestCandidates[manifestIndex]
 
                                         let! referenceStillRetained =
                                             isCurrentRetainedReference
@@ -371,22 +375,9 @@ module ManifestContributionAccounting =
                                                 currentReference.DirectoryId
                                                 correlationId
 
-                                        let! currentDirectoryVersion =
-                                            dependencies.GetDirectoryVersion currentReference.RepositoryId directoryVersionId correlationId
+                                        let! acceptsEdges = dependencies.AcceptsOutgoingEdges currentReference.RepositoryId directoryVersionId correlationId
 
-                                        let currentManifest =
-                                            if referenceStillRetained
-                                               && acceptsOutgoingEdges currentReference.RepositoryId directoryVersionId currentDirectoryVersion then
-                                                directManifests correlationId currentDirectoryVersion
-                                                |> Array.tryFind (fun manifest ->
-                                                    manifest.StoragePoolId = candidate.StoragePoolId
-                                                    && manifest.ManifestAddress = candidate.ManifestAddress)
-                                            else
-                                                None
-
-                                        match currentManifest with
-                                        | None -> ()
-                                        | Some manifest ->
+                                        if referenceStillRetained && acceptsEdges then
                                             let relationship =
                                                 {
                                                     RepositoryId = currentReference.RepositoryId
@@ -637,6 +628,10 @@ module ManifestContributionAccounting =
                     fun repositoryId directoryVersionId correlationId ->
                         let actor = DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId
                         actor.Get correlationId
+                AcceptsOutgoingEdges =
+                    fun repositoryId directoryVersionId correlationId ->
+                        let actor = DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId
+                        actor.AcceptsOutgoingEdges repositoryId correlationId
                 ExactRelationships = store
                 EnsureAutomaticPhysicalDeletionReminder =
                     fun repositoryId referenceId correlationId cancellationToken ->

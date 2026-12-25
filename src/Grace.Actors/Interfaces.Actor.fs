@@ -208,6 +208,10 @@ module Interfaces =
         /// Returns the DirectoryVersion instance for this directory.
         abstract member Get: correlationId: CorrelationId -> Task<DirectoryVersionDto>
 
+        /// Returns true while this DirectoryVersion exists in the Repository and its physical deletion hasn't set its
+        /// DeletedAt. Get answers the same question, but copies every file and manifest to do it.
+        abstract member AcceptsOutgoingEdges: repositoryId: RepositoryId -> correlationId: CorrelationId -> Task<bool>
+
         /// Returns the list of subdirectories contained in this directory.
         abstract member GetCreatedAt: correlationId: CorrelationId -> Task<Instant>
 

@@ -398,6 +398,7 @@ type ExpiryInterruptionHost(referenceType: ReferenceType, saveDays: single, chec
         {
             GetReference = fun _ _ correlationId -> (reference ()).Get correlationId
             GetDirectoryVersion = fun _ _ correlationId -> (directoryVersion ()).Get correlationId
+            AcceptsOutgoingEdges = fun repositoryId _ correlationId -> (directoryVersion ()).AcceptsOutgoingEdges repositoryId correlationId
             ExactRelationships = store
             EnsureAutomaticPhysicalDeletionReminder =
                 fun _ _ correlationId _ ->
