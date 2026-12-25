@@ -1999,6 +1999,57 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 File.ReadAllBytes(Path.Combine(root, path))
                 |> should equal bytes)
 
+    /// Proves that one failed cache write among many stops the update after every started write has ended: no working file changes, and no wrong or temporary object stays in the cache.
+    [<Test>]
+    let ``failed cache write stops a switch and leaves only right objects`` () =
+        withRepo (fun root configuration ->
+            let contents = Array.init 40 (fun index -> $"file{index:D2}.txt", Encoding.UTF8.GetBytes(String.replicate 8192 $"file {index:D2} "))
+            let acceptedStatus, _ = status configuration (Guid.NewGuid()) None
+            let targetStatus, targetRoot = statusWithFiles configuration (Guid.NewGuid()) contents
+
+            LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile acceptedStatus
+            |> fun task -> task.GetAwaiter().GetResult() |> ignore
+
+            let updateRequest, manifest, metadata = requestWithFiles configuration targetStatus targetRoot contents
+
+            /// Finds the cached object that holds one file's bytes.
+            let objectPath (path: string, bytes) =
+                let sha256, blake3 = hashes bytes
+                Path.Combine(configuration.ObjectDirectory, path, Services.getLocalObjectCacheFileName (RelativePath path) sha256 blake3)
+
+            // A directory at the object's path makes that one write fail.
+            Directory.CreateDirectory(objectPath contents[10])
+            |> ignore
+
+            WorkingDirectoryUpdate.BranchDirectoryVersion.run
+                updateRequest
+                acceptedStatus
+                targetStatus
+                metadata
+                manifest
+                root
+                configuration.GraceStatusFile
+                CancellationToken.None
+                WorkingDirectoryUpdate.BranchDirectoryVersion.none
+            |> fun task -> task.GetAwaiter().GetResult()
+            |> function
+                | WorkingDirectoryUpdateContracts.Outcome.Rejected _ -> ()
+                | outcome -> Assert.Fail($"Expected Rejected after a failed cache write, got {outcome}.")
+
+            Directory.GetFiles(root, "file*.txt")
+            |> should be Empty
+
+            let expected =
+                contents
+                |> Array.map (fun file -> objectPath file, snd file)
+                |> dict
+
+            for path in Directory.GetFiles(configuration.ObjectDirectory, "*", SearchOption.AllDirectories) do
+                expected.ContainsKey(path) |> should equal true
+
+                File.ReadAllBytes(path)
+                |> should equal expected[path])
+
     /// Proves a committed zero-action update retains the truthful Unchanged outcome when its response is lost.
     [<Test>]
     let ``zero-action committed lost response preserves Unchanged`` () =
