@@ -208,7 +208,6 @@ type AnnotationMaterializationServerTests() =
     member _.ManifestBackedContentMaterializesExactUtf8TextFromStoredPlacement() =
         let bytes = textBytes "manifest line one\nmanifest line two\n"
         let target, block, manifest = manifestFile "/src/Large.fs" bytes
-        target.Blake3Hash <- Blake3Hash(ContentAddress.computeBlake3Hex bytes)
         let objects = Dictionary<string, byte array>()
         let placement = placementFor manifest.StoragePoolId block.Address
         objects[placement.ObjectKey] <- block.Payload
