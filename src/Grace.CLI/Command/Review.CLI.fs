@@ -628,6 +628,20 @@ module ReviewCommand =
                 return result |> renderOutput parseResult
             }
 
+    /// Prints a fetched report as Markdown for human output, and returns it in the JSON export's order for JSON output.
+    let internal completeReportShow (parseResult: ParseResult) (result: GraceResult<ReviewReportResult>) =
+        match result with
+        | Ok returnValue ->
+            if
+                not (parseResult |> json)
+                && not (parseResult |> silent)
+            then
+                let markdown = renderReviewReportMarkdown returnValue.ReturnValue
+                Console.WriteLine(markdown)
+
+            Ok { returnValue with ReturnValue = normalizeReviewReportForOutput returnValue.ReturnValue }
+        | Error error -> Error error
+
     /// Routes the report show command from parsed options through validation, the SDK call, and result rendering.
     let private reportShowHandler (parseResult: ParseResult) =
         task {
@@ -640,18 +654,7 @@ module ReviewCommand =
                 | Ok candidateId ->
                     let parameters = buildCandidateProjectionParameters graceIds candidateId
                     let! result = Review.GetReviewReport(parameters)
-
-                    match result with
-                    | Ok returnValue ->
-                        if
-                            not (parseResult |> json)
-                            && not (parseResult |> silent)
-                        then
-                            let markdown = renderReviewReportMarkdown returnValue.ReturnValue
-                            Console.WriteLine(markdown)
-
-                        return Ok returnValue
-                    | Error error -> return Error error
+                    return completeReportShow parseResult result
             with
             | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }

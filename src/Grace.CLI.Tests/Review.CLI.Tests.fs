@@ -11,6 +11,8 @@ open Grace.Types.Common
 open NUnit.Framework
 open System
 open System.IO
+open System.Text.Json
+open System.Text.Json.Nodes
 open System.Threading.Tasks
 
 /// Groups review command coverage for the CLI test project.
@@ -479,3 +481,75 @@ module ReviewCommandTests =
         |> List.collect (fun section -> section.Entries)
         |> List.collect (fun entry -> entry.Values)
         |> should equal expected
+
+    /// Verifies that report show JSON contains the same report as the JSON export when the server's sections and entries aren't sorted.
+    [<Test>]
+    let ``review report show json matches json export`` () =
+        let report = createSampleReviewReport ()
+
+        let queueSection =
+            createReportSection
+                ReviewReportSections.QueueAndRequiredActions
+                "Queue state and required actions"
+                "Authoritative"
+                [
+                    "QueueState", [ "Paused" ]
+                    "RunningPromotionSetId", [ "NotAvailable" ]
+                    "RequiredActions",
+                    [
+                        "ResumeQueue"
+                        "ConfirmValidationSummary"
+                    ]
+                ]
+
+        queueSection.Diagnostics <-
+            [
+                "Second diagnostic"
+                "First diagnostic"
+            ]
+
+        report.Sections <-
+            queueSection
+            :: (report.Sections
+                |> List.filter (fun section ->
+                    section.Section
+                    <> ReviewReportSections.QueueAndRequiredActions))
+
+        let parseResult =
+            GraceCommand.fullRootCommand.Value.Parse(
+                withIds [| "--output"
+                           "Json"
+                           "review"
+                           "report"
+                           "show"
+                           "--candidate"
+                           Guid.NewGuid().ToString() |]
+            )
+
+        use standardOutWriter = new StringWriter()
+        let originalOut = Console.Out
+
+        try
+            Console.SetOut(standardOutWriter)
+
+            Ok(GraceReturnValue.Create report "corr-review")
+            |> ReviewCommand.completeReportShow parseResult
+            |> Common.renderOutput parseResult
+            |> should equal 0
+        finally
+            Console.SetOut(originalOut)
+
+        use shown = JsonDocument.Parse(standardOutWriter.ToString())
+        use exported = JsonDocument.Parse(ReviewCommand.serializeReviewReportJson report)
+
+        shown
+            .RootElement
+            .GetProperty("ReturnValue")
+            .GetRawText()
+        |> JsonNode.Parse
+        |> fun node -> node.ToJsonString()
+        |> should
+            equal
+            (JsonNode
+                .Parse(exported.RootElement.GetRawText())
+                .ToJsonString())
