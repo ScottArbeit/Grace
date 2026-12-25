@@ -302,6 +302,30 @@ type Validations() =
 
         Assert.That(result, Is.EqualTo(Common.errorResult))
 
+    /// Verifies that a null string returns the supplied error instead of throwing (#1762).
+    [<Test>]
+    member this.``null string for max length returns Error``() =
+        let result =
+            (String.maxLength null 10 TestError.TestFailed)
+                .Result
+
+        Assert.That(result, Is.EqualTo(Common.errorResult))
+
+    /// Verifies that a null description is reported as missing, although building the array also runs the length check (#1762).
+    [<Test>]
+    member this.``null description is reported as required``() =
+        task {
+            let validations =
+                [|
+                    String.isNotEmpty null RepositoryError.DescriptionIsRequired
+                    String.maxLength null 2048 RepositoryError.DescriptionIsTooLong
+                |]
+
+            let! firstError = Grace.Shared.Validation.Utilities.getFirstError validations
+
+            Assert.That(firstError, Is.EqualTo(Some RepositoryError.DescriptionIsRequired))
+        }
+
     /// Verifies that string is member of discriminated union returns Ok.
     [<Test>]
     member this.``string is member of discriminated union returns Ok``() =
@@ -361,6 +385,15 @@ type Validations() =
     member this.``empty list returns Error``() =
         let result =
             (Input.listIsNonEmpty [] TestError.TestFailed)
+                .Result
+
+        Assert.That(result, Is.EqualTo(Common.errorResult))
+
+    /// Verifies that a null list returns the supplied error instead of throwing (#1762).
+    [<Test>]
+    member this.``null list returns Error``() =
+        let result =
+            (Input.listIsNonEmpty<Guid, TestError> null TestError.TestFailed)
                 .Result
 
         Assert.That(result, Is.EqualTo(Common.errorResult))
