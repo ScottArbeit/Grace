@@ -324,13 +324,14 @@ module Repository =
                             repositoryDto
                             |> RepositoryDto.UpdateDto repositoryEvent
 
-                    /// Concatenates repository errors into a single GraceError instance.
+                    /// Adds the Repository creation step that failed to the original error, and keeps the original exception.
                     let processGraceError (repositoryError: RepositoryError) repositoryEvent previousGraceError =
-                        Error(
+                        let graceError =
                             GraceError.Create
                                 $"{getErrorMessage repositoryError}{Environment.NewLine}{previousGraceError.Error}"
                                 repositoryEvent.Metadata.CorrelationId
-                        )
+
+                        Error { graceError with Exception = previousGraceError.Exception }
 
                     // If we're creating a repository, we need to create the default branch, the initial promotion, and the initial directory.
                     //   Otherwise, just pass the event through.
@@ -431,46 +432,51 @@ module Repository =
                                                 | Error graceError -> return Error graceError
                                         }
 
-                                    logToConsole $"In Repository.Actor.handleEvent: Successfully created the empty directory version."
+                                    match directoryResult with
+                                    | Error graceError ->
+                                        // The initial Promotion needs this DirectoryVersion. The same create, sent again, resumes here.
+                                        logToConsole $"In Repository.Actor.handleEvent: Failed to create the empty directory version."
+                                        return processGraceError FailedCreatingEmptyDirectoryVersion repositoryEvent graceError
+                                    | Ok () ->
+                                        logToConsole $"In Repository.Actor.handleEvent: Successfully created the empty directory version."
 
-                                    let! promotionResult =
-                                        branchActor.Handle
-                                            (BranchCommand.Promote(
-                                                initialPromotionReferenceId,
-                                                emptyDirectoryId,
-                                                emptySha256Hash,
-                                                emptyBlake3Hash,
-                                                (getLocalizedString StringResourceName.InitialPromotionMessage),
-                                                None,
-                                                // The initial Promotion is the Repository's root, so it has no base.
-                                                ReferenceId.Empty
-                                            ))
-                                            repositoryEvent.Metadata
+                                        let! promotionResult =
+                                            branchActor.Handle
+                                                (BranchCommand.Promote(
+                                                    initialPromotionReferenceId,
+                                                    emptyDirectoryId,
+                                                    emptySha256Hash,
+                                                    emptyBlake3Hash,
+                                                    (getLocalizedString StringResourceName.InitialPromotionMessage),
+                                                    None,
+                                                    // The initial Promotion is the Repository's root, so it has no base.
+                                                    ReferenceId.Empty
+                                                ))
+                                                repositoryEvent.Metadata
 
-                                    logToConsole $"In Repository.Actor.handleEvent: After trying to create the first promotion."
+                                        logToConsole $"In Repository.Actor.handleEvent: After trying to create the first promotion."
 
-                                    match directoryResult, promotionResult with
-                                    | (Ok (), Ok promotionGraceReturnValue) ->
-                                        logToConsole $"In Repository.Actor.handleEvent: Successfully created the initial promotion."
+                                        match promotionResult with
+                                        | Ok promotionGraceReturnValue ->
+                                            logToConsole $"In Repository.Actor.handleEvent: Successfully created the initial promotion."
 
-                                        //logToConsole $"promotionGraceReturnValue.Properties:"
+                                            //logToConsole $"promotionGraceReturnValue.Properties:"
 
-                                        //promotionGraceReturnValue.Properties
-                                        //|> Seq.iter (fun kv -> logToConsole $"  {kv.Key}: {kv.Value}")
-                                        // Set current, empty directory as the based-on reference.
-                                        let referenceId = Guid.Parse($"{promotionGraceReturnValue.Properties[nameof ReferenceId]}")
+                                            //promotionGraceReturnValue.Properties
+                                            //|> Seq.iter (fun kv -> logToConsole $"  {kv.Key}: {kv.Value}")
+                                            // Set current, empty directory as the based-on reference.
+                                            let referenceId = Guid.Parse($"{promotionGraceReturnValue.Properties[nameof ReferenceId]}")
 
-                                        //logToConsole $"In Repository.Actor.handleEvent: Before trying to rebase the initial branch."
-                                        //let! rebaseResult = branchActor.Handle (Commands.Branch.BranchCommand.Rebase(referenceId)) repositoryEvent.Metadata
-                                        //logToConsole $"In Repository.Actor.handleEvent: After trying to rebase the initial branch."
+                                            //logToConsole $"In Repository.Actor.handleEvent: Before trying to rebase the initial branch."
+                                            //let! rebaseResult = branchActor.Handle (Commands.Branch.BranchCommand.Rebase(referenceId)) repositoryEvent.Metadata
+                                            //logToConsole $"In Repository.Actor.handleEvent: After trying to rebase the initial branch."
 
 
-                                        //match rebaseResult with
-                                        //| Ok rebaseGraceReturn -> return Ok(branchId, referenceId)
-                                        //| Error graceError -> return processGraceError FailedRebasingInitialBranch repositoryEvent graceError
-                                        return Ok(branchId, referenceId)
-                                    | (_, Error graceError) -> return processGraceError FailedCreatingInitialPromotion repositoryEvent graceError
-                                    | (Error graceError, _) -> return processGraceError FailedCreatingEmptyDirectoryVersion repositoryEvent graceError
+                                            //match rebaseResult with
+                                            //| Ok rebaseGraceReturn -> return Ok(branchId, referenceId)
+                                            //| Error graceError -> return processGraceError FailedRebasingInitialBranch repositoryEvent graceError
+                                            return Ok(branchId, referenceId)
+                                        | Error graceError -> return processGraceError FailedCreatingInitialPromotion repositoryEvent graceError
                                 | Error graceError ->
                                     logToConsole $"In Repository.Actor.handleEvent: Failed to create the new branch."
                                     return processGraceError FailedCreatingInitialBranch repositoryEvent graceError
