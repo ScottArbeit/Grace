@@ -813,13 +813,13 @@ module Maintenance =
 
                     for difference in differences do
                         let x = sprintf "%A" difference
-                        AnsiConsole.MarkupLine $"[{Colors.Important}]{x}[/]"
+                        AnsiConsole.MarkupLine $"[{Colors.Important}]{Markup.Escape(x)}[/]"
 
                     AnsiConsole.MarkupLine $"[{Colors.Highlighted}]Number of new DirectoryVersions: {newDirectoryVersions.Count}[/]"
 
                     for ldv in newDirectoryVersions do
                         AnsiConsole.MarkupLine
-                            $"[{Colors.Important}]SHA-256: {ldv.Sha256Hash.Substring(0, 8)}; DirectoryId: {ldv.DirectoryVersionId}; RelativePath: {ldv.RelativePath}[/]"
+                            $"[{Colors.Important}]SHA-256: {ldv.Sha256Hash.Substring(0, 8)}; DirectoryId: {ldv.DirectoryVersionId}; RelativePath: {Markup.Escape(string ldv.RelativePath)}[/]"
 
                     return 0
                 //AnsiConsole.MarkupLine $"[{Colors.Highlighted}]Root SHA-256 hash: {rootDirectoryVersion.Sha256Hash.Substring(8)}[/]"
@@ -833,13 +833,13 @@ module Maintenance =
 
                     for difference in differences do
                         let x = sprintf "%A" difference
-                        AnsiConsole.MarkupLine $"[{Colors.Important}]{x}[/]"
+                        AnsiConsole.MarkupLine $"[{Colors.Important}]{Markup.Escape(x)}[/]"
 
                     AnsiConsole.MarkupLine $"[{Colors.Highlighted}]newDirectoryVersions.Count: {newDirectoryVersions.Count}[/]"
 
                     for ldv in newDirectoryVersions do
                         AnsiConsole.MarkupLine
-                            $"[{Colors.Important}]SHA-256: {ldv.Sha256Hash.Substring(0, 8)}; DirectoryId: {ldv.DirectoryVersionId}; RelativePath: {ldv.RelativePath}[/]"
+                            $"[{Colors.Important}]SHA-256: {ldv.Sha256Hash.Substring(0, 8)}; DirectoryId: {ldv.DirectoryVersionId}; RelativePath: {Markup.Escape(string ldv.RelativePath)}[/]"
 
                     return 0
             }
@@ -942,7 +942,7 @@ module Maintenance =
                                         getShortSha256Hash directoryVersion.Sha256Hash
 
                                 AnsiConsole.MarkupLine(
-                                    $"[{Colors.Highlighted}]{formatDateTimeAligned directoryVersion.LastWriteTimeUtc}   {directorySha256Display}  {directoryVersion.Size, 13:N0}  /{directoryVersion.RelativePath}[/] [{Colors.Deemphasized}] {rightAlignedDirectoryVersionId}[/]"
+                                    $"[{Colors.Highlighted}]{formatDateTimeAligned directoryVersion.LastWriteTimeUtc}   {directorySha256Display}  {directoryVersion.Size, 13:N0}  /{Markup.Escape(directoryVersion.RelativePath)}[/] [{Colors.Deemphasized}] {rightAlignedDirectoryVersionId}[/]"
                                 )
 
                                 if listFiles then
@@ -950,7 +950,7 @@ module Maintenance =
 
                                     for file in sortedFiles do
                                         AnsiConsole.MarkupLine(
-                                            $"[{Colors.Verbose}]{formatDateTimeAligned file.LastWriteTimeUtc}   {getShortSha256Hash file.Sha256Hash}  {file.Size, 13:N0}  |- {file.FileInfo.Name}[/]"
+                                            $"[{Colors.Verbose}]{formatDateTimeAligned file.LastWriteTimeUtc}   {getShortSha256Hash file.Sha256Hash}  {file.Size, 13:N0}  |- {Markup.Escape(file.FileInfo.Name)}[/]"
                                         ))
 
                     return 0
@@ -1062,13 +1062,13 @@ module Maintenance =
                     AnsiConsole.MarkupLine($"[{Colors.Important}]Directory ignore entries:[/]")
 
                     for dir in dto.DirectoryEntries do
-                        AnsiConsole.MarkupLine($"[{Colors.Highlighted}]  {dir}[/]")
+                        AnsiConsole.MarkupLine($"[{Colors.Highlighted}]  {Markup.Escape(dir)}[/]")
 
                     AnsiConsole.WriteLine()
                     AnsiConsole.MarkupLine($"[{Colors.Important}]File ignore entries:[/]")
 
                     for file in dto.FileEntries do
-                        AnsiConsole.MarkupLine($"[{Colors.Highlighted}]  {file}[/]")
+                        AnsiConsole.MarkupLine($"[{Colors.Highlighted}]  {Markup.Escape(file)}[/]")
 
                     return 0
             }

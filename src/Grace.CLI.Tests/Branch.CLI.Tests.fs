@@ -3221,6 +3221,73 @@ module BranchCommandTests =
 
         assertJsonContainsFullDualHashes deprecatedFullShaParseResult
 
+    /// Captures plain console text at a width that keeps every row on one line.
+    let private captureWideText (action: unit -> unit) =
+        let _, output =
+            captureOutput (fun () ->
+                AnsiConsole.Profile.Width <- 400
+                action ()
+                0)
+
+        System.Text.RegularExpressions.Regex.Replace(output, @"\x1b\[[0-9;]*m", String.Empty)
+
+    /// Verifies that list-contents prints brackets in a RelativePath and a file name as typed.
+    [<Test>]
+    let ``list contents prints square brackets in paths and file names`` () =
+        let parseResult = parse [| "branch"; "list-contents" |]
+        let file = FileVersion.CreateWithHashes "app/[slug]/[id].tsx" fileSha256Hash fileBlake3Hash String.Empty false 123L
+
+        let directoryVersion = branchDirectoryWithFile ()
+        directoryVersion.RelativePath <- "app/[slug]"
+        directoryVersion.Files <- List<FileVersion>([| file |])
+
+        let output = captureWideText (fun () -> Branch.printContents parseResult [| directoryVersion |])
+
+        output |> should contain "/app/[slug] "
+        output |> should contain "|- [id].tsx"
+
+    /// Verifies that the References table prints brackets in a message as typed, including text that looks like a closing tag.
+    [<TestCase("Normal")>]
+    [<TestCase("Verbose")>]
+    let ``reference table prints square brackets in messages`` (outputMode: string) =
+        let parseResult =
+            parse [| "--output"
+                     outputMode
+                     "branch"
+                     "get-commits" |]
+
+        let messages = [| "[WIP] fix login"; "done [/]" |]
+
+        let references =
+            messages
+            |> Array.map (fun message -> { referenceDto (ReferenceId.NewGuid()) with ReferenceText = ReferenceText message })
+
+        let output =
+            captureWideText (fun () ->
+                let table = Branch.createReferenceTable parseResult references
+                Branch.printReferenceTable table references "sample-branch" "Commits")
+
+        for message in messages do
+            output |> should contain message
+
+    /// Verifies that a missing message or Branch name prints as empty text instead of failing.
+    [<Test>]
+    let ``reference table prints a missing message and Branch name as empty text`` () =
+        let parseResult = parse [| "branch"; "get-commits" |]
+
+        let references =
+            [|
+                { referenceDto (ReferenceId.NewGuid()) with ReferenceText = Unchecked.defaultof<ReferenceText> }
+            |]
+
+        let output =
+            captureWideText (fun () ->
+                let table = Branch.createReferenceTable parseResult references
+                Branch.printReferenceTable table references Unchecked.defaultof<BranchName> "Commits")
+
+        output |> should contain "Commits in branch :"
+        output |> should contain "Returned 1 rows."
+
     /// Verifies that select output remains one machine readable document and skips human spans.
     [<Test>]
     let ``select output remains one machine readable document and skips human spans`` () =

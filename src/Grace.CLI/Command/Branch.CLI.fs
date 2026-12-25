@@ -1082,14 +1082,14 @@ module Branch =
                     + $"({directoryVersion.DirectoryVersionId})"
 
                 AnsiConsole.MarkupLine(
-                    $"[{Colors.Highlighted}]{formatInstantAligned directoryVersion.CreatedAt}   {formatListContentsVersionHash hashDisplayMode directoryVersion.Blake3Hash directoryVersion.Sha256Hash}  {directoryVersion.Size, 13:N0}  /{directoryVersion.RelativePath}[/] [{Colors.Deemphasized}] {rightAlignedDirectoryVersionId}[/]"
+                    $"[{Colors.Highlighted}]{formatInstantAligned directoryVersion.CreatedAt}   {formatListContentsVersionHash hashDisplayMode directoryVersion.Blake3Hash directoryVersion.Sha256Hash}  {directoryVersion.Size, 13:N0}  /{Markup.Escape(directoryVersion.RelativePath)}[/] [{Colors.Deemphasized}] {rightAlignedDirectoryVersionId}[/]"
                 )
                 //if parseResult.CommandResult.Command.Options.Contains(Options.listFiles) then
                 let sortedFiles = directoryVersion.Files.OrderBy(fun f -> f.RelativePath)
 
                 for file in sortedFiles do
                     AnsiConsole.MarkupLine(
-                        $"[{Colors.Verbose}]{formatInstantAligned file.CreatedAt}   {formatListContentsVersionHash hashDisplayMode file.Blake3Hash file.Sha256Hash}  {file.Size, 13:N0}  |- {file.RelativePath.Split('/').LastOrDefault()}[/]"
+                        $"[{Colors.Verbose}]{formatInstantAligned file.CreatedAt}   {formatListContentsVersionHash hashDisplayMode file.Blake3Hash file.Sha256Hash}  {file.Size, 13:N0}  |- {Markup.Escape(file.RelativePath.Split('/').LastOrDefault())}[/]"
                     ))
 
     /// Routes the list contents command from parsed options through validation, the SDK call, and result rendering.
@@ -3029,7 +3029,7 @@ module Branch =
         }
 
     /// Builds the Spectre table that displays branch references and their metadata.
-    let private createReferenceTable (parseResult: ParseResult) (references: ReferenceDto array) =
+    let internal createReferenceTable (parseResult: ParseResult) (references: ReferenceDto array) =
         let sortedResults =
             references
             |> Array.sortByDescending (fun row -> row.CreatedAt)
@@ -3075,7 +3075,7 @@ module Branch =
                 table.AddRow(
                     [|
                         $"{getDiscriminatedUnionCaseName (row.ReferenceType)}"
-                        $"{row.ReferenceText}"
+                        Markup.Escape($"{row.ReferenceText}")
                         versionHash
                         ago row.CreatedAt
                         $"[{Colors.Deemphasized}]{referenceTime}[/]"
@@ -3087,7 +3087,7 @@ module Branch =
                 table.AddRow(
                     [|
                         $"{getDiscriminatedUnionCaseName (row.ReferenceType)}"
-                        $"{row.ReferenceText}"
+                        Markup.Escape($"{row.ReferenceText}")
                         versionHash
                         ago row.CreatedAt
                         $"[{Colors.Deemphasized}]{referenceTime}[/]"
@@ -3099,7 +3099,7 @@ module Branch =
 
     /// Formats print reference table data for Spectre.Console output.
     let printReferenceTable (table: Table) (references: ReferenceDto array) branchName referenceName =
-        AnsiConsole.MarkupLine($"[{Colors.Important}]{referenceName} in branch {branchName}:[/]")
+        AnsiConsole.MarkupLine($"[{Colors.Important}]{referenceName} in branch {Markup.Escape(string branchName)}:[/]")
         AnsiConsole.Write(table)
         AnsiConsole.MarkupLine($"[{Colors.Important}]Returned {references.Length} rows.[/]")
 
