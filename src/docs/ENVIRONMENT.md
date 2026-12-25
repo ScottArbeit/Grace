@@ -298,6 +298,9 @@ Every `GraceEvent` goes to the topic as one JSON message, so other subscriptions
 `RepositoryId`, along with the event metadata. A subscriber that needs the DirectoryVersion's files or child
 DirectoryVersions gets them from the Grace API with those IDs.
 
+`/directory/get` answers `DirectoryDoesNotExist` (HTTP 400, "The directory was not found.") until a Reference makes the
+DirectoryVersion visible to the caller, so a subscriber may need to wait and retry.
+
 Older servers put the complete DirectoryVersion in `created`. Before you deploy a server that sends the shorter message,
 update every external subscriber that reads the file or child DirectoryVersion lists from it. The updated Grace server
 still accepts the older, complete messages.
