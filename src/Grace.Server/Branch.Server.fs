@@ -890,24 +890,225 @@ module Branch =
             | _ -> Some basedOnReferenceId
         | None -> None
 
-    /// Implements materialize annotation document for the server request pipeline.
-    let private materializeAnnotationDocument
-        (context: HttpContext)
-        (repositoryDto: Grace.Types.Repository.RepositoryDto)
-        (path: RelativePath)
-        (referenceDto: Reference.ReferenceDto)
-        =
-        task {
-            let correlationId = getCorrelationId context
-            let! contents = getReferenceContents repositoryDto.RepositoryId correlationId referenceDto
+    /// Finds one path in the trees of many References and reads its content, for the length of one annotate request.
+    ///
+    /// A DirectoryVersion never changes, so once its answer for the path is known it is reused, and a file's bytes are
+    /// reused by content. After one whole-tree listing, a later tree needs only the DirectoryVersions that differ from
+    /// those already seen, down the path. Whenever that can't give a certain answer, the tree's listing decides, as it
+    /// would without this reader. Failed reads and trees whose listing lacks the path are never remembered.
+    type internal AnnotationPathReader(repositoryDto: RepositoryDto, path: RelativePath, correlationId: CorrelationId, cancellationToken) =
+        /// The most DirectoryVersions read for one tree, its root included, before its listing is read instead.
+        let maxDirectoryVersionReads = 8
 
-            match tryFindFileVersion path contents with
+        let normalizedPath = normalizeAnnotationPath path
+
+        let parentPath =
+            match normalizedPath.LastIndexOf '/' with
+            | -1 -> Constants.RootDirectoryPath
+            | index -> normalizedPath.Substring(0, index)
+
+        /// The RelativePath of each DirectoryVersion in the last listing read, and of each one read since.
+        let relativePaths = Dictionary<DirectoryVersionId, string>()
+
+        /// The file at the path, by each DirectoryVersion on the way to it.
+        let files = Dictionary<DirectoryVersionId, FileVersion option>()
+
+        /// The bytes of each distinct content. Each array is also held by the history that is being built.
+        let contents = Dictionary<struct (Sha256Hash * Blake3Hash * int64 * bool * FileContentReferenceType * StoragePoolId * ManifestAddress), byte array>()
+
+        /// How many more DirectoryVersions the current tree may read.
+        let mutable readsLeft = 0
+
+        /// How many more requests than listings alone this annotate request may make before it reads only listings.
+        let maxExtraRequests = 16
+
+        /// The requests saved so far compared with reading every listing, less those spent on trees that needed one anyway.
+        let mutable requestsSaved = 0
+
+        /// False once DirectoryVersion reads have failed or cost too much, so later trees go straight to their listings.
+        let mutable readsDirectoryVersions = true
+
+        /// Whether a FileVersion is the file at the path.
+        let isAtPath (fileVersion: FileVersion) = String.Equals(normalizeAnnotationPath fileVersion.RelativePath, normalizedPath, StringComparison.Ordinal)
+
+        /// Whether a DirectoryVersion's normalized RelativePath leads to the path.
+        let isOnPath relativePath =
+            relativePath = Constants.RootDirectoryPath
+            || normalizedPath.StartsWith($"{relativePath}/", StringComparison.Ordinal)
+
+        /// Everything that decides how a FileVersion at this path is checked and where its bytes are stored.
+        let contentKey (fileVersion: FileVersion) =
+            let contentReference = fileVersion.ContentReference
+
+            let struct (referenceType, storagePoolId, manifestAddress) =
+                if isNull (box contentReference) then
+                    struct (FileContentReferenceType.WholeFileContent, String.Empty, String.Empty)
+                else
+                    match contentReference.Manifest with
+                    | Some manifest -> struct (contentReference.ReferenceType, manifest.StoragePoolId, manifest.ManifestAddress)
+                    | None -> struct (contentReference.ReferenceType, String.Empty, String.Empty)
+
+            struct (fileVersion.Sha256Hash, fileVersion.Blake3Hash, fileVersion.Size, fileVersion.IsBinary, referenceType, storagePoolId, manifestAddress)
+
+        /// Finds the path in a tree's whole listing, and remembers the listing's DirectoryVersions.
+        let findInListing (referenceDto: Reference.ReferenceDto) =
+            task {
+                let! listing = getReferenceContents repositoryDto.RepositoryId correlationId referenceDto
+                let file = tryFindFileVersion path listing
+                relativePaths.Clear()
+
+                for directoryVersionDto in listing do
+                    let directoryVersion = directoryVersionDto.DirectoryVersion
+                    let relativePath = normalizeAnnotationPath directoryVersion.RelativePath
+                    relativePaths[directoryVersion.DirectoryVersionId] <- relativePath
+
+                    if file.IsSome && isOnPath relativePath then
+                        files[directoryVersion.DirectoryVersionId] <- file
+
+                return file
+            }
+
+        /// Reads one DirectoryVersion's own state, or ValueNone when it has none or this tree has used its reads.
+        let readDirectoryVersion directoryVersionId =
+            task {
+                if readsLeft = 0 then
+                    return ValueNone
+                else
+                    readsLeft <- readsLeft - 1
+                    let actorProxy = DirectoryVersion.CreateActorProxy directoryVersionId repositoryDto.RepositoryId correlationId
+                    let! directoryVersionDto = actorProxy.Get correlationId
+                    let directoryVersion = directoryVersionDto.DirectoryVersion
+
+                    if directoryVersion.DirectoryVersionId = directoryVersionId then
+                        return ValueSome directoryVersion
+                    else
+                        return ValueNone
+            }
+
+        /// Follows the path down from one DirectoryVersion, which may already be in hand. ValueNone means the reads made
+        /// can't decide, and only a certain answer is remembered.
+        let rec findBelow directoryVersionId (inHand: DirectoryVersion voption) : Task<FileVersion option voption> =
+            task {
+                match files.TryGetValue directoryVersionId with
+                | true, file -> return ValueSome file
+                | false, _ ->
+                    let! directoryVersion =
+                        if inHand.IsSome then
+                            Task.FromResult inHand
+                        else
+                            readDirectoryVersion directoryVersionId
+
+                    let! found =
+                        match directoryVersion with
+                        | ValueNone -> Task.FromResult ValueNone
+                        | ValueSome directoryVersion when normalizeAnnotationPath directoryVersion.RelativePath = parentPath ->
+                            directoryVersion.Files
+                            |> Seq.tryFind isAtPath
+                            |> ValueSome
+                            |> Task.FromResult
+                        | ValueSome directoryVersion -> findInChildren directoryVersion
+
+                    if found.IsSome then files[directoryVersionId] <- found.Value
+                    return found
+            }
+
+        /// Picks the child on the way to the path, reading the children not seen yet only when no known child is it.
+        and findInChildren (directoryVersion: DirectoryVersion) : Task<FileVersion option voption> =
+            task {
+                let knownChild =
+                    directoryVersion.Directories
+                    |> Seq.tryFind (fun childId ->
+                        match relativePaths.TryGetValue childId with
+                        | true, relativePath -> isOnPath relativePath
+                        | false, _ -> false)
+
+                match knownChild with
+                | Some childId -> return! findBelow childId ValueNone
+                | None ->
+                    let unseen =
+                        directoryVersion.Directories
+                        |> Seq.filter (relativePaths.ContainsKey >> not)
+                        |> Seq.toArray
+
+                    let mutable certain = unseen.Length <= readsLeft
+                    let mutable next: DirectoryVersion voption = ValueNone
+                    let mutable index = 0
+
+                    while certain && next.IsNone && index < unseen.Length do
+                        match! readDirectoryVersion unseen[index] with
+                        | ValueNone -> certain <- false
+                        | ValueSome child ->
+                            let relativePath = normalizeAnnotationPath child.RelativePath
+                            relativePaths[child.DirectoryVersionId] <- relativePath
+                            if isOnPath relativePath then next <- ValueSome child
+
+                        index <- index + 1
+
+                    match next with
+                    | ValueSome child -> return! findBelow child.DirectoryVersionId next
+                    | ValueNone when certain -> return ValueSome None
+                    | ValueNone -> return ValueNone
+            }
+
+        /// Finds the file at the path in the tree of the Reference being annotated. This reads the whole listing.
+        member _.FindInAnnotatedReference(referenceDto: Reference.ReferenceDto) = findInListing referenceDto
+
+        /// Finds the file at the path in one Reference's tree.
+        member _.Find(referenceDto: Reference.ReferenceDto) =
+            task {
+                let! found =
+                    task {
+                        try
+                            if readsDirectoryVersions then
+                                readsLeft <- maxDirectoryVersionReads
+                                let! found = findBelow referenceDto.DirectoryId ValueNone
+
+                                // A listing takes three blob requests and one read of the root DirectoryVersion.
+                                let listingRequests = if found.IsSome then 4 else 1
+
+                                requestsSaved <-
+                                    requestsSaved + listingRequests
+                                    - (maxDirectoryVersionReads - readsLeft)
+
+                                readsDirectoryVersions <- requestsSaved > -maxExtraRequests
+                                return found
+                            else
+                                return ValueNone
+                        with
+                        | _ ->
+                            readsDirectoryVersions <- false
+                            return ValueNone
+                    }
+
+                match found with
+                | ValueSome file -> return file
+                | ValueNone -> return! findInListing referenceDto
+            }
+
+        /// Reads the verified text bytes of a file at the path, once for each distinct content.
+        member _.Read(fileVersion: FileVersion) =
+            task {
+                let key = contentKey fileVersion
+
+                match contents.TryGetValue key with
+                | true, bytes -> return Ok bytes
+                | false, _ ->
+                    match! AnnotationMaterialization.materializeTargetText repositoryDto path fileVersion correlationId cancellationToken with
+                    | Ok materialized ->
+                        contents[key] <- materialized.Bytes
+                        return Ok materialized.Bytes
+                    | Error error -> return Error error
+            }
+
+    /// Implements materialize annotation document for the server request pipeline.
+    let private materializeAnnotationDocument (reader: AnnotationPathReader) (path: RelativePath) (referenceDto: Reference.ReferenceDto) =
+        task {
+            match! reader.Find referenceDto with
             | None -> return Ok None
             | Some fileVersion ->
-                match! AnnotationMaterialization.materializeTargetText repositoryDto path fileVersion correlationId context.RequestAborted with
-                | Ok materialized ->
-                    let document =
-                        { SourceReference = toAnnotationSourceReference referenceDto; Path = normalizeAnnotationPath path; Content = materialized.Bytes }
+                match! reader.Read fileVersion with
+                | Ok bytes ->
+                    let document = { SourceReference = toAnnotationSourceReference referenceDto; Path = normalizeAnnotationPath path; Content = bytes }
 
                     return Ok(Some document)
                 | Error error -> return Error error
@@ -949,7 +1150,7 @@ module Branch =
     /// Materializes annotation history across references while preserving unreadable ancestor boundaries for the caller.
     let internal buildEffectiveHistory
         (context: HttpContext)
-        (repositoryDto: Grace.Types.Repository.RepositoryDto)
+        (reader: AnnotationPathReader)
         (path: RelativePath)
         (targetReferenceId: ReferenceId)
         (references: Reference.ReferenceDto array)
@@ -1007,7 +1208,7 @@ module Branch =
                     match readCheck with
                     | Error failure -> error <- Some failure
                     | Ok true ->
-                        match! materializeAnnotationDocument context repositoryDto path referenceDto with
+                        match! materializeAnnotationDocument reader path referenceDto with
                         | materializationResult ->
                             match effectiveHistoryFromMaterializationResult path targetReferenceId referenceDto basedOnReferenceId materializationResult with
                             | Ok document ->
@@ -1216,9 +1417,9 @@ module Branch =
                             return
                                 Error(InvalidAnnotationRequest(annotationError correlationId (BranchError.getErrorMessage BranchError.ReferenceIdDoesNotExist)))
                         else
-                            let! targetContents = getReferenceContents repositoryDto.RepositoryId correlationId targetReference
+                            let reader = AnnotationPathReader(repositoryDto, normalizedPath, correlationId, context.RequestAborted)
 
-                            match tryFindFileVersion normalizedPath targetContents with
+                            match! reader.FindInAnnotatedReference targetReference with
                             | None ->
                                 return
                                     Error(
@@ -1247,7 +1448,7 @@ module Branch =
                                         localHistoryWindow.SyntheticBasedOnByReferenceId
                                         localHistoryWindow.References
 
-                                match! buildEffectiveHistory context repositoryDto normalizedPath targetReference.ReferenceId references with
+                                match! buildEffectiveHistory context reader normalizedPath targetReference.ReferenceId references with
                                 | Error error -> return Error error
                                 | Ok history ->
                                     let traversal =

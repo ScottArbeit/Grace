@@ -1,6 +1,7 @@
 namespace Grace.Server
 
 open Azure
+open Azure.Storage.Blobs.Specialized
 open Grace.Actors.Services
 open Grace.Shared
 open Grace.Shared.Utilities
@@ -367,6 +368,26 @@ module internal AnnotationMaterialization =
             correlationId
             cancellationToken
 
+    /// Reads one blob in a single request. The answer's headers give the size, so a blob over the limit is refused with
+    /// its size before its content is read. A missing blob is reported with the error of a properties request, which has
+    /// no response body in its text.
+    let private readBlobWithinLimit (blobClient: BlockBlobClient) maxPayloadBytes (cancellationToken: CancellationToken) =
+        task {
+            try
+                let! response = blobClient.DownloadStreamingAsync(cancellationToken = cancellationToken)
+                use download = response.Value
+
+                if download.Details.ContentLength > maxPayloadBytes then
+                    return Error download.Details.ContentLength
+                else
+                    let! content = BinaryData.FromStreamAsync(download.Content, cancellationToken)
+                    return Ok(content.ToArray())
+            with
+            | :? RequestFailedException as ex when ex.Status = 404 ->
+                let! _ = blobClient.GetPropertiesAsync(cancellationToken = cancellationToken)
+                return raise ex
+        }
+
     /// Implements azure object payload reader for the server request pipeline.
     let private azureObjectPayloadReader
         (repositoryDto: RepositoryDto)
@@ -380,18 +401,16 @@ module internal AnnotationMaterialization =
             | AzureBlobStorage ->
                 try
                     let! blobClient = getAzureBlobClient repositoryDto objectKey correlationId
-                    let! properties = blobClient.GetPropertiesAsync(cancellationToken = cancellationToken)
 
-                    if properties.Value.ContentLength > maxPayloadBytes then
+                    match! readBlobWithinLimit blobClient maxPayloadBytes cancellationToken with
+                    | Ok payload -> return Ok payload
+                    | Error contentLength ->
                         return
                             Error(
                                 error
                                     correlationId
-                                    $"Annotation content object '{objectKey}' is too large to read. Content length {properties.Value.ContentLength} bytes exceeds the {maxPayloadBytes} byte read limit."
+                                    $"Annotation content object '{objectKey}' is too large to read. Content length {contentLength} bytes exceeds the {maxPayloadBytes} byte read limit."
                             )
-                    else
-                        let! download = blobClient.DownloadContentAsync(cancellationToken)
-                        return Ok(download.Value.Content.ToArray())
                 with
                 | :? RequestFailedException as ex ->
                     return Error(error correlationId $"Annotation content object '{objectKey}' could not be read from object storage: {ex.Message}")
@@ -414,18 +433,15 @@ module internal AnnotationMaterialization =
                 match! getAzureContentBlockClientForPlacement placement correlationId with
                 | Error error -> return Error error
                 | Ok blobClient ->
-                    let! properties = blobClient.GetPropertiesAsync(cancellationToken = cancellationToken)
-
-                    if properties.Value.ContentLength > maxPayloadBytes then
+                    match! readBlobWithinLimit blobClient maxPayloadBytes cancellationToken with
+                    | Ok payload -> return Ok payload
+                    | Error contentLength ->
                         return
                             Error(
                                 error
                                     correlationId
-                                    $"Annotation ContentBlock payload '{contentBlockAddress}' is too large to read. Content length {properties.Value.ContentLength} bytes exceeds the {maxPayloadBytes} byte read limit."
+                                    $"Annotation ContentBlock payload '{contentBlockAddress}' is too large to read. Content length {contentLength} bytes exceeds the {maxPayloadBytes} byte read limit."
                             )
-                    else
-                        let! download = blobClient.DownloadContentAsync(cancellationToken)
-                        return Ok(download.Value.Content.ToArray())
             with
             | :? RequestFailedException as ex ->
                 return

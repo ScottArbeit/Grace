@@ -265,7 +265,8 @@ type PermissionUnavailableTests() =
             let repositoryDto =
                 { Grace.Types.Repository.RepositoryDto.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = hiddenRepositoryId }
 
-            let! unavailable = Branch.buildEffectiveHistory (createContext true None) repositoryDto "file.txt" referenceDto.ReferenceId [| referenceDto |]
+            let reader = Branch.AnnotationPathReader(repositoryDto, "file.txt", "permission-unavailable-test", System.Threading.CancellationToken.None)
+            let! unavailable = Branch.buildEffectiveHistory (createContext true None) reader "file.txt" referenceDto.ReferenceId [| referenceDto |]
 
             match unavailable with
             | Error (Branch.AnnotationPermissionUnavailable (resource, ex)) ->
@@ -273,7 +274,7 @@ type PermissionUnavailableTests() =
                 Assert.That(ex, Is.TypeOf<TimeoutException>())
             | other -> Assert.Fail($"Expected the history to fail as unavailable, but got {other}.")
 
-            let! denied = Branch.buildEffectiveHistory (createContext false None) repositoryDto "file.txt" referenceDto.ReferenceId [| referenceDto |]
+            let! denied = Branch.buildEffectiveHistory (createContext false None) reader "file.txt" referenceDto.ReferenceId [| referenceDto |]
 
             match denied with
             | Ok history ->
