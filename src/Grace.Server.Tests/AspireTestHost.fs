@@ -79,6 +79,12 @@ module AspireTestHost =
     let private graceServerResourceName = "grace-server"
     let private azuriteResourceName = "azurite"
     let private redisResourceName = "redis"
+    let private sqlServerResourceName = "operations-sql"
+
+    /// Raised when Grace.Server can't start because the SQL Server container exited.
+    type private SqlServerExitedException(message: string, innerException: exn) =
+        inherit Exception(message, innerException)
+
     let private descriptionClearPreAppendTestGatePortEnvironmentVariable = "GRACE_TEST_DESCRIPTION_CLEAR_PRE_APPEND_PORT"
 
     /// The one repository whose Library wakes the hosted server makes fail, so a test can prove a broker failure never
@@ -347,6 +353,14 @@ module AspireTestHost =
             $"State={snapshot.State}; Health={snapshot.HealthStatus}; ExitCode={snapshot.ExitCode}; HealthReports=[{healthReports}]"
         else
             "State unavailable."
+
+    /// Checks whether a resource's process or container has exited.
+    let private hasExited (notificationService: ResourceNotificationService) (resourceName: string) =
+        let mutable resourceEvent = Unchecked.defaultof<ResourceEvent>
+
+        notificationService.TryGetCurrentState(resourceName, &resourceEvent)
+        && not (isNull resourceEvent.Snapshot.State)
+        && resourceEvent.Snapshot.State.Text = KnownResourceStates.Exited
 
     /// Gets resource logs from the running test server. Aspire files the logs of a process or container under a generated
     /// instance name, so this looks them up by the resource instead of by its name.
@@ -1629,8 +1643,8 @@ module AspireTestHost =
                     })
         }
 
-    /// Defines start new host behavior for the surrounding tests used by the server integration aspire Test Host scenario.
-    let private startNewHostAsync withPeer (bootstrapUserId: string) =
+    /// Starts one new test host, and cleans up everything it created if it fails to start.
+    let private startHostOnceAsync withPeer (bootstrapUserId: string) =
         let runId = TestRunResources.newRunId (TestRunResources.currentOwner ()) DateTimeOffset.UtcNow (Guid.NewGuid())
         let mutable appToCleanup: DistributedApplication option = None
         let mutable topicToCleanup: (string * string) option = None
@@ -1798,7 +1812,12 @@ module AspireTestHost =
                 |> FixtureDiagnostics.redactSecrets env
                 |> logProgress
 
-                raise (Exception(FixtureDiagnostics.formatStartupFailure details env logLines, ex))
+                let message = FixtureDiagnostics.formatStartupFailure details env logLines
+
+                if hasExited notificationService sqlServerResourceName then
+                    raise (SqlServerExitedException(message, ex))
+                else
+                    raise (Exception(message, ex))
 
             let describeHttpReadinessFailureAsync = describeStartupFailure app notificationService graceServerResourceName env
 
@@ -1928,6 +1947,18 @@ module AspireTestHost =
 
                     return raise startupFailure
             }
+
+    /// Starts a new test host. SQL Server 2025 sometimes crashes while its container starts on a busy machine
+    /// (https://github.com/microsoft/mssql-docker/issues/977), so when it has exited, this starts a new host once more.
+    let private startNewHostAsync withPeer (bootstrapUserId: string) =
+        task {
+            try
+                return! startHostOnceAsync withPeer bootstrapUserId
+            with
+            | :? SqlServerExitedException ->
+                logProgress "SQL Server exited while it was starting. Starting a new test host once more."
+                return! startHostOnceAsync withPeer bootstrapUserId
+        }
 
     /// Defines start behavior for the surrounding tests used by the server integration aspire Test Host scenario.
     let startAsync (bootstrapUserId: string) =
