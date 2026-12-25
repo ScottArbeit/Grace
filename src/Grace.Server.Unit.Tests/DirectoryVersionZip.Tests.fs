@@ -184,7 +184,7 @@ type DirectoryVersionZipTests() =
         }
 
     /// Later reads finish first and the middle one was not held. Entries must still follow path order.
-    [<Test; CancelAfter(30000)>]
+    [<Test>]
     member _.ReadsOverlapAndKeepOrder() =
         task {
             let content (source: FileVersion) = new MemoryStream(Text.Encoding.UTF8.GetBytes source.RelativePath) :> Stream
@@ -212,7 +212,11 @@ type DirectoryVersionZipTests() =
                 }
 
             let openFile source = Task.FromResult(Some(content source))
-            do! DirectoryVersion.buildZip (Guid.NewGuid()) [] [ file "c"; file "a"; file "b" ] readAhead (fun _ -> failwith "unexpected child") openFile publish
+
+            let build =
+                DirectoryVersion.buildZip (Guid.NewGuid()) [] [ file "c"; file "a"; file "b" ] readAhead (fun _ -> failwith "unexpected child") openFile publish
+
+            do! build.WaitAsync(TimeSpan.FromSeconds 30.0)
             use zip = new ZipArchive(new MemoryStream(published), ZipArchiveMode.Read)
 
             let entries =
@@ -226,7 +230,7 @@ type DirectoryVersionZipTests() =
         }
 
     /// One failed read must stop the build, publish nothing, and give back what other reads hold or are still fetching.
-    [<Test; CancelAfter(30000)>]
+    [<Test>]
     member _.FailedReadAheadReleasesOtherReads() =
         task {
             let mutable opened = 0
