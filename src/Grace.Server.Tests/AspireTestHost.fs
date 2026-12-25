@@ -347,13 +347,22 @@ module AspireTestHost =
         else
             "State unavailable."
 
-    /// Gets resource logs from the running test server.
+    /// Gets resource logs from the running test server. Aspire files the logs of a process or container under a generated
+    /// instance name, so this looks them up by the resource instead of by its name.
     let private getResourceLogsAsync (app: DistributedApplication) (resourceName: string) =
         task {
             let loggerService = app.Services.GetRequiredService<ResourceLoggerService>()
             let lines = ResizeArray<string>()
             use cts = new CancellationTokenSource(TimeSpan.FromSeconds(10.0))
-            let logs = loggerService.GetAllAsync(resourceName)
+
+            let logs =
+                app
+                    .Services
+                    .GetRequiredService<DistributedApplicationModel>()
+                    .Resources
+                |> Seq.find (fun resource -> resource.Name = resourceName)
+                |> loggerService.GetAllAsync
+
             let enumerator = logs.GetAsyncEnumerator(cts.Token)
 
             try
@@ -650,10 +659,11 @@ module AspireTestHost =
         else
             $"{label}:{Environment.NewLine}{tail}"
 
-    /// Gets resource log snapshot from the running test server.
+    /// Describes the state and the last log lines of every resource in the running test host.
     let private getResourceLogSnapshotAsync (app: DistributedApplication) =
         task {
             let model = app.Services.GetRequiredService<DistributedApplicationModel>()
+            let notificationService = app.Services.GetRequiredService<ResourceNotificationService>()
 
             let tasks =
                 model.Resources
@@ -663,7 +673,7 @@ module AspireTestHost =
 
                         try
                             let! logLines = getResourceLogsAsync app name
-                            return formatLogTail $"[{name}]" logLines 50
+                            return formatLogTail $"[{name}] {describeResourceState notificationService name}" logLines 50
                         with
                         | ex -> return $"[{name}]: failed to capture logs ({ex.Message})"
                     })
@@ -1728,6 +1738,12 @@ module AspireTestHost =
             | ex ->
                 let details = describeResourceState notificationService graceServerResourceName
                 let! logLines = getResourceLogsAsync app graceServerResourceName
+                // Grace.Server also fails to start, without a log of its own, when a resource it waits for fails.
+                let! resourceDetails = getResourceLogSnapshotAsync app
+                let! dockerDetails = tryGetDockerDiagnosticsAsync ()
+
+                // Every test repeats the exception below, so the longer details are written once, here.
+                logProgress $"grace-server failed to start.{Environment.NewLine}{resourceDetails}{Environment.NewLine}{dockerDetails}"
                 raise (Exception(FixtureDiagnostics.formatStartupFailure details env logLines, ex))
 
             let describeHttpReadinessFailureAsync = describeStartupFailure app notificationService graceServerResourceName env
