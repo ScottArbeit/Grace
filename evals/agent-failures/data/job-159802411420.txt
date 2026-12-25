@@ -1,0 +1,221 @@
+﻿2026-12-25T00:37:33.0214989Z Current runner version: '2.338.2'
+2026-12-25T00:37:33.0239089Z ##[group]Runner Image Provisioner
+2026-12-25T00:37:33.0239936Z Hosted Compute Agent
+2026-12-25T00:37:33.0240701Z Version: 20261207.648
+2026-12-25T00:37:33.0241328Z Commit: 28fb6ac5947595b6550f32bd231881ac121b6eb5
+2026-12-25T00:37:33.0242154Z Build Date: 2026-12-07T12:11:09Z
+2026-12-25T00:37:33.0242852Z Worker ID: {a337f1ac-32a5-44cf-ad4f-855d6ee33ea9}
+2026-12-25T00:37:33.0243548Z Region: westus
+2026-12-25T00:37:33.0244220Z Cloud: Azure
+2026-12-25T00:37:33.0244750Z ##[endgroup]
+2026-12-25T00:37:33.0246320Z ##[group]Operating System
+2026-12-25T00:37:33.0246968Z Ubuntu
+2026-12-25T00:37:33.0247704Z 26.04.1
+2026-12-25T00:37:33.0248345Z LTS
+2026-12-25T00:37:33.0248864Z ##[endgroup]
+2026-12-25T00:37:33.0249458Z ##[group]Runner Image
+2026-12-25T00:37:33.0250126Z Image: ubuntu-26.04
+2026-12-25T00:37:33.0250678Z Version: 20261214.36.1
+2026-12-25T00:37:33.0252000Z Included Software: https://github.com/actions/runner-images/blob/ubuntu26/20261214.36/images/ubuntu/Ubuntu2604-Readme.md
+2026-12-25T00:37:33.0253559Z Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu26%2F20261214.36
+2026-12-25T00:37:33.0254525Z ##[endgroup]
+2026-12-25T00:37:33.0255812Z ##[group]GITHUB_TOKEN Permissions
+2026-12-25T00:37:33.0257835Z Contents: read
+2026-12-25T00:37:33.0258627Z Metadata: read
+2026-12-25T00:37:33.0259219Z Packages: read
+2026-12-25T00:42:28.3905031Z Progress note: VSTest may buffer test-host progress output; wait for the Grace.Server.Tests summary before treating quiet output as a hang.
+2026-12-25T00:42:28.3906864Z Hang timeout: a test host that goes 10 minutes without a test starting or finishing is stopped (no dump), and any unfinished test is named.
+2026-12-25T00:42:28.5324421Z Running: dotnet test "src/Grace.Server.Tests/Grace.Server.Tests.fsproj" -c Release --no-build --no-restore --blame-hang --blame-hang-timeout 10m --blame-hang-dump-type none --results-directory /home/runner/work/Grace/Grace/TestResults/validate-full/20261225-004228-eeb1cadb --logger trx --filter FullyQualifiedName!~Grace.Server.Tests.BranchServer&FullyQualifiedName!~Grace.Server.Tests.PhysicalDeletionAspireTests&FullyQualifiedName!~Grace.Server.Tests.DirectoryVersionServer&FullyQualifiedName!~Grace.Server.Tests.SharedGraceServerRestartScenarios&FullyQualifiedName!~Grace.Server.Tests.ContributorOwnedWorkGateServer&FullyQualifiedName!~Grace.Server.Tests.StorageUsageAspireTests&FullyQualifiedName!~Grace.Server.Tests.CacheServerIntegrationTests&FullyQualifiedName!~Grace.Server.Tests.ServiceBusEventingIntegrationTests&FullyQualifiedName!~Grace.Server.Tests.ManifestCounterCapacityAspireTests&FullyQualifiedName!~Grace.Server.Tests.VisibilityServer
+2026-12-25T00:42:29.2965930Z Test run for /home/runner/work/Grace/Grace/src/Grace.Server.Tests/bin/Release/net11.0/Grace.Server.Tests.dll (.NETCoreApp,Version=v11.0)
+2026-12-25T00:42:29.7826479Z A total of 1 test files matched the specified pattern.
+2026-12-25T00:43:14.4943199Z Grace.Server.Tests progress: Azure Service Bus topic 'offline' and both subscriptions created in 0.00s.
+2026-12-25T00:43:45.8765815Z synthetic cleanup problem
+2026-12-25T00:43:53.4028456Z Grace.Server.Tests progress: setup starting.
+2026-12-25T00:43:53.4029670Z Grace.Server.Tests progress: approximately 534 tests will start after setup.
+2026-12-25T00:43:53.4030784Z Starting Aspire test host...
+2026-12-25T00:43:53.4079264Z Grace.Server.Tests progress: Aspire setup starting.
+2026-12-25T00:43:54.8518894Z Grace.Server.Tests progress: Azure Service Bus topic 'grace-test-c57fd7c89817474eb368c867caf3d356' and both subscriptions created in 1.43s.
+2026-12-25T00:43:54.8522441Z Grace.Server.Tests progress: building Aspire AppHost.
+2026-12-25T00:43:54.8603730Z Grace.Server.Tests progress: starting Aspire AppHost resources.
+2026-12-25T00:44:38.7290657Z Grace.Server.Tests progress: Aspire AppHost started; waiting for resources.
+2026-12-25T00:44:38.7307836Z Grace.Server.Tests progress: waiting for resource 'azurite' to become healthy.
+2026-12-25T00:44:38.7309571Z Grace.Server.Tests progress: resource 'azurite' is healthy.
+2026-12-25T00:44:38.7312591Z Grace.Server.Tests progress: waiting for resource 'redis' to become healthy.
+2026-12-25T00:44:38.7313947Z Grace.Server.Tests progress: resource 'redis' is healthy.
+2026-12-25T00:44:38.7325043Z Grace.Server.Tests progress: container resources reported healthy; validating service readiness.
+2026-12-25T00:44:39.0508858Z Grace.Server.Tests progress: Cosmos emulator ready after 0.3s.
+2026-12-25T00:44:39.0527719Z Grace.Server.Tests progress: waiting for resource 'grace-server' to become healthy.
+2026-12-25T00:44:43.0090166Z Grace.Server.Tests progress: Azure Service Bus topic 'grace-test-c57fd7c89817474eb368c867caf3d356' deleted in 0.48s.
+2026-12-25T00:44:43.0218524Z   Failed ExplicitSelfPrincipalReturnsOk [49 s]
+2026-12-25T00:44:43.0219621Z   Error Message:
+2026-12-25T00:44:43.0221274Z    OneTimeSetUp: SetUp : System.Exception : Grace-server failed to start. State=ResourceStateSnapshot { Text = FailedToStart, Style =  }; Health=; ExitCode=; HealthReports=[]
+2026-12-25T00:44:43.0231370Z Env: grace__log_directory=/home/runner/.grace/aspire/logs/test-runs/4047-1b661292-6b2dbc49-bf115f4408ad; grace__orleans__clusterid=local-test-4047-1b661292-6b2dbc49-bf115f4408ad; grace__orleans__serviceid=grace-dev-test-4047-1b661292-6b2dbc49-bf115f4408ad; grace__azure_storage__diff_container_name=diffs; grace__azure_storage__directoryversion_container_name=directoryversions; grace__azure_storage__zipfile_container_name=zipfiles; grace__azurecosmosdb__connectionstring=AccountKey=***;AccountEndpoint=https://localhost:36895; grace__azure_storage__connectionstring=DefaultEndpointsProtocol=http;AccountName=gracevcsdevelopment;AccountKey=***;BlobEndpoint=http://127.0.0.1:44933/gracevcsdevelopment;QueueEndpoint=http://localhost:46653/gracevcsdevelopment;TableEndpoint=http://localhost:39987/gracevcsdevelopment; ServiceBusEndpoint=sb://gracevcs-validation.servicebus.windows.net
+2026-12-25T00:44:43.0237525Z No grace-server logs captured.
+2026-12-25T00:44:43.0238044Z No Grace.Server log file captured.
+2026-12-25T00:44:43.0239128Z   ----> System.Exception : grace-server failed to start. Health wait failed (DistributedApplicationException).
+2026-12-25T00:44:43.0240037Z   Stack Trace:
+2026-12-25T00:44:43.0240308Z   --SetUp
+2026-12-25T00:44:43.0241047Z    at Grace.Server.Tests.AspireTestHost.startNewHostAsync@1823.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/AspireTestHost.fs:line 1859
+2026-12-25T00:44:43.0242238Z    at Grace.Server.Tests.AspireTestHost.startAsync@1864.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/AspireTestHost.fs:line 1874
+2026-12-25T00:44:43.0243485Z    at <StartupCode$Grace-Server-Tests>.$General.Server.Tests.Setup@165.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/General.Server.Tests.fs:line 173
+2026-12-25T00:44:43.0244463Z    at NUnit.Framework.Internal.TaskAwaitAdapter.GenericAdapter`1.BlockUntilCompleted()
+2026-12-25T00:44:43.0245323Z    at NUnit.Framework.Internal.MessagePumpStrategy.NoMessagePumpStrategy.WaitForCompletion(AwaitAdapter awaiter)
+2026-12-25T00:44:43.0246235Z    at NUnit.Framework.Internal.AsyncToSyncAdapter.Await[TResult](TestExecutionContext context, Func`1 invoke)
+2026-12-25T00:44:43.0247050Z    at NUnit.Framework.Internal.AsyncToSyncAdapter.Await(TestExecutionContext context, Func`1 invoke)
+2026-12-25T00:44:43.0249056Z    at NUnit.Framework.Internal.Commands.SetUpTearDownItem.RunSetUpOrTearDownMethod(TestExecutionContext context, IMethodInfo method)
+2026-12-25T00:44:43.0250758Z    at NUnit.Framework.Internal.Commands.SetUpTearDownItem.RunSetUp(TestExecutionContext context)
+2026-12-25T00:44:43.0251694Z --Exception
+2026-12-25T00:44:43.0253724Z    at Grace.Server.Tests.AspireTestHost.waitForResourceHealthyWithProgressContextAsync@747.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/AspireTestHost.fs:line 756
+2026-12-25T00:44:43.0256144Z    at Grace.Server.Tests.AspireTestHost.startupTask@1577.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/AspireTestHost.fs:line 1726
+2026-12-25T00:44:43.0257797Z 
+2026-12-25T00:44:43.0258097Z   Failed GroupPrincipalMemberReturnsOk [49 s]
+2026-12-25T00:44:43.0258624Z   Error Message:
+2026-12-25T00:44:43.0259879Z    OneTimeSetUp: SetUp : System.Exception : Grace-server failed to start. State=ResourceStateSnapshot { Text = FailedToStart, Style =  }; Health=; ExitCode=; HealthReports=[]
+2026-12-25T00:44:43.0267747Z Env: grace__log_directory=/home/runner/.grace/aspire/logs/test-runs/4047-1b661292-6b2dbc49-bf115f4408ad; grace__orleans__clusterid=local-test-4047-1b661292-6b2dbc49-bf115f4408ad; grace__orleans__serviceid=grace-dev-test-4047-1b661292-6b2dbc49-bf115f4408ad; grace__azure_storage__diff_container_name=diffs; grace__azure_storage__directoryversion_container_name=directoryversions; grace__azure_storage__zipfile_container_name=zipfiles; grace__azurecosmosdb__connectionstring=AccountKey=***;AccountEndpoint=https://localhost:36895; grace__azure_storage__connectionstring=DefaultEndpointsProtocol=http;AccountName=gracevcsdevelopment;AccountKey=***;BlobEndpoint=http://127.0.0.1:44933/gracevcsdevelopment;QueueEndpoint=http://localhost:46653/gracevcsdevelopment;TableEndpoint=http://localhost:39987/gracevcsdevelopment; ServiceBusEndpoint=sb://gracevcs-validation.servicebus.windows.net
+2026-12-25T00:44:43.0272192Z No grace-server logs captured.
+2026-12-25T00:44:43.0272512Z No Grace.Server log file captured.
+2026-12-25T00:44:43.0273098Z   ----> System.Exception : grace-server failed to start. Health wait failed (DistributedApplicationException).
+2026-12-25T00:44:43.0273619Z   Stack Trace:
+2026-12-25T00:44:43.0273824Z   --SetUp
+2026-12-25T00:44:43.0274528Z    at Grace.Server.Tests.AspireTestHost.startNewHostAsync@1823.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/AspireTestHost.fs:line 1859
+2026-12-25T00:44:43.0275692Z    at Grace.Server.Tests.AspireTestHost.startAsync@1864.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/AspireTestHost.fs:line 1874
+2026-12-25T00:44:43.0276881Z    at <StartupCode$Grace-Server-Tests>.$General.Server.Tests.Setup@165.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/General.Server.Tests.fs:line 173
+2026-12-25T00:44:43.0278653Z    at NUnit.Framework.Internal.TaskAwaitAdapter.GenericAdapter`1.BlockUntilCompleted()
+2026-12-25T00:44:43.0280200Z    at NUnit.Framework.Internal.MessagePumpStrategy.NoMessagePumpStrategy.WaitForCompletion(AwaitAdapter awaiter)
+2026-12-25T00:44:43.0281892Z    at NUnit.Framework.Internal.AsyncToSyncAdapter.Await[TResult](TestExecutionContext context, Func`1 invoke)
+2026-12-25T00:44:43.0283367Z    at NUnit.Framework.Internal.AsyncToSyncAdapter.Await(TestExecutionContext context, Func`1 invoke)
+2026-12-25T00:44:43.0285118Z    at NUnit.Framework.Internal.Commands.SetUpTearDownItem.RunSetUpOrTearDownMethod(TestExecutionContext context, IMethodInfo method)
+2026-12-25T00:44:43.0286815Z    at NUnit.Framework.Internal.Commands.SetUpTearDownItem.RunSetUp(TestExecutionContext context)
+2026-12-25T00:44:43.0288089Z --Exception
+2026-12-25T00:44:43.0289713Z    at Grace.Server.Tests.AspireTestHost.waitForResourceHealthyWithProgressContextAsync@747.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/AspireTestHost.fs:line 756
+2026-12-25T00:44:43.0292093Z    at Grace.Server.Tests.AspireTestHost.startupTask@1577.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/AspireTestHost.fs:line 1726
+2026-12-25T00:44:43.0293156Z 
+2026-12-25T00:44:43.0293436Z   Failed OtherPrincipalRequiresAdmin [49 s]
+2026-12-25T00:44:43.0293978Z   Error Message:
+2026-12-25T00:44:43.0295477Z    OneTimeSetUp: SetUp : System.Exception : Grace-server failed to start. State=ResourceStateSnapshot { Text = FailedToStart, Style =  }; Health=; ExitCode=; HealthReports=[]
+2026-12-25T00:44:43.0302997Z Env: grace__log_directory=/home/runner/.grace/aspire/logs/test-runs/4047-1b661292-6b2dbc49-bf115f4408ad; grace__orleans__clusterid=local-test-4047-1b661292-6b2dbc49-bf115f4408ad; grace__orleans__serviceid=grace-dev-test-4047-1b661292-6b2dbc49-bf115f4408ad; grace__azure_storage__diff_container_name=diffs; grace__azure_storage__directoryversion_container_name=directoryversions; grace__azure_storage__zipfile_container_name=zipfiles; grace__azurecosmosdb__connectionstring=AccountKey=***;AccountEndpoint=https://localhost:36895; grace__azure_storage__connectionstring=DefaultEndpointsProtocol=http;AccountName=gracevcsdevelopment;AccountKey=***;BlobEndpoint=http://127.0.0.1:44933/gracevcsdevelopment;QueueEndpoint=http://localhost:46653/gracevcsdevelopment;TableEndpoint=http://localhost:39987/gracevcsdevelopment; ServiceBusEndpoint=sb://gracevcs-validation.servicebus.windows.net
+2026-12-25T00:44:43.0306477Z No grace-server logs captured.
+2026-12-25T00:44:43.0306768Z No Grace.Server log file captured.
+2026-12-25T00:44:43.0307659Z   ----> System.Exception : grace-server failed to start. Health wait failed (DistributedApplicationException).
+2026-12-25T00:44:43.0308189Z   Stack Trace:
+2026-12-25T00:44:43.0308390Z   --SetUp
+2026-12-25T00:44:43.0309109Z    at Grace.Server.Tests.AspireTestHost.startNewHostAsync@1823.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/AspireTestHost.fs:line 1859
+2026-12-25T00:44:43.0310261Z    at Grace.Server.Tests.AspireTestHost.startAsync@1864.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/AspireTestHost.fs:line 1874
+2026-12-25T00:44:43.0311451Z    at <StartupCode$Grace-Server-Tests>.$General.Server.Tests.Setup@165.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/General.Server.Tests.fs:line 173
+2026-12-25T00:44:43.0312404Z    at NUnit.Framework.Internal.TaskAwaitAdapter.GenericAdapter`1.BlockUntilCompleted()
+2026-12-25T00:44:43.0313248Z    at NUnit.Framework.Internal.MessagePumpStrategy.NoMessagePumpStrategy.WaitForCompletion(AwaitAdapter awaiter)
+2026-12-25T00:44:43.0314156Z    at NUnit.Framework.Internal.AsyncToSyncAdapter.Await[TResult](TestExecutionContext context, Func`1 invoke)
+2026-12-25T00:44:43.0314986Z    at NUnit.Framework.Internal.AsyncToSyncAdapter.Await(TestExecutionContext context, Func`1 invoke)
+2026-12-25T00:44:43.0315948Z    at NUnit.Framework.Internal.Commands.SetUpTearDownItem.RunSetUpOrTearDownMethod(TestExecutionContext context, IMethodInfo method)
+2026-12-25T00:44:43.0316884Z    at NUnit.Framework.Internal.Commands.SetUpTearDownItem.RunSetUp(TestExecutionContext context)
+2026-12-25T00:44:43.0317588Z --Exception
+2026-12-25T00:44:43.0318448Z    at Grace.Server.Tests.AspireTestHost.waitForResourceHealthyWithProgressContextAsync@747.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/AspireTestHost.fs:line 756
+2026-12-25T00:44:43.0319761Z    at Grace.Server.Tests.AspireTestHost.startupTask@1577.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/AspireTestHost.fs:line 1726
+2026-12-25T00:44:43.0320341Z 
+2026-12-25T00:44:43.0320559Z   Failed SelfCheckWithoutPrincipalSpecifiedReturnsOk [49 s]
+2026-12-25T00:44:43.0320921Z   Error Message:
+2026-12-25T00:44:43.0321677Z    OneTimeSetUp: SetUp : System.Exception : Grace-server failed to start. State=ResourceStateSnapshot { Text = FailedToStart, Style =  }; Health=; ExitCode=; HealthReports=[]
+2026-12-25T00:44:43.0325975Z Env: grace__log_directory=/home/runner/.grace/aspire/logs/test-runs/4047-1b661292-6b2dbc49-bf115f4408ad; grace__orleans__clusterid=local-test-4047-1b661292-6b2dbc49-bf115f4408ad; grace__orleans__serviceid=grace-dev-test-4047-1b661292-6b2dbc49-bf115f4408ad; grace__azure_storage__diff_container_name=diffs; grace__azure_storage__directoryversion_container_name=directoryversions; grace__azure_storage__zipfile_container_name=zipfiles; grace__azurecosmosdb__connectionstring=AccountKey=***;AccountEndpoint=https://localhost:36895; grace__azure_storage__connectionstring=DefaultEndpointsProtocol=http;AccountName=gracevcsdevelopment;AccountKey=***;BlobEndpoint=http://127.0.0.1:44933/gracevcsdevelopment;QueueEndpoint=http://localhost:46653/gracevcsdevelopment;TableEndpoint=http://localhost:39987/gracevcsdevelopment; ServiceBusEndpoint=sb://gracevcs-validation.servicebus.windows.net
+2026-12-25T00:44:43.0331930Z No grace-server logs captured.
+2026-12-25T00:44:43.0332454Z No Grace.Server log file captured.
+2026-12-25T00:44:43.0333468Z   ----> System.Exception : grace-server failed to start. Health wait failed (DistributedApplicationException).
+2026-12-25T00:44:43.0334577Z   Stack Trace:
+2026-12-25T00:44:43.0334944Z   --SetUp
+2026-12-25T00:44:43.0336203Z    at Grace.Server.Tests.AspireTestHost.startNewHostAsync@1823.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/AspireTestHost.fs:line 1859
+2026-12-25T00:44:43.0338744Z    at Grace.Server.Tests.AspireTestHost.startAsync@1864.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/AspireTestHost.fs:line 1874
+2026-12-25T00:44:43.0340592Z    at <StartupCode$Grace-Server-Tests>.$General.Server.Tests.Setup@165.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/General.Server.Tests.fs:line 173
+2026-12-25T00:44:43.0341562Z    at NUnit.Framework.Internal.TaskAwaitAdapter.GenericAdapter`1.BlockUntilCompleted()
+2026-12-25T00:44:43.0342416Z    at NUnit.Framework.Internal.MessagePumpStrategy.NoMessagePumpStrategy.WaitForCompletion(AwaitAdapter awaiter)
+2026-12-25T00:44:43.0343319Z    at NUnit.Framework.Internal.AsyncToSyncAdapter.Await[TResult](TestExecutionContext context, Func`1 invoke)
+2026-12-25T00:44:43.0344129Z    at NUnit.Framework.Internal.AsyncToSyncAdapter.Await(TestExecutionContext context, Func`1 invoke)
+2026-12-25T00:44:43.0345102Z    at NUnit.Framework.Internal.Commands.SetUpTearDownItem.RunSetUpOrTearDownMethod(TestExecutionContext context, IMethodInfo method)
+2026-12-25T00:44:43.0346034Z    at NUnit.Framework.Internal.Commands.SetUpTearDownItem.RunSetUp(TestExecutionContext context)
+2026-12-25T00:44:43.0346529Z --Exception
+2026-12-25T00:44:43.0347717Z    at Grace.Server.Tests.AspireTestHost.waitForResourceHealthyWithProgressContextAsync@747.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/AspireTestHost.fs:line 756
+2026-12-25T00:44:43.0349035Z    at Grace.Server.Tests.AspireTestHost.startupTask@1577.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/AspireTestHost.fs:line 1726
+2026-12-25T00:44:43.0349624Z 
+2026-12-25T00:44:43.0349881Z   Failed AccessGrantRoleRejectsConflictingRequestedScopeKind [49 s]
+2026-12-25T00:44:43.0350275Z   Error Message:
+2026-12-25T00:44:43.0351030Z    OneTimeSetUp: SetUp : System.Exception : Grace-server failed to start. State=ResourceStateSnapshot { Text = FailedToStart, Style =  }; Health=; ExitCode=; HealthReports=[]
+2026-12-25T00:44:43.0355167Z Env: grace__log_directory=/home/runner/.grace/aspire/logs/test-runs/4047-1b661292-6b2dbc49-bf115f4408ad; grace__orleans__clusterid=local-test-4047-1b661292-6b2dbc49-bf115f4408ad; grace__orleans__serviceid=grace-dev-test-4047-1b661292-6b2dbc49-bf115f4408ad; grace__azure_storage__diff_container_name=diffs; grace__azure_storage__directoryversion_container_name=directoryversions; grace__azure_storage__zipfile_container_name=zipfiles; grace__azurecosmosdb__connectionstring=AccountKey=***;AccountEndpoint=https://localhost:36895; grace__azure_storage__connectionstring=DefaultEndpointsProtocol=http;AccountName=gracevcsdevelopment;AccountKey=***;BlobEndpoint=http://127.0.0.1:44933/gracevcsdevelopment;QueueEndpoint=http://localhost:46653/gracevcsdevelopment;TableEndpoint=http://localhost:39987/gracevcsdevelopment; ServiceBusEndpoint=sb://gracevcs-validation.servicebus.windows.net
+2026-12-25T00:44:43.0358718Z No grace-server logs captured.
+2026-12-25T00:44:43.0359010Z No Grace.Server log file captured.
+2026-12-25T00:44:43.0359585Z   ----> System.Exception : grace-server failed to start. Health wait failed (DistributedApplicationException).
+2026-12-25T00:44:43.0360095Z   Stack Trace:
+2026-12-25T00:44:43.0360296Z   --SetUp
+2026-12-25T00:44:43.0361187Z    at Grace.Server.Tests.AspireTestHost.startNewHostAsync@1823.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/AspireTestHost.fs:line 1859
+2026-12-25T00:44:43.0362356Z    at Grace.Server.Tests.AspireTestHost.startAsync@1864.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/AspireTestHost.fs:line 1874
+2026-12-25T00:44:43.0363666Z    at <StartupCode$Grace-Server-Tests>.$General.Server.Tests.Setup@165.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/General.Server.Tests.fs:line 173
+2026-12-25T00:44:43.0364616Z    at NUnit.Framework.Internal.TaskAwaitAdapter.GenericAdapter`1.BlockUntilCompleted()
+2026-12-25T00:44:43.0365453Z    at NUnit.Framework.Internal.MessagePumpStrategy.NoMessagePumpStrategy.WaitForCompletion(AwaitAdapter awaiter)
+2026-12-25T00:44:43.0366669Z    at NUnit.Framework.Internal.AsyncToSyncAdapter.Await[TResult](TestExecutionContext context, Func`1 invoke)
+2026-12-25T00:44:43.0368344Z    at NUnit.Framework.Internal.AsyncToSyncAdapter.Await(TestExecutionContext context, Func`1 invoke)
+2026-12-25T00:44:43.0370102Z    at NUnit.Framework.Internal.Commands.SetUpTearDownItem.RunSetUpOrTearDownMethod(TestExecutionContext context, IMethodInfo method)
+2026-12-25T00:44:43.0371829Z    at NUnit.Framework.Internal.Commands.SetUpTearDownItem.RunSetUp(TestExecutionContext context)
+2026-12-25T00:44:43.0372763Z --Exception
+2026-12-25T00:44:43.0374464Z    at Grace.Server.Tests.AspireTestHost.waitForResourceHealthyWithProgressContextAsync@747.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/AspireTestHost.fs:line 756
+2026-12-25T00:44:43.0376863Z    at Grace.Server.Tests.AspireTestHost.startupTask@1577.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/AspireTestHost.fs:line 1726
+2026-12-25T00:44:43.0378351Z 
+2026-12-25T00:44:43.0378684Z   Failed AccessGrantRoleRequiresAdminScope [49 s]
+2026-12-25T00:44:43.0379267Z   Error Message:
+2026-12-25T00:44:43.0380623Z    OneTimeSetUp: SetUp : System.Exception : Grace-server failed to start. State=ResourceStateSnapshot { Text = FailedToStart, Style =  }; Health=; ExitCode=; HealthReports=[]
+2026-12-25T00:44:43.0387027Z Env: grace__log_directory=/home/runner/.grace/aspire/logs/test-runs/4047-1b661292-6b2dbc49-bf115f4408ad; grace__orleans__clusterid=local-test-4047-1b661292-6b2dbc49-bf115f4408ad; grace__orleans__serviceid=grace-dev-test-4047-1b661292-6b2dbc49-bf115f4408ad; grace__azure_storage__diff_container_name=diffs; grace__azure_storage__directoryversion_container_name=directoryversions; grace__azure_storage__zipfile_container_name=zipfiles; grace__azurecosmosdb__connectionstring=AccountKey=***;AccountEndpoint=https://localhost:36895; grace__azure_storage__connectionstring=DefaultEndpointsProtocol=http;AccountName=gracevcsdevelopment;AccountKey=***;BlobEndpoint=http://127.0.0.1:44933/gracevcsdevelopment;QueueEndpoint=http://localhost:46653/gracevcsdevelopment;TableEndpoint=http://localhost:39987/gracevcsdevelopment; ServiceBusEndpoint=sb://gracevcs-validation.servicebus.windows.net
+2026-12-25T00:44:43.0390605Z No grace-server logs captured.
+2026-12-25T00:44:43.0390910Z No Grace.Server log file captured.
+2026-12-25T00:44:43.0391492Z   ----> System.Exception : grace-server failed to start. Health wait failed (DistributedApplicationException).
+2026-12-25T00:44:43.0392019Z   Stack Trace:
+2026-12-25T00:44:43.0392226Z   --SetUp
+2026-12-25T00:44:43.0392945Z    at Grace.Server.Tests.AspireTestHost.startNewHostAsync@1823.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/AspireTestHost.fs:line 1859
+2026-12-25T00:44:43.0394115Z    at Grace.Server.Tests.AspireTestHost.startAsync@1864.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/AspireTestHost.fs:line 1874
+2026-12-25T00:44:43.0395308Z    at <StartupCode$Grace-Server-Tests>.$General.Server.Tests.Setup@165.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/General.Server.Tests.fs:line 173
+2026-12-25T00:44:43.0396262Z    at NUnit.Framework.Internal.TaskAwaitAdapter.GenericAdapter`1.BlockUntilCompleted()
+2026-12-25T00:44:43.0397790Z    at NUnit.Framework.Internal.MessagePumpStrategy.NoMessagePumpStrategy.WaitForCompletion(AwaitAdapter awaiter)
+2026-12-25T00:44:43.0399026Z    at NUnit.Framework.Internal.AsyncToSyncAdapter.Await[TResult](TestExecutionContext context, Func`1 invoke)
+2026-12-25T00:44:43.0399992Z    at NUnit.Framework.Internal.AsyncToSyncAdapter.Await(TestExecutionContext context, Func`1 invoke)
+2026-12-25T00:44:43.0400962Z    at NUnit.Framework.Internal.Commands.SetUpTearDownItem.RunSetUpOrTearDownMethod(TestExecutionContext context, IMethodInfo method)
+2026-12-25T00:44:43.0401902Z    at NUnit.Framework.Internal.Commands.SetUpTearDownItem.RunSetUp(TestExecutionContext context)
+2026-12-25T00:44:43.0402408Z --Exception
+2026-12-25T00:44:43.0403270Z    at Grace.Server.Tests.AspireTestHost.waitForResourceHealthyWithProgressContextAsync@747.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/AspireTestHost.fs:line 756
+2026-12-25T00:44:43.0405271Z    at Grace.Server.Tests.AspireTestHost.startupTask@1577.MoveNext() in /home/runner/work/Grace/Grace/src/Grace.Server.Tests/AspireTestHost.fs:line 1726
+2026-12-25T00:44:43.0406330Z 
+2026-12-25T00:44:43.0406716Z   Failed AccessListRoleAssignmentsRequiresAdminScope [49 s]
+2026-12-25T00:44:45.1183596Z ##[error]Process completed with exit code 1.
+2026-12-25T00:44:45.1380352Z Post job cleanup.
+2026-12-25T00:44:45.3612937Z [command]/usr/bin/git version
+2026-12-25T00:44:45.3678767Z git version 2.56.1
+2026-12-25T00:44:45.3704869Z Temporarily overriding HOME='/home/runner/work/_temp/e6a62ad5-23f7-421c-b632-10998f792652' before making global git config changes
+2026-12-25T00:44:45.3706644Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-25T00:44:45.3710800Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/Grace/Grace
+2026-12-25T00:44:45.3747463Z Removing SSH command configuration
+2026-12-25T00:44:45.3754140Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-12-25T00:44:45.3792304Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-12-25T00:44:45.4171117Z Removing HTTP extra header
+2026-12-25T00:44:45.4178461Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-25T00:44:45.4226468Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-12-25T00:44:45.4564290Z Removing includeIf entries pointing to credentials config files
+2026-12-25T00:44:45.4572665Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-25T00:44:45.4603438Z includeif.gitdir:/home/runner/work/Grace/Grace/.git.path
+2026-12-25T00:44:45.4604444Z includeif.gitdir:/home/runner/work/Grace/Grace/.git/worktrees/*.path
+2026-12-25T00:44:45.4605274Z includeif.gitdir:/github/workspace/.git.path
+2026-12-25T00:44:45.4607939Z includeif.gitdir:/github/workspace/.git/worktrees/*.path
+2026-12-25T00:44:45.4615823Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/Grace/Grace/.git.path
+2026-12-25T00:44:45.4643230Z /home/runner/work/_temp/git-credentials-55e54a06-755a-4dde-b906-6e9a7deb67e1.config
+2026-12-25T00:44:45.4656098Z [command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/Grace/Grace/.git.path /home/runner/work/_temp/git-credentials-55e54a06-755a-4dde-b906-6e9a7deb67e1.config
+2026-12-25T00:44:45.4699327Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/Grace/Grace/.git/worktrees/*.path
+2026-12-25T00:44:45.4726622Z /home/runner/work/_temp/git-credentials-55e54a06-755a-4dde-b906-6e9a7deb67e1.config
+2026-12-25T00:44:45.4739496Z [command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/Grace/Grace/.git/worktrees/*.path /home/runner/work/_temp/git-credentials-55e54a06-755a-4dde-b906-6e9a7deb67e1.config
+2026-12-25T00:44:45.4779465Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git.path
+2026-12-25T00:44:45.4802756Z /github/runner_temp/git-credentials-55e54a06-755a-4dde-b906-6e9a7deb67e1.config
+2026-12-25T00:44:45.4813237Z [command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git.path /github/runner_temp/git-credentials-55e54a06-755a-4dde-b906-6e9a7deb67e1.config
+2026-12-25T00:44:45.4860787Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git/worktrees/*.path
+2026-12-25T00:44:45.4886525Z /github/runner_temp/git-credentials-55e54a06-755a-4dde-b906-6e9a7deb67e1.config
+2026-12-25T00:44:45.4896151Z [command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git/worktrees/*.path /github/runner_temp/git-credentials-55e54a06-755a-4dde-b906-6e9a7deb67e1.config
+2026-12-25T00:44:45.4942475Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-12-25T00:44:45.5218906Z Removing credentials config '/home/runner/work/_temp/git-credentials-55e54a06-755a-4dde-b906-6e9a7deb67e1.config'
+2026-12-25T00:44:45.5395147Z Cleaning up orphan processes
+2026-12-25T00:44:45.5892365Z Terminate orphan process: pid (2553) (MSBuild)
+2026-12-25T00:44:45.5919047Z Terminate orphan process: pid (2581) (MSBuild)
+2026-12-25T00:44:45.5944962Z Terminate orphan process: pid (2582) (MSBuild)
+2026-12-25T00:44:45.5967598Z Terminate orphan process: pid (2731) (MSBuild)
+2026-12-25T00:44:45.5990758Z Terminate orphan process: pid (3276) (VBCSCompiler)
+2026-12-25T00:44:45.6062547Z Terminate orphan process: pid (4364) (catatonit)
