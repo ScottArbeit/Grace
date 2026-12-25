@@ -1935,7 +1935,8 @@ module Branch =
                     if matchesByDirectoryVersionId.TryAdd(directoryVersionId, directoryVersion) then
                         owningRootIds[directoryVersionId] <- List()
 
-                    owningRootIds[directoryVersionId].Add rootDirectoryVersionId
+                    owningRootIds[directoryVersionId]
+                        .Add rootDirectoryVersionId
 
             for rootDirectoryVersionId in rootDirectoryVersionIds do
                 let directoryActorProxy = DirectoryVersion.CreateActorProxy rootDirectoryVersionId branchDto.RepositoryId correlationId
