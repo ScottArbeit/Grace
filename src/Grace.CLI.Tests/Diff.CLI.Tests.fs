@@ -3,17 +3,25 @@ namespace Grace.CLI.Tests
 open DiffPlex.DiffBuilder.Model
 open Grace.CLI
 open Grace.Shared
+open Grace.Shared.Client.Configuration
+open Grace.Shared.Parameters.Diff
+open Grace.Shared.Parameters.Storage
 open Grace.Shared.Utilities
+open Grace.Types.Branch
 open Grace.Types.Common
 open Grace.Types.Diff
+open Grace.Types.Reference
 open NUnit.Framework
 open Spectre.Console
 open System
+open System.Collections.Concurrent
 open System.Collections.Generic
 open System.IO
 open System.Net
 open System.Net.Sockets
 open System.Text
+open System.Text.Json
+open System.Threading
 open System.Threading.Tasks
 
 /// Runs the registered `grace diff blake3` command through the real SDK against one saved loopback response.
@@ -174,3 +182,366 @@ type DiffCommandTests() =
 
         Assert.That(exitCode, Is.Zero, output)
         Assert.That(output, Does.Contain $"    123: {text}{Environment.NewLine}")
+
+/// Checks what `grace diff` does when a changed file can't be read while its new DirectoryVersions are built. Everything around
+/// that step is made up, so no command, server, or repository is used.
+type DiffFileReadFailureTests() =
+
+    /// Builds made-up DirectoryVersions, then runs a made-up upload. Returns the result and whether the upload ran.
+    let buildThenUpload (readError: string option) =
+        let fileErrors = ConcurrentQueue<string>()
+        let mutable uploaded = false
+
+        /// Stands in for the step that reads each changed file again.
+        let build () =
+            readError |> Option.iter fileErrors.Enqueue
+            Task.FromResult "new DirectoryVersions"
+
+        let result =
+            try
+                let built =
+                    (Grace.CLI.Command.Diff.buildDirectoryVersions fileErrors build)
+                        .GetAwaiter()
+                        .GetResult()
+
+                uploaded <- true
+                Ok built
+            with
+            | :? InvalidOperationException as ex -> Error ex.Message
+
+        result, uploaded
+
+    /// A read that fails here must stop the diff, or the Save would leave the file out.
+    [<Test>]
+    member _.``a read failure while building DirectoryVersions stops before the upload``() =
+        let result, uploaded = buildThenUpload (Some "Could not read tracked.txt.")
+        Assert.That(uploaded, Is.False)
+
+        match result with
+        | Error message -> Assert.That(message, Does.Contain "Could not read tracked.txt.")
+        | Ok built -> Assert.Fail $"Continued with {built}."
+
+    /// Normal and Verbose output gather no errors, so they always continue.
+    [<Test>]
+    member _.``building DirectoryVersions without gathered errors continues to the upload``() =
+        let result, uploaded = buildThenUpload None
+        Assert.That(uploaded, Is.True)
+        Assert.That((result = Ok "new DirectoryVersions"), Is.True)
+
+/// Runs the `grace diff` commands that compare with a Reference, in this process, against made-up server responses.
+[<NonParallelizable>]
+type DiffWithReferenceCommandTests() =
+
+    /// The DirectoryVersion of the Reference that the made-up server returns.
+    let referenceDirectoryId = Guid.NewGuid()
+
+    /// The diff that the made-up server returns.
+    let expectedDiff =
+        { DiffDto.Default with
+            HasDifferences = true
+            Differences = List [ FileSystemDifference.Create DifferenceType.Change FileSystemEntryType.File "from-server.txt" ]
+        }
+
+    /// Runs a command in this process and returns its exit code, stdout, and stderr.
+    let run (args: string array) =
+        let savedOut = Console.Out
+        let savedError = Console.Error
+        let savedConsole = AnsiConsole.Console
+        use output = new StringWriter()
+        use error = new StringWriter()
+
+        try
+            Console.SetOut output
+            Console.SetError error
+            // Without the default enrichers, Spectre does not turn colour back on when it detects GitHub Actions.
+            let settings =
+                AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput output, Enrichment = ProfileEnrichment(UseDefaultEnrichers = false))
+
+            AnsiConsole.Console <- AnsiConsole.Create settings
+            let exitCode = GraceCommand.main args
+            exitCode, output.ToString(), error.ToString()
+        finally
+            Console.SetOut savedOut
+            Console.SetError savedError
+            AnsiConsole.Console <- savedConsole
+
+    /// Gives `action` a temporary working directory whose one file is already in local status, and the requests the
+    /// server received. `respond` can replace the status code and body for a route.
+    let withServer (respond: string -> (int * string) option) (action: string -> ConcurrentQueue<string * string> -> unit) =
+        let root = Path.Combine(Path.GetTempPath(), $"grace-diff-reference-tests-{Guid.NewGuid():N}")
+        let graceDirectory = Path.Combine(root, Constants.GraceConfigDirectory)
+        let configurationPath = Path.Combine(graceDirectory, Constants.GraceConfigFileName)
+        let savedDirectory = Environment.CurrentDirectory
+        let savedServer = Environment.GetEnvironmentVariable Constants.EnvironmentVariables.GraceServerUri
+        let savedToken = Environment.GetEnvironmentVariable Constants.EnvironmentVariables.GraceToken
+        let requests = ConcurrentQueue<string * string>()
+        Directory.CreateDirectory graceDirectory |> ignore
+        File.WriteAllText(configurationPath, "{}")
+        File.WriteAllText(Path.Combine(root, "tracked.txt"), "tracked content")
+
+        use port = new TcpListener(IPAddress.Loopback, 0)
+        port.Start()
+        let uri = $"http://127.0.0.1:{(port.LocalEndpoint :?> IPEndPoint).Port}"
+        port.Stop()
+        use listener = new HttpListener()
+        listener.Prefixes.Add(uri + "/")
+        listener.Start()
+        use stop = new CancellationTokenSource()
+
+        /// Builds the successful answer to one request.
+        let success (route: string) (body: string) =
+            let reference = { ReferenceDto.Default with ReferenceId = Guid.NewGuid(); DirectoryId = referenceDirectoryId }
+
+            match route.ToLowerInvariant() with
+            | "/branch/getsaves"
+            | "/branch/getcommits"
+            | "/branch/getcheckpoints"
+            | "/branch/gettags" -> 200, serialize (GraceReturnValue.Create [| reference |] "server")
+            | "/branch/get" -> 200, serialize (GraceReturnValue.Create { BranchDto.Default with BasedOn = reference } "server")
+            | "/diff/getdiff" -> 200, serialize (GraceReturnValue.Create expectedDiff "server")
+            | "/storage/getuploadmetadataforfiles" ->
+                let uploads =
+                    (deserialize<GetUploadMetadataForFilesParameters> body)
+                        .FileVersions
+                    |> Seq.map (fun file ->
+                        {
+                            RelativePath = file.RelativePath
+                            BlobUriWithSasToken = Uri($"{uri}/blobs/{file.RelativePath}")
+                            Sha256Hash = file.Sha256Hash
+                            Blake3Hash = file.Blake3Hash
+                            ContentReference = file.ContentReference
+                        }: UploadMetadata)
+
+                200, serialize (GraceReturnValue.Create (List<UploadMetadata> uploads) "server")
+            | "/directory/getdirectoryversionsrecursive" ->
+                200, serialize (GraceReturnValue.Create Array.empty<Grace.Types.DirectoryVersion.DirectoryVersionDto> "server")
+            | blob when blob.StartsWith("/blobs/", StringComparison.Ordinal) -> 201, String.Empty
+            | _ -> 200, serialize (GraceReturnValue.Create "Saved." "server")
+
+        let server =
+            task {
+                try
+                    while not stop.IsCancellationRequested do
+                        let! context = listener.GetContextAsync().WaitAsync(stop.Token)
+                        use response = context.Response
+                        response.KeepAlive <- false
+                        use reader = new StreamReader(context.Request.InputStream)
+                        let! body = reader.ReadToEndAsync()
+                        let route = context.Request.Url.AbsolutePath
+                        requests.Enqueue(route.ToLowerInvariant(), body)
+
+                        let status, answer =
+                            respond (route.ToLowerInvariant())
+                            |> Option.defaultWith (fun () -> success route body)
+
+                        response.StatusCode <- status
+                        response.ContentType <- "application/json"
+
+                        if status = 201 then
+                            response.Headers[ "ETag" ] <- "\"server\""
+                            response.Headers[ "Last-Modified" ] <- "Tue, 01 Jan 2030 00:00:00 GMT"
+
+                        let bytes = Encoding.UTF8.GetBytes answer
+                        response.ContentLength64 <- int64 bytes.Length
+                        do! response.OutputStream.WriteAsync(bytes, 0, bytes.Length)
+                with
+                | :? OperationCanceledException when stop.IsCancellationRequested -> ()
+            }
+
+        try
+            Environment.CurrentDirectory <- root
+            resetConfiguration ()
+            let configuration = Current()
+            configuration.OwnerId <- Guid.NewGuid()
+            configuration.OrganizationId <- Guid.NewGuid()
+            configuration.RepositoryId <- Guid.NewGuid()
+            configuration.BranchId <- Guid.NewGuid()
+            configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+            configuration.ServerUri <- uri
+            saveConfigFile configurationPath configuration
+            resetConfiguration ()
+            Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, uri)
+
+            Environment.SetEnvironmentVariable(
+                Constants.EnvironmentVariables.GraceToken,
+                Grace.Types.PersonalAccessToken.formatToken "diff" (Guid.NewGuid()) (Array.zeroCreate 32)
+            )
+
+            let exitCode, output, _ =
+                run [| "maintenance"
+                       "update-index"
+                       "--output"
+                       "Json" |]
+
+            Assert.That(exitCode, Is.Zero, output)
+            action root requests
+        finally
+            stop.Cancel()
+            server.GetAwaiter().GetResult()
+            Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, savedServer)
+            Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, savedToken)
+            Environment.CurrentDirectory <- savedDirectory
+            resetConfiguration ()
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
+            Directory.Delete(root, true)
+
+    /// Runs one diff command with JSON output.
+    let runJson (verb: string) =
+        run [| "diff"
+               verb
+               "--output"
+               "Json" |]
+
+    /// Checks that a command failed, and that stdout is one GraceError document whose text contains `expected`.
+    let assertJsonError (expected: string) (exitCode: int, output: string, error: string) =
+        Assert.That(exitCode, Is.EqualTo -1, output)
+        // Parsing the whole of stdout fails if anything but one JSON document was printed.
+        use document = JsonDocument.Parse output
+
+        Assert.That(
+            document
+                .RootElement
+                .GetProperty("Error")
+                .GetString(),
+            Does.Contain expected
+        )
+
+        Assert.That(error, Is.Empty)
+
+    /// Lists the routes that the server received.
+    let routes (requests: ConcurrentQueue<string * string>) = requests |> Seq.map fst |> Seq.toArray
+
+    /// Every command that compares with a Reference prints the server's diff between that Reference and the working directory.
+    [<TestCase("save")>]
+    [<TestCase("checkpoint")>]
+    [<TestCase("commit")>]
+    [<TestCase("tag")>]
+    [<TestCase("promotion")>]
+    member _.``JSON output is the diff from the server``(verb: string) =
+        withServer
+            (fun _ -> None)
+            (fun _ requests ->
+                let arguments =
+                    [|
+                        "diff"
+                        verb
+                        if verb = "tag" then
+                            "--tag"
+                            "v1"
+                        "--output"
+                        "Json"
+                    |]
+
+                let exitCode, output, error = run arguments
+                Assert.That(exitCode, Is.Zero, output + error)
+                use document = JsonDocument.Parse output
+
+                let returned =
+                    document
+                        .RootElement
+                        .GetProperty("ReturnValue")
+                        .GetRawText()
+                    |> deserialize<DiffDto>
+
+                Assert.That(returned.HasDifferences, Is.True)
+                Assert.That(string returned.Differences[0].RelativePath, Is.EqualTo "from-server.txt")
+                Assert.That(error, Is.Empty)
+
+                let request =
+                    requests
+                    |> Seq.find (fun (route, _) -> route = "/diff/getdiff")
+                    |> snd
+                    |> deserialize<GetDiffParameters>
+
+                Assert.That(request.DirectoryVersionId1, Is.EqualTo referenceDirectoryId)
+                Assert.That(request.DirectoryVersionId2, Is.Not.EqualTo Guid.Empty))
+
+    /// A rejected request is the command's JSON error.
+    [<TestCase("save", "/branch/getsaves")>]
+    [<TestCase("promotion", "/branch/get")>]
+    [<TestCase("commit", "/diff/getdiff")>]
+    member _.``JSON output reports a rejected request``(verb: string, refusedRoute: string) =
+        withServer
+            (fun route ->
+                if route = refusedRoute then
+                    Some(400, serialize (GraceError.Create "Refused by the server." "server"))
+                else
+                    None)
+            (fun _ requests ->
+                runJson verb
+                |> assertJsonError "Refused by the server."
+
+                if refusedRoute <> "/diff/getdiff" then
+                    Assert.That(routes requests, Does.Not.Contain "/diff/getdiff"))
+
+    /// A Branch without a Reference of the requested type has nothing to compare with.
+    [<Test>]
+    member _.``JSON output reports that no Reference was found``() =
+        withServer
+            (fun route ->
+                if route = "/branch/getcommits" then
+                    Some(200, serialize (GraceReturnValue.Create Array.empty<ReferenceDto> "server"))
+                else
+                    None)
+            (fun _ requests ->
+                runJson "commit"
+                |> assertJsonError "No matching references were found."
+
+                Assert.That(routes requests, Does.Not.Contain "/diff/getdiff"))
+
+    /// A changed file is uploaded and saved first, as in Normal output, and nothing but the result is printed.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    member _.``JSON output with a changed file saves it before comparing``(saveSucceeds: bool) =
+        withServer
+            (fun route ->
+                if route = "/branch/save" && not saveSucceeds then
+                    Some(400, serialize (GraceError.Create "Save refused." "server"))
+                else
+                    None)
+            (fun root requests ->
+                File.WriteAllText(Path.Combine(root, "tracked.txt"), "changed content")
+                let exitCode, output, error = runJson "commit"
+                Assert.That(routes requests, Does.Contain "/branch/save", output)
+
+                if saveSucceeds then
+                    Assert.That(exitCode, Is.Zero, output)
+                    use document = JsonDocument.Parse output
+
+                    Assert.That(
+                        document
+                            .RootElement
+                            .GetProperty("ReturnValue")
+                            .GetProperty("HasDifferences")
+                            .GetBoolean(),
+                        Is.True
+                    )
+                else
+                    assertJsonError "Save refused." (exitCode, output, error)
+                    Assert.That(routes requests, Does.Not.Contain "/diff/getdiff"))
+
+    /// A changed file that object storage refuses is named in the error, and no Save or diff leaves it out.
+    [<Test>]
+    member _.``JSON output names a changed file that cannot be uploaded``() =
+        withServer
+            (fun route ->
+                if route.StartsWith("/blobs/", StringComparison.Ordinal) then
+                    Some(403, "refused")
+                else
+                    None)
+            (fun root requests ->
+                File.WriteAllText(Path.Combine(root, "tracked.txt"), "changed content")
+                runJson "commit" |> assertJsonError "tracked.txt"
+                Assert.That(routes requests, Does.Not.Contain "/branch/save")
+                Assert.That(routes requests, Does.Not.Contain "/diff/getdiff"))
+
+    /// Normal output still prints the diff as text.
+    [<Test>]
+    member _.``Normal output prints the diff as text``() =
+        withServer
+            (fun _ -> None)
+            (fun _ _ ->
+                let exitCode, output, _ = run [| "diff"; "save" |]
+                Assert.That(exitCode, Is.Zero, output)
+                Assert.That(output, Does.Contain "Change from-server.txt")
+                Assert.That(output, Does.Not.Contain "ReturnValue"))

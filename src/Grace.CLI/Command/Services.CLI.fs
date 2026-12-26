@@ -176,7 +176,7 @@ module Services =
             member _.Dispose() = fileErrorsForOperation.Value <- previous
         }
 
-    /// Adds `summary` to the errors the current command gathers, or prints `consoleLines` when it gathers none.
+    /// Adds `summary` to the errors the current command gathers, or prints `consoleLines` when it gathers none. A failed Save also uses this.
     let private reportFileError (summary: string) (consoleLines: string list) =
         match fileErrorsForOperation.Value with
         | null ->
@@ -4736,9 +4736,8 @@ module Services =
                 //                .SetStatus(ActivityStatusCode.Ok, returnValue.ReturnValue) |> ignore
                 ()
             | Error error ->
-                logToAnsiConsole
-                    Colors.Error
-                    $"An error occurred while creating a save that contains the current differences. CorrelationId: {error.CorrelationId}."
+                let message = $"An error occurred while creating a save that contains the current differences. CorrelationId: {error.CorrelationId}."
+                reportFileError message [ message ]
             //Activity.Current.AddTag("Created Save reference", "false")
             //                .AddTag("Server path", error.Properties["Path"])
             //                .SetStatus(ActivityStatusCode.Error, error.Error) |> ignore
