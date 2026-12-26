@@ -4044,7 +4044,8 @@ type ReferenceLibraryAnchorProofTests() =
 module RecordedReferenceStorage =
 
     /// One Reference document's c.State projection, serialized and read back with Grace's JsonSerializerOptions, the
-    /// options the Cosmos client uses. Its Created event is recorded at the Reference's CreatedAt.
+    /// options the Cosmos client uses. Its Created event is recorded at the Reference's CreatedAt, and a deleted Reference
+    /// has its deletion event too.
     let storedRow (referenceDto: ReferenceDto) =
         let created: ReferenceEvent =
             {
@@ -4073,7 +4074,13 @@ module RecordedReferenceStorage =
                     }
             }
 
-        let json = System.Text.Json.JsonSerializer.Serialize({| State = [| created |] |}, JsonSerializerOptions)
+        let deleted =
+            referenceDto.DeletedAt
+            |> Option.map (fun deletedAt ->
+                ({ Event = ReferenceEventType.LogicalDeleted(false, "recorded-reference-storage"); Metadata = { created.Metadata with Timestamp = deletedAt } }: ReferenceEvent))
+            |> Option.toArray
+
+        let json = System.Text.Json.JsonSerializer.Serialize({| State = Array.append [| created |] deleted |}, JsonSerializerOptions)
         System.Text.Json.JsonSerializer.Deserialize<Grace.Actors.Services.ReferenceEventValue>(json, JsonSerializerOptions)
 
     /// The Reference types a query asks for, in parameter order: its @referenceType, or its @referenceType0, 1, and so on.
@@ -4086,8 +4093,9 @@ module RecordedReferenceStorage =
                 None)
         |> Seq.toArray
 
-    /// Answers a Reference query with the stored References of its types, newest first, in pages of the query's
-    /// MaxItemCount (100 when it sets none). Every stored Reference is on the queried branch. This evaluates no query text.
+    /// Answers a Reference query with the stored References of its types, in descending order of their stored timestamp text
+    /// as Cosmos sorts them, up to its @maxCount when it has one, in pages of the query's MaxItemCount (100 when it sets
+    /// none). Every stored Reference is on the queried branch. This evaluates no query text.
     let answer
         (references: ReferenceDto array)
         (queryDefinition: Microsoft.Azure.Cosmos.QueryDefinition)
@@ -4103,12 +4111,26 @@ module RecordedReferenceStorage =
             else
                 100
 
+        let maxCount =
+            queryDefinition.GetQueryParameters()
+            |> Seq.tryPick (fun struct (name, value) -> if name = "@maxCount" then Some(unbox<int> value) else None)
+            |> Option.defaultValue Int32.MaxValue
+
+        let storedTimestamp (referenceDto: ReferenceDto) =
+            System
+                .Text
+                .Json
+                .JsonSerializer
+                .Serialize(referenceDto.CreatedAt, JsonSerializerOptions)
+                .Trim('"')
+
         let rows =
             references
             |> Array.filter (fun referenceDto ->
                 referenceTypes
                 |> Array.contains (Grace.Shared.Utilities.getDiscriminatedUnionCaseName referenceDto.ReferenceType))
-            |> Array.sortByDescending (fun referenceDto -> referenceDto.CreatedAt)
+            |> Array.sortWith (fun left right -> String.CompareOrdinal(storedTimestamp right, storedTimestamp left))
+            |> Array.truncate maxCount
             |> Array.map (fun referenceDto -> box (storedRow referenceDto))
 
         if rows.Length = 0 then
@@ -4183,6 +4205,11 @@ type ReferenceReplayQueryProjectionTests() =
             Assert.That(referenceDto.ReferenceId, Is.EqualTo(save.ReferenceId))
             Assert.That(createdCorrelationId, Is.EqualTo("save-request"))
         }
+
+/// A Reference grain reference that Orleans can identify, for a turn-simulating test double.
+type IGatedReferenceActor =
+    inherit Grace.Actors.Interfaces.IReferenceActor
+    inherit Orleans.IGrainBase
 
 /// A PromotionSet grain reference that Orleans can identify, for a turn-simulating test double.
 type IGatedPromotionSetActor =
@@ -4316,6 +4343,19 @@ type BranchProjectionRebuildTests() =
                     | name -> failwith $"Unexpected PromotionSet call {name}.")
 
             let promotionSetTurns = SimulatedGrainTurns("promotionset", TimeSpan.FromSeconds 30.0)
+            let referenceTurns = SimulatedGrainTurns("referenceactor", TimeSpan.FromSeconds 30.0)
+
+            /// A Reference grain. One that isn't stored on this branch answers as a live Promotion elsewhere, as a Rebase's base is.
+            let referenceGrain (referenceId: ReferenceId) =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IReferenceActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "Get" ->
+                        references
+                        |> Array.tryFind (fun referenceDto -> referenceDto.ReferenceId = referenceId)
+                        |> Option.defaultValue { promotion 0L [] with ReferenceId = referenceId; BranchId = Guid.NewGuid() }
+                        |> Task.FromResult
+                        |> box
+                    | name -> failwith $"Unexpected Reference call {name}.")
 
             let factory =
                 ActorTestHarness.grainFactory (fun grainInterface key ->
@@ -4323,6 +4363,10 @@ type BranchProjectionRebuildTests() =
                         let promotionSetId = unbox<Guid> key
                         let grainId = GrainId.Create(GrainType.Create("promotionset"), GrainIdKeyExtensions.CreateGuidKey(promotionSetId))
                         box (ActorTestHarness.turnGated<IGatedPromotionSetActor> promotionSetTurns grainId (promotionSetGrain promotionSetId))
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IReferenceActor> then
+                        let referenceId = unbox<Guid> key
+                        let grainId = GrainId.Create(GrainType.Create("referenceactor"), GrainIdKeyExtensions.CreateGuidKey(referenceId))
+                        box (ActorTestHarness.turnGated<IGatedReferenceActor> referenceTurns grainId (referenceGrain referenceId))
                     else
                         failwith $"Unexpected grain {grainInterface.Name}.")
 
@@ -4424,6 +4468,49 @@ type BranchProjectionRebuildTests() =
             Assert.That(promotionSetCalls, Is.EqualTo(0))
         }
 
+    /// A latest-Promotion read returns the newest Promotion that qualifies wherever it sits: on the first page, on either
+    /// side of the first page's end, or many pages on, including when a whole second of Promotions spans that end.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.LatestReadFindsTheNewestQualifyingPromotionOnAnyPage() =
+        task {
+            // Three Promotions in each second, a tenth of a second apart, newest first.
+            let newestFirst =
+                [|
+                    for index in 0..149 ->
+                        let created = promotion (int64 (index / 3)) []
+                        { created with CreatedAt = created.CreatedAt.Plus(Duration.FromMilliseconds(int64 (index % 3) * 100L)) }
+                |]
+                |> Array.rev
+
+            let positions =
+                [|
+                    yield! [| 0..32 |]
+                    yield! [| 98..102 |]
+                    149
+                |]
+
+            for position in positions do
+                let expected = newestFirst[position]
+
+                let! latest, _ =
+                    RecordedReferenceStorage.withStoredReferences newestFirst (fun () ->
+                        Grace.Actors.Services.getLatestPromotionByPredicate repositoryId branchId (fun referenceDto ->
+                            referenceDto.CreatedAt <= expected.CreatedAt))
+
+                Assert.That(
+                    latest
+                    |> Option.map (fun referenceDto -> referenceDto.ReferenceId),
+                    Is.EqualTo(Some expected.ReferenceId),
+                    $"Newest qualifying Promotion at position {position}"
+                )
+
+            let! none, _ =
+                RecordedReferenceStorage.withStoredReferences newestFirst (fun () ->
+                    Grace.Actors.Services.getLatestPromotionByPredicate repositoryId branchId (fun _ -> false))
+
+            Assert.That(none.IsNone, Is.True, "No Promotion qualifies.")
+        }
+
     /// A main branch whose permissions are all off, with auto-rebase disabled and empty Commit, Checkpoint and Save slots,
     /// still has historical Promotions. Its latest-by-type read has no type to read, so it opens no query; Get after
     /// reactivation finds the newest Promotion through the paged Promotion query, which runs whatever the permissions.
@@ -4511,6 +4598,156 @@ type BranchProjectionRebuildTests() =
 
             Assert.That(typedQueries, Is.EqualTo([| "Commit+Checkpoint+Save", 1 |]), $"At most one extra query, for all three types: %A{queries}")
             Assert.That(promotionQueries queries, Is.EqualTo(onlyThePagedPromotionQuery 1), $"%A{queries}")
+            Assert.That(queries.Length, Is.EqualTo(2), $"%A{queries}")
+        }
+
+    /// Get after reactivation answers with the newest live Reference of each type, whatever order the types were created in
+    /// and however many newer References hide one of them. Each history mixes types unevenly, puts several References in the
+    /// same second with fractions whose stored text sorts out of time order, and deletes some, including long newest runs.
+    /// The expected answer comes from the whole history, not from any query.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RebuildNamesTheNewestLiveReferenceOfEachTypeInAnyHistory() =
+        task {
+            let types =
+                [|
+                    ReferenceType.Save
+                    ReferenceType.Commit
+                    ReferenceType.Checkpoint
+                    ReferenceType.Tag
+                    ReferenceType.External
+                    ReferenceType.Rebase
+                |]
+
+            for seed in 1..150 do
+                let random = Random(seed)
+                let count = random.Next(0, 90)
+                // A low exponent spreads the types evenly. A high one leaves some with a single old Reference or none.
+                let skew = 1.0 + random.NextDouble() * 5.0
+                let perSecond = random.Next(1, 8)
+                let deletedNewest = if random.Next 3 = 0 then random.Next(0, count + 1) else 0
+                let basePromotion = promotion 0L []
+
+                let history =
+                    [|
+                        for index in 1..count do
+                            let referenceType =
+                                types[int (
+                                    Math.Pow(random.NextDouble(), skew)
+                                    * float types.Length
+                                )]
+
+                            let created = promotion (int64 (1 + index / perSecond)) []
+
+                            let deleted = index > count - deletedNewest || random.Next 6 = 0
+
+                            { created with
+                                ReferenceType = referenceType
+                                CreatedAt = created.CreatedAt.Plus(Duration.FromMilliseconds(int64 (random.Next 10) * 100L))
+                                DeletedAt = if deleted then Some created.CreatedAt else None
+                                Links =
+                                    if referenceType = ReferenceType.Rebase then
+                                        [
+                                            ReferenceLinkType.BasedOn(Guid.NewGuid())
+                                        ]
+                                    else
+                                        []
+                            }
+                    |]
+
+                /// The newest live Reference among these, by creation time and then ReferenceId.
+                let newest references =
+                    references
+                    |> Array.filter (fun (referenceDto: ReferenceDto) -> referenceDto.DeletedAt.IsNone)
+                    |> Array.sortBy (fun referenceDto -> referenceDto.CreatedAt, referenceDto.ReferenceId)
+                    |> Array.tryLast
+
+                let newestId references =
+                    newest references
+                    |> Option.map (fun referenceDto -> referenceDto.ReferenceId)
+                    |> Option.defaultValue ReferenceId.Empty
+
+                let ofType referenceType =
+                    history
+                    |> Array.filter (fun referenceDto -> referenceDto.ReferenceType = referenceType)
+
+                let expectedBase =
+                    match newest (ofType ReferenceType.Rebase) with
+                    | Some rebase ->
+                        rebase.Links
+                        |> Seq.pick (fun link ->
+                            match link with
+                            | ReferenceLinkType.BasedOn referenceId -> Some referenceId
+                            | _ -> None)
+                    | None -> basePromotion.ReferenceId
+
+                let! outcome, queries, _, _ =
+                    getAfterReactivationWith
+                        [|
+                            ReferenceType.Promotion
+                            ReferenceType.Commit
+                            ReferenceType.Checkpoint
+                            ReferenceType.Save
+                            ReferenceType.Tag
+                            ReferenceType.External
+                        |]
+                        []
+                        (Array.append [| basePromotion |] history)
+                        (fun _ -> failwith "Ordinary Promotions belong to no PromotionSet.")
+
+                match outcome with
+                | Error ex -> Assert.Fail($"Seed {seed}: Branch.Get failed after reactivation: {ex}. Queries read: %A{queries}")
+                | Ok branchDto ->
+                    let answered =
+                        [
+                            branchDto.LatestSave.ReferenceId
+                            branchDto.LatestCommit.ReferenceId
+                            branchDto.LatestCheckpoint.ReferenceId
+                            branchDto.LatestPromotion.ReferenceId
+                            branchDto.LatestReference.ReferenceId
+                            branchDto.BasedOn.ReferenceId
+                        ]
+
+                    let expected =
+                        [
+                            newestId (ofType ReferenceType.Save)
+                            newestId (ofType ReferenceType.Commit)
+                            newestId (ofType ReferenceType.Checkpoint)
+                            basePromotion.ReferenceId
+                            newestId (Array.append [| basePromotion |] history)
+                            expectedBase
+                        ]
+
+                    Assert.That(
+                        answered,
+                        Is.EqualTo expected,
+                        $"Seed {seed}, {count} References: Save, Commit, Checkpoint, Promotion, latest, base. Queries read: %A{queries}"
+                    )
+        }
+
+    /// A Branch with few References answers Get after reactivation from two queries: one for its newest References of
+    /// every type, and one for its Promotions. Types with no Reference add none, because the first query returned everything.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RebuildOfAShortHistoryOpensTwoQueries() =
+        task {
+            let save = { promotion 1L [] with ReferenceType = ReferenceType.Save }
+
+            let! outcome, queries, _, _ =
+                getAfterReactivationWith
+                    [|
+                        ReferenceType.Promotion
+                        ReferenceType.Commit
+                        ReferenceType.Checkpoint
+                        ReferenceType.Save
+                        ReferenceType.Tag
+                    |]
+                    []
+                    [| promotion 0L []; save |]
+                    (fun _ -> failwith "Ordinary Promotions belong to no PromotionSet.")
+
+            match outcome with
+            | Ok branchDto -> Assert.That(branchDto.LatestReference.ReferenceId, Is.EqualTo(save.ReferenceId))
+            | Error ex -> Assert.Fail($"Branch.Get failed after reactivation: {ex}.")
+
             Assert.That(queries.Length, Is.EqualTo(2), $"%A{queries}")
         }
 
@@ -5058,7 +5295,7 @@ type FreshRepositoryDefaultConnectTests() =
                         queries,
                         Is.EqualTo(
                             [|
-                                ({ ReferenceType = "Rebase"; PageSize = 0; Pages = 1 }: RecordedReferenceStorage.QueryRead)
+                                ({ ReferenceType = "Rebase"; PageSize = 10; Pages = 1 }: RecordedReferenceStorage.QueryRead)
                             |]
                         ),
                         "Default Connect opens exactly one Rebase query and no other query."
@@ -5142,10 +5379,10 @@ type FreshRepositoryDefaultConnectTests() =
 
             Assert.That(
                 queries
-                |> Array.filter (fun query -> query.ReferenceType = "Rebase")
-                |> Array.length,
-                Is.EqualTo(2),
-                $"The rebuild's latest-Rebase read and default Connect's Rebase query: %A{queries}"
+                |> Array.map (fun query -> query.ReferenceType)
+                |> Array.filter (fun referenceType -> referenceType <> "Promotion"),
+                Is.EqualTo([| "Tag+External+Rebase"; "Rebase" |]),
+                $"The rebuild's one read of its other types, then default Connect's Rebase query: %A{queries}"
             )
         }
 
@@ -5391,11 +5628,6 @@ type FreshRepositoryDefaultConnectTests() =
             Assert.That(body, Does.Contain(noOrderedBoundary))
             Assert.That(branchGets, Is.EqualTo(1))
         }
-
-/// A Reference grain reference that Orleans can identify, for a turn-simulating test double.
-type IGatedReferenceActor =
-    inherit Grace.Actors.Interfaces.IReferenceActor
-    inherit Orleans.IGrainBase
 
 /// Drives the real Branch grain through its normal command entry point with an exact Save retry.
 [<NonParallelizable>]

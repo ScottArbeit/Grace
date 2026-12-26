@@ -579,6 +579,13 @@ module Services =
     queryRequestOptions.PopulateIndexMetrics <- true
 #endif
 
+    /// The first page's options for readers that want only the newest qualifying Reference, which is nearly always among
+    /// the first few rows.
+    let private latestReferenceFirstPageOptions =
+        let options = queryRequestOptions.ShallowCopy() :?> QueryRequestOptions
+        options.MaxItemCount <- Nullable 10
+        options
+
     /// Copy paging and diagnostics settings and route by the Repository and Reference prefix shared by these queries.
     let internal routeToRepositoryPartition (options: QueryRequestOptions) (repositoryId: RepositoryId) =
         let routed = options.ShallowCopy() :?> QueryRequestOptions
@@ -2975,6 +2982,49 @@ module Services =
 
         referencePageSource iterator (fun () -> readPage iterator)
 
+    /// Opens a newest-first Reference query for a reader that stops once it has its answer. The first page is small. If the
+    /// reader needs more, for example past a long run of deleted Saves, the query continues from the first page's
+    /// continuation token at the default page size, so a long run doesn't cost one request for every ten rows.
+    let internal openLatestReferenceQuery
+        (repositoryId: RepositoryId)
+        (readPage: FeedIterator<ReferenceEventValue> -> Task<FeedResponse<ReferenceEventValue>>)
+        (queryDefinition: QueryDefinition)
+        =
+        let iterator =
+            ref (
+                cosmosContainer.GetItemQueryIterator<ReferenceEventValue>(
+                    queryDefinition,
+                    requestOptions = routeToRepositoryPartition latestReferenceFirstPageOptions repositoryId
+                )
+            )
+
+        let isFirstPage = ref true
+        let firstPageToken = ref String.Empty
+
+        /// Reads the next page, reopening the query at the default page size before the second one.
+        let readNextPage () =
+            task {
+                if isFirstPage.Value then
+                    let! results = readPage iterator.Value
+                    isFirstPage.Value <- false
+                    firstPageToken.Value <- results.ContinuationToken
+                    return results
+                else
+                    if not (String.IsNullOrEmpty firstPageToken.Value) then
+                        iterator.Value <-
+                            cosmosContainer.GetItemQueryIterator<ReferenceEventValue>(
+                                queryDefinition,
+                                continuationToken = firstPageToken.Value,
+                                requestOptions = routeToRepositoryPartition queryRequestOptions repositoryId
+                            )
+
+                        firstPageToken.Value <- String.Empty
+
+                    return! readPage iterator.Value
+            }
+
+        { referencePageSource iterator.Value readNextPage with HasMoreResults = fun () -> iterator.Value.HasMoreResults }
+
     /// Reads every page a source has, so a boundary second is never cut short by page size.
     let internal readAllReferencePagesAsync (source: ReferencePageSource) =
         task {
@@ -3153,6 +3203,47 @@ module Services =
                     index <- index + 1
 
             return newest :> IReadOnlyDictionary<ReferenceType, ReferenceDto>
+        }
+
+    /// Finds the newest qualifying Reference of each given type in a source that ends after its newest maxCount rows, and
+    /// returns the types those rows don't settle. Fewer rows than maxCount are every row there is, so they settle every
+    /// type, including one with no qualifying row. Otherwise a type is settled only by a Reference from a later second than
+    /// the oldest row: the limit may have cut that second short, and an older Reference of a type not found may exist.
+    let internal findNewestReferenceOfEachTypeWithinLimitAsync
+        (maxCount: int)
+        (qualifies: ReferenceDto -> bool)
+        (referenceTypes: ReferenceType array)
+        (source: ReferencePageSource)
+        =
+        task {
+            let! rows = readAllReferencePagesAsync source
+            let unread = ref (rows.Length > 0)
+
+            let rowsRead =
+                {
+                    HasMoreResults = fun () -> unread.Value
+                    ReadNextAsync =
+                        fun () ->
+                            unread.Value <- false
+                            Task.FromResult rows
+                }
+
+            let! newest = findNewestQualifyingReferenceOfEachTypeAsync qualifies referenceTypes rowsRead
+
+            if rows.Length < maxCount then
+                return newest, Array.empty
+            else
+                let oldestSecond = rows |> Array.map recordedSecond |> Array.min
+
+                let settled =
+                    newest
+                    |> Seq.filter (fun (KeyValue (_, referenceDto)) -> recordedSecond referenceDto > oldestSecond)
+                    |> Dictionary<ReferenceType, ReferenceDto>
+
+                return
+                    settled :> IReadOnlyDictionary<ReferenceType, ReferenceDto>,
+                    referenceTypes
+                    |> Array.filter (fun referenceType -> not (settled.ContainsKey referenceType))
         }
 
     /// Gets a list of references that match a provided SHA-256 hash.
@@ -3584,7 +3675,8 @@ module Services =
                             .WithParameter("@grainType", StateName.Reference)
                             .WithParameter("@partitionKey", repositoryId)
 
-                    let! latestReference = findNewestQualifyingReferenceAsync isNotDeletedReference (openReferenceQuery repositoryId readPage queryDefinition)
+                    let! latestReference =
+                        findNewestQualifyingReferenceAsync isNotDeletedReference (openLatestReferenceQuery repositoryId readPage queryDefinition)
 
                     if (indexMetrics.Length >= 2)
                        && (requestCharge.Length >= 2)
@@ -3656,7 +3748,7 @@ module Services =
                                             let! latestReference =
                                                 findNewestQualifyingReferenceAsync
                                                     isNotDeletedReference
-                                                    (openReferenceQuery repositoryId readPage queryDefinition)
+                                                    (openLatestReferenceQuery repositoryId readPage queryDefinition)
 
                                             match latestReference with
                                             | Some referenceDto ->
@@ -3696,10 +3788,13 @@ module Services =
                 return referenceDtos :> IReadOnlyDictionary<ReferenceType, ReferenceDto>
         }
 
-    /// Gets the newest live Reference of each given type in a branch through one query over all of them, newest first.
-    /// The query reads pages until each type's newest is settled, so a type with no live Reference reads every Reference
-    /// of the given types on the branch. An empty type list opens no query.
-    let getLatestReferenceOfEachTypeInOneQuery (referenceTypes: ReferenceType array) (repositoryId: RepositoryId) (branchId: BranchId) =
+    /// Gets the newest live Reference of each given type in a branch through one query over all of them, newest first, and
+    /// the types the query didn't settle. An empty type list opens no query.
+    ///
+    /// With a maxCount, the query reads at most that many References, and the caller must read the unsettled types another
+    /// way. Without one, it reads pages until each type's newest is settled and leaves none unsettled, so a type with no
+    /// live Reference reads every Reference of the given types on the branch.
+    let getLatestReferenceOfEachTypeInOneQuery (maxCount: int option) (referenceTypes: ReferenceType array) (repositoryId: RepositoryId) (branchId: BranchId) =
         task {
             match actorStateStorageProvider with
             | AzureCosmosDb when referenceTypes.Length > 0 ->
@@ -3726,10 +3821,12 @@ module Services =
                         |> Array.mapi (fun index _ -> $"STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType{index}, true)")
                         |> String.concat " OR "
 
+                    let limit = if maxCount.IsSome then "TOP @maxCount " else String.Empty
+
                     let scopedDefinition =
                         QueryDefinition(
                             $"""
-                            SELECT c.State
+                            SELECT {limit}c.State
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                 AND ({typeFilter})
@@ -3751,10 +3848,23 @@ module Services =
                             scopedDefinition
 
                     let! latestReferences =
-                        findNewestQualifyingReferenceOfEachTypeAsync
-                            isNotDeletedReference
-                            referenceTypes
-                            (openReferenceQuery repositoryId readPage queryDefinition)
+                        match maxCount with
+                        | Some maxCount ->
+                            findNewestReferenceOfEachTypeWithinLimitAsync
+                                maxCount
+                                isNotDeletedReference
+                                referenceTypes
+                                (openReferenceQuery repositoryId readPage (queryDefinition.WithParameter("@maxCount", maxCount)))
+                        | None ->
+                            task {
+                                let! newest =
+                                    findNewestQualifyingReferenceOfEachTypeAsync
+                                        isNotDeletedReference
+                                        referenceTypes
+                                        (openReferenceQuery repositoryId readPage queryDefinition)
+
+                                return newest, Array.empty
+                            }
 
                     if (indexMetrics.Length >= 2)
                        && (requestCharge.Length >= 2)
@@ -3769,7 +3879,7 @@ module Services =
                 finally
                     stringBuilderPool.Return(indexMetrics)
                     stringBuilderPool.Return(requestCharge)
-            | _ -> return Dictionary<ReferenceType, ReferenceDto>() :> IReadOnlyDictionary<ReferenceType, ReferenceDto>
+            | _ -> return (Dictionary<ReferenceType, ReferenceDto>() :> IReadOnlyDictionary<ReferenceType, ReferenceDto>), Array.empty
         }
 
     /// Gets the latest reference for a given ReferenceType in a branch.
@@ -3812,7 +3922,8 @@ module Services =
                             .WithParameter("@grainType", StateName.Reference)
                             .WithParameter("@partitionKey", repositoryId)
 
-                    let! latestReference = findNewestQualifyingReferenceAsync isNotDeletedReference (openReferenceQuery repositoryId readPage queryDefinition)
+                    let! latestReference =
+                        findNewestQualifyingReferenceAsync isNotDeletedReference (openLatestReferenceQuery repositoryId readPage queryDefinition)
 
                     if (indexMetrics.Length >= 2)
                        && (requestCharge.Length >= 2)
@@ -3875,7 +3986,7 @@ module Services =
                             (fun referenceDto ->
                                 isNotDeletedReference referenceDto
                                 && referenceIsVisible referenceDto)
-                            (openReferenceQuery repositoryId readPage queryDefinition)
+                            (openLatestReferenceQuery repositoryId readPage queryDefinition)
 
                     if (indexMetrics.Length >= 2)
                        && (requestCharge.Length >= 2)
@@ -4136,6 +4247,53 @@ module Services =
                 .WithParameter("@partitionKey", repositoryId)
 
         queryReferenceDtos repositoryId queryDefinition "getReferencesByDirectoryVersionId" correlationId
+
+    /// Gets a branch's References whose root hashes start with every prefix given, deleted ones included. At least one
+    /// prefix must be given; an empty one doesn't filter. A Reference records the hashes of its root DirectoryVersion, which
+    /// the Reference actor checks when it creates the Reference and which never change, so this finds every Reference whose
+    /// root matches without reading the branch's other References.
+    let getReferencesByRootHashPrefix
+        (repositoryId: RepositoryId)
+        (branchId: BranchId)
+        (sha256Hash: Sha256Hash)
+        (blake3Hash: Blake3Hash)
+        (correlationId: CorrelationId)
+        =
+        let hashFilters =
+            [|
+                "Sha256Hash", "@sha256Hash", string sha256Hash
+                "Blake3Hash", "@blake3Hash", string blake3Hash
+            |]
+            |> Array.filter (fun (_, _, prefix) -> not (String.IsNullOrEmpty prefix))
+
+        if hashFilters.Length = 0 then
+            invalidArg (nameof sha256Hash) "At least one hash prefix is required."
+
+        let hashFilter =
+            hashFilters
+            |> Array.map (fun (property, parameter, _) -> $"STARTSWITH(c.State[0].Event.created.{property}, {parameter}, true)")
+            |> String.concat " AND "
+
+        let scopedDefinition =
+            QueryDefinition(
+                $"""
+                SELECT c.State
+                FROM c
+                WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
+                    AND {hashFilter}
+                    AND c.PartitionKey2 = @grainType
+                    AND c.PartitionKey = @partitionKey
+                """
+            )
+                .WithParameter("@branchId", branchId)
+                .WithParameter("@grainType", StateName.Reference)
+                .WithParameter("@partitionKey", repositoryId)
+
+        let queryDefinition =
+            hashFilters
+            |> Array.fold (fun (definition: QueryDefinition) (_, parameter, prefix) -> definition.WithParameter(parameter, prefix)) scopedDefinition
+
+        queryReferenceDtos repositoryId queryDefinition "getReferencesByRootHashPrefix" correlationId
 
     /// Counts the storage work one request's DirectoryVersion visibility check does, so the request can log it. The
     /// storage helpers below add their queries, pages, rows and request charge; the server adds its actor reads.

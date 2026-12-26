@@ -864,6 +864,56 @@ module Branch =
                 selectedRebase
         }
 
+    /// The most References a Branch rebuild reads in its first query, across every type it needs.
+    [<Literal>]
+    let private NewestReferencesRead = 20
+
+    /// Reads the newest live Reference of each type a Branch rebuild needs. `historyOnlyTypes` are the ones among
+    /// `referenceTypes` that only the Branch's history admits; see historyOnlyReconstructionReferenceTypes.
+    ///
+    /// The first query reads the Branch's newest References of all the types together, and only the types those don't
+    /// settle are read again, one query each. A Tag or External has no slot of its own and matters only as the latest
+    /// Reference, so once any type is settled an unsettled one is older than that and isn't read. The result then leaves
+    /// it out.
+    let internal readLatestReferencesByType
+        (referenceTypes: ReferenceType array)
+        (historyOnlyTypes: ReferenceType array)
+        (repositoryId: RepositoryId)
+        (branchId: BranchId)
+        =
+        task {
+            let isHistoryOnly referenceType = historyOnlyTypes |> Array.contains referenceType
+
+            // The types only the history admits share one query, so this is how many a read by type opens. A rebuild that
+            // needs only one gains nothing from reading the newest References first.
+            let queriesByType =
+                referenceTypes.Length - historyOnlyTypes.Length
+                + min 1 historyOnlyTypes.Length
+
+            let! newest, unsettled =
+                if queriesByType > 1 then
+                    getLatestReferenceOfEachTypeInOneQuery (Some NewestReferencesRead) referenceTypes repositoryId branchId
+                else
+                    Task.FromResult((Dictionary<ReferenceType, ReferenceDto>() :> IReadOnlyDictionary<ReferenceType, ReferenceDto>), referenceTypes)
+
+            let remaining =
+                unsettled
+                |> Array.filter (fun referenceType ->
+                    newest.Count = 0
+                    || (referenceType <> ReferenceType.Tag
+                        && referenceType <> ReferenceType.External))
+
+            let! provenReferences = getLatestReferenceByReferenceTypes (remaining |> Array.filter (isHistoryOnly >> not)) repositoryId branchId
+            let! historyOnlyReferences, _ = getLatestReferenceOfEachTypeInOneQuery None (remaining |> Array.filter isHistoryOnly) repositoryId branchId
+
+            return
+                Seq.concat [ newest :> seq<KeyValuePair<ReferenceType, ReferenceDto>>
+                             provenReferences
+                             historyOnlyReferences ]
+                |> Dictionary<ReferenceType, ReferenceDto>
+                :> IReadOnlyDictionary<ReferenceType, ReferenceDto>
+        }
+
     /// Builds the public Branch command result without mutating the aggregate a second time for exact Commit retries.
     let private createBranchCommandReturnValue (branchDto: BranchDto) (branchEvent: BranchEvent) =
         let returnValue = GraceReturnValue.Create "Branch command succeeded." branchEvent.Metadata.CorrelationId
@@ -954,19 +1004,12 @@ module Branch =
                 let referenceTypes = projectionReconstructionReferenceTypes state.State branchDto
                 let historyOnlyTypes = historyOnlyReconstructionReferenceTypes state.State branchDto
 
-                // Each type the Branch can prove it reads is one query, as before; the types only its history admits share one.
-                let provenTypes =
-                    referenceTypes
-                    |> Array.filter (fun referenceType -> not (historyOnlyTypes |> Array.contains referenceType))
-
-                let! provenReferences = getLatestReferenceByReferenceTypes provenTypes branchDto.RepositoryId branchDto.BranchId
-                let! historyOnlyReferences = getLatestReferenceOfEachTypeInOneQuery historyOnlyTypes branchDto.RepositoryId branchDto.BranchId
-                let queriedReferences = Dictionary<ReferenceType, ReferenceDto>()
-
-                for KeyValue (referenceType, referenceDto) in Seq.append provenReferences historyOnlyReferences do
-                    queriedReferences[referenceType] <- referenceDto
-
-                let! latestProjectablePromotion = getLatestProjectablePromotion branchDto correlationId
+                // Neither read depends on the other, so they run together. If either fails, the rebuild fails.
+                let referencesRead = readLatestReferencesByType referenceTypes historyOnlyTypes branchDto.RepositoryId branchDto.BranchId
+                let promotionRead = getLatestProjectablePromotion branchDto correlationId
+                do! Task.WhenAll(referencesRead :> Task, promotionRead :> Task)
+                let! queriedReferences = referencesRead
+                let! latestProjectablePromotion = promotionRead
 
                 let! projected, selectedRebase =
                     projectLatestReferences
@@ -974,7 +1017,7 @@ module Branch =
                         durableBranchDto
                         currentRebase.ReferenceId
                         referenceTypes
-                        (queriedReferences :> IReadOnlyDictionary<ReferenceType, ReferenceDto>)
+                        queriedReferences
                         latestProjectablePromotion
                         (readPromotionSetOutcome branchDto.RepositoryId correlationId)
                         (fun referenceId ->
