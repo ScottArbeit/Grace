@@ -61,6 +61,7 @@ module Errors =
         | PromotionIsDisabled
         | PromotionNotAvailableBecauseThereAreNoPromotableReferences
         | MessageIsRequired
+        | NewParentIsBranchOrDescendant
         | ObjectCacheFileNotFound
         | OrganizationDoesNotExist
         | OwnerDoesNotExist
@@ -134,6 +135,7 @@ module Errors =
             | PromotionNotAvailableBecauseThereAreNoPromotableReferences ->
                 getLocalizedString StringResourceName.PromotionNotAvailableBecauseThereAreNoPromotableReferences
             | MessageIsRequired -> getLocalizedString StringResourceName.MessageIsRequired
+            | NewParentIsBranchOrDescendant -> "A Branch can't become a child of itself or of a Branch under it."
             | ObjectCacheFileNotFound -> getLocalizedString StringResourceName.ObjectCacheFileNotFound
             | OrganizationDoesNotExist -> getLocalizedString StringResourceName.OrganizationDoesNotExist
             | OwnerDoesNotExist -> getLocalizedString StringResourceName.OwnerDoesNotExist

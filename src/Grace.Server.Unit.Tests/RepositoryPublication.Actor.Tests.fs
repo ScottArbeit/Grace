@@ -100,7 +100,12 @@ type RepositoryPublicationTests() =
                         let reading = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
                         let publishing = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
                         let snapshot = TaskCompletionSource<RepositoryDto>(TaskCreationOptions.RunContinuationsAsynchronously)
+                        let previousProvider = Grace.Actors.Context.actorStateStorageProvider
+                        let previousContainer = Grace.Actors.Context.cosmosContainer
                         memoryCache.CreateBranchNameEntry(repo, name, id)
+                        // The delete asks storage for child Branches. This Branch has none.
+                        Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
+                        Grace.Actors.Context.setCosmosContainer (Grace.Server.Unit.Tests.RecordingCosmosContainer(fun _ -> []))
 
                         try
                             let! committed = repository.Get "before"
@@ -165,6 +170,8 @@ type RepositoryPublicationTests() =
                         finally
                             publishing.TrySetCanceled() |> ignore
                             memoryCache.RemoveBranchNameEntry(repo, name)
+                            Grace.Actors.Context.setActorStateStorageProvider previousProvider
+                            Grace.Actors.Context.setCosmosContainer previousContainer
                     }
                     :> Task)
         }
