@@ -12,6 +12,7 @@ open Microsoft.Azure.Cosmos
 open NUnit.Framework
 open System
 open System.Collections.Generic
+open System.IO
 open System.Net
 open System.Net.Http
 open System.Text.Json.Nodes
@@ -564,6 +565,78 @@ type DirectoryVersionServer() =
                 DirectoryVersionServerTestHelpers.assertBadRequestGraceError
                     (DirectoryVersionError.getErrorMessage DirectoryVersionError.DirectoryDoesNotExist)
                     missingResponse
+        }
+
+    /// A save reads every new whole file from object storage. It is refused while the content is missing or is not the
+    /// declared content, and nothing is stored, so the same DirectoryVersion saves once the right content is there.
+    [<Test>]
+    member _.SaveDirectoryVersionsRefusesMissingOrWrongFileContentUntilItIsCorrect() =
+        task {
+            let! repositoryId, branch = DirectoryVersionServerTestHelpers.createPublicRepositoryBranchAsync "DirectorySaveContent"
+
+            // Random bytes stay larger than one 64 KB read after gzip.
+            let content = Array.zeroCreate<byte> 200000
+            Random.Shared.NextBytes content
+            let wrongContent = Array.copy content
+            wrongContent[wrongContent.Length - 1] <- wrongContent[wrongContent.Length - 1] ^^^ 1uy
+
+            use contentStream = new MemoryStream(content)
+            let! sha256Hash, blake3Hash = Services.computeHashesForFile contentStream "/content.txt"
+            let file = FileVersion.CreateWithHashes "/content.txt" sha256Hash blake3Hash String.Empty false (int64 content.Length)
+            let rootSha256Hash, rootBlake3Hash = Grace.Actors.DirectoryVersion.computeDirectoryVersionHashesFromChildren "/" [] [ file ]
+
+            let root =
+                DirectoryVersionServerTestHelpers.DirectoryVersionModel.CreateWithHashes
+                    (Guid.NewGuid())
+                    (Guid.Parse ownerId)
+                    (Guid.Parse organizationId)
+                    (Guid.Parse repositoryId)
+                    "/"
+                    rootSha256Hash
+                    rootBlake3Hash
+                    (List<DirectoryVersionId>())
+                    (List<FileVersion>([ file ]))
+                    (int64 content.Length)
+
+            let! blobClient = BranchServerTestHelpers.getFileObjectAzuriteBlockBlobClientAsync repositoryId file
+
+            /// Puts these bytes where the server reads this file, replacing what is there.
+            let store (bytes: byte array) =
+                task {
+                    use compressed = new MemoryStream(BranchServerTestHelpers.gzipBytes bytes, writable = false)
+                    let options = Azure.Storage.Blobs.Models.BlobUploadOptions()
+                    options.HttpHeaders <- Azure.Storage.Blobs.Models.BlobHttpHeaders(ContentEncoding = "gzip")
+                    let! _ = blobClient.UploadAsync(compressed, options)
+                    return ()
+                }
+
+            /// Sends the same save and returns its answer.
+            let save () =
+                Client.PostAsync(
+                    "/directory/saveDirectoryVersions",
+                    createJsonContent (DirectoryVersionServerTestHelpers.saveParameters (string branch.BranchId) repositoryId [ root ])
+                )
+
+            /// Requires the save to be refused for this reason.
+            let assertRefused (error: DirectoryVersionError) =
+                task {
+                    use! response = save ()
+                    let! body = response.Content.ReadAsStringAsync()
+                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), body)
+                    Assert.That((deserialize<GraceError> body).Error, Does.Contain(DirectoryVersionError.getErrorMessage error))
+                }
+
+            do! assertRefused DirectoryVersionError.FileNotFoundInObjectStorage
+            do! store wrongContent
+            do! assertRefused DirectoryVersionError.FileSha256HashDoesNotMatch
+            do! store content
+            use! saved = save ()
+            do! DirectoryVersionServerTestHelpers.assertOk saved
+
+            let! referenceResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch root.DirectoryVersionId root.Sha256Hash
+            do! BranchServerTestHelpers.assertOk referenceResponse
+            let! fetched = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repositoryId root.DirectoryVersionId
+            Assert.That(fetched.DirectoryVersion.Files[0].Sha256Hash, Is.EqualTo sha256Hash)
         }
 
     /// Verifies the save directory versions orders dot root after direct children when input is root first scenario.
