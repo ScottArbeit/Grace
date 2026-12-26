@@ -5555,9 +5555,10 @@ module Services =
                     .ToArray()
         }
 
-    /// The Orleans document id includes a prefix. The third key contains the grain GUID.
+    /// The Orleans document id includes a prefix. The third key contains the grain GUID, then '+' and the parent's ID when the
+    /// grain has one.
     let private grainGuid (value: ActorIdValue) =
-        match Guid.TryParse value.id with
+        match Guid.TryParse(value.id.Split('+')[0]) with
         | true, id when id <> Guid.Empty -> Some id
         | _ -> None
 
