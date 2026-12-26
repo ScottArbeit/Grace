@@ -931,6 +931,9 @@ module BooleanSettingParsingTests =
             "repository", "set-record-saves", "--record-saves"
         ]
 
+    /// Shares the same commands and option names with the introspection tests.
+    let internal settings = branchSettings @ repositorySettings
+
     /// Parses one setting command with the supplied option tokens.
     let private parse (group, command, _) optionTokens = GraceCommand.fullRootCommand.Value.Parse(Array.append [| group; command |] optionTokens)
 
@@ -944,7 +947,7 @@ module BooleanSettingParsingTests =
     /// action, so the command's handler never sends a request.
     [<Test>]
     let ``setting commands without a value name the missing option`` () =
-        for (_, command, optionName) as setting in branchSettings @ repositorySettings do
+        for (_, command, optionName) as setting in settings do
             let parseResult = parse setting [||]
 
             Assert.That(
@@ -963,7 +966,7 @@ module BooleanSettingParsingTests =
     [<TestCase("true", true)>]
     [<TestCase("false", false)>]
     let ``setting commands keep an explicit value`` (value: string, expected: bool) =
-        for (_, command, optionName) as setting in branchSettings @ repositorySettings do
+        for (_, command, optionName) as setting in settings do
             for tokens in
                 [
                     [| optionName; value |]
