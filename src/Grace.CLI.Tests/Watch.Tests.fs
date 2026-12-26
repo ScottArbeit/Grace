@@ -22842,17 +22842,56 @@ module WatchTests =
 
             let requestDegradedResync _ = Assert.Fail("New local work must wait for a safe point rather than request degraded resync.")
             let applyReference _ _ = Task.FromException<unit>(InvalidOperationException("post-pending local work must not apply"))
+            let diagnostics = ResizeArray<string>()
 
-            let outcome =
-                (Watch.processCurrentBranchReferenceReplayWithClientsForWatchTests inspectStatus requestDegradedResync applyReference notification)
-                    .GetAwaiter()
-                    .GetResult()
+            /// Processes the same notification and checks that it is still waiting.
+            let processAndExpectWaiting () =
+                let outcome =
+                    (Watch.processCurrentBranchReferenceReplayWithClientsForWatchTests inspectStatus requestDegradedResync applyReference notification)
+                        .GetAwaiter()
+                        .GetResult()
 
-            outcome.Value.Reason
-            |> should equal Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.WaitingForSafePoint
+                outcome.Value.Reason
+                |> should equal Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.WaitingForSafePoint
 
-            inspectionCount
-            |> should be (greaterThanOrEqualTo 4))
+            try
+                Watch.setCurrentBranchWaitDiagnosticForWatchTests (fun _ waitKind reason -> diagnostics.Add($"{waitKind}: {reason}"))
+
+                // The first attempt is blocked at the final inspection. The retry is blocked at the first one.
+                processAndExpectWaiting ()
+
+                inspectionCount
+                |> should be (greaterThanOrEqualTo 4)
+
+                diagnostics.Count |> should equal 1
+
+                processAndExpectWaiting ()
+
+                diagnostics.ToArray()
+                |> should
+                    equal
+                    [|
+                        "safe local Watch point: local Watch status has dirty or pending work"
+                    |]
+            finally
+                Watch.resetCurrentBranchWaitDiagnosticForWatchTests ())
+
+    /// Verifies that connection messages handle SignalR's null exception and keep the text of a real error.
+    [<Test>]
+    let ``SignalR connection messages cover closes with and without an error`` () =
+        let error = InvalidOperationException("synthetic connection error")
+
+        Watch.signalRConnectionClosedMessage null
+        |> should contain "Live notifications have stopped"
+
+        Watch.signalRConnectionClosedMessage error
+        |> should contain error.Message
+
+        Watch.signalRConnectionReconnectingMessage null
+        |> should contain "reconnecting"
+
+        Watch.signalRConnectionReconnectingMessage error
+        |> should contain error.Message
 
     /// Verifies that dirty local Watch state blocks remote apply and leaves local files untouched.
     [<Test; Category("CurrentBranchMaterializationCoordinator")>]
