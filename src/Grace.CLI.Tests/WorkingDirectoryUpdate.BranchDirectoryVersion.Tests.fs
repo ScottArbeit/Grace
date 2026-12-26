@@ -1930,10 +1930,12 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             File.Exists(Path.Combine(root, "selected.txt"))
             |> should equal false)
 
-    /// Switches from a tree with `kept.txt` to one that adds `written.txt`, and returns the paths of both files.
+    /// Switches from a tree with `kept.txt` to one that adds `written.txt`, and returns the paths of both files. The incoming status holds the
+    /// given write time for both files, or else the current time.
     let private switchKeepingOneFile
         (configuration: GraceConfiguration)
         root
+        (incomingWriteTime: DateTime option)
         (failureInjection: WorkingDirectoryUpdate.BranchDirectoryVersion.FailureInjection)
         =
         let kept = "kept.txt", Encoding.UTF8.GetBytes("kept by the switch")
@@ -1941,6 +1943,15 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
         let contents = [| kept; written |]
         let acceptedStatus, _ = statusWithFiles configuration (Guid.NewGuid()) [| kept |]
         let targetStatus, targetRoot = statusWithFiles configuration (Guid.NewGuid()) contents
+
+        match incomingWriteTime with
+        | Some lastWriteTimeUtc ->
+            targetRoot.Files <-
+                targetRoot.Files
+                |> Seq.map (fun file -> { file with LastWriteTimeUtc = lastWriteTimeUtc })
+                |> List<LocalFileVersion>
+        | None -> ()
+
         File.WriteAllBytes(Path.Combine(root, fst kept), snd kept)
 
         LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile acceptedStatus
@@ -1986,8 +1997,11 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
         |> Seq.sort
         |> Seq.toArray
 
-    /// Replaces a file's content with other content of the same size.
-    let private editKeepingSize (path: string) = File.WriteAllBytes(path, File.ReadAllBytes path |> Array.rev)
+    /// Replaces a file's content with other content of the same size, and gives the file a later write time without waiting for the clock.
+    let private editKeepingSize (path: string) =
+        let lastWriteTimeUtc = File.GetLastWriteTimeUtc path
+        File.WriteAllBytes(path, File.ReadAllBytes path |> Array.rev)
+        File.SetLastWriteTimeUtc(path, lastWriteTimeUtc.AddSeconds 3.)
 
     /// The switch hashes every file before it saves local status. An edit between those two steps must be found by the next scan.
     [<Test>]
@@ -1998,17 +2012,20 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                     editKeepingSize (Path.Combine(root, "kept.txt"))
                     editKeepingSize (Path.Combine(root, "written.txt"))
 
-            switchKeepingOneFile configuration root { WorkingDirectoryUpdate.BranchDirectoryVersion.none with ThrowAt = edit }
+            switchKeepingOneFile configuration root None { WorkingDirectoryUpdate.BranchDirectoryVersion.none with ThrowAt = edit }
             |> ignore
 
             scannedChanges ()
             |> should equal [| "kept.txt"; "written.txt" |])
 
     /// Some file systems keep write times to 1 or 2 seconds (HFS+, FAT) or 10 ms (exFAT). An edit just after the switch can then get the write
-    /// time the file already had. The test gives the files such times itself.
-    [<TestCase(10_000_000L)>]
-    [<TestCase(100_000L)>]
-    let ``edit that a coarse file system clock cannot tell apart is found after a switch`` (clockTicks: int64) =
+    /// time the file already had. The test gives the files such times itself. The incoming status can already hold that same time, because Watch
+    /// fills in the time on disk for files that a remote update leaves alone.
+    [<TestCase(10_000_000L, false)>]
+    [<TestCase(100_000L, false)>]
+    [<TestCase(10_000_000L, true)>]
+    [<TestCase(100_000L, true)>]
+    let ``edit that a coarse file system clock cannot tell apart is found after a switch`` (clockTicks: int64, incomingStatusHasTime: bool) =
         withRepo (fun root configuration ->
             let coarseTime =
                 DateTime(
@@ -2022,7 +2039,10 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                     for path in Directory.GetFiles(root, "*.txt") do
                         File.SetLastWriteTimeUtc(path, coarseTime)
 
-            let paths = switchKeepingOneFile configuration root { WorkingDirectoryUpdate.BranchDirectoryVersion.none with ThrowAt = useCoarseClock }
+            let incomingWriteTime = if incomingStatusHasTime then Some coarseTime else None
+
+            let paths =
+                switchKeepingOneFile configuration root incomingWriteTime { WorkingDirectoryUpdate.BranchDirectoryVersion.none with ThrowAt = useCoarseClock }
 
             for path in paths do
                 editKeepingSize path
