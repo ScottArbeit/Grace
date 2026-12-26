@@ -164,6 +164,26 @@ module Services =
         lock lockObject (fun () ->
             AnsiConsole.MarkupLine $"[{color}]{getCurrentInstantExtended ()} {Environment.CurrentManagedThreadId:X2} {Markup.Escape(message)}[/]")
 
+    /// Where the current command gathers errors about single files, or null when they print to the console as they happen.
+    let private fileErrorsForOperation = AsyncLocal<ConcurrentQueue<string>>()
+
+    /// Gathers errors about single files into `errors` instead of printing them, for the lifetime of a single command operation.
+    let collectFileErrors (errors: ConcurrentQueue<string>) =
+        let previous = fileErrorsForOperation.Value
+        fileErrorsForOperation.Value <- errors
+
+        { new IDisposable with
+            member _.Dispose() = fileErrorsForOperation.Value <- previous
+        }
+
+    /// Adds `summary` to the errors the current command gathers, or prints `consoleLines` when it gathers none.
+    let private reportFileError (summary: string) (consoleLines: string list) =
+        match fileErrorsForOperation.Value with
+        | null ->
+            for line in consoleLines do
+                logToAnsiConsole Colors.Error line
+        | errors -> errors.Enqueue(summary)
+
     /// A cache of paths that we've already decided to ignore or not.
     let private shouldIgnoreCache = ConcurrentDictionary<FilePath, bool>()
 
@@ -1260,8 +1280,13 @@ module Services =
                     return Some returnValue
                 with
                 | ex ->
-                    logToAnsiConsole Colors.Error $"Exception in createLocalFileVersion for file {fileInfo.FullName}:"
-                    logToAnsiConsole Colors.Error $"{ExceptionResponse.Create ex}"
+                    reportFileError
+                        $"Error reading {fileInfo.FullName}: {ex.Message}"
+                        [
+                            $"Exception in createLocalFileVersion for file {fileInfo.FullName}:"
+                            $"{ExceptionResponse.Create ex}"
+                        ]
+
                     return None
             else
                 return None
@@ -1644,7 +1669,7 @@ module Services =
             with
             | ex ->
                 lastScanForDifferencesSucceeded <- false
-                logToAnsiConsole Colors.Error $"{ExceptionResponse.Create ex}"
+                reportFileError $"Error scanning the working directory: {ex.Message}" [ $"{ExceptionResponse.Create ex}" ]
                 return List<FileSystemDifference>()
         }
 
@@ -2142,9 +2167,11 @@ module Services =
                                                 with
                                             | Ok _ -> ()
                                             | Error error ->
-                                                logToAnsiConsole
-                                                    Colors.Error
-                                                    $"Error uploading {fileVersion.GetObjectFileName} to object storage: {error.Error}"
+                                                reportFileError
+                                                    $"Error uploading {fileVersion.RelativePath} to object storage: {error.Error}"
+                                                    [
+                                                        $"Error uploading {fileVersion.GetObjectFileName} to object storage: {error.Error}"
+                                                    ]
 
                                                 errors.Enqueue(error)
                                     }
@@ -2257,7 +2284,13 @@ module Services =
                         errors
                         |> Seq.fold (fun acc error -> $"{acc}\n{error.Error}") ""
 
-                    let graceError = GraceError.Create (getErrorMessage StorageError.FailedUploadingFilesToObjectStorage) parameters.CorrelationId
+                    // Callers show only this error's text, so it includes the first cause. One is enough, because a lost
+                    // connection fails every file the same way. The Errors property has them all.
+                    let graceError =
+                        GraceError.Create
+                            $"{getErrorMessage StorageError.FailedUploadingFilesToObjectStorage} Errors: {errors.Count}. The first one: {(Seq.head errors).Error}"
+                            parameters.CorrelationId
+
                     return Error graceError |> enhance "Errors" errorMessage
                 else
                     let fallback = fallbackFileVersions.ToArray()
@@ -5062,11 +5095,17 @@ module Services =
                             return Some(createFileVersion objectFilePathInfo)
                 //return result
                 else
-                    logToAnsiConsole Colors.Error $"File {filePath} does not exist."
+                    let message = $"File {filePath} does not exist."
+                    reportFileError message [ message ]
                     return None
             with
             | ex ->
-                logToAnsiConsole Colors.Error $"Exception in copyToObjectDirectory: {ExceptionResponse.Create ex}"
+                reportFileError
+                    $"Error copying {filePath}: {ex.Message}"
+                    [
+                        $"Exception in copyToObjectDirectory: {ExceptionResponse.Create ex}"
+                    ]
+
                 return None
         }
 
@@ -5111,8 +5150,9 @@ module Services =
                                 | Some fileVersion -> newFileVersions.Enqueue(fileVersion.ToLocalFileVersion(DateTime.UtcNow))
                                 //logToAnsiConsole Colors.Verbose $"Copied {fileVersion.RelativePath} to {fileVersion.GetObjectFileName} in object storage."
                                 | None ->
-                                    logToAnsiConsole Colors.Error $"Failed to copy {relativePath} to object storage."
-                                    ()
+                                    // When errors are gathered, copyToObjectDirectory has already added this file's.
+                                    if isNull fileErrorsForOperation.Value then
+                                        logToAnsiConsole Colors.Error $"Failed to copy {relativePath} to object storage."
 
                                 match progressTask with
                                 | Some t -> t.Increment(increment)
