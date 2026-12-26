@@ -558,6 +558,11 @@ module internal NormalFileMaterialization =
             | None -> return Ok(found |> Array.choose id)
         }
 
+    /// A file without a content reference is stored as one whole Blob.
+    let isWholeFile (file: FileVersion) =
+        isNull (box file.ContentReference)
+        || file.ContentReference.ReferenceType = FileContentReferenceType.WholeFileContent
+
     /// Read the authoritative manifest even when a previous download has left a whole-file projection.
     let openZipSourceWithReaders
         (openWhole: FileVersion -> Task<Stream option>)
@@ -567,10 +572,7 @@ module internal NormalFileMaterialization =
         (file: FileVersion)
         =
         task {
-            if
-                isNull (box file.ContentReference)
-                || file.ContentReference.ReferenceType = FileContentReferenceType.WholeFileContent
-            then
+            if isWholeFile file then
                 return! openWhole file
             else
                 // Only an absent payload at the recorded placement is a confirmed missing source.
