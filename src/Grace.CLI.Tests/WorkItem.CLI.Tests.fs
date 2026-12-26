@@ -1057,7 +1057,15 @@ module WorkItemCreateOutputTests =
         use writer = new StringWriter()
         let originalOut = Console.Out
         let originalAnsiConsole = AnsiConsole.Console
-        let settings = AnsiConsoleSettings(Ansi = AnsiSupport.No, ColorSystem = ColorSystemSupport.NoColors, Out = AnsiConsoleOutput(writer))
+        // Without the default enrichers, Spectre does not turn ANSI codes back on when it detects GitHub Actions.
+        let settings =
+            AnsiConsoleSettings(
+                Ansi = AnsiSupport.No,
+                ColorSystem = ColorSystemSupport.NoColors,
+                Out = AnsiConsoleOutput(writer),
+                Enrichment = ProfileEnrichment(UseDefaultEnrichers = false)
+            )
+
         let mutable requestedId = String.Empty
 
         /// Records the WorkItemId in the request and returns the chosen answer.
