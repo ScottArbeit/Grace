@@ -236,6 +236,16 @@ module ActorTestHarness =
         (box instance :?> ActorTestDispatchProxy).Handler <- handler
         instance
 
+    /// Supplies the Repository's current default Branch for rename tests and refuses any Repository write.
+    let readOnlyRepository repositoryId getDefaultBranchName =
+        dispatchProxy<Grace.Actors.Interfaces.IRepositoryActor> (fun methodInfo _ ->
+            if methodInfo.Name <> "Get" then
+                failwith $"Unexpected Repository call {methodInfo.Name}."
+
+            let repository = { Grace.Types.Repository.RepositoryDto.Default with RepositoryId = repositoryId; DefaultBranchName = getDefaultBranchName () }
+
+            box (Task.FromResult repository))
+
     /// Wraps a grain reference so every call that returns a task runs in `turns`, one at a time. `'T` is the grain
     /// interface plus `IGrainBase`, so Orleans helpers can read the grain's identity from it.
     let turnGated<'T> (turns: SimulatedGrainTurns) (grainId: GrainId) (target: obj) =

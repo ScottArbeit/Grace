@@ -414,8 +414,8 @@ type BranchHiddenCommandRouteTests() =
                 ApplicationContext.loggerFactory <- previousLoggerFactory
         }
 
-    /// Exercises the registered rename handler, its guards, and the Branch grain. The container supplies the stored
-    /// histories in two pages. It doesn't execute Cosmos SQL.
+    /// Exercises ordinary renames, then makes the renamed Branch the default and checks refusal through the same
+    /// registered handler. The container supplies the stored histories in two pages. It doesn't execute Cosmos SQL.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.RenameUsesTheCurrentHolderAndPreservesBranchRelationships() =
         task {
@@ -448,12 +448,22 @@ type BranchHiddenCommandRouteTests() =
 
             let names = Dictionary<string, Grace.Actors.Interfaces.IBranchNameActor>()
             let mutable branch = Unchecked.defaultof<Grace.Actors.Interfaces.IBranchActor>
+            let mutable defaultBranchName = "main"
+            let mutable repositoryReads = 0
+
+            let repository =
+                ActorTestHarness.readOnlyRepository repositoryId (fun () ->
+                    repositoryReads <- repositoryReads + 1
+                    defaultBranchName)
 
             let factory =
                 ActorTestHarness.grainFactory (fun kind key ->
                     if kind = typeof<Grace.Actors.Interfaces.IBranchActor>
                        && unbox<Guid> key = branchId then
                         box branch
+                    elif kind = typeof<Grace.Actors.Interfaces.IRepositoryActor>
+                         && unbox<Guid> key = repositoryId then
+                        box repository
                     elif kind = typeof<Grace.Actors.Interfaces.IBranchNameActor> then
                         let key = unbox<string> key
 
@@ -594,8 +604,10 @@ type BranchHiddenCommandRouteTests() =
                             do! expectName "occupied" (Some childId)
                             let! original = branch.Get "before"
                             use _ = Assert.EnterMultipleScope()
+                            let readsBeforeRename = repositoryReads
                             let! _ = rename creator "Renamed" 200
                             do! expectImmediateLookup "RENAMED"
+                            Assert.That(repositoryReads - readsBeforeRename, Is.LessThanOrEqualTo 1)
 
                             let! oldMapping =
                                 (mapping "hidden-command")
@@ -659,6 +671,26 @@ type BranchHiddenCommandRouteTests() =
                                               BranchEventType.NameSet "reNAMED"
                                               BranchEventType.NameSet "Child" |]
                             )
+
+                            // The Repository now names this Branch by its current name, with different casing.
+                            defaultBranchName <- "cHiLd"
+                            let saved = document.Document
+                            let reads = repositoryReads
+                            let! _ = rename outsider "Renamed" 404
+                            let! _ = rename reader "Renamed" 403
+                            Assert.That(repositoryReads, Is.EqualTo reads)
+                            let queries = container.Received.Length
+
+                            for name in [ "CHILD"; "Renamed" ] do
+                                let! body = rename creator name 400
+                                Assert.That(body, Does.Contain(Utilities.serialize "Cannot rename the Repository's default Branch."))
+
+                            Assert.That(repositoryReads - reads, Is.LessThanOrEqualTo 2)
+                            Assert.That(container.Received.Length, Is.EqualTo queries)
+                            Assert.That(document.Document, Is.EqualTo saved)
+                            Assert.That(document.Writes, Is.EqualTo 3)
+                            let! unchanged = branch.Get "after-refusal"
+                            Assert.That(unchanged.BranchName, Is.EqualTo "Child")
                         }
                         :> Task)
             finally

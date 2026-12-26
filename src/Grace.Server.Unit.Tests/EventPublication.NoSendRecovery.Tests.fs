@@ -135,9 +135,12 @@ type EventPublicationNoSendRecoveryTests() =
             let versions = ResizeArray<string>()
 
             let factory =
-                ActorTestHarness.grainFactory (fun grainInterface _ ->
+                ActorTestHarness.grainFactory (fun grainInterface key ->
                     if grainInterface = typeof<Grace.Actors.Interfaces.IBranchNameActor> then
                         box (Grace.Actors.BranchName.BranchNameActor())
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryActor>
+                         && unbox<Guid> key = repositoryId then
+                        box (ActorTestHarness.readOnlyRepository repositoryId (fun () -> "main"))
                     else
                         failwith $"Unexpected grain {grainInterface.Name}.")
 

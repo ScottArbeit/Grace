@@ -266,6 +266,9 @@ type BranchReferenceDestinationActorTests() =
                         box (ActorTestHarness.turnGated<IRecordingReferenceActor> referenceTurns grainId (reference referenceKey))
                     elif grainInterface = typeof<Grace.Actors.Interfaces.IBranchNameActor> then
                         box (Grace.Actors.BranchName.BranchNameActor())
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryActor>
+                         && unbox<Guid> key = repositoryId then
+                        box (ActorTestHarness.readOnlyRepository repositoryId (fun () -> "main"))
                     else
                         failwith $"Unexpected grain {grainInterface.Name}.")
 

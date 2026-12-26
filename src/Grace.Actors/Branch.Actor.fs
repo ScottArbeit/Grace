@@ -1987,7 +1987,15 @@ module Branch =
                                                         return refuse "The branch has no Reference of its own to publish a copy of."
                                                     else
                                                         return Ok(BranchEventType.Revealed(operationId, false, Some latest.ReferenceId))
-                                    | SetName branchName -> return Ok(NameSet branchName)
+                                    | SetName branchName ->
+                                        // Compare the Branch's current name before Rename touches either name cache.
+                                        let repository = Repository.CreateActorProxy branchDto.RepositoryId metadata.CorrelationId
+                                        let! repositoryDto = repository.Get metadata.CorrelationId
+
+                                        if String.Equals(branchDto.BranchName, repositoryDto.DefaultBranchName, StringComparison.OrdinalIgnoreCase) then
+                                            return Error(GraceError.Create "Cannot rename the Repository's default Branch." metadata.CorrelationId)
+                                        else
+                                            return Ok(NameSet branchName)
                                     | EnableAssign enabled -> return Ok(EnabledAssign enabled)
                                     | EnablePromotion enabled -> return Ok(EnabledPromotion enabled)
                                     | EnableCommit enabled -> return Ok(EnabledCommit enabled)
